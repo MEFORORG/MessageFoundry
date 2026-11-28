@@ -1277,10 +1277,12 @@ async def test_a_cancel_after_the_reauth_row_committed_is_not_logged_as_a_refusa
 
 
 @pytest.mark.parametrize(
-    "lose", [_revoke_before_stamp, _stamp_fails_its_seal, _rotation_fails], ids=lambda f: f.__name__
+    ("lose", "verdict"),
+    [(_revoke_before_stamp, None), (_stamp_fails_its_seal, None), (_rotation_fails, False)],
+    ids=["revoke_before_stamp", "stamp_fails_its_seal", "rotation_fails"],
 )
 async def test_a_lost_reauth_row_names_the_proof_and_the_loss_apart(
-    lose: Callable[[AuthService, MessageStore], None],
+    lose: Callable[[AuthService, MessageStore], None], verdict: bool | None
 ) -> None:
     """BACKLOG #5900, the row's remainder. A correct password on a session lost at its stamp or
     rotation writes ``ok`` true beside ``session_lost`` true, reviewed as not a bug: ``ok`` is the
@@ -1288,9 +1290,10 @@ async def test_a_lost_reauth_row_names_the_proof_and_the_loss_apart(
     outcome into ``ok`` instead would make this row read exactly as the control's below, so the
     audit trail would lose that someone holding the session proved the account's password.
 
-    ``grant_refused`` is null. Before the fix the revoke and seal arms wrote it true: the
-    factor-binding check ran on a session already gone and failed closed, so the row named a factor
-    refusal on an account that holds no factor."""
+    ``grant_refused`` is null where the session was gone before the factor-binding check. Before the
+    fix the revoke and seal arms wrote it true: the check ran on that session and failed closed, so
+    the row named a factor refusal on an account that holds no factor. The rotation arm lost its
+    session only after the check ran on a live one, so it keeps the check's own answer."""
     store = await MessageStore.open(":memory:")
     try:
         service, _, identity, token = await _setup(store)
@@ -1301,7 +1304,7 @@ async def test_a_lost_reauth_row_names_the_proof_and_the_loss_apart(
         detail = json.loads(str(dict(rows[0])["detail"]))
         assert detail["ok"] is True and detail["session_lost"] is True
         assert detail["session_revoked"] is False
-        assert detail["grant_refused"] is None
+        assert detail["grant_refused"] is verdict
     finally:
         await store.close()
 
@@ -1320,5 +1323,7 @@ async def test_control_a_reauth_on_a_session_already_gone_reads_ok_false() -> No
         detail = json.loads(str(dict(rows[0])["detail"]))
         assert detail["ok"] is False and detail["session_lost"] is True
         assert detail["session_revoked"] is False
+        # A failed proof runs no check and writes false, not null (see the row's comment).
+        assert detail["grant_refused"] is False
     finally:
         await store.close()

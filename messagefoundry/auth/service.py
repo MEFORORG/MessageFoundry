@@ -16862,28 +16862,25 @@ class AuthService:
         finished = False
 
         def reauth_detail(*, interrupted: bool = False, clear_id: str | None = None) -> str:
-            session_lost = elevation.session_lost or interrupted
             return _json(
                 {
-                    # The credential's verdict, not the elevation's: session_lost says whether
-                    # anything was granted. A correct password on a session lost under the
-                    # ceremony keeps ok true, so its row never reads as a session already gone,
-                    # which judges no password (BACKLOG #5900).
+                    # The re-proof's verdict, not the elevation's: session_lost says whether
+                    # anything was granted. A correct password on a session lost at its stamp or
+                    # rotation keeps ok true, so its row does not read as a session already gone,
+                    # which judges no password (BACKLOG #5900). ok is false on at least a wrong
+                    # password and on a proof that could not establish the account.
                     "ok": ok,
                     "provider": identity.auth_provider.value,
                     "purpose": purpose,
                     # The session is gone: a good password on a session that vanished
                     # mid-ceremony, or (with session_revoked) one revoked by its re-proof budget.
                     # An interrupted ceremony handed back no token, so it reads as lost.
-                    "session_lost": session_lost,
+                    "session_lost": elevation.session_lost or interrupted,
                     # A good password whose purpose grant was refused (a pending session on an
                     # account with a factor). Without it the row reads as a granted re-proof.
-                    # Null when it never ran, and on any good password whose session was lost:
-                    # the check fails closed on a session it cannot load, so its true there
-                    # need not mean a factor refused the grant (BACKLOG #5900).
-                    "grant_refused": (
-                        grant_refused if (grant_checked and not session_lost) or not ok else None
-                    ),
+                    # On a good password, null when the check never ran, at least because the
+                    # session was gone before it (BACKLOG #5900). A failed proof writes false.
+                    "grant_refused": grant_refused if grant_checked or not ok else None,
                     # This failure spent the session's re-proof budget, so it is revoked
                     # (BACKLOG #1138). A session already gone reads session_lost alone.
                     "session_revoked": proof.session_revoked,
@@ -16924,7 +16921,7 @@ class AuthService:
                 async with self._stamp_to_rotation(
                     ceremony="reauth", actor=identity.username, client=client
                 ) as window:
-                    async with self._sealed_stamp(hash_token(token)):
+                    async with self._sealed_stamp(hash_token(token)) as stamp:
                         await self._store.mark_session_reauthed(hash_token(token), client=client)
                     self._restart_new_ip_dedupe(hash_token(token))
                     # `_factor_binding_is_blocked` resolves the session BY THE OLD TOKEN and fails
@@ -16932,10 +16929,21 @@ class AuthService:
                     # retires that token -- asking after would refuse every such grant on a session
                     # that is perfectly fine. It covers every action in _PENDING_REFUSED_ACTIONS,
                     # session_terminate too (#1951).
-                    grant_refused = purpose is not None and await self._factor_binding_is_blocked(
-                        token, purpose
-                    )
-                    grant_checked = True
+                    if purpose is None:
+                        grant_refused = False
+                        grant_checked = True
+                    elif (
+                        not stamp.refused
+                        and await self._load_session(hash_token(token)) is not None
+                    ):
+                        grant_refused = await self._factor_binding_is_blocked(token, purpose)
+                        grant_checked = True
+                    else:
+                        # The session is gone, at least revoked under the ceremony or ended by
+                        # its stamp's failed seal, so the check would fail closed on it and its
+                        # true would name a factor refusal that never ran (BACKLOG #5900). Refused,
+                        # so nothing is minted, but the row's grant_refused reads null.
+                        grant_refused = True
                     # (2) Rotate. Past this line `token` no longer authenticates.
                     elevation = await self._elevated(
                         token, ceremony="reauth", actor=identity.username, client=client
