@@ -468,3 +468,85 @@ def test_xmlschema_still_disables_remote_schema_resolution() -> None:
     assert type(ei.value.__cause__).__name__ == "XMLResourceBlocked"
     # xmlschema's own allow="local" refusal, not the opener's, which would also block it.
     assert "remote resource" in str(ei.value.__cause__)
+
+
+# --- allowlisted surfaces this corpus cannot drive ----------------------------
+#
+# Recorded rather than driven, and the record is checked rather than left as prose. Owner decision
+# 2026-11-28 recorded the runbook hook's workbook read in the ASVS 1.5.3 allowlist and here. The
+# corpus cannot drive it: openpyxl is in no extra, no lock file and no CI workflow (the reason
+# tests/test_csv_formula_consistency.py stubs it), and load_workbook takes a workbook package, not a
+# document string. On the hook's tools interpreter part of the workbook is read by a parser that
+# expands an internal DTD entity; which parser reads which part is stated once, in that file's
+# tests/test_security_static.py _XML_PARSER_ALLOWLIST entry. The hook screens the package before
+# openpyxl parses it, and the corpus does drive that screen: the refusal leg below.
+
+#: Repo-relative path -> why the hostile corpus above does not drive it.
+OUTSIDE_THE_CORPUS = {
+    "scripts/hooks/runbook_take_prompt.py": (
+        "openpyxl load_workbook(read_only=True, data_only=True) over the owner's own local runbook "
+        "workbook, in a dev hook under scripts/ that the wheel does not ship. Not fully defused (see "
+        "above), and openpyxl is installed in no environment this suite runs in. A DOCTYPE or "
+        "ENTITY in any XML part refuses the workbook before openpyxl parses it, so the entity "
+        "expansion is unreachable through this hook"
+    ),
+}
+
+
+@pytest.mark.parametrize("rel", sorted(OUTSIDE_THE_CORPUS))
+def test_a_surface_outside_the_corpus_is_allowlisted_and_still_makes_its_call(rel: str) -> None:
+    from tests.test_security_static import _REPO, _XML_PARSER_ALLOWLIST
+
+    assert rel in _XML_PARSER_ALLOWLIST, f"{rel} is recorded outside the corpus but not allowlisted"
+    source = (_REPO / rel).read_text(encoding="utf-8")
+    # Stale-record check: the file still makes the call the record describes, with its keywords.
+    assert "openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)" in source, rel
+
+
+def _runbook_hook() -> Any:
+    import importlib.util
+    import sys
+
+    from tests.test_security_static import _REPO
+
+    name = "runbook_take_prompt_under_xml_corpus"
+    path = _REPO / "scripts" / "hooks" / "runbook_take_prompt.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod  # dataclasses resolve their module by name
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _workbook_zip(sheet: bytes) -> bytes:
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", '<?xml version="1.0"?><Types/>')
+        zf.writestr("xl/workbook.xml", '<?xml version="1.0"?><workbook/>')
+        zf.writestr("xl/worksheets/sheet1.xml", sheet)
+    return buf.getvalue()
+
+
+#: The hostile documents the runbook hook's screen is built to refuse: every one that declares a
+#: DOCTYPE. The rest of the corpus is malformed rather than entity-bearing, and is openpyxl's to refuse.
+SCREENED = sorted(n for n, d in HOSTILE.items() if "<!DOCTYPE" in d)
+# The floor, here rather than in the test, which an empty SCREENED would never collect.
+assert len(SCREENED) >= 5, SCREENED
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
+@pytest.mark.parametrize("name", SCREENED)
+def test_the_runbook_hook_screen_refuses_every_dtd_bearing_hostile_document(
+    name: str, encoding: str
+) -> None:
+    hook = _runbook_hook()
+    document = HOSTILE[name]
+    if encoding != "utf-8":
+        document = document.replace('<?xml version="1.0"?>', "")
+    with pytest.raises(hook.UnsafeWorkbook):
+        hook._screen(_workbook_zip(document.encode(encoding)))
+    # Anti-vacuity: the same package around a benign sheet passes the screen.
+    hook._screen(_workbook_zip("<r><c>hello</c></r>".encode(encoding)))
