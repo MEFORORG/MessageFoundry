@@ -97,6 +97,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NoReturn
 
 from messagefoundry.config.key_file_access import _UNREACHABLE_WINERRORS
 from messagefoundry.config.snapshot import is_missing_directory
@@ -583,8 +584,15 @@ def _refuse_a_link(
         "copy rather than change the file it points to. Edit the file it points to, in its own "
         "folder, or replace the link with that file"
     )
+    _refuse(path, errno.ELOOP, message, refused_error)
+
+
+def _refuse(
+    path: Path, code: int, message: str, refused_error: Callable[[str], Exception] | None
+) -> NoReturn:
+    """Raise ``refused_error(message)``, or with no ``refused_error`` an ``OSError`` (``code``)."""
     if refused_error is None:
-        raise OSError(errno.ELOOP, message, str(path))
+        raise OSError(code, message, str(path))
     raise refused_error(message)
 
 
@@ -608,9 +616,7 @@ def _live_security(
                 "it, so the edit could not keep that account's access to it. Give this account "
                 "the right to read the file's permissions, or edit it as the account that owns it"
             )
-            if refused_error is None:
-                raise OSError(errno.EACCES, message, str(path))
-            raise refused_error(message)
+            _refuse(path, errno.EACCES, message, refused_error)
         return _LiveSecurity(windows_owner=_foreign_windows_owner(path, owner))
     euid = os.geteuid()
     if euid == 0 and (status.st_uid, status.st_gid) != (euid, os.getegid()):
