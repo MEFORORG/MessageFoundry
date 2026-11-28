@@ -253,4 +253,34 @@ def test_graph_pre_check_takes_the_window_from_the_settings(
     """graph's settings-free AC-3 pre-check reads the window serve's settings would leave."""
     cfg = _graph(tmp_path / "cfg", tmp_path, after_read=after_read)
     got = main(["graph", "--project-root", str(tmp_path), "--config", str(cfg), "--env", "prod"])
-    assert (got == 2) is (rc == 2)
+    assert got == rc
+
+
+async def test_reload_that_makes_an_inbound_archive_is_refused(tmp_path: Path) -> None:
+    """A start with no archiving inbound skips the switched-off directory env(); a reload that
+    turns the inbound to after_read='move', so the sweep would resolve it, meets the check again."""
+    from messagefoundry.config.settings import RetentionSettings
+    from messagefoundry.config.wiring import WiringError
+
+    cfg = _graph(tmp_path / "cfg", tmp_path, after_read="'leave'")
+    app = _managed_app(tmp_path, cfg, RetentionSettings(processed_archive_days=30))
+    async with app.router.lifespan_context(app):
+        engine = app.state.engine
+        assert engine.registry_runner is not None, "control: the start skipped OB_OFF's env()"
+        _graph(cfg, tmp_path, after_read="'move'")
+        with pytest.raises(WiringError, match=r"references env\(\)"):
+            await engine.reload_detail(cfg)
+
+
+async def test_window_is_read_at_each_check(tmp_path: Path) -> None:
+    """The guard reads the runner's window when it runs, not when the app is built."""
+    from messagefoundry.config.settings import RetentionSettings
+    from messagefoundry.config.wiring import WiringError
+
+    retention = RetentionSettings(processed_archive_days=0)
+    cfg = _graph(tmp_path / "cfg", tmp_path, after_read="'move'")
+    app = _managed_app(tmp_path, cfg, retention)
+    retention.processed_archive_days = 30
+    with pytest.raises(WiringError, match=r"references env\(\)"):
+        async with app.router.lifespan_context(app):
+            pass

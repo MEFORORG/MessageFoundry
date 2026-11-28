@@ -272,7 +272,7 @@ def explicit_root_value_file_guard(
     settings: ServiceSettings | None,
     provider: Callable[[], Mapping[str, Any]] | None,
     *,
-    archive_window_days: int | None = None,
+    archive_window_days: int | Callable[[], int | None] | None = None,
 ) -> Callable[[Registry], None] | None:
     """The AC-3 check as a registry guard, so a reload is judged by it as the start is.
 
@@ -289,7 +289,7 @@ def explicit_root_value_file_guard(
     ``None``, no check, where there is no explicit root, or no provider naming a value file, as for
     an embedder that hands the engine its values directly. ``archive_window_days`` is
     :func:`_iter_settings_values`'s: the window of the retention runner the engine is handed,
-    ``0`` where it is handed none.
+    ``0`` where it is handed none, or a callable read at each check.
 
     The engine runs its guard at the first load and on every reload, a dry run included, over the
     whole graph before an engine shard's filter, so every engine shard reaches one verdict. Where
@@ -306,7 +306,8 @@ def explicit_root_value_file_guard(
         return None
 
     def _refuse_missing_value_file(registry: Registry) -> None:
-        if not graph_references_env(registry, archive_window_days=archive_window_days):
+        window = archive_window_days() if callable(archive_window_days) else archive_window_days
+        if not graph_references_env(registry, archive_window_days=window):
             return  # zero-env() graph: the silent-empty contract is preserved (AC-3).
         present: bool | None = None
         fault = "unknown fault"

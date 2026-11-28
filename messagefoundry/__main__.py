@@ -1525,7 +1525,9 @@ def _resolve_offline_anchor(
     :func:`_offline_env_values` runs it from the settings it loads, so the check and the value read
     name one file, and falls back to this settings-free check when those settings do not load (vault
     BACKLOG #5554). ``check`` and ``graph`` keep it here, so ``graph`` exits 2 in every case it did
-    before ``--env`` read values, a settings file that does not load included.
+    before ``--env`` read values, a settings file that does not load included, except a
+    switched-off connection's directory ``env()`` no archive sweep would read
+    (:func:`_offline_archive_window`, BACKLOG #5775).
     """
     from messagefoundry.config.anchor import anchor_under_root, resolve_project_root
 
@@ -1533,7 +1535,7 @@ def _resolve_offline_anchor(
     # --project-root is the explicit anchor; absent it, an explicit --service-config may still carry a
     # [environments].base_dir, but the paths here anchor only against the explicit flag, with no
     # settings load (check's settings legs load settings later; the other three commands load them
-    # in _offline_env_values when given --env).
+    # in _offline_env_values when given --env). The AC-3 check below loads them for its window only.
     root = resolve_project_root(args.project_root, cwd=cwd)
     config_dir = anchor_under_root(args.config, root, cwd=cwd)
     assert config_dir is not None  # args.config always has a string default
@@ -1581,16 +1583,24 @@ def _resolve_offline_anchor(
     return config_dir, service_config
 
 
-def _offline_archive_window(args: argparse.Namespace, service_config: str | None) -> int | None:
-    """The ``[retention].processed_archive_days`` serve's retention gate would leave, read from the
-    settings serve would load for these flags, for the AC-3 check (BACKLOG #5775). None, which
-    counts every setting the archive sweep could read, where those settings do not load."""
-    from messagefoundry.config.retention_classification import effective_window_days
-
+def _offline_cli(args: argparse.Namespace) -> dict[str, dict[str, object]]:
+    """The settings overrides serve applies for these flags: ``--env`` as ``[ai].environment``,
+    ``--project-root`` as ``[environments].base_dir``."""
     cli: dict[str, dict[str, object]] = {"ai": {"environment": args.env}}
     if args.project_root is not None:
         cli["environments"] = {"base_dir": args.project_root}
-    settings, _ = _load_service_settings(service_config, cli=cli)
+    return cli
+
+
+def _offline_archive_window(args: argparse.Namespace, service_config: str | None) -> int | None:
+    """The ``[retention].processed_archive_days`` serve's retention gate would leave on the
+    settings this command resolves (``service_config`` with serve's flag overrides), for the AC-3
+    check (BACKLOG #5775). None, which counts every setting the archive sweep could read, where
+    those settings do not load. Where serve reads another settings file, such as its working
+    directory's while this command reads the root's, the two can judge differently."""
+    from messagefoundry.config.retention_classification import effective_window_days
+
+    settings, _ = _load_service_settings(service_config, cli=_offline_cli(args))
     return None if settings is None else effective_window_days(settings, "processed_archive_days")
 
 
@@ -1631,11 +1641,8 @@ def _offline_env_values(
 
     if args.env is None:
         return None
-    cli: dict[str, dict[str, object]] = {"ai": {"environment": args.env}}  # as serve --env
-    if args.project_root is not None:
-        cli["environments"] = {"base_dir": args.project_root}  # as serve applies the flag
     # The detail is not printed here: see the refusal below.
-    settings, _ = _load_service_settings(service_config, cli=cli)
+    settings, _ = _load_service_settings(service_config, cli=_offline_cli(args))
     if settings is None:
         # Settings that do not load name no value dir, so under an explicit --project-root the
         # settings-free pre-check runs first: a graph with env() and no value file still exits 2,
@@ -5370,8 +5377,7 @@ def _serve(args: argparse.Namespace) -> int:
         store_path=settings.store.path,
         env_values_empty=env_values_empty,
         # BACKLOG #5775: the window the retention gate above left, which create_managed_app hands
-        # the retention runner, so a switched-off connection's directory env() counts only where a
-        # `.processed` sweep could resolve it.
+        # the retention runner (anchor._iter_settings_values says what it decides).
         archive_window_days=settings.retention.processed_archive_days,
     )
     if rc is not None:

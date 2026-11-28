@@ -1315,11 +1315,14 @@ def may_archive(kind: ConnectorType, settings: Mapping[str, Any]) -> bool:
     so the caller asks without naming a connector type. It answers True wherever it cannot tell: at
     least a type nothing has registered, a builder that is not a class, such as a factory function
     whose product cannot be seen, and a class that can prune an archive but declares no
-    ``archives`` callable."""
+    ``archives`` callable, or one that raises."""
     builder = _SOURCES.get(kind)
     declare = getattr(builder, "archives", None)
     if callable(declare):
-        return bool(declare(settings))
+        try:
+            return bool(declare(settings))
+        except (TypeError, AttributeError, KeyError, ValueError):
+            return True  # an unrelated `archives`, or one that cannot judge these settings
     if not isinstance(builder, type):
         return True
     return callable(getattr(builder, "prune_processed_archive", None))

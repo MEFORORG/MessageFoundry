@@ -259,7 +259,9 @@ def auto_bounded_windows() -> tuple[RetentionWindow, ...]:
 
 def _auto_bound_applies(settings: ServiceSettings, window: RetentionWindow) -> bool:
     """Whether :func:`evaluate_retention_gate` sets ``window`` to its auto-bound: it is unset and
-    ``[security].allow_keeping_phi_indefinitely`` is not."""
+    ``[security].allow_keeping_phi_indefinitely`` is not. A copy of the gate's own test, whose
+    shape in the gate ``tests/test_security_doc_drift.py`` pins;
+    ``tests/test_anchor_archive_sweep_env.py`` checks the two agree."""
     section = getattr(settings, window.reads_from.strip("[]"))
     return (
         not settings.retention.allow_unbounded_phi and window.field not in section.model_fields_set
@@ -424,7 +426,11 @@ def evaluate_retention_gate(
     # last use since #306; the 2026-07-30 ruling still covers it.) Since BACKLOG #1967 they are not
     # merely warned either: each needs a window or its own acknowledgement, below.
     if not settings.retention.allow_unbounded_phi:
-        defaulted = [w for w in auto_bounded_windows() if _auto_bound_applies(settings, w)]
+        defaulted = [
+            w
+            for w in auto_bounded_windows()
+            if w.field not in getattr(settings, w.reads_from.strip("[]")).model_fields_set
+        ]
         for window in defaulted:
             setattr(
                 getattr(settings, window.reads_from.strip("[]")),
