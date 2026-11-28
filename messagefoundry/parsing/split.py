@@ -443,8 +443,8 @@ def encode_batch(messages: list[Message | str], *, control_id: str, timestamp: s
 
 
 def batch_member_collides(member: Message | str) -> bool:
-    """Whether ``member``'s first line names too few encoding characters and a default filled in
-    for one is already another of its delimiters (BACKLOG #5972), so it cannot be written in its
+    """Whether ``member``'s first line leaves two of its five delimiters one character, a default
+    filled in for one it does not name included (BACKLOG #5972), so it cannot be written in its
     own delimiters: as a batch's head, :func:`encode_batch` refuses it, since the BHS is such a
     write, and as any member, a send that rewrites the envelope's delimiters would rewrite it
     under the BHS's. The delivery stage asks this of every member and refuses each such one alone
@@ -491,8 +491,8 @@ def _head_separators(norm: str) -> tuple[str, str, str, str, str]:
     (:func:`~messagefoundry.parsing._builtin_hl7._first_line_head`) and separator read (BACKLOG
     #5919): a full parse of a large hydrated head to read eight characters copied the whole head
     at least twice. A short MSH-2 is filled with the parser's defaults, as the parse fills it;
-    one whose filled default is already another separator is refused with the ``ValueError``
-    every write to such a message raises. Every other head, such as an ``FHS``/``BHS``-led one, one led by a byte
+    a line whose five separators are then not distinct, a filled default or a declared character
+    repeating another, is refused with the ``ValueError`` every write to such a message raises. Every other head, such as an ``FHS``/``BHS``-led one, one led by a byte
     order mark or a non-HL7 one, is parsed, so it frames or raises exactly as a parse does.
 
     A head read from its MSH line is still checked against the parser's own escape expansion
@@ -506,7 +506,7 @@ def _head_separators(norm: str) -> tuple[str, str, str, str, str]:
     line = _first_line_head(norm)
     # The parse's _encoding_chars returns exactly what _extract_separators reads from this line,
     # a short MSH-2 filled with the same defaults (BACKLOG #5972), so any MSH line the parse would
-    # read takes the fast read; one whose filled default collides takes the write's refusal.
+    # read takes the fast read; one whose separators collide takes the write's refusal.
     if not line.startswith(_MSH) or len(line) < _SEPARATORS_WIDTH:
         return Message.parse(norm)._write_encoding_chars()
     # A parse checks the budget before it reads anything, so a head it refuses for its escapes is

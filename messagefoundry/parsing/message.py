@@ -321,10 +321,10 @@ class Message:
         field 2, the four characters the parser filled it with, which declares them. To send under other delimiters, re-encode the whole message, as
         a per-outbound ``encoding_characters`` does.
 
-        Every write to a message whose first line names fewer than four encoding characters while
-        its five separators, the parser's defaults filled in, are not distinct (``MSH|~|``,
-        ``MSH|^~~|``) raises ``ValueError``, since two structures there share one character; such a
-        message reads as the sender sent it (BACKLOG #5972)."""
+        Every write to a message whose first line's five separators, the parser's defaults filled
+        in for any it does not name, are not distinct (``MSH|~|``, ``MSH|^~~|``, ``MSH|^^\\&``)
+        raises ``ValueError``, since two structures there share one character; such a message
+        reads as the sender sent it (BACKLOG #5972)."""
         self._write(path, value, occurrence, repetition, as_data=False)
 
     def _write(
@@ -810,9 +810,9 @@ class Message:
         return field_sep, comp_sep, rep_sep, esc, sub_sep
 
     def _write_encoding_chars(self) -> tuple[str, str, str, str, str]:
-        """:meth:`_encoding_chars` for a write, which refuses a message whose first line names too
-        few encoding characters while its five separators, defaults filled in, are not distinct,
-        as ``MSH|~|``, ``MSH^^`` or ``MSH|^~~|`` (BACKLOG #5972). Two structures there share one
+        """:meth:`_encoding_chars` for a write, which refuses a message whose first line's five
+        separators, defaults filled in for any it does not name, are not distinct, as ``MSH|~|``,
+        ``MSH^^``, ``MSH|^~~|`` or ``MSH|^^\\&`` (BACKLOG #5972). Two structures there share one
         character, so a value joined on one would read back as the other. A read of such a message
         is not refused: it reads what the sender sent, as ``Peek`` does, so a message that is only
         read, routed or acknowledged is accepted. A batching outbound's ``encode_batch`` comes
@@ -823,15 +823,13 @@ class Message:
         return self._encoding_chars()
 
     def _delimiters_collide(self) -> bool:
-        """Whether the first line fills a delimiter it does not declare with a default that is
-        already another of its delimiters (:func:`~messagefoundry.parsing._builtin_hl7.filled_default_collides`),
-        read from the header's parsed fields 1 and 2, never from a slice of the raw text."""
-        # The same verdict as filled_default_collides on the first line, from what the parse
-        # stored: field 2 shorter than four characters, and the five recorded separators not
-        # distinct. No delimiter write can change either.
-        first = self._m["segments"][0]["fields"]
-        short = len(first) < 3 or len(_builtin_hl7._field_text(first[2])) < 4
-        return short and len(set(self._m["seps"])) < 5
+        """Whether the first line's five delimiters are not five distinct characters, a default
+        filled in for one it does not declare included
+        (:func:`~messagefoundry.parsing._builtin_hl7.filled_default_collides`), read from the
+        separators the parse stored, never from a slice of the raw text."""
+        # The same verdict as filled_default_collides on the first line: the parse stored exactly
+        # the separators _extract_separators read from it, and no delimiter write can change them.
+        return len(set(self._m["seps"])) < 5
 
     @staticmethod
     def _escape_leaf(
@@ -847,12 +845,13 @@ class Message:
         return _builtin_hl7.escape_leaf(value, (field_sep, comp_sep, rep_sep, sub_sep, esc))
 
 
-#: The refusal of a write to a message whose short MSH-2 leaves its separators not distinct
+#: The refusal of a write to a message whose header leaves its separators not distinct
 #: (BACKLOG #5972), shared with ``split.encode_batch``'s header-only read.
 COLLIDING_DELIMITERS_WRITE = (
-    "the message header names too few encoding characters, and a default filled in for one is "
-    "already another of its delimiters, so a write could not be read back as written; the "
-    "message can be read but not written"
+    "the message header leaves two of its delimiters one character, either because it names too "
+    "few encoding characters and a default filled in for one is already another of its "
+    "delimiters, or because it repeats one of its encoding characters, so a write could not be "
+    "read back as written; the message can be read but not written"
 )
 
 

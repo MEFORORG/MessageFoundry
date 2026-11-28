@@ -103,8 +103,9 @@ class DelimiterRewriteRefused(ValueError):
 
 
 class CollidingDelimitersRefused(ValueError):
-    """A message's first line names too few encoding characters, and a default filled in for one
-    is already another of its delimiters (:func:`filled_default_collides`, BACKLOG #5972), so a
+    """A message's first line leaves two of its five delimiters one character: it names too few
+    encoding characters and a default filled in for one is already another of its delimiters, or
+    it declares all four and repeats one (:func:`filled_default_collides`, BACKLOG #5972), so a
     write to it, or an OBX-5 document read from it, could not be what the sender wrote. Raised by
     ``Message``'s writes, by a batch header written in such a head's delimiters, and by
     ``extract_obx_document`` on an OBX that holds an ED document. Deliberately not a
@@ -230,20 +231,18 @@ def header_line_head(segment: Segment) -> str:
 
 
 def filled_default_collides(line: str) -> bool:
-    """Whether ``line`` names fewer than four encoding characters and the five separators
-    :func:`_extract_separators` reads from it, its defaults filling the rest, are not five distinct
-    characters. A default may be one already declared, as in ``MSH^^...`` (``^`` is the field
+    """Whether the five separators :func:`_extract_separators` reads from ``line``, defaults
+    filling any encoding character it does not name, are not five distinct characters. The name
+    is from the short-header case, which came first. A default may be one already declared, as in ``MSH^^...`` (``^`` is the field
     separator and the default component one) or ``MSH|~|...`` (``~`` the declared component
     separator and the default repetition one), or the short header may repeat one itself, as
     ``MSH|^~~|...`` does. Every line is split on the first line's separators, so two structures
     would share one character and a write joining one would read back as the other (BACKLOG
     #5972). The parse accepts such a header, as ``Peek`` reads it, so a read sees what the sender
     sent; ``Message``'s writes refuse it, as every write to a short header was refused before.
-    A header that declares all four is not judged here: it filled nothing, and what it repeats
-    is its own (strict validation refuses that)."""
-    end = line.find(line[3], 4, _SEPARATOR_HEAD)
-    if len(line[4 : end if end != -1 else _SEPARATOR_HEAD]) >= 4:
-        return False
+    A header that declares all four and repeats one, as ``MSH|^^\\&`` does, is judged the same
+    way: a component written under it read back as a repetition, so the write was silently lost.
+    Strict validation, where it runs, refuses such a header at ingress."""
     return len(set(_extract_separators(line))) < 5
 
 

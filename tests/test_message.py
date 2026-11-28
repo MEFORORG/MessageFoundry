@@ -366,6 +366,42 @@ def test_a_filled_default_that_is_already_a_separator_reads_but_is_not_written(r
     assert Message.parse(plain.encode())["PID-5.2"] == "JOHN"
 
 
+#: Headers that declare all four encoding characters and repeat one of them: ``^`` is both the
+#: component and the repetition separator in the first, ``&`` the escape and subcomponent one in
+#: the second (BACKLOG #5972 step 1).
+_DECLARED_DUPLICATE = (
+    "MSH|^^\\&|A|B\rPID|1||111\r",
+    "MSH|^~&&|A|B\rPID|1||111\r",
+)
+
+
+@pytest.mark.parametrize("raw", _DECLARED_DUPLICATE)
+def test_a_declared_duplicate_encoding_character_reads_but_is_not_written(raw: str) -> None:
+    """``MSH|^^\\&`` names ``^`` twice, so ``set("PID-5.2", "Y")`` wrote ``^Y``, which reads back
+    as a second repetition and ``PID-5.2`` as None: the write was dropped with no error. Every
+    write now refuses it, as it refuses a short MSH-2 whose filled default collides, and a batch
+    and a parse give the same verdict (BACKLOG #5972)."""
+    from messagefoundry.parsing._builtin_hl7 import filled_default_collides
+    from messagefoundry.parsing.split import batch_member_collides, encode_batch
+
+    m = Message.parse(raw)
+    assert m.field("PID-3") == "111"
+    for write in (
+        lambda: m.set("PID-5.2", "Y"),
+        lambda: m.set_data("PID-5", "Y"),
+        lambda: m.set("PID-5", "Y"),
+        lambda: m.add_repetition("PID-3", "222"),
+        lambda: m.add_segment("NTE|1"),
+    ):
+        with pytest.raises(ValueError, match="a default filled in for one"):
+            write()
+    assert m.encode() == raw
+    assert filled_default_collides(raw.split("\r", 1)[0])
+    assert batch_member_collides(raw) and batch_member_collides(m)
+    with pytest.raises(ValueError, match="a default filled in for one"):
+        encode_batch([raw], control_id="B1", timestamp="20260101")
+
+
 def test_a_short_msh_2_may_be_completed_to_the_characters_the_parser_filled() -> None:
     """The header can be made to declare the delimiters the body is written in; any other
     completion would move one, and stays refused."""
