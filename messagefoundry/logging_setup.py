@@ -1175,6 +1175,9 @@ def _build_tls_context(forward: SyslogForward) -> ssl.SSLContext:
         # Mutual TLS: a single PEM carrying both the client cert and its key (keyfile defaults to it).
         # This setting takes no passphrase, so an encrypted key is refused here rather than sent to
         # OpenSSL's terminal prompt, and a weak wrap is refused like any other (BACKLOG #1352, #1171).
+        # It stays outside the verify-path branch below: on the tls_verify=False arm the chain is still
+        # presented, as client authentication only, with the collector unauthenticated. The settings
+        # check that keeps the setting loadable there depends on it (BACKLOG #5316).
         load_checked_cert_chain(
             ctx,
             forward.tls_client_cert,

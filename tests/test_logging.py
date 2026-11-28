@@ -1194,21 +1194,43 @@ def test_build_tls_context_anchors_only_the_given_ca(tmp_path: Any) -> None:
     assert ctx.cert_store_stats()["x509"] == 1
 
 
-def test_build_tls_context_loads_client_cert(tmp_path: Any) -> None:
+@pytest.mark.parametrize(
+    ("verify", "client_cert"),
+    [(True, True), (False, True), (False, False)],
+    ids=["verify-on", "verify-off", "verify-off-no-client-cert"],
+)
+def test_build_tls_context_loads_client_cert(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, verify: bool, client_cert: bool
+) -> None:
+    """The client chain is loaded into the context _build_tls_context returns, on both arms. The
+    verify-off case is why LoggingSettings does not refuse forward_tls_client_cert there (BACKLOG
+    #5316). Red under: the chain load moved under the verify-path branch, or into another context.
+    The no-client-cert case is the control that the spy sees only the client-chain load."""
+    import ssl
+
     from messagefoundry.logging_setup import _build_tls_context
 
     certs = _make_tls_certs(tmp_path)
-    # A bad/missing client chain would raise inside load_cert_chain; a clean return proves it loaded.
+    loaded_into: list[object] = []
+    real_load = ssl.SSLContext.load_cert_chain
+
+    def spy(self: ssl.SSLContext, *args: Any, **kwargs: Any) -> None:
+        loaded_into.append(self)
+        # A bad or missing chain still raises here, so a clean return proves the real load ran.
+        real_load(self, *args, **kwargs)
+
+    monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", spy)
     ctx = _build_tls_context(
         SyslogForward(
             host="127.0.0.1",
             protocol="tls",
-            tls_ca_file=certs.ca,
-            tls_verify=True,
-            tls_client_cert=certs.combined,
+            tls_ca_file=certs.ca if verify else None,
+            tls_verify=verify,
+            tls_client_cert=certs.combined if client_cert else None,
         )
     )
-    assert ctx.verify_mode.name == "CERT_REQUIRED"
+    assert ctx.verify_mode.name == ("CERT_REQUIRED" if verify else "CERT_NONE")
+    assert any(loaded is ctx for loaded in loaded_into) is client_cert
 
 
 # The suite-wide helper since BACKLOG #1966 (tests/_phi_gate_provisions.py); one copy, no drift.
