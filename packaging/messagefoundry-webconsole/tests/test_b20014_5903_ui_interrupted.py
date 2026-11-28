@@ -189,4 +189,4 @@ def test_the_interrupted_page_escapes_the_engine_text() -> None:
     assert "<script>alert(" not in text
     assert "<b>bold</b>" not in text
     assert "&lt;script&gt;" in text
-    assert "&amp;" in text
+    assert "&lt;/script&gt; &amp; &lt;b&gt;bold&lt;/b&gt;" in text

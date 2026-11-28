@@ -5,6 +5,8 @@
   `/ui`), carrying the release sentence, rather than a bare cancellation that escaped the API's
   exception handling. An approve that is itself cancelled still gets its cancellation. The release
   sentence and the 503 for a cut-off claim now also say what to do with a row left executing:
-  restart this engine, whose start-up reconcile moves it to interrupted with no attestation, then
-  resolve it with what the audit log shows, and do not interrupt it by hand while this engine runs.
-  (`BACKLOG #5903`)
+  restart the engine, whose start-up reconcile moves it to interrupted on a single node or a
+  cluster node whose node_id is pinned; an unpinned cluster node leaves it for an operator to
+  interrupt once its old owner reads as stopped. The cut-off claim's answer says to resolve it as
+  effects not applied, since its operation never ran. The approval states table in
+  `docs/SECURITY.md` names the new case. (`BACKLOG #5903`)

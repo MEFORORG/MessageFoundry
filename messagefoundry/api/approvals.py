@@ -515,12 +515,16 @@ def _caller_cancelling() -> bool:
     return caller is not None and caller.cancelling() > 0
 
 
-#: How an operator recovers a release row left 'executing' by a cut write (BACKLOG #5903). Every
-#: answer that names a stranded row ends with it.
+#: How an operator recovers a release row left 'executing' by a cut write (BACKLOG #5903). At least
+#: the gate's interrupted answers that name a stranded row use it. The restart recovers it only
+#: where the claim owner survives a restart; an unpinned cluster node takes a new one, and
+#: :meth:`ApprovalGate.reconcile_after_restart` leaves another owner's row alone.
 _STRANDED_RECOVERY = (
-    "restart this engine, whose start-up reconcile moves it to interrupted with no attestation, "
-    "then resolve it with what the audit log shows. Do not interrupt it by hand while this engine "
-    "runs"
+    "restart this engine. On a single node, or a cluster node whose node_id is pinned, its start-up "
+    "reconcile moves it to interrupted with no attestation. An unpinned cluster node comes back "
+    "under a new claim owner and leaves the row alone: GET /approvals/executing lists it with its "
+    "owner, and it can be interrupted by hand once that owner reads as stopped. Do not interrupt "
+    "it by hand while the engine that claimed it runs"
 )
 
 
@@ -585,13 +589,15 @@ class OperationInterrupted(Exception):
                 " It ran as an approval's release, and the release's operation had finished, "
                 "successfully or not, before this record write was cut. Read the audit log for "
                 "what it did before approving it or requesting it again. If the approval still "
-                f"reads executing, it is stranded: {_STRANDED_RECOVERY}."
+                f"reads executing, it is stranded: {_STRANDED_RECOVERY}. Then resolve it with "
+                "what the audit log shows."
             )
         elif self.released:
             detail += (
                 " It ran as an approval's release: read that approval's state before approving it "
                 "or requesting the operation again, and resolve it if it reads interrupted. If it "
-                f"still reads executing, it is stranded: {_STRANDED_RECOVERY}."
+                f"still reads executing, it is stranded: {_STRANDED_RECOVERY}. Then resolve it "
+                "with what the audit log shows."
             )
         return detail
 
@@ -1869,7 +1875,9 @@ class ApprovalGate:
                 503,
                 "the claim of this release was interrupted before it answered. The operation did "
                 "not run. If the request still reads pending, approve it again. If it reads "
-                f"executing, it is stranded with nothing run: {_STRANDED_RECOVERY}",
+                f"executing, it is stranded with nothing run: {_STRANDED_RECOVERY}. Then resolve "
+                "it as effects not applied: its audit trail reads like a release that started, "
+                "but the operation never ran.",
             ) from exc
         except Exception as exc:  # noqa: BLE001 - every store backend raises its own type
             # Mapped here rather than inside the claim's future: a cancelled claim's settle logs
@@ -1892,8 +1900,9 @@ class ApprovalGate:
         handed_off = False
         # Every OperationInterrupted that leaves the release from here on is marked, so its answer
         # carries the release sentence (BACKLOG #5903). Its label names the approval id when one of
-        # this gate's shielded writes raised it. One the executor raised carries the label of the
-        # operation it awaited, such as "released config reload", and no approval id. ``released``
+        # this gate's shielded writes raised it, or when the gate turned the executor's own bare
+        # cancel into one ("the release of approval ..."). One the executor raised carries the label
+        # of the operation it awaited, such as "released config reload", and no approval id. ``released``
         # while the executor may not have finished,
         # ``record_cut`` once it has returned or raised and only a record write was cut.
         executor_finished = False

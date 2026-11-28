@@ -227,10 +227,11 @@ async def test_a_record_write_cut_off_after_the_executor_finished_says_the_relea
         "cut" in detail
     )
     assert (
-        "If the approval still reads executing, it is stranded: restart this engine, whose "
-        "start-up reconcile moves it to interrupted with no attestation" in detail
+        "If the approval still reads executing, it is stranded: restart this engine. On a single "
+        "node, or a cluster node whose node_id is pinned, its start-up reconcile moves it to "
+        "interrupted with no attestation." in detail
     )
-    assert "Do not interrupt it by hand while this engine runs." in detail
+    assert "Do not interrupt it by hand while the engine that claimed it runs." in detail
     # Not the interrupt route: for this engine's own claim it needs an owner-stopped attestation.
     assert "/approvals/{id}/interrupt" not in detail
     assert "resolve it if it reads interrupted" not in detail
@@ -350,6 +351,11 @@ async def test_an_executor_cancelled_under_an_approve_that_is_not_is_an_interrup
             await asyncio.wait_for(approve, _WAIT_S)
         assert not approve.cancelled()
         assert await _status(store, approval_id) == "interrupted"
+        # Recorded as interrupted, never compensated as failed, and no longer tracked.
+        actions = [r["action"] for r in await store.list_audit(limit=50)]
+        assert actions.count("approval.interrupted") == 1
+        assert "approval.failed" not in actions
+        assert gate._releasing.get(approval_id, 0) == 0
     finally:
         await store.close()
     assert isinstance(info.value.__cause__, asyncio.CancelledError)
@@ -426,10 +432,13 @@ async def test_a_cut_interrupted_record_tells_the_operator_how_to_recover_a_stra
     detail = info.value.operator_detail
     assert "resolve it if it reads interrupted" in detail
     assert (
-        "If it still reads executing, it is stranded: restart this engine, whose start-up "
-        "reconcile moves it to interrupted with no attestation" in detail
+        "If it still reads executing, it is stranded: restart this engine. On a single node, or a "
+        "cluster node whose node_id is pinned, its start-up reconcile moves it to interrupted with "
+        "no attestation." in detail
     )
-    assert "Do not interrupt it by hand while this engine runs." in detail
+    # Review round-0623723f2b: an unpinned cluster node never reclaims the row, so it is told so.
+    assert "An unpinned cluster node comes back under a new claim owner" in detail
+    assert "Do not interrupt it by hand while the engine that claimed it runs." in detail
 
 
 async def test_a_cut_claim_names_the_recovery_step_for_a_stranded_row(
@@ -458,7 +467,10 @@ async def test_a_cut_claim_names_the_recovery_step_for_a_stranded_row(
         await store.close()
     assert info.value.status == 503
     assert (
-        "If it reads executing, it is stranded with nothing run: restart this engine, whose "
-        "start-up reconcile moves it to interrupted with no attestation" in info.value.detail
+        "If it reads executing, it is stranded with nothing run: restart this engine. On a single "
+        "node, or a cluster node whose node_id is pinned, its start-up reconcile moves it to "
+        "interrupted with no attestation." in info.value.detail
     )
-    assert "Do not interrupt it by hand while this engine runs" in info.value.detail
+    assert "Do not interrupt it by hand while the engine that claimed it runs." in info.value.detail
+    # Review round-0623723f2b: nothing ran, and the answer says how to resolve it.
+    assert "Then resolve it as effects not applied" in info.value.detail
