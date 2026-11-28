@@ -1239,10 +1239,8 @@ def test_rename_cut_off_by_an_error_logs_it_as_one_not_as_an_interrupt(
     ):
         codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
     assert sorted(os.listdir(cs_dir)) == ["meals.csv", "meals.policy.toml"]
-    assert (
-        "code set rename failed (RuntimeError): mod_a.py no longer read as before the rename and "
-        "may name 'meals'"
-    ) in caplog.text
+    assert "code set rename failed (RuntimeError), so the code set stays as" in caplog.text
+    assert "rewritten to name 'meals': mod_a.py;" in caplog.text
     assert "interrupted" not in caplog.text
     assert str(tmp_path) not in caplog.text
 
@@ -2051,5 +2049,38 @@ def test_rename_interrupted_after_another_editor_changed_a_reference_does_not_sa
     assert 'code_set("diets")' in mod_a.read_text(encoding="utf-8"), "control: nothing rewrote it"
     assert sorted(os.listdir(cs_dir)) == ["meals.csv", "meals.policy.toml"]
     assert "left naming" not in caplog.text
-    assert "mod_a.py no longer read as before the rename and may name 'meals'" in caplog.text
+    assert "rewritten to name 'meals': none;" in caplog.text
+    assert "changed otherwise or unreadable, and may name 'meals': mod_a.py;" in caplog.text
+    assert "these still name 'diets': mod_b.py" in caplog.text
     assert str(tmp_path) not in caplog.text
+
+
+def test_rename_whose_failed_write_restored_everything_names_it_as_the_other_branches_do(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 4: through the real write, the second reference's write is refused and the first is
+    restored. The move-back error names the reference whose write failed, config-relative, and
+    the OS error under the refusal, as the unrestored branches do."""
+    from messagefoundry.config import atomic_edit
+
+    cs_dir = _with_referrers(tmp_path)
+    real_replace = atomic_edit.replace_validated
+    writes: list[str] = []
+
+    def second_write_fails(path: Path, data: bytes, *args: object, **kw: object) -> None:
+        writes.append(path.name)
+        if len(writes) == 2:
+            raise PermissionError(13, "denied")
+        real_replace(path, data, *args, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(atomic_edit, "replace_validated", second_write_fails)
+    with pytest.raises(WiringError) as err:
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    monkeypatch.undo()
+    message = str(err.value)
+    assert f"writing the reference {writes[1]} failed (PermissionError), so the references" in (
+        message
+    )
+    assert message.endswith("moved back to codesets/diets.csv and codesets/diets.policy.toml")
+    assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml"]
+    assert str(tmp_path) not in message

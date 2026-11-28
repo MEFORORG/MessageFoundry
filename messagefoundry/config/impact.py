@@ -570,40 +570,48 @@ def write_rename(prepared: PreparedRename) -> list[LiteralEdit]:
         # Each file is listed before its write, so an interrupt landing after a write returned,
         # such as at the loop's next turn, restores it too; _restore leaves alone a file that still
         # holds the bytes read (BACKLOG #5776).
-        written: list[tuple[str, bytes]] = []
+        written: list[tuple[str, bytes, bytes]] = []
         try:
             for file, raw, new_bytes in prepared.files:
-                written.append((file, raw))
+                written.append((file, raw, new_bytes))
                 _replace(file, new_bytes)
         except (OSError, WiringError) as exc:
-            unrestored = _restore(written)
+            left = _restore(written)
             raise RenameWriteError(
                 f"cannot apply the rename of {plan.target_kind} {plan.old!r}: writing {file} "
                 f"failed ({type(exc).__name__}), so the files already written were "
-                f"restored{_unrestored_text(prepared, unrestored)}",
-                unrestored,
+                f"restored{_unrestored_text(left)}",
+                [f for f, _held_new in left],
                 file,
             ) from exc
         except BaseException:
             # An interrupt (Ctrl-C, SystemExit) inside a write or between two files must not leave
-            # the rename half applied: the files written go back before it propagates.
-            _restore(written)
+            # the rename half applied: the files written go back before it propagates, and any that
+            # could not be is logged, since an interrupt carries no report of its own.
+            left = _restore(written)
+            if left:
+                _log.error(
+                    "rename of %s %r interrupted, and these were not restored%s",
+                    plan.target_kind,
+                    plan.old,
+                    _unrestored_text(left, names=True),
+                )
             raise
     return list(prepared.applied)
 
 
-def _unrestored_text(prepared: PreparedRename, unrestored: list[str]) -> str:
-    """What a failed write's message says of the files it could not restore, each by what it was
-    read back as: the new bytes, or not read as either (BACKLOG #5776)."""
-    if not unrestored:
-        return ""
-    new_of = {file: new for file, _raw, new in prepared.files}
-    held_new: list[str] = []
-    other: list[str] = []
-    for file in unrestored:
-        (held_new if _still_reads(file, new_of[file]) else other).append(file)
-    return (f"; these still hold the new name: {', '.join(held_new)}" if held_new else "") + (
-        f"; these could not be read back as either version: {', '.join(other)}" if other else ""
+def _unrestored_text(left: list[tuple[str, bool]], *, names: bool = False) -> str:
+    """What a failed write says of the files :func:`_restore` left, each by what it was read back
+    as: the new bytes, or neither version (BACKLOG #5776). With ``names``, bare file names, for a
+    log line."""
+
+    def joined(files: list[str]) -> str:
+        return ", ".join(Path(f).name if names else f for f in files)
+
+    held_new = [file for file, is_new in left if is_new]
+    other = [file for file, is_new in left if not is_new]
+    return (f"; these still hold the new name: {joined(held_new)}" if held_new else "") + (
+        f"; these could not be read back as either version: {joined(other)}" if other else ""
     )
 
 
@@ -613,6 +621,13 @@ def rewritten_files(prepared: PreparedRename) -> list[str]:
     point, reads here which references are left rewritten rather than trusting the write's own
     bookkeeping, which an interrupt can cut short. A file that cannot be read counts as rewritten."""
     return [file for file, raw, _new in prepared.files if not _still_reads(file, raw)]
+
+
+def renamed_files(prepared: PreparedRename) -> list[str]:
+    """The files of ``prepared`` that hold exactly the bytes the rename writes, read from disk now.
+    A report uses it to tell a file the rename wrote from one another editor changed; which files
+    count as left rewritten is :func:`rewritten_files`'s rule alone."""
+    return [file for file, _raw, new in prepared.files if _still_reads(file, new)]
 
 
 def _still_reads(file: str, raw: bytes) -> bool:
@@ -664,28 +679,39 @@ def _accept_candidate(_candidate: Path) -> None:
     """:func:`_replace`'s validation: :func:`prepare_rename` has already checked the bytes."""
 
 
-def _restore(files: list[tuple[str, bytes]]) -> list[str]:
-    """Write each file's original bytes back where they changed, returning the files that do not
-    read back as them. A file whose write failed before it changed anything is left alone. A
-    restore that raises is read again rather than taken at its word, since a replace can fail after
-    its rename landed, as in the directory sync or the permission rewrite (BACKLOG #5776)."""
-    failed: list[str] = []
-    for file, raw in files:
+def _restore(files: list[tuple[str, bytes, bytes]]) -> list[tuple[str, bool]]:
+    """Write each file's original bytes back where they changed, returning each file that does not
+    read back as them, with whether it was read back as its new bytes. A file whose write failed
+    before it changed anything is left alone. A restore that raises is read once more rather than
+    taken at its word, so the report says what the file holds (BACKLOG #5776). Log lines name
+    files by bare name only."""
+    left: list[tuple[str, bool]] = []
+    for file, raw, new in files:
         if _still_reads(file, raw):
             continue
         try:
             _replace(file, raw)
         except (OSError, WiringError) as exc:
-            if _still_reads(file, raw):
+            held = _read_or_none(file)
+            if held == raw:
                 _log.warning(
-                    "rename restored %s, then a later step of its write failed: %s",
-                    file,
+                    "rename restored %s, though its write raised %s",
+                    Path(file).name,
                     type(exc).__name__,
                 )
                 continue
-            _log.warning("rename could not restore %s: %s", file, type(exc).__name__)
-            failed.append(file)
-    return failed
+            _log.warning("rename could not restore %s: %s", Path(file).name, type(exc).__name__)
+            left.append((file, held == new))
+    return left
+
+
+def _read_or_none(file: str) -> bytes | None:
+    """``file``'s bytes, or ``None`` when it cannot be read."""
+    try:
+        return Path(file).read_bytes()
+    except OSError as exc:
+        _log.debug("rename could not re-read %s: %s", Path(file).name, type(exc).__name__)
+        return None
 
 
 def delete_impact(index: ReferenceIndex, target_kind: str, name: str) -> list[Reference]:

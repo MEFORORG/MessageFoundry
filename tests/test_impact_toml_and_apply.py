@@ -853,7 +853,7 @@ def _failing_writes(
             raise PermissionError("held open")
         real_replace(path, data, *args, **kwargs)
         if len(writes) == land_then_raise:
-            raise OSError("directory sync failed after the rename")
+            raise OSError("raised after the rename landed")
 
     def read(self: Path) -> bytes:
         if self.name in blind:
@@ -869,8 +869,8 @@ def test_a_restore_that_raises_after_its_rename_landed_is_not_reported_unrestore
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Step 7: the second write fails, and the restore of the first raises only after its rename
-    put the old bytes back, as a failed directory sync would. The file is read again, so it is not
-    reported as still holding the new name."""
+    put the old bytes back. The file is read again rather than taken at the error's word, so it is
+    not reported as still holding the new name."""
     config_dir, prepared, before = _prepared_split(tmp_path)
     writes = _failing_writes(monkeypatch, {2: "fail"}, land_then_raise=3)
     with pytest.raises(impact.RenameWriteError) as caught:
@@ -963,6 +963,36 @@ def test_an_interrupt_after_a_write_returned_and_before_the_next_restores_it(
     with pytest.raises(KeyboardInterrupt):
         impact.write_rename(cut)
     assert {name: (config_dir / name).read_bytes() for name in SPLIT} == before
+
+
+def test_an_interrupt_whose_restore_fails_logs_the_files_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An interrupt carries no report, so a restore that fails on that path is logged at ERROR
+    with the file left holding the new name, by bare name."""
+    _config_dir, prepared, _before = _prepared_split(tmp_path)
+    real_replace = atomic_edit.replace_validated
+    writes: list[str] = []
+
+    def second_interrupted_and_first_restore_fails(
+        path: Path, data: bytes, *args: Any, **kwargs: Any
+    ) -> None:
+        writes.append(path.name)
+        if len(writes) == 2:
+            raise KeyboardInterrupt
+        if len(writes) == 3:
+            raise PermissionError("held open")
+        real_replace(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(
+        atomic_edit, "replace_validated", second_interrupted_and_first_restore_fails
+    )
+    with caplog.at_level("ERROR", logger=impact.__name__), pytest.raises(KeyboardInterrupt):
+        impact.write_rename(prepared)
+    monkeypatch.undo()
+    first = Path(prepared.files[0][0]).name
+    assert f"not restored; these still hold the new name: {first}" in caplog.text
+    assert str(tmp_path) not in caplog.text
 
 
 def test_a_rename_write_error_keeps_its_failed_file_through_pickling() -> None:

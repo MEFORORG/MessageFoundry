@@ -321,9 +321,10 @@ def rename_code_set(
                 ) from exc
             raise WiringError(f"{cause}. The code set was moved back to {home}") from exc
         except BaseException as cut:
-            # An interrupt (Ctrl-C, SystemExit) or an unexpected error. write_rename restores only
-            # what was cut off inside a write, so an interrupt after a write returned, or while
-            # its locks were released, can leave references naming the new table.
+            # An interrupt (Ctrl-C, SystemExit) or an unexpected error. write_rename restores what
+            # an interrupt inside or between its writes cut off, so one after the last write
+            # returned, or while its locks were released, can leave references naming the new
+            # table, as can a restore that failed.
             undo.settle(cut, maybe_left=None)
             raise
         if rewritten:
@@ -724,19 +725,22 @@ class _RenameUndo:
         from messagefoundry.config import impact
 
         old, new = self._old, self._new
+        head = (
+            f"cannot rename code set {old!r} to {new!r}: {self._failed_write(exc)} "
+            f"({_cause_name(exc)})"
+        )
         if not exc.unrestored:
-            # Every file was restored, so the write's own text is true; its paths go relative.
-            # A path the write's text names under the config dir that is no referencing file, such
+            if exc.failed is not None:
+                # A write failed and every file was restored: named as the other branches name it.
+                return None, f"{head}, so the references already written were restored"
+            # Nothing was written, so the write's own text is true; its paths go relative. A
+            # path the write's text names under the config dir that is no referencing file, such
             # as an edit lock's, goes relative by the config dir's own prefix.
             return None, self._relative(str(exc))
         # A file the write could not restore, read again: one that holds the bytes the plan read
         # names the old table after all, and one that cannot be read counts as left.
         unrestored = set(exc.unrestored)
         still_new = [f for f in impact.rewritten_files(self._prepared) if f in unrestored]
-        head = (
-            f"cannot rename code set {old!r} to {new!r}: {self._failed_write(exc)} "
-            f"({_cause_name(exc)})"
-        )
         if still_new:
             # A reference that may be left naming the new table would lose it to a move back, so
             # the code set stays. The error is named by its type only.
@@ -797,19 +801,27 @@ class _RenameUndo:
                 )
                 return
         if rewritten_left:
-            # A file another editor changed since the plan counts as left too, and it names
-            # whatever that edit wrote, so the log says it may name the new table, never that it
-            # does (BACKLOG #5776).
-            left, others = _reference_split(self._config_dir, self._prepared, rewritten_left)
+            # A file another editor changed since the plan counts as left too, though nothing in
+            # the rename wrote it: the log names the files the rename wrote apart from those, which
+            # may name either table (BACKLOG #5776).
+            written = set(impact.renamed_files(self._prepared))
+            names_new = [f for f in rewritten_left if f in written]
+            changed = [f for f in rewritten_left if f not in written]
+
+            def rel(files: list[str]) -> str:
+                return ", ".join(_config_rel(self._config_dir, f) for f in files) or "none"
+
             _log.error(
-                "code set rename %s: %s no longer read as before the rename and may name %r, so "
-                "the code set stays as %s; these still name %r: %s",
+                "code set rename %s, so the code set stays as %s; rewritten to name %r: %s; "
+                "changed otherwise or unreadable, and may name %r: %s; these still name %r: %s",
                 _stopped(cut),
-                left,
-                self._new,
                 _pair(self._dest, self._had_sidecar),
+                self._new,
+                rel(names_new),
+                self._new,
+                rel(changed),
                 self._old,
-                others,
+                _reference_split(self._config_dir, self._prepared, rewritten_left)[1],
             )
             return
         try:
