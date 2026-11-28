@@ -41,6 +41,8 @@ __all__ = ["X12Message"]
 _X12_PATH = re.compile(r"^(?P<seg>[A-Z][A-Z0-9]{1,2})-(?P<elem>\d+)(?:\.(?P<comp>\d+))?$")
 # Segment ids whose addition/removal would corrupt the interchange envelope.
 _ENVELOPE_SEGMENTS = {"ISA", "IEA"}
+# Interchange-level control segments, which a default add puts before the first functional group.
+_INTERCHANGE_LEVEL_SEGMENTS = {"TA1", "ISB"}
 
 # The ISA is fixed-width: X12Peek, the frame reader and every partner read it at fixed BYTE offsets,
 # so a write there has to keep each element at its width, in ASCII (vault BACKLOG #2785). ISA-11 (the
@@ -222,8 +224,28 @@ class X12Message:
     def add_segment(self, line: str, *, index: int | None = None) -> None:
         """Add a whole segment from a raw ``line`` like ``"REF*EI*123456789"`` (split on the
         interchange's own element separator). It must be a single segment (no terminator/CR/LF) with a
-        valid 2–3 char id, and may not be an envelope segment (``ISA``/``IEA``). Appended by default;
-        pass a 1-based ``index`` to insert earlier. Raises ``ValueError`` on a malformed line/index."""
+        valid 2–3 char id, and may not be an envelope segment (``ISA``/``IEA``).
+
+        By default it goes where its kind belongs, as below. Where the search below finds nothing,
+        it goes just before the ``IEA``, or last where there is no ``IEA``:
+
+        * a data segment, at the end of the interchange's **last** transaction set only: just
+          before the first ``SE``, ``GE`` or ``GS`` after the last ``ST``. A loop of default adds
+          therefore puts every segment in that one set; pass ``index`` to reach another set. With
+          no ``ST`` (a ``TA1`` interchange, say), just before the ``IEA``;
+        * an ``ST`` or ``SE``, just before the ``GE`` of the last group (after the last ``GS``);
+        * a ``GS`` or ``GE``, just before the ``IEA``;
+        * a ``TA1`` or ``ISB``, just before the first ``GS``.
+
+        Pass a 1-based ``index`` to insert it after that many segments (``1`` = just after the
+        ISA). An ``index`` that would place it after the ``IEA`` is refused (BACKLOG #5809): the
+        transport's frame reader would discard a segment there as noise,
+        :func:`~messagefoundry.parsing.x12.interchange.split` would return it as an element of its
+        own, and a parse of the interchange would leave it out. Before the ``IEA``, ``index`` is
+        not checked against the envelopes, so a position outside every ``ST``/``SE`` is accepted.
+        No count is updated: ``SE-01``, ``GE-01`` and ``IEA-01`` keep their values, so set them,
+        or the interchange fails its trailer check. Raises ``ValueError`` on a malformed
+        line/index."""
         for ch in self._delims.segment + "\r\n":
             if ch in line:
                 raise ValueError("add_segment takes one segment line (no terminator/CR/LF)")
@@ -233,12 +255,14 @@ class X12Message:
             raise ValueError(f"segment must begin with a 2-3 char id, got {seg_id!r}")
         if seg_id in _ENVELOPE_SEGMENTS:
             raise ValueError(f"refusing to add an envelope segment {seg_id!r}")
+        segments = self._segments
+        # The first IEA closes the interchange: a segment after it is outside the frame.
+        last = next((i for i, seg in enumerate(segments) if seg[0] == "IEA"), len(segments))
         if index is None:
-            self._segments.append(fields)
-            return
-        if index < 1 or index > len(self._segments):
-            raise ValueError(f"index {index} out of range (1..{len(self._segments)})")
-        self._segments.insert(index, fields)
+            index = _default_index(segments, seg_id, last)
+        elif index < 1 or index > last:
+            raise ValueError(f"index {index} out of range (1..{last})")
+        segments.insert(index, fields)
 
     def delete_segments(self, segment_id: str) -> int:
         """Remove every segment with ``segment_id`` and return how many were removed. Refuses to delete
@@ -346,3 +370,24 @@ class X12Message:
                 f"X12 value may not contain delimiter character(s) {present!r}; "
                 "it would inject new structure"
             )
+
+
+def _default_index(segments: list[list[str]], seg_id: str, last: int) -> int:
+    """Where :meth:`X12Message.add_segment` puts a ``seg_id`` segment given no index, ``last`` being
+    the position of the interchange's ``IEA`` (or the end). See that method's docstring."""
+
+    def first(ids: tuple[str, ...], lo: int) -> int:
+        return next((i for i in range(lo, last) if segments[i][0] in ids), last)
+
+    def final(seg: str) -> int | None:
+        return next((i for i in range(last - 1, 0, -1) if segments[i][0] == seg), None)
+
+    if seg_id in ("GS", "GE"):
+        return last
+    if seg_id in _INTERCHANGE_LEVEL_SEGMENTS:
+        return first(("GS",), 1)
+    if seg_id in ("ST", "SE"):
+        gs = final("GS")
+        return last if gs is None else first(("GE",), gs + 1)
+    st = final("ST")
+    return last if st is None else first(("SE", "GE", "GS"), st + 1)

@@ -1807,12 +1807,142 @@ def test_message_add_segment_at_boundaries() -> None:
     inserted.add_segment("REF*EI*1", index=1)  # right after ISA
     assert inserted.segment_ids()[1] == "REF"
     appended = X12Message.parse(base)
-    appended.add_segment("REF*EI*2")  # default → appended last
-    assert appended.segment_ids()[-1] == "REF"
+    appended.add_segment("REF*EI*2")  # default -> inside the last ST/SE (BACKLOG #5809)
+    assert appended.segment_ids() == ["ISA", "GS", "ST", "REF", "SE", "GE", "IEA"]
     count = len(X12Message.parse(base).segment_ids())
-    for bad_index in (0, -1, count + 1):
+    last = X12Message.parse(base)
+    last.add_segment("REF*EI*3", index=count - 1)  # the highest index: just before the IEA
+    assert last.segment_ids()[-2:] == ["REF", "IEA"]
+    # count would put the segment after the IEA, outside the interchange's frame.
+    for bad_index in (0, -1, count, count + 1):
         with pytest.raises(ValueError):
             X12Message.parse(base).add_segment("REF*EI*9", index=bad_index)
+
+
+@pytest.mark.parametrize(
+    ("body", "ids"),
+    [
+        pytest.param(
+            "GS*HS*A*B*20240101*1200*1*X*005010X279A1~ST*270*0001~SE*2*0001~"
+            "ST*270*0002~SE*2*0002~GE*2*1~",
+            ["GS", "ST", "SE", "ST", "REF", "SE", "GE"],
+            id="two-sets-last-one",
+        ),
+        pytest.param(
+            "GS*HS*A*B*20240101*1200*1*X*005010X279A1~ST*270*0001~SE*2*0001~GE*1*1~"
+            "GS*HS*A*B*20240101*1200*2*X*005010X279A1~ST*270*0002~",
+            ["GS", "ST", "SE", "GE", "GS", "ST", "REF"],
+            id="open-last-set",
+        ),
+        pytest.param("TA1*000000001*240101*1200*A*000~", ["TA1", "REF"], id="no-st"),
+        pytest.param("", ["REF"], id="no-envelope"),
+    ],
+)
+def test_message_add_segment_default_ends_the_last_transaction_set(
+    body: str, ids: list[str]
+) -> None:
+    msg = X12Message.parse(isa() + body + "IEA*1*000000001~")
+    msg.add_segment("REF*EI*1")
+    assert msg.segment_ids() == ["ISA", *ids, "IEA"]
+
+
+def test_message_add_segment_default_puts_an_envelope_line_before_the_iea() -> None:
+    # A GS/ST/SE/GE line is not data, so it is not nested in the last set: a group built by default
+    # adds comes out in order.
+    msg = X12Message.parse(interchange())
+    for line in ("GS*HS*A*B*20240101*1200*2*X*005010X279A1", "ST*270*0002"):
+        msg.add_segment(line)
+    msg.add_segment("BHT*0022*13")
+    for line in ("SE*3*0002", "GE*1*2"):
+        msg.add_segment(line)
+    assert msg.segment_ids()[-7:] == ["GE", "GS", "ST", "BHT", "SE", "GE", "IEA"]
+    assert check_integrity(msg.encode()) == ["IEA01 '1' != actual GS count 2"]
+
+
+def test_message_added_segment_survives_framing_and_reparse() -> None:
+    # BACKLOG #5809: the default add put the segment after the IEA. The frame reader discarded it as
+    # noise, split returned it as an element of its own, and a re-parse left it out, with no error.
+    msg = X12Message.parse(interchange())
+    msg.add_segment("REF*EI*123456789")
+    encoded = msg.encode()
+    assert split(encoded) == [encoded]
+    for chunk in (4096, 7):
+        assert _frames_of(encoded.encode(), chunk) == [encoded.encode()]
+    ids = X12Message.parse(encoded).segment_ids()
+    assert ids.index("ST") < ids.index("REF") < ids.index("SE")
+    # Only the set's own count is now stale: add_segment updates no count.
+    assert [p for p in check_integrity(encoded) if not p.startswith("SE01")] == []
+
+
+_GS = "GS*HS*A*B*20240101*1200*1*X*005010X279A1~"
+
+
+@pytest.mark.parametrize(
+    ("body", "line", "ids"),
+    [
+        # An ST joins the last group, before its GE, rather than landing outside every GS.
+        pytest.param(
+            _GS + "ST*270*0001~SE*2*0001~GE*1*1~",
+            "ST*270*0002",
+            ["GS", "ST", "SE", "ST", "GE"],
+            id="st-into-the-last-group",
+        ),
+        # An SE re-added after a delete closes the open set, before the GE.
+        pytest.param(
+            _GS + "ST*270*0001~BHT*0022*13~GE*1*1~",
+            "SE*3*0001",
+            ["GS", "ST", "BHT", "SE", "GE"],
+            id="se-before-the-ge",
+        ),
+        pytest.param(
+            _GS + "ST*270*0001~SE*2*0001~", "GE*1*1", ["GS", "ST", "SE", "GE"], id="ge-before-iea"
+        ),
+        # An open set followed by a new group: the data segment ends that set, not the next group.
+        pytest.param(
+            _GS + "ST*270*0001~BHT*0022*13~" + _GS + "GE*0*1~",
+            "REF*EI*1",
+            ["GS", "ST", "BHT", "REF", "GS", "GE"],
+            id="data-stops-at-a-gs",
+        ),
+        # Interchange-level lines go before the first group, never inside a set.
+        pytest.param(
+            _GS + "ST*270*0001~SE*2*0001~GE*1*1~",
+            "TA1*000000001*240101*1200*A*000",
+            ["TA1", "GS", "ST", "SE", "GE"],
+            id="ta1-before-the-first-gs",
+        ),
+        pytest.param(
+            _GS + "ST*270*0001~SE*2*0001~GE*1*1~",
+            "ISB*11*0000000001",
+            ["ISB", "GS", "ST", "SE", "GE"],
+            id="isb-before-the-first-gs",
+        ),
+    ],
+)
+def test_message_add_segment_default_places_each_kind_of_line(
+    body: str, line: str, ids: list[str]
+) -> None:
+    msg = X12Message.parse(isa() + body + "IEA*1*000000001~")
+    msg.add_segment(line)
+    assert msg.segment_ids() == ["ISA", *ids, "IEA"]
+
+
+def test_message_add_segment_default_only_reaches_the_last_set() -> None:
+    # Pinned as documented: a loop of default adds puts every segment in the last set.
+    msg = X12Message.parse(
+        isa() + _GS + "ST*270*0001~SE*2*0001~ST*270*0002~SE*2*0002~GE*2*1~IEA*1*000000001~"
+    )
+    msg.add_segment("REF*EI*1")
+    msg.add_segment("REF*EI*2")
+    assert msg.segment_ids() == ["ISA", "GS", "ST", "SE", "ST", "REF", "REF", "SE", "GE", "IEA"]
+
+
+def test_message_add_segment_without_an_iea_takes_the_end() -> None:
+    # An interchange with no IEA has no trailer to stay in front of, so its end is a valid index.
+    msg = X12Message.parse(_without_iea(interchange()))
+    count = len(msg.segment_ids())
+    msg.add_segment("REF*EI*2", index=count)
+    assert msg.segment_ids()[-1] == "REF"
 
 
 def test_message_large_interchange_round_trip() -> None:

@@ -280,8 +280,12 @@ def _first_choice_error(element: Any, ref: _Reference) -> str | None:
     return None
 
 
-# A segment ID as HL7 v2 spells one; a Z-segment is such an ID starting with "Z".
+# A segment ID as HL7 v2 spells one; a Z-segment is such an ID starting with "Z", and so is a
+# site-defined trigger event (HL7 table 0003's Znn).
 _SEGMENT_ID = re.compile(r"[A-Z][A-Z0-9]{2}")
+_Z_CODE = re.compile(r"Z[A-Z0-9]{2}")
+# A trigger event code as HL7 table 0003 spells one, which leaves out its ``Varies`` placeholder.
+_EVENT_CODE = re.compile(r"[A-Z][A-Z0-9]{2}")
 
 
 def _segment_names(element: Any) -> Counter[str]:
@@ -327,7 +331,7 @@ def _split_lines(norm: str) -> _Lines:
         name = line.split(field_sep, 1)[0]
         # A Z-segment carries a field separator after its ID: a bare ``ZOE`` is likely a wrapped
         # name, so it is compared like any other line rather than tolerated.
-        if number > 1 and line != name and name[:1] == "Z" and _SEGMENT_ID.fullmatch(name):
+        if number > 1 and line != name and _Z_CODE.fullmatch(name):
             z_segments.append((name, number))
         else:
             segments.append((name, number))
@@ -364,19 +368,25 @@ def _exempts_defined_segments(message: Any) -> bool:
     Under the same code, MSH-9.2 is compared too (BACKLOG #5920 step 1). A message with no
     MSH-9.3 borrows nothing: hl7apy names its structure from MSH-9.1 and MSH-9.2. One with an
     MSH-9.3 is checked in this order. Where the structure is ``<MSH-9.1>_<MSH-9.2>``, MSH-9.2
-    stripped and upper-cased, it keeps the exemption. Otherwise, where hl7apy's tables have a
-    structure named ``<MSH-9.1>_<MSH-9.2>``, it gets none: ``MFN^M02^MFN_M01``, since MFN_M02 is
-    a structure, and ``QBP^Z73^QBP_Q15`` in 2.5, since QBP_Z73 is one. Otherwise it keeps the
-    exemption where MSH-9.2 starts with Z, taken as a site-defined event (``QBP^Z44^QBP_Q15``)
-    that table 0003 need not list, or is a value in the version's HL7 table 0003 as hl7apy ships
-    it, and gets none for any other value (empty, lower-case, padded or made up, such as
-    ``XY1``). Any Z-led value passes the Z test (``MFN^Zebra^MFN_M01``), and the table holds at
-    least one placeholder that is no event (``Varies`` from 2.4), which passes too. So ``PGL^PC7^PGL_PC6`` in 2.5 keeps it, one structure serving several trigger
-    events (PGL_PC6 serves PC6 to PC8, for one). So does an event in the table that the borrowed
-    structure does not serve in the standard, such as ``MFN^M14^MFN_M01``, or one of another
-    message's family, such as ``MFN^A01^MFN_M01``: hl7apy has no table of which structure serves
-    which event, and only ``<MSH-9.1>_<MSH-9.2>`` is looked up. A Z test is on the raw MSH-9.2, so
-    ``MFN^Z44 ^MFN_M01`` keeps the exemption and ``MFN^z44^MFN_M01`` does not."""
+    stripped of whitespace and upper-cased, it keeps the exemption. Otherwise, where hl7apy's
+    tables have a structure named ``<MSH-9.1>_<MSH-9.2>``, it gets none: ``MFN^M02^MFN_M01``,
+    since MFN_M02 is a structure, and ``QBP^Z73^QBP_Q15`` in 2.5, since QBP_Z73 is one.
+    Otherwise, where MSH-9.2, trailing spaces stripped and its case kept, is "Z" and two capital
+    letters or digits, it is taken as a site-defined event that table 0003 need not list
+    (``QBP^Z44^QBP_Q15``), and keeps the exemption, whether or not table 0003 lists it or a
+    structure under another code is named for it (``QBP^Z74^QBP_Q15``, RTB_Z74). Otherwise it
+    keeps the exemption only where MSH-9.2, unstripped, is an event code in the version's HL7 table 0003 as hl7apy ships it, which leaves out the table's ``Varies``
+    placeholder, of the borrowed structure's own family as :func:`_family` approximates one
+    (BACKLOG #5920 step 1), so the result follows that version's table 0003. So ``MFR^M02^MFR_M01`` keeps it, the master-file codes sharing the M
+    events, and so does ``PGL^PC7^PGL_PC6`` in 2.5, one structure serving several trigger events
+    (PGL_PC6 serves PC6 to PC8, for one). It gets none for any other value (empty, lower-case,
+    padded or made up, such as ``XY1``, ``Zebra`` or ``Varies``), or for an event of another
+    family by that test, such as ``MFN^A01^MFN_M01``, ``MFN^Q11^MFN_M01`` or
+    ``PGL^P01^PGL_PC6``. The test is a proxy: hl7apy has no table of which structure serves which
+    event, so at least an event of the same family by that test that the borrowed structure does
+    not serve in the standard keeps the exemption too, such as ``MFN^M14^MFN_M01`` or
+    ``QBP^Q01^QBP_Q15``. So ``MFN^Z44 ^MFN_M01`` and ``MFN^M01<TAB>^MFN_M01`` keep the
+    exemption, and ``MFN^z44^MFN_M01`` and ``MFN^Z44<US>^MFN_M01`` do not."""
     code = message.msh.msh_9.msh_9_1.to_er7()
     if code != message.name.split("_", 1)[0]:
         return False
@@ -393,21 +403,33 @@ def _exempts_defined_segments(message: Any) -> bool:
     structures, events = _structures_and_events(message.version)
     if own in structures:
         return False
-    # A site-defined Z event borrows a structure by design, and table 0003 need not list it.
-    return event.startswith("Z") or event in events
+    if _Z_CODE.fullmatch(event.rstrip(" ")):
+        # A site-defined Z event borrows a structure by design, and table 0003 need not list it.
+        return True
+    return event in events and _family(event) == _family(message.name.partition("_")[2])
+
+
+def _family(event: str) -> tuple[str, bool]:
+    """An event's family as this check approximates it: its letter, and whether a digit follows
+    (``PC6`` and ``P01`` differ, ``M01`` and ``M14`` do not)."""
+    return event[:1], event[1:2].isdigit()
 
 
 # Keyed by version alone, so the cache holds none of a sender's MSH-9.2 text.
 @cache
 def _structures_and_events(hl7_version: str) -> tuple[frozenset[str], frozenset[str]]:
-    """The message structures and the trigger events (HL7 table 0003) hl7apy's tables for
-    ``hl7_version`` define; no events where hl7apy ships no tables for the version."""
+    """The message structures hl7apy's tables for ``hl7_version`` define, the event codes of HL7
+    table 0003 there (its ``Varies`` placeholder left out, as no three-character code). No table
+    events where hl7apy
+    ships no tables for the version."""
     import hl7apy
 
     library = hl7apy.load_library(hl7_version)
     tables = getattr(library, "TABLES", {})
     events = tables["HL70003"][1] if "HL70003" in tables else ()
-    return frozenset(library.MESSAGES), frozenset(events)
+    structures = frozenset(library.MESSAGES)
+    codes = frozenset(event for event in events if _EVENT_CODE.fullmatch(event))
+    return structures, codes
 
 
 # Six IDs a dropped line of which is refused even in a structure with the "any HL7 segment" slot
