@@ -89,33 +89,6 @@ RED_SHAPES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
         _DIGEST,
         ("zqUserMf", "Zq7NonceVal9xLj2Kd", "Zq7CnonceVal4wPm8", "zq0d1e2a3d4b5e6e7f8a9"),
     ),
-    # Batch 20023: each printed on origin/main befef4d819f, on every surface here.
-    ("5547-padding", "password=b'zqPadVal1=='", ("zqPadVal1",)),
-    ("5547-hex-escape", "token=b'zqv1\\x8fzqv2\\\\'", ("zqv1", "zqv2")),
-    (
-        "5548-dict-repr",
-        '{\'Authorization\': \'Digest username="zqUserMf", nonce="Zq7NonceVal9xLj2Kd", '
-        'response="zq0d1e2a3d4b5e6e7f8a9"\'}',
-        ("zqUserMf", "Zq7NonceVal9xLj2Kd", "zq0d1e2a3d4b5e6e7f8a9"),
-    ),
-    (
-        "5548-unquoted-first",
-        'Authorization: Digest username=zqUserMf, nonce="Zq7NonceVal9xLj2Kd", '
-        'response="zq0d1e2a3d4b5e6e7f8a9"',
-        ("Zq7NonceVal9xLj2Kd", "zq0d1e2a3d4b5e6e7f8a9"),
-    ),
-    (
-        "5548-absolute-uri",
-        'Authorization: Digest username="zqUserMf", uri="https://h.example.invalid/zq", '
-        'nonce="Zq7NonceVal9xLj2Kd", response="zq0d1e2a3d4b5e6e7f8a9"',
-        ("zqUserMf", "Zq7NonceVal9xLj2Kd", "zq0d1e2a3d4b5e6e7f8a9"),
-    ),
-    (
-        "5548-trailing-punctuation",
-        'Authorization: Digest username="zqUserMf", nonce="Zq7NonceVal9xLj2Kd", '
-        'response="zq0d1e2a3d4b5e6e7f8a9").',
-        ("zqUserMf", "Zq7NonceVal9xLj2Kd", "zq0d1e2a3d4b5e6e7f8a9"),
-    ),
     ("5550-rsa", _key_block("RSA", "\n"), (_KEY_LINE, _KEY_LINE[::-1], _KEY_LAST[:-2])),
     ("5550-openssh", _key_block("OPENSSH", "\n"), (_KEY_LINE, _KEY_LINE[::-1], _KEY_LAST[:-2])),
     ("5550-rsa-escaped", _key_block("RSA", "\\n"), (_KEY_LINE, _KEY_LINE[::-1], _KEY_LAST[:-2])),
@@ -197,12 +170,6 @@ _TAIL_GROWTH_SHAPES: tuple[Callable[[int], str], ...] = (
     lambda length: "password=b'" + "a " * (length // 2),
     lambda length: 'Authorization: Digest username="u"' + ', a="b:c"' * (length // 10) + ";",
     lambda length: pem_marker("BEGIN", "RSA PRIVATE KEY") + "\\nab" * (length // 4) + "==x",
-    # Batch 20023: the bytes body's escapes and padding, and the Digest grammar's dict-repr start,
-    # absolute uri and end punctuation, each left without its closer.
-    lambda length: "password=b'" + "\\x4a" * (length // 4) + "=" * 8,
-    lambda length: "{'Authorization': 'Digest" + ' a="b:c",' * (length // 10) + ";",
-    lambda length: 'Authorization: Digest uri="' + "h://a" * (length // 5),
-    lambda length: 'Authorization: Digest a="b"' + ")." * (length // 2) + "x",
 )
 
 #: The bound the timing arms in the secret-domain suite use, for 8x the length.
@@ -280,6 +247,55 @@ def test_the_filter_less_json_formatter_branch_is_mask_only_against_the_phi_pass
     assert record.exc_info is not None and record.exc_info[0] is not None
     base = redact_untrusted(formatter.formatException(record.exc_info))
     assert scrub_mod._mask_only(base, shipped), (base[-60:], shipped[-60:])
+
+
+#: Residual shapes of BACKLOG #5547 and #5548 that ``secretscrub``'s RESIDUALS comment names, with
+#: the value atoms each still prints. Batch 20023 built a widened bytes body and Digest grammar for
+#: them and reverted it after code review: each surface keeps the reading without the tails for the
+#: WHOLE line when one tail is not mask-only, so a widened tail that failed the comparison on a line
+#: holding another tail printed that other tail's value, which origin/main masked. These shapes wait
+#: on a comparison that falls back per tail.
+KNOWN_RESIDUALS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("5547-padding", "password=b'zqPadVal1=='", ("zqPadVal1",)),
+    ("5547-hex-escape", "token=b'zqv1\\x8fzqv2'", ("zqv1", "zqv2")),
+    ("5547-colon", "password=b'zqv1:zqv2'", ("zqv1", "zqv2")),
+    (
+        "5548-dict-repr",
+        "{'Authorization': 'Digest username=\"zqUserMf\", response=\"zq0d1e2a3d4b5e6e7f8a9\"'}",
+        ("zqUserMf", "zq0d1e2a3d4b5e6e7f8a9"),
+    ),
+    (
+        "5548-unquoted-first",
+        'Authorization: Digest username=zqUserMf, response="zq0d1e2a3d4b5e6e7f8a9"',
+        ("zq0d1e2a3d4b5e6e7f8a9",),
+    ),
+    (
+        "5548-absolute-uri",
+        'Authorization: Digest username="zqUserMf", uri="https://h.example.invalid/zq", '
+        'response="zq0d1e2a3d4b5e6e7f8a9"',
+        ("zqUserMf", "zq0d1e2a3d4b5e6e7f8a9"),
+    ),
+    (
+        "5548-trailing-punctuation",
+        'Authorization: Digest username="zqUserMf", response="zq0d1e2a3d4b5e6e7f8a9".',
+        ("zqUserMf", "zq0d1e2a3d4b5e6e7f8a9"),
+    ),
+)
+
+
+@pytest.mark.parametrize("surface", SURFACES, ids=[name for name, _ in SURFACES])
+@pytest.mark.parametrize(
+    ("line", "atoms"), [s[1:] for s in KNOWN_RESIDUALS], ids=[s[0] for s in KNOWN_RESIDUALS]
+)
+def test_a_known_residual_shape_still_prints(
+    line: str, atoms: tuple[str, ...], surface: tuple[str, Callable[[str], str]]
+) -> None:
+    """A pin, so a fix shows up here as a red: then move the shape to :data:`RED_SHAPES` and take it
+    out of the RESIDUALS comment. A red here means the reading changed, not that a leak opened."""
+    name, apply = surface
+    assert all(atom in line for atom in atoms), (line, atoms)
+    out = apply(line)
+    assert all(atom in out for atom in atoms), f"{name} no longer prints {atoms}: {out!r}"
 
 
 def test_the_query_filter_registers_its_tails_for_the_strip_check() -> None:
