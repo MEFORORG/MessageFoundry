@@ -153,19 +153,20 @@ def _is_module_rel(rel: str) -> bool:
     return "/" not in rel and _covered_name(".", rel)
 
 
-#: The characters Windows refuses in a file name, beside the separators: a colon names a drive or
-#: a file's alternate data stream (``x.txt:y.py``), and no NTFS name holds the rest, control
-#: characters included. A reserved device name such as ``NUL.py`` is not refused, since Windows 11
-#: lists a file so named.
+#: At least the characters Win32 refuses in a file name, beside the separators: a colon names a
+#: drive or a file's alternate data stream (``x.txt:y.py``), and Win32 refuses the rest, control
+#: characters included. A listing can still return one, from a name made outside Win32 (the NTFS
+#: POSIX namespace), and :func:`read_config_snapshot` records it as unreadable. A reserved device
+#: name such as ``NUL.py`` is not refused, since Windows 11 lists a file so named.
 _WINDOWS_REFUSED_CHARS: frozenset[str] = frozenset(':*?"<>|' + "".join(map(chr, range(1, 32))))
 
 
 def _plain_name(part: str) -> bool:
     """Whether ``part`` names one entry of a folder on this platform, and nothing else: joined to
     a directory it stays in that directory, and its ``name`` is itself. On Windows that refuses a
-    backslash, a drive (``C:x.py``) and at least the characters in :data:`_WINDOWS_REFUSED_CHARS`,
-    which an NTFS listing never returns; on POSIX all of them are ordinary characters, and a file
-    so named is one the listing can return, so it is accepted there."""
+    backslash, a drive (``C:x.py``) and the characters in :data:`_WINDOWS_REFUSED_CHARS`, which
+    Win32 refuses in a name; on POSIX all of them are ordinary characters, and a file so named is
+    one the listing can return, so it is accepted there."""
     return (
         part not in ("", ".", "..")
         and PurePath(part).name == part
@@ -182,7 +183,9 @@ def _check_rel(rel: object) -> str:
     ``@value-file/<name>``, each part a plain name on this platform (:func:`_plain_name`). Nothing here
     is ever opened, but a module's name is joined to the snapshot's directory and looked up again
     by that path's ``name``, so a part that is not a plain name could select another file's bytes.
-    Every name :func:`read_config_snapshot` lists on a platform passes there."""
+    On Windows that refuses at least a part holding a character in
+    :data:`_WINDOWS_REFUSED_CHARS`. :func:`read_config_snapshot` applies this check to each name
+    it lists, and records one it refuses as unreadable rather than holding it."""
     if not isinstance(rel, str) or not rel or "\0" in rel:
         raise ValueError(f"config snapshot path {rel!r} is not a plain relative path")
     parts = rel.split("/")
@@ -411,8 +414,9 @@ def with_value_file(
     holds, unless ``strict`` and the held read was a fault. A file that is not there is held as
     absent, so creating one changes a hold's binding. With ``strict`` a fault reading it raises its
     ``OSError``; without, it is named in :attr:`ConfigSnapshot.unreadable`. Absent and faulted are
-    judged by :func:`is_regular_file`, as a start judges them. Any file name is held, under
-    ``@value-file/<name>``. Its access list is not vetted here: a caller that applies the bytes,
+    judged by :func:`is_regular_file`, as a start judges them. The file name is held under
+    ``@value-file/<name>`` when it is a plain name (:func:`_plain_name`); on Windows a name holding
+    a character in :data:`_WINDOWS_REFUSED_CHARS` raises ``ValueError`` instead. Its access list is not vetted here: a caller that applies the bytes,
     as a reload does, vets the file and the folders its links lead through before this read. A
     caller that only binds them, such as a request-time hold, applies nothing it read."""
     if value_file is None:
@@ -446,7 +450,8 @@ def read_config_snapshot(directory: str | Path, *, strict: bool) -> ConfigSnapsh
     (:func:`~messagefoundry.config.code_sets.is_code_set_name`), and each ``environments/*.toml``,
     which the fingerprint covers and the loader never reads. Only regular
     files, following links, are read: a link is read through, and its target's bytes are what a
-    load would run. Never a ``__pycache__`` file.
+    load would run. Never a ``__pycache__`` file. A listed name the frame check
+    (:func:`_check_rel`) refuses is a fault, as an unreadable file is: never read or held.
 
     With ``strict`` a fault raises: :class:`ConfigDirMissing` when ``directory`` is not a directory
     at its first listing, and the ``OSError`` when a folder cannot be listed or a file cannot be
@@ -482,11 +487,24 @@ def read_config_snapshot(directory: str | Path, *, strict: bool) -> ConfigSnapsh
                 raise
             unreadable.add(folder)
             continue
-        candidates += [
-            (name if folder == "." else f"{folder}/{name}", base / folder / name)
-            for name in names
-            if _covered_name(folder, name)
-        ]
+        for name in names:
+            if not _covered_name(folder, name):
+                continue
+            rel = name if folder == "." else f"{folder}/{name}"
+            path = base / folder / name
+            try:
+                # The frame check itself, so a listed name is held only where a received frame
+                # naming it would be (vault BACKLOG #5323). One it refuses is a fault in reading a
+                # file the load was going to run, as an unreadable one is, so a load refuses it.
+                _check_rel(rel)
+            except ValueError:
+                if strict:
+                    raise OSError(
+                        errno.EINVAL, "a listed name a config snapshot refuses", str(path)
+                    ) from None
+                unreadable.add(rel)
+                continue
+            candidates.append((rel, path))
     files: dict[str, bytes] = {}
     for rel, path in candidates:
         _read_into(files, unreadable, rel, path, strict=strict)

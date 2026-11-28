@@ -356,6 +356,45 @@ def test_a_snapshot_refuses_a_name_no_windows_listing_returns(rel: str) -> None:
         ConfigSnapshot(directory=Path("cfg"), files={rel: b""})
 
 
+@pytest.mark.skipif(os.name != "nt", reason="the refusal it controls for is Windows only")
+@pytest.mark.parametrize("rel", ["x.py", "a b.py", "NUL.py", "a~1.py", "codesets/a-b.csv"])
+def test_a_snapshot_holds_a_windows_name_win32_allows(rel: str) -> None:
+    """The negative control: a name Win32 lets a file have is held, a reserved device name
+    included, since Windows 11 lists a file so named."""
+    assert rel in ConfigSnapshot(directory=Path("cfg"), files={rel: b""}).files
+
+
+def _refuse_tilde(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the frame check refuse a ``~`` in a part, on every platform, standing in for a name a
+    Windows listing returns from outside Win32 (``x.txt:y.py`` made in the NTFS POSIX namespace),
+    which no test can create."""
+    plain = snapshot_module._plain_name
+    monkeypatch.setattr(
+        snapshot_module, "_plain_name", lambda part: "~" not in part and plain(part)
+    )
+
+
+def test_a_listed_name_the_frame_check_refuses_is_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A listed name the frame check refuses is a fault in reading a file the load would run, as
+    an unreadable file is: a lax read records it, a strict one raises ``OSError``, and a load
+    refuses with ``WiringError``. It escaped all three as a bare ValueError (vault BACKLOG #5323)."""
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    (cfg / "graph.py").write_text(_graph("V1"), encoding="utf-8")
+    (cfg / "a~b.py").write_text("X = 1\n", encoding="utf-8")
+    _refuse_tilde(monkeypatch)
+    lax = read_config_snapshot(cfg, strict=False)
+    assert lax.unreadable_loaded == ("a~b.py",)
+    assert lax.modules == ("graph.py",)
+    with pytest.raises(OSError) as raised:
+        read_config_snapshot(cfg, strict=True)
+    assert not isinstance(raised.value, ConfigDirMissing)
+    with pytest.raises(WiringError, match="could not read a~b.py"):
+        load_config(cfg)
+
+
 @pytest.mark.skipif(os.name == "nt", reason="Windows refuses a colon in a file name")
 def test_a_posix_module_named_with_a_colon_loads(tmp_path: Path) -> None:
     """The Windows refusal is Windows only: on POSIX a colon is an ordinary character, so a module
