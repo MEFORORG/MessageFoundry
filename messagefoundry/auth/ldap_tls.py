@@ -68,8 +68,7 @@ def _warn_context_refusal(text: str, because: str = "its TLS context could not b
 
 
 #: The characters of every legacy IPv4 spelling ``inet_aton`` reads (decimal, octal, hex). Checked
-#: first because ``inet_aton`` itself also accepts an address followed by whitespace and any text,
-#: which ``getaddrinfo`` would dial as a DNS name instead (BACKLOG #5623).
+#: first because ``inet_aton`` itself also accepts an address followed by whitespace and any text.
 _IPV4_LEGACY_CHARS = frozenset("0123456789abcdefxABCDEFX.")
 
 
@@ -78,18 +77,25 @@ _HOST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-_.")
 
 
 def _ip_literal(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    """``text`` as an address when it is an IP literal ldap3 would dial as one, else ``None``.
+    """``text`` as an address when it is a strict IP literal, else ``None``.
 
-    That is :func:`messagefoundry.netaddr.host_address`'s reading, which drops an IPv6 zone and
-    reads an IPv4-mapped address as its IPv4 address, plus the legacy IPv4 spellings ``inet_aton``
-    reads, such as ``127.1``, because glibc's resolver dials those as an address."""
-    address = host_address(text)
-    if address is not None or not text or not _IPV4_LEGACY_CHARS.issuperset(text):
-        return address
+    That is :func:`messagefoundry.netaddr.host_address`'s reading, the forms ``ipaddress`` parses
+    (dotted-quad IPv4 with no leading zeros, and IPv6), which drops an IPv6 zone and reads an
+    IPv4-mapped address as its IPv4 address. A legacy IPv4 spelling such as ``127.1`` is not one:
+    glibc dials it as an address, but Windows' ``getaddrinfo`` resolves it as a DNS name, so
+    checking it as an address could check one peer and dial another (BACKLOG #5623)."""
+    return host_address(text)
+
+
+def _legacy_ipv4(text: str) -> bool:
+    """Whether ``text`` is a legacy IPv4 spelling ``inet_aton`` reads, such as ``127.1``."""
+    if not text or not _IPV4_LEGACY_CHARS.issuperset(text):
+        return False
     try:
-        return ipaddress.IPv4Address(socket.inet_aton(text))
+        socket.inet_aton(text)
     except (OSError, ValueError):
-        return None
+        return False
+    return True
 
 
 def _sni_name(host: str) -> str | None:
@@ -97,7 +103,8 @@ def _sni_name(host: str) -> str | None:
 
     RFC 6066 section 3 bars an IP literal and a trailing dot. These rules run on the IDNA form,
     which ssl and ``getaddrinfo`` also use, so a full-width dot counts as a dot. An IP literal is
-    what :func:`_ip_literal` reads as one, a scoped IPv6 one included. A host with no IDNA form gets
+    what :func:`_ip_literal` reads as one, a scoped IPv6 one included, or a legacy IPv4 spelling
+    (:func:`_legacy_ipv4`), which some resolvers dial as an address. A host with no IDNA form gets
     none, and so does one longer than a DNS name's 253 bytes: that limit is the engine's choice,
     under the 255 above which OpenSSL refuses the name at the wrap. Lower case is not an RFC rule:
     it is there because some SNI routers match case-sensitively."""
@@ -106,7 +113,7 @@ def _sni_name(host: str) -> str | None:
     except UnicodeError:
         return None
     name = name.lower()
-    if not name or len(name) > 253 or _ip_literal(name) is not None:
+    if not name or len(name) > 253 or _ip_literal(name) is not None or _legacy_ipv4(name):
         return None
     if not _HOST_CHARS.issuperset(name):  # e.g. an address followed by text: no host name
         return None

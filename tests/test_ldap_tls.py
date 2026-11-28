@@ -303,13 +303,12 @@ def test_a_partial_wildcard_leaf_is_refused(tmp_path: Path) -> None:
         _bind(_tls(ca), _server(pki), host="localhost.example.test")
 
 
-@pytest.mark.parametrize("host", ["127.0.0.1", "127.1", "0x7f.0.0.1", "::ffff:127.0.0.1"])
+@pytest.mark.parametrize("host", ["127.0.0.1", "::ffff:127.0.0.1"])
 def test_an_ip_address_san_leaf_verifies_when_the_dc_is_dialled_by_address(
     tmp_path: Path, host: str
 ) -> None:
-    """A DC dialled by address whose leaf names that address in an IP address SAN verifies, in any
-    spelling ``_sni_name`` reads as an address. ldap3's own ``Tls``, the control, refuses it: its
-    matcher never compares IP SANs."""
+    """A DC dialled by a strict IP literal whose leaf names that address in an IP address SAN
+    verifies. ldap3's own ``Tls``, the control, refuses it: its matcher never compares IP SANs."""
     pki = _leaf_pki(tmp_path, cn="dc", san=[x509.IPAddress(ipaddress.ip_address("127.0.0.1"))])
     ca = Path(pki.ca).read_text()
     with pytest.raises(LDAPCertificateError) as refused:
@@ -320,6 +319,22 @@ def test_an_ip_address_san_leaf_verifies_when_the_dc_is_dialled_by_address(
     # The address is the name checked: another address against the same leaf is refused.
     with _name_mismatch():
         _bind(_tls(ca), _server(pki), host="127.0.0.2")
+
+
+@pytest.mark.parametrize("host", ["127.1", "0x7f.0.0.1", "0177.0.0.1", "127.000.0.1", "2130706433"])
+def test_a_legacy_ipv4_spelling_is_not_checked_against_an_ip_san(tmp_path: Path, host: str) -> None:
+    """Windows' ``getaddrinfo`` resolves a legacy IPv4 spelling as a DNS name, so checking it as an
+    address could pass a certificate for one peer while the bind dials another (BACKLOG #5623).
+    Such a host has no SNI form either, so a verifying bind refuses it before any ClientHello,
+    though the leaf names 127.0.0.1 in an IP address SAN. The strict spelling, the control,
+    verifies against the same leaf."""
+    pki = _leaf_pki(tmp_path, cn="dc", san=[x509.IPAddress(ipaddress.ip_address("127.0.0.1"))])
+    ca = Path(pki.ca).read_text()
+    _bind(_tls(ca), _server(pki), host="127.0.0.1")
+    seen: list[str | None] = []
+    with pytest.raises(ValueError, match=r"\[auth\]\.ad_server"):
+        _bind(_tls(ca), _sni_server(pki, seen), host=host)
+    assert seen == []
 
 
 def test_the_verifying_context_checks_names_without_the_common_name(pki: _Pki) -> None:
@@ -416,7 +431,7 @@ def _dc_sees_the_end_of_a_host_name_refusal(tls: Any, pki: _Pki, wait: float) ->
 def test_a_host_name_refusal_closes_the_tls_socket_it_wrapped(pki: _Pki) -> None:
     """A real host name mismatch: ``ssl`` closes the TLS socket the engine's ``Tls`` wrapped when
     the handshake's name check fails, so the domain controller sees the end while the refusal is
-    still held (S11-15 of BACKLOG #5623 has no post-handshake check to leak from).
+    still held.
     ldap3's own ``Tls`` is the control: it leaves that socket open while the refusal is held, so
     the same instrument sees no end. The rule this pins is stated once, in
     :func:`messagefoundry.auth.ldap._close_without_sending` (BACKLOG #3017)."""
