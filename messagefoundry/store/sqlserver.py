@@ -16389,6 +16389,14 @@ class SqlServerStore(ServerCipherWalk):
         """store.py's ``MessageStore.reseal_outcome`` states the contract (vault BACKLOG #5635)."""
         return self._reseal_outcome
 
+    async def stray_directory_map_seals(self) -> list[tuple[str, str]]:
+        """store.py's ``MessageStore.stray_directory_map_seals`` states the contract (vault
+        BACKLOG #5635)."""
+        rows = await self._fetchall(
+            "SELECT name, seal FROM authority_set_seal WHERE seal <> ''", ()
+        )
+        return [(str(r["name"]), str(r["seal"])) for r in rows if r["name"] not in AD_MAPS]
+
     async def _unrotated_seals(self) -> list[tuple[str, object]]:
         """store.py's ``MessageStore._unrotated_seals`` states the contract (vault BACKLOG #5635)."""
         sealer = self._row_sealer

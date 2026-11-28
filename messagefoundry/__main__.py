@@ -13140,6 +13140,17 @@ class _UploadsRootLost(Exception):
     (BACKLOG #4940). Raised before the audit roll, so the run stops short of it."""
 
 
+class _StrayDirectoryMapSeals(Exception):
+    """``rotate-key``'s open found ``authority_set_seal`` rows under names no re-seal pass reaches,
+    with a seal that is malformed or under a held prior key (vault BACKLOG #5635, owner ruling
+    2026-11-28). Raised from the open's ``before_first_write`` hook, so before the rotation record
+    opens and before any write."""
+
+    def __init__(self, names: list[str]) -> None:
+        super().__init__(len(names))
+        self.names = names
+
+
 class _SealsAppeared(Exception):
     """``rotate-key`` read more user, role, open approval or directory-map seals under another key
     than its re-seal passes refused (vault BACKLOG #5635, :attr:`ResealOutcome.appeared`), after
@@ -13271,6 +13282,7 @@ def _rotate_key(args: argparse.Namespace) -> int:
     from messagefoundry.last_resort import run_guarded
     from messagefoundry.store.base import StoreNotFoundError, open_store, resolve_active_key
     from messagefoundry.store.crypto import CipherError
+    from messagefoundry.store.row_seal import RowSealer
     from messagefoundry.store.store import audit_roll_refused_for_good
     from messagefoundry.uploads import ResealResult, UploadStore
 
@@ -13420,6 +13432,21 @@ def _rotate_key(args: argparse.Namespace) -> int:
             # so a kill after it, the open's own writes and either data pass
             # included, leaves any record it opened open until a run closes it.
             nonlocal record_named
+            # Vault BACKLOG #5635, owner ruling 2026-11-28 ("Refuse at pre-flight"): a directory-map
+            # row no re-seal pass reaches, malformed or under a held prior key, stops the run here,
+            # before the rotation record opens and before any write. One under a key the run does
+            # not hold is left to the store pass's pre-flight, which names its seal key id.
+            sealer_of = getattr(opening, "row_sealer", None)
+            strays_of = getattr(opening, "stray_directory_map_seals", None)
+            sealer = sealer_of() if callable(sealer_of) else None
+            if isinstance(sealer, RowSealer) and callable(strays_of):
+                stray = [
+                    name
+                    for name, seal in await strays_of()
+                    if not sealer.is_active(seal) and not sealer.names_unheld_key(seal)
+                ]
+                if stray:
+                    raise _StrayDirectoryMapSeals(stray)
             # Every backend's store has cipher_info(); the hook is typed for any of them.
             info = getattr(opening, "cipher_info", None)
             key = info().active_key_id if callable(info) else None
@@ -13598,13 +13625,27 @@ def _rotate_key(args: argparse.Namespace) -> int:
         print(
             f"error: rotation aborted -- {found.appeared} user, role, open approval or "
             "directory-map record(s) were found sealed under a key other than the active one, "
-            "more than the store pass's re-seal passes refused, so something wrote to the store "
-            "during this run, such as an engine still running, and each may still be sealed "
+            "more than the store pass's re-seal passes refused; each may still be sealed "
             "under a prior key." + unheld + " The run stopped before its audit chain step, so "
             "the audit chain did not roll and the key's rotation date was not stamped; uploaded "
             "files may not have been re-sealed, and a rotation record this run opened stays "
             "open. Stop every engine using this store and re-run rotate-key BEFORE retiring any "
             "prior key (MEFOR_STORE_ENCRYPTION_KEYS_RETIRED).",
+            file=sys.stderr,
+        )
+        return 1
+    except _StrayDirectoryMapSeals as exc:
+        # Vault BACKLOG #5635, owner ruling 2026-11-28. Names are stored values, so each is shown
+        # through repr, which escapes any control character.
+        names = ", ".join(repr(name) for name in exc.names)
+        print(
+            f"error: rotation refused -- the authority_set_seal table holds {len(exc.names)} "
+            f"directory-map row(s) under a name no re-seal pass reaches (name {names}), with a "
+            "seal that is malformed or under a prior key. rotate-key cannot re-seal such a row, "
+            "so retiring that key would leave it under none. Nothing was rotated: the check ran "
+            "in the store open, before the rotation record opened and before any write. Remove "
+            "each row with every engine stopped (DELETE FROM authority_set_seal WHERE name = "
+            "<name>), or restore it from a backup, then re-run rotate-key.",
             file=sys.stderr,
         )
         return 1
@@ -13713,8 +13754,8 @@ def _rotate_key(args: argparse.Namespace) -> int:
             "as they are: their seal names a key this run holds other than the active one, or is "
             "malformed. The causes include at least a change made outside the store and, if an "
             "engine was still running, a write it made during this run. A record changed outside "
-            "the store is refused on every read and no key re-seals it, so it does not hold this "
-            "rotation open; recreate or remove it. A write an engine made during this run may be "
+            "the store is refused on every read and no key re-seals it; recreate or remove it. "
+            "A write an engine made during this run may be "
             "sound and still under the prior key: stop every engine using this store and re-run "
             "before dropping that key. A re-run may count such a record again; do not remove an "
             "account on this count alone."

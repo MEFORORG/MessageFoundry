@@ -360,31 +360,42 @@ def test_a_seal_written_under_the_prior_key_during_the_run_holds_it_open(
     assert rows[ROTATION_RECORD_ID].fingerprint == ""
 
 
-def test_a_stray_map_row_under_the_prior_key_stops_before_the_roll(
+@pytest.mark.parametrize("kind", ["prior", "malformed"])
+def test_a_stray_map_row_no_pass_reaches_refuses_at_the_pre_flight(
     rig: tuple[Path, Path, str, str],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    kind: str,
 ) -> None:
-    """A directory-map row under a name the role pass never re-seals, sealed under the prior key,
-    is read by every check, so the run stops before its roll rather than completing with the row
-    still under that key: the fail-closed direction."""
+    """Owner ruling 2026-11-28, "Refuse at pre-flight": a directory-map row under a name the role
+    pass never re-seals, sealed under the held prior key or malformed, stops the run inside the
+    store open, before the rotation record opens and before any write. Removing the row is the
+    control: the re-run completes."""
     db, uploads, key_a, key_b = rig
     _, prior_seal = asyncio.run(_role_sealed_by_the_store(db, key_a))
+    seal = prior_seal if kind == "prior" else MALFORMED_SEAL
     asyncio.run(
-        _raw_for(db)(
-            "INSERT INTO authority_set_seal (name, seal) VALUES (?, ?)", ("stray", prior_seal)
-        )
+        _raw_for(db)("INSERT INTO authority_set_seal (name, seal) VALUES (?, ?)", ("stray", seal))
     )
+    before_rows = asyncio.run(_rows(db, key_a))
+    before = _snapshot(db)
     _env(monkeypatch, key_b, key_a, uploads)
     assert main(["rotate-key", "--db", str(db)]) == 1
     captured = capsys.readouterr()
     assert "OK:" not in captured.out
-    assert "rotation aborted -- 1 user, role, open approval or directory-map" in captured.err
-    rows = asyncio.run(_rows(db, key_b, key_a))
-    assert rows[_DEK].fingerprint == dek_fingerprint(_key_id(key_a))  # no stamp
-    assert rows[ROTATION_RECORD_ID].fingerprint == dek_fingerprint(_key_id(key_b))  # still open
+    assert "rotation refused -- the authority_set_seal table holds 1" in captured.err
+    assert "(name 'stray')" in captured.err
+    assert "DELETE FROM authority_set_seal" in captured.err
+    assert _snapshot(db) == before
+    rows = asyncio.run(_rows(db, key_a))
+    assert rows[_DEK].fingerprint == before_rows[_DEK].fingerprint  # no stamp
+    assert rows.get(ROTATION_RECORD_ID) == before_rows.get(ROTATION_RECORD_ID)  # none opened
     # Every table the read-back reads is held to a re-seal pass's refusals, so none raises.
     assert set(_RESEAL_PASS_OF) == {table for table, _column, _where in RESEALED_SEAL_COLUMNS}
+
+    asyncio.run(_raw_for(db)("DELETE FROM authority_set_seal WHERE name=?", ("stray",)))
+    assert main(["rotate-key", "--db", str(db)]) == 0, capsys.readouterr()
+    assert "OK:" in capsys.readouterr().out
 
 
 def test_a_stray_map_row_under_a_key_not_supplied_still_stops_the_pre_flight(
