@@ -909,3 +909,74 @@ def test_a_table_of_lists_iterated_by_key_is_rewritten(tmp_path: Path) -> None:
     assert plan.unresolved == ()
     apply_rename(plan)
     assert 'ROUTES = {"adt": ["OB_NEW", "OB_A"]}' in _text(config_dir)
+
+
+@pytest.mark.parametrize(
+    ("module", "body"),
+    [
+        # A module constant read through a builtin.
+        ('TARGET = "OB_OLD"\n', "    return Send(str(TARGET), msg)\n"),
+        # ... through a local lambda, and through a nested def.
+        ('TARGET = "OB_OLD"\n', "    pick = lambda: TARGET\n    return Send(pick(), msg)\n"),
+        (
+            'TARGET = "OB_OLD"\n',
+            "    def pick():\n        return TARGET\n    return Send(pick(), msg)\n",
+        ),
+        # A module-level lambda called bare.
+        ('PICK = lambda: "OB_OLD"\n', "    return Send(PICK(), msg)\n"),
+        # A followed helper whose own return goes through a builtin, a nested def or a lambda.
+        ('def _dest():\n    return str("OB_OLD")\n', "    return Send(_dest(), msg)\n"),
+        (
+            'def _dest():\n    def inner():\n        return "OB_OLD"\n    return inner()\n',
+            "    return Send(_dest(), msg)\n",
+        ),
+        (
+            'def _dest():\n    pick = lambda: "OB_OLD"\n    return pick()\n',
+            "    return Send(_dest(), msg)\n",
+        ),
+    ],
+)
+def test_a_name_read_through_a_call_the_scan_does_not_follow_reports_the_referrer(
+    tmp_path: Path, module: str, body: str
+) -> None:
+    """A role that takes the return of a builtin, a local lambda, a nested def or a module lambda
+    carries a value the scan never sees. The plan left ``"OB_OLD"`` in place and reported nothing,
+    so ``--apply`` renamed the outbound and the handler kept sending to the old name."""
+    config_dir = _write(
+        tmp_path,
+        {"mod.py": _HEAD + module + "\n" + _WIRE + '@handler("h_p")\ndef h_p(msg):\n' + body},
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert _H_P in plan.unresolved
+
+
+def test_a_router_returning_a_name_through_a_builtin_reports_the_router(tmp_path: Path) -> None:
+    """The router variant: ``return [str(TARGET)]`` routes to the handler the constant names."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _HEAD + 'TARGET = "h_p"\n\n'
+            'inbound("IB_P", MLLP(port=2941), router="r_b")\n'
+            'outbound("OB_A", MLLP(host="127.0.0.1", port=6941))\n\n\n'
+            '@router("r_b")\ndef r_b(msg):\n    return [str(TARGET)]\n\n\n'
+            '@handler("h_p")\ndef h_p(msg):\n    return Send("OB_A", msg)\n'
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "handler", "h_p", "h_new")
+    assert Reference("router", "r_b", "handler", "h_p") in plan.unresolved
+
+
+def test_a_table_name_read_through_a_builtin_reports_the_handler(tmp_path: Path) -> None:
+    """The table variant: ``code_set(str(TABLE))`` reads the table the constant names. Already
+    reported before the unfollowed-call rule; pinned so that rule's narrowing cannot lose it."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _HEAD + 'TABLE = "diets"\n\n' + _WIRE + '@handler("h_p")\ndef h_p(msg):\n'
+            "    code_set(str(TABLE)).get(str(msg))\n"
+            '    return Send("OB_A", msg)\n',
+            "codesets/diets.csv": "code,value\nA,Apple\n",
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "code_set", "diets", "meals")
+    assert Reference("handler", "h_p", "code_set", "diets") in plan.unresolved

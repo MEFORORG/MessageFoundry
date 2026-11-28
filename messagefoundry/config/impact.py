@@ -868,6 +868,15 @@ def _referrer_sites(
         complete = complete and not any(
             len(codes) > 1 and name in used for name, codes in by_name.items()
         )
+        # A role that takes the return of a call no scanned function answers -- a builtin
+        # (``str(TARGET)``), a local lambda or nested def, a module-level lambda -- carries a value
+        # the scan never sees, so the referrer is unresolved rather than reported clean (BACKLOG
+        # #5980).
+        followed = {func.__name__ for _depth, func, _file, _span in funcs}
+        unfollowed_call = any((scan.calls | scan.iter_calls) - followed for scan in scans)
+        complete = complete and not unfollowed_call
+        if held is not None and unfollowed_call:
+            held.append(True)
         role_globals = {name for scan in scans for name in scan.globals}
         role_attrs = {name for scan in scans for name in scan.attrs}
         iter_globals = {name for scan in scans for name in scan.iter_globals}
