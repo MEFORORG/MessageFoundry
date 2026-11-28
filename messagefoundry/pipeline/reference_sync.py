@@ -98,8 +98,7 @@ class ReferenceRowCeilingExceeded(ReferenceSyncError):
 
 class ReferenceStatementTimedOut(ReferenceSyncError):
     """A ``DatabaseRef`` statement ran past its ``statement_timeout``: a call the driver cut with
-    ``HYT00``, or the statement as a whole, cursor to last fetch, past the engine's wall-clock
-    bound (docs/CONNECTIONS.md, *The statement timeout*)."""
+    ``HYT00``, or the engine's wall-clock bound (docs/CONNECTIONS.md, *The statement timeout*)."""
 
 
 class ReferenceStatementTimeoutRefused(ReferenceSyncError):
@@ -126,8 +125,9 @@ class ReferenceKeyRefused(ReferenceSyncError):
 #: The SQLSTATE a statement that ran past its ODBC query timeout fails with.
 _STATEMENT_TIMEOUT_STATE = "HYT00"
 
-#: How far past ``statement_timeout`` the wall-clock bound of a whole statement fires, so a call
-#: the driver cuts itself (``HYT00``, a clean close) stays the ordinary path, not the abandon.
+#: How far past ``statement_timeout`` the wall-clock bound of a whole statement fires, so a first
+#: call the driver cuts itself (``HYT00``, a clean close) is not abandoned first. A later call's
+#: driver cut can still come after the bound, since the driver's timer restarts on each call.
 _DEADLINE_GRACE_S = 1.0
 
 
@@ -137,7 +137,7 @@ def _carries_query_timeout(conn: Any) -> bool:
     try:
         return bool(getattr(getattr(conn, "_conn", None), "timeout", 0))
     except Exception as exc:  # noqa: BLE001 - a driver's own error class too; read as "none set"
-        log.debug("reference sync: the driver timeout read raised %s", type(exc).__name__)
+        log.warning("reference sync: the driver timeout read raised %s", type(exc).__name__)
         return False
 
 
@@ -454,41 +454,49 @@ async def _load_database_source(
             async with deadline:
                 try:
                     try:
-                        cur = await conn.cursor()
-                    except Exception as exc:
-                        state = _log_sqlstate(exc)
-                        if state in _QUERY_TIMEOUT_REFUSED_STATES and _carries_query_timeout(conn):
-                            # pyodbc sets the connection's query timeout on each cursor as it makes
-                            # it, so a driver that takes it on the connection but refuses it there
-                            # refuses every cursor (docs/CONNECTIONS.md, the statement_timeout
-                            # facts). Read so only where the handle holds a non-zero timeout:
-                            # with none, no query timeout reached the cursor for it to refuse.
-                            timeout_refused = True  # raised below, outside the handler
-                        else:
-                            if state is None:
-                                outcome = exc
-                                raise
-                            # Any other driver refusal is the connection's failure, classified as
-                            # a DATABASE connector's is, and the handle is not lent again (BACKLOG
-                            # #5749). The timeout reading is ruled out above, so it is not asked.
-                            refused = _classify_db_error(
-                                state, str(exc), connecting=True, shown=_shown_state(state, exc)
-                            )
-                            discard = _cursor_refusal_discards(refused)
-                            outcome = refused
-                            raise refused from exc
-                    if cur is not None:
                         try:
-                            await cur.execute(statement)
-                            columns = [d[0] for d in cur.description]
-                            rows = await _fetch_reference_rows(cur, limit, name)
-                            fetched = True
+                            cur = await conn.cursor()
                         except Exception as exc:
-                            # Read as this setting firing only where one was set.
-                            if not statement_timeout or _sqlstate(exc) != _STATEMENT_TIMEOUT_STATE:
-                                outcome = exc
-                                raise
-                            timed_out = True  # raised below, outside the handler
+                            state = _log_sqlstate(exc)
+                            if (
+                                statement_timeout
+                                and state in _QUERY_TIMEOUT_REFUSED_STATES
+                                and _carries_query_timeout(conn)
+                            ):
+                                # pyodbc sets the connection's query timeout on each cursor as it
+                                # makes it, so a driver that takes it on the connection but refuses
+                                # it there refuses every cursor (docs/CONNECTIONS.md, the
+                                # statement_timeout facts). Read so only where the handle holds a
+                                # non-zero timeout: with none, none reached the cursor to refuse.
+                                timeout_refused = True  # raised below, outside the handler
+                            else:
+                                if state is None:
+                                    raise
+                                # Any other driver refusal is the connection's failure, classified
+                                # as a DATABASE connector's is, and the handle is not lent again
+                                # (BACKLOG #5749). The timeout reading is ruled out above.
+                                refused = _classify_db_error(
+                                    state, str(exc), connecting=True, shown=_shown_state(state, exc)
+                                )
+                                discard = _cursor_refusal_discards(refused)
+                                raise refused from exc
+                        if cur is not None:
+                            try:
+                                await cur.execute(statement)
+                                columns = [d[0] for d in cur.description]
+                                rows = await _fetch_reference_rows(cur, limit, name)
+                                fetched = True
+                            except Exception as exc:
+                                # Read as this setting firing only where one was set.
+                                if (
+                                    not statement_timeout
+                                    or _sqlstate(exc) != _STATEMENT_TIMEOUT_STATE
+                                ):
+                                    raise
+                                timed_out = True  # raised below, outside the handler
+                    except Exception as exc:
+                        outcome = exc  # kept if the close below then overruns the deadline
+                        raise
                 finally:
                     # A cancellation, the deadline's included, returns the connection only once
                     # its statement and cursor close have ended (BACKLOG #2394), and does not wait

@@ -2729,7 +2729,7 @@ A `DatabaseRef(...)` reference sync reads a partner database too, so it gets the
 - **The statement timeout.** `DatabaseRef(statement_timeout=…)`, whole seconds, bounds each
   statement call of the sync, the execute and each fetch, as the ODBC query timeout, and also the
   statement as a whole, from the cursor to its close, on the wall clock, one second past the
-  value so a call the driver cuts itself stays the ordinary path. It is read by the
+  value so a first call the driver cuts itself is not abandoned first. It is read by the
   DATABASE connector's rule: unset is 30 s, `0` is no limit, and at least a
   negative, fractional or boolean value, or one above `2**31 - 1`, the largest value pyodbc takes on every platform, is refused
   when declared, an `env()` value by the build check and at each sync. A call that runs past it
@@ -2740,9 +2740,11 @@ A `DatabaseRef(...)` reference sync reads a partner database too, so it gets the
   more. The driver does not cut a call in at least these cases: at `0`, on a pool the engine could
   not track, or on a driver connection that carries no timeout; the last two are logged at
   WARNING. On a driver connection with no timeout, the wall-clock bound still ends that set's
-  sync: the pass moves on, and the abandoned call keeps its connection until it returns. Each
-  later pass can abandon another such call, so a source that never returns can leave one held
-  connection, with its server session, per pass. On a pool the engine could not track, the pool
+  statement: the pass moves on, and the abandoned call keeps its connection, and a worker thread,
+  until it returns. Each later pass can abandon another such call, so a source that never returns
+  can leave at least one held connection, server session and thread per pass. The login role
+  probe that runs before the statement, on a set's first sync and after its login changes, is not
+  under the wall-clock bound. On a pool the engine could not track, the pool
   close can still wait for the abandoned call. A statement that fails, or fetches its rows, and
   then overruns the bound in its cursor close keeps that outcome. At `0` nothing
   bounds the statement, so an uncancelled one holds the sequential sync pass, and every other
