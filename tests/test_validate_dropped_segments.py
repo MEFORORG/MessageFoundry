@@ -287,10 +287,7 @@ def test_the_own_structure_or_one_for_an_event_without_one_keeps_the_exemption(
         "MFN^Varies^MFN_M01",
         "MFN^A01^MFN_M01",
         "MFN^Q11^MFN_M01",
-        "MFN^Z82^MFN_M01",
-        "MFN^Z73^MFN_M01",
         "MFN^Z44\x1f^MFN_M01",
-        "MFN^M01\x1f^MFN_M01",
         "MFN^Zab^MFN_M01",
         "MFN^Z44\u3000^MFN_M01",
     ],
@@ -301,9 +298,9 @@ def test_a_same_code_borrow_that_is_no_site_event_or_names_another_family_gets_n
     """BACKLOG #5920 step 1, the remainder: a Z test now takes only a site-defined event code,
     "Z" and two letters or digits, so ``Zebra`` and ``Z4`` fail it; table 0003's ``Varies`` is a
     placeholder, not an event code; an event of another letter than the borrowed structure's own
-    (A01, Q11) is another message's; and a Z event a structure is named for (RSP_Z82, QBP_Z73) is
-    that structure's standard event. Only trailing spaces are stripped for the Z test. NEGATIVE
-    CONTROL: on origin/main 6901bebc07f each kept the exemption, with ORC and PV1 listed in
+    (A01, Q11) is another message's. Only trailing spaces are stripped for the Z test, so a value
+    with a control or ideographic character after its code is no Znn code. NEGATIVE CONTROL: on
+    origin/main 6901bebc07f each kept the exemption, with ORC and PV1 listed in
     unvalidated_segments."""
     borrowed = _MFN_M01.replace("MFN^M01^MFN_M01", msh_9)
     result = validate(borrowed + "\rORC|NW|ORD1\r" + _PV1)
@@ -312,6 +309,36 @@ def test_a_same_code_borrow_that_is_no_site_event_or_names_another_family_gets_n
         "segment ORC at line 4 has no place in this message's structure (and 1 more)"
     ]
     assert result.unvalidated_segments == ()
+
+
+@pytest.mark.parametrize(
+    ("msh_9", "version", "body", "listed"),
+    [
+        ("MFN^M01\t^MFN_M01", "2.5.1", _MFN_M01.split("\r", 1)[1] + "\rORC|NW|1", ("ORC", 4)),
+        ("MFN^M01\x1f^MFN_M01", "2.5.1", _MFN_M01.split("\r", 1)[1] + "\rORC|NW|1", ("ORC", 4)),
+        ("MFN^Z82^MFN_M01", "2.5.1", _MFN_M01.split("\r", 1)[1] + "\rORC|NW|1", ("ORC", 4)),
+        ("MFN^Z73^MFN_M01", "2.5.1", _MFN_M01.split("\r", 1)[1] + "\rORC|NW|1", ("ORC", 4)),
+        ("QBP^Z74^QBP_Q15", "2.5", "QPD|Z74^Query|Q1\rPID|1||1^^^A||DOE^J\rRCP|I", ("PID", 3)),
+        (
+            "PGL^Z74^PGL_PC6",
+            "2.7",
+            "PID|1||1^^^A^MR||DOE^J\rGOL|AD|20260101|G1^Goal|1\rLOC|L1^Loc||C",
+            ("LOC", 4),
+        ),
+    ],
+)
+def test_a_borrow_main_accepted_keeps_the_exemption(
+    msh_9: str, version: str, body: str, listed: tuple[str, int]
+) -> None:
+    """Manager decisions on b20019, each a refusal at a7fab79 of a message origin/main accepted:
+    the own event is stripped of any whitespace, as hl7apy does with no MSH-9.3 (decision 1); a
+    Z event a structure under another code is named for (RSP_Z82, QBP_Z73, RTB_Z74) is still a
+    site-defined Z event (decision 2); and so is one the version's table 0003 lists, Z74 in 2.7
+    (decision 4). NEGATIVE CONTROL: at a7fab79 each was refused."""
+    head = "MSH|^~\\&|A|B|C|D|20260101||" + msh_9 + "|N1|P|" + version + "\r"
+    result = validate(head + body)
+    assert result.ok, result.errors
+    assert result.unvalidated_segments == (listed,)
 
 
 def test_a_master_file_response_borrowing_a_sibling_event_keeps_the_exemption() -> None:
