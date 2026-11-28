@@ -366,21 +366,23 @@ def _exempts_defined_segments(message: Any) -> bool:
     MSH-9.3 is checked in this order. Where the structure is ``<MSH-9.1>_<MSH-9.2>``, MSH-9.2
     stripped and upper-cased, it keeps the exemption. Otherwise, where hl7apy's tables have a
     structure named ``<MSH-9.1>_<MSH-9.2>``, it gets none: ``MFN^M02^MFN_M01``, since MFN_M02 is
-    a structure, and ``QBP^Z73^QBP_Q15`` in 2.5, since QBP_Z73 is one. Otherwise it keeps the
-    exemption where MSH-9.2 is a site-defined event, "Z" and two letters or digits
-    (``QBP^Z44^QBP_Q15``), that table 0003 need not list. Failing that, it keeps it only where
-    MSH-9.2 is an event code in the version's HL7 table 0003 as hl7apy ships it, which leaves out
-    the table's ``Varies`` placeholder, and no structure in hl7apy's tables is named for that
-    event under another message code (BACKLOG #5920 step 1). It gets none for any other value
-    (empty, lower-case, padded or made up, such as ``XY1``, ``Zebra`` or ``Varies``), or for an
-    event of another message's family, such as ``MFN^A01^MFN_M01`` (ADT_A01) or
-    ``MFN^Q11^MFN_M01`` (QBP_Q11). So ``PGL^PC7^PGL_PC6`` in 2.5 keeps it, one structure serving
-    several trigger events (PGL_PC6 serves PC6 to PC8, for one). So does an event in the table
-    that no structure is named for, though the borrowed structure does not serve it in the
-    standard, such as ``MFN^M14^MFN_M01``: hl7apy has no table of which structure serves which
-    event, so only the structure names are read. The Z test is on MSH-9.2 with trailing whitespace
-    stripped and its case kept, so ``MFN^Z44 ^MFN_M01`` keeps the exemption and
-    ``MFN^z44^MFN_M01`` does not."""
+    a structure, and ``QBP^Z73^QBP_Q15`` in 2.5, since QBP_Z73 is one. Otherwise, where MSH-9.2,
+    trailing spaces stripped and its case kept, is "Z" and two letters or digits, it is taken as a
+    site-defined event that table 0003 need not list (``QBP^Z44^QBP_Q15``), and keeps the
+    exemption unless some structure in hl7apy's tables is named for it under another code
+    (``MFN^Z82^MFN_M01`` in 2.5.1 gets none, since RSP_Z82 is one). Otherwise it keeps the
+    exemption only where MSH-9.2 is an event code in the version's HL7 table 0003 as hl7apy ships
+    it, which leaves out the table's ``Varies`` placeholder, and starts with the same letter as
+    the borrowed structure's own event, taken as the event's family (BACKLOG #5920 step 1). So
+    ``MFR^M02^MFR_M01`` keeps it, the master-file codes sharing the M events, and so does
+    ``PGL^PC7^PGL_PC6`` in 2.5, one structure serving several trigger events (PGL_PC6 serves PC6
+    to PC8, for one). It gets none for any other value (empty, lower-case, padded or made up, such
+    as ``XY1``, ``Zebra`` or ``Varies``), or for an event of another letter, such as
+    ``MFN^A01^MFN_M01`` or ``MFN^Q11^MFN_M01``. The letter is a proxy: hl7apy has no table of
+    which structure serves which event, so an event of the same letter that the borrowed structure
+    does not serve in the standard, such as ``MFN^M14^MFN_M01``, keeps the exemption too. The Z
+    test strips trailing spaces only, so ``MFN^Z44 ^MFN_M01`` keeps the exemption, and
+    ``MFN^z44^MFN_M01`` and ``MFN^Z44<US>^MFN_M01`` do not."""
     code = message.msh.msh_9.msh_9_1.to_er7()
     if code != message.name.split("_", 1)[0]:
         return False
@@ -394,36 +396,36 @@ def _exempts_defined_segments(message: Any) -> bool:
     own = f"{code}_{event.strip().upper()}"
     if own == message.name:
         return True
-    structures, borrowable = _structures_and_events(message.version)
+    structures, events, named = _structures_and_events(message.version)
     if own in structures:
         return False
-    # A site-defined Z event borrows a structure by design, and table 0003 need not list it.
-    if _SITE_EVENT.fullmatch(event.rstrip()):
-        return True
-    return event in borrowable
-
-
-# A site-defined trigger event: "Z" and two letters or digits (HL7 table 0003's Znn).
-_SITE_EVENT = re.compile(r"Z[A-Z0-9]{2}")
+    site = event.rstrip(" ")
+    if site[:1] == "Z" and _SEGMENT_ID.fullmatch(site):
+        # A site-defined Z event borrows a structure by design, and table 0003 need not list it;
+        # one a structure is named for is that structure's standard event.
+        return site not in named
+    return event in events and event[:1] == message.name.partition("_")[2][:1]
 
 
 # Keyed by version alone, so the cache holds none of a sender's MSH-9.2 text.
 @cache
-def _structures_and_events(hl7_version: str) -> tuple[frozenset[str], frozenset[str]]:
-    """The message structures hl7apy's tables for ``hl7_version`` define, and the trigger events a
-    same-code borrow may name: the event codes of HL7 table 0003 there (its ``Varies``
-    placeholder left out), less every event some structure is named for (``A01`` for
-    ``ADT_A01``), since such an event belongs to that structure's message family. No events
-    where hl7apy ships no tables for the version."""
+def _structures_and_events(
+    hl7_version: str,
+) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+    """The message structures hl7apy's tables for ``hl7_version`` define, the event codes of HL7
+    table 0003 there (its ``Varies`` placeholder left out, as no three-character code), and the
+    events some structure is named for (``A01`` for ``ADT_A01``). No table events where hl7apy
+    ships no tables for the version."""
     import hl7apy
 
     library = hl7apy.load_library(hl7_version)
     tables = getattr(library, "TABLES", {})
     events = tables["HL70003"][1] if "HL70003" in tables else ()
     structures = frozenset(library.MESSAGES)
-    served = frozenset(name.split("_", 1)[1] for name in structures if "_" in name)
+    named = frozenset(name.partition("_")[2] for name in structures)
+    # An event code has a segment ID's shape: a capital, then two capitals or digits.
     codes = frozenset(event for event in events if _SEGMENT_ID.fullmatch(event))
-    return structures, codes - served
+    return structures, codes, named
 
 
 # Six IDs a dropped line of which is refused even in a structure with the "any HL7 segment" slot

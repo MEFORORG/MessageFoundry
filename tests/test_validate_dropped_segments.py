@@ -269,10 +269,10 @@ def test_the_own_structure_or_one_for_an_event_without_one_keeps_the_exemption(
 ) -> None:
     """Control for the test above: a message with no MSH-9.3 borrows nothing and keeps it,
     padded or lower-case, as it did before this check; so does the structure MSH-9.1 and MSH-9.2
-    name, padded or lower-case in MSH-9.2, a site-defined Z event (the Z test is on the raw
-    MSH-9.2, so a trailing pad keeps it), and a same-code borrow for a table 0003 event with no
-    ``MFN_<event>`` structure in hl7apy and none under another code (no ``*_M14``). The last is
-    a known limit: the standard gives M14 the MFN_Znn structure."""
+    name, padded or lower-case in MSH-9.2, a site-defined Z event (the Z test strips trailing
+    spaces, so a trailing pad keeps it), and a same-code borrow for a table 0003 event of the
+    borrowed structure's letter with no ``MFN_<event>`` structure in hl7apy. The last is a known
+    limit: the standard gives M14 the MFN_Znn structure."""
     message = _MFN_M01.replace("MFN^M01^MFN_M01", msh_9)
     result = validate(message + "\rORC|NW|ORD1\r" + _PV1)
     assert result.ok, result.errors
@@ -287,6 +287,10 @@ def test_the_own_structure_or_one_for_an_event_without_one_keeps_the_exemption(
         "MFN^Varies^MFN_M01",
         "MFN^A01^MFN_M01",
         "MFN^Q11^MFN_M01",
+        "MFN^Z82^MFN_M01",
+        "MFN^Z73^MFN_M01",
+        "MFN^Z44\x1f^MFN_M01",
+        "MFN^Z44　^MFN_M01",
     ],
 )
 def test_a_same_code_borrow_that_is_no_site_event_or_names_another_family_gets_none(
@@ -294,9 +298,11 @@ def test_a_same_code_borrow_that_is_no_site_event_or_names_another_family_gets_n
 ) -> None:
     """BACKLOG #5920 step 1, the remainder: a Z test now takes only a site-defined event code,
     "Z" and two letters or digits, so ``Zebra`` and ``Z4`` fail it; table 0003's ``Varies`` is a
-    placeholder, not an event code; and an event a structure under another message code serves
-    (``ADT_A01``, ``QBP_Q11``) is that message's, not MFN's. NEGATIVE CONTROL: on origin/main
-    6901bebc07f each kept the exemption, with ORC and PV1 listed in unvalidated_segments."""
+    placeholder, not an event code; an event of another letter than the borrowed structure's own
+    (A01, Q11) is another message's; and a Z event a structure is named for (RSP_Z82, QBP_Z73) is
+    that structure's standard event. Only trailing spaces are stripped for the Z test. NEGATIVE
+    CONTROL: on origin/main 6901bebc07f each kept the exemption, with ORC and PV1 listed in
+    unvalidated_segments."""
     borrowed = _MFN_M01.replace("MFN^M01^MFN_M01", msh_9)
     result = validate(borrowed + "\rORC|NW|ORD1\r" + _PV1)
     assert not result.ok
@@ -304,6 +310,19 @@ def test_a_same_code_borrow_that_is_no_site_event_or_names_another_family_gets_n
         "segment ORC at line 4 has no place in this message's structure (and 1 more)"
     ]
     assert result.unvalidated_segments == ()
+
+
+def test_a_master_file_response_borrowing_a_sibling_event_keeps_the_exemption() -> None:
+    """Review round-54bec12e16: MFN, MFK, MFQ and MFR share the M events, so a staff master-file
+    response under MFR_M01 for M02 keeps the "any HL7 segment" exemption, though MFN_M02 exists."""
+    message = (
+        "MSH|^~\\&|A|B|C|D|20260101||MFR^M02^MFR_M01|N1|P|2.5\r"
+        "MSA|AA|Q1\rQRD|20260101|R|I|Q1|||1^RD|STF|MFI|DEPT\r"
+        "MFI|STF||UPD|||NE\rMFE|MAD|1||S1^Staff|CE\rSTF|S1|S1^^^A\rPRA|S1"
+    )
+    result = validate(message)
+    assert result.ok, result.errors
+    assert result.unvalidated_segments == (("STF", 6), ("PRA", 7))
 
 
 def test_the_structure_lookup_keeps_no_sender_text() -> None:
