@@ -14515,8 +14515,9 @@ class AuthService:
         unopenable cell is never read as a change) or ``"factor_replaced"`` (enrolled again, told
         apart by the stamp or the opened secret). ``verified`` is the reading taken before the
         check, from ``checked``'s cell, or ``None`` when that cell did not open (BACKLOG #5783):
-        then no secret was read to compare, so any ``current`` whose TOTP columns moved is
-        ``"factor_unverified"``, unopened. BACKLOG #3068, #3780.
+        then no secret was read to compare, so a ``current`` whose TOTP columns moved is
+        ``"factor_replaced"`` when its stamp moved and ``"factor_unverified"`` otherwise, unopened.
+        BACKLOG #3068, #3780.
 
         A ``current`` that stores the very columns ``checked`` stored, on, the same stamp and the
         same cell, holds the enrolment ``verified`` read, so its cell is not opened again (BACKLOG
@@ -14527,6 +14528,9 @@ class AuthService:
         if _same_totp_columns(checked, current):
             return None
         if verified is None:
+            # Every enable stamps afresh, so a moved stamp is a re-enrolment, unopened.
+            if current.totp_enrolled_at != checked.totp_enrolled_at:
+                return "factor_replaced"
             return "factor_unverified"
         enrolment_now = await self._totp_enrolment(current)
         if enrolment_now is None:
@@ -19008,7 +19012,9 @@ class AuthService:
             # the row still holds it. Every enable stamps ``totp_enrolled_at`` afresh, as
             # ``replace_totp_enrolment``'s compare-and-set relies on, and the opened secret is
             # compared too, so two enrolments sharing a stamp still differ. Neither moves under a
-            # store-key rotation, which re-encrypts the cell, so a rotation refuses nothing.
+            # store-key rotation, which re-encrypts the cell, so a rotation refuses nothing, except
+            # where the cell did not open below: with no secret to compare, a rotation during the
+            # check reads as ``factor_unverified``.
             # The ONE open of the cell for this request (BACKLOG #5781): the code is checked
             # against the secret it opened, and the after-check comparisons open a cell only when
             # the row's TOTP columns moved from ``checked``'s.
@@ -19016,19 +19022,44 @@ class AuthService:
             opened = await self._opened_totp_enrolment(checked)
             verified_enrolment: _TotpEnrolment | None
             before_spend: Callable[[], Awaitable[_TotpMoved | None]] | None = None
+            # What the pre-spend read below found: the row, or the answer it already audited.
+            spend_read: list[VerifiedUser | Elevation] = []
             if opened is None:
                 # The cell did not open (logged by _opened_totp_enrolment). Owner ruling
                 # 2026-11-28 (BACKLOG #5783): a valid recovery code still signs in, so the check
-                # runs with no secret and only the recovery codes can match; a TOTP code is a wrong
-                # code. No secret was read to compare after the check, so a row whose TOTP columns
-                # moved from ``checked``'s is refused ``factor_unverified``, and that is asked again
-                # right before the spend, so such a row spends no code.
+                # runs with no secret and only the recovery codes can match. A TOTP-shaped code
+                # (digits alone, which no dashed recovery code is) cannot be judged, so it is
+                # refused as before the ruling, before the check and uncharged.
+                stripped = code.strip()
+                if stripped.isascii() and stripped.isdigit():
+                    await self._audit(
+                        "auth.mfa_failed",
+                        actor=user.username,
+                        detail=_json({"reason": "factor_unverified"}),
+                        client=client,
+                    )
+                    return Elevation()
                 opened = _OpenedTotp(checked, (checked.totp_enrolled_at, None), None)
                 verified_enrolment = None
 
                 async def before_spend() -> _TotpMoved | None:
-                    current = await self._load_user(checked.id)
-                    if current is None:
+                    # No secret was read to compare after the check, so a matched recovery code is
+                    # asked about the holder and its TOTP columns right before its spend: a row
+                    # moved from ``checked``'s, a lost session or a lock spends no code. A move
+                    # after this read can still leave the code spent and then refused.
+                    try:
+                        current = await self._factor_holder_current(
+                            token,
+                            actor=checked.username,
+                            event="auth.mfa_failed",
+                            client=client,
+                            report_lock=True,
+                        )
+                    except Exception:  # noqa: BLE001 - a failed read spends nothing, never raised
+                        _log.exception("verify_mfa: the holder read before a recovery spend raised")
+                        return "factor_unverified"
+                    spend_read.append(current)
+                    if isinstance(current, Elevation):
                         return "factor_unverified"
                     return await self._totp_enrolment_moved(None, current, checked=checked)
 
@@ -19059,10 +19090,14 @@ class AuthService:
             del opened  # the plaintext is not held past the check it was opened for
             if match.unspent is not None:
                 # A matching recovery code refused before its spend (BACKLOG #5783): it proved a
-                # code, so nothing is charged, and it is not spent, so it still signs in later.
+                # code, so nothing is charged, and it is not spent, so it still signs in later. A
+                # lost session or a lock was answered and audited by the read itself.
+                read = spend_read[-1] if spend_read else user
+                if isinstance(read, Elevation):
+                    return read
                 await self._audit(
                     "auth.mfa_failed",
-                    actor=user.username,
+                    actor=read.username,
                     detail=_json({"reason": match.unspent}),
                     client=client,
                 )
@@ -19824,6 +19859,7 @@ class AuthService:
             refusal = await before_spend()
             if refusal is not None:
                 if match is not None:
+                    match.matched = True
                     match.unspent = refusal
                 return False
         if match is not None:

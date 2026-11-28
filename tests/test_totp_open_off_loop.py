@@ -301,12 +301,13 @@ async def test_a_cell_that_does_not_open_still_takes_a_recovery_code(
         await store.close()
 
 
-async def test_a_cell_that_does_not_open_refuses_a_totp_code_as_a_wrong_code(
+async def test_a_cell_that_does_not_open_refuses_a_totp_code_uncharged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """BACKLOG #5783: with the cell unopened no secret is read, so a TOTP code, even the right one,
-    matches nothing and is charged as a wrong code; no recovery code is spent. RED when a TOTP code
-    passes, or when it is refused uncharged before the check, as before the ruling."""
+    cannot be judged. It is refused ``factor_unverified`` before the check and charged nothing, so
+    an outage cannot lock the holder out of the recovery codes the ruling keeps working; no
+    recovery code is spent. RED when a TOTP code passes or is charged."""
     store = await MessageStore.open(":memory:")
     try:
         service, identity, password, steps, _codes = await _totp_admin(
@@ -318,7 +319,9 @@ async def test_a_cell_that_does_not_open_refuses_a_totp_code_as_a_wrong_code(
         assert pending.ok and pending.token is not None
         assert not (await service.verify_mfa(pending.token, steps.next_code())).ok
         assert not await service.mfa_satisfied(pending.token)
-        assert await _second_step_failures(store, identity.user_id) == 1
+        assert await _second_step_failures(store, identity.user_id) == 0
+        rows = await store.list_audit(action="auth.mfa_failed")
+        assert any((r["detail"] or "").find("factor_unverified") >= 0 for r in rows), rows
         assert len(await store.get_recovery_code_hashes(identity.user_id)) == held
     finally:
         await store.close()
@@ -354,7 +357,7 @@ async def test_a_moved_cell_that_does_not_open_spends_no_recovery_code(
     """BACKLOG #5783: with the cell unopened there is no secret to compare a moved row against, so
     a row whose TOTP columns moved during the check is refused ``factor_unverified``. That is asked
     right before the spend, so the recovery code is neither spent nor charged. The move is stood in
-    for on the row read during the recovery-code walk. RED when the code is spent and then
+    for on the holder read during the recovery-code walk. RED when the code is spent and then
     refused."""
     from dataclasses import replace
 
@@ -371,12 +374,17 @@ async def test_a_moved_cell_that_does_not_open_spends_no_recovery_code(
             walking.append(True)
             return await real_argon2(*args, **kwargs)
 
-        real_load = service._load_user
+        real_current = service._factor_holder_current
         moved: list[bool] = []
 
-        async def cell_moved_meanwhile(user_id: str) -> VerifiedUser | None:
-            held = await real_load(user_id)
-            if not walking or held is None or held.row is None or held.row.totp_secret is None:
+        async def cell_moved_meanwhile(*args: Any, **kwargs: Any) -> Any:
+            held = await real_current(*args, **kwargs)
+            if (
+                not walking
+                or not isinstance(held, VerifiedUser)
+                or held.row is None
+                or held.row.totp_secret is None
+            ):
                 return held
             moved.append(True)
             return replace(held, row=replace(held.row, totp_secret="moved:" + held.row.totp_secret))
@@ -385,7 +393,7 @@ async def test_a_moved_cell_that_does_not_open_spends_no_recovery_code(
         assert pending.ok and pending.token is not None
         held = len(await store.get_recovery_code_hashes(identity.user_id))
         monkeypatch.setattr(service, "_argon2", note_the_walk)
-        monkeypatch.setattr(service, "_load_user", cell_moved_meanwhile)
+        monkeypatch.setattr(service, "_factor_holder_current", cell_moved_meanwhile)
         assert not (await service.verify_mfa(pending.token, codes[0])).ok
         assert moved, "no row read ran after the walk, so nothing moved"
         rows = await store.list_audit(action="auth.mfa_failed")

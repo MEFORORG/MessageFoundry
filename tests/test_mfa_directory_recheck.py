@@ -1714,9 +1714,9 @@ async def test_a_secret_that_does_not_open_for_the_check_still_takes_a_recovery_
     store: MessageStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """BACKLOG #3068, review of the merged head; BACKLOG #5783, owner ruling 2026-11-28. A TOTP
-    cell that does not open before the code is checked never raises: a TOTP code is refused, and a
-    valid recovery code still verifies while the cell stays unopenable. RED when: verify_mfa raises
-    ``CipherError``, a TOTP code passes, or the recovery code is refused."""
+    cell that does not open before the code is checked never raises, and a valid recovery code
+    still verifies while the cell stays unopenable. RED when: verify_mfa raises ``CipherError``,
+    or the recovery code is refused."""
     service = AuthService(store, _settings())
     identity, first, _ = await login_admin(service)
     enroll = await service.begin_mfa_enrollment(identity)
@@ -1736,20 +1736,12 @@ async def test_a_secret_that_does_not_open_for_the_check_still_takes_a_recovery_
         mechanism=SessionMechanism.PASSWORD,
         idp_auth_time=None,
     )
-    real_open = store.open_totp_secret
-    state = {"broken": True}
 
-    def _sometimes_refuses(*args: Any) -> str | None:
-        if state["broken"]:
-            raise CipherError("synthetic: the cell does not open")
-        return real_open(*args)
+    def _refuses(*_args: Any) -> str | None:
+        raise CipherError("synthetic: the cell does not open")
 
-    monkeypatch.setattr(store, "open_totp_secret", _sometimes_refuses)
+    monkeypatch.setattr(store, "open_totp_secret", _refuses)
 
-    refused = await service.verify_mfa(token, fresh_totp(enroll.secret))
-
-    assert refused.ok is False and not refused.session_lost and not refused.locked
-    assert state["broken"]  # the recovery code is checked with the cell still unopenable
     assert (await service.verify_mfa(token, confirmed.recovery_codes[0])).ok
 
 
