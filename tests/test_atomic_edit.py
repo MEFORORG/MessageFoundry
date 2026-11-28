@@ -639,7 +639,9 @@ def test_a_foreign_owners_file_can_be_edited_again_on_windows(
         monkeypatch.setattr(store_mod, "_current_user_sid", lambda: _EDITOR_SID)
     else:
         engine = _SERVICE_SID
-        monkeypatch.setattr(atomic_edit, "_foreign_windows_owner", lambda _path: _SERVICE_SID)
+        monkeypatch.setattr(
+            atomic_edit, "_foreign_windows_owner", lambda _path, _owner: _SERVICE_SID
+        )
 
     for text in (b"x = 1\n", b"x = 2\n"):
         atomic_edit.replace_validated(path, text, _noop)
@@ -925,7 +927,48 @@ def test_who_counts_as_another_owner(
     monkeypatch.setattr(store_mod, "_current_user_sid", lambda: editor)
     monkeypatch.setattr(restricted_mod, "administrators_enabled", lambda: admins)
 
-    assert atomic_edit._foreign_windows_owner(tmp_path / "x.toml") == foreign
+    path = tmp_path / "x.toml"
+    read = atomic_edit._owner_of(path)
+    assert read is not None
+    assert atomic_edit._foreign_windows_owner(path, read) == foreign
+
+
+@windows_only
+@pytest.mark.parametrize("descriptor", [None, "D:P"], ids=["unreadable", "no-owner"])
+@pytest.mark.parametrize("refusal", [WiringError, None], ids=["refusal-type", "os-error"])
+def test_an_owner_that_cannot_be_read_is_refused_on_windows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    descriptor: str | None,
+    refusal: type[Exception] | None,
+) -> None:
+    # The edit cannot tell whether another account owns the file, so it must not make the
+    # owner-only rewrite, which would drop that account's grant (vault BACKLOG #5619). RED on
+    # origin/main: an unread owner read as this account's own, and the edit replaced the file.
+    import messagefoundry.store.store as store_mod
+
+    path = tmp_path / "connections.toml"
+    path.write_text(CONNECTIONS_TOML, encoding="utf-8")
+    before = path.read_bytes()
+    real_read = store_mod._read_dacl_sddl
+
+    def _owner_unread(target: Path, *, owner: bool = False) -> str | None:
+        return descriptor if owner and target == path else real_read(target, owner=owner)
+
+    monkeypatch.setattr(store_mod, "_read_dacl_sddl", _owner_unread)
+    secured: list[Path] = []
+    monkeypatch.setattr(atomic_edit, "_secure_file", lambda target, **_kw: secured.append(target))
+
+    expected: type[Exception] = refusal if refusal is not None else OSError
+    with pytest.raises(expected, match="could not read which account owns it") as caught:
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=refusal)
+
+    if refusal is None:
+        assert isinstance(caught.value, OSError) and caught.value.errno == errno.EACCES
+    assert str(path.parent) not in str(caught.value.args[0])
+    assert path.read_bytes() == before
+    assert secured == []
+    assert _leftovers(path.parent) == []
 
 
 @EDITORS

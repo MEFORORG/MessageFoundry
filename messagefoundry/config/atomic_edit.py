@@ -54,7 +54,8 @@ directory's list, which can hold more entries.
 A config file that is itself a link is refused rather than replaced: the rename would put a detached
 regular file where the link was and leave its target unedited. So is one whose status cannot be
 read for any reason but there being no file to lose, since the edit could not tell whether it is
-a link.
+a link, and on Windows one whose owner cannot be read from its security descriptor, since the edit
+could not tell whether another account owns it and so must keep its grant.
 
 The candidate keeps the live file's NAME because the loaders read meaning from it: a code set's name is
 its file stem and its format is its suffix, and ``connections.toml`` is found by name. ``companions``
@@ -405,7 +406,8 @@ def replace_validated(
     written, as ``refused_error(message)``, or with no ``refused_error`` as an ``OSError``
     (``ELOOP``). A ``path`` whose status cannot be read for any reason but there being no file to
     lose is refused too, as ``refused_error(message)``, or with no ``refused_error`` as the error
-    the status read raised (:func:`_status_or_refuse`). The private directory is removed either way, and a
+    the status read raised (:func:`_status_or_refuse`), and so on Windows is a regular file whose
+    owner cannot be read (:func:`_live_security`). The private directory is removed either way, and a
     stale one a killed editor of ``path`` left behind is removed first.
 
     On Windows the replace rides out a momentary hold on either file, such as a virus scanner reading
@@ -420,7 +422,7 @@ def replace_validated(
 
     status = _status_or_refuse(path, refused_error)
     _refuse_a_link(path, status, refused_error)
-    live = _live_security(path, status)
+    live = _live_security(path, status, refused_error)
     _remove_stale_candidates(path)
     with refused_as(path, refused_error, "create its edit candidate"):
         private = Path(
@@ -533,7 +535,7 @@ def _status_or_refuse(
     and names neither the path nor the file. The link check and, on POSIX, the owner read both judge this one read
     (vault BACKLOG #5619).
     On Windows the owner is read again from the file's security descriptor, and an owner that
-    cannot be read there still leads to the owner-only rewrite (:func:`_foreign_windows_owner`).
+    cannot be read there is refused (:func:`_live_security`).
     Any other failure is refused, as ``refused_error(message)`` (:func:`_refusal`, which logs the
     full error) or with no ``refused_error`` as the ``OSError`` itself, since the edit could not
     tell whether the file is a link. That includes a share Windows says it cannot reach
@@ -586,13 +588,30 @@ def _refuse_a_link(
     raise refused_error(message)
 
 
-def _live_security(path: Path, status: os.stat_result | None) -> _LiveSecurity:
+def _live_security(
+    path: Path, status: os.stat_result | None, refused_error: Callable[[str], Exception] | None
+) -> _LiveSecurity:
     """Whose the live file is, where the edit must keep it so; see :class:`_LiveSecurity`.
-    ``status`` is its ``lstat``, ``None`` for a file the edit creates."""
+    ``status`` is its ``lstat``, ``None`` for a file the edit creates.
+
+    On Windows a regular file whose owner cannot be read from its security descriptor is refused,
+    as ``refused_error(message)`` or with no ``refused_error`` as an ``OSError`` (``EACCES``),
+    before anything is written (vault BACKLOG #5619): the edit could not tell whether another
+    account owns it, and the owner-only rewrite would drop that account's grant."""
     if status is None or not stat.S_ISREG(status.st_mode):
         return _LiveSecurity()
     if sys.platform == "win32":
-        return _LiveSecurity(windows_owner=_foreign_windows_owner(path))
+        owner = _owner_of(path)
+        if owner is None:
+            message = (
+                f"{path.name} was not changed: this account could not read which account owns "
+                "it, so the edit could not keep that account's access to it. Give this account "
+                "the right to read the file's permissions, or edit it as the account that owns it"
+            )
+            if refused_error is None:
+                raise OSError(errno.EACCES, message, str(path))
+            raise refused_error(message)
+        return _LiveSecurity(windows_owner=_foreign_windows_owner(path, owner))
     euid = os.geteuid()
     if euid == 0 and (status.st_uid, status.st_gid) != (euid, os.getegid()):
         return _LiveSecurity(posix_owner=(status.st_uid, status.st_gid))
@@ -628,12 +647,12 @@ def _owner_of(path: Path) -> str | None:
     return _canonical_sid(match.group(1)) if match is not None else None
 
 
-def _foreign_windows_owner(path: Path) -> str | None:
-    """The SID of the account that owns ``path`` when that is not this process's account, else
-    ``None``. ``None`` too when the owner, the token or the token's groups cannot be read, and for
-    an owner many accounts hold, such as Users; the edit then makes the owner-only rewrite, which
-    grants the editing account alone where the token can be read (the module docstring says what
-    happens where it cannot).
+def _foreign_windows_owner(path: Path, owner: str) -> str | None:
+    """``owner``, the SID that owns ``path`` as :func:`_owner_of` read it, when that is not this
+    process's account, else ``None``. ``None`` too when the token or the token's groups cannot be
+    read, and for an owner many accounts hold, such as Users; the edit then makes the owner-only
+    rewrite, which grants the editing account alone where the token can be read (the module
+    docstring says what happens where it cannot).
 
     Administrators as the owner is this account's own when its token holds Administrators enabled:
     that is the default owner of an elevated administrator's files on Windows Server, and such a
@@ -647,9 +666,8 @@ def _foreign_windows_owner(path: Path) -> str | None:
     )
     from messagefoundry.store.store import _current_user_sid
 
-    owner = _owner_of(path)
     editor = _current_user_sid()
-    if owner is None or editor is None or owner == editor:
+    if editor is None or owner == editor:
         return None
     # An owner many accounts hold is never granted the file: the owner-only rewrite drops it.
     if _is_broad_group(owner) or _is_package_sid(owner):
