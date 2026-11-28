@@ -2010,23 +2010,33 @@ _CONNECTION_NAME_SETTINGS: dict[str, tuple[str, str, str]] = {
 }
 
 
+def _unnamed_connection_ref_problem(
+    settings: Mapping[str, Any], direction: Literal["inbound", "outbound"]
+) -> str | None:
+    """The refusal :func:`refuse_unnamed_connection_refs` raises, without its location, or None."""
+    setting, kind, adr = _CONNECTION_NAME_SETTINGS[direction]
+    value = settings.get(setting)
+    if value is not None and (not isinstance(value, str) or not value.strip()):
+        return (
+            f"{setting} must be a non-empty {kind} name, written as a literal string "
+            f"(value withheld); env() is not accepted here ({adr})"
+        )
+    return None
+
+
 def refuse_unnamed_connection_refs(
     settings: Mapping[str, Any], where: str, *, direction: Literal["inbound", "outbound"]
 ) -> None:
     """Refuse an outbound's ``reingress_to``, or an inbound's ``reply_from``, set to anything but a
     non-blank literal string.
 
-    Run at declaration and again at build, because the settings dict stays mutable after the
-    declaration returns; build-check skips a ``deployed=False`` connection, so only the
-    declaration refuses one there. The message withholds the value: an ``env()`` reference's repr
-    carries its key and default (BACKLOG #5966)."""
-    setting, kind, adr = _CONNECTION_NAME_SETTINGS[direction]
-    value = settings.get(setting)
-    if value is not None and (not isinstance(value, str) or not value.strip()):
-        raise WiringError(
-            f"{where}: {setting} must be a non-empty {kind} name, written as a literal string "
-            f"(value withheld); env() is not accepted here ({adr})"
-        )
+    Run at declaration, again by :meth:`Registry.graph_problems` on the loaded graph (which sees a
+    ``deployed=False`` connection, as build-check does not), and again at build, because the
+    settings dict stays mutable after the declaration returns. The message withholds the value: an
+    ``env()`` reference's repr carries its key and default (BACKLOG #5966)."""
+    problem = _unnamed_connection_ref_problem(settings, direction)
+    if problem is not None:
+        raise WiringError(f"{where}: {problem}")
 
 
 def refuse_bool_literals(settings: Mapping[str, Any], where: str) -> None:
@@ -7472,6 +7482,17 @@ class Registry:
         # Before the other rules: some read the same literals laxly, and validate raises only the
         # first problem, so a symptom would hide the bad literal (vault BACKLOG #3234).
         yield from self.bool_literal_problems()
+        # A module can set an env() on reingress_to / reply_from after the declaration refused one;
+        # build-check skips a deployed=False connection, so this is what refuses it there (#5966).
+        directions: tuple[tuple[Literal["inbound", "outbound"], Mapping[str, Any]], ...] = (
+            ("inbound", self.inbound),
+            ("outbound", self.outbound),
+        )
+        for direction, table in directions:
+            for cname, conn in table.items():
+                problem = _unnamed_connection_ref_problem(conn.spec.settings, direction)
+                if problem is not None:
+                    yield f"{direction} connection {cname!r}: {problem}"
         for _rename_kind, attribute, kind in CASE_TWIN_TABLES:
             for first, second in case_twins(getattr(self, attribute)):
                 yield (

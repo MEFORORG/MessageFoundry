@@ -28,7 +28,7 @@ from messagefoundry.config.code_sets import load_code_set
 from messagefoundry.config.graph import build_wiring_graph
 from messagefoundry.config.impact import RenamePlan, apply_rename, plan_rename
 from messagefoundry.config.reachability import Reference
-from messagefoundry.config.wiring import WiringError, load_config
+from messagefoundry.config.wiring import EnvRef, WiringError, load_config
 from messagefoundry_toolkit.__main__ import main
 
 LOGIC = """\
@@ -638,20 +638,15 @@ def test_codeset_rename_moves_the_table_back_when_the_rename_lock_is_busy(
 
 def test_a_reply_from_env_default_naming_the_outbound_is_reported(tmp_path: Path) -> None:
     """An env() default is no keyword literal the plan rewrites, so it is reported, not passed.
-    The inbound build refuses an env() reply_from, so the module sets one after inbound() returns."""
-    declaration = (
-        'inbound("IB_HTTP", Http(port=18080, reply_from="OB_PARTNER"), router="r", '
-        "content_type=ContentType.JSON)"
-    )
-    assert declaration in PY_REPLY
-    body = PY_REPLY.replace("import Http,", "import Http, env,").replace(
-        declaration,
-        'spec = Http(port=18080, reply_from="OB_LITERAL")\n'
-        'inbound("IB_HTTP", spec, router="r", content_type=ContentType.JSON)\n'
-        'spec.settings["reply_from"] = env("REPLY_OB", default="OB_PARTNER")',
-    )
+    The load refuses an env() reply_from, so the test sets one after the load; the source keeps a
+    literal naming another outbound, so the plan finds no literal of OB_PARTNER to rewrite."""
+    body = PY_REPLY.replace('reply_from="OB_PARTNER"', 'reply_from="OB_LITERAL"')
     config_dir = _config(tmp_path, {"conn.py": body})
-    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_PARTNER", "OB_UPSTREAM")
+    registry = load_config(config_dir)
+    registry.inbound["IB_HTTP"].spec.settings["reply_from"] = EnvRef(
+        "reply_ob", default="OB_PARTNER"
+    )
+    plan = plan_rename(registry, config_dir, "outbound", "OB_PARTNER", "OB_UPSTREAM")
     assert plan.unresolved == (Reference("inbound", "IB_HTTP", "outbound", "OB_PARTNER"),)
 
 

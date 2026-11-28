@@ -11106,7 +11106,8 @@ def create_app(
             ],
             dynamic=sorted(
                 f"{kind}:{name}"
-                for kind, name in graph.dynamic
+                # The data-flow view drops reply_from edges, so it drops what only they mark.
+                for kind, name in graph.data_flow_dynamic
                 if identity.allowed_channels is None or (kind, name) in nodes
             ),
         )

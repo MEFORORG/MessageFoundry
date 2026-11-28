@@ -4,9 +4,9 @@
 ``config/wiring.py``, which both the ``.py`` and the ``connections.toml`` paths reach, refuses a set
 value that is not a non-blank string (BACKLOG #5966). These tests pin that refusal, from a ``.py``
 module and from ``connections.toml``, with and without a default, each with a literal control. The
-settings dict stays mutable after ``outbound()`` returns, so a ``.py`` module can still set an
-``env()`` there; the static wiring graph then marks the outbound dynamic rather than drop the edge
-silently, and a test pins that too."""
+settings dict stays mutable after ``outbound()`` returns; ``Registry.graph_problems`` refuses an
+``env()`` the module sets then, and one set after the load leaves the static wiring graph marking
+the outbound dynamic rather than drop the edge silently. A test pins that too."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from messagefoundry.config.graph import build_wiring_graph
-from messagefoundry.config.wiring import WiringError, load_config
+from messagefoundry.config.wiring import EnvRef, WiringError, load_config
 
 LOGIC = """\
 from messagefoundry import Send, handler, router
@@ -119,17 +119,16 @@ def test_toml_literal_reingress_to_loads(tmp_path: Path) -> None:
     assert reg.outbound["OB_PARTNER"].spec.settings["reingress_to"] == "IB_LOOP"
 
 
-def test_env_reingress_to_set_after_outbound_marks_the_graph_dynamic(tmp_path: Path) -> None:
-    body = """from messagefoundry import MLLP, File, Loopback, env, inbound, outbound
-
-inbound("IB_REQ", File(directory="in_req"), router="route_req")
-inbound("IB_LOOP", Loopback(), router="route_loop")
-spec = MLLP(host="127.0.0.1", port=2575, reingress_to="IB_LOOP")
-outbound("OB_PARTNER", spec)
-spec.settings["reingress_to"] = env("LOOP_TARGET", default="IB_LOOP")
-outbound("OB_RESULT", File(directory="out_result"))
-"""
-    graph = build_wiring_graph(load_config(_config(tmp_path, "connections.py", body)))
+def test_env_reingress_to_set_after_load_marks_the_graph_dynamic(tmp_path: Path) -> None:
+    # The load refuses an env() set by the module after outbound(); one set after the load is the
+    # shape left, and the graph marks it rather than drop the edge silently.
+    registry = load_config(
+        _config(tmp_path, "connections.py", REINGRESS_PY.format(value='"IB_LOOP"'))
+    )
+    registry.outbound["OB_PARTNER"].spec.settings["reingress_to"] = EnvRef(
+        "loop_target", default="IB_LOOP"
+    )
+    graph = build_wiring_graph(registry)
     assert graph.is_dynamic("outbound", "OB_PARTNER")
     assert not graph.is_dynamic("outbound", "OB_RESULT")
     assert graph.referrers("inbound", "IB_LOOP") == []

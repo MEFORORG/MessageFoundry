@@ -18,7 +18,7 @@ import pytest
 
 from messagefoundry.config.graph import build_wiring_graph
 from messagefoundry.config.settings import EgressSettings
-from messagefoundry.config.wiring import EnvRef, WiringError, load_config
+from messagefoundry.config.wiring import EnvRef, Registry, WiringError, load_config
 from messagefoundry.pipeline.wiring_runner import build_check_registry
 
 LOGIC = """\
@@ -92,9 +92,9 @@ def _assert_refused(config_dir: Path) -> None:
     _assert_withheld(str(caught.value))
 
 
-def _build_check(config_dir: Path) -> None:
+def _build_check(registry: Registry) -> None:
     build_check_registry(
-        load_config(config_dir),
+        registry,
         inbound_bind_host="127.0.0.1",
         env_values={},
         egress=EgressSettings(deny_by_default=False),
@@ -148,62 +148,106 @@ def test_toml_literal_reply_from_loads(tmp_path: Path) -> None:
     assert reg.inbound["IB_REQ"].spec.settings["reply_from"] == "OB_PARTNER"
 
 
-def test_env_reply_from_set_after_inbound_marks_the_graph_dynamic(tmp_path: Path) -> None:
-    body = """from messagefoundry import Http, Rest, env, inbound, outbound
+SET_AFTER_PY = """from messagefoundry import MLLP, File, Http, Loopback, Rest, env, inbound, outbound
 
+inbound("IB_FILE", File(directory="in_req"), router="route_req")
+inbound("IB_LOOP", Loopback(), router="route_req")
 spec = Http(port=18765, reply_from="OB_PARTNER")
-inbound("IB_REQ", spec, router="route_req")
-spec.settings["reply_from"] = env("REPLY_OB", default="OB_PARTNER")
+inbound("IB_REQ", spec, router="route_req", deployed={deployed})
+out = MLLP(host="127.0.0.1", port=2575, reingress_to="IB_LOOP")
+outbound("OB_MLLP", out, deployed={deployed})
 outbound("OB_PARTNER", Rest(url="https://partner.example/ingest", capture_response=True))
+{mutation}
 """
-    graph = build_wiring_graph(load_config(_config(tmp_path, "connections.py", body)))
+
+
+@pytest.mark.parametrize("deployed", [True, False])
+@pytest.mark.parametrize(
+    ("mutation", "refusal"),
+    [
+        (
+            f'spec.settings["reply_from"] = env("{SECRET_KEY}", default="{SECRET_DEFAULT}")',
+            "'IB_REQ': reply_from must be a non-empty outbound name",
+        ),
+        (
+            f'out.settings["reingress_to"] = env("{SECRET_KEY}", default="{SECRET_DEFAULT}")',
+            "'OB_MLLP': reingress_to must be a non-empty inbound name",
+        ),
+    ],
+)
+def test_env_set_after_the_declaration_is_refused_at_load(
+    tmp_path: Path, deployed: bool, mutation: str, refusal: str
+) -> None:
+    # The declaration saw a literal; Registry.graph_problems sees the env() on the loaded graph,
+    # deployed=False included, which build-check skips.
+    body = SET_AFTER_PY.format(deployed=deployed, mutation=mutation)
+    with pytest.raises(WiringError, match=refusal) as caught:
+        load_config(_config(tmp_path, "connections.py", body))
+    _assert_withheld(str(caught.value))
+
+
+def _loaded(tmp_path: Path) -> Registry:
+    """The literal config, loaded; a test then changes a setting after the load, the one way
+    left to reach a non-string name setting."""
+    body = SET_AFTER_PY.format(deployed=True, mutation="")
+    return load_config(_config(tmp_path, "connections.py", body))
+
+
+def test_env_reply_from_set_after_load_marks_the_graph_dynamic(tmp_path: Path) -> None:
+    registry = _loaded(tmp_path)
+    registry.inbound["IB_REQ"].spec.settings["reply_from"] = EnvRef(
+        "reply_ob", default="OB_PARTNER"
+    )
+    graph = build_wiring_graph(registry)
     assert graph.is_dynamic("inbound", "IB_REQ")
     relations = [e.relation for e in graph.referrers("outbound", "OB_PARTNER")]
     assert "reply_from" not in relations
     assert not graph.dangling
+    # Its data-flow edges are complete, so the data-flow view does not list it.
+    assert ("inbound", "IB_REQ") not in graph.data_flow_dynamic
+
+
+def test_env_reingress_to_set_after_load_is_data_flow_dynamic(tmp_path: Path) -> None:
+    registry = _loaded(tmp_path)
+    registry.outbound["OB_MLLP"].spec.settings["reingress_to"] = EnvRef("loop", default="IB_LOOP")
+    graph = build_wiring_graph(registry)
+    assert ("outbound", "OB_MLLP") in graph.data_flow_dynamic
+
+
+def test_a_blank_reply_from_set_after_load_is_skipped(tmp_path: Path) -> None:
+    # "" is off to every runtime reader, as on origin/main: no edge, no dangling, no marker.
+    registry = _loaded(tmp_path)
+    registry.inbound["IB_REQ"].spec.settings["reply_from"] = ""
+    graph = build_wiring_graph(registry)
+    assert not graph.dangling
+    assert not graph.is_dynamic("inbound", "IB_REQ")
 
 
 def test_literal_reply_from_is_not_dynamic(tmp_path: Path) -> None:
-    body = REPLY_PY.format(value='"OB_PARTNER"', deployed=True)
-    graph = build_wiring_graph(load_config(_config(tmp_path, "connections.py", body)))
-    assert not graph.is_dynamic("inbound", "IB_REQ")
+    graph = build_wiring_graph(_loaded(tmp_path))
+    assert not graph.dynamic
     assert "reply_from" in [e.relation for e in graph.referrers("outbound", "OB_PARTNER")]
 
 
-def test_env_reply_from_set_after_inbound_is_refused_at_build_check(tmp_path: Path) -> None:
-    # Loads, since the declaration saw a literal; build-check refuses it before the target lookup,
-    # whose refusal would quote the reference's repr, key and default included.
-    body = f"""from messagefoundry import Http, Rest, env, inbound, outbound
-
-spec = Http(port=18765, reply_from="OB_PARTNER")
-inbound("IB_REQ", spec, router="route_req")
-spec.settings["reply_from"] = env("{SECRET_KEY}", default="{SECRET_DEFAULT}")
-outbound("OB_PARTNER", Rest(url="https://partner.example/ingest", capture_response=True))
-"""
-    config_dir = _config(tmp_path, "connections.py", body)
-    with pytest.raises(WiringError, match="reply_from must be a non-empty outbound name") as caught:
-        _build_check(config_dir)
+@pytest.mark.parametrize(
+    ("direction", "name", "setting", "refusal"),
+    [
+        ("inbound", "IB_REQ", "reply_from", "reply_from must be a non-empty outbound name"),
+        ("outbound", "OB_MLLP", "reingress_to", "reingress_to must be a non-empty inbound name"),
+    ],
+)
+def test_env_set_after_load_is_refused_at_build_check(
+    tmp_path: Path, direction: str, name: str, setting: str, refusal: str
+) -> None:
+    # Build-check refuses it before any lookup whose refusal would quote the reference's repr.
+    registry = _loaded(tmp_path)
+    table = registry.inbound if direction == "inbound" else registry.outbound
+    table[name].spec.settings[setting] = EnvRef(SECRET_KEY.lower(), default=SECRET_DEFAULT)
+    with pytest.raises(WiringError, match=refusal) as caught:
+        _build_check(registry)
     _assert_withheld(str(caught.value))
 
 
-def test_env_reingress_to_set_after_outbound_is_refused_at_build_check(tmp_path: Path) -> None:
-    body = f"""from messagefoundry import MLLP, File, Loopback, env, inbound, outbound
-
-inbound("IB_REQ", File(directory="in_req"), router="route_req")
-inbound("IB_LOOP", Loopback(), router="route_req")
-spec = MLLP(host="127.0.0.1", port=2575, reingress_to="IB_LOOP")
-outbound("OB_PARTNER", spec)
-spec.settings["reingress_to"] = env("{SECRET_KEY}", default="{SECRET_DEFAULT}")
-"""
-    config_dir = _config(tmp_path, "connections.py", body)
-    with pytest.raises(
-        WiringError, match="reingress_to must be a non-empty inbound name"
-    ) as caught:
-        _build_check(config_dir)
-    _assert_withheld(str(caught.value))
-
-
-def test_literal_reply_from_passes_build_check(tmp_path: Path) -> None:
+def test_literal_config_passes_build_check(tmp_path: Path) -> None:
     # The control: the refusal is not what fails a literal config.
-    body = REPLY_PY.format(value='"OB_PARTNER"', deployed=True)
-    _build_check(_config(tmp_path, "connections.py", body))
+    _build_check(_loaded(tmp_path))
