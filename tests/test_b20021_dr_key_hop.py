@@ -1,0 +1,278 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""DR backup key resolution and failure records (vault BACKLOG #5886, #5887, #5888).
+
+* #5888: ``run_restore_verify`` and a backup pass resolve the store key off the event loop for the
+  providers that read no key file and write no custody, so a key service that does not answer
+  neither stalls the loop nor keeps a caller's timeout from firing.
+* #5886: a key that will not resolve, or a store key that is not base64, reaches the caller as the
+  typed error its key handling already reports, through the new hop too.
+* #5887: a failed backup's audit row records a staging leftover whole in its own field, and its
+  ``error`` keeps the ``.part`` name and the cause.
+
+Synthetic settings and keys only; no real key service is dialled."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from messagefoundry.config.settings import BackupSettings, StoreSettings
+from messagefoundry.pipeline import dr_backup
+from messagefoundry.pipeline.dr_backup import BackupError, BackupRunner
+from messagefoundry.store import base as store_base
+from messagefoundry.store.base import StoreCipherConfigError
+from messagefoundry.store.keyprovider import KeyProviderError
+
+#: How long a blocked fake provider holds on before it gives up by itself, so a run of the old
+#: code ends instead of hanging the suite.
+_BLOCK = 2.0
+#: A caller's timeout well under _BLOCK.
+_TIMEOUT = 0.2
+
+
+class _SlowKeys:
+    """A key resolve that blocks until released, or until _BLOCK passes, and records its thread."""
+
+    def __init__(self, answer: object) -> None:
+        self.release = threading.Event()
+        self.threads: list[threading.Thread] = []
+        self._answer = answer
+
+    def __call__(self, *_a: object, **_kw: object) -> Any:
+        self.threads.append(threading.current_thread())
+        self.release.wait(_BLOCK)
+        return self._answer
+
+
+async def _times_out_while_the_loop_runs(call: Any, slow: _SlowKeys) -> None:
+    """Await ``call`` under _TIMEOUT beside a ticker: the timeout fires well before ``slow`` would
+    give up, the loop ticks meanwhile, and ``slow`` ran in a daemon thread of its own."""
+    ticks = 0
+
+    async def ticker() -> None:
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    task = asyncio.create_task(ticker())
+    start = time.monotonic()
+    try:
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(call, timeout=_TIMEOUT)
+        elapsed = time.monotonic() - start
+    finally:
+        task.cancel()
+        slow.release.set()
+    assert elapsed < _BLOCK / 2, elapsed
+    assert ticks > 0
+    assert slow.threads and slow.threads[0] is not threading.main_thread()
+    assert slow.threads[0].daemon
+
+
+async def test_restore_verify_resolves_a_slow_key_off_the_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The DR takeover's timeout fires on a key service that does not answer, and the loop keeps
+    running meanwhile. On origin/main the resolve ran on the loop, so neither held."""
+    slow = _SlowKeys([])
+    monkeypatch.setattr(dr_backup, "resolve_decrypt_keys", slow)
+    monkeypatch.setattr(
+        dr_backup, "_verify_archive_blocking", lambda **_kw: dr_backup.VerifyResult("PASS")
+    )
+    settings = StoreSettings(path=str(tmp_path / "msg.db"), key_provider="vault")
+    await _times_out_while_the_loop_runs(
+        dr_backup.run_restore_verify(str(tmp_path / "a.mfbak"), store_settings=settings), slow
+    )
+
+
+async def test_a_backup_pass_resolves_a_slow_key_off_the_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scheduled backup on a key service that does not answer stalls that pass, not the engine."""
+    slow = _SlowKeys(None)
+    monkeypatch.setattr(dr_backup, "resolve_active_key", slow)
+    runner = BackupRunner(
+        cast(Any, None),
+        BackupSettings(enabled=True, destination=str(tmp_path / "dest")),
+        store_settings=StoreSettings(path=str(tmp_path / "msg.db"), key_provider="env"),
+        config_dir=None,
+        instance="dev",
+    )
+    await _times_out_while_the_loop_runs(runner._do_backup(1.0), slow)
+
+
+@pytest.mark.parametrize(
+    ("settings", "off_loop"),
+    [
+        ({"key_provider": "vault"}, True),
+        ({"key_provider": "env"}, True),
+        ({"key_provider": "auto"}, True),
+        ({"key_provider": "dpapi"}, True),
+        # A key file's read runs its once-per-process access check; a thread left behind would hold it.
+        ({"key_provider": "auto", "encryption_key_file": "s.key"}, False),
+        ({"key_provider": "dpapi", "encryption_key_file": "s.key"}, False),
+        # Any key file set keeps it on the loop, even one `auto` would not load beside an env key.
+        ({"key_provider": "auto", "encryption_key": "k", "encryption_key_file": "s.key"}, False),
+        # The host resolve can convert and delete a custody handoff.
+        ({"key_provider": "host"}, False),
+    ],
+)
+def test_which_key_resolves_leave_the_loop(
+    tmp_path: Path, settings: dict[str, str], off_loop: bool
+) -> None:
+    store = StoreSettings(path=str(tmp_path / "msg.db"), **settings)  # type: ignore[arg-type]
+    assert dr_backup._key_resolves_off_loop(store) is off_loop
+
+
+def test_every_known_key_provider_is_classified() -> None:
+    """A provider added to the key seam is placed by a person: off the loop, off it without a key
+    file, or kept on it (``host``)."""
+    from messagefoundry.store.keyprovider import KNOWN_PROVIDERS
+
+    classified = (
+        *dr_backup._OFF_LOOP_KEY_PROVIDERS,
+        *dr_backup._OFF_LOOP_WITHOUT_A_KEY_FILE,
+        "host",
+    )
+    assert sorted(KNOWN_PROVIDERS) == sorted(classified)
+
+
+async def test_a_key_kept_on_the_loop_resolves_in_the_callers_thread(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[threading.Thread] = []
+
+    def _keys(*_a: object, **_kw: object) -> list[str]:
+        seen.append(threading.current_thread())
+        return []
+
+    monkeypatch.setattr(dr_backup, "resolve_decrypt_keys", _keys)
+    monkeypatch.setattr(
+        dr_backup, "_verify_archive_blocking", lambda **_kw: dr_backup.VerifyResult("PASS")
+    )
+    settings = StoreSettings(path=str(tmp_path / "msg.db"), key_provider="host")
+    result = await dr_backup.run_restore_verify(str(tmp_path / "a.mfbak"), store_settings=settings)
+    assert result.ok
+    assert seen == [threading.current_thread()]
+
+
+# --- #5886: key errors stay typed, through the hop too -------------------------------------------
+
+
+async def test_a_store_key_that_is_not_base64_is_a_store_cipher_config_error(
+    tmp_path: Path,
+) -> None:
+    """Not a raw ``binascii.Error``: the type the restore-verify and restore commands report as
+    could not start (BACKLOG #3471, #4878)."""
+    settings = StoreSettings(
+        path=str(tmp_path / "msg.db"), key_provider="env", encryption_key="not base64 at all!"
+    )
+    with pytest.raises(StoreCipherConfigError) as caught:
+        await dr_backup.run_restore_verify(str(tmp_path / "a.mfbak"), store_settings=settings)
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+    with pytest.raises(StoreCipherConfigError):
+        await dr_backup.run_restore(
+            str(tmp_path / "a.mfbak"),
+            dest_store_path=tmp_path / "restored.db",
+            store_settings=settings,
+        )
+
+
+async def test_a_provider_that_raises_is_a_key_provider_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An untyped failure inside a provider is replaced at the key seam, so neither entry point
+    lets a raw exception out."""
+
+    def _broken(*_a: object, **_kw: object) -> object:
+        raise RuntimeError("synthetic provider failure")
+
+    monkeypatch.setattr(store_base, "resolve_key_provider", _broken)
+    settings = StoreSettings(path=str(tmp_path / "msg.db"), key_provider="vault")
+    with pytest.raises(KeyProviderError):
+        await dr_backup.run_restore_verify(str(tmp_path / "a.mfbak"), store_settings=settings)
+    with pytest.raises(KeyProviderError):
+        await dr_backup.run_restore(
+            str(tmp_path / "a.mfbak"),
+            dest_store_path=tmp_path / "restored.db",
+            store_settings=settings,
+        )
+
+
+async def test_a_backup_pass_reports_a_bad_store_key_as_a_backup_error(tmp_path: Path) -> None:
+    recorded: list[dict[str, object]] = []
+
+    class _Store:
+        async def record_audit(self, _action: str, *, detail: str, **_kw: object) -> None:
+            recorded.append(json.loads(detail))
+
+    runner = BackupRunner(
+        cast(Any, _Store()),
+        BackupSettings(enabled=True, destination=str(tmp_path / "dest")),
+        store_settings=StoreSettings(
+            path=str(tmp_path / "msg.db"), key_provider="env", encryption_key="not base64!"
+        ),
+        config_dir=None,
+        instance="dev",
+    )
+    with pytest.raises(BackupError):
+        await runner.run_once(now=1.0)
+    assert [r["outcome"] for r in recorded] == ["error"]
+
+
+# --- #5887: the leftover is a field of the failure record ----------------------------------------
+
+
+async def test_a_failed_backups_record_keeps_the_leftover_the_part_name_and_the_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The leftover led the message, so the 200-character cut of the row's ``error`` dropped the
+    ``.part`` name and the cause on origin/main. It is now a field of its own, whole."""
+    leftover = "staging directory mefor-verify-leftover7 could not be removed " + "z" * 150
+
+    def _faulted_verify(**_kw: object) -> object:
+        exc = sqlite3.OperationalError("disk I/O error")
+        exc.sqlite_errorcode = sqlite3.SQLITE_IOERR
+        exc.add_note(leftover)
+        raise exc
+
+    recorded: list[dict[str, object]] = []
+
+    class _Store:
+        async def record_audit(self, _action: str, *, detail: str, **_kw: object) -> None:
+            recorded.append(json.loads(detail))
+
+    monkeypatch.setattr(dr_backup, "_verify_archive_blocking", _faulted_verify)
+    runner = BackupRunner(
+        cast(Any, _Store()),
+        BackupSettings(enabled=True, destination=str(tmp_path / "dest"), verify_after_backup=True),
+        store_settings=StoreSettings(path=str(tmp_path / "msg.db")),
+        config_dir=None,
+        instance="dev",
+    )
+    name = "mefor-backup-dev-20261128T000000Z.mfbak"
+    with pytest.raises(BackupError) as caught:
+        await runner._verify_and_publish(
+            tmp_path / f"{name}.part",
+            tmp_path / name,
+            key=None,
+            staging_root=tmp_path,
+            secure=False,
+        )
+    # The message an alert carries still leads with the leftover.
+    assert str(caught.value).startswith(leftover)
+    await runner._record_failure(caught.value.kind, caught.value, 1.0)
+    (detail,) = recorded
+    assert detail["staging_leftover"] == leftover
+    error = str(detail["error"])
+    assert f"{name}.part" in error and "disk I/O error" in error
+    assert leftover not in error
