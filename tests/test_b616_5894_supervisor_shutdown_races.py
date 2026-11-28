@@ -23,6 +23,7 @@ from messagefoundry.pipeline.supervisor import (
     Supervisor,
     _restore_signal,
     _run_supervisor,
+    _ShutdownRoute,
     _stop_crl_reload,
 )
 from tests.test_supervisor import _spec
@@ -670,6 +671,17 @@ async def test_a_fatal_watcher_exit_is_not_replaced_when_the_drain_task_is_cance
 # a Windows event loop's does. raise_signal runs the handler on this, the main, thread.
 
 
+def _save_signals() -> dict[signal.Signals, object]:
+    """Every handler the code under test may replace on the Windows path, so a test that fails
+    before the code's own undo runs still leaves none pointing at a closed loop."""
+    return {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+
+
+def _restore_signals(saved: dict[signal.Signals, object]) -> None:
+    for sig, handler in saved.items():
+        signal.signal(sig, handler)  # type: ignore[arg-type]
+
+
 def _windows_like_loop() -> asyncio.AbstractEventLoop:
     loop = asyncio.new_event_loop()
 
@@ -686,7 +698,7 @@ def _two_ctrl_c_during_the_drain(
     """Run ``_run_supervisor`` under ``asyncio.run``, send Ctrl-C, then a second one once the drain
     has asked the child to stop. Return the exit code, or what escaped ``asyncio.run``. When given
     ``handlers``, it gets the SIGINT handler from before and after ``_run_supervisor``."""
-    previous = signal.getsignal(signal.SIGINT)
+    previous = _save_signals()
     specs = [_spec("default")]
 
     async def main() -> int:
@@ -715,7 +727,7 @@ def _two_ctrl_c_during_the_drain(
     except BaseException as exc:  # noqa: BLE001 - the escape is the defect under test
         return exc
     finally:
-        signal.signal(signal.SIGINT, previous)
+        _restore_signals(previous)
 
 
 @pytest.mark.timeout(30)
@@ -820,7 +832,7 @@ class _HungCrlReload:
 def test_a_ctrl_c_on_windows_during_the_crl_stop_keeps_the_exit_code() -> None:
     # supervise returns 3 from inside a try whose finally stops the CRL reload. A Ctrl-C there must
     # cut that wait, not cancel the main task, which would lose the 3.
-    previous = signal.getsignal(signal.SIGINT)
+    previous = _save_signals()
 
     async def main() -> int:
         crl = _HungCrlReload()
@@ -841,12 +853,25 @@ def test_a_ctrl_c_on_windows_during_the_crl_stop_keeps_the_exit_code() -> None:
     except BaseException as exc:  # noqa: BLE001 - the escape is the defect under test
         outcome = exc
     finally:
-        signal.signal(signal.SIGINT, previous)
+        _restore_signals(previous)
     assert outcome == 3
 
 
+@pytest.mark.timeout(30)
+@pytest.mark.asyncio
+async def test_a_signal_between_the_phases_cuts_the_crl_stop_that_follows() -> None:
+    # The supervisor has returned, so its phase declines the signal; the CRL stop takes it on
+    # entry, and does not wait out a hung pass.
+    route = _ShutdownRoute()
+    route.enter(lambda: False)
+    route.fire()
+    route.leave()
+    crl = _HungCrlReload()
+    await asyncio.wait_for(_stop_crl_reload(crl, True, route=route), 5)  # type: ignore[arg-type]
+
+
 def test_a_handler_not_installed_from_python_is_restored_as_the_default() -> None:
-    previous = signal.getsignal(signal.SIGINT)
+    previous = _save_signals()
 
     def ours(signum: int, frame: object) -> None:
         pass
@@ -856,4 +881,4 @@ def test_a_handler_not_installed_from_python_is_restored_as_the_default() -> Non
         _restore_signal(signal.SIGINT, ours, None)
         assert signal.getsignal(signal.SIGINT) is signal.SIG_DFL
     finally:
-        signal.signal(signal.SIGINT, previous)
+        _restore_signals(previous)
