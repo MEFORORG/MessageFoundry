@@ -245,9 +245,9 @@ def test_the_generated_key_remedy_names_a_server_stores_mint_folder_for_what_it_
         assert "[store].path" not in remedy
     else:
         assert "the store's directory" not in remedy
-        assert "the folder its store path resolves to (--db, or [store].path)" in remedy
+        assert "the folder that holds its store path (--db, or [store].path)" in remedy
         assert "keep the store" not in remedy and "keep that store path" in remedy
-        assert "resolves to (--db, or [store].path), which a PostgreSQL or SQL Server" in remedy
+        assert "(--db, or [store].path), which a PostgreSQL or SQL Server" in remedy
 
 
 @pytest.mark.parametrize("refused", [False, True], ids=["passes", "refused"])

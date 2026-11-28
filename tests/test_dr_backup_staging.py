@@ -1140,6 +1140,7 @@ def test_the_staging_root_asks_for_no_group_or_other_write_on_posix_only(
 
     def record(self: Path, *args: object, **kwargs: object) -> None:
         seen.append(kwargs.pop("mode", args[0] if args else None))
+        assert kwargs == {"parents": True, "exist_ok": True}
         real_mkdir(self, parents=True, exist_ok=True)
 
     monkeypatch.setattr(Path, "mkdir", record)

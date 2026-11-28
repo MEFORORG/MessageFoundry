@@ -932,7 +932,7 @@ def test_who_counts_as_another_owner(
 
 
 @windows_only
-@pytest.mark.parametrize("unread", ["token", "groups"])
+@pytest.mark.parametrize("unread", ["token", "token-broad-owner", "groups"])
 @pytest.mark.parametrize("refusal", [WiringError, None], ids=["refusal-type", "os-error"])
 def test_an_owner_the_edit_cannot_judge_is_refused_on_windows(
     tmp_path: Path,
@@ -958,8 +958,14 @@ def test_an_owner_the_edit_cannot_judge_is_refused_on_windows(
     def _groups_unread() -> bool:
         raise restricted_mod.RestrictedFileError("refused for the test")
 
-    if unread == "token":
+    def _users_own_it(target: Path, *, owner: bool = False) -> str | None:
+        return "O:BUD:P" if owner and target == path else real_read(target, owner=owner)
+
+    if unread.startswith("token"):
+        # A broad owner too: with no token the file could not be restricted to this account.
         monkeypatch.setattr(store_mod, "_current_user_sid", lambda: None)
+        if unread == "token-broad-owner":
+            monkeypatch.setattr(store_mod, "_read_dacl_sddl", _users_own_it)
     else:
         monkeypatch.setattr(store_mod, "_read_dacl_sddl", _administrators_own_it)
         monkeypatch.setattr(store_mod, "_current_user_sid", lambda: _EDITOR_SID)

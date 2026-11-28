@@ -409,8 +409,8 @@ def replace_validated(
     written, as ``refused_error(message)``, or with no ``refused_error`` as an ``OSError``
     (``ELOOP``). A ``path`` whose status cannot be read for any reason but there being no file to
     lose is refused too, as ``refused_error(message)``, or with no ``refused_error`` as the error
-    the status read raised (:func:`_status_or_refuse`), and so on Windows is a regular file whose
-    owner cannot be read (:func:`_live_security`). The private directory is removed either way, and a
+    the status read raised (:func:`_status_or_refuse`). On Windows a regular file whose owner
+    the edit cannot read or judge is refused as well, as :func:`_live_security` says. The private directory is removed either way, and a
     stale one a killed editor of ``path`` left behind is removed first.
 
     On Windows the replace rides out a momentary hold on either file, such as a virus scanner reading
@@ -621,13 +621,20 @@ def _live_security(
             message = (
                 f"{path.name} was not changed: this account could not read which account owns "
                 "it, so the edit could not keep that account's access to it. Give this account "
-                "the right to read the file's permissions, or edit it as the account that owns it"
+                "the right to read the file's permissions, or edit it as the account that owns it. "
+                "Where it can read them, the file's security descriptor names no owner this account "
+                "can convert, or the file went away during the edit"
             )
             _refuse(path, errno.EACCES, message, refused_error)
         try:
             foreign = _foreign_windows_owner(path, owner)
         except _OwnerUndecided as exc:
-            _log.warning("refused an edit of %s: %s", scrub_log_argument(str(path)), exc)
+            _log.warning(
+                "refused an edit of %s: %s (%s)",
+                scrub_log_argument(str(path)),
+                exc,
+                exc.__cause__ or "no further detail",
+            )
             _refuse(path, errno.EACCES, f"{path.name} was not changed: {exc}", refused_error)
         return _LiveSecurity(windows_owner=foreign)
     euid = os.geteuid()
@@ -673,10 +680,10 @@ class _OwnerUndecided(Exception):
 def _foreign_windows_owner(path: Path, owner: str) -> str | None:
     """``owner``, the SID that owns ``path`` as :func:`_owner_of` read it, when that is not this
     process's account, else ``None``. ``None`` too for an owner many accounts hold, such as Users;
-    the edit then makes the owner-only rewrite, which grants the editing account alone. Otherwise
-    raises :class:`_OwnerUndecided` when this process's token cannot be read, or, for an
-    Administrators owner, its groups, since the answer then rests on what could not be read
-    (vault BACKLOG #5619).
+    the edit then makes the owner-only rewrite, which grants the editing account alone. Raises
+    :class:`_OwnerUndecided` when this process's token cannot be read, whatever the owner, or, for
+    an Administrators owner, when its groups cannot be read, since the answer then rests on what
+    could not be read (vault BACKLOG #5619).
 
     Administrators as the owner is this account's own when its token holds Administrators enabled:
     that is the default owner of an elevated administrator's files on Windows Server, and such a
@@ -690,16 +697,18 @@ def _foreign_windows_owner(path: Path, owner: str) -> str | None:
     )
     from messagefoundry.store.store import _current_user_sid
 
+    editor = _current_user_sid()
+    if editor is None:
+        # Before the broad-owner check: with no token the edit could not restrict the file to
+        # this account either, so even a broad owner's file would keep the staging list.
+        raise _OwnerUndecided(
+            "this process's account could not be read from its token, so the edit could neither "
+            "restrict the file to it nor tell whether another account owns the file and must keep "
+            "its access to it. Edit it once this process's token can be read"
+        )
     # An owner many accounts hold is never granted the file: the owner-only rewrite drops it.
     if _is_broad_group(owner) or _is_package_sid(owner):
         return None
-    editor = _current_user_sid()
-    if editor is None:
-        raise _OwnerUndecided(
-            "this process's account could not be read from its token, so the edit could not tell "
-            "whether another account owns the file and must keep its access to it. Edit it as the "
-            "account that owns it"
-        )
     if owner == editor:
         return None
     if owner == ADMINISTRATORS_SID:
@@ -707,11 +716,7 @@ def _foreign_windows_owner(path: Path, owner: str) -> str | None:
             if administrators_enabled():
                 return None
         except RestrictedFileError as exc:
-            _log.warning(
-                "could not read this process's groups for %s: %s",
-                scrub_log_argument(str(path)),
-                exc,
-            )
+            # The caller logs the refusal, with this cause.
             raise _OwnerUndecided(
                 "this process's groups could not be read, so the edit could not tell whether "
                 "the Administrators group that owns the file is this account's own and must "

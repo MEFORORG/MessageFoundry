@@ -9013,11 +9013,11 @@ def _generated_tls_key_remedy(state_dir: Path, *, file_backed_store: bool = True
     if file_backed_store:
         holder, place = "that is the store's directory", "the store"
     else:
-        # The folder the store path resolves to, as --db or [store].path names it, though such a
-        # store keeps no data there.
+        # The folder that holds the store path, as --db or [store].path names it, though such a
+        # store keeps no data there (api.tls.generated_state_dir).
         holder = (
-            "that is the directory the engine mints its own pair in, the folder its store path "
-            "resolves to (--db, or [store].path), which a PostgreSQL or SQL Server store keeps no "
+            "that is the directory the engine mints its own pair in, the folder that holds its "
+            "store path (--db, or [store].path), which a PostgreSQL or SQL Server store keeps no "
             "data in"
         )
         place = "that store path"
