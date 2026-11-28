@@ -287,6 +287,60 @@ def _conversions(nodes: list[ast.stmt]) -> list[str]:
     return found
 
 
+_WITHS = (ast.With, ast.AsyncWith)
+# Handler types under which a TimeoutError can be caught, so each such arm must tell the expiry.
+_TIMEOUT_CATCHERS = frozenset({"TimeoutError", "OSError", "Exception", "BaseException"})
+
+
+def _tells_expiry(handler: ast.ExceptHandler, name: str) -> bool:
+    """Whether ``handler`` opens with ``if not <name>.expired(): raise``, a bare re-raise."""
+    first = handler.body[0]
+    if not (isinstance(first, ast.If) and not first.orelse and len(first.body) == 1):
+        return False
+    test, then = first.test, first.body[0]
+    if not (isinstance(then, ast.Raise) and then.exc is None):
+        return False
+    if not (isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not)):
+        return False
+    probe = test.operand
+    return (
+        isinstance(probe, ast.Call)
+        and not probe.args
+        and not probe.keywords
+        and isinstance(probe.func, ast.Attribute)
+        and probe.func.attr == "expired"
+        and isinstance(probe.func.value, ast.Name)
+        and probe.func.value.id == name
+    )
+
+
+def _expiry_told(item: ast.withitem, with_node: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
+    """Owner ruling 2026-11-28, owner ruling in the Manager's session ("Amend census"): a
+    ``timeout()`` with-item enclosing the release is accepted only where the bounded code tells its
+    own expiry from an outside cancel. The item is one ``timeout()`` or ``timeout_at()`` call, with
+    no other converting call inside it, bound ``as <name>``; the ``with`` is in the body of a
+    ``try`` with a handler naming ``TimeoutError``; and every handler of that ``try`` that could
+    catch a ``TimeoutError`` opens with ``if not <name>.expired(): raise``. The release's own
+    ``finally`` inside the ``with`` then runs while a cancel is still in flight, the conversion
+    comes only after it, and an outside cancel, or a TimeoutError the deadline did not cause,
+    leaves as it came. Nothing else is accepted by this rule."""
+    expr = item.context_expr
+    if not (isinstance(expr, ast.Call) and callee_name(expr) in {"timeout", "timeout_at"}):
+        return False
+    inner = [n for n in ast.walk(expr) if n is not expr and isinstance(n, ast.Call)]
+    if any(callee_name(n) in _CONVERTING_CALLS or callee_name(n) == "suppress" for n in inner):
+        return False
+    if not isinstance(item.optional_vars, ast.Name):
+        return False
+    owner = parents.get(with_node)
+    if not (isinstance(owner, _TRIES) and with_node in owner.body):
+        return False
+    catching = [h for h in owner.handlers if h.type is None or _names(h.type) & _TIMEOUT_CATCHERS]
+    if not any("TimeoutError" in _names(h.type) for h in catching):
+        return False
+    return all(_tells_expiry(h, item.optional_vars.id) for h in catching)
+
+
 def _before(node: ast.AST, child: ast.AST) -> list[ast.stmt]:
     """The statements of ``node`` that may run before ``child``, one of its direct children."""
     earlier: list[ast.stmt] = []
@@ -329,6 +383,13 @@ def _site_faults(tree: ast.Module) -> tuple[int, list[str]]:
                 for handler in node.handlers:
                     if _converting_handler(handler):
                         faults.append(f"line {call.lineno}: handler at line {handler.lineno}")
+            if isinstance(node, _WITHS) and child in node.body:
+                # The with-items run before the release too; _expiry_told names the one form
+                # accepted (owner ruling 2026-11-28, owner ruling in the Manager's session).
+                for item in node.items:
+                    if not _expiry_told(item, node, parents):
+                        found = _conversions([ast.Expr(item.context_expr)])
+                        faults.extend(f"line {call.lineno}: {what}" for what in found)
         outer = parents.get(node)
         while outer is not None and not isinstance(outer, _DEFS):
             outer = parents.get(outer)
@@ -359,6 +420,42 @@ def test_no_call_site_turns_a_cancel_into_something_else() -> None:
 
 
 _CONVERTED = {
+    # Owner ruling 2026-11-28, owner ruling in the Manager's session: with-items are read, so a
+    # deadline enclosing the release is flagged unless it tells its own expiry. These three fail
+    # without that reading.
+    "a bare timeout enclosing the release": """
+async def f():
+    async with asyncio.timeout(1):
+        try:
+            await cur.execute(sql)
+        finally:
+            await _close_and_release(pool, conn, cur)
+""",
+    "a bound deadline whose handler does not check expired()": """
+async def f():
+    try:
+        async with asyncio.timeout(bound) as deadline:
+            try:
+                await cur.execute(sql)
+            finally:
+                await _close_and_release(pool, conn, cur)
+    except TimeoutError:
+        timed_out = True
+""",
+    "a bound deadline with a broader arm that does not check expired()": """
+async def f():
+    try:
+        async with asyncio.timeout(bound) as deadline:
+            try:
+                await cur.execute(sql)
+            finally:
+                await _close_and_release(pool, conn, cur)
+    except Exception:
+        timed_out = True
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+""",
     "asyncio.timeout": """
 async def f():
     try:
@@ -584,6 +681,21 @@ async def f():
             break
         await _close_and_release(pool, conn, cur)
         raise
+""",
+    # Owner ruling 2026-11-28, owner ruling in the Manager's session: a bound deadline whose
+    # handler tells its own expiry from an outside cancel, the DatabaseRef sync's shape.
+    "a bound deadline that tells its expiry": """
+async def f():
+    try:
+        async with asyncio.timeout(bound) as deadline:
+            try:
+                await cur.execute(sql)
+            finally:
+                await _close_and_release(pool, conn, cur)
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+        timed_out = True
 """,
 }
 

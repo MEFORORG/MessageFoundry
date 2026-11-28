@@ -436,12 +436,11 @@ async def _load_database_source(
         # It sits outside the finally below, so the finally sees its cancellation as a cancel and
         # hands the connection back once the abandoned call returns (_close_and_release), rather
         # than waiting for that call here. The close stays inside it: after a refusal it may still
-        # discard unread rows. 0 sets none.
-        deadline = asyncio.timeout(
-            statement_timeout + _DEADLINE_GRACE_S if statement_timeout else None
-        )
+        # discard unread rows. 0 sets none. Only its own expiry is a timeout: the handler below
+        # re-raises any TimeoutError the deadline did not cause, and an outside cancel stays one.
+        bound = statement_timeout + _DEADLINE_GRACE_S if statement_timeout else None
         try:
-            async with deadline:
+            async with asyncio.timeout(bound) as deadline:
                 try:
                     try:
                         try:
