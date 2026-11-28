@@ -238,14 +238,15 @@ records, and the two are easy to conflate — hence this clause. An application-
 store failure, and the guard performs **no store I/O at all**. A message already committed to the
 ingress stage was ACKed on receipt; stopping its inbound unbinds the listener and touches no row, and
 pausing an outbound retains its rows PENDING un-errored. Nothing is un-ACKed, lost, or double-
-delivered — fix the disk, reload, and the backlog drains, with at least these qualifications
+delivered. Once the disk is fixed, the backlog drains through the recovery section 4's
+*Recovery, measured rather than assumed* paragraph gives for both tiers, with at least these qualifications
 (BACKLOG #5704). Under the pooled claim mode, a router, transform or response lane that STOPPED
 while holding claimed rows whose re-pend never landed is not re-armed by the lift of the halt,
 which logs a WARNING. Any later `notify_work` broadcast re-arms such a lane, at least a reload, a
 replay, a resend, an inject or a dead-letter replay, and it can then claim past the unlanded rows;
 until one arrives it stays STOPPED. At least a service restart returns its rows to the queue first. Under per_lane, a worker that a content STOP ended during the halt
 is respawned by the reload or restart that lifts its inbound's gate, and it retries that STOP's row.
-**Fix the disk first**: the reload re-arms
+**Fix the disk first**: a reload or restart re-arms an inbound
 only once the log accepts a record again (section 4), so on a still-broken disk the rows simply stay
 where the halt left them. A test asserts store stats are byte-identical across a stage-2 halt and that
 the committed ingress row is still claimable afterwards.
