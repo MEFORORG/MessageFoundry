@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -841,19 +842,46 @@ def test_rename_refuses_a_table_whose_extension_differs_only_in_case(tmp_path: P
     assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml", "meals.CSV"]
 
 
-@pytest.mark.parametrize("variant", ["meals.TOML", "meals.CSV"])
-def test_upsert_refuses_a_table_whose_extension_differs_only_in_case(
-    tmp_path: Path, variant: str
-) -> None:
-    """An edit beside ``meals.TOML``, or beside ``meals.CSV`` as a second file, would write a
-    duplicate stem the loader refuses."""
+def test_upsert_refuses_a_table_whose_extension_differs_only_in_case(tmp_path: Path) -> None:
+    """An edit beside ``meals.TOML`` would write ``meals.csv``, a duplicate stem the loader
+    refuses. A lone ``meals.CSV`` is no such case: the edit overwrites it (see
+    ``test_edit_of_a_lone_upper_case_table_on_a_case_sensitive_system_overwrites_it``)."""
     cs_dir = _codesets_on(tmp_path, case_sensitive=True)
-    _table_files(cs_dir, variant)
+    _table_files(cs_dir, "meals.TOML")
     with pytest.raises(WiringError, match=r"duplicate code set name 'meals'"):
         codeset_edit.upsert_code_set(
             tmp_path, "meals", ["code", "value"], [["B", "Banana"]], validate=_validate
         )
-    assert sorted(os.listdir(cs_dir)) == [variant]
+    assert sorted(os.listdir(cs_dir)) == ["meals.TOML"]
+
+
+def test_upsert_refuses_a_case_variant_csv_beside_the_csv_edited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``meals.CSV`` beside ``meals.csv`` is a second table of stem ``meals``, which the loader
+    refuses, so an edit of ``meals.csv`` refuses rather than write it. Only a case-sensitive file
+    system holds both; elsewhere the listing is made to show ``meals.CSV`` too, which is what such
+    a file system lists, so the test discriminates on Windows as well."""
+    cs_dir = _codesets(tmp_path)
+    cs_dir.mkdir()
+    if _case_sensitive(cs_dir):
+        _table_files(cs_dir, "meals.csv", "meals.CSV")
+    else:
+        _table_files(cs_dir, "meals.csv")
+        real_iterdir = Path.iterdir
+
+        def listing(self: Path) -> Iterator[Path]:
+            yield from real_iterdir(self)
+            if self == cs_dir:
+                yield self / "meals.CSV"
+
+        monkeypatch.setattr(Path, "iterdir", listing)
+    before = (cs_dir / "meals.csv").read_bytes()
+    with pytest.raises(WiringError, match=r"duplicate code set name 'meals'"):
+        codeset_edit.upsert_code_set(
+            tmp_path, "meals", ["code", "value"], [["B", "Banana"]], validate=_validate
+        )
+    assert (cs_dir / "meals.csv").read_bytes() == before
 
 
 @pytest.mark.parametrize("survivor", ["diets.TOML", "diets.CSV"])
