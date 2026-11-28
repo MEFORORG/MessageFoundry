@@ -32,7 +32,7 @@ import pytest
 
 from messagefoundry.api import create_app
 from messagefoundry.api import security as security_module
-from messagefoundry.api.approvals import ApprovalError, ApprovalGate
+from messagefoundry.api.approvals import ApprovalError, ApprovalGate, OperationInterrupted
 from messagefoundry.auth import Permission, Role
 from messagefoundry.auth.notifications import ACCOUNT_CREATED
 from messagefoundry.auth.passwords import hash_password
@@ -397,7 +397,9 @@ async def test_a_lost_release_flag_and_a_lost_resolver_flag_page_twice(engine: E
     approval_id = await _request(gate, maker)
     checker = await _add(service, "checker", Role.ADMINISTRATOR)  # minted after the request
     resolver = await _add(service, "resolver", Role.ADMINISTRATOR)  # minted after the request
-    with pytest.raises(asyncio.CancelledError):
+    # The executor's own cancel, under an approve nobody cancelled, is an interrupted release
+    # (BACKLOG #5903), not a bare CancelledError.
+    with pytest.raises(OperationInterrupted):
         await gate.approve(approval_id, approver="checker", approver_user_id=checker)
     await _resolve_it(gate, approval_id, resolver)
     await _drain(sink)
