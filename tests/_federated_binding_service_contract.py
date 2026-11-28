@@ -157,17 +157,26 @@ async def _assert_federated_binding_service_contract(store: Any) -> None:
 
 
 #: The account the case-variant id contract below binds, spelled as the row holds it.
-CASE_ID_USER = "bind-case-id"
+#: No letter i: Turkish and Azeri _CI_ collations do not fold i to I, so .upper() would miss there.
+CASE_ID_USER = "bound-case-acct"
+
+
+async def _details(store: Any, action: str, subject: str) -> list[dict[str, Any]]:
+    """The parsed details of ``action``'s audit rows that name ``subject``."""
+    parsed = [json.loads(a["detail"] or "{}") for a in await _audit(store, action)]
+    return [d for d in parsed if d.get("subject") == subject]
 
 
 async def _assert_case_variant_id_contract(store: Any, *, id_lookup_folds_case: bool) -> None:
     """A bind addressed by a case variant of the account's id (BACKLOG #5625).
 
-    ``id_lookup_folds_case`` is the caller's reading of its backend; the store's own lookup is
-    checked against it first, so a wrong reading fails here rather than taking the other branch.
-    Only a folding backend can go red for #5625: there the bind finds the row and every audit row
-    it writes must name the id the row holds, never the caller's spelling. On a non-folding backend
-    the variant was an unknown user before the fix too, so that branch pins the backend, not the fix.
+    ``id_lookup_folds_case`` is the caller's reading of its backend. This contract first checks
+    the store's own lookup against it, so a wrong reading fails rather than taking the other branch.
+
+    The folding branch is the one that goes red for the fix. There the bind finds the row, and
+    each audit row it writes must name the row's id, not the caller's spelling. On a backend that
+    does not fold, the variant was an unknown user before the fix too. That branch pins the
+    backend's behaviour, not the fix.
     """
     service = AuthService(store, AuthSettings(require_mfa=False, oidc_issuer=ISSUER))
     await store.create_user(
@@ -182,7 +191,7 @@ async def _assert_case_variant_id_contract(store: Any, *, id_lookup_folds_case: 
     variant = CASE_ID_USER.upper()
     assert variant != CASE_ID_USER
     found = await store.get_user(variant)
-    assert (found is not None) is id_lookup_folds_case, (
+    assert (found is not None) == bool(id_lookup_folds_case), (
         f"this backend's id lookup folds case: {found is not None}, the suite said"
         f" {id_lookup_folds_case}"
     )
@@ -193,6 +202,8 @@ async def _assert_case_variant_id_contract(store: Any, *, id_lookup_folds_case: 
                 variant, subject, expected_issuer=None, expected_subject=None, actor="admin"
             )
         assert await store.get_user_by_federated_subject(ISSUER, subject) is None
+        # An unknown account writes no refusal row, so the caller's spelling is never recorded.
+        assert await _details(store, "auth.federated_bind_refused", subject) == []
         return
 
     # A refusal first: a stale expected pair is the changed-pair refusal, and its audit row is
@@ -201,22 +212,14 @@ async def _assert_case_variant_id_contract(store: Any, *, id_lookup_folds_case: 
         await service.bind_federated_subject(
             variant, subject, expected_issuer=ISSUER, expected_subject="S-1-stale", actor="admin"
         )
-    [refused] = [
-        json.loads(a["detail"])
-        for a in await _audit(store, "auth.federated_bind_refused")
-        if json.loads(a["detail"]).get("subject") == subject
-    ]
+    [refused] = await _details(store, "auth.federated_bind_refused", subject)
     assert refused["user_id"] == CASE_ID_USER
 
     bound = await service.bind_federated_subject(
         variant, subject, expected_issuer=None, expected_subject=None, actor="admin"
     )
     assert (bound.issuer, bound.subject) == (ISSUER, subject)
-    [detail] = [
-        json.loads(a["detail"])
-        for a in await _audit(store, "auth.federated_subject_bound")
-        if json.loads(a["detail"])["subject"] == subject
-    ]
+    [detail] = await _details(store, "auth.federated_subject_bound", subject)
     assert detail["user_id"] == CASE_ID_USER
 
 

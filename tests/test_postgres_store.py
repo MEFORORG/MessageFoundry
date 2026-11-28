@@ -1468,7 +1468,7 @@ async def test_federated_binding_service_contract(store) -> None:
 
 async def test_case_variant_id_bind_contract(store) -> None:
     """BACKLOG #5625's shared contract on real Postgres. Ids compare byte for byte here, so
-    this pins that property; only the SQL Server leg can go red for the fix."""
+    this branch pins that property, not the fix."""
     from tests._federated_binding_service_contract import _assert_case_variant_id_contract
 
     await _assert_case_variant_id_contract(store, id_lookup_folds_case=False)

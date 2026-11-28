@@ -648,8 +648,9 @@ async def test_the_federated_binding_service_contract_on_sqlite() -> None:
 
 
 async def test_the_case_variant_id_bind_contract_on_sqlite() -> None:
-    """BACKLOG #5625's shared contract on SQLite. Ids compare byte for byte here, so this pins that
-    property; only the SQL Server leg can go red for the fix."""
+    """BACKLOG #5625's shared contract on SQLite. Ids compare byte for byte here, so this
+    branch pins that property, not the fix; tests/test_bind_federated_subject_5625.py runs the
+    folding branch on SQLite."""
     from tests._federated_binding_service_contract import _assert_case_variant_id_contract
 
     store = await _store()

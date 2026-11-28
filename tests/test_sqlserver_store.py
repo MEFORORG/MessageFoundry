@@ -1163,7 +1163,10 @@ async def test_case_variant_id_bind_contract(store) -> None:
 
     collation = await _directory_id_collation(store, column="id")
     assert collation is not None, "an NVARCHAR column with no collation cannot be compared"
-    await _assert_case_variant_id_contract(store, id_lookup_folds_case="_CI_" in collation.upper())
+    if "_CI_" not in collation.upper():
+        # Visible as a skip, not a pass: the non-folding branch would pin nothing about the fix.
+        pytest.skip(f"users.id collation {collation} is case-sensitive; the fix needs a _CI_ one")
+    await _assert_case_variant_id_contract(store, id_lookup_folds_case=True)
 
 
 async def test_bind_audit_factor_state_contract(store) -> None:
