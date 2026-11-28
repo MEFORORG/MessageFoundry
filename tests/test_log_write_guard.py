@@ -1286,14 +1286,12 @@ def test_an_ascii_line_a_codec_cannot_encode_is_escaped(monkeypatch: pytest.Monk
     assert raw.getvalue().decode("cp864").splitlines() == ["50\\u0025 done"]
 
 
-def test_a_format_time_encode_error_gets_the_escaped_retry_not_a_roll(
+def test_a_format_time_encode_error_on_an_encodable_line_rolls_the_stdout_sink(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A formatter that raises UnicodeEncodeError once, then formats. The write never ran, so the
-    # stdout sink's emit does not mark it, and handleError writes the formatted line rather than
-    # rolling a healthy sink.
-    # NEGATIVE CONTROL: with handleError skipping the escaped retry on the stdout sink whatever
-    # failed (as escape_tried always set), the sink was rolled.
+    # A formatter that raises UnicodeEncodeError once, then formats a line the stream takes. That
+    # is not the line's fault, so it is a recorded stage-1 roll, as on origin/main.
+    # NEGATIVE CONTROL: on db92072e77c handleError wrote the line again with no event.
     class _FailsOnce(logging.Formatter):
         calls = 0
 
@@ -1313,8 +1311,8 @@ def test_a_format_time_encode_error_gets_the_escaped_retry_not_a_roll(
 
     handler.emit(_record("hello"))
 
-    assert events == []
-    assert stream.getvalue() == "hello\n"
+    assert [e.stage for e in events] == ["rolled"]
+    assert stream.getvalue().endswith("hello\n")
 
 
 def test_a_failed_write_is_not_retried_by_handle_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2127,6 +2125,36 @@ def test_a_transient_encode_error_on_an_encodable_line_rolls_the_file_sink(
     handler.setFormatter(_OnceBad("%(message)s"))
 
     handler.emit(_record("hello"))
+    handler.close()
+
+    assert [e.stage for e in events] == ["rolled"]
+    assert _own_state(guard, "file") == "rolled"
+
+
+def test_a_transient_encode_error_naming_another_codec_rolls_the_file_sink(
+    tmp_path: Path,
+) -> None:
+    # The error names ascii, which cannot encode the line; the file's own UTF-8 can. The stream's
+    # codec decides, so this is a recorded stage-1 roll, not an escaped retry that leaves no trace.
+    # NEGATIVE CONTROL: on db92072e77c the check read the exception's codec, the retry wrote the
+    # line, no event fired and the sink stayed healthy.
+    class _OnceBad(logging.Formatter):
+        failed = False
+
+        def format(self, record: logging.LogRecord) -> str:
+            if not self.failed:
+                self.failed = True
+                raise UnicodeEncodeError("ascii", "x", 0, 1, "transient")
+            return super().format(record)
+
+    events: list[LogSinkEvent] = []
+    guard = LogWriteGuard()
+    guard.set_escalation(events.append)
+    log_path = tmp_path / "app.log"
+    handler = _file_handler(log_path, guard)
+    handler.setFormatter(_OnceBad("%(message)s"))
+
+    handler.emit(_record("caf%s", chr(0xE9)))
     handler.close()
 
     assert [e.stage for e in events] == ["rolled"]

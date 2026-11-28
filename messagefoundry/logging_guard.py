@@ -830,8 +830,14 @@ def _encodable(line: str, encoding: object) -> str:
         return line.encode("ascii", _ESCAPE_HANDLER).decode("ascii")
 
 
-def _encodes(line: str, encoding: str) -> bool:
-    """Whether ``encoding`` encodes ``line`` strictly. A name codecs refuses reads as False."""
+def _encodes(line: str, encoding: object) -> bool:
+    """Whether a stream whose ``encoding`` is this takes ``line``: ``None`` is no encoding, so the
+    line goes as it came; a str encodes it strictly; anything else, or a name codecs refuses,
+    reads as False."""
+    if encoding is None:
+        return True
+    if type(encoding) is not str:
+        return False
     try:
         line.encode(encoding)
     except (LookupError, ValueError, TypeError):
@@ -1029,10 +1035,7 @@ class _GuardedSinkMixin(_SinkBase):
                 isinstance(failure, UnicodeEncodeError)
                 and formatted is not None
                 and not getattr(self._reentry, "escape_tried", False)
-                and not (
-                    isinstance(self, logging.FileHandler)
-                    and _encodes(formatted + self.terminator, failure.encoding)
-                )
+                and not self._stream_encodes(formatted + self.terminator)
             ):
                 # The record formats, and the stream has no byte for a character in the line (a
                 # strict UTF-8 file and a lone surrogate, say). That is the line's fault, not the
@@ -1129,6 +1132,15 @@ class _GuardedSinkMixin(_SinkBase):
                 f"could not render a log record's {attribute}; a placeholder was substituted"
             )
             return _RECORD_LABEL_DROPPED
+
+    def _stream_encodes(self, line: str) -> bool:
+        """Whether the sink's stream, by its own ``encoding``, takes ``line`` (:func:`_encodes`).
+        An ``encoding`` that cannot be read reads as False. Never raises."""
+        try:
+            encoding = self.stream.encoding
+        except Exception:
+            return False
+        return _encodes(line, encoding)
 
     def _type_name(self, obj: object) -> str:
         """The type name of ``obj``, an exception or any other value, through ``ascii()``, or a
