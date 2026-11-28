@@ -522,7 +522,7 @@ and landed, neither stage runs: the escape is counted on the rate-limited stderr
 line, no alert is raised, and nothing shows on `GET /status`. Where a roll ran for another
 failure, stage 1 is recorded as for any roll. When the sink refuses the escaped line too, or
 refuses an ASCII line with `UnicodeEncodeError`, the stream's own error goes to the two stages as
-for any write failure, so a stream that cannot be written still reaches stage 2.
+for any write failure.
 `tests/test_remote_debug_guard.py` pins the escaped line for a strict cp1252 stdout, and
 `tests/test_log_write_guard.py` pins it for serve's hardened stdout.
 **This changes when the fail-closed stop fires**: on `main` such a line on a strict stream went

@@ -2103,6 +2103,36 @@ def test_a_lone_surrogate_on_the_utf8_file_sink_is_written_as_the_log_spells_it(
     assert list(tmp_path.iterdir()) == [log_path]
 
 
+def test_a_transient_encode_error_on_an_encodable_line_rolls_the_file_sink(
+    tmp_path: Path,
+) -> None:
+    # A UnicodeEncodeError on a line the codec can encode is not the line's fault, so it is a
+    # stage-1 roll, recorded, as on origin/main, not an escaped retry that leaves no trace.
+    # NEGATIVE CONTROL: on aaa596a5125 the retry wrote the line, no event fired and the sink
+    # stayed healthy.
+    class _OnceBad(logging.Formatter):
+        failed = False
+
+        def format(self, record: logging.LogRecord) -> str:
+            if not self.failed:
+                self.failed = True
+                raise UnicodeEncodeError("utf-8", "x", 0, 1, "transient")
+            return super().format(record)
+
+    events: list[LogSinkEvent] = []
+    guard = LogWriteGuard()
+    guard.set_escalation(events.append)
+    log_path = tmp_path / "app.log"
+    handler = _file_handler(log_path, guard)
+    handler.setFormatter(_OnceBad("%(message)s"))
+
+    handler.emit(_record("hello"))
+    handler.close()
+
+    assert [e.stage for e in events] == ["rolled"]
+    assert _own_state(guard, "file") == "rolled"
+
+
 def test_serves_hardened_stdout_writes_the_escape_not_a_question_mark(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

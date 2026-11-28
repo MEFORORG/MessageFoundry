@@ -830,6 +830,15 @@ def _encodable(line: str, encoding: object) -> str:
         return line.encode("ascii", _ESCAPE_HANDLER).decode("ascii")
 
 
+def _encodes(line: str, encoding: str) -> bool:
+    """Whether ``encoding`` encodes ``line`` strictly. A name codecs refuses reads as False."""
+    try:
+        line.encode(encoding)
+    except (LookupError, ValueError, TypeError):
+        return False
+    return True
+
+
 _ALL_ASCII = "".join(map(chr, range(128)))
 
 
@@ -1020,6 +1029,10 @@ class _GuardedSinkMixin(_SinkBase):
                 isinstance(failure, UnicodeEncodeError)
                 and formatted is not None
                 and not getattr(self._reentry, "escape_tried", False)
+                and not (
+                    isinstance(self, logging.FileHandler)
+                    and _encodes(formatted + self.terminator, failure.encoding)
+                )
             ):
                 # The record formats, and the stream has no byte for a character in the line (a
                 # strict UTF-8 file and a lone surrogate, say). That is the line's fault, not the
