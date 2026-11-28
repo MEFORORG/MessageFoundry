@@ -326,7 +326,9 @@ def _alerts_remove(path: Path) -> Any:
 
 
 def _security_set(path: Path) -> Any:
-    return security_edit.set_security(path, {"require_mfa": False}, validate=_noop)
+    return security_edit.set_security(
+        path, {"require_mfa": False}, validate=_noop, check_resets=lambda _k: None
+    )
 
 
 def _codeset_upsert(
