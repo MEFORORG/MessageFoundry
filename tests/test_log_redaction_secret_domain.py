@@ -4589,6 +4589,14 @@ _TAKEN_TAIL_SHAPES = (
     "private_key=b'vq1|vq2'",
     'Authorization: Digest username="vq1", realm="r@h", nonce="vq2", nc=00000001, response="vq3"',
     'authorization: digest username="vq1", uri="/a:b", qop=auth',
+    # Batch 20023: a padded or hex-escaped bytes literal (BACKLOG #5547), and a Digest header in a
+    # dict repr, with an unquoted first parameter, an absolute uri or a trailing "." (#5548).
+    "password=b'vq1vq2=='",
+    "token=b'vq1\\x8fvq2\\\\'",
+    '{\'Authorization\': \'Digest username="vq1", nonce="vq2", response="vq3"\'}',
+    'Authorization: Digest username=vq1, nonce="vq2", response="vq3"',
+    'Authorization: Digest username="vq1", uri="https://h.example.invalid/a", response="vq3"',
+    'Authorization: Digest username="vq1", nonce="vq2", response="vq3".',
     pem_block("RSA PRIVATE KEY", "\n", "vq1vq2vq3+/==", "vq4vq5"),
     pem_block("OPENSSH PRIVATE KEY", "\\n", "vq1vq2", "vq3=="),
     pem_block(
@@ -4717,6 +4725,17 @@ _TAIL_REVIEW_SHAPES = (
     'api_key = b"mfb64%3Av1%3AQUJD"',
     "password=b'hunter2.abcdefghijklmnopqrstuvwxyz0123'",
     pem_block("RSA PRIVATE KEY", "\\n", b64_run(11, 64), b64_run(12, 30) + "=="),
+    # Batch 20023 (BACKLOG #5547, #5548): the widened bytes body and Digest grammar beside a label
+    # word, a later label, a carriage marker and a URL holding a password.
+    "password=b'vq1pwd=='",
+    "password=b'vq1\\x41'='vq2 vq3'",
+    "token=b'\\x6d\\x66mfb64\\x3av1'",
+    "{'Authorization': 'Digest username=\"u\", password=\"vq1 vq2\"'}",
+    "{'Authorization': 'Digest realm=\"r\"', 'password': 'vq1 vq2'}",
+    'Authorization: Digest uri="postgres://u:vq1@h/db", nonce="vq2"',
+    'Authorization: Digest username=u, pwd=vq1, nonce="vq2"',
+    'Authorization: Digest username="u", nonce="vq1"., password=vq2',
+    'Authorization: Digest username="u", nonce="mfb64:v1:QUJD"].',
 )
 
 #: The pieces the tail-aware corpus joins: every tail's trigger and closers, label heads, PHI
@@ -4729,6 +4748,7 @@ _TAIL_FUZZ_PIECES = (
     *("password", "pwd", "token", "private_key", "MEFOR_X", "Authorization: ", "code"),
     *("SMITH JOHN ", "DOE JANE", "PID|", "|", "^", "2024-01-01", ".", "+", "/", "-", "AAAA"),
     *("\n: ", "\n= ", "/Bearer", "Password", "\x1b", "mfb64:v1:", "[REDACTED]", "<redacted>"),
+    *("'Digest ", "\\x41", "\\\\", ', uri="https://', "username=", ").", "]"),
 )
 
 

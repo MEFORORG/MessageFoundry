@@ -1157,15 +1157,18 @@ _CAMEL_PLAIN_KEY_VALUE, _CAMEL_KEY_VALUE_CLASSES = _narrowed_value(
 # of the grammar, and a review found shapes each missed; the control is the next paragraph.
 #
 # * No "{", no line break, no "://" and no quote other than the tail's own inside a scheme, bytes
-#   or Digest tail. A key body holds line breaks by design; its pattern says what else.
+#   or Digest tail, except a "://" in a Digest ``uri`` value. A key body holds line breaks by
+#   design; its pattern says what else.
 # * No label head inside a tail unless the label's whole value is inside too. A bytes literal or a
-#   token68 body holds no ":" or "=", except token68's trailing padding, and that padding is refused
+#   token68 body holds no ":" or "=", except trailing padding, and that padding is refused
 #   when a label word ends right before it (:data:`_NO_LABEL_BEFORE`): ``Basic abc.password==``
 #   would otherwise mask a label ``_CREDENTIAL_KV`` reads. A Digest parameter whose name ends in a
 #   label word is refused the same way.
 # * A tail ends right before whitespace not followed by ":" or "=", before a quote not followed by
 #   them, or at the end of the text (:data:`_TAIL_END`). A closer followed by them is a later
 #   label's quote, as in ``token=b'x+pwd'='v'``, and a spaced ``abc.password = 'v'`` is a label.
+#   A Digest tail ends the same way after a run of ".", ",", ")" or "]" it leaves unmasked
+#   (:data:`_DIGEST_END`).
 # * A shape the tail grammar refuses matches exactly as it did before: the tail group is optional
 #   and possessive, after the whole old match, so a refused tail leaves the old match whole.
 #
@@ -1193,10 +1196,15 @@ _CAMEL_PLAIN_KEY_VALUE, _CAMEL_KEY_VALUE_CLASSES = _narrowed_value(
 #   (``logging_setup.scrub_log_text``), so its fields are the reading before them, while the chain
 #   reads its encoded line with them as it reads any other line.
 #
-# RESIDUALS, at least: a bytes literal whose value holds ":" or "=" prints as before, and so does a
-# quoted scheme token whose padding follows a label word, a token68 followed by anything but
-# whitespace, a quote or the end, a Digest header in a dict repr or JSON, with an unquoted first
-# parameter, an absolute uri or trailing punctuation, and every shape the comparison falls back on.
+# RESIDUALS, at least: a bytes literal whose value holds ":", "%", a bracket, a control character, an
+# escape other than ``\xNN`` or ``\\``, or an "=" other than padding right before its closer, prints
+# as before, and so does a quoted scheme token whose padding follows a label word, a token68
+# followed by anything but whitespace, a quote or the end, a Digest header in JSON, whose quotes are
+# escaped, a Digest header followed by anything but whitespace, a quote or the end after its run of
+# ".", ",", ")" or "]", such as a ";", and every shape the comparison falls back on. A Digest header
+# in a dict repr, with an unquoted first parameter, an absolute ``uri`` or trailing punctuation is
+# taken since batch 20023 (BACKLOG #5548), as a bytes literal ending in padding or holding a
+# ``\xNN`` escape is (BACKLOG #5547).
 # A quoted scheme token after an EARLIER label's plain value, as in
 # ``MEFOR_X=a;authorization:"Basic x=="``, prints too: the earlier value runs on over the label and
 # no tail follows it. ``_BEARER`` still takes no braced value (BACKLOG #2966 step 3). A tail
@@ -1242,30 +1250,35 @@ _SCHEME_TOKEN_TAIL = (
 #: What a bytes literal's body may hold: printable ASCII and the space, without the quotes, "{",
 #: ":", "=", "%", "\", the brackets "[" "]" and "<" ">" of a placeholder, and "}". So a tail holds no
 #: control character, which the control-character filter after it would escape to another length,
-#: no escape, no placeholder, and no ``mfb64:`` carriage marker in any spelling (found by code
-#: review). A literal holding one prints as before.
+#: no placeholder, and no ``mfb64:`` carriage marker in any spelling (found by code review). Two
+#: forms outside that set are taken too (BACKLOG #5547, batch 20023), each a shape ``repr`` of a
+#: bytes value writes: a ``\xNN`` hex escape or an escaped backslash (:data:`_BYTES_ESCAPE`), and
+#: base64 padding right before the closer, refused after a label word as a token68's is
+#: (:data:`_BYTES_PADDING`). A literal holding any other of the characters above, such as an "="
+#: before its end, a ":", a "%", a bracket or a control character, prints as before.
 _TAIL_TEXT = r"[ !#$&(-9;?-Z^-z|~]"
 _BYTES_CHARS = _TAIL_TEXT
+_BYTES_ESCAPE = r"\\(?:x[0-9A-Fa-f]{2}|\\)"
+_BYTES_PADDING = r"(?:" + _NO_LABEL_BEFORE + r"=++)?+"
+#: A bytes literal's body. Every repetition is possessive and the escape starts with "\", which
+#: :data:`_BYTES_CHARS` does not hold, so the walk is linear.
+_BYTES_BODY = r"(?:" + _BYTES_CHARS + r"|" + _BYTES_ESCAPE + r")*+" + _BYTES_PADDING
 _BYTES_PROBE = r"(?:(?=(?P<bytes_open>)b['\"]))?"
 _BYTES_TAIL = (
     r"(?(bytes_open)|(?!))(?<=b)(?P<bytes_tail>'"
-    + _BYTES_CHARS
-    + r"*+"
+    + _BYTES_BODY
     + _SQ_CLOSER
     + r"|\""
-    + _BYTES_CHARS
-    + r"*+"
+    + _BYTES_BODY
     + _DQ_CLOSER
     + r")"
 )
 _MEFOR_BYTES_TAIL = (
     r"(?(bytes_open)|(?!))(?P<bytes_tail>(?<=b')"
-    + _BYTES_CHARS
-    + r"*+"
+    + _BYTES_BODY
     + _SQ_CLOSER
     + r"|(?<=b\")"
-    + _BYTES_CHARS
-    + r"*+"
+    + _BYTES_BODY
     + _DQ_CLOSER
     + r")"
 )
@@ -1274,19 +1287,39 @@ _MEFOR_BYTES_TAIL = (
 #: ``digest``, which :data:`_DIGEST_TAIL` reads. The marker changes no match.
 _SCHEME_WORDS = r"(?:(?:bearer|basic|digest)\s+)?"
 _MARKED_SCHEME_WORDS = r"(?:(?:bearer|basic|(?P<digest>digest))\s+)?"
-#: A quoted Digest parameter value: ":" and "=" are allowed inside, and "'", "{" and "://" are not.
-_DIGEST_QUOTED = r"\"(?:" + _TAIL_TEXT[:-1] + r"=]|(?<!mfb64):(?!//))*+\""
+#: What a quoted Digest parameter value may hold besides ":": :data:`_TAIL_TEXT` and "=".
+_DIGEST_TEXT = r"[ !#$&(-9;=?-Z^-z|~]"
+#: A quoted Digest parameter value: ":" and "=" are allowed inside, and "'", "{" and "://" are not,
+#: except that a ``uri`` parameter may hold "://", the absolute form RFC 7616 section 3.4 allows.
+_DIGEST_QUOTED = (
+    r"(?:(?<=(?i:uri)=)\"(?:"
+    + _DIGEST_TEXT
+    + r"|(?<!mfb64):)*+\"|\"(?:"
+    + _DIGEST_TEXT
+    + r"|(?<!mfb64):(?!//))*+\")"
+)
+#: Where a parameter after the first starts: after a ",", or, where the value ``_BEARER`` took
+#: ended at a "," (an unquoted first parameter, ``username=u,``) or at the scheme word itself (the
+#: quoted dict-repr form, ``'Authorization': 'Digest username="u"'``), right there.
+_DIGEST_SEPARATOR = r"(?:[^\S\r\n]*+,|(?<=,)|(?<=(?i:digest))(?=[^\S\r\n]))[^\S\r\n]*+"
+#: Where a Digest tail ends: :data:`_TAIL_END`, after a run of ".", ",", ")" or "]" that the
+#: tail leaves as it is.
+_DIGEST_END = r"(?=[.,)\]]*+" + _TAIL_END + r")"
 #: After ``digest`` and the value ``_BEARER`` took, which stops before the first parameter's quote:
-#: the rest of that parameter, then every later ``, name=value`` on the line, to :data:`_TAIL_END`.
+#: the rest of that parameter, then every later ``, name=value`` on the line, to :data:`_DIGEST_END`.
+#: The scheme word is ``_MARKED_SCHEME_WORDS``'s, or one a quote opens right before the tail, as in
+#: the dict-repr form, where the value ``_BEARER`` took was the quote and the word.
 _DIGEST_TAIL = (
-    r"(?(digest)|(?!))(?P<digest_tail>(?:(?<=[:=])"
+    r"(?(digest)|(?<=['\"](?i:digest)))(?P<digest_tail>(?:(?<=[:=])"
     + _DIGEST_QUOTED
-    + r")?+(?:[^\S\r\n]*+,[^\S\r\n]*+[A-Za-z]++"
+    + r")?+(?:"
+    + _DIGEST_SEPARATOR
+    + r"[A-Za-z]++"
     + _NO_LABEL_BEFORE
     + r"=(?:"
     + _DIGEST_QUOTED
     + r"|[A-Za-z0-9._~+/-]++))*+)"
-    + _TAIL_END
+    + _DIGEST_END
 )
 
 #: Each pattern's tails, spliced after its whole old value.
@@ -3256,7 +3289,15 @@ class _Trace:
 
 #: What a line must hold for a masked tail or the key-block pass to fire, folded: each tail's
 #: lookbehind or marker, and the BEGIN marker's tail.
-_TAIL_TRIGGERS = (*_KEY_BLOCK_HINT, "'basic", '"basic', "'bearer", '"bearer')
+_TAIL_TRIGGERS = (
+    *_KEY_BLOCK_HINT,
+    "'basic",
+    '"basic',
+    "'bearer",
+    '"bearer',
+    "'digest",
+    '"digest',
+)
 #: Where :data:`_DIGEST_TAIL` can fire: ``digest`` as a scheme word after a label's ":" or "=",
 #: not the word anywhere, which a hash mismatch message holds.
 _DIGEST_TRIGGER = re.compile(r"[:=]\s*+digest\s")
