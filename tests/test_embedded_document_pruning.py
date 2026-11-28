@@ -414,8 +414,7 @@ async def test_an_unparsed_body_skip_is_logged_once_per_strip_call(
     window; the pass logs that at WARNING, once, naming the count and such a row's message id and
     no byte of a body (BACKLOG #5916 added item 1). Red on the code before it: the skip had no
     record at all, and a row whose MSH follows three leading CRLFs, six characters, was not
-    stripped. That row
-    is now stripped like a readable one, and adds nothing to the record."""
+    stripped. That row is now stripped like a readable one, and adds nothing to the record."""
     unparsable = "xxx" + HL7_ED_BODY
     also_unparsable = "yyy" + HL7_ED_BODY
     spaced = "\r\n" * 3 + HL7_ED_BODY

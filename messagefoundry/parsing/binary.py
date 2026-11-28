@@ -46,7 +46,7 @@ from messagefoundry.parsing._builtin_hl7 import (
     escape_leaf_alters,
     header_line_head,
 )
-from messagefoundry.parsing.peek import starts_with_msh
+from messagefoundry.parsing.peek import HL7PeekError, starts_with_msh
 
 if TYPE_CHECKING:
     # Type-only import: keep parsing.message out of this module's *runtime* imports so the dependency
@@ -1063,8 +1063,9 @@ def _strip_obx_ed(
     try:
         message = Message.parse(raw)
     except Exception:
-        # A malformed body that merely looked like HL7 — never crash a retention pass on it. The
-        # skip is reported, since a document it holds outlives its window; the caller logs it.
+        # A malformed body that merely looked like HL7 — never crash a retention pass on it. When
+        # on_unparsed is passed the skip is reported, since a document it may hold outlives its
+        # window, and the caller logs it; with the default None nothing records the skip.
         if on_unparsed is not None:
             on_unparsed()
         return raw, 0, 0
@@ -1176,7 +1177,6 @@ def doc_ref_addresses_in_hl7(text: str) -> frozenset[str]:
     child carrying one is not linked to it."""
     # Local import, as reattach_documents_in_hl7 does: message.py imports this module.
     from messagefoundry.parsing.message import Message
-    from messagefoundry.parsing.peek import HL7PeekError
 
     try:
         message = Message.parse(text)
@@ -1241,7 +1241,6 @@ async def reattach_documents_in_hl7(
     import asyncio
 
     from messagefoundry.parsing.message import Message
-    from messagefoundry.parsing.peek import HL7PeekError
 
     # The parse, each splice and the re-encode run in a thread (vault BACKLOG #2757): the splice and
     # the encode scale with the document, and this runs on every delivery attempt. Measured 2026-10-06
