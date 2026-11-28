@@ -85,8 +85,11 @@ def test_register_is_idempotent_by_name() -> None:
 
 
 def test_unknown_phase_rejected() -> None:
+    # ``phases`` is typed ``RunPhase`` (BACKLOG #5780 item C), so mypy refuses this set; the run-time
+    # check behind the type is what this pins, for a caller that passes plain strings.
+    bogus: set[Any] = {"bogus"}
     with pytest.raises(ValueError, match="unknown phase"):
-        register_run_context("bad", lambda _c: nullcontext(), phases={"bogus"})
+        register_run_context("bad", lambda _c: nullcontext(), phases=bogus)
 
 
 @pytest.mark.parametrize("phase", ["bogus", "accepts", "Router", ""])

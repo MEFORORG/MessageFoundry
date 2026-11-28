@@ -41,7 +41,9 @@ could not confirm asks for a check, then a restart, since such a file can be rig
 A hop that checks revocation for the whole chain, at least the API listener and the MLLP, HTTP and
 DICOM inbound listeners (vault BACKLOG #5511), must also find
 each CA it lists with a CRL of its own in the file (:func:`~messagefoundry.pki.cas_without_own_crl`,
-vault BACKLOG #5627), the rule a start applies there, so a file that fails it is a file to fix.
+vault BACKLOG #5627), the rule a start applies there, so a file that fails it is a file to fix. So
+is a CRL from a CA whose key usage lacks ``cRLSign`` there (vault BACKLOG #5896,
+:func:`~messagefoundry.pki.no_crl_sign_finding`), which a start of that hop refuses too.
 The hop's list holds only its own trust store. An intermediate CA the peer sends in its handshake is
 not in it, so a CRL that intermediate issued is refused with :data:`NO_ISSUER`. That refusal is
 retried every pass, because a CA directory adds a CA to the store only when a handshake first needs
@@ -136,6 +138,7 @@ from messagefoundry.config.loaded_crls import (
     replace_held_copy,
 )
 from messagefoundry.config.tls_policy import (
+    _CRL_SIGN_REMEDY_CHAIN,
     OUTBOUND_CRL_SETTING,
     context_checks_chain_revocation,
     crl_in_effect,
@@ -155,6 +158,7 @@ from messagefoundry.pki import (
     CrlIssuerKey,
     CrlSignatureFinding,
     crl_signature_finding,
+    no_crl_sign_finding,
     own_crl_reason,
     quoted_issuer,
 )
@@ -903,6 +907,8 @@ def _load(
     wait. A context that passes every file check and only waits takes them once the wait lifts."""
     reloaded = timed = 0
     signatures: dict[frozenset[bytes], CrlSignatureFinding | None] = {}
+    # A CRL from a CA without cRLSign, per CA list, for a whole-chain hop (vault BACKLOG #5896).
+    unsignable: dict[frozenset[bytes], CrlSignatureFinding | None] = {}
     # Why the own-CRL rule refuses, if it does, per CA list and per wording (vault BACKLOG #5511).
     unowned: dict[tuple[frozenset[bytes], str | bool | None], str | None] = {}
     for ctx, held, held_back in ready:
@@ -925,13 +931,25 @@ def _load(
             if anchors not in signatures:
                 signatures[anchors] = crl_signature_finding(pem, anchors)
             unsigned = signatures[anchors]
-            # In a start's order: a proven bad signature, then the own-CRL rule, then a signature
-            # short of proof. A start refuses the first two, so each is a file to fix, and the
-            # third would send the operator to a restart the own-CRL rule then refuses.
+            # In a start's order: a proven bad signature, then, on a whole-chain hop, a CRL from a
+            # CA without cRLSign and the own-CRL rule, then a signature short of proof. A start
+            # refuses the first three, so each is a file to fix, and the last would send the
+            # operator to a restart one of the others then refuses.
             if unsigned is not None and unsigned.state == "bad":
                 refusals.add(f"{label}: {unsigned.why}", BAD_SIGNATURE)
                 continue
             if context_checks_chain_revocation(ctx):
+                # Vault BACKLOG #5896: OpenSSL refuses a CRL from a CA whose key usage lacks
+                # cRLSign, and a whole-chain hop judges that CA by it, so a start refuses it.
+                if anchors not in unsignable:
+                    unsignable[anchors] = no_crl_sign_finding(pem, anchors)
+                if (no_sign := unsignable[anchors]) is not None:
+                    refusals.add(
+                        f"{label}: {no_sign.why}. {_CRL_SIGN_REMEDY_CHAIN}. A running hop reads "
+                        "its CA setting only at a restart, so restart once the CA is fixed",
+                        FIX,
+                    )
+                    continue
                 # Vault BACKLOG #5627: the rule a start applies to a hop checking the whole chain,
                 # so a CRL OpenSSL may judge a CA's clients by, and that CA did not sign, never
                 # loads live.

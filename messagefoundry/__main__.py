@@ -15407,7 +15407,6 @@ def _security(args: argparse.Namespace) -> int:
 
     from messagefoundry.config import security_edit
     from messagefoundry.config.settings import (
-        _REMOVED_KEYS,
         _SECURITY_PASSTHROUGH,
         AuthSettings,
         SecuritySettings,
@@ -15415,9 +15414,6 @@ def _security(args: argparse.Namespace) -> int:
         _auth_default,
         _auth_limit_loosenings,
         _env_overrides,
-        _removed_key_message,
-        _unknown_key_report,
-        _unknown_keys,
         security_loosenings,
     )
 
@@ -15676,39 +15672,6 @@ def _security(args: argparse.Namespace) -> int:
             )
         # Precise per-field error before we touch the file: validate the merged [security] view.
         merged = dict(security_edit.read_security(path))
-        # BACKLOG #5327: a null reset of a key [security] does not define, and the file does not
-        # carry, would change nothing, so reporting it as set would leave the loosening the
-        # operator meant to reset in place. A non-null unknown key is refused by the whole-file
-        # load; a null one never reaches it. One the file does carry may be reset, since removing
-        # it is the repair for a file the load refuses.
-        unknown = list(
-            _unknown_keys(
-                "security",
-                SecuritySettings,
-                {k: v for k, v in updates.items() if v is None and k not in merged},
-            )
-        )
-        if unknown:
-            # A removed key is named with the loader's own refusal for it, never a nearest
-            # spelling: for require_sign_in that would be require_mfa, another switch. It is
-            # built directly from the arguments, so the refusal names no environment variable.
-            removed = [
-                _removed_key_message(table, key, _REMOVED_KEYS[(table, key)], built_directly=True)
-                for table, key, _near in unknown
-                if (table, key) in _REMOVED_KEYS
-            ]
-            typos = [item for item in unknown if (item[0], item[1]) not in _REMOVED_KEYS]
-            parts = [
-                "refused, nothing written: a null value resets a [security] key, and resetting a "
-                "key that is neither a [security] key nor set in the file would change nothing."
-            ]
-            if typos:
-                parts.append(
-                    f"Not a [security] key: {_unknown_key_report(typos)}. Check the spelling "
-                    "against docs/CONFIGURATION.md."
-                )
-            parts.extend(removed)
-            return _emit_error(" ".join(parts), as_json=args.json)
         for key, value in updates.items():
             if value is None:
                 merged.pop(key, None)
@@ -15718,7 +15681,9 @@ def _security(args: argparse.Namespace) -> int:
             sec = SecuritySettings.model_validate(merged)
         except ValidationError as exc:
             return _emit_error(f"invalid [security] value: {exc}", as_json=args.json)
-        result = security_edit.set_security(path, updates, validate=validate)
+        result = security_edit.set_security(
+            path, updates, validate=validate, check_resets=_refuse_unknown_security_resets
+        )
         # The candidate the write validated, so the preview reports the posture the edit left.
         view = saved_sec[-1] if saved_sec else sec
         degraded = reread_failed[-1] if reread_failed else None
@@ -15729,6 +15694,43 @@ def _security(args: argparse.Namespace) -> int:
         return _emit_error(str(exc), as_json=args.json)
     _print_json(result, compact=args.json)
     return 0
+
+
+def _refuse_unknown_security_resets(keys: list[str]) -> None:
+    """The ``check_resets`` the ``security set`` CLI gives :func:`security_edit.set_security`: refuse
+    a null reset of a key [security] does not define (BACKLOG #5327). The editor calls it with the
+    null-reset keys the file does not carry, before its edit lock and again under it, so another
+    edit taking the same lock cannot let a misspelled reset through as unchanged. Such a reset would change nothing, and reporting
+    it as done would leave the loosening the operator meant to reset in place. A non-null unknown
+    key is refused by the whole-file load; a null one never reaches it."""
+    from messagefoundry.config.security_edit import SecurityEditError
+    from messagefoundry.config.settings import (
+        SecuritySettings,
+        _removed_keys_for,
+        _unknown_key_report,
+        _unknown_keys,
+    )
+
+    unknown = list(_unknown_keys("security", SecuritySettings, dict.fromkeys(keys)))
+    if not unknown:
+        return
+    # A removed key is named with the loader's own refusal for it, never a nearest spelling: for
+    # require_sign_in that would be require_mfa, another switch. It is built directly from the
+    # arguments, so the refusal names no environment variable.
+    refusals = _removed_keys_for(SecuritySettings)
+    removed = [refusals[key] for _table, key, _near in unknown if key in refusals]
+    typos = [item for item in unknown if item[1] not in refusals]
+    parts = [
+        "refused, nothing written: a null value resets a [security] key, and resetting a key "
+        "that is neither a [security] key nor set in the file would change nothing."
+    ]
+    if typos:
+        parts.append(
+            f"Not a [security] key: {_unknown_key_report(typos)}. Check the spelling against "
+            "docs/CONFIGURATION.md."
+        )
+    parts.extend(removed)
+    raise SecurityEditError(" ".join(parts))
 
 
 def _key_unresolved() -> tuple[type[Exception], ...]:

@@ -423,7 +423,9 @@ def test_security_edit_rolls_back_when_the_callback_refuses_in_its_own_type(
         raise security_edit.SecurityEditError("refused by the callback")
 
     with pytest.raises(security_edit.SecurityEditError, match="refused by the callback"):
-        security_edit.set_security(path, {"require_mfa": True}, validate=refuse)
+        security_edit.set_security(
+            path, {"require_mfa": True}, validate=refuse, check_resets=lambda _k: None
+        )
     if existed:
         assert path.read_text(encoding="utf-8") == original
     else:
