@@ -1,0 +1,1 @@
+- **X12Message.add_segment no longer puts a segment after the IEA trailer.** By default the new segment goes last before the first IEA, or last where there is no IEA, and an index that would place it after the IEA is refused. Before, the default appended it after the IEA, where framing and a re-parse dropped it with no error. (`BACKLOG #5809`)

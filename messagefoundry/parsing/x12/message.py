@@ -222,8 +222,11 @@ class X12Message:
     def add_segment(self, line: str, *, index: int | None = None) -> None:
         """Add a whole segment from a raw ``line`` like ``"REF*EI*123456789"`` (split on the
         interchange's own element separator). It must be a single segment (no terminator/CR/LF) with a
-        valid 2–3 char id, and may not be an envelope segment (``ISA``/``IEA``). Appended by default;
-        pass a 1-based ``index`` to insert earlier. Raises ``ValueError`` on a malformed line/index."""
+        valid 2–3 char id, and may not be an envelope segment (``ISA``/``IEA``). By default it goes
+        last before the ``IEA`` trailer, or last where there is no ``IEA``; pass a 1-based ``index``
+        to insert it after that many segments (``1`` = just after the ISA). An ``index`` that would
+        place it after the ``IEA`` is refused, because framing and a re-parse stop at the ``IEA`` and
+        would drop it (BACKLOG #5809). Raises ``ValueError`` on a malformed line/index."""
         for ch in self._delims.segment + "\r\n":
             if ch in line:
                 raise ValueError("add_segment takes one segment line (no terminator/CR/LF)")
@@ -233,11 +236,14 @@ class X12Message:
             raise ValueError(f"segment must begin with a 2-3 char id, got {seg_id!r}")
         if seg_id in _ENVELOPE_SEGMENTS:
             raise ValueError(f"refusing to add an envelope segment {seg_id!r}")
+        # The first IEA closes the interchange: a segment after it is outside the frame.
+        last = next(
+            (i for i, seg in enumerate(self._segments) if seg[0] == "IEA"), len(self._segments)
+        )
         if index is None:
-            self._segments.append(fields)
-            return
-        if index < 1 or index > len(self._segments):
-            raise ValueError(f"index {index} out of range (1..{len(self._segments)})")
+            index = last
+        elif index < 1 or index > last:
+            raise ValueError(f"index {index} out of range (1..{last})")
         self._segments.insert(index, fields)
 
     def delete_segments(self, segment_id: str) -> int:

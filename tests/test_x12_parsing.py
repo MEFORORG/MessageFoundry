@@ -1790,12 +1790,38 @@ def test_message_add_segment_at_boundaries() -> None:
     inserted.add_segment("REF*EI*1", index=1)  # right after ISA
     assert inserted.segment_ids()[1] == "REF"
     appended = X12Message.parse(base)
-    appended.add_segment("REF*EI*2")  # default → appended last
-    assert appended.segment_ids()[-1] == "REF"
+    appended.add_segment("REF*EI*2")  # default -> last before the IEA trailer (BACKLOG #5809)
+    assert appended.segment_ids()[-2:] == ["REF", "IEA"]
     count = len(X12Message.parse(base).segment_ids())
-    for bad_index in (0, -1, count + 1):
+    last = X12Message.parse(base)
+    last.add_segment("REF*EI*3", index=count - 1)  # the highest index: just before the IEA
+    assert last.segment_ids()[-2:] == ["REF", "IEA"]
+    # count would put the segment after the IEA, where framing and a re-parse drop it.
+    for bad_index in (0, -1, count, count + 1):
         with pytest.raises(ValueError):
             X12Message.parse(base).add_segment("REF*EI*9", index=bad_index)
+
+
+def test_message_added_segment_survives_framing_and_reparse() -> None:
+    # BACKLOG #5809: the default add put the segment after IEA, so split and a re-parse, which both
+    # stop at the IEA, dropped it with no error.
+    msg = X12Message.parse(interchange())
+    msg.add_segment("REF*EI*123456789")
+    encoded = msg.encode()
+    assert split(encoded) == [encoded]
+    assert X12Message.parse(encoded).count_segments("REF") == 1
+
+
+def test_message_add_segment_without_an_iea_still_appends() -> None:
+    # An interchange with no IEA (a frame cut at the next ISA) has no trailer to stay in front of.
+    msg = X12Message.parse(_without_iea(interchange()))
+    count = len(msg.segment_ids())
+    msg.add_segment("REF*EI*1")
+    assert msg.segment_ids()[-1] == "REF"
+    msg.add_segment("REF*EI*2", index=count + 1)  # one segment longer now: still the last
+    assert msg.segment_ids()[-2:] == ["REF", "REF"]
+    with pytest.raises(ValueError):
+        msg.add_segment("REF*EI*3", index=count + 3)
 
 
 def test_message_large_interchange_round_trip() -> None:
