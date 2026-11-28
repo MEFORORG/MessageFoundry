@@ -6,6 +6,7 @@
   lists such a referrer as unresolved, and `--apply` refuses. A role that reads through a
   function from outside the config, such as `os.getenv` or `env()`, or through a helper with no
   readable source, now refuses too; rename those by hand. Some forms still pass unflagged, at
-  least a handler or router with no wiring edge to the target whose only spelling of the name
-  is inside a value the scan does not look into, such as a class body (`Routes.pick()`) or a
-  dict of lambdas (`PICKERS["adt"]()`). (`BACKLOG #5980`)
+  least a `Send()` inside a nested def that takes the name as an argument, and a handler or
+  router with no wiring edge to the target whose only spelling of the name is inside a value the
+  scan does not look into, such as a class body (`Routes.pick()`) or a dict of lambdas
+  (`PICKERS["adt"]()`). (`BACKLOG #5980`)

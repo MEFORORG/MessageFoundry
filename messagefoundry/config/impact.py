@@ -56,7 +56,7 @@ import tomllib
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from types import CodeType, FunctionType, ModuleType
+from types import FunctionType, ModuleType
 
 from messagefoundry.config import atomic_edit
 from messagefoundry.config.code_sets import CodeSet
@@ -881,9 +881,10 @@ def _referrer_sites(
         # carries a value the scan never sees, so the referrer is unresolved rather than reported
         # clean. The callee is resolved to the object it names where the call sits, so a builtin or
         # a local def sharing a reached helper's name is not taken for it (BACKLOG #5980).
-        reached_ids = {id(func) for func in reached}
+        # Only a function the scan read the source of answers a call.
+        reached_ids = {id(func) for _depth, func, *_rest in funcs}
         unfollowed_call = any(
-            not _followed_callee(func, callee, reached_ids)
+            not _followed_callee(func, callee, reached_ids, scan.nested_locals)
             for (_depth, func, *_rest), scan in zip(funcs, scans, strict=True)
             for callee in scan.unfollowable
         )
@@ -1253,8 +1254,9 @@ _ACCESSOR_NAME_PARAMS = {
 }
 
 #: Methods through which a local list, set or dict collects names (``handlers.append("h")``,
-#: ``out.update(TARGETS)``): the collector takes the last argument's value or elements.
-_COLLECTOR_METHODS = frozenset({"append", "extend", "add", "insert", "update", "setdefault"})
+#: ``out.update(TARGETS)``) and return nothing, so their receiver's read does not depend on its
+#: value. ``setdefault`` also fills a dict, but returns a value from it.
+_COLLECTOR_METHODS = frozenset({"append", "extend", "add", "insert", "update"})
 
 #: A call a role reads, as ``(spelling, form)``: the callee as written (``pick``, ``_mod.pick``, or
 #: :data:`_OPAQUE_CALLEE` for one the scan cannot name), and ``"call"`` for a helper call,
@@ -1367,6 +1369,9 @@ class _Scan:
     iter_calls: set[str] = field(default_factory=set)
     # The calls a role reads that carry a value unless they resolve to what the scan follows.
     unfollowable: set[_Callee] = field(default_factory=set)
+    # The names a function nested in this one binds and calls: such a call never reaches the
+    # module function of that name.
+    nested_locals: frozenset[str] = frozenset()
     # The same, for what a role reads through its elements (a loop, a comprehension, list(...)).
     iter_globals: set[str] = field(default_factory=set)
     iter_attrs: set[str] = field(default_factory=set)
@@ -1683,6 +1688,7 @@ def _scan_function(
         slots_of(back.unbound) - own_slots,
         iter_calls=sink.iter_calls | back.iter_calls,
         unfollowable=sink.unfollowable | back.unfollowable,
+        nested_locals=_nested_locals(node),
         iter_globals=(sink.iterated | back.iterated) - params,
         iter_attrs=sink.iter_attrs | back.iter_attrs,
         iter_slots=own_iter_slots,
@@ -1699,6 +1705,27 @@ def _scan_function(
         nested=(sink.nested | back.nested) - params,
         nested_attrs=sink.nested_attrs | back.nested_attrs,
     )
+
+
+def _nested_locals(node: _FunctionNode) -> frozenset[str]:
+    """The names a function or lambda nested in ``node`` binds and calls inside itself."""
+    out: set[str] = set()
+    for inner in ast.walk(node):
+        if inner is node or not isinstance(inner, _FUNCTION_NODES):
+            continue
+        args = inner.args
+        bound = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+        bound |= {a.arg for a in (args.vararg, args.kwarg) if a is not None}
+        called: set[str] = set()
+        for child in ast.walk(inner):
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
+                bound.add(child.id)
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child is not inner:
+                bound.add(child.name)
+            elif isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
+                called.add(child.func.id)
+        out |= bound & called
+    return frozenset(out)
 
 
 def _carries_nothing(
@@ -1773,8 +1800,13 @@ def _value_agnostic_reads(body: Iterable[ast.AST]) -> set[_Key]:
                 )
                 or (
                     isinstance(parent, ast.Attribute)
-                    and parent.attr in _COLLECTOR_METHODS
-                    and isinstance(parents.get(id(parent)), ast.Call)
+                    and isinstance(call := parents.get(id(parent)), ast.Call)
+                    and (
+                        parent.attr in _COLLECTOR_METHODS
+                        # out.setdefault(k, v) as a statement: what it returns is never read.
+                        or parent.attr == "setdefault"
+                        and isinstance(parents.get(id(call)), ast.Expr)
+                    )
                 )
             ):
                 out.add(_key(node))
@@ -1841,6 +1873,14 @@ def _local_values(scope: _FunctionNode) -> dict[str, list[ast.expr]]:
     comprehension iterable, or collected through a list or set method. Flow-insensitive: every
     value a name is ever given counts."""
     values: dict[str, list[ast.expr]] = {}
+    # Only a name the function binds is its own collector: a module global filled in place
+    # (``ROUTES.setdefault(...)``) is still read as the global.
+    args = scope.args
+    own = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)} | {
+        node.id
+        for node in _own_nodes(scope)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    }
 
     def untracked(target: ast.expr) -> None:
         # A value the scan does not pair with its role (a subscript store, ``dest += suffix``):
@@ -1853,16 +1893,20 @@ def _local_values(scope: _FunctionNode) -> dict[str, list[ast.expr]]:
             )
             values.setdefault(target.id, []).append(marker)
 
+    def stores(target: ast.expr) -> None:
+        # Every subscript a target stores into, nested in a tuple or list target too.
+        for sub in ast.walk(target):
+            if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, ast.Store):
+                untracked(sub)
+
     for node in _own_nodes(scope):
         if isinstance(node, ast.Assign):
             for target in node.targets:
-                if isinstance(target, ast.Subscript):
-                    untracked(target)
+                stores(target)
                 _bind(target, node.value, values, element=False)
         elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
             if node.value is not None:
-                if isinstance(node.target, ast.Subscript):
-                    untracked(node.target)
+                stores(node.target)
                 _bind(node.target, node.value, values, element=False)
         elif isinstance(node, ast.AugAssign):
             # names += ["h"] extends a list, and out |= other unions a set or merges a dict; any
@@ -1875,15 +1919,21 @@ def _local_values(scope: _FunctionNode) -> dict[str, list[ast.expr]]:
             elif extends or isinstance(node.op, (ast.BitOr, ast.BitXor)):
                 _bind(node.target, node.value, values, element=False)
         elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            stores(node.target)
             _bind(node.target, node.iter, values, element=True)
         elif (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and isinstance(node.func.value, ast.Name)
-            and node.func.attr in _COLLECTOR_METHODS
+            and node.func.value.id in own
+            and node.func.attr in (*_COLLECTOR_METHODS, "setdefault", "__setitem__")
         ):
             name = node.func.value.id
-            if node.keywords or any(isinstance(arg, ast.Starred) for arg in node.args):
+            if (
+                node.keywords
+                or node.func.attr == "__setitem__"
+                or any(isinstance(arg, ast.Starred) for arg in node.args)
+            ):
                 # out.update(OB_X=1) keys a dict by an identifier, which no literal rewrite reaches.
                 untracked(node.func.value)
             elif node.func.attr == "setdefault" and node.args:
@@ -1891,6 +1941,9 @@ def _local_values(scope: _FunctionNode) -> dict[str, list[ast.expr]]:
                 default = node.args[1] if len(node.args) > 1 else ast.Constant(value=None)
                 entry = ast.Dict(keys=[node.args[0]], values=[default])
                 values.setdefault(name, []).append(entry)
+            elif node.func.attr == "update":
+                # set.update takes any number of iterables.
+                values.setdefault(name, []).extend(node.args)
             elif node.args:
                 values.setdefault(name, []).append(node.args[-1])
     return values
@@ -2035,19 +2088,21 @@ def _callee(call: ast.Call) -> _Callee:
     return ast.unparse(call.func), "empty" if _is_empty_constructor(call) else "call"
 
 
-def _followed_callee(func: FunctionType, callee: _Callee, reached_ids: set[int]) -> bool:
+def _followed_callee(
+    func: FunctionType, callee: _Callee, reached_ids: set[int], nested_locals: frozenset[str]
+) -> bool:
     """Whether a call ``func`` makes in a role reads only what the scan follows: the callee
     resolves, through ``func``'s closure, its globals or the builtins (and a module's own
     ``__dict__`` for ``module.helper``), to a reached function of the name the scan matched it by;
     or, for an empty-constructor or copying call, to the builtin itself. Anything else -- a name
-    ``func`` or a function nested in it binds, a builtin, a function from outside the config, an
-    empty cell -- is unfollowed (BACKLOG #5980)."""
+    ``func`` binds, a name in ``nested_locals`` (one a nested function binds and calls), a builtin,
+    a function from outside the config, an empty cell -- is unfollowed (BACKLOG #5980)."""
     spelling, form = callee
     parts = spelling.split(".")
     if len(parts) > 2 or not all(part.isidentifier() for part in parts):
         return False
     code = func.__code__
-    if parts[0] in _bound_names(code):
+    if parts[0] in code.co_varnames or parts[0] in code.co_cellvars or parts[0] in nested_locals:
         return False
     missing = object()
     obj: object
@@ -2065,16 +2120,6 @@ def _followed_callee(func: FunctionType, callee: _Callee, reached_ids: set[int])
         obj = obj.__dict__.get(parts[1], missing) if isinstance(obj, ModuleType) else missing
     target = _function_of(obj)
     return target is not None and target.__name__ == parts[-1] and id(target) in reached_ids
-
-
-def _bound_names(code: CodeType) -> set[str]:
-    """The names ``code`` and every function nested in it bind as locals or cells: a local
-    ``pick`` is never the module function of that name."""
-    names = {*code.co_varnames, *code.co_cellvars}
-    for const in code.co_consts:
-        if isinstance(const, CodeType):
-            names |= _bound_names(const)
-    return names
 
 
 def _is_empty_constructor(call: ast.Call) -> bool:

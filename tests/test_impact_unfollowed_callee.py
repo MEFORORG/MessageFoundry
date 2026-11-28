@@ -263,3 +263,92 @@ def test_a_helper_imported_from_a_sibling_module_is_still_followed(tmp_path: Pat
     assert plan.unresolved == ()
     apply_rename(plan)
     assert 'return "OB_NEW"' in (config_dir / "_dests.py").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("module", "body"),
+    [
+        # A helper with no readable source is never scanned, so a call to it is unfollowed.
+        (
+            "exec(\"def pick():\\n    return 'OB_OLD'\\n\")\n",
+            '    return [Send("OB_OLD", msg), Send(pick(), msg)]\n',
+        ),
+        # A module dict filled in place is still the global: setdefault returns from it.
+        (
+            'ROUTES = {"adt": "OB_OLD"}\n',
+            '    label = ROUTES.setdefault("adt", "")\n    msg.tag = label\n'
+            '    return Send(ROUTES["adt"], msg)\n',
+        ),
+        # Subscript stores nested in a tuple target, and one made through __setitem__.
+        (
+            'TARGETS = ["OB_OLD"]\n',
+            '    out = dict()\n    out[TARGETS[0]], out["OB_A"] = 1, 2\n'
+            "    return [Send(d, msg) for d in out]\n",
+        ),
+        (
+            'TARGETS = ["OB_OLD"]\n',
+            "    out = dict()\n    out.__setitem__(TARGETS[0], 1)\n"
+            "    return [Send(d, msg) for d in out]\n",
+        ),
+    ],
+)
+def test_a_form_review_round_one_found_reports_the_referrer(
+    tmp_path: Path, module: str, body: str
+) -> None:
+    config_dir = _write(tmp_path, {"mod.py": _handler(module, body)})
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == (_H_P,)
+
+
+def test_an_update_with_several_iterables_renames_each(tmp_path: Path) -> None:
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _handler(
+                'TARGETS = ["OB_OLD"]\nOTHER = ["OB_A"]\n',
+                "    out = set()\n    out.update(TARGETS, OTHER)\n"
+                "    return [Send(d, msg) for d in out]\n",
+            )
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == ()
+    apply_rename(plan)
+    assert 'TARGETS = ["OB_NEW"]' in _text(config_dir)
+
+
+def test_a_nested_parameter_named_like_a_helper_does_not_hide_it(tmp_path: Path) -> None:
+    """A nested def's own parameter ``pick``, never called there, leaves the outer call to the
+    module ``pick`` followed, as before."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _handler(
+                'def pick():\n    return "OB_OLD"\n',
+                "    def fmt(pick):\n        return 1\n    fmt(0)\n    return Send(pick(), msg)\n",
+            )
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == ()
+    apply_rename(plan)
+    assert 'return "OB_NEW"' in _text(config_dir)
+
+
+def test_a_module_list_appended_to_in_place_is_not_left_on_the_old_name(tmp_path: Path) -> None:
+    """Rewritten or reported, never planned clean with the old name left."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _handler(
+                'TARGETS = ["OB_OLD"]\n',
+                '    TARGETS.append("OB_A")\n    return [Send(d, msg) for d in TARGETS]\n',
+            )
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    if plan.unresolved == ():
+        apply_rename(plan)
+        assert 'TARGETS = ["OB_NEW"]' in _text(config_dir)
+    else:
+        assert plan.unresolved == (_H_P,)
