@@ -72,6 +72,7 @@ from messagefoundry.pipeline.sandbox import (
     SandboxPolicy,
     SandboxSession,
 )
+from tests._crafted_dacl import SYSTEM_SID_BYTES, allow_entry, crafted_acl
 
 pytestmark = pytest.mark.usefixtures("real_config_source_readers")
 
@@ -982,6 +983,74 @@ def test_reader_records_the_mask_of_a_callback_ace_windows(tmp_path: Path) -> No
     reason = _evaluate_config_dacl(sec.owner_sid, sec.aces, sec.owner_sid, _never_admin)
     assert reason is not None
     assert "type 0x09" in reason
+
+
+def _read_crafted_dacl(
+    monkeypatch: pytest.MonkeyPatch, dacl: bytes, slack: bytes
+) -> _WinPathSecurity:
+    """What the real config-source reader returns for an owner of SYSTEM and the DACL ``dacl``, laid
+    in memory with ``slack`` straight after it. Only ``GetNamedSecurityInfoW`` is replaced; every
+    other call is the real advapi32's, so the walk under test is the shipped one."""
+    import ctypes
+
+    from messagefoundry import win32_sid
+    from messagefoundry.config.wiring import _win32_config_source_probes
+
+    owner = ctypes.create_string_buffer(SYSTEM_SID_BYTES, len(SYSTEM_SID_BYTES))
+    memory = ctypes.create_string_buffer(dacl + slack, len(dacl) + len(slack))
+
+    class _Named:
+        restype: object = None
+        argtypes: object = None
+
+        def __call__(self, *args: Any) -> int:
+            # ppsidOwner and ppDacl are the 4th and 6th arguments; ppSecurityDescriptor stays NULL,
+            # so the reader frees nothing it did not get from Windows.
+            args[3]._obj.value = ctypes.addressof(owner)
+            args[5]._obj.value = ctypes.addressof(memory)
+            return 0
+
+    class _Advapi32:
+        def __init__(self, real: Any) -> None:
+            self._real = real
+            self.GetNamedSecurityInfoW = _Named()
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._real, name)
+
+    real_libraries = win32_sid.sid_libraries
+
+    def libraries() -> tuple[Any, Any]:
+        advapi32, kernel32 = real_libraries()
+        return _Advapi32(advapi32), kernel32
+
+    monkeypatch.setattr(win32_sid, "sid_libraries", libraries)
+    return _win32_config_source_probes().read_path(Path("crafted"))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the real config-source reader needs Windows")
+def test_reader_reads_no_rights_past_a_granting_entry_too_short_to_hold_them_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BACKLOG #5622 added item 1: the reader took a 4-byte mask from every entry without checking
+    its AceSize, so an object allow entry (type 0x05) of AceSize 4, the DACL's last, took its rights
+    from the 4 bytes after the DACL. Zero bytes there read as no right, and the policy passed it. An
+    entry too short to hold its rights is now an unreadable DACL, which the enforcer refuses."""
+    sec = _read_crafted_dacl(monkeypatch, crafted_acl(bytes([0x05, 0, 4, 0])), bytes(4))
+    assert sec.owner_sid == "S-1-5-18"
+    assert sec.aces is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the real config-source reader needs Windows")
+def test_reader_takes_no_mask_from_past_an_undefined_entry_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An entry of an undefined type that is its 4-byte header alone, the DACL's last, gets mask 0,
+    not the 4 bytes after the DACL. The allow entry for SYSTEM before it is the control: the same
+    seam reads it whole, so the reader did run on the crafted bytes."""
+    dacl = crafted_acl(allow_entry(0x1F01FF, SYSTEM_SID_BYTES), bytes([0x20, 0, 4, 0]))
+    sec = _read_crafted_dacl(monkeypatch, dacl, bytes([0xFF] * 4))
+    assert sec.aces == ((0x00, 0x1F01FF, "S-1-5-18"), (0x20, 0, ""))
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="real NTFS DACL check needs Windows")

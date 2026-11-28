@@ -11362,7 +11362,7 @@ class _WinPathSecurity:
     dacl_present: bool = True
     # The owner as a string SID, or None when ConvertSidToStringSidW could not render it.
     owner_sid: str | None = None
-    # (ace_type, access_mask, trustee_sid) per ACE, or None when GetAce could not enumerate the DACL.
+    # (ace_type, access_mask, trustee_sid) per ACE, or None when the DACL walk could not read it all.
     aces: tuple[tuple[int, int, str], ...] | None = None
 
 
@@ -11538,21 +11538,6 @@ def _win32_config_source_probes() -> _WinConfigSourceProbes:
             ("AclSize", wintypes.WORD),
             ("AceCount", wintypes.WORD),
             ("Sbz2", wintypes.WORD),
-        )
-
-    class _ACE_HEADER(ctypes.Structure):
-        _fields_ = (
-            ("AceType", wintypes.BYTE),
-            ("AceFlags", wintypes.BYTE),
-            ("AceSize", wintypes.WORD),
-        )
-
-    # ACCESS_ALLOWED_ACE: header + AccessMask (DWORD) + the first DWORD of the trustee SID (SidStart).
-    class _ACCESS_ALLOWED_ACE(ctypes.Structure):
-        _fields_ = (
-            ("Header", _ACE_HEADER),
-            ("Mask", wintypes.DWORD),
-            ("SidStart", wintypes.DWORD),
         )
 
     def _sid_to_str(sid_ptr: int) -> str | None:
@@ -11750,30 +11735,21 @@ def _win32_config_source_probes() -> _WinConfigSourceProbes:
             owner_sid = _sid_to_str(owner_addr) if owner_addr else None
             if owner_sid is None:
                 return _WinPathSecurity(owner_sid=None)
-            acl = ctypes.cast(dacl_ptr, ctypes.POINTER(_ACL)).contents
-            aces: list[tuple[int, int, str]] = []
-            for i in range(acl.AceCount):
-                ace_ptr = ctypes.c_void_p()
-                if not advapi32.GetAce(dacl_ptr, i, ctypes.byref(ace_ptr)):
-                    return _WinPathSecurity(owner_sid=owner_sid, aces=None)
-                header = ctypes.cast(ace_ptr, ctypes.POINTER(_ACE_HEADER)).contents
-                # Every ACE type Windows defines carries its access mask right after the 4-byte
-                # header, so the mask is read for all of them: the policy refuses a callback or
-                # object entry granting a write-class right, and recording it as 0 would hide that
-                # (BACKLOG #5622). An entry of an undefined type may be its header alone, and this
-                # read does not check AceSize first, unlike anchor_path's (BACKLOG #6281).
-                allowed = ctypes.cast(ace_ptr, ctypes.POINTER(_ACCESS_ALLOWED_ACE)).contents
-                trustee = ""  # parsed for type 0x00 only
-                if header.AceType == _WIN_ACCESS_ALLOWED_ACE_TYPE:
-                    # The trustee SID begins at the SidStart field offset within the ACE structure.
-                    sid_offset = _ACCESS_ALLOWED_ACE.SidStart.offset
-                    sid_ptr = ace_ptr.value + sid_offset if ace_ptr.value is not None else 0
-                    parsed = _sid_to_str(sid_ptr) if sid_ptr else None
-                    if parsed is None:
-                        return _WinPathSecurity(owner_sid=owner_sid, aces=None)
-                    trustee = parsed
-                aces.append((header.AceType, int(allowed.Mask), trustee))
-            return _WinPathSecurity(owner_sid=owner_sid, aces=tuple(aces))
+            # Copy exactly the DACL's own AclSize bytes and walk the copy with the shared walk, so
+            # each entry is read from its own bytes: an entry too short to hold the rights or SID
+            # its type carries never takes them from the next entry or from past the DACL
+            # (BACKLOG #5622 added item 1). An incomplete walk is an unreadable DACL, which the
+            # enforcer refuses.
+            acl_size = ctypes.cast(dacl_ptr, ctypes.POINTER(_ACL)).contents.AclSize
+            acl = ctypes.create_string_buffer(ctypes.string_at(dacl_ptr, acl_size), acl_size)
+            walk = win32_sid.dacl_entries(acl.raw)
+            entries, reason = win32_sid.dacl_aces(
+                walk, lambda offset: _sid_to_str(ctypes.addressof(acl) + offset)
+            )
+            if reason is not None:
+                return _WinPathSecurity(owner_sid=owner_sid, aces=None)
+            aces = tuple((ace_type, mask, trustee) for ace_type, _flags, mask, trustee in entries)
+            return _WinPathSecurity(owner_sid=owner_sid, aces=aces)
         finally:
             if sd_ptr:
                 kernel32.LocalFree(sd_ptr)
