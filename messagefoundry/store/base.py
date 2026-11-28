@@ -1274,10 +1274,15 @@ class QueueStore(StoreLifecycle, Protocol):
         tolerant of a missing ref (idempotent)."""
         ...
 
-    async def sweep_orphan_attachments(self) -> int:
+    async def sweep_orphan_attachments(self, *, older_than: float | None = None) -> int:
         """Reclaim orphaned attachment storage at startup (refcount-0 **and** header-less/incomplete
         chunks) so no PHI chunk accumulates at rest. Call once where :meth:`reset_stale_inflight` runs.
-        Returns the number of attachments reclaimed."""
+        Returns the number of attachments reclaimed.
+
+        ``older_than`` (epoch seconds) reclaims only a refcount-0 attachment created before it. A
+        process that shares the store with another passes it, because a sibling's ingest puts the
+        attachment at refcount 0 and increfs it only in its later ingress commit (BACKLOG #5615).
+        ``None`` reclaims every refcount-0 attachment."""
         ...
 
     async def release_message_attachments(self, message_id: str) -> None:
