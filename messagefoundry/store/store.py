@@ -9737,27 +9737,45 @@ def _entries_the_one_list_keeps(sddl: str) -> tuple[list[str], list[str]] | None
     return denies, ([] if all_full and not denies else owner_rights)
 
 
+#: How long one icacls rewrite in this module may run (vault BACKLOG #5901, step 2). A local
+#: rewrite answers in well under a second, and with no bound a stalled icacls, for example on a
+#: stalled share or behind a stalled filter driver, held its caller forever. Running out is
+#: logged, as a non-zero exit is. ``subprocess.run`` kills the child on the timeout, then waits for
+#: it to exit with no bound, so a child that cannot be terminated still holds the caller.
+_ICACLS_TIMEOUT_S = 30.0
+
+
 def _icacls_grant_keeping_explicit_entries(path: Path, sid: str) -> None:
     """:func:`_secure_file`'s ``keep_explicit_entries`` rewrite. Windows only; logs, never raises
-    except ``OSError``, which the caller logs."""
+    except ``OSError``, which the caller logs. A run that outlasts :data:`_ICACLS_TIMEOUT_S` is
+    logged, as a non-zero exit is."""
     # icacls is pinned to its absolute System32 path and invoked without a shell; the principal is
     # a single argv token in icacls's ``*S-...`` form, never a shell word, so it can't inject a
     # flag (low-27/STORE-5). The pin is what makes "fixed system tool" true: CreateProcess resolves
     # an unqualified name through a search path that reaches the caller's working directory, and
     # because this call only logs on a non-zero exit, a planted icacls.exe that exits 0 would leave
     # this PHI-adjacent file its inherited (possibly broad) ACL while reporting nothing (#1769).
-    result = subprocess.run(  # nosec B603 B607
-        [_system_exe("icacls.exe"), str(path), "/inheritance:r", "/grant:r", f"*{sid}:F"],
-        check=False,
-        env=system_tool_environment(),  # the platform's start-up names only (#2716)
-        capture_output=True,
-        text=True,
-        # icacls echoes the path in the OEM code page. Neither the cp1252 locale default nor
-        # UTF-8 decodes every OEM byte (cp437 0x81, u-umlaut, is undefined in both), and a
-        # failed decode loses the output this warning logs. Only logged, so replace.
-        encoding="oem",
-        errors="replace",
-    )
+    try:
+        result = subprocess.run(  # nosec B603 B607
+            [_system_exe("icacls.exe"), str(path), "/inheritance:r", "/grant:r", f"*{sid}:F"],
+            check=False,
+            env=system_tool_environment(),  # the platform's start-up names only (#2716)
+            capture_output=True,
+            text=True,
+            # icacls echoes the path in the OEM code page. Neither the cp1252 locale default nor
+            # UTF-8 decodes every OEM byte (cp437 0x81, u-umlaut, is undefined in both), and a
+            # failed decode loses the output this warning logs. Only logged, so replace.
+            encoding="oem",
+            errors="replace",
+            timeout=_ICACLS_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        log.warning(
+            "icacls could not restrict %s: it did not finish within %g seconds",
+            path,
+            _ICACLS_TIMEOUT_S,
+        )
+        return
     if result.returncode != 0:
         log.warning(
             "icacls could not restrict %s (exit %s): %s",
@@ -9791,7 +9809,15 @@ def _grant_read(path: Path, principal: str) -> None:
             # failed decode loses the output this warning logs. Only logged, so replace.
             encoding="oem",
             errors="replace",
+            timeout=_ICACLS_TIMEOUT_S,
         )
+    except subprocess.TimeoutExpired:
+        log.warning(
+            "could not grant read on %s: icacls did not finish within %g seconds",
+            path,
+            _ICACLS_TIMEOUT_S,
+        )
+        return
     except OSError as exc:
         log.warning("could not grant read on %s: %s", path, exc)
         return
