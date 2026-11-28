@@ -362,3 +362,22 @@ def test_a_note_another_module_added_is_not_a_leftover() -> None:
     exc = RuntimeError("synthetic")
     exc.add_note("a note another module added, not a leftover")
     assert dr_backup._notes_leftover(exc) is None
+
+
+async def test_a_refusal_after_a_failed_thread_start_carries_no_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no thread to be had the key resolves on the loop, and a key refusal there carries no
+    cause and no context of the failed start, as on the threaded path (BACKLOG #3471)."""
+
+    class _NoThread(threading.Thread):
+        def start(self) -> None:
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading, "Thread", _NoThread)
+    settings = StoreSettings(
+        path=str(tmp_path / "msg.db"), key_provider="env", encryption_key="not base64 at all!"
+    )
+    with pytest.raises(StoreCipherConfigError) as caught:
+        await dr_backup.run_restore_verify(str(tmp_path / "a.mfbak"), store_settings=settings)
+    assert caught.value.__cause__ is None and caught.value.__context__ is None

@@ -4700,12 +4700,17 @@ async def _resolve_off_loop[T](store_settings: object, resolve: Callable[[], T])
     try:
         threading.Thread(target=work, name="mefor-dr-key-resolve", daemon=True).start()
     except RuntimeError:
-        log.warning(
-            "DR key resolve: no thread could be started, so the store key resolves on the event "
-            "loop, and a caller's timeout cannot fire until it returns"
-        )
-        return resolve()
-    return await asyncio.wrap_future(done)
+        started = False
+    else:
+        started = True
+    if started:
+        return await asyncio.wrap_future(done)
+    # Outside the handler, so a key refusal carries no context of the failed start (BACKLOG #3471).
+    log.warning(
+        "DR key resolve: no thread could be started, so the store key resolves on the event "
+        "loop, and a caller's timeout cannot fire until it returns"
+    )
+    return resolve()
 
 
 def _decrypt_keyring(store_settings: object, *, posture: HopPosture | None) -> list[bytes]:
