@@ -307,3 +307,158 @@ async def test_an_ungated_route_whose_operation_is_drained_names_no_approval(
     assert detail.startswith("DR release was interrupted before it answered")
     assert "Check the audit log and the state it changes before running it again." in detail
     assert "approval" not in detail
+
+
+# --- remainder item 1: the executor's own cancel under an approve that is not cancelling ------------
+
+
+async def test_an_executor_cancelled_under_an_approve_that_is_not_is_an_interrupted_release() -> (
+    None
+):
+    """PR 3415's remainder item 1. The executor awaited a task that was cancelled on its own, so the
+    executor raised ``CancelledError`` while the approve was not cancelling. The gate recorded the
+    release interrupted and then re-raised that cancel bare, past every handler. It now raises
+    :class:`OperationInterrupted`, marked as a release, after the same interrupted record."""
+    from messagefoundry.store.store import MessageStore
+    from tests._pending_approval_store_contract import (
+        _APPROVER,
+        _APPROVER_ID,
+        _gate,
+        _request,
+        _status,
+    )
+
+    started = asyncio.Event()
+    inner: list[asyncio.Future[None]] = []
+
+    async def _execute(_p: Mapping[str, Any]) -> dict[str, Any]:
+        task = asyncio.ensure_future(_hangs(started))
+        inner.append(task)
+        await task
+        return {"ran": True}
+
+    store = await MessageStore.open(":memory:")
+    try:
+        gate = _gate(store, _execute)
+        approval_id = await _request(gate)
+        approve = asyncio.create_task(
+            gate.approve(approval_id, approver=_APPROVER, approver_user_id=_APPROVER_ID)
+        )
+        await asyncio.wait_for(started.wait(), _WAIT_S)
+        inner[0].cancel()
+        with pytest.raises(OperationInterrupted) as info:
+            await asyncio.wait_for(approve, _WAIT_S)
+        assert not approve.cancelled()
+        assert await _status(store, approval_id) == "interrupted"
+    finally:
+        await store.close()
+    assert isinstance(info.value.__cause__, asyncio.CancelledError)
+    assert info.value.released is True
+    assert info.value.record_cut is False
+    detail = info.value.operator_detail
+    assert detail.startswith(f"the release of approval {approval_id} was interrupted")
+    assert "resolve it if it reads interrupted" in detail
+
+
+async def test_an_approve_cancelled_while_its_executor_runs_still_gets_its_cancel() -> None:
+    """The other direction of the same arm: a cancel of the approve itself stays a
+    ``CancelledError``, and the release is still recorded interrupted."""
+    from messagefoundry.store.store import MessageStore
+    from tests._pending_approval_store_contract import (
+        _APPROVER,
+        _APPROVER_ID,
+        _gate,
+        _request,
+        _status,
+    )
+
+    started = asyncio.Event()
+
+    async def _execute(_p: Mapping[str, Any]) -> dict[str, Any]:
+        await _hangs(started)
+        return {"ran": True}
+
+    store = await MessageStore.open(":memory:")
+    try:
+        gate = _gate(store, _execute)
+        approval_id = await _request(gate)
+        approve = asyncio.create_task(
+            gate.approve(approval_id, approver=_APPROVER, approver_user_id=_APPROVER_ID)
+        )
+        await asyncio.wait_for(started.wait(), _WAIT_S)
+        approve.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(approve, _WAIT_S)
+        assert approve.cancelled()
+        assert await _status(store, approval_id) == "interrupted"
+    finally:
+        await store.close()
+
+
+# --- remainder items 2 and 3: a stranded 'executing' row is given its recovery step ----------------
+
+
+async def test_a_cut_interrupted_record_tells_the_operator_how_to_recover_a_stranded_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR 3415's remainder item 2. The executor was interrupted, and the write recording that was
+    cut too, so the row can still read 'executing'. The release sentence said only to resolve a row
+    that reads interrupted; it now names the restart that recovers a stranded one."""
+    from messagefoundry.store.store import MessageStore
+    from tests._pending_approval_store_contract import _APPROVER, _APPROVER_ID, _gate, _request
+
+    async def _execute(_p: Mapping[str, Any]) -> dict[str, Any]:
+        raise OperationInterrupted("released config reload")
+
+    store = await MessageStore.open(":memory:")
+    try:
+        gate = _gate(store, _execute)
+        approval_id = await _request(gate)
+        monkeypatch.setattr(gate, "_record_interrupted_execution", _cut_short)
+        with pytest.raises(OperationInterrupted, match="a write for approval") as info:
+            await asyncio.wait_for(
+                gate.approve(approval_id, approver=_APPROVER, approver_user_id=_APPROVER_ID),
+                _WAIT_S,
+            )
+    finally:
+        await store.close()
+    assert info.value.released is True
+    detail = info.value.operator_detail
+    assert "resolve it if it reads interrupted" in detail
+    assert (
+        "If it still reads executing, it is stranded: restart this engine, whose start-up "
+        "reconcile moves it to interrupted with no attestation" in detail
+    )
+    assert "Do not interrupt it by hand while this engine runs." in detail
+
+
+async def test_a_cut_claim_names_the_recovery_step_for_a_stranded_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR 3415's remainder item 3. The cut claim's 503 named a stranded 'executing' row and gave no
+    way out of it. It now names the restart that moves it to interrupted."""
+    from messagefoundry.api.approvals import ApprovalError
+    from messagefoundry.store.store import MessageStore
+    from tests._pending_approval_store_contract import _APPROVER, _APPROVER_ID, _gate, _request
+
+    async def _execute(_p: Mapping[str, Any]) -> dict[str, Any]:
+        return {"ran": True}
+
+    store = await MessageStore.open(":memory:")
+    try:
+        gate = _gate(store, _execute)
+        approval_id = await _request(gate)
+        monkeypatch.setattr(gate._store, "decide_pending_approval", _cut_short)
+        with pytest.raises(ApprovalError) as info:
+            await asyncio.wait_for(
+                gate.approve(approval_id, approver=_APPROVER, approver_user_id=_APPROVER_ID),
+                _WAIT_S,
+            )
+    finally:
+        await store.close()
+    assert info.value.status == 503
+    assert (
+        "If it reads executing, it is stranded with nothing run: restart this engine, whose "
+        "start-up reconcile moves it to interrupted with no attestation" in info.value.detail
+    )
+    assert "Do not interrupt it by hand while this engine runs" in info.value.detail

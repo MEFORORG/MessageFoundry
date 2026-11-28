@@ -504,10 +504,15 @@ async def _outlive_caller[T](task: asyncio.Future[T], label: str) -> T:
     try:
         return task.result()
     except asyncio.CancelledError as exc:
-        caller = asyncio.current_task()
-        if caller is None or caller.cancelling() == 0:
+        if not _caller_cancelling():
             raise OperationInterrupted(label) from exc
         raise
+
+
+def _caller_cancelling() -> bool:
+    """Whether the current task is being cancelled. A missing current task reads as not."""
+    caller = asyncio.current_task()
+    return caller is not None and caller.cancelling() > 0
 
 
 @dataclass(frozen=True)
@@ -537,7 +542,9 @@ class OperationInterrupted(Exception):
     :func:`_outlive_caller` raises it in place of the awaited task's ``CancelledError``, which would
     reach a request as a cancellation nobody asked for, past every exception handler. Its users
     include at least :meth:`~messagefoundry.api.outlive.OutlivingOperations.run` and the approval
-    gate's shielded writes and claim. At least the shutdown drain cancels an operation that way
+    gate's shielded writes and claim. :meth:`ApprovalGate.approve` also raises it itself when the
+    release's executor raises ``CancelledError`` while the approve is not cancelling. At least the
+    shutdown drain cancels an operation that way
     (:meth:`~messagefoundry.api.outlive.OutlivingOperations.drain`). The operation may have run
     none, some or all of its effects, so the approval gate records a release that raised it as
     ``interrupted``, never ``failed``. Deliberately not an ``HTTPException``: the ``/ui`` routes
@@ -576,7 +583,10 @@ class OperationInterrupted(Exception):
         elif self.released:
             detail += (
                 " It ran as an approval's release: read that approval's state before approving it "
-                "or requesting the operation again, and resolve it if it reads interrupted."
+                "or requesting the operation again, and resolve it if it reads interrupted. If it "
+                "still reads executing, it is stranded: restart this engine, whose start-up "
+                "reconcile moves it to interrupted with no attestation, then resolve it with what "
+                "the audit log shows. Do not interrupt it by hand while this engine runs."
             )
         return detail
 
@@ -1854,7 +1864,9 @@ class ApprovalGate:
                 503,
                 "the claim of this release was interrupted before it answered. The operation did "
                 "not run. If the request still reads pending, approve it again. If it reads "
-                "executing, it is stranded with nothing run",
+                "executing, it is stranded with nothing run: restart this engine, whose start-up "
+                "reconcile moves it to interrupted with no attestation, then resolve it with what the "
+                "audit log shows. Do not interrupt it by hand while this engine runs",
             ) from exc
         except Exception as exc:  # noqa: BLE001 - every store backend raises its own type
             # Mapped here rather than inside the claim's future: a cancelled claim's settle logs
@@ -1887,7 +1899,7 @@ class ApprovalGate:
                 # Encodable once, here, so the audit row and the caller's answer carry one form, and
                 # an unencodable result cannot turn a release that ran into a 500 (vault BACKLOG #3193).
                 result = _encodable_result(await op.execute(params))
-            except (asyncio.CancelledError, OperationInterrupted):
+            except (asyncio.CancelledError, OperationInterrupted) as exc:
                 # BACKLOG #1562. The approve was cancelled while the executor ran -- at least a request
                 # timeout (RequestTimeoutMiddleware) does this. The executor may have finished none, some
                 # or all of its effects, so the outcome is UNKNOWN: record 'interrupted', never 'failed'
@@ -1908,6 +1920,11 @@ class ApprovalGate:
                     approval_id,
                     on_done=lambda: self._release_done(approval_id),
                 )
+                if isinstance(exc, asyncio.CancelledError) and not _caller_cancelling():
+                    # The executor's own cancel, under an approve nobody cancelled: a bare one
+                    # would pass every handler, so it is an interruption, as _outlive_caller
+                    # makes one (BACKLOG #5903). Marked as a release below.
+                    raise OperationInterrupted(f"the release of approval {approval_id}") from exc
                 raise
             except Exception as exc:
                 # ASVS 2.3.3 COMPENSATING TRANSITION. The row was claimed BEFORE the executor ran (that
