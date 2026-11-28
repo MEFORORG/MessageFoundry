@@ -52,7 +52,9 @@ including the entries it carries over and the cases where it runs the kept icacl
 keeps every explicit entry. Where it fails too, the file keeps the candidate's or staging
 directory's list, which can hold more entries.
 A config file that is itself a link is refused rather than replaced: the rename would put a detached
-regular file where the link was and leave its target unedited.
+regular file where the link was and leave its target unedited. So is one whose status cannot be
+read for any reason but there being no file to lose, since the edit could not tell whether it is
+a link.
 
 The candidate keeps the live file's NAME because the loaders read meaning from it: a code set's name is
 its file stem and its format is its suffix, and ``connections.toml`` is found by name. ``companions``
@@ -401,7 +403,9 @@ def replace_validated(
     ``path`` and re-restricted to its owner, which stays the live file's owner (vault BACKLOG #5619,
     as the module docstring says). A ``path`` that is itself a link is refused before anything is
     written, as ``refused_error(message)``, or with no ``refused_error`` as an ``OSError``
-    (``ELOOP``). The private directory is removed either way, and a
+    (``ELOOP``). A ``path`` whose status cannot be read for any reason but there being no file to
+    lose is refused too, as ``refused_error(message)``, or with no ``refused_error`` as the error
+    the status read raised (:func:`_status_or_refuse`). The private directory is removed either way, and a
     stale one a killed editor of ``path`` left behind is removed first.
 
     On Windows the replace rides out a momentary hold on either file, such as a virus scanner reading
@@ -414,8 +418,9 @@ def replace_validated(
     # Here, not at module top, so importing the config layer does not import the auth package.
     from messagefoundry.restricted_file import replace_generated
 
-    _refuse_a_link(path, refused_error)
-    live = _live_security(path)
+    status = _status_or_refuse(path, refused_error)
+    _refuse_a_link(path, status, refused_error)
+    live = _live_security(path, status)
     _remove_stale_candidates(path)
     with refused_as(path, refused_error, "create its edit candidate"):
         private = Path(
@@ -516,15 +521,60 @@ def _give_candidate_the_owner(
         ) from exc
 
 
-def _refuse_a_link(path: Path, refused_error: Callable[[str], Exception] | None) -> None:
-    """Refuse an edit of ``path`` when ``path`` itself is a link: ``os.replace`` replaces the link,
-    not its target, so the edit would land in a detached regular file and leave the target as it
-    was (vault BACKLOG #5619). A folder above it that is a link is followed, as every reader does."""
+def _status_or_refuse(
+    path: Path, refused_error: Callable[[str], Exception] | None
+) -> os.stat_result | None:
+    """The ``lstat`` of ``path``, or ``None`` when no file is there to lose, by the rule
+    :func:`is_file` uses (:func:`_nothing_there`), so the edit creates it.
+
+    A path the stat rejects with ``ValueError``, at least one holding a NUL and on Windows one too
+    long for it, is refused here and logged, although ``is_file`` reads it as no file, since no file
+    can be written by it; the message says which of the two only from whether the path holds a NUL,
+    and names neither the path nor the file. The link check and, on POSIX, the owner read both judge this one read
+    (vault BACKLOG #5619).
+    On Windows the owner is read again from the file's security descriptor, and an owner that
+    cannot be read there still leads to the owner-only rewrite (:func:`_foreign_windows_owner`).
+    Any other failure is refused, as ``refused_error(message)`` (:func:`_refusal`, which logs the
+    full error) or with no ``refused_error`` as the ``OSError`` itself, since the edit could not
+    tell whether the file is a link. That includes a share Windows says it cannot reach
+    (``_UNREACHABLE_WINERRORS``), which names a file nobody examined, not a missing one."""
     try:
-        info = os.lstat(path)
-    except OSError:
-        return  # nothing there, or a stat the editors' own gates already answered for
-    if not _names_a_link(info):
+        return os.lstat(path)
+    except ValueError as exc:  # a path the system cannot take: no file is written by it
+        # The raw name may hold the NUL itself, so the message names no file, and the log scrubs it.
+        cause = (
+            "it holds a NUL, which no file name can"
+            if "\x00" in os.fspath(path)
+            else "it cannot be checked, for example because it is too long for this platform"
+        )
+        message = f"The edited file was not changed: its path is not one a file can have: {cause}"
+        _log.warning(
+            "refused an edit of %s: %s (%s)",
+            scrub_log_argument(str(path)),
+            cause,
+            scrub_log_argument(str(exc)),
+        )
+        if refused_error is None:
+            raise
+        raise refused_error(message) from exc
+    except OSError as exc:
+        if _nothing_there(path, exc):
+            return None
+        if refused_error is None:
+            raise
+        raise refused_error(
+            f"{path.name} was not changed. {_refusal(path, exc, _STAT_STEP)}"
+        ) from exc
+
+
+def _refuse_a_link(
+    path: Path, status: os.stat_result | None, refused_error: Callable[[str], Exception] | None
+) -> None:
+    """Refuse an edit of ``path`` when ``status``, its ``lstat``, is a link: ``os.replace``
+    replaces the link, not its target, so the edit would land in a detached regular file and leave
+    the target as it was (vault BACKLOG #5619). A folder above it that is a link is followed, as
+    every reader does."""
+    if status is None or not _names_a_link(status):
         return
     message = (
         f"{path.name} was not changed: it is a link, and an edit would replace the link with a "
@@ -536,24 +586,16 @@ def _refuse_a_link(path: Path, refused_error: Callable[[str], Exception] | None)
     raise refused_error(message)
 
 
-def _live_security(path: Path) -> _LiveSecurity:
-    """Whose the live file is, where the edit must keep it so; see :class:`_LiveSecurity`."""
-    try:
-        st = os.stat(path, follow_symlinks=False)
-    except FileNotFoundError:
-        return _LiveSecurity()  # a file the edit creates
-    except OSError as exc:
-        _log.warning(
-            "could not read who owns %s; the edit restricts it to this account: %s", path, exc
-        )
-        return _LiveSecurity()
-    if not stat.S_ISREG(st.st_mode):
+def _live_security(path: Path, status: os.stat_result | None) -> _LiveSecurity:
+    """Whose the live file is, where the edit must keep it so; see :class:`_LiveSecurity`.
+    ``status`` is its ``lstat``, ``None`` for a file the edit creates."""
+    if status is None or not stat.S_ISREG(status.st_mode):
         return _LiveSecurity()
     if sys.platform == "win32":
         return _LiveSecurity(windows_owner=_foreign_windows_owner(path))
     euid = os.geteuid()
-    if euid == 0 and (st.st_uid, st.st_gid) != (euid, os.getegid()):
-        return _LiveSecurity(posix_owner=(st.st_uid, st.st_gid))
+    if euid == 0 and (status.st_uid, status.st_gid) != (euid, os.getegid()):
+        return _LiveSecurity(posix_owner=(status.st_uid, status.st_gid))
     return _LiveSecurity()
 
 

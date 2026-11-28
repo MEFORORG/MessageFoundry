@@ -265,6 +265,107 @@ def test_a_code_set_table_linked_inside_its_folder_is_refused(tmp_path: Path) ->
     assert target.read_bytes() == before
 
 
+def _fail_one_lstat(monkeypatch: pytest.MonkeyPatch, path: Path, exc: OSError) -> None:
+    """Make ``os.lstat`` of ``path`` alone raise ``exc``."""
+    real_lstat = os.lstat
+
+    def _lstat(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if Path(p) == path:
+            raise exc
+        return real_lstat(p, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", _lstat)
+
+
+def test_a_config_file_whose_status_cannot_be_read_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Vault BACKLOG #5619: the link check passed a status read that failed for any reason but a
+    missing name, and the owner read then restricted the file to the editing account, so the edit
+    went on knowing neither whether the file was a link nor whose it was. It is refused now, and
+    the live file is left as it was."""
+    path = tmp_path / "connections.toml"
+    path.write_text(CONNECTIONS_TOML, encoding="utf-8")
+    before = path.read_bytes()
+    _fail_one_lstat(monkeypatch, path, PermissionError(errno.EACCES, "Permission denied"))
+
+    with pytest.raises(WiringError, match="could not be read") as refused:
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=WiringError)
+    assert "Permission denied (EACCES)" in str(refused.value)
+
+    with pytest.raises(PermissionError):
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop)
+
+    monkeypatch.undo()
+    assert path.read_bytes() == before
+    assert _leftovers(tmp_path) == []
+
+
+def test_a_config_file_on_a_path_windows_cannot_reach_is_refused_not_read_as_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows raises FileNotFoundError, ERROR_BAD_NETPATH, for a share it cannot reach: a file
+    # nobody examined, not a missing one, so the edit may not treat it as a new file. The rule reads
+    # only the error's winerror, so it is modelled on every platform.
+    path = tmp_path / "connections.toml"
+    path.write_text(CONNECTIONS_TOML, encoding="utf-8")
+    before = path.read_bytes()
+    unreachable = FileNotFoundError(errno.ENOENT, "The network path was not found")
+    unreachable.winerror = 53  # type: ignore[attr-defined,misc,unused-ignore]
+    _fail_one_lstat(monkeypatch, path, unreachable)
+
+    with pytest.raises(WiringError, match="could not be read"):
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=WiringError)
+    # With no refusal type the error is the one the stat raised, its winerror kept. It is still a
+    # FileNotFoundError, so a caller must read the winerror (path_reach.is_absent) to tell it apart.
+    with pytest.raises(FileNotFoundError) as raw:
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop)
+    assert raw.value is unreachable
+
+    monkeypatch.undo()
+    assert path.read_bytes() == before
+    assert _leftovers(tmp_path) == []
+
+
+def test_a_path_holding_a_nul_is_refused(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    with (
+        caplog.at_level("WARNING", logger=atomic_edit.__name__),
+        pytest.raises(WiringError, match="holds a NUL") as refused,
+    ):
+        atomic_edit.replace_validated(
+            tmp_path / "conn\x00.toml", b"x = 1\n", _noop, refused_error=WiringError
+        )
+    # The raw name holds the NUL, so the refusal names no file; the log records it, scrubbed.
+    assert "conn" not in str(refused.value) and "\x00" not in str(refused.value)
+    assert any("refused an edit" in r.getMessage() for r in caplog.records)
+    assert all("\x00" not in r.getMessage() for r in caplog.records)
+    assert _leftovers(tmp_path) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' own path length limit")
+def test_a_path_too_long_for_windows_is_refused_without_claiming_a_nul(tmp_path: Path) -> None:
+    # os.lstat raises ValueError for a path over Windows' limit, which holds no NUL.
+    path = tmp_path / ("a" * 33000) / "connections.toml"
+    with pytest.raises(WiringError, match="cannot be checked") as refused:
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=WiringError)
+    assert "NUL" not in str(refused.value)
+
+
+def test_a_name_no_file_can_have_reads_as_no_file_to_lose(tmp_path: Path) -> None:
+    # The rule is is_file's: a folder on the path that is a file leaves nothing to lose, so the
+    # status step passes and the edit's own later steps answer for the path.
+    folder = tmp_path / "not-a-folder"
+    folder.write_text("", encoding="utf-8")
+    assert atomic_edit._status_or_refuse(folder / "connections.toml", WiringError) is None
+
+
+def test_a_config_file_the_edit_creates_is_still_written(tmp_path: Path) -> None:
+    # The control for the refusals above: a missing name is the one status failure that goes on.
+    path = tmp_path / "new.toml"
+    atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=WiringError)
+    assert path.read_bytes() == b"x = 1\n"
+
+
 def _a_file_root_does_not_own(tmp_path: Path) -> tuple[Path, os.stat_result]:
     """A live connections.toml owned by an account other than root, even on a runner that is root."""
     path = tmp_path / "connections.toml"
