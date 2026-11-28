@@ -120,9 +120,9 @@ class WiringGraph:
     """The whole estate's static wiring: edges + the elements whose targets are not fully static."""
 
     edges: tuple[WiringEdge, ...]
-    # Elements ("router"/"handler", name, or ("inbound", name) for a reply_from written as an
-    # env()) with at least one statically-unresolvable target — their
-    # edge list may be incomplete and MUST be rendered with an explicit dynamic marker (AC-3).
+    # Elements (kind, name) with at least one statically-unresolvable target: a router or handler,
+    # or an inbound whose reply_from is an env(). Their edge list may be incomplete and MUST be
+    # rendered with an explicit dynamic marker (AC-3).
     dynamic: frozenset[tuple[str, str]]
     dangling: tuple[DanglingRef, ...]
     _fwd: dict[tuple[str, str], list[WiringEdge]] = field(
