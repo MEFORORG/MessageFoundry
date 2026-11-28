@@ -518,7 +518,7 @@ def _is_dos_device_name(name: str) -> bool:
     return name.partition(".")[0].rstrip(" ").upper() in _DOS_DEVICE_NAMES
 
 
-_DEVICE_NAME = "a name in the path is a DOS device name, which Windows opens as the device"
+_DEVICE_NAME = "a name in the path is a DOS device name, which Windows may open as the device"
 
 
 #: A probe answers ``(kind, link target or None)`` for one path, without following a final link.
