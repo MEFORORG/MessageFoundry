@@ -897,7 +897,6 @@ def test_a_failed_list_write_still_restricts_the_file_on_windows(
         ("SY", _EDITOR_SID, True, "S-1-5-18"),
         ("BU", _EDITOR_SID, False, None),
         ("WD", _EDITOR_SID, False, None),
-        ("SY", None, False, None),
     ],
     ids=[
         "alias-is-self",
@@ -906,7 +905,6 @@ def test_a_failed_list_write_still_restricts_the_file_on_windows(
         "system",
         "users-is-never-granted",
         "everyone-is-never-granted",
-        "no-token",
     ],
 )
 def test_who_counts_as_another_owner(
@@ -931,6 +929,53 @@ def test_who_counts_as_another_owner(
     read = atomic_edit._owner_of(path)
     assert read is not None
     assert atomic_edit._foreign_windows_owner(path, read) == foreign
+
+
+@windows_only
+@pytest.mark.parametrize("unread", ["token", "groups"])
+@pytest.mark.parametrize("refusal", [WiringError, None], ids=["refusal-type", "os-error"])
+def test_an_owner_the_edit_cannot_judge_is_refused_on_windows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unread: str,
+    refusal: type[Exception] | None,
+) -> None:
+    # With this process's token, or for an Administrators owner its groups, unread, the edit cannot
+    # tell whether another account owns the file, so it must not make the owner-only rewrite
+    # (vault BACKLOG #5619). RED at f74bea82c4a: the unread token or groups read as this account's
+    # own file, and the edit replaced it.
+    import messagefoundry.restricted_file as restricted_mod
+    import messagefoundry.store.store as store_mod
+
+    path = tmp_path / "connections.toml"
+    path.write_text(CONNECTIONS_TOML, encoding="utf-8")
+    before = path.read_bytes()
+    real_read = store_mod._read_dacl_sddl
+
+    def _administrators_own_it(target: Path, *, owner: bool = False) -> str | None:
+        return "O:BAD:P" if owner and target == path else real_read(target, owner=owner)
+
+    def _groups_unread() -> bool:
+        raise restricted_mod.RestrictedFileError("refused for the test")
+
+    if unread == "token":
+        monkeypatch.setattr(store_mod, "_current_user_sid", lambda: None)
+    else:
+        monkeypatch.setattr(store_mod, "_read_dacl_sddl", _administrators_own_it)
+        monkeypatch.setattr(store_mod, "_current_user_sid", lambda: _EDITOR_SID)
+        monkeypatch.setattr(restricted_mod, "administrators_enabled", _groups_unread)
+    secured: list[Path] = []
+    monkeypatch.setattr(atomic_edit, "_secure_file", lambda target, **_kw: secured.append(target))
+
+    expected: type[Exception] = refusal if refusal is not None else OSError
+    with pytest.raises(expected, match="could not tell whether another account owns") as caught:
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=refusal)
+
+    if refusal is None:
+        assert isinstance(caught.value, OSError) and caught.value.errno == errno.EACCES
+    assert path.read_bytes() == before
+    assert secured == []
+    assert _leftovers(path.parent) == []
 
 
 @windows_only

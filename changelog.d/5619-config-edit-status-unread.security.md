@@ -8,4 +8,6 @@
   least a missing file goes on as a new file, while a path whose folder is a file, or whose name
   the system refuses, can still fail at a later step of the edit. On Windows, a config file
   whose owner cannot be read from its security descriptor is now refused too, before anything is
-  written, rather than restricted to the editing account (vault BACKLOG #5619).
+  written, rather than restricted to the editing account, and so is one whose owner the edit
+  cannot judge because this process's token, or for an Administrators owner its groups, cannot
+  be read (vault BACKLOG #5619).
