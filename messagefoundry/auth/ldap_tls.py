@@ -106,14 +106,18 @@ def _sni_name(host: str) -> str | None:
         name = host.encode("idna").decode("ascii").rstrip(".")
     except UnicodeError:
         return None
+    name = name.lower()
     if not name or len(name) > 253 or _ip_literal(name) is not None:
         return None
-    return name.lower()
+    if not _HOST_CHARS.issuperset(name):  # e.g. an address followed by text: no host name
+        return None
+    return name
 
 
 def _check_name(host: str) -> str:
     """The name a verifying bind to ``host`` has OpenSSL check the certificate against (BACKLOG
-    #5623). Raises ``ssl.SSLCertVerificationError`` before any ClientHello when there is none.
+    #5623). Raises ``ValueError``, a configuration refusal rather than a certificate one, before
+    any ClientHello when there is none.
 
     ``ssl`` sends this name as SNI too, so for a host name it must be the :func:`_sni_name` form.
     That form folds the host (IDNA 2003 maps sharp s to ``ss``, a full-width dot becomes a dot, a
@@ -138,7 +142,7 @@ def _check_name(host: str) -> str:
         or name != host.lower()
         or not _HOST_CHARS.issuperset(name)
     ):
-        raise ssl.SSLCertVerificationError(
+        raise ValueError(
             "the LDAPS host name has no exact form to check the domain controller's certificate "
             "against; give [auth].ad_server as an ASCII host name with no trailing dot, or as an "
             "IP address"
@@ -209,8 +213,8 @@ class NarrowedTls(ldap3.Tls):  # type: ignore[misc]  # ldap3 ships no type infor
 
         On a verifying context the host name is OpenSSL's check, during the handshake (BACKLOG
         #5623): a mismatch raises ``ssl.SSLCertVerificationError``, which ldap3 turns into
-        ``LDAPSocketOpenError``, and so does a host :func:`_check_name` refuses, before any
-        ClientHello; that refusal is logged like a context refusal, since it names the setting.
+        ``LDAPSocketOpenError``. A host :func:`_check_name` refuses raises ``ValueError`` before
+        any ClientHello, and is logged like a context refusal, since it names the setting.
         Neither leaves a TLS socket for this method to close. The name check is tied to
         ``validate``, not only to the context: a verifying bind whose context would check no name
         is refused rather than handshaking unchecked."""
@@ -219,22 +223,21 @@ class NarrowedTls(ldap3.Tls):  # type: ignore[misc]  # ldap3 ships no type infor
         except (ValueError, OSError) as exc:
             _warn_context_refusal(str(exc))
             raise
-        _context_recovered()
         host = connection.server.host
         verifying = self.validate in (ssl.CERT_REQUIRED, ssl.CERT_OPTIONAL)
-        if verifying != context.check_hostname:
-            raise ValueError(
-                "the LDAPS TLS context's host name check does not match its verification mode"
-            )
         server_hostname: str | None
-        if verifying:
-            try:
-                server_hostname = _check_name(host)
-            except ssl.SSLCertVerificationError as exc:
-                _warn_context_refusal(str(exc), because="its host name cannot be checked")
-                raise
-        else:
-            server_hostname = _sni_name(host)
+        try:
+            if verifying != context.check_hostname:
+                raise ValueError(
+                    "the LDAPS TLS context's host name check does not match its verification mode"
+                )
+            server_hostname = _check_name(host) if verifying else _sni_name(host)
+        except ValueError as exc:
+            _warn_context_refusal(str(exc), because="its host name cannot be checked")
+            raise
+        # Only once every refusal above has passed, or a refusal that repeats on every bind would
+        # be forgotten by each bind's own build and logged every time.
+        _context_recovered()
         connection.socket = context.wrap_socket(
             connection.socket,
             server_side=False,

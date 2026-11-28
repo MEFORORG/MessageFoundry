@@ -48,6 +48,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from ldap3.core.exceptions import LDAPCertificateError, LDAPSocketOpenError
 
 from messagefoundry.auth import ldap as ldap_auth
+from messagefoundry.auth import ldap_tls
 from messagefoundry.auth.ldap_tls import NarrowedTls
 from messagefoundry.config import tls_policy
 from tests.test_tls_cipher_assertion_sites import _ad_settings, _self_signed
@@ -540,9 +541,23 @@ def test_a_verifying_bind_refuses_a_host_it_cannot_check_as_written(pki: _Pki, h
     controls are the next test's."""
     ca = Path(pki.ca).read_text()
     seen: list[str | None] = []
-    with pytest.raises(ssl.SSLCertVerificationError):
+    with pytest.raises(ValueError, match=r"\[auth\]\.ad_server") as refused:
         _bind(_tls(ca), _sni_server(pki, seen), host=host)
+    assert not isinstance(refused.value, ssl.SSLError), "a setting refusal, not a certificate one"
     assert seen == []
+
+
+def test_a_repeated_host_refusal_is_logged_once(
+    pki: _Pki, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Each bind builds its context afresh, so the refusal must not be forgotten by that build."""
+    tls = _tls(Path(pki.ca).read_text())
+    ldap_tls._context_recovered()  # forget what earlier tests on this worker logged
+    with caplog.at_level("WARNING", logger="messagefoundry.auth.ldap_tls"):
+        for _ in range(3):
+            with pytest.raises(ValueError):
+                _bind(tls, _server(pki), host="localhost.")
+    assert len([r for r in caplog.records if "cannot be checked" in r.getMessage()]) == 1
 
 
 def test_a_verifying_bind_checks_an_ascii_host_in_any_case(pki: _Pki) -> None:
@@ -597,6 +612,7 @@ def test_a_real_ldap3_connection_sends_its_server_host_as_sni(pki: _Pki) -> None
         ("a." * 126 + "b", "a." * 126 + "b"),  # 253 bytes, a DNS name's limit
         ("a." * 130 + "b", None),  # 261 bytes: OpenSSL would refuse it at the wrap
         ("DC1.Example.Test", "dc1.example.test"),
+        ("127.0.0.1 x", None),  # inet_aton reads an address here; no host name either
     ],
 )
 def test_the_sni_name_is_normalised(pki: _Pki, host: str, expected: str | None) -> None:
