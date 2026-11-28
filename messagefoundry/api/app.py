@@ -1972,10 +1972,8 @@ async def _unwind_failed_start(
     engine.start(), so it runs the managed teardown, not this. The drain's own wait ends at
     _INNER_SHARE of its bound, before the teardown would cut it. Once _run_teardown returns or
     raises, and after the lease release below, it logs the ERROR :func:`_log_unwind_undelivered`
-    describes, for the alerts not confirmed delivered. The reasons that ERROR names for what ended
-    the close include at least the drain's own wait, with that wait; the teardown's cut, with the
-    step's bound; and a cancel of the drain, or of the step's task, from elsewhere, which it does
-    not call a cut. A failure to read the counts or to log is itself logged, and never replaces an
+    describes, for the alerts not confirmed delivered, with what it can tell of what ended the
+    close. A failure to read the counts or to log is itself logged, and never replaces an
     exception the unwind is raising. Logged there rather than in the step, so a loop stall that
     lets the teardown cut the step before its own wait ends cannot lose it. A step the teardown
     left running past its cut grace may still change the count after it is read.
@@ -2003,7 +2001,8 @@ async def _unwind_failed_start(
             close.wait = bound * _INNER_SHARE
             # Read in the step, before its first await, so the count below covers a send the
             # teardown's own cut reached. Guarded, so a sink whose read raises is still drained and
-            # the steps after this one still run; the count then names the cut sends as unknown.
+            # the steps after this one still run; the count then names the cut sends as unknown
+            # whenever the close did not finish.
             try:
                 close.sends_cut_before = notifier.sends_cut
             except Exception:
@@ -2017,6 +2016,8 @@ async def _unwind_failed_start(
                 if not deadline.expired():
                     raise
                 close.own_cut = True
+            else:
+                close.finished = True
 
         steps.append(
             _TeardownStep(
@@ -2069,27 +2070,36 @@ class _UnwindNotifierClose:
     #: None until the step reads it; a sink whose read raised leaves it None.
     sends_cut_before: int | None = None
     own_cut: bool = False
+    #: Whether the close returned before the drain's own wait ended.
+    finished: bool = False
 
 
 def _log_unwind_undelivered(notifier: NotifierAlertSink, close: _UnwindNotifierClose) -> None:
     """The startup unwind's one ERROR for alerts not confirmed delivered (BACKLOG #5907 item 6).
 
-    Logged when that count is not zero, or when a drain cancel reached a running send
+    Logged at least when that count is not zero; when a drain cancel reached a running send
     (NotifierAlertSink.sends_cut) at a zero count, since a send cut beside one that took the alert
-    leaves no count; otherwise nothing is logged. Only a drain cancel adds to ``sends_cut``, so
-    its rise is read whether or not the step saw its cut: a step the teardown cut and left running
-    past its grace has not seen it yet. The teardown's cut is read from where
-    :func:`_await_step` records it, so a cancel of the step's task or of the drain from elsewhere
-    is not called a cut. When the step could not read ``sends_cut``, a cut by the drain's own wait
-    or by the teardown is logged at any count, and its sends are named as an unknown number, never
-    as zero; no shipped sink's read raises.
+    leaves no count; and when the cut sends are unknown and the close did not finish. Only a drain
+    cancel adds to ``sends_cut``, so its rise is read whether or not the step saw its cut: a step
+    the teardown cut and left running past its grace has not seen it yet. The reasons it names for
+    what ended the close include at least the drain's own wait, with that wait, and the teardown's
+    cut, with the step's bound. The teardown's cut is read from where :func:`_await_step` records
+    it, so a cancel of the step's task or of the drain from elsewhere is not called a cut. When
+    ``sends_cut`` could not be read, before the close or here, the cut sends are named as an
+    unknown number, never as zero; no shipped sink's read raises.
     Counts only: an alert's content can carry a partner's text (docs/PHI.md)."""
     before = close.sends_cut_before
-    sends_cut = 0 if before is None else notifier.sends_cut - before
+    sends_cut = 0
+    if before is not None:
+        try:
+            sends_cut = notifier.sends_cut - before
+        except Exception:
+            _log.exception("startup unwind: the alert notifier's cut-send count could not be read")
+            before = None
     teardown_cut = close.step is not None and close.step in _cut_at_bound
-    # With the cut sends unknown, a cut may have reached a running send, so it is logged even at a
-    # zero count rather than read as having reached none.
-    unknown_cut = before is None and (teardown_cut or close.own_cut)
+    # With the cut sends unknown, a close that did not finish may have cut a running send, so it is
+    # logged even at a zero count rather than read as having cut none.
+    unknown_cut = before is None and not close.finished
     if not (sends_cut or notifier.undelivered or unknown_cut):
         return
     cut_sends = "an unknown number of" if before is None else str(sends_cut)
@@ -2106,6 +2116,11 @@ def _log_unwind_undelivered(notifier: NotifierAlertSink, close: _UnwindNotifierC
         )
     elif sends_cut:
         reason = f"the alert notifier's drain was cancelled, ending {sends_cut} running send(s); "
+    elif unknown_cut:
+        reason = (
+            "the alert notifier's close did not finish, ending an unknown number of running "
+            "send(s); "
+        )
     _log.error(
         "startup unwind: %s%d alert(s) not confirmed delivered", reason, notifier.undelivered
     )
@@ -14601,8 +14616,7 @@ def create_managed_app(
             # This lifespan's own seal page registration, and no other (ADR 0217, decision
             # d20261109T200352805-599b24 item 5). An Exception raised here is logged, as a step's
             # is, so it cannot skip the steps below that stop the engine and close the store
-            # (BACKLOG #5907). Unlike a step's, a BaseException is not caught, so one would still
-            # skip them.
+            # (BACKLOG #5907). A BaseException from it is not caught, so one would still skip them.
             if disarm_seal_page is not None:
                 try:
                     disarm_seal_page()

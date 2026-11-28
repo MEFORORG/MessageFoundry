@@ -868,9 +868,9 @@ async def test_a_close_cancelled_on_a_full_queue_still_stops_the_drain() -> None
 def _track_drains(
     sink: NotifierAlertSink, into: list[asyncio.Task[None]] | None = None
 ) -> list[asyncio.Task[None]]:
-    """Record each delivery task ``sink.start()`` makes, in ``into`` when given. The sink's close
-    drops its own reference to the task before the task ends, so ``sink._task is None`` cannot
-    see a drain left running; these can."""
+    """Record each delivery task ``sink.start()`` makes, in ``into`` when given. A cut close
+    drops the sink's own reference to the task before the task ends, so ``sink._task is None``
+    cannot see a drain such a close left running; these can."""
     drains: list[asyncio.Task[None]] = [] if into is None else into
     real_start = sink.start
 
@@ -916,6 +916,8 @@ async def test_a_loop_stall_that_lets_the_teardown_cut_the_notifier_step_still_l
     caplog.set_level(logging.WARNING)
     try:
         await asyncio.wait_for(appmod._unwind_failed_start(store_any, sink), 30.0)
+        # Read before the finally ends a drain left running, so a leftover is seen here.
+        assert drains and all(d.done() for d in drains), "the notifier's drain was left running"
     finally:
         # A red run whose drain never reached the send leaves the staller waiting; end it.
         if not transport.entered.is_set():
@@ -935,7 +937,6 @@ async def test_a_loop_stall_that_lets_the_teardown_cut_the_notifier_step_still_l
     ), errors[0]
     assert errors[0].endswith("1 alert(s) not confirmed delivered"), errors[0]
     assert "within 1.00s" not in errors[0]
-    assert sink._task is None
 
 
 class _UnreadableCountSink(NotifierAlertSink):
@@ -1012,15 +1013,97 @@ async def test_a_cut_whose_send_count_could_not_be_read_does_not_name_zero_sends
     assert "cutting an unknown number of running send(s)" in errors[0], errors[0]
 
 
-async def test_a_cut_with_an_unreadable_send_count_is_logged_when_no_alert_is_counted(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+_ZERO_COUNT_CUTS = {
+    "readable, own wait": (
+        NotifierAlertSink,
+        False,
+        f"the alert notifier did not drain within {_DRAIN_WAIT_SECONDS:.2f}s, "
+        "cutting 1 running send(s); ",
+    ),
+    "unreadable, own wait": (
+        _UnreadableCountSink,
+        False,
+        f"the alert notifier did not drain within {_DRAIN_WAIT_SECONDS:.2f}s, "
+        "cutting an unknown number of running send(s); ",
+    ),
+    "readable, cancelled elsewhere": (
+        NotifierAlertSink,
+        True,
+        "the alert notifier's drain was cancelled, ending 1 running send(s); ",
+    ),
+    "unreadable, cancelled elsewhere": (
+        _UnreadableCountSink,
+        True,
+        "the alert notifier's close did not finish, ending an unknown number of running send(s); ",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_ZERO_COUNT_CUTS))
+async def test_a_cut_beside_a_transport_that_took_the_alert_is_logged_at_a_zero_count(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str
 ) -> None:
-    """BACKLOG #5907: with ``sends_cut`` unreadable the unwind read the cut sends as zero, so a
-    cut beside a sibling transport that took the alert, which leaves nothing counted, logged no
-    ERROR, though the same cut on a readable sink names the send it cut."""
+    """BACKLOG #5907: a send cut beside a sibling transport that took the alert leaves nothing
+    counted, so the ERROR is logged on the cut alone. With ``sends_cut`` unreadable the unwind read
+    the cut sends as zero and logged nothing, whether the drain's own wait cut it or a cancel from
+    elsewhere ended it. The readable cases are the paired controls."""
+    sink_class, cancel_elsewhere, reason = _ZERO_COUNT_CUTS[case]
     _pin_the_drain_wait(monkeypatch)
     webhook, email = _BlackholedTransport(), _HealthyEmail()
-    sink = _UnreadableCountSink([webhook, email])
+    sink = sink_class([webhook, email])
+    drains = _track_drains(sink)
+    sink.connection_stopped("IB_TEST_ADT", detail="probe")
+    store = _ClosingStore()
+    store_any: Any = store
+
+    async def _cancel_the_drain() -> None:
+        await webhook.entered.wait()
+        while not email.events:
+            await asyncio.sleep(0)
+        assert sink._task is not None
+        sink._task.cancel()
+
+    canceller = asyncio.create_task(_cancel_the_drain()) if cancel_elsewhere else None
+    caplog.set_level(logging.ERROR)
+    try:
+        await asyncio.wait_for(appmod._unwind_failed_start(store_any, sink), 30.0)
+    finally:
+        if canceller is not None:
+            if not canceller.done():
+                canceller.cancel()
+            await asyncio.gather(canceller, return_exceptions=True)
+        await _end_drains(drains)
+    if canceller is not None:
+        # The control, which the gather above would otherwise swallow: the cancel was sent.
+        assert not canceller.cancelled() and canceller.exception() is None
+    assert webhook.entered.is_set()  # the control: the webhook send hung
+    assert [e["connection"] for e in email.events] == ["IB_TEST_ADT"]  # the email took it
+    assert sink.undelivered == 0 and store.closed
+    errors = [r.getMessage() for r in caplog.records if "not confirmed delivered" in r.getMessage()]
+    assert errors == [f"startup unwind: {reason}0 alert(s) not confirmed delivered"], caplog.text
+
+
+class _CountReadFailsLaterSink(NotifierAlertSink):
+    """A sink whose ``sends_cut`` reads once, at the step, then raises."""
+
+    reads = 0
+
+    @property
+    def sends_cut(self) -> int:
+        self.reads += 1
+        if self.reads > 1:
+            raise RuntimeError("PROBE: the second count read raised")
+        return 0
+
+
+async def test_a_count_read_that_fails_after_the_close_still_logs_the_undelivered_count(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """BACKLOG #5907: the count's second ``sends_cut`` read, after the teardown, was unguarded, so
+    a raise there lost the whole ERROR, the readable undelivered count with it."""
+    _pin_the_drain_wait(monkeypatch)
+    transport = _BlackholedTransport()
+    sink = _CountReadFailsLaterSink([transport])
     drains = _track_drains(sink)
     sink.connection_stopped("IB_TEST_ADT", detail="probe")
     store = _ClosingStore()
@@ -1030,13 +1113,12 @@ async def test_a_cut_with_an_unreadable_send_count_is_logged_when_no_alert_is_co
         await asyncio.wait_for(appmod._unwind_failed_start(store_any, sink), 30.0)
     finally:
         await _end_drains(drains)
-    assert webhook.entered.is_set()  # the control: the webhook send hung and was cut
-    assert [e["connection"] for e in email.events] == ["IB_TEST_ADT"]  # the email took it
-    assert sink.undelivered == 0 and store.closed
+    assert sink.reads == 2  # the control: the step's read worked and the later one raised
+    assert "cut-send count could not be read" in caplog.text
     errors = [r.getMessage() for r in caplog.records if "not confirmed delivered" in r.getMessage()]
     assert errors == [
         f"startup unwind: the alert notifier did not drain within {_DRAIN_WAIT_SECONDS:.2f}s, "
-        "cutting an unknown number of running send(s); 0 alert(s) not confirmed delivered"
+        "cutting an unknown number of running send(s); 1 alert(s) not confirmed delivered"
     ], caplog.text
 
 
@@ -1188,7 +1270,8 @@ async def _start_lifespan(app: Any) -> None:
 
 async def _end_leftovers(task: asyncio.Task[None], drains: list[asyncio.Task[None]]) -> None:
     # Red, the lifespan or a notifier drain may still be running; end both so no later test meets
-    # them. The drains are the tracked tasks, since a close drops the sink's own reference first.
+    # them. The drains are the tracked tasks, since a cut close drops the sink's own reference
+    # first.
     if not task.done():
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
