@@ -149,7 +149,9 @@ class LeaderMaintenanceRunner:
 
         Distinct from :meth:`sweep_once` (the recurring background sweep, which stays lease-gated and
         multi-node-safe): this runs ONCE on promotion and is lease-BLIND but owner-scoped, recovering the
-        prior leader's residue whose per-row leases have not yet aged out."""
+        prior leader's residue whose per-row leases have not yet aged out.
+
+        The store fences the write on the held epoch (BACKLOG #5759)."""
         if not self._coordinator.is_leader():
             return 0
         now = self._clock() if now is None else now

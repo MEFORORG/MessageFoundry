@@ -8661,17 +8661,34 @@ class PostgresStore(ServerCipherWalk):
         NOT re-pending it risks a row stranded ``inflight`` under a one-shot lease with no owner left to
         resolve it, which the count-and-log invariant forbids. This errs the way the invariant allows.
         The shipping SQL Server on-promotion ``reset_stale_inflight`` makes the same trade, less
-        precisely — it is owner-blind where this is owner-scoped. Returns the number of rows re-pended."""
+        precisely — it is owner-blind where this is owner-scoped. Returns the number of rows re-pended.
+
+        **Fenced on the held epoch, fail-closed, like a claim (BACKLOG #5759).** The caller's gate is
+        an in-memory leader check, so a node that stalled between it and this write could re-pend a
+        successor's live rows. With an epoch armed the write carries ``_EPOCH_GUARD_CLAIM`` and
+        matches nothing once a successor's acquire has bumped ``leader_lease.leader_epoch``; a
+        declined write returns 0. The successor runs this recovery on its own promotion, and the
+        lease-gated ``reclaim_expired_leases`` sweep re-pends what is left, so a decline costs
+        latency. The guard is read in this statement's snapshot, so a write already executing when
+        the acquire commits is not fenced. This guard's departure from the letter of ADR 0157 C1
+        awaits an owner ruling."""
         now = time.time() if now is None else now
+        args: list[object] = [
+            OutboxStatus.PENDING.value,
+            now,
+            OutboxStatus.INFLIGHT.value,
+            self._owner,
+        ]
+        epoch_guard = ""
+        if self._leader_epoch is not None:
+            epoch_guard = _EPOCH_GUARD_CLAIM.format(k=5, h=6)
+            args.extend([self._lease_key, self._leader_epoch])
         async with self._timed_acquire() as conn, conn.transaction():
             result = await conn.execute(
                 "UPDATE queue SET status=$1, owner=NULL, lease_expires_at=NULL,"
                 " next_attempt_at=$2, updated_at=$2"
-                " WHERE status=$3 AND owner IS DISTINCT FROM $4",
-                OutboxStatus.PENDING.value,
-                now,
-                OutboxStatus.INFLIGHT.value,
-                self._owner,
+                f" WHERE status=$3 AND owner IS DISTINCT FROM $4{epoch_guard}",
+                *args,
             )
         return _rowcount(result)
 
