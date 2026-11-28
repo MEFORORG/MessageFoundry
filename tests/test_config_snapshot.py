@@ -318,6 +318,22 @@ def test_a_posix_module_named_with_a_backslash_loads(tmp_path: Path) -> None:
     assert registry.config_snapshot.modules == ("a\\graph.py",)
 
 
+def test_a_snapshot_holds_a_module_by_the_listing_s_case_rule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A received frame names a module by the rule the listing reads one by: ``X.PY`` is a module
+    on Windows, which matches the suffix without case, and on POSIX no listing returns it, so a
+    frame naming it is refused there (vault BACKLOG #5323 item B). It was accepted on both."""
+    # The control: on the platform's own rule, a name the listing returns is held.
+    names = [p for p in ("x.py", "X.PY") if snapshot_module._covered_name(".", p)]
+    assert ConfigSnapshot(directory=Path("cfg"), files=dict.fromkeys(names, b"")).modules
+    monkeypatch.setattr(os.path, "normcase", posixpath.normcase)
+    assert ConfigSnapshot(directory=Path("cfg"), files={"x.py": b""}).modules == ("x.py",)
+    for rel in ("X.PY", "x.Py"):
+        with pytest.raises(ValueError, match="config snapshot path"):
+            ConfigSnapshot(directory=Path("cfg"), files={rel: b""})
+
+
 def test_modules_run_in_the_order_the_directory_listing_gave(tmp_path: Path) -> None:
     """Path order, as the loader globbed it: without case on Windows, so a bundle's load order and
     the file a duplicate-name refusal names stay as they were."""

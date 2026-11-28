@@ -146,7 +146,10 @@ def _covered_only(rel: str) -> bool:
 
 
 def _is_module_rel(rel: str) -> bool:
-    return "/" not in rel and rel.lower().endswith(".py") and not rel.startswith(".")
+    """Whether ``rel`` names a top-level config module, by the rule the listing selects one by
+    (:func:`_covered_name`). It folded the suffix's case on every platform, so on POSIX a received
+    frame naming ``X.PY``, which no listing there returns, was held and run (vault BACKLOG #5323)."""
+    return "/" not in rel and _covered_name(".", rel)
 
 
 def _plain_name(part: str) -> bool:
