@@ -648,6 +648,15 @@ class SaturationThreshold(NumbersRefuseBool):
     )
 
 
+_ZONE_NAME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/_+-")
+
+
+def _malformed_zone_name(name: str) -> bool:
+    """Whether ``name`` cannot be an IANA zone key on its face: a ``/`` component longer than 255
+    characters, or a character outside ``[A-Za-z0-9/_+-]``."""
+    return any(len(part) > 255 for part in name.split("/")) or not set(name) <= _ZONE_NAME_CHARS
+
+
 class ActiveWindow(NumbersRefuseBool):
     """One **active window** in a per-connection schedule (BACKLOG #147, ADR 0095).
 
@@ -698,10 +707,11 @@ class ActiveWindow(NumbersRefuseBool):
         except (ZoneInfoNotFoundError, ValueError):
             known = False
         except OSError as exc:
-            # ENAMETOOLONG or EINVAL: an over-long or malformed name, handed to the filesystem.
-            # Any other errno is the database failing to read, not a bad name. strerror only: the
-            # filename repeats the name.
-            if exc.errno in (errno.ENAMETOOLONG, errno.EINVAL):
+            # ENAMETOOLONG or EINVAL on a malformed name is the name's fault. The Windows UCRT also
+            # maps every Win32 error missing from its table to EINVAL, so on a well-formed name, and
+            # on any other errno, it is the database failing to read. strerror only: the filename
+            # repeats the name.
+            if exc.errno in (errno.ENAMETOOLONG, errno.EINVAL) and _malformed_zone_name(tz):
                 known = False
             else:
                 unreadable = exc.strerror or type(exc).__name__

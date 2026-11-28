@@ -303,3 +303,21 @@ def test_an_unreadable_timezone_database_is_not_called_an_unknown_name(
     assert "timezone database could not be read: Too many open files" in text
     assert "not a known IANA zone" not in text
     assert "zoneinfo/" not in text
+
+
+def test_einval_on_a_well_formed_name_is_a_database_read_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Windows UCRT maps Win32 errors it has no entry for to EINVAL, so EINVAL on a
+    well-formed name is a read fault in the database, not an unknown zone."""
+
+    def unreadable(name: str) -> object:
+        raise OSError(errno.EINVAL, "Invalid argument", f"C:/tzdata/zoneinfo/{name}")
+
+    monkeypatch.setattr(models, "ZoneInfo", unreadable)
+    with pytest.raises(ValidationError) as caught:
+        ActiveWindow(days=[0], start="08:00", end="17:00", timezone="America/Chicago")  # type: ignore[arg-type]
+    text = str(caught.value.errors(include_input=False))
+    assert "timezone database could not be read: Invalid argument" in text
+    assert "not a known IANA zone" not in text
+    assert "zoneinfo/" not in text
