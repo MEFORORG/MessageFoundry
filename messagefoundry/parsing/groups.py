@@ -185,11 +185,14 @@ class SegmentGroup:
         """:meth:`Message.add_repetition` within this group, with ``occurrence`` scoped to the
         group as :meth:`set` scopes it. Use it, not
         ``Message.add_repetition(..., occurrence=group.ordinal)``, for the reason :meth:`set`
-        gives (BACKLOG #5917). A CR or LF in ``value``, an ``occurrence`` below 1 and a component
-        path raise ``ValueError`` before the group is looked at, in the order
-        :meth:`Message.add_repetition` raises them before its presence check; then ``KeyError``
-        when the group holds fewer than ``occurrence`` addressable segments of that id. That
-        differs from :meth:`set`, which raises its ``KeyError`` before any check on ``value``."""
+        gives (BACKLOG #5917). It raises at least these. Before the group is looked at: a
+        ``ValueError`` for a CR or LF in ``value``, an ``occurrence`` below 1 or a component path,
+        in the order :meth:`Message.add_repetition` raises them before its presence check, and an
+        :class:`~messagefoundry.parsing.peek.HL7PeekError` for a malformed path. Then a
+        :class:`LookupError` on a stale view whose group no longer exists, and a ``KeyError`` when
+        the group holds fewer than ``occurrence`` addressable segments of that id. Last, whatever
+        :meth:`Message.add_repetition` raises for ``value``. The order differs from :meth:`set`,
+        which raises its ``KeyError`` before any check on ``value``."""
         from messagefoundry.parsing.peek import parse_path
 
         if "\r" in value or "\n" in value:

@@ -335,6 +335,18 @@ def test_group_add_repetition_skips_a_fieldless_member_line() -> None:
     assert m.groups()[2].repetitions("OBX-6") == ["mg/dL"]
 
 
+def test_message_add_repetition_at_a_group_ordinal_reaches_another_order_or_raises() -> None:
+    # The hazard group.add_repetition exists for, which the changelog states: after a bare OBR,
+    # Message occurrence 2 is the LIPID order, and there is no Message occurrence 3.
+    m = Message.parse(BARE_OBR_FIRST)
+    _bare, cbc, lipid = m.groups()
+    m.add_repetition("OBR-4", "HEME", occurrence=cbc.ordinal)
+    assert cbc.field("OBR-4") == "CBC^Complete Blood Count"
+    assert lipid.field("OBR-4") == "LIPID^Lipid Panel~HEME"
+    with pytest.raises(KeyError, match="occurrence 3"):
+        m.add_repetition("OBR-4", "Z", occurrence=lipid.ordinal)
+
+
 def test_group_add_repetition_refuses_what_the_group_does_not_hold() -> None:
     m = Message.parse(BARE_OBR_FIRST)
     bare, cbc, _lipid = m.groups()

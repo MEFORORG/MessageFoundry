@@ -126,9 +126,9 @@ an hl7apy tree; the two trees stay disjoint, sharing only `normalize()` + MSH se
   separators, such as `MSH|~|`, so `Peek` and every read see it as the sender sent it; a
   `Message` write that would join a value on those separators (`set`, `set_data`,
   `add_repetition`, `add_segment`) raises `ValueError` there instead.)*
-- `SegmentGroup` (from `Message.groups()`), at least: `boundary`, `ordinal` (re-indexes after delete;
-  stale view → `LookupError`), `segment_ids`, `__len__`, `count`, `field`, `repetitions`, `set`,
-  `set_data`, `add_repetition`, `append_segment`, `clear`, `delete`, `rebuild`; `DEFAULT_BOUNDARY='OBR'`; `groups_of` raises `ValueError` on `boundary='MSH'`.
+- `SegmentGroup` (from `Message.groups()`): `boundary`, `ordinal` (re-indexes after delete; stale view →
+  `LookupError`), `segment_ids`, `__len__`, `count`, `field`, `append_segment`, `clear`, `delete`,
+  `rebuild`; `DEFAULT_BOUNDARY='OBR'`; `groups_of` raises `ValueError` on `boundary='MSH'`.
 - `validate(...) -> ValidationResult` (hl7apy, **unchanged**) and `parse_tree(raw) -> list[TreeNode]`
   (separators from MSH-1/MSH-2; raises `HL7PeekError` only on no parseable MSH).
 
@@ -340,3 +340,12 @@ What that costs, stated so nobody reads the record as more than it is:
 - `phi_log_silencer.py` is deleted. It silenced python-hl7's loggers, which wrote whole field values
   at `ERROR`. The built-in parser logs no field value, which `tests/test_logging.py` pins.
 - The strict tier is unchanged. `validate()` still builds an hl7apy tree (AC-7).
+
+## Amendment (2026-11-28) — group-scoped occurrence methods (BACKLOG #5917)
+
+`SegmentGroup` has gained methods since this ADR was accepted. They are new API with no python-hl7
+counterpart, so they are not part of the preserved contract above. They include at least
+`repetitions`, `set`, `set_data` and `add_repetition`, each numbering `occurrence` within the
+group. A group's `ordinal` counts a fieldless bare boundary line such as `OBR` alone, and a
+`Message` occurrence does not, so a `Message` read or write at `occurrence=group.ordinal` can
+silently reach another order, or raise `KeyError`. Use the group's own method instead.
