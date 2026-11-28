@@ -15699,15 +15699,14 @@ def _security(args: argparse.Namespace) -> int:
 def _refuse_unknown_security_resets(keys: list[str]) -> None:
     """The ``check_resets`` the ``security set`` CLI gives :func:`security_edit.set_security`: refuse
     a null reset of a key [security] does not define (BACKLOG #5327). The editor calls it with the
-    null-reset keys the file read under its edit lock does not carry, so a concurrent edit cannot
-    let a misspelled reset through as unchanged. Such a reset would change nothing, and reporting
+    null-reset keys the file does not carry, before its edit lock and again under it, so another
+    edit taking the same lock cannot let a misspelled reset through as unchanged. Such a reset would change nothing, and reporting
     it as done would leave the loosening the operator meant to reset in place. A non-null unknown
     key is refused by the whole-file load; a null one never reaches it."""
     from messagefoundry.config.security_edit import SecurityEditError
     from messagefoundry.config.settings import (
-        _REMOVED_KEYS,
         SecuritySettings,
-        _removed_key_message,
+        _removed_keys_for,
         _unknown_key_report,
         _unknown_keys,
     )
@@ -15718,12 +15717,9 @@ def _refuse_unknown_security_resets(keys: list[str]) -> None:
     # A removed key is named with the loader's own refusal for it, never a nearest spelling: for
     # require_sign_in that would be require_mfa, another switch. It is built directly from the
     # arguments, so the refusal names no environment variable.
-    removed = [
-        _removed_key_message(table, key, _REMOVED_KEYS[(table, key)], built_directly=True)
-        for table, key, _near in unknown
-        if (table, key) in _REMOVED_KEYS
-    ]
-    typos = [item for item in unknown if (item[0], item[1]) not in _REMOVED_KEYS]
+    refusals = _removed_keys_for(SecuritySettings)
+    removed = [refusals[key] for _table, key, _near in unknown if key in refusals]
+    typos = [item for item in unknown if item[1] not in refusals]
     parts = [
         "refused, nothing written: a null value resets a [security] key, and resetting a key "
         "that is neither a [security] key nor set in the file would change nothing."

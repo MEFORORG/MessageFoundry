@@ -1331,7 +1331,7 @@ def test_a_bare_security_header_is_dropped_by_a_full_reset(tmp_path: Path) -> No
     assert "[security]" not in toml.read_text(encoding="utf-8")
 
 
-# --- BACKLOG #5327: the editor itself refuses a null reset of an unknown key ------------------
+# --- BACKLOG #5327: the editor asks its caller about every reset that finds nothing ----------
 
 
 def _refuse_all(keys: list[str]) -> None:
@@ -1370,8 +1370,8 @@ def test_set_security_asks_check_resets_before_writing(
         )
     if existing:
         assert toml.read_bytes() == before
-    else:
-        assert not toml.exists()
+    # Refused before the edit lock, so no lock file is left either.
+    assert sorted(p.name for p in tmp_path.iterdir()) == (["mf.toml"] if existing else [])
 
 
 def test_set_security_passes_only_resets_the_file_does_not_carry(tmp_path: Path) -> None:
@@ -1388,7 +1388,7 @@ def test_set_security_passes_only_resets_the_file_does_not_carry(tmp_path: Path)
         validate=lambda _c: None,
         check_resets=seen.append,
     )
-    assert seen == [["require_mfa"]]
+    assert seen == [["require_mfa"], ["require_mfa"]]  # before the lock, then under it
     assert result["keys"] == ["require_mfx", "local_access_only"]
 
 
@@ -1397,8 +1397,8 @@ def test_cli_refuses_an_unknown_reset_the_file_lost_before_the_lock(
 ) -> None:
     """BACKLOG #5327, the race: the CLI once judged a reset on its own read of the file, made
     before the edit lock. Where a concurrent edit removed the misspelled key between that read and
-    the lock, the reset went through as "unchanged" with exit 0. The CLI's read is made stale here,
-    and the refusal still comes, from the check the editor makes under the lock."""
+    the lock, the reset went through as "unchanged" with exit 0. Every read before the lock is made
+    stale here, and the refusal still comes, from the check the editor makes under the lock."""
     from messagefoundry.config import security_edit
 
     toml = tmp_path / "mf.toml"
@@ -1409,14 +1409,15 @@ def test_cli_refuses_an_unknown_reset_the_file_lost_before_the_lock(
 
     def stale_first_read(path: str | Path) -> dict[str, object]:
         calls.append(Path(path))
-        if len(calls) == 1:  # the CLI's pre-lock read still sees the key
+        if len(calls) <= 2:  # the CLI's and the editor's pre-lock reads still see the key
             return {"require_mfa": False, "require_mfx": False}
         return real(path)
 
     monkeypatch.setattr(security_edit, "read_security", stale_first_read)
     rc = main(["security", "set", "--service-config", str(toml), "--data", '{"require_mfx": null}'])
     err = capsys.readouterr().err
-    assert calls and calls[0] == toml  # the stale read was the CLI's
+    # Both stale reads were the pre-lock ones, so only the read under the lock saw the truth.
+    assert calls == [toml, toml]
     assert rc != 0
     assert "require_mfx" in err and "did you mean 'require_mfa'" in err
     assert toml.read_bytes() == before

@@ -82,32 +82,39 @@ def set_security(
     drive, is refused, so a mistyped path does not read as a successful reset.
 
     ``check_resets`` is called with the ``None``-reset keys the file does not carry, in the order
-    asked, before anything is written, and refuses by raising :class:`SecurityEditError` (BACKLOG
-    #5327): such a reset changes nothing, so a misspelled key would otherwise report success and
-    leave the loosening the operator meant to reset in place. Where a file is there it is called on
-    the file read under the edit lock, so a concurrent edit cannot slip a misspelled reset through
-    as unchanged; where none is, before any lock, with every reset asked. A key the file does carry
-    is never passed, since removing it is the repair for a file the load refuses. The caller judges
-    the keys because this module stays outside the settings import graph; the ``security`` CLI
-    refuses those ``[security]`` does not define. Likewise a non-``None`` unknown key is refused
-    only if ``validate`` refuses it, as the CLI's whole-file load does."""
+    asked, and refuses by raising :class:`SecurityEditError`; anything else it raises is wrapped in
+    one (BACKLOG #5327). Such a reset changes nothing, so a misspelled key would otherwise report
+    success and leave the loosening the operator meant to reset in place. It is called twice,
+    before anything is written: first on the file as read before the edit lock, so a refusal takes
+    no lock and leaves no lock file; then, for an edit that goes on, on the file read under the
+    lock, so another edit that takes the same lock cannot remove the key in between and let the
+    reset through as unchanged. That second call does not guard against a writer that takes no
+    lock, or a file system where the lock cannot be taken and the edit goes on unlocked. A key the
+    file does carry is never passed, since removing it is the repair for a file the load refuses.
+    The caller judges the keys because this module stays outside the settings import graph; the
+    ``security`` CLI refuses those ``[security]`` does not define, and a caller that refuses none
+    gets the result described above for a reset that finds nothing. Likewise a non-``None``
+    unknown key is refused only if ``validate`` refuses it, as the CLI's whole-file load does."""
     if not isinstance(updates, Mapping):
         raise SecurityEditError("security updates must be a JSON object of {key: value}")
     path = Path(service_config)
-    if updates and all(value is None for value in updates.values()):
-        # A mistyped path must not read as a successful reset. The shared stat gate tells a
-        # folder that is not there from one it could not stat, which it refuses in its own words.
-        if not atomic_edit.is_dir(path.parent, refused_error=SecurityEditError):
-            raise SecurityEditError(
-                f"refused, nothing written: {path.parent} is not a folder that exists, so there "
-                f"is no settings file {path.name} to reset; check the settings file path"
-            )
-        if _nothing_at(path):
-            check_resets(list(updates))
+    resets = [key for key, value in updates.items() if value is None]
+    only_resets = bool(resets) and len(resets) == len(updates)
+    # A mistyped path must not read as a successful reset. The shared stat gate tells a folder
+    # that is not there from one it could not stat, which it refuses in its own words.
+    if only_resets and not atomic_edit.is_dir(path.parent, refused_error=SecurityEditError):
+        raise SecurityEditError(
+            f"refused, nothing written: {path.parent} is not a folder that exists, so there "
+            f"is no settings file {path.name} to reset; check the settings file path"
+        )
+    if resets:
+        held = read_security(path)
+        _check(check_resets, [key for key in resets if key not in held])
+        if only_resets and _nothing_at(path):
             # Only resets, and no file to reset them in: nothing can change, so take no lock,
             # whose file would be the edit's only trace. Anything at the path, a directory or a
             # link among them, goes on to the replace, which fails on it.
-            return _absent_result(path, list(updates))
+            return _absent_result(path, resets)
     with atomic_edit.edit_lock(path, busy_error=SecurityEditError, refused_error=SecurityEditError):
         original, crlf = atomic_edit.read_text_if_present(path, refused_error=SecurityEditError)
         doc = tomlkit.parse(original) if original is not None else tomlkit.document()
@@ -120,7 +127,7 @@ def set_security(
         changed: list[str] = []
         unchanged: list[str] = []
         current = sec.unwrap()
-        check_resets([k for k, v in updates.items() if v is None and k not in sec])
+        _check(check_resets, [key for key in resets if key not in sec])
         for key, value in updates.items():
             if value is None:
                 if key in sec:
@@ -182,6 +189,17 @@ def _nothing_at(path: Path) -> bool:
     if not os.path.isdir(path.parent):
         return False
     return not atomic_edit.is_file(path, refused_error=SecurityEditError)
+
+
+def _check(check_resets: CheckResets, keys: list[str]) -> None:
+    """Run ``check_resets`` on ``keys``, wrapping anything but a :class:`SecurityEditError` it
+    raises in one, as :func:`_write_validated` does for ``validate``."""
+    try:
+        check_resets(keys)
+    except SecurityEditError:
+        raise
+    except Exception as exc:
+        raise SecurityEditError(str(exc)) from exc
 
 
 def _absent_result(path: Path, unchanged: list[str]) -> dict[str, Any]:
