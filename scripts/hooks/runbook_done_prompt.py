@@ -37,7 +37,7 @@ the common dir; on the claims path, the ``git config`` and ``rev-parse`` calls t
 hop needs). The claims path resolves the claims directory through coord_root.py, which may probe the
 shared root's server and write its own down-cache, as every claims reader does. Its only own write
 is the state file above. A body file is read only when the session's worktree is known and the file
-sits inside it or the session's own scratchpad, only from a local (not UNC) path, and only its first
+sits inside it or the session's own scratchpad, never from a UNC path, and only its first
 ``BODY_CAP_BYTES``.
 
 Command, output and file content are DATA. Nothing read from them reaches the printed text except
@@ -74,8 +74,9 @@ GIT_TIMEOUT_SECONDS = 3
 # by path (C:\\...\\gh.exe, /usr/bin/gh), quoted or not. A "gh pr create" inside another program's
 # argument (a commit message) is not a call. PowerShell's call operator needs no case here, since
 # segments() splits at "&".
+# Also the forms that capture the output: "$url = gh ...", "url=$(gh ...)", "$(gh ...)", "(gh ...)".
 _GH = (
-    r"\A\s*(?:\w+=\S*\s+)*"
+    r"\A\s*(?:\w+=\S*\s+)*(?:\$\w+\s*=\s*|\w+=\$\(|\$\(|\()?"
     r"(?:\"[^\"]*[\\/]|'[^']*[\\/]|[^\s'\"]*[\\/])?gh(?:\.exe)?['\"]?"
 )
 PR_CREATE = re.compile(_GH + r"\s+pr\s+(?:create|new)(?![\w-])", re.IGNORECASE)
@@ -92,7 +93,8 @@ FIELD = re.compile(r"(?<![\w-])(?:-f|-F|--field|--raw-field|--input)(?![\w-])")
 
 PR_URL = re.compile(r"https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d{1,7})(?![\w/])")
 BARE_NUMBER = re.compile(r"\A\s*(\d{1,7})\s*\Z")
-ALREADY_EXISTS = re.compile(r"already exists", re.IGNORECASE)
+# gh pr create's own refusal, never another command's "already exists" (git checkout -b, mkdir).
+ALREADY_EXISTS = re.compile(r"pull request for branch[^\n]*already exists", re.IGNORECASE)
 
 # "batch 7", "Batch #52", "batch-20014"; a list or range only after the plural, "batches 20014 and
 # 20015", "batches 118-120", so "batch 20014, 5850 and 5851" names one batch and two other numbers.
@@ -101,14 +103,16 @@ ALREADY_EXISTS = re.compile(r"already exists", re.IGNORECASE)
 _SEP = r"(?:[ \t]*#|[ \t]*[:_-]?[ \t]*)"
 BATCH = re.compile(r"(?<![\w])batch" + _SEP + r"(\d{1,6})(?![\w])", re.IGNORECASE)
 BATCHES = re.compile(
-    r"(?<![\w])batches" + _SEP + r"(\d{1,6}(?:\s*(?:,|&|-|\band\b|\bto\b)\s*#?\d{1,6})*)(?![\w])",
+    r"(?<![\w])batches"
+    + _SEP
+    + r"(\d{1,6}(?:\s*(?:,\s*and\b|,|&|-|\band\b|\bto\b)\s*#?\d{1,6})*)(?![\w])",
     re.IGNORECASE,
 )
 _RANGE = re.compile(r"(\d{1,6})\s*(?:-|\bto\b)\s*#?(\d{1,6})")
 RANGE_MAX = 30
 # "BACKLOG #5973", "BACKLOG #5973, #5936", "BACKLOG 5973 and #5936".
 BACKLOG = re.compile(
-    r"(?<![\w])BACKLOG\s*#?(\d{1,6}(?:\s*(?:,|&|\band\b)\s*#\d{1,6})*)(?![\w])",
+    r"(?<![\w])BACKLOG\s*#?(\d{1,6}(?:\s*(?:,\s*and\b|,|&|\band\b)\s*#\d{1,6})*)(?![\w])",
     re.IGNORECASE,
 )
 _NUM = re.compile(r"\d{1,7}")
@@ -152,17 +156,23 @@ class Created:
         return REPO_LABELS.get(self.repo.lower(), self.repo)
 
 
+# A bash heredoc operator and its delimiter word, quoted or not: <<EOF, <<-'EOF', << "EOF".
+_HEREDOC = re.compile(r"<<-?[ \t]*(['\"]?)([A-Za-z_][\w-]*)\1")
+
+
 def segments(command: str, shell: str = "bash") -> list[str]:
     """The command split at ``;``, ``&``, ``|`` and line breaks that sit outside quotes.
 
     The escape character is the shell's: backslash for bash (outside quotes and inside double
     quotes), backtick for PowerShell (likewise). An escaped line break is a line continuation, so it
-    joins the lines rather than splitting them. A rough reading, and it only has to be good enough
+    joins the lines rather than splitting them. A bash heredoc body and a PowerShell here-string
+    are kept as text of the segment they belong to. A rough reading, and it only has to be good enough
     to keep one call's flags apart from the next call's; ``$(...)`` nesting is not followed."""
     esc = "`" if shell == "pwsh" else "\\"
     out: list[str] = []
     cur: list[str] = []
     quote = ""
+    heredoc = ""
     i = 0
     n = len(command)
     while i < n:
@@ -177,6 +187,32 @@ def segments(command: str, shell: str = "bash") -> list[str]:
             cur.append(c + nxt)
             i += 2
             continue
+        if not quote and shell == "bash" and command.startswith("<<", i) and not heredoc:
+            m = _HEREDOC.match(command, i)
+            if m:
+                heredoc = m.group(2)
+                cur.append(m.group(0))
+                i = m.end()
+                continue
+        if not quote and c in "\r\n" and heredoc:
+            # The body runs to a line that is the delimiter alone; it is text, never syntax.
+            end = re.compile(r"^[ \t]*" + re.escape(heredoc) + r"[ \t]*$", re.MULTILINE).search(
+                command, i + 1
+            )
+            stop = end.end() if end else n
+            cur.append(command[i:stop])
+            i = stop
+            heredoc = ""
+            continue
+        if not quote and shell == "pwsh" and c == "@" and command[i + 1 : i + 2] in ("'", '"'):
+            closer = re.compile(r"^" + re.escape(command[i + 1]) + "@", re.MULTILINE)
+            nl = command.find("\n", i)
+            end = closer.search(command, nl + 1) if nl >= 0 else None
+            if end:
+                # A here-string: its body is text, never syntax.
+                cur.append(command[i : end.end()])
+                i = end.end()
+                continue
         if not quote and c == "#" and (not cur or cur[-1] in " \t"):
             # A comment, in both shells, runs to the line's end; an apostrophe in it opens nothing.
             while i < n and command[i] not in "\r\n":
@@ -408,7 +444,7 @@ def head_sha(kind: str, command: str, cwd: str | None, response: str) -> str | N
     if not _SAFE_REF.match(ref) or ref.startswith("-"):
         return None
     # The pushed branch first: the PR's head is what is on origin, not local commits after it.
-    candidates = (ref,) if ref == "HEAD" else (f"origin/{ref}", ref)
+    candidates = ("@{push}", "HEAD") if ref == "HEAD" else (f"origin/{ref}", ref)
     for candidate in candidates:
         sha = _git(cwd, "rev-parse", "--verify", "--quiet", "--short=11", f"{candidate}^{{commit}}")
         if _SHA.match(sha):
@@ -623,6 +659,9 @@ def _is_prompt(entry: dict[str, object]) -> bool:
     """A prompt a person typed: a user entry that is no tool result and no harness meta entry."""
     if entry.get("type") != "user" or entry.get("isMeta") or entry.get("isSidechain"):
         return False
+    # A mid-turn compaction writes its summary as a user entry; the turn goes on past it.
+    if entry.get("isCompactSummary"):
+        return False
     msg = entry.get("message")
     content = msg.get("content") if isinstance(msg, dict) else None
     if isinstance(content, str):
@@ -796,18 +835,24 @@ def run(args: argparse.Namespace, raw: str) -> str | None:
         corpus = "\n".join(
             [command, *body_texts(kind, command, call.cwd, worktree, session, temp_dir)]
         )
-        done = done_after[i]
+        # A --done later in the same call counts too: "gh pr create ... && read_batch.py --done 7".
+        tail = call.command[call.command.find(command) + len(command) :]
+        done = done_after[i] | {int(m.group(1)) for m in DONE_RUN.finditer(tail)}
         all_batches = batches_in(corpus)
         batches = [b for b in all_batches if b not in done]
         rows = backlog_rows_in(corpus)
         held: list[int] = []
         if not all_batches and rows and worktree and not done:
             if held_rows is None:
-                held_rows = (
-                    claimed_rows(Path(args.claims_dir), worktree)
-                    if args.claims_dir
-                    else session_claimed_rows(worktree)
-                )
+                try:
+                    held_rows = (
+                        claimed_rows(Path(args.claims_dir), worktree)
+                        if args.claims_dir
+                        else session_claimed_rows(worktree)
+                    )
+                except OSError as exc:
+                    _note(f"claims not read, so no held rows: {type(exc).__name__}: {exc}")
+                    held_rows = set()
             held = [r for r in rows if r in held_rows]
         if batches:
             keys = [f"batch:{b}" for b in batches]
@@ -816,7 +861,9 @@ def run(args: argparse.Namespace, raw: str) -> str | None:
         else:
             continue
         sha = head_sha(kind, command, call.cwd, text)
-        reason = message(pr, batches, held, rows, sha, args.python, args.read_batch, call.shell)
+        # Which cited row is in which batch is unknown once the PR names several, so none is filled.
+        shown = rows if len(all_batches) <= 1 else []
+        reason = message(pr, batches, held, shown, sha, args.python, args.read_batch, call.shell)
         if reason:
             pending.append((reason, keys))
     if not pending:

@@ -417,7 +417,11 @@ def test_body_files_and_the_primary_checkout(tmp_path: Path) -> None:
     pad.mkdir(parents=True)
     (pad / "b.md").write_text("batch 20014", encoding="utf-8")
     body = str(pad / "b.md")
-    assert mod.allowed_body_file(body, None, str(tmp_path), "sess-1", str(tmp_path)) is not None
+    wt = str(
+        tmp_path / "wt"
+    )  # a worktree the pad is NOT inside, so only the scratchpad rule reads it
+    assert mod.allowed_body_file(body, None, wt, "sess-1", str(tmp_path)) is not None
+    assert mod.allowed_body_file(body, None, wt, "other-session", str(tmp_path)) is None
     assert mod.allowed_body_file(body, None, None, "sess-1", str(tmp_path)) is None
     unc = r"\\host\share\b.md"
     assert mod.allowed_body_file(unc, None, str(tmp_path), "s", str(tmp_path)) is None
@@ -425,6 +429,72 @@ def test_body_files_and_the_primary_checkout(tmp_path: Path) -> None:
     assert mod.is_primary(own, str(tmp_path / "repo")) is True
     assert mod.is_primary(own, str(tmp_path / "repo-wt")) is False
     assert mod.is_primary(None, str(tmp_path / "repo-wt")) is True
+
+
+def test_round_four_matcher_cases(repo: Path, tmp_path: Path) -> None:
+    mod = _helper()
+    nl = chr(10)
+    heredoc = nl.join(
+        [
+            "cat > b.md <<'EOF'",
+            "Batch 7: this doesn't break",
+            "EOF",
+            "gh pr create -t 'B 7' -F b.md",
+        ]
+    )
+    assert mod.find_create(heredoc) is not None
+    here = nl.join(["$b = @'", "it's batch 7", "'@", "gh pr create -t 'Batch 7' --body $b"])
+    assert mod.find_create(here, "pwsh") is not None
+    assert mod.find_create("$url = gh pr create --title 'Batch 7' --body x", "pwsh") is not None
+    assert mod.find_create('url=$(gh pr create --title "Batch 7" --body x)') is not None
+    assert mod.batches_in("batches 7, 8, and 9") == [7, 8, 9]
+    assert mod.backlog_rows_in("BACKLOG #1, #2, and #3") == [1, 2, 3]
+    pr = mod.created_pr(
+        "cli", "gh pr create", "fatal: a branch named 'b' already exists" + nl + PR_URL
+    )
+    assert pr is not None and pr.number == 3410
+    assert (
+        mod.created_pr("cli", "gh pr create", "a pull request for branch x already exists") is None
+    )
+
+
+def _run(
+    mod: ModuleType, repo: Path, tmp_path: Path, entries: list[dict[str, Any]], **kw: str
+) -> Any:
+    t = write_transcript(tmp_path, entries)
+    return mod.run(_args(mod, repo, tmp_path, **kw), stop_input(repo, t))
+
+
+def test_a_done_in_the_same_call_and_a_compaction_mid_turn(repo: Path, tmp_path: Path) -> None:
+    mod = _helper()
+    same = 'gh pr create -t "Batch 7: x" && python read_batch.py --done 7 --state "PR OPEN"'
+    assert _run(mod, repo, tmp_path, [prompt(), *created(repo, same)]) is None
+    compact = {"type": "user", "isCompactSummary": True, "message": {"content": "summary"}}
+    entries = [prompt(), *created(repo, 'gh pr create -t "Batch 8"'), compact]
+    assert "--done 8 " in _run(mod, repo, tmp_path, entries)
+
+
+def test_rows_stay_empty_when_the_pr_names_several_batches(repo: Path, tmp_path: Path) -> None:
+    mod = _helper()
+    entries = [
+        prompt(),
+        *created(repo, 'gh pr create -t "Batches 7 and 8 (BACKLOG #70, #80)"'),
+        call("t2", "read_batch.py --done 7", repo),
+        result("t2", "ok"),
+    ]
+    text = _run(mod, repo, tmp_path, entries)
+    assert "--done 8 " in text and "--done 7 " not in text and "--row 70=" not in text
+
+
+def test_a_claims_fault_keeps_a_batch_block(repo: Path, tmp_path: Path) -> None:
+    mod = _helper()
+    entries = [
+        prompt(),
+        *created(repo, 'gh pr create -t "Batch 7: x"', tid="a"),
+        *created(repo, 'gh pr create -t "Fix (BACKLOG #55)"', tid="b"),
+    ]
+    text = _run(mod, repo, tmp_path, entries, claims_dir=str(tmp_path / "no-such-claims"))
+    assert text is not None and "--done 7 " in text
 
 
 # ---------------------------------------------------------------------------- the installer row
