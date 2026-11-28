@@ -316,15 +316,18 @@ def test_group_add_repetition_after_a_bare_boundary_writes_its_own_order() -> No
     assert out[2].field("OBR-4") == "LIPID^Lipid Panel"
     assert out[2].field("OBX-6") == "mg/dL~mmol/L"
     assert out[1].field("OBX-6") == "10*9/L"
+    assert "\rOBR\r" in m.encode()  # the bare line is untouched
+    assert out[1].repetitions("OBR-4.1") == ["CBC", "HEME"]
+    assert _bare.repetitions("OBR-4") == []
 
 
-def test_message_add_repetition_at_a_group_ordinal_hits_another_order() -> None:
-    # The hazard group.add_repetition exists for, as for group.set above.
-    m = Message.parse(BARE_OBR_FIRST)
+def test_group_add_repetition_skips_a_fieldless_member_line() -> None:
+    m = Message.parse(BARE_OBR_FIRST.replace("OBR|2|", "OBX\rOBR|2|"))
     cbc = m.groups()[1]
-    m.add_repetition("OBR-4", "HEME", occurrence=cbc.ordinal)
-    assert cbc.field("OBR-4") == "CBC^Complete Blood Count"
-    assert m.groups()[2].field("OBR-4") == "LIPID^Lipid Panel~HEME"
+    assert cbc.segment_ids() == ["OBR", "OBX", "OBX"] and cbc.count("OBX") == 1
+    cbc.add_repetition("OBX-6", "x")
+    assert "\rOBX\rOBR|2|" in m.encode()  # the fieldless member is no occurrence
+    assert cbc.repetitions("OBX-6") == ["10*9/L", "x"]
 
 
 def test_group_add_repetition_refuses_what_the_group_does_not_hold() -> None:
@@ -339,6 +342,11 @@ def test_group_add_repetition_refuses_what_the_group_does_not_hold() -> None:
         cbc.add_repetition("OBX-6", "X", occurrence=0)
     with pytest.raises(ValueError, match="whole-field path"):
         cbc.add_repetition("OBX-6.1", "X")
+    # The ValueErrors Message.add_repetition raises before its presence check come first here too.
+    with pytest.raises(ValueError, match="whole-field path"):
+        bare.add_repetition("OBR-4.1", "X")
+    with pytest.raises(ValueError, match="segment separator"):
+        bare.add_repetition("OBR-4", "X\rY")
     assert m.encode() == before
 
 

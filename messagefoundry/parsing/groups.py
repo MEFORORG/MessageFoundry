@@ -106,8 +106,9 @@ class SegmentGroup:
 
         Positional, so a fieldless bare ``OBR`` line counts here though :meth:`Message.field` and
         :meth:`Message.count_segments` skip it: after one, ``ordinal`` is not the occurrence
-        ``Message.field`` reads. Read and write the boundary through :meth:`field` and :meth:`set`
-        instead (BACKLOG #5917)."""
+        ``Message.field`` reads. Read and write the boundary through this view's own methods
+        instead, at least :meth:`field`, :meth:`repetitions`, :meth:`set` and
+        :meth:`add_repetition` (BACKLOG #5917)."""
         return self._ordinal
 
     def segment_ids(self) -> list[str]:
@@ -145,6 +146,14 @@ class SegmentGroup:
             return None
         return self._m.field(path, occurrence=global_occurrence, repetition=repetition)
 
+    def repetitions(self, path: str, *, occurrence: int = 1) -> list[str | None]:
+        """:meth:`Message.repetitions` within this group, with ``occurrence`` scoped to the group as
+        :meth:`field` scopes it. Returns ``[]`` where :meth:`field` returns None for absence."""
+        _seg, global_occurrence = self._resolve(path, occurrence)
+        if global_occurrence is None:
+            return []
+        return self._m.repetitions(path, occurrence=global_occurrence)
+
     # --- mutate --------------------------------------------------------------
 
     def set(
@@ -174,9 +183,18 @@ class SegmentGroup:
 
     def add_repetition(self, path: str, value: str, *, occurrence: int = 1) -> None:
         """:meth:`Message.add_repetition` within this group, with ``occurrence`` scoped to the
-        group as :meth:`set` scopes it, and the same ``KeyError`` first. Use it, not
+        group as :meth:`set` scopes it. Use it, not
         ``Message.add_repetition(..., occurrence=group.ordinal)``, for the reason :meth:`set`
-        gives (BACKLOG #5917)."""
+        gives (BACKLOG #5917). A CR or LF in ``value`` and a component path raise ``ValueError``
+        before the group is looked at, as :meth:`Message.add_repetition` raises them before its
+        presence check; then ``KeyError`` when the group holds fewer than ``occurrence``
+        addressable segments of that id."""
+        from messagefoundry.parsing.peek import parse_path
+
+        if "\r" in value or "\n" in value:
+            raise ValueError("HL7 field value may not contain a segment separator (CR/LF)")
+        if parse_path(path)[2] is not None:
+            raise ValueError("add_repetition takes a whole-field path (no component)")
         self._m.add_repetition(path, value, occurrence=self._write_occurrence(path, occurrence))
 
     def append_segment(self, line: str) -> None:
@@ -247,8 +265,8 @@ class SegmentGroup:
 
     def _resolve(self, path: str, occurrence: int) -> tuple[str, int | None]:
         """``path``'s segment id and the message-wide occurrence of its ``occurrence``-th segment
-        in this group (None if the group holds fewer), the translation :meth:`field` and
-        :meth:`set` share."""
+        in this group (None if the group holds fewer), the translation every occurrence-taking
+        method of this view shares."""
         if occurrence < 1:
             raise ValueError("occurrence is 1-based (>= 1)")
         seg = self._segment_of_path(path)
