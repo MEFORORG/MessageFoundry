@@ -797,9 +797,12 @@ def _referrer_sites(
     """The ``.py`` sites one referent edge reads ``old`` from, and whether every value the referrer
     captures holding ``old`` was located; ``None`` for a ``connections.toml`` router binding
     (recorded in ``toml_targets`` instead). ``held``, when given, gets ``True`` appended when a
-    module container a role reads holds ``old``, located or not, or a value passed where it is
-    never rewritten may hold it; ``opaque`` gets ``True`` when a role reads a value the scan cannot
-    follow.
+    module container a role reads holds ``old``, located or not, a value passed where it is
+    never rewritten may hold it, or a role takes the return of a call no scanned function answers
+    by name (at least a builtin other than a zero-argument ``set()``, ``list()``, ``tuple()``,
+    ``frozenset()`` or ``dict()``, which is never held, or a function from outside the config);
+    ``opaque`` gets ``True``
+    when a role reads a value the scan cannot follow.
 
     A router/handler's sites are its own body and, for a handler, its ``accepts=`` predicate's; for a
     table rename, the config-authored helpers either reaches; and each module-level statement that
@@ -868,6 +871,14 @@ def _referrer_sites(
         complete = complete and not any(
             len(codes) > 1 and name in used for name, codes in by_name.items()
         )
+        # A role that takes the return of a call no scanned function answers by name -- at least a
+        # builtin such as ``str(TARGET)``, or a module-level lambda -- carries a value the scan never
+        # sees, so the referrer is unresolved rather than reported clean (BACKLOG #5980).
+        unfollowable = {name for scan in scans for name in scan.unfollowable}
+        unfollowed_call = not unfollowable <= {func.__name__ for _depth, func, *_rest in funcs}
+        complete = complete and not unfollowed_call
+        if held is not None and unfollowed_call:
+            held.append(True)
         role_globals = {name for scan in scans for name in scan.globals}
         role_attrs = {name for scan in scans for name in scan.attrs}
         iter_globals = {name for scan in scans for name in scan.iter_globals}
@@ -1203,6 +1214,9 @@ def _default_positions(
 #: Calls that hand back their first argument's elements, so a name inside it is still the value.
 _COPY_CALLS = frozenset({"list", "tuple", "set", "frozenset", "sorted", "reversed"})
 
+#: Builtins that, called with no argument, build an empty container.
+_EMPTY_CONSTRUCTORS = frozenset({"list", "tuple", "set", "frozenset", "dict"})
+
 #: The keyword each table accessor takes its table name under (``code_set(name="diets")``).
 _ACCESSOR_NAME_PARAMS = {
     "code_set": "name",
@@ -1259,6 +1273,9 @@ class _Flow:
     attrs: set[str] = field(default_factory=set)
     iter_attrs: set[str] = field(default_factory=set)
     calls: set[str] = field(default_factory=set)
+    # The calls in ``calls`` that, unless a scanned function answers them, carry a value the scan
+    # never sees: every one but a zero-argument ``set()``, ``list()`` or the like (BACKLOG #5980).
+    unfollowable: set[str] = field(default_factory=set)
     # The helpers whose return value a role iterates.
     iter_calls: set[str] = field(default_factory=set)
     # The keys of the name and attribute nodes the flow read.
@@ -1309,6 +1326,8 @@ class _Scan:
     slots: set[tuple[int, str]]
     passes: set[tuple[int, str]] = field(default_factory=set)
     iter_calls: set[str] = field(default_factory=set)
+    # The calls of ``calls`` that carry a value unless a scanned function answers them.
+    unfollowable: set[str] = field(default_factory=set)
     # The same, for what a role reads through its elements (a loop, a comprehension, list(...)).
     iter_globals: set[str] = field(default_factory=set)
     iter_attrs: set[str] = field(default_factory=set)
@@ -1624,6 +1643,7 @@ def _scan_function(
         own_slots,
         slots_of(back.unbound) - own_slots,
         iter_calls=sink.iter_calls | back.iter_calls,
+        unfollowable=sink.unfollowable | back.unfollowable,
         iter_globals=(sink.iterated | back.iterated) - params,
         iter_attrs=sink.iter_attrs | back.iter_attrs,
         iter_slots=own_iter_slots,
@@ -1917,6 +1937,10 @@ def _carried_call(
             _carried(call.args[1], values, seen, flow)
     elif (helper := _helper_name(call.func, flow.modules)) is not None:
         flow.calls.add(helper)
+        # The builtin set(), list() or dict() builds an empty collector; a config function of that
+        # name is still followed through ``calls`` (BACKLOG #5980).
+        if not _is_empty_constructor(call):
+            flow.unfollowable.add(helper)
         # The helper's name is read here for its return value, which is in a role.
         flow.read.add(_key(call.func))
         # This call's value is in a role, so a pass-through helper's argument is too.
@@ -1924,6 +1948,17 @@ def _carried_call(
             _carried(root, values, seen, flow)
         for root in _slot_arguments(call, flow.iter_passes.get(helper, ())):
             _carried_elements(root, values, seen, flow)
+
+
+def _is_empty_constructor(call: ast.Call) -> bool:
+    """Whether ``call`` is a zero-argument ``set()``, ``list()``, ``tuple()``, ``frozenset()`` or
+    ``dict()`` by its bare name."""
+    return (
+        _call_name(call.func) in _EMPTY_CONSTRUCTORS
+        and isinstance(call.func, ast.Name)
+        and not call.args
+        and not call.keywords
+    )
 
 
 def _carried_elements(
@@ -1968,6 +2003,8 @@ def _carried_elements(
         # A helper's return taken for its elements: the helper is scanned for its returned
         # elements, and a pass-through argument is iterated with it.
         flow.iter_calls.add(helper)
+        if not _is_empty_constructor(expr):
+            flow.unfollowable.add(helper)
         flow.read.add(_key(expr.func))
         for root in _slot_arguments(
             expr, [*flow.passes.get(helper, ()), *flow.iter_passes.get(helper, ())]

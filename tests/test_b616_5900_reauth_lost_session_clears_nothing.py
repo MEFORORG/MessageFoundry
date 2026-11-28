@@ -1274,3 +1274,56 @@ async def test_a_cancel_after_the_reauth_row_committed_is_not_logged_as_a_refusa
         assert "row was refused" not in text
     finally:
         await store.close()
+
+
+@pytest.mark.parametrize(
+    ("lose", "verdict"),
+    [(_revoke_before_stamp, None), (_stamp_fails_its_seal, None), (_rotation_fails, False)],
+    ids=["revoke_before_stamp", "stamp_fails_its_seal", "rotation_fails"],
+)
+async def test_a_lost_reauth_row_names_the_proof_and_the_loss_apart(
+    lose: Callable[[AuthService, MessageStore], None], verdict: bool | None
+) -> None:
+    """BACKLOG #5900, the row's remainder. A correct password on a session lost at its stamp or
+    rotation writes ``ok`` true beside ``session_lost`` true, reviewed as not a bug: ``ok`` is the
+    re-proof's verdict, and ``session_lost`` says nothing was granted. Writing the elevation's
+    outcome into ``ok`` instead would make this row read exactly as the control's below, so the
+    audit trail would lose that someone holding the session proved the account's password.
+
+    ``grant_refused`` is null where the session was gone before the factor-binding check. Before the
+    fix the revoke and seal arms wrote it true: the check ran on that session and failed closed, so
+    the row named a factor refusal on an account that holds no factor. The rotation arm lost its
+    session only after the check ran on a live one, so it keeps the check's own answer."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, _, identity, token = await _setup(store)
+        lose(service, store)
+        out = await service.reauth(identity, GOOD, token=token, purpose=STEP_UP_ACTION_MFA_ENROLL)
+        assert out.session_lost and out.token is None
+        rows = await store.list_audit(action="auth.reauth")
+        detail = json.loads(str(dict(rows[0])["detail"]))
+        assert detail["ok"] is True and detail["session_lost"] is True
+        assert detail["session_revoked"] is False
+        assert detail["grant_refused"] is verdict
+    finally:
+        await store.close()
+
+
+async def test_control_a_reauth_on_a_session_already_gone_reads_ok_false() -> None:
+    """The control for the arms above: a session revoked before the re-auth judges no password,
+    and its row reads ``ok`` false beside ``session_lost`` true, so ``ok`` is what tells it from a
+    correct password on a session lost under the ceremony."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, _, identity, token = await _setup(store)
+        await store.revoke_session(hash_token(token))
+        out = await service.reauth(identity, GOOD, token=token, purpose=STEP_UP_ACTION_MFA_ENROLL)
+        assert out.session_lost and out.token is None
+        rows = await store.list_audit(action="auth.reauth")
+        detail = json.loads(str(dict(rows[0])["detail"]))
+        assert detail["ok"] is False and detail["session_lost"] is True
+        assert detail["session_revoked"] is False
+        # A failed proof runs no check and writes false, not null (see the row's comment).
+        assert detail["grant_refused"] is False
+    finally:
+        await store.close()

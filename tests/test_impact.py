@@ -666,6 +666,28 @@ def test_cli_code_set_apply_is_refused_and_points_at_codeset_rename(
     assert rc == 0 and data["dry_run"] is True and data["edits"]
 
 
+def test_cli_code_set_apply_leaves_the_table_and_its_policy_with_their_references(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """BACKLOG #5777: the impact rename path rewrote every code_set("diets") call and left
+    codesets/diets.csv and diets.policy.toml under the old name, so the next load found no table
+    named in the rewritten calls. It refuses instead, and the table, its policy and every reference
+    keep one name."""
+    config_dir = _write_codeset_config(tmp_path)
+    codesets = config_dir / "codesets"
+    (codesets / "diets.policy.toml").write_text('kind = "passthrough"\n', encoding="utf-8")
+    before = {p.name: p.read_bytes() for p in (config_dir / "mod.py", *codesets.iterdir())}
+    argv = ["impact", "--config", str(config_dir), "code_set", "diets", "--rename-to", "meals"]
+
+    rc, data = _run([*argv, "--apply", "--json"], capsys)
+
+    assert rc != 0
+    assert "codeset rename" in data["error"]
+    after = {p.name: p.read_bytes() for p in (config_dir / "mod.py", *codesets.iterdir())}
+    assert after == before
+    assert load_config(config_dir).code_sets["diets"].policy.kind.value == "passthrough"
+
+
 # --- codeset_edit composition (#152 item 3) ----------------------------------
 
 
