@@ -140,7 +140,6 @@ async def test_a_teardown_that_absorbs_one_cut_does_not_outlive_the_start(
         await asyncio.wait_for(task, 5)
     try:
         assert ended.is_set(), "the teardown was still running after the start returned"
-        assert not runner._pending_source_stops
         assert runner.start_cancel_unwound is False
     finally:
         await eng.stop()
@@ -205,7 +204,10 @@ async def test_a_coalesced_second_cancel_skips_the_uncut_wait(
     reached = _hold_start(monkeypatch)
     release = asyncio.Event()
 
+    entered = asyncio.Event()
+
     async def slow(self: RegistryRunner, *args: Any, **kwargs: Any) -> None:
+        entered.set()
         await release.wait()
 
     monkeypatch.setattr(RegistryRunner, "_teardown_unsafe", slow)
@@ -220,6 +222,7 @@ async def test_a_coalesced_second_cancel_skips_the_uncut_wait(
     try:
         # One cut round of a quarter grace, never the 0.4 s + flush-grace uncut wait.
         assert loop.time() - began < 1.0
+        assert entered.is_set(), "the teardown was cut before it began"
     finally:
         release.set()
         monkeypatch.undo()

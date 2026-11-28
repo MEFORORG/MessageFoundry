@@ -239,7 +239,7 @@ store failure, and the guard performs **no store I/O at all**. A message already
 ingress stage was ACKed on receipt; stopping its inbound unbinds the listener and touches no row, and
 pausing an outbound retains its rows PENDING un-errored. Nothing is un-ACKed, lost, or double-
 delivered — fix the disk, then re-arm both tiers as section 4's recovery note says, and the
-backlog drains: a reload alone never resumes a paused outbound.
+backlog drains: a reload alone does not resume an outbound the halt paused.
 That holds with at least these qualifications (BACKLOG #5704). Under the pooled claim mode, a router, transform or response lane that STOPPED
 while holding claimed rows whose re-pend never landed is not re-armed by the lift of the halt,
 which logs a WARNING. Any later `notify_work` broadcast re-arms such a lane, at least a reload, a

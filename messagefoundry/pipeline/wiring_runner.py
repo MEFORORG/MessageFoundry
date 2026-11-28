@@ -7082,7 +7082,8 @@ class RegistryRunner:
 
         The inbound half of the recovery the ADR promises: fix the disk and restart the connection,
         and its router, transform and response backlog drains. A paused outbound still needs its own
-        :meth:`start_outbound`, which no inbound restart or reload performs (BACKLOG #5704).
+        :meth:`start_outbound`, which no inbound restart or reload performs for a lane the halt
+        paused (BACKLOG #5704).
         Per-inbound, so restarting A leaves B halted until B is restarted too. A no-op when the
         inbound is not gated (:meth:`_inbound_log_halted`).
 
@@ -7265,7 +7266,7 @@ class RegistryRunner:
         caller must keep this runner so a later stop can reach what is left."""
         return self._start_cancel_unwound
 
-    async def _unwind_cancelled_start(self) -> None:
+    async def _unwind_cancelled_start(self, cancels_at_entry: int) -> None:
         """Tear a cancelled :meth:`start` down, within a bound, and never raise (BACKLOG #5705).
 
         This runs holding the reload lock, which ``stop()`` needs, so a hung inbound stop must not
@@ -7273,42 +7274,47 @@ class RegistryRunner:
         :data:`_CANCELLED_STOP_GRACE_SECONDS` plus the connection-event flush's own grace, then
         up to four cut rounds of a quarter of the first, each cancelling it twice, which
         :meth:`_join_cancelled_source_stops` reads as cut at once. A further cancel of this start,
-        including one coalesced with the first, skips the uncut wait and allows one cut round.
-        What a cut teardown leaves stays registered for a later stop. A teardown that ignores
-        every cut keeps running: a later :meth:`start` refuses until it ends, and a later stop
-        can overlap it."""
+        including one coalesced with the first, shortens the uncut wait to one cut round's length
+        and allows one more cut round after the current one. ``cancels_at_entry`` is the start
+        task's ``cancelling()`` count when :meth:`start` began, so only cancels of this start
+        count. What a cut teardown leaves stays registered for a later stop. A teardown that
+        ignores every cut keeps running: a later :meth:`start` refuses until it ends, and a later
+        :meth:`stop` waits for it within the same grace before its own teardown, and past that
+        overlaps it."""
         teardown = asyncio.create_task(
             self._teardown_unsafe(TeardownReason.SHUTDOWN), name="cancelled-start-teardown"
         )
         current = asyncio.current_task()
-        hurried = current is not None and current.cancelling() > 1
-        # Round 0 is the uncut wait. More than one cut round: the teardown's connection-event
-        # flush absorbs a cancel and carries on, and a teardown still running once the lock is
-        # released would overlap a later stop.
-        for round_no in range(5):
+        hurried = current is not None and current.cancelling() - cancels_at_entry > 1
+        # Round 0 is the uncut wait, never skipped, so the teardown always begins before any cut.
+        # More than one cut round: the teardown's connection-event flush absorbs a cancel and
+        # carries on, and a teardown still running once the lock is released would overlap a
+        # later stop.
+        last_round = 1 if hurried else 4
+        round_no = 0
+        while round_no <= last_round:
             if round_no:
                 if teardown.done():
                     break
                 teardown.cancel()
                 teardown.cancel()
-            elif hurried:
-                continue
             timeout = (
                 _CANCELLED_STOP_GRACE_SECONDS / 4
-                if round_no
+                if round_no or hurried
                 else _CANCELLED_STOP_GRACE_SECONDS + _CONN_EVENT_FLUSH_GRACE
             )
             try:
                 await asyncio.wait({teardown}, timeout=timeout)
             except asyncio.CancelledError:
                 # Not swallowed: the caller re-raises the cancel it is already handling. This one
-                # only shortens the unwind.
+                # only shortens the unwind, to at most one more cut round.
                 log.warning("a cancelled wiring start was cancelled again; cutting its teardown")
                 hurried = True
-            if hurried and round_no:
-                break
+                last_round = min(last_round, round_no + 1)
+            round_no += 1
         if not teardown.done():
             self._stuck_start_teardown = teardown
+            teardown.add_done_callback(self._reap_stuck_start_teardown)
             log.error(
                 "a cancelled wiring start's teardown did not end; this runner refuses a start "
                 "until it does"
@@ -7323,6 +7329,20 @@ class RegistryRunner:
         else:
             self._start_cancel_unwound = True
             log.warning("wiring start cancelled; its partial start was torn down")
+
+    def _reap_stuck_start_teardown(self, task: asyncio.Task[None]) -> None:
+        """Log how a stuck cancelled-start teardown ended, by type only: a connector's error text
+        can carry a partner host or path. Retrieving the exception also keeps asyncio from
+        printing it unscrubbed."""
+        if task.cancelled():
+            log.warning("a cancelled wiring start's late teardown ended cut; starts are allowed")
+        elif (failure := task.exception()) is not None:
+            log.warning(
+                "a cancelled wiring start's late teardown failed (%s); starts are allowed",
+                type(failure).__name__,
+            )
+        else:
+            log.warning("a cancelled wiring start's late teardown ended; starts are allowed")
 
     async def start(
         self,
@@ -7343,6 +7363,8 @@ class RegistryRunner:
         ``warn_query_credentials`` says. ``None`` checks every lookup CA here."""
         # Before the lock, so a start cancelled while it queues does not report the last one's True.
         self._start_cancel_unwound = False
+        entry_task = asyncio.current_task()
+        cancels_at_entry = entry_task.cancelling() if entry_task is not None else 0
         async with self._reload_lock:
             self._start_cancel_unwound = False  # again, for a start that queued behind a cancel
             if self._running:
@@ -7568,7 +7590,7 @@ class RegistryRunner:
                         safe_exc(lookup_exc),
                         exc_info=lookup_exc,
                     )
-                await self._unwind_cancelled_start()
+                await self._unwind_cancelled_start(cancels_at_entry)
                 raise
             except Exception:
                 # A truly fatal startup error (store / DB-lookup executor — NOT a single connection, which
@@ -7918,6 +7940,15 @@ class RegistryRunner:
         0157 C6). Their SHUTDOWN teardown now stops the inbounds concurrently (BACKLOG #1620);
         :meth:`_teardown_unsafe` states what else that changed."""
         async with self._reload_lock:  # serialize against an in-flight reload (no torn-down state)
+            stuck = self._stuck_start_teardown
+            if stuck is not None and not stuck.done():
+                # BACKLOG #5705: a cancelled start's teardown still runs over the same state, so
+                # give it the grace first. Past it, this teardown overlaps that one, logged.
+                await asyncio.wait({stuck}, timeout=_CANCELLED_STOP_GRACE_SECONDS)
+                if not stuck.done():
+                    log.error(
+                        "a cancelled wiring start's teardown is still running; stopping over it"
+                    )
             had_state = self._running or bool(self._sources or self._workers or self._destinations)
             await self._teardown_unsafe(reason, budget_seconds=budget_seconds)
             if reason is TeardownReason.SHUTDOWN and self._pending_source_stops:
