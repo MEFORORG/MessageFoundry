@@ -127,6 +127,7 @@ from messagefoundry.config.snapshot import (
     config_py_files,
     is_missing_directory,
     read_config_snapshot,
+    unreadable_text,
 )
 from messagefoundry.connection_names import (
     CONNECTION_NAME_PATTERN,
@@ -11050,10 +11051,7 @@ def _unreadable_source(directory: Path, unreadable: Sequence[str]) -> WiringErro
     """The refusal of a load that could not read ``unreadable``: :class:`ConfigDirUnlistable`
     where that includes the directory itself (``.``), a plain ``WiringError`` otherwise."""
     refusal = ConfigDirUnlistable if "." in unreadable else WiringError
-    return refusal(
-        f"refusing to load config from {directory}: could not read "
-        f"{', '.join(unreadable)}; see the engine log and docs/SERVICE.md for required permissions"
-    )
+    return refusal(f"refusing to load config from {directory}: {unreadable_text(unreadable)}")
 
 
 def load_config(
@@ -12988,7 +12986,10 @@ def validate_config(
     snapshot = read_config_snapshot(directory, strict=False)
     registry = Registry()
     diagnostics: list[Diagnostic] = [
-        Diagnostic(message=f"could not read {rel}", file=str(directory / rel))
+        Diagnostic(
+            message=unreadable_text((rel,), permissions_hint=False),
+            file=scrub_log_argument(str(directory / rel)),
+        )
         for rel in snapshot.unreadable_loaded
     ]
     # Tracked separately from `diagnostics` on purpose — see the empty-graph note at the end of this
