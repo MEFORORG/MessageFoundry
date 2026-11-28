@@ -1948,10 +1948,10 @@ async def _unwind_failed_start(
 
     Each part is a :func:`_run_teardown` step, so a cancel that arrives during the unwind, or one
     re-delivered on every await as an anyio cancel scope does, reaches no step and the store, when
-    there is one, still closes, and the cancel is raised once they have run. The notifier is started before it is
-    drained, so an alert raised before it would normally have started (the reason the start
-    failed) is sent.
-    Its alert-state writes are then given a bounded drain, as engine.stop() gives them, so the
+    there is one, still closes; the cancel is raised once the steps have run, so it waits for the
+    bounded drains below rather than cutting them. The notifier is started before it is drained,
+    so an alert raised before it would normally have started (the reason the start failed) is
+    sent. Its alert-state writes are then given a bounded drain, as engine.stop() gives them, so the
     alert that explains the refusal is recorded before the store closes.
 
     The delivery drain is bounded, so a blackholed webhook or SMTP host cannot hold the store open
@@ -1960,14 +1960,15 @@ async def _unwind_failed_start(
     and a tight cut would drop the page that explains this refusal. The test that pins #2597,
     test_the_alert_fires_even_when_the_start_then_fails, fails at or after engine.start(), so it
     runs the managed teardown, not this. The drain's own wait ends at _INNER_SHARE of its bound,
-    before the teardown would cut it. Once every step has run, on every way out, it logs one ERROR
-    with the count not confirmed delivered when that count is not zero, or when a cut reached a
-    send still running (NotifierAlertSink.sends_cut), even at a zero count, which a send cut beside
-    a sibling that took the alert leaves. Logged there rather than in the step, so a loop stall
-    that lets the teardown cut the step before its own wait ends cannot lose it. A cut that reached
-    no running send and left nothing counted logs nothing, as a drain that ends in time with
-    nothing counted does. NotifierAlertSink._handle says
-    what that count holds, the same rule on a cut as on a drain that ends in time.
+    before the teardown would cut it. Once _run_teardown returns or raises, it logs one ERROR with
+    the count not confirmed delivered when that count is not zero, or when a cut, the drain's own
+    or the teardown's, reached a send still running (NotifierAlertSink.sends_cut), even at a zero
+    count, which a send cut beside a sibling that took the alert leaves. Logged there rather than
+    in the step, so a loop stall that lets the teardown cut the step before its own wait ends
+    cannot lose it. A step the teardown left running past its cut grace may still change the count
+    after it is read. A cut that reached no running send and left nothing counted logs nothing, as
+    a drain that ends in time with nothing counted does. NotifierAlertSink._handle says what that
+    count holds, the same rule on a cut as on a drain that ends in time.
     A blackholed webhook does not hold the alert being sent from a healthy email relay, though an
     alert queued behind it is still lost to the cut (NotifierAlertSink's docstring). A send still
     running at the cut is named by transport in NotifierAlertSink._cut_sends's WARNING. The cut
@@ -1980,13 +1981,14 @@ async def _unwind_failed_start(
     steps: list[_TeardownStep] = []
     # Read before any step, so the count below covers a send the teardown's own cut reached too.
     sends_cut_before = notifier.sends_cut if notifier is not None else 0
-    # The drain wait, once the step has worked it out, and whether the close ended on its own.
+    # The drain wait, once the step has worked it out, and whether a cut ended the close: its own
+    # wait's, or the teardown's, the only cancel that reaches a step (_await_step).
     wait: float | None = None
-    drained = False
+    cut = False
     if notifier is not None:
 
         async def _close_notifier(bound: float) -> None:
-            nonlocal wait, drained
+            nonlocal wait, cut
             notifier.start()
             wait = bound * _INNER_SHARE
             try:
@@ -1995,8 +1997,10 @@ async def _unwind_failed_start(
             except TimeoutError:
                 if not deadline.expired():
                     raise
-                return
-            drained = True
+                cut = True
+            except asyncio.CancelledError:
+                cut = True
+                raise
 
         steps.append(
             _TeardownStep(
@@ -2021,27 +2025,29 @@ async def _unwind_failed_start(
         await _run_teardown(steps, budget)
     finally:
         if notifier is not None:
-            _log_unwind_undelivered(notifier, sends_cut_before, wait, drained=drained)
+            _log_unwind_undelivered(notifier, sends_cut_before, wait, cut=cut)
         if engine is not None:
             await engine.release_transit_pools(0.0)
 
 
 def _log_unwind_undelivered(
-    notifier: NotifierAlertSink, sends_cut_before: int, wait: float | None, *, drained: bool
+    notifier: NotifierAlertSink, sends_cut_before: int, wait: float | None, *, cut: bool
 ) -> None:
     """The startup unwind's one ERROR for alerts not confirmed delivered (BACKLOG #5907 item 6).
 
     A cut that reached a running send is logged at a zero count too, since a send cut beside one
     that took the alert leaves no count. Counts only: an alert's content can carry a partner's text
     (docs/PHI.md)."""
-    sends_cut = 0 if drained else notifier.sends_cut - sends_cut_before
+    sends_cut = notifier.sends_cut - sends_cut_before if cut else 0
     if not (sends_cut or notifier.undelivered):
         return
-    cut = ""
-    if not drained:
+    reason = ""
+    if cut:
         within = f" within {wait:.2f}s" if wait is not None else ""
-        cut = f"the alert notifier did not drain{within}, cutting {sends_cut} running send(s); "
-    _log.error("startup unwind: %s%d alert(s) not confirmed delivered", cut, notifier.undelivered)
+        reason = f"the alert notifier did not drain{within}, cutting {sends_cut} running send(s); "
+    _log.error(
+        "startup unwind: %s%d alert(s) not confirmed delivered", reason, notifier.undelivered
+    )
 
 
 @asynccontextmanager
@@ -13718,7 +13724,8 @@ def create_managed_app(
                 # The open failed before the notifier would normally start. Start and drain it, or
                 # an alert raised during the open (the reason the open failed) is never sent. Under
                 # the unwind's bounds (BACKLOG #5907), so a hung alert host cannot hold the failed
-                # start open, and a cancel arriving here still ends the drain before it propagates.
+                # start open past them; a cancel arriving here waits for those bounded steps, then
+                # propagates.
                 await _unwind_failed_start(None, notifier)
             raise
         # BACKLOG #5907: the startup guard. ONE guard over everything from here down to the

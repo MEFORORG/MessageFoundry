@@ -938,20 +938,38 @@ async def _start_lifespan(app: Any) -> None:
         pytest.fail("startup should not have finished")
 
 
+async def _end_leftovers(task: asyncio.Task[None], built: list[NotifierAlertSink]) -> None:
+    # Red, the lifespan or a notifier drain may still be running; end both so no later test meets
+    # them.
+    if not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    for sink in built:
+        if sink._task is not None:
+            sink._task.cancel()
+            await asyncio.gather(sink._task, return_exceptions=True)
+
+
 async def test_a_failed_store_open_does_not_hang_on_a_blackholed_alert_host(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """BACKLOG #5907: when the store's open failed, the lifespan drained the notifier with no
-    bound, so a blackholed alert host held the failed start, and the process, open for good."""
+    bound of its own, so a blackholed alert host held the failed start, and the process, open for
+    as long as its sends took to end; this test's host never answers, so on the old code that is
+    the bounded wait running out."""
     transport = _BlackholedTransport()
     opener = _HeldOpen(raises=True)
     app, built = _open_failing_app(monkeypatch, opener, transport)
     caplog.set_level(logging.WARNING)
-    with pytest.raises(RuntimeError, match="PROBE: deliberate failure in the store's open"):
-        await asyncio.wait_for(_start_lifespan(app), 20.0)
-    assert opener.reached.is_set() and transport.entered.is_set()  # the controls
-    assert len(built) == 1 and built[0]._task is None, "the notifier's drain was left running"
-    assert "1 alert(s) not confirmed delivered" in caplog.text
+    task = asyncio.create_task(_start_lifespan(app))
+    try:
+        with pytest.raises(RuntimeError, match="PROBE: deliberate failure in the store's open"):
+            await asyncio.wait_for(task, 20.0)
+        assert opener.reached.is_set() and transport.entered.is_set()  # the controls
+        assert len(built) == 1 and built[0]._task is None, "the notifier's drain was left running"
+        assert "1 alert(s) not confirmed delivered" in caplog.text
+    finally:
+        await _end_leftovers(task, built)
 
 
 async def test_a_cancel_during_the_store_open_drains_the_notifier_and_still_propagates(
@@ -973,8 +991,7 @@ async def test_a_cancel_during_the_store_open_drains_the_notifier_and_still_prop
         assert transport.entered.is_set()  # the control: the drain did reach the hung send
         assert len(built) == 1 and built[0]._task is None, "the notifier's drain was left running"
     finally:
-        if not task.done():
-            task.cancel()
+        await _end_leftovers(task, built)
 
 
 async def test_a_raising_seal_page_disarm_does_not_skip_the_teardown(
@@ -1050,8 +1067,10 @@ async def test_a_cancel_in_each_awaited_startup_span_closes_the_store_and_propag
         assert opened.store_closed, f"{probe}: a cancel left the store open"
         assert opened.notifier is not None and opened.notifier._task is None
         assert opened.notifier_drained
+        assert opened.state_drained_after_close
         assert opened.engine_stops == 0
     finally:
         if not task.done():
             task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         await _close_leftovers(opened)
