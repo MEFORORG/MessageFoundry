@@ -1142,18 +1142,29 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
     to and, for a file, the folder holding that file, on both platforms, and it refuses the load
     where a link it lists, a module, `__pycache__` entry, `connections.toml`, `codesets` or
     code-set table link among them, leads to nothing it can read at check time or cannot be
-    resolved (vault BACKLOG #2596), and the dev/test escape does not downgrade that refusal. For
-    a linked folder the folder holding its target is not
-    checked. It then walks each such link as the `serve` start check walks its own files
+    resolved (vault BACKLOG #2596), and the dev/test escape does not downgrade that refusal. It
+    then walks each such link as the `serve` start check walks its own files
     (`_link_chain`), so it also checks the real folder holding each link the walk follows, the
     links in between for a link to a link, and on Windows each link itself, and it refuses the
     load where that walk cannot run, reaches nothing, or reaches another object than an open of
     the link does, a Windows reparse point other than a symbolic link or a junction among them
-    (vault BACKLOG #2596 step 4). So the layout also depends on at least these, which it
-    does not check: every directory above the config directory, and above each folder a link
-    leads to, is writable only by root; no link leads through a folder another account can write;
-    and the file system reports real owners and modes (a network mount may synthesize them).
-    - **Why the loader does not walk the directories above it (vault BACKLOG #3106).** The trust
+    (vault BACKLOG #2596 step 4). A path on the list that is such a reparse point itself is
+    walked as a link is, and refused. Where any path on the list is a link, the loader also
+    checks every directory above each path it checked for that link, up to the root: above the
+    link's target, above the folder holding the target, and above each folder and link the walk
+    named, which includes the directories above the config directory when a link sits in it.
+    Each is judged by the same rule as the config directory, so a directory above that others
+    may write refuses the load, a sticky one such as `/tmp` included; the dev/test escape
+    downgrades that refusal as it does the rule's others. On Windows that rule refuses a folder
+    that lets a broad group add a file or a folder, and a volume root as Windows ships it lets
+    Authenticated Users add a folder, so there any link in the config directory, or a config
+    directory that is a link, refuses the load. `-LockConfigDir` refuses to lock such a
+    directory anyway, and the remedy above is to remove the link. So the layout also depends on at least
+    these, which it does not check: every directory above a config directory with no link in it
+    is writable only by root, and the file system reports real owners and modes (a network
+    mount may synthesize them).
+    - **Why the loader does not walk the directories above a config directory with no link in it
+      (vault BACKLOG #3106).** The trust
       anchor check, `anchor_path.posix_path_verdict`, does walk them: it reads every directory from
       `/` down to the file, follows each link and reads its target's directories too, and reads the
       file system type of each. Here that walk would refuse a config directory whose parent another
@@ -1172,16 +1183,18 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
       it models the open, and vets the folders holding them, as the value-file paragraph in
       [SECURITY.md](SECURITY.md#dual-control-approval-for-high-value-actions-wp-l3-04-asvs-235)
       states. The config load's trust list takes that link walk too, for each member that is a
-      link, as the bullet above says.
-    - **The exposure that leaves is a known limit, not a safe layout.** An account that can write
-      any directory above the config directory can rename that directory and put a link or another
+      link, and with it the directories above, as the bullet above says. They are judged by the
+      config directory's own rule, not by the anchor walk's, which allows a sticky directory; the
+      anchor walk's file system type check is not taken for them either.
+    - **The exposure that leaves is a known limit, not a safe layout.** Where no link sits in the
+      config directory, an account that can write any directory above it can rename that directory and put a link or another
       directory in its place. A substitute put there after the check runs unchecked, and one put
       there before it passes when it is a link to any directory owned by root or by the engine's
       own account that is not group- or world-writable, such as the engine's data directory.
-      Nothing here detects either. An account that can write the directory a link points into
-      can replace the file the check passed, after the check, and an account that can write a
-      directory above that one, or a folder holding a link in between, can put another in its
-      place, after the check or, with the same limit as above, before it. Before you deploy, run `namei -l <config dir>` to list
+      Nothing here detects either. An account that can write the directory a link points into,
+      a directory above it, or a folder holding a link in between, or one above that, can replace
+      what the check passed after the check, but the check refuses such a layout, so that
+      account must gain the right after the check has run. Before you deploy, run `namei -l <config dir>` to list
       every directory on the path. It does not look inside the directory, so also run `ls -lR` on
       the config directory, which lists at least its `codesets` and `environments` folders, and
       run `namei -l` on every file there that is a link. Each directory those commands list must be owned by root, or by the engine's own

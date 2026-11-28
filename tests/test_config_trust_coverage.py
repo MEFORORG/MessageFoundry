@@ -272,8 +272,7 @@ def test_a_member_link_the_walk_cannot_follow_refuses_the_load(
 
 def test_a_linked_config_directory_lists_the_real_directory(tmp_path: Path) -> None:
     """The real directory, and the folder holding the link to it, whose writer could re-point the
-    link (vault BACKLOG #2596 step 4: the full link walk). The folder holding the real directory is
-    not added, as the folders above the config directory are not."""
+    link (vault BACKLOG #2596 step 4: the full link walk), and every folder above both."""
     real = tmp_path / "elsewhere" / "real"
     real.mkdir(parents=True)
     (real / "cfg.py").write_text("", encoding="utf-8")
@@ -288,7 +287,11 @@ def test_a_linked_config_directory_lists_the_real_directory(tmp_path: Path) -> N
     assert listed[0] == link
     assert real.resolve() in listed
     assert home.resolve() in listed
-    assert real.resolve().parent not in listed
+    # Each folder above the real directory, whose writer could rename it, is listed too, last
+    # (vault BACKLOG #2596 step 4). On origin/main the folder holding it was left off.
+    assert real.resolve().parent != home.resolve()
+    assert all(folder in listed for folder in real.resolve().parents)
+    assert listed.index(real.resolve().parent) > listed.index(real.resolve())
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="NTFS junctions")
@@ -466,3 +469,185 @@ def test_a_dangling_config_directory_link_raises_whatever_refuse_is_given(
     with pytest.raises(OSError, match="leads to nothing"):
         config_source_trust_paths(link, refuse=handed.append)
     assert handed == []
+
+
+# --- the folders above a link's target and above each folder holding a link (vault BACKLOG #2596
+# step 4) ------------------------------------------------------------------------------------------
+
+_MODULE = "from messagefoundry import outbound, File\noutbound('o', File(directory='./out'))\n"
+
+
+def _link_module_under(tmp_path: Path) -> tuple[Path, Path, Path]:
+    """``cfg/cfg.py`` linked to ``top/shared/cfg.py``. Returns the config directory, ``top`` (a
+    folder above the target's folder, which origin/main did not vet) and the real module."""
+    cfg, top = tmp_path / "cfg", tmp_path / "top"
+    top.mkdir()
+    target = _link_module_into(cfg, top / "shared")
+    return cfg, top.resolve(), target.resolve()
+
+
+def test_a_linked_module_lists_every_folder_above_its_target_last(tmp_path: Path) -> None:
+    cfg, top, target = _link_module_under(tmp_path)
+    listed = config_source_trust_paths(cfg)
+    assert top in listed
+    assert all(folder in listed for folder in target.parents)
+    # The folders above the folder holding the link: the config directory's own, here.
+    assert all(folder in listed for folder in cfg.resolve().parents)
+    # Listed after every path the link itself names, so a refusal of those is reported first.
+    assert listed.index(top) > listed.index(target.parent)
+    assert len(listed) == len(set(listed))
+
+
+def test_a_directory_with_no_link_lists_no_folder_above_it(tmp_path: Path) -> None:
+    """Control: the folders above the config directory are listed only where a link is."""
+    _write_tree(tmp_path)
+    listed = config_source_trust_paths(tmp_path)
+    assert not any(folder in listed for folder in tmp_path.parents)
+
+
+def test_windows_refuses_a_module_whose_target_sits_under_a_writable_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_windows_readers: FakeReaders
+) -> None:
+    """Whoever can write ``top`` can rename ``shared`` and put another folder, with another
+    ``cfg.py``, in its place after the check."""
+    monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+    cfg, top, _target = _link_module_under(tmp_path)
+    fake_windows_readers(lambda path: path == top)
+    with pytest.raises(WiringError, match="writable-by-others path") as excinfo:
+        load_config(cfg)
+    assert str(top) in str(excinfo.value)
+
+
+def test_windows_refuses_a_module_whose_link_in_between_sits_under_a_writable_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_windows_readers: FakeReaders
+) -> None:
+    """``mid`` holds the link in between; whoever can write a folder above it can rename it."""
+    monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+    cfg, top = tmp_path / "cfg", tmp_path / "top"
+    mid = top / "mid"
+    mid.mkdir(parents=True)
+    target = _link_module_into(cfg, tmp_path / "shared")
+    (cfg / "cfg.py").unlink()
+    try:
+        (mid / "cfg.py").symlink_to(target)
+        (cfg / "cfg.py").symlink_to(mid / "cfg.py")
+    except (OSError, NotImplementedError) as exc:  # Windows without the symlink privilege
+        pytest.skip(f"cannot create a symlink here: {exc}")
+    writable = top.resolve()
+    assert writable not in target.resolve().parents, "control: top is above mid alone"
+    fake_windows_readers(lambda path: path == writable)
+    with pytest.raises(WiringError, match="writable-by-others path") as excinfo:
+        load_config(cfg)
+    assert str(writable) in str(excinfo.value)
+
+
+def test_windows_refuses_a_linked_config_directory_under_a_writable_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_windows_readers: FakeReaders
+) -> None:
+    monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+    real = tmp_path / "releases" / "v2"
+    real.mkdir(parents=True)
+    (real / "cfg.py").write_text(_MODULE, encoding="utf-8")
+    link = tmp_path / "current"
+    try:
+        link.symlink_to(real, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:  # Windows without the symlink privilege
+        pytest.skip(f"cannot create a symlink here: {exc}")
+    writable = real.resolve().parent
+    fake_windows_readers(lambda path: path == writable)
+    with pytest.raises(WiringError, match="writable-by-others path") as excinfo:
+        load_config(link)
+    assert str(writable) in str(excinfo.value)
+
+
+def test_windows_loads_a_linked_module_when_every_folder_above_is_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_windows_readers: FakeReaders
+) -> None:
+    """Control for the refusals above: the folders above are read, and clean ones pass."""
+    monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+    cfg, top, _target = _link_module_under(tmp_path)
+    seen = fake_windows_readers(lambda _path: False)
+    assert "o" in load_config(cfg).outbound
+    assert top in seen
+
+
+def test_the_escape_downgrades_a_writable_folder_above(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fake_windows_readers: FakeReaders,
+) -> None:
+    """A folder above goes through the policy's own refusal, so the clamped escape covers it, as
+    it does the config directory; only a link the walk cannot vouch for is refused past it."""
+    monkeypatch.setenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, "1")
+    monkeypatch.setenv(SECURITY_ENFORCEMENT_ENV, "warn")
+    cfg, top, _target = _link_module_under(tmp_path)
+    fake_windows_readers(lambda path: path == top)
+    with caplog.at_level(logging.WARNING, logger="messagefoundry.config.wiring"):
+        assert "o" in load_config(cfg).outbound
+    assert any(
+        str(top) in r.getMessage() and "dev/test override" in r.getMessage() for r in caplog.records
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits")
+def test_posix_refuses_a_module_whose_target_sits_under_a_group_writable_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+    cfg, top, _target = _link_module_under(tmp_path)
+    top.chmod(0o775)
+    with pytest.raises(WiringError, match="group/world-writable path") as excinfo:
+        load_config(cfg)
+    assert str(top) in str(excinfo.value)
+
+
+# --- a name-surrogate reparse point that is neither a symbolic link nor a junction ---------------
+
+
+#: IO_REPARSE_TAG_LX_SYMLINK, the tag a WSL symbolic link carries: a name surrogate Python reads as
+#: neither a symbolic link nor a junction.
+_LX_SYMLINK_TAG = 0xA000001D
+
+
+def test_a_member_that_is_another_name_surrogate_refuses_the_load(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fake_windows_readers: FakeReaders,
+) -> None:
+    """Such a member names another object, as a link does, so it is walked like one, and the walk
+    refuses a reparse point it cannot follow, past the dev/test escape: nothing it leads to was
+    vetted. On origin/main it was read as a plain file and judged by its own access list. The
+    tag comes from a stand-in, as no test can make such a point without WSL."""
+    monkeypatch.setenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, "1")
+    monkeypatch.setenv(SECURITY_ENFORCEMENT_ENV, "warn")
+    cfg = tmp_path / "cfg"
+    cfg.mkdir()
+    member = cfg / "cfg.py"
+    member.write_text(_MODULE, encoding="utf-8")
+    fake_windows_readers(lambda _path: False)
+    real_lstat = os.lstat
+
+    class _Tagged:
+        """``member``'s own lstat, with the tag the stand-in reports."""
+
+        st_reparse_tag = _LX_SYMLINK_TAG
+
+        def __init__(self, st: os.stat_result) -> None:
+            self._st = st
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(self._st, name)
+
+    def lstat(path: str | os.PathLike[str], *args: object, **kwargs: object) -> object:
+        st = real_lstat(path)
+        return _Tagged(st) if os.fspath(path) == os.fspath(member) else st
+
+    monkeypatch.setattr(os, "lstat", lstat)
+    with (
+        caplog.at_level(logging.WARNING, logger="messagefoundry.config.wiring"),
+        pytest.raises(WiringError, match="could not be walked"),
+    ):
+        load_config(cfg)
+    assert not any("dev/test override" in r.getMessage() for r in caplog.records)

@@ -10265,7 +10265,7 @@ def config_source_trust_paths(
 
     The directory and each ``*.py`` (:func:`config_py_files`), and, when they exist, the
     ``__pycache__`` folder and each entry in it, ``connections.toml``, and the ``codesets`` folder
-    with each table the loader reads from it. Each of those that is a symbolic link or a junction,
+    with each table the loader reads from it. Each of those that is a link (:func:`_is_link`),
     the directory included, is followed by the object it resolves to and, for a file, that file's
     folder (:func:`_with_link_targets`, which says what ``refuse`` is handed). Both config-source
     trust checks walk this list (vault BACKLOG #2626 step 3, #2596 step 4).
@@ -10279,10 +10279,12 @@ def config_source_trust_paths(
 
     **Not on the list:** the value file and the settings file, which sit outside the config
     directory and are checked at ``serve`` start (:func:`assert_trusted_start_paths`), and the
-    folders above ``directory``, except where a link's target or the folder holding it lies
-    there. A link at ``connections.toml``, ``codesets`` or a code-set table is listed even when it
-    leads to nothing, so that it is refused, as a dangling module link is: a writer of the folder
-    it points into could create the missing name before the read. So is a ``__pycache__`` link.
+    folders above ``directory`` where nothing on the list is a link. Where something is, every
+    folder above each path listed for it is listed, last, the folders above ``directory`` among
+    them when a link sits in it (:func:`_with_link_targets`). A link at ``connections.toml``,
+    ``codesets`` or a code-set table is listed even when it leads to nothing, so that it is
+    refused, as a dangling module link is: a writer of the folder it points into could create the
+    missing name before the read. So is a ``__pycache__`` link.
     The directory's own link is followed with no ``refuse``, so one that dangles raises ``OSError``
     rather than a refusal; a lax read (:func:`read_trusted_snapshot`) then lists the directory
     again, and refuses one that is gone as missing."""
@@ -10313,22 +10315,44 @@ def config_source_trust_paths(
     elif _is_link(codesets):
         paths.append(codesets)
     # The directory raises rather than being handed to refuse: see _with_link_targets.
-    listed = _with_link_targets(paths[:1]) + _with_link_targets(paths[1:], refuse=refuse)
-    return list(dict.fromkeys(listed))
+    own, own_above = _with_link_targets(paths[:1])
+    members, members_above = _with_link_targets(paths[1:], refuse=refuse)
+    return list(dict.fromkeys(own + members + own_above + members_above))
 
 
 def _is_link(path: Path) -> bool:
-    """Whether ``path`` is a symbolic link or, on Windows, a junction, whether or not it leads
-    anywhere."""
-    return path.is_symlink() or path.is_junction()
+    """Whether ``path`` is a symbolic link or, on Windows, a junction or any other name-surrogate
+    reparse point, whether or not it leads anywhere.
+
+    A name surrogate names another object, as a link does, so it is followed and walked like one:
+    :func:`_link_chain` refuses one that is neither a symbolic link nor a junction, and a resolve
+    that reaches nothing is refused as a dangling link is (vault BACKLOG #2596 step 4). Read as a
+    plain file, such a member was judged by its own access list alone."""
+    return path.is_symlink() or path.is_junction() or _is_name_surrogate(path)
+
+
+def _reparse_tag(path: Path) -> int:
+    """The reparse tag of the object at ``path`` itself, not following it: 0 off Windows, for a
+    plain object, and where ``lstat`` fails (the read that follows reports that)."""
+    try:
+        return int(getattr(os.lstat(path), "st_reparse_tag", 0))
+    except (OSError, ValueError):  # ValueError: a name holding a NUL
+        return 0
+
+
+def _is_name_surrogate(path: Path) -> bool:
+    """Whether ``path`` is a Windows reparse point whose tag carries the name-surrogate bit."""
+    from messagefoundry.auth.anchor_path import _NAME_SURROGATE_BIT
+
+    return bool(_reparse_tag(path) & _NAME_SURROGATE_BIT)
 
 
 def _with_link_targets(
     paths: list[Path], *, refuse: Callable[[str], None] | None = None
-) -> list[Path]:
-    """``paths`` with, after each one that is a symbolic link or a junction, the config directory
+) -> tuple[list[Path], list[Path]]:
+    """``paths`` with, after each one that is a link (:func:`_is_link`), the config directory
     included, the object it resolves to and, for a file, the folder holding that file (vault
-    BACKLOG #2596).
+    BACKLOG #2596); and the folders above those, as the second list.
 
     A load reads a link's target, so vetting the link alone let a config module that is a link into
     a writable folder pass: whoever can write that folder can swap the code the load runs, and on
@@ -10350,10 +10374,25 @@ def _with_link_targets(
     included, each link itself on Windows, and the object it reaches. A walk that cannot run, that
     reaches nothing, or that reaches another object than an open of the link, is refused the same way.
 
-    **Not vetted**, at least: the folders above each target's folder and above each folder
-    holding a link, as the folders above the config directory are not. A path already listed is
-    not repeated."""
+    **The folders above** each path listed for such a link are the second list, which the caller
+    puts after every other path: each folder above the target, above the folder holding it, and
+    above each folder and link the walk names, up to the root of its volume (vault BACKLOG #2596
+    step 4). Whoever can rename one of them can put another folder, holding other code or another
+    link, in its place after the check. Each is judged by the config-source policy, as the config
+    directory itself is. That policy has no rule of its own for a folder above, and this is the
+    stricter choice: the trust-anchor walk's rule for one (``anchor_path.WIN_DIR_MASK``, and its
+    POSIX sticky-folder allowance) passes some folders this refuses. So at least a folder above
+    that lets a broad group add a file or a folder refuses the load, as the config directory does,
+    and on POSIX so does a sticky folder others can write, such as ``/tmp``. A stock Windows volume
+    root lets Authenticated Users add a folder, so there a trust-list link refuses the load unless
+    the dev/test escape is honoured, which downgrades these refusals as it does the policy's
+    others. ``-LockConfigDir`` refuses a config directory that is a link or sits under one, and
+    docs/SERVICE.md says to remove a link inside it. With no link on the list, the folders above
+    the config directory are still not listed (docs/SERVICE.md says why).
+
+    A path is not repeated within either list."""
     out: list[Path] = []
+    above: list[Path] = []
     for path in paths:
         out.append(path)
         target = _resolved_link(path)
@@ -10364,9 +10403,9 @@ def _with_link_targets(
                 raise OSError(errno.EINVAL, target, str(path))
             refuse(f"{_CONFIG_SOURCE_LEAD} {path}: {target}")
             continue
-        out.append(target)
-        if not target.is_dir():
-            out.append(target.parent)
+        reached = [target] if target.is_dir() else [target, target.parent]
+        out += reached
+        above += _folders_above(reached)
         chain = _member_link_chain(path)
         if isinstance(chain, str):
             if refuse is None:
@@ -10374,7 +10413,13 @@ def _with_link_targets(
             refuse(f"{_CONFIG_SOURCE_LEAD} {path}: {chain}")
             continue
         out += chain
-    return list(dict.fromkeys(out))
+        above += _folders_above(chain)
+    return list(dict.fromkeys(out)), list(dict.fromkeys(above))
+
+
+def _folders_above(paths: Iterable[Path]) -> list[Path]:
+    """Every folder above each of ``paths``, nearest first, up to the root of its volume."""
+    return [parent for path in paths for parent in path.parents]
 
 
 def _member_link_chain(path: Path) -> list[Path] | str:

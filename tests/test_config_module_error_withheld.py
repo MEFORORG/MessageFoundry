@@ -35,7 +35,11 @@ import messagefoundry
 from messagefoundry.__main__ import main
 from messagefoundry.api import create_managed_app
 from messagefoundry.config import wiring
-from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.settings import (
+    INSECURE_CONFIG_SOURCE_ESCAPE_ENV,
+    SECURITY_ENFORCEMENT_ENV,
+    EgressSettings,
+)
 from messagefoundry.config.wiring import WiringError, load_config, validate_config
 from messagefoundry.exception_origin import (
     ExceptionChainTooLong,
@@ -373,8 +377,19 @@ def test_a_name_on_a_later_line_of_a_parenthesized_import_is_named(tmp_path: Pat
     assert f"naming 'json', {IDENT!r}" in msg
 
 
-def test_a_symlinked_helper_keeps_its_line_and_name(tmp_path: Path) -> None:
+def _honour_the_source_escape(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests are about the diagnostic, not the trust check. A linked module has every folder
+    above its target vetted (vault BACKLOG #2596 step 4), and a POSIX ``tmp_path`` sits under
+    ``/tmp``, which others can write, so the check would refuse before any module ran."""
+    monkeypatch.setenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, "1")
+    monkeypatch.setenv(SECURITY_ENFORCEMENT_ENV, "warn")
+
+
+def test_a_symlinked_helper_keeps_its_line_and_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # The Kubernetes ConfigMap layout: every config file is a symlink into a dated folder.
+    _honour_the_source_escape(monkeypatch)
     real = tmp_path / "data"
     real.mkdir()
     cfg = tmp_path / "cfg"
@@ -395,8 +410,11 @@ def test_a_symlinked_helper_keeps_its_line_and_name(tmp_path: Path) -> None:
     assert any(f"at line 1 naming {IDENT!r}" in m and "_opt.py" in m for m in msgs), msgs
 
 
-def test_a_helper_symlinked_from_another_folder_is_named(tmp_path: Path) -> None:
+def test_a_helper_symlinked_from_another_folder_is_named(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # A real config module beside one shared helper linked in from elsewhere.
+    _honour_the_source_escape(monkeypatch)
     shared = tmp_path / "shared"
     shared.mkdir()
     cfg = tmp_path / "cfg"
