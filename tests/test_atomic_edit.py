@@ -265,6 +265,69 @@ def test_a_code_set_table_linked_inside_its_folder_is_refused(tmp_path: Path) ->
     assert target.read_bytes() == before
 
 
+def _fail_one_lstat(monkeypatch: pytest.MonkeyPatch, path: Path, exc: OSError) -> None:
+    """Make ``os.lstat`` of ``path`` alone raise ``exc``."""
+    real_lstat = os.lstat
+
+    def _lstat(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if Path(p) == path:
+            raise exc
+        return real_lstat(p, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", _lstat)
+
+
+def test_a_config_file_whose_status_cannot_be_read_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Vault BACKLOG #5619: the link check passed a status read that failed for any reason but a
+    missing name, and the owner read then restricted the file to the editing account, so the edit
+    went on knowing neither whether the file was a link nor whose it was. It is refused now, and
+    the live file is left as it was."""
+    path = tmp_path / "connections.toml"
+    path.write_text(CONNECTIONS_TOML, encoding="utf-8")
+    before = path.read_bytes()
+    _fail_one_lstat(monkeypatch, path, PermissionError(errno.EACCES, "Permission denied"))
+
+    with pytest.raises(WiringError, match="its status could not be read") as refused:
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=WiringError)
+    assert "Permission denied (EACCES)" in str(refused.value)
+
+    with pytest.raises(OSError, match="its status could not be read") as raw:
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop)
+    assert raw.value.errno == errno.EACCES
+
+    monkeypatch.undo()
+    assert path.read_bytes() == before
+    assert _leftovers(tmp_path) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a Windows network-path error")
+def test_a_config_file_on_a_path_windows_cannot_reach_is_refused_not_read_as_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows raises FileNotFoundError, ERROR_BAD_NETPATH, for a share it cannot reach: a file
+    # nobody examined, not a missing one, so the edit may not treat it as a new file.
+    path = tmp_path / "connections.toml"
+    path.write_text(CONNECTIONS_TOML, encoding="utf-8")
+    before = path.read_bytes()
+    unreachable = FileNotFoundError(errno.ENOENT, "The network path was not found", str(path), 53)
+    _fail_one_lstat(monkeypatch, path, unreachable)
+
+    with pytest.raises(WiringError, match="its status could not be read"):
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=WiringError)
+
+    monkeypatch.undo()
+    assert path.read_bytes() == before
+
+
+def test_a_config_file_the_edit_creates_is_still_written(tmp_path: Path) -> None:
+    # The control for the refusals above: a missing name is the one status failure that goes on.
+    path = tmp_path / "new.toml"
+    atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=WiringError)
+    assert path.read_bytes() == b"x = 1\n"
+
+
 def _a_file_root_does_not_own(tmp_path: Path) -> tuple[Path, os.stat_result]:
     """A live connections.toml owned by an account other than root, even on a runner that is root."""
     path = tmp_path / "connections.toml"
