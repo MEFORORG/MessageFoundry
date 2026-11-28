@@ -6315,9 +6315,9 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
 
     Engine PR 3347's left list adds these (BACKLOG #5514): a method read as ``Name.attr`` off a
     module-level instance (``FILTER.check(msg)``) is bound to that instance, and a classmethod
-    found by any static lookup to its class, so their reads off ``self`` and ``cls`` are followed,
-    and a function found anywhere else by such a lookup is bound to its holder too, which errs
-    closed (see ``attribute`` below); a ``functools.partial`` with positional arguments has its
+    over a plain function found by any static lookup to its class, so their reads off ``self``
+    and ``cls`` are followed, and a function found anywhere else by such a lookup, except a
+    slot's value, is bound to its holder too, which errs closed (see ``attribute`` below); a ``functools.partial`` with positional arguments has its
     function's reads off its first parameter looked up on the first argument (``partial(Cls.m,
     obj)``), a partial or ``functools.partialmethod`` held on a class has them looked up on the
     instance; a slot's value is read through its member descriptor; and
@@ -6331,7 +6331,10 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
     first argument (``Cls.m(obj, msg)``), whose reads off ``obj`` are looked up on the class, a
     method reached through ``super()`` (``LOAD_SUPER_ATTR``), a descriptor other than a function,
     ``functools.partial``, ``functools.partialmethod``, classmethod or slot that binds or computes
-    what ``self.name`` gives, and a ``@property`` read through ``self.reader``. The
+    what ``self.name`` gives, a classmethod over a ``functools.partial``
+    (``classmethod(functools.partial(f))``), whose reads off ``cls`` are not followed, a function
+    held in ``__slots__`` and passed ``self`` by hand, which is not bound, and a ``@property``
+    read through ``self.reader``. The
     ``functools.partialmethod`` edge reads its ``func``, ``args`` and ``keywords`` as plain
     attributes, which a subclass can override, as it can a ``functools.partial``'s."""
     # Lazy: both accessor modules are imported by handler code, not by the loader, and reachability
@@ -6388,9 +6391,10 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
 
     def attribute(holder: object, name: str) -> list[object]:
         """What the walk follows for ``holder.name``, looked up statically, so no author
-        ``__getattr__`` runs. A slot's value is read through its member descriptor, C code. A
-        classmethod's function is bound to the class. A function or ``functools.partial`` is bound
-        to ``holder`` wherever it is found: where Python binds it (on an instance's class), and
+        ``__getattr__`` runs. A slot's value is read through its member descriptor, C code, and
+        is not bound. A classmethod over a plain function is bound to the class; one over anything
+        else is returned as it is. Any other function or ``functools.partial`` is bound to
+        ``holder`` wherever it is found: where Python binds it (on an instance's class), and
         also where it does not (in an instance's own ``__dict__``, or off a class or metaclass),
         because there the caller passes the first argument and it may well be ``holder``
         (``self.reader(self, msg)``, ``cls.helper(cls, msg)``); that errs closed. A
@@ -6473,7 +6477,8 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
             edges += [c.value for c in captured_values(func, home) if followed(c.value)]
             # ``Global.attr`` off a class or an instance: captured_values reads it off a module only.
             # attribute() binds a method of a module-level instance (``FILTER.check``) and a
-            # classmethod, so their reads off ``self`` and ``cls`` are followed. A plain function
+            # classmethod over a plain function, so their reads off ``self`` and ``cls`` are
+            # followed; a classmethod over a partial is not bound. A plain function
             # read off a class (``Cls.m(obj, msg)``) is bound to the class, so its reads off
             # ``obj`` are looked up on the class instead and can be missed.
             for holder_name, name in code_names(func.__code__)[1]:
