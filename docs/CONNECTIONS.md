@@ -2728,8 +2728,9 @@ A `DatabaseRef(...)` reference sync reads a partner database too, so it gets the
   its build leg when the config has a `messagefoundry.toml`, and at each sync.
 - **The statement timeout.** `DatabaseRef(statement_timeout=…)`, whole seconds, bounds each
   statement call of the sync, the execute and each fetch, as the ODBC query timeout, and also the
-  statement as a whole, from the cursor to its close, on the wall clock, one second past the
-  value so a first call the driver cuts itself is not abandoned first. It is read by the
+  statement as a whole, from the cursor to its close, on the wall clock, at the value plus one
+  second. The extra second makes it likelier, not certain, that a call the driver cuts itself ends
+  before the engine abandons it. It is read by the
   DATABASE connector's rule: unset is 30 s, `0` is no limit, and at least a
   negative, fractional or boolean value, or one above `2**31 - 1`, the largest value pyodbc takes on every platform, is refused
   when declared, an `env()` value by the build check and at each sync. A call that runs past it
@@ -2743,14 +2744,17 @@ A `DatabaseRef(...)` reference sync reads a partner database too, so it gets the
   statement: the pass moves on, and the abandoned call keeps its connection, and a worker thread,
   until it returns. Each later pass can abandon another such call, so a source that never returns
   can leave at least one held connection, server session and thread per pass. The login role
-  probe that runs before the statement, on a set's first sync and after its login changes, is not
-  under the wall-clock bound. On a pool the engine could not track, the pool
+  probe that runs before the statement is not under the wall-clock bound; it runs at least on a
+  set's first sync, after its login, server or database changes, and on each pass after a probe
+  that did not run. On a pool the engine could not track, the pool
   close can still wait for the abandoned call. A statement that fails, or fetches its rows, and
   then overruns the bound in its cursor close keeps that outcome. At `0` nothing
   bounds the statement, so an uncancelled one holds the sequential sync pass, and every other
   set's sync behind it, until it returns. A cursor the driver refuses with `HYC00` or `HY092`
-  fails as `ReferenceStatementTimeoutRefused` only where the connection holds a non-zero query
-  timeout; otherwise it is classified as any other driver refusal of a cursor.
+  fails as `ReferenceStatementTimeoutRefused` only where the pool set a non-zero
+  `statement_timeout` and the connection holds a non-zero query timeout; otherwise it is
+  classified as any other driver refusal of a cursor. A DATABASE connection reads it by the same
+  rule.
 - **The result must fit the declared columns.** At least these refusals apply. A `key_column` or
   `value_column` the result lacks, or holds twice, as a join can, fails the sync as
   `ReferenceColumnMismatch`, and so does a result with no `value_column` set that holds any column
@@ -4946,7 +4950,9 @@ Facts that are easy to get wrong, stated plainly first:
   SQLSTATE class `08`, class `40`, `HYT00` and `HYT01`. A driver that takes it on the
   connection but refuses the ODBC query timeout on a cursor refuses every cursor; a send and the
   connection test read `HYC00` or `HY092` there as the same configuration fault, while a poll,
-  mark or lookup reports it as an ordinary failure whose error names `statement_timeout`. Such a
+  mark or lookup reports it as an ordinary failure whose error names `statement_timeout`. It is
+  read so only where the connection's driver handle holds a non-zero query timeout; with none, no
+  query timeout reached the cursor, and the refusal is classified as any other. Such a
   connection needs `0`. Both
   refusals are readings of pyodbc's documentation and source, not measurements. A `DatabaseRef` reference sync
   takes `statement_timeout` too, 30 s unset, by the SQL Server preset's rule (*A `DatabaseRef`
@@ -5328,7 +5334,7 @@ reading this page already applies to a file the scan never opened.
 | EMAIL (SMTP) destination | `timeout_seconds` 30 s passed to the `smtplib` constructor (covers connect and each command) | the SMTP session is closed per send | SMTP errors classified transient vs permanent | `RetryPolicy` |
 | DIRECT (S/MIME over SMTP) | `timeout_seconds` 30 s on the `smtplib` constructor | as EMAIL; key/cert material is loaded once at construction | as EMAIL, plus the send-time certificate check before anything is built or dialled: expired or not yet valid → configuration fault (`direct-cert-validity:<setting>:<bound>`), the lane stops and the queue stays under the default `credential_fault_policy` | `RetryPolicy`, except that certificate class, which stops the lane (or dead-letters under `credential_fault_policy = "dead_letter"`) |
 | DATABASE destination / poll source / `db_lookup` | `connect_timeout` 15 s (**login** timeout only, both dialects), `acquire_timeout` 30 s on the pool borrow and `statement_timeout` on each statement, 30 s on the SQL Server preset and on a generic Microsoft driver, and `0` on any other generic driver, unless set (`0` = no limit; BACKLOG #5756). For `db_lookup` there is additionally a 30 s Handler-side **result bridge** (`pipeline/wiring_runner.py::_LOOKUP_RESULT_TIMEOUT_SECONDS`) that releases the transform worker; it does **not** cancel the statement, which completes on the loop and only then releases its connection | every acquire is paired with a `pool.release()` in `finally`; the pool is closed on connection stop | an acquire expiry raises a **transient** PHI-free `DeliveryError`; SQLSTATE drives transient vs permanent | `RetryPolicy`. `db_lookup` itself is **single-shot** — it raises into the Handler |
-| Reference-set sync (`DatabaseRef`) | `connect_timeout` 15 s (**login** timeout), `acquire_timeout` 30 s on the pool borrow and `statement_timeout` 30 s on each statement call (execute, each fetch) and on the statement as a whole unless set (`0` = no limit; at least the unbounded cases are listed under *The statement timeout*, in *A `DatabaseRef` statement passes the same gate, and a row ceiling*) | the connection is released and the throwaway pool closed in nested `finally` blocks | a sync error (including an acquire expiry) is logged, the AlertSink fires and the previous snapshot keeps serving | one attempt per `refresh_seconds` (default 3600) — **no inner retry** |
+| Reference-set sync (`DatabaseRef`) | `connect_timeout` 15 s (**login** timeout), `acquire_timeout` 30 s on the pool borrow and `statement_timeout` 30 s on each statement call (execute, each fetch) and on the statement as a whole at that value plus 1 s unless set (`0` = no limit; at least the unbounded cases are listed under *The statement timeout*, in *A `DatabaseRef` statement passes the same gate, and a row ceiling*) | the connection is released and the throwaway pool closed in nested `finally` blocks | a sync error (including an acquire expiry) is logged, the AlertSink fires and the previous snapshot keeps serving | one attempt per `refresh_seconds` (default 3600) — **no inner retry** |
 | Internal sources — Timer / Loopback / PassThrough | n/a — no socket, no timeout | the worker task is cooperatively cancelled on stop | n/a | n/a |
 | Engine API + `/ui` + `/ws/stats` (`[api].port`) | uvicorn defaults (the engine passes no `timeout_keep_alive`) | the ASGI lifespan calls `engine.stop()`, cancelling every worker | throttled requests get `429` + an audit row | n/a — the caller retries |
 | Reverse proxy → engine segment (`[api].trusted_proxies`) | **none the engine owns** — the proxy's timeouts govern | connection lifetime is the proxy's | operator-owned | n/a |

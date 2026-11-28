@@ -125,20 +125,11 @@ class ReferenceKeyRefused(ReferenceSyncError):
 #: The SQLSTATE a statement that ran past its ODBC query timeout fails with.
 _STATEMENT_TIMEOUT_STATE = "HYT00"
 
-#: How far past ``statement_timeout`` the wall-clock bound of a whole statement fires, so a first
-#: call the driver cuts itself (``HYT00``, a clean close) is not abandoned first. A later call's
-#: driver cut can still come after the bound, since the driver's timer restarts on each call.
+#: How far past ``statement_timeout`` the wall-clock bound of a whole statement fires. It makes it
+#: likelier that a call the driver cuts itself (``HYT00``, a clean close) ends before the bound,
+#: and guarantees nothing: cursor allocation and earlier calls spend from the same budget, and the
+#: driver's timer restarts on each call.
 _DEADLINE_GRACE_S = 1.0
-
-
-def _carries_query_timeout(conn: Any) -> bool:
-    """Whether ``conn``'s driver handle holds a non-zero query timeout, the one pyodbc hands each
-    cursor it makes. A handle with none, or one whose read raises, holds none to refuse."""
-    try:
-        return bool(getattr(getattr(conn, "_conn", None), "timeout", 0))
-    except Exception as exc:  # noqa: BLE001 - a driver's own error class too; read as "none set"
-        log.warning("reference sync: the driver timeout read raised %s", type(exc).__name__)
-        return False
 
 
 @dataclass(frozen=True)
@@ -351,18 +342,17 @@ async def _load_database_source(
     open is not probed, and a probe that did not run is not remembered, so the next pass probes
     either again."""
     from messagefoundry.transports.database import (
-        _QUERY_TIMEOUT_REFUSED_STATES,
         LoginRoleVerdict,
         _apply_statement_timeout,
         _bound_statements,
-        _classify_db_error,
         _close_and_release,
         _close_pool_bounded,
         _cursor_refusal_discards,
+        _cursor_refused,
+        _cursor_refused_the_timeout,
         _log_sqlstate,
         _login_timeout,
         _make_pool,
-        _shown_state,
         _sqlstate,
         probe_login_roles,
     )
@@ -457,27 +447,16 @@ async def _load_database_source(
                         try:
                             cur = await conn.cursor()
                         except Exception as exc:
-                            state = _log_sqlstate(exc)
-                            if (
-                                statement_timeout
-                                and state in _QUERY_TIMEOUT_REFUSED_STATES
-                                and _carries_query_timeout(conn)
-                            ):
-                                # pyodbc sets the connection's query timeout on each cursor as it
-                                # makes it, so a driver that takes it on the connection but refuses
-                                # it there refuses every cursor (docs/CONNECTIONS.md, the
-                                # statement_timeout facts). Read so only where the handle holds a
-                                # non-zero timeout: with none, none reached the cursor to refuse.
+                            # The connector's own reading of a refused cursor, so the two agree.
+                            if _cursor_refused_the_timeout(_log_sqlstate(exc), pool, conn):
                                 timeout_refused = True  # raised below, outside the handler
                             else:
-                                if state is None:
-                                    raise
                                 # Any other driver refusal is the connection's failure, classified
                                 # as a DATABASE connector's is, and the handle is not lent again
-                                # (BACKLOG #5749). The timeout reading is ruled out above.
-                                refused = _classify_db_error(
-                                    state, str(exc), connecting=True, shown=_shown_state(state, exc)
-                                )
+                                # (BACKLOG #5749).
+                                refused = _cursor_refused(exc, pool, conn)
+                                if refused is None:
+                                    raise
                                 discard = _cursor_refusal_discards(refused)
                                 raise refused from exc
                         if cur is not None:

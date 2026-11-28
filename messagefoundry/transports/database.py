@@ -4499,7 +4499,29 @@ async def _connect(get_pool: Callable[[], Any], timeout: float) -> tuple[Any, An
 _QUERY_TIMEOUT_REFUSED_STATES = frozenset({"HYC00", "HY092"})
 
 
-def _cursor_refused(exc: Exception, pool: Any) -> DeliveryError | None:
+def _carries_query_timeout(conn: Any) -> bool:
+    """Whether ``conn``'s driver handle holds a non-zero query timeout, the one pyodbc hands each
+    cursor it makes. A handle with none, or one whose read raises (logged), holds none to refuse."""
+    try:
+        return bool(getattr(getattr(conn, "_conn", None), "timeout", 0))
+    except Exception as exc:  # noqa: BLE001 - a driver's own error class too; read as "none set"
+        logger.warning("DATABASE: a driver timeout read raised %s", type(exc).__name__)
+        return False
+
+
+def _cursor_refused_the_timeout(state: str | None, pool: Any, conn: Any) -> bool:
+    """Whether a ``conn.cursor()`` that failed with ``state`` is the driver refusing the query
+    timeout (BACKLOG #5756, #5891): a refused state, on a pool that set a non-zero
+    ``statement_timeout``, on a handle that holds one. With no timeout on the handle, none reached
+    the cursor for the driver to refuse. The one reading, for the connector and the ``DatabaseRef``
+    sync alike."""
+    if state not in _QUERY_TIMEOUT_REFUSED_STATES:
+        return False
+    seconds = _tracked(_STATEMENT_TIMEOUTS, pool)
+    return bool(seconds) and _carries_query_timeout(conn)
+
+
+def _cursor_refused(exc: Exception, pool: Any, conn: Any) -> DeliveryError | None:
     """The classified error for a ``conn.cursor()`` that raised ``exc``, or ``None`` when ``exc``
     is no driver error, which the caller re-raises unchanged (BACKLOG #5749).
 
@@ -4507,13 +4529,12 @@ def _cursor_refused(exc: Exception, pool: Any) -> DeliveryError | None:
     it is classified as a connect failure is: retried, or a stopped lane, never a dead-lettered
     message. pyodbc sets the connection's query timeout on each cursor as it makes it, so a driver
     that refuses that attribute refuses every cursor; that is a ``config_fault`` naming the
-    setting, not a retry."""
+    setting, not a retry, read by :func:`_cursor_refused_the_timeout`."""
     state = _log_sqlstate(exc)  # never a codec name read as a SQLSTATE, as _connect reads it
     if state is None:
         return None
-    seconds = _tracked(_STATEMENT_TIMEOUTS, pool)
     shown = _shown_state(state, exc)
-    if state in _QUERY_TIMEOUT_REFUSED_STATES and seconds:
+    if _cursor_refused_the_timeout(state, pool, conn):
         return NegativeAckError(
             f"database driver refused a cursor [{shown or 'SQLSTATE withheld'}]; if it cannot take "
             "the ODBC query timeout, set statement_timeout = 0 on this connection",
@@ -4552,7 +4573,7 @@ async def _probe_db(
             cur = await conn.cursor()
         except Exception as exc:
             refused = _cursor_refused(
-                exc, pool
+                exc, pool, conn
             )  # classified as send() classifies it (BACKLOG #5749)
             if refused is None:
                 raise
@@ -4763,7 +4784,7 @@ class DatabaseDestination(DestinationConnector):
             try:
                 cur = await conn.cursor()
             except Exception as exc:
-                refused = _cursor_refused(exc, pool)
+                refused = _cursor_refused(exc, pool, conn)
                 if refused is None:
                     raise  # not a DB driver error, so an internal/code error, as below
                 # BACKLOG #5749: a handle that cannot make a cursor is not lent again, whatever
@@ -5544,7 +5565,7 @@ class DatabaseSource(SourceConnector):
             try:
                 cur = await conn.cursor()
             except Exception as exc:
-                refused = _cursor_refused(exc, pool)  # BACKLOG #5749, as send() reads it
+                refused = _cursor_refused(exc, pool, conn)  # BACKLOG #5749, as send() reads it
                 if refused is None:
                     raise
                 discard = _cursor_refusal_discards(refused)
@@ -5693,7 +5714,7 @@ class DatabaseSource(SourceConnector):
             try:
                 cur = await conn.cursor()
             except Exception as exc:
-                refused = _cursor_refused(exc, pool)  # BACKLOG #5749, as send() reads it
+                refused = _cursor_refused(exc, pool, conn)  # BACKLOG #5749, as send() reads it
                 if refused is None:
                     raise
                 discard = _cursor_refusal_discards(refused)
@@ -6016,7 +6037,7 @@ async def _read_login_roles(pool: Any, acquire_timeout: float) -> LoginRoleReadi
         try:
             cur = await conn.cursor()
         except Exception as exc:
-            refused = _cursor_refused(exc, pool)
+            refused = _cursor_refused(exc, pool, conn)
             # BACKLOG #5749: a handle that cannot make a cursor is not lent to the next borrower.
             lost = refused is not None and _cursor_refusal_discards(refused)
             raise
@@ -6214,7 +6235,7 @@ class DatabaseLookupExecutor:
             try:
                 cur = await conn.cursor()
             except Exception as exc:
-                refused = _cursor_refused(exc, pool)  # BACKLOG #5749, as send() reads it
+                refused = _cursor_refused(exc, pool, conn)  # BACKLOG #5749, as send() reads it
                 if refused is None:
                     raise
                 discard = _cursor_refusal_discards(refused)
