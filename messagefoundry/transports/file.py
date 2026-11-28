@@ -2423,6 +2423,15 @@ class FileSource(SourceConnector):
             error_dir = directory / str(value)
         return directory, error_dir
 
+    @staticmethod
+    def archives(settings: Mapping[str, Any]) -> bool:
+        """Whether a source built from ``settings``, read before ``env()`` resolution, would
+        archive (:attr:`archiving`), for :func:`~messagefoundry.transports.base.may_archive`
+        (BACKLOG #5775). An ``after_read`` that is not a string, an ``env()`` reference say, may
+        resolve to ``"move"``, so it answers True."""
+        value = settings.get("after_read", "move")
+        return not isinstance(value, str) or value == "move"
+
     @property
     def archiving(self) -> bool:
         """Whether this source writes a ``.processed`` archive at all: only a move does."""

@@ -84,6 +84,7 @@ __all__ = [
     "guard_dir_settings",
     "guarded_setting_keys",
     "guarded_source_dirs",
+    "may_archive",
     "FILE_KEY_SCHEME",
     "FILE_KEY_SCHEMES",
     "FileKeyError",
@@ -1304,6 +1305,23 @@ def guard_dir_settings(
     if keys is None:
         return None
     return {k: settings[k] for k in keys if k in settings}
+
+
+def may_archive(kind: ConnectorType, settings: Mapping[str, Any]) -> bool:
+    """Whether an inbound of ``kind`` built from ``settings``, read before ``env()`` resolution,
+    could write an archive the ``.processed`` age sweep ages out (:class:`ProcessedArchive`), so
+    that the sweep would run for it and resolve every connection's guarded directories (BACKLOG
+    #5775). A connector declares it with an ``archives(settings)`` callable on what it registered,
+    so the caller asks without naming a connector type. It answers True wherever it cannot tell: a
+    type nothing has registered, and a registered builder that can prune an archive but declares
+    no ``archives`` callable."""
+    builder = _SOURCES.get(kind)
+    if builder is None:
+        return True
+    declare = getattr(builder, "archives", None)
+    if callable(declare):
+        return bool(declare(settings))
+    return callable(getattr(builder, "prune_processed_archive", None))
 
 
 def guarded_source_dirs(config: Source) -> tuple[Path, ...]:

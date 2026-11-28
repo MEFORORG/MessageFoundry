@@ -1647,11 +1647,15 @@ def _offline_env_values(
     # serve's AC-3 root is the merged base_dir, so a file- or environment-set one counts too.
     root = resolve_project_root(settings.environments.base_dir or None, cwd=cwd)
     if root is not None and value_file_check:
+        from messagefoundry.config.retention_classification import effective_window_days
+
         rc = _check_env_file_present(
             config_dir,
             root,
             args.env,
             dir_name,
+            # The window serve's retention gate would leave on these settings (BACKLOG #5775).
+            archive_window_days=effective_window_days(settings, "processed_archive_days"),
             anchor=(
                 "the explicit --project-root"
                 if args.project_root is not None
@@ -1737,11 +1741,14 @@ def _check_env_file_present(
     *,
     anchor: str = "the explicit --project-root",
     remedy: str = "--project-root",
+    archive_window_days: int | None = None,
 ) -> int | None:
     """Hard-fail (return exit 2) if the graph references ``env()`` but ``<root>/<env_dir>/<env>.toml``
     is absent; otherwise ``None``. ``env_dir`` is ``[environments].dir`` (default ``environments``),
     read from the resolved service config so a custom value-dir name is honored, not false-failed.
-    ``anchor`` names where ``root`` came from, and ``remedy`` what to drop, in the message."""
+    ``anchor`` names where ``root`` came from, and ``remedy`` what to drop, in the message.
+    ``archive_window_days`` is :func:`~messagefoundry.config.anchor.graph_references_env`'s; the
+    default, ``None``, counts every setting the archive sweep could read (BACKLOG #5775)."""
     from messagefoundry.config.anchor import graph_references_env
     from messagefoundry.config.wiring import WiringError, load_config
 
@@ -1753,7 +1760,7 @@ def _check_env_file_present(
         # (e.g. an unreadable codesets dir) is swallowed best-effort, matching _graph_references_env_safe
         # — the subcommand's own load reports the real error, this pre-check must never raise a traceback.
         return None
-    if not graph_references_env(reg):
+    if not graph_references_env(reg, archive_window_days=archive_window_days):
         return None  # zero-env() deployment: the silent-empty contract is preserved (AC-3).
     # The one rule serve's load uses, so a dir or --env that leaves the root is refused here too
     # rather than stated outside it (BACKLOG #5322).
@@ -1771,20 +1778,23 @@ def _check_env_file_present(
     return None
 
 
-def _graph_references_env_safe(config_dir: str) -> tuple[bool, Registry | None]:
+def _graph_references_env_safe(
+    config_dir: str, *, archive_window_days: int | None = None
+) -> tuple[bool, Registry | None]:
     """Whether the loaded graph references ``env()`` — best-effort, never raises. A config that doesn't
     load returns ``False`` (the engine's own load reports the real error); used only to gate the ADR
     0050 advisory/fail-loud diagnostics, so a load hiccup must not abort serve here.
 
     Also returns the graph it loaded, ``None`` where none loaded. ``load_config`` executes the
     operator's config modules, so ``serve`` hands that graph to the API lifespan's first load rather
-    than have the modules run a second time on one boot (BACKLOG #5391, S19-75)."""
+    than have the modules run a second time on one boot (BACKLOG #5391, S19-75).
+    ``archive_window_days`` is :func:`~messagefoundry.config.anchor.graph_references_env`'s."""
     from messagefoundry.config.anchor import graph_references_env
     from messagefoundry.config.wiring import WiringError, load_config
 
     try:
         registry = load_config(config_dir)
-        return graph_references_env(registry), registry
+        return graph_references_env(registry, archive_window_days=archive_window_days), registry
     except (WiringError, FileNotFoundError, OSError):
         return False, None
 
@@ -1812,6 +1822,7 @@ def _emit_anchor_diagnostics(
     service_config: str | None,
     store_path: str,
     env_values_empty: bool,
+    archive_window_days: int | None = None,
 ) -> tuple[int | None, Registry | None]:
     """The three ADR 0050 §2 startup diagnostics (paths only, PHI-safe; once at boot, not per reload).
 
@@ -1822,7 +1833,8 @@ def _emit_anchor_diagnostics(
 
     * **AC-3 (ERROR / exit 2):** an EXPLICIT root is set, the graph references ``env()``, and the
       resolved ``<env>.toml`` is absent. The only new hard failure — scoped so a zero-``env()`` graph or
-      a no-root launch keeps the shipped silent-empty contract.
+      a no-root launch keeps the shipped silent-empty contract. ``archive_window_days`` is the
+      effective ``[retention].processed_archive_days`` (:func:`_graph_references_env_safe`).
     * **AC-4 (WARNING):** a root is set and CWD ≠ the resolved root — name the four members so an
       operator can confirm they agree (the wrong-DB / wrong-root footgun made visible, not refused).
     * **AC-5 (WARNING):** NO root, the launch dir is detectably not a config root, and the resolved
@@ -1834,7 +1846,9 @@ def _emit_anchor_diagnostics(
         loaded: Registry | None = None
         references_env = False
         if not env_file.is_file():
-            references_env, loaded = _graph_references_env_safe(config_dir)
+            references_env, loaded = _graph_references_env_safe(
+                config_dir, archive_window_days=archive_window_days
+            )
         if references_env:
             print(
                 f"error: the graph references env() but no value file was found at {env_file} under "
@@ -5336,6 +5350,10 @@ def _serve(args: argparse.Namespace) -> int:
         service_config=service_config,
         store_path=settings.store.path,
         env_values_empty=env_values_empty,
+        # BACKLOG #5775: the window the retention gate above left, which create_managed_app hands
+        # the retention runner, so a switched-off connection's directory env() counts only where a
+        # `.processed` sweep could resolve it.
+        archive_window_days=settings.retention.processed_archive_days,
     )
     if rc is not None:
         return rc

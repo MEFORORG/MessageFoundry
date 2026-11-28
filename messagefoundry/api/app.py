@@ -14002,9 +14002,19 @@ def create_managed_app(
                 # BACKLOG #5775: the ADR 0050 AC-3 value-file check, so a reload that turns on a
                 # connection whose env() a start did not count is refused as that start would have
                 # been. First, so a guard that reads env() values never judges the ones a missing
-                # value file leaves. None, no check, without an explicit root.
+                # value file leaves. None, no check, without an explicit root. A switched-off
+                # connection's directory env() counts only where the retention runner handed here
+                # could sweep a `.processed` archive, which resolves it; with no runner, none does.
                 registry_guard=_chain_registry_guards(
-                    explicit_root_value_file_guard(static_credential_settings, env_values_provider),
+                    explicit_root_value_file_guard(
+                        static_credential_settings,
+                        env_values_provider,
+                        archive_window_days=(
+                            retention_settings.processed_archive_days
+                            if retention_settings is not None
+                            else 0
+                        ),
+                    ),
                     registry_guard,
                 ),
                 # BACKLOG #1188: the settings the engine is not otherwise handed, read only for the
