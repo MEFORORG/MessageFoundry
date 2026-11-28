@@ -396,8 +396,7 @@ run, not a handshake reading.
 CA loading and verification mode are what ldap3 did, for the arguments the engine passes.
 *(CHANGED 2026-11-25, BACKLOG #6879: this read "CA loading, verification mode and the absence of
 SNI are what ldap3 did". The ClientHello now names the host the connection dials, where
-`_sni_name` in `messagefoundry/auth/ldap_tls.py` gives a name.)* ldap3's post-handshake host name check still runs,
-and still only when verifying.
+`_sni_name` in `messagefoundry/auth/ldap_tls.py` gives a name.)*
 
 > **Superseded in part by BACKLOG #5623.** On a verifying bind the host name is now OpenSSL's check,
 > during the handshake: the factory turns `check_hostname` on with `hostname_checks_common_name`

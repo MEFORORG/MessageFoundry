@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""BACKLOG #2494: LDAPS wraps its socket with a context the engine built, and still gets ldap3's checks.
+"""BACKLOG #2494: LDAPS wraps its socket with a context the engine built.
 
 ``messagefoundry.auth.ldap_tls.NarrowedTls`` replaces ldap3's ``Tls.wrap_socket`` so the engine can
 narrow TLS 1.3 too. These tests drive the REAL override over a connected socket pair against a TLS

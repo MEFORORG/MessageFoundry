@@ -46,7 +46,7 @@ __all__ = ["NarrowedTls"]
 
 logger = logging.getLogger(__name__)
 
-#: The context refusals logged since a context last built, so a bind that fails the same way on
+#: The context refusals logged, so a bind that fails the same way on
 #: every connection logs once, and the same fault coming back after a recovery logs again. Binds
 #: run on worker threads, hence the lock.
 _REFUSALS_LOGGED: set[str] = set()
@@ -54,15 +54,14 @@ _REFUSALS_LOCK = threading.Lock()
 
 
 def _warn_context_refusal(text: str, because: str = "its TLS context could not be built") -> None:
-    """Log a bind's refusal before the handshake at WARNING, once per text until a context builds
-    again. ldap3 reports the refusal by type alone, so this is the only line naming the cause."""
+    """Log a bind's refusal before the handshake at WARNING, once per text.
+    ldap3 reports the refusal by type alone, so this is the only line naming the cause."""
     with _REFUSALS_LOCK:
         if text in _REFUSALS_LOGGED:
             return
         _REFUSALS_LOGGED.add(text)
     logger.warning(
-        "LDAPS bind refused before the handshake, because %s: %s. "
-        "Reported once per distinct reason.",
+        "LDAPS bind refused before the handshake, because %s: %s.",
         because,
         text.rstrip().rstrip("."),
     )
@@ -146,7 +145,7 @@ def _check_name(host: str) -> str:
 
 
 def _context_recovered() -> None:
-    """Forget the logged refusals once a context builds, so a fault that returns is logged again."""
+    """Forget the logged refusals, so a fault that returns is logged again."""
     if _REFUSALS_LOGGED:  # unlocked read: a stale answer costs one lock or one repeat line
         with _REFUSALS_LOCK:
             _REFUSALS_LOGGED.clear()
