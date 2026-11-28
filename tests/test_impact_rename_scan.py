@@ -1017,3 +1017,41 @@ def test_a_router_iterating_an_unfollowed_call_reports_the_router(tmp_path: Path
     )
     plan = plan_rename(load_config(config_dir), config_dir, "handler", "h_p", "h_new")
     assert plan.unresolved == (Reference("router", "r_f", "handler", "h_p"),)
+
+
+def test_a_config_function_named_like_an_empty_constructor_is_followed(tmp_path: Path) -> None:
+    """A config helper called ``list`` is a helper, not the builtin: its returned name is
+    rewritten, as it was before the empty-constructor rule."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _HEAD + 'def list():\n    return ["OB_OLD"]\n\n' + _WIRE + '@handler("h_p")\n'
+            "def h_p(msg):\n    return [Send(d, msg) for d in list()]\n"
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == ()
+    apply_rename(plan)
+    assert 'return ["OB_NEW"]' in _text(config_dir)
+
+
+@pytest.mark.parametrize("empty", ["set()", "list()"])
+def test_a_router_filtering_with_an_empty_constructor_keeps_the_rename_resolved(
+    tmp_path: Path, empty: str
+) -> None:
+    """A router with no edge to the handler, which reads a label table holding its name only in a
+    truth test and filters with ``return set()``, is no referrer, as with ``return []``."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _HEAD
+            + 'LABELS = {"h_p": "Primary"}\n\n'
+            + _WIRE
+            + 'inbound("IB_X", MLLP(port=2947), router="r_x")\n\n\n'
+            '@router("r_x")\ndef r_x(msg):\n    if LABELS:\n        return ' + empty + "\n"
+            "    return " + empty + "\n\n\n"
+            '@handler("h_p")\ndef h_p(msg):\n    return Send("OB_A", msg)\n'
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "handler", "h_p", "h_new")
+    assert plan.unresolved == ()
