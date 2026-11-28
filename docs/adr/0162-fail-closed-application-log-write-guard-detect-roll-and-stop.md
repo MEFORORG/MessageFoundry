@@ -238,9 +238,8 @@ records, and the two are easy to conflate — hence this clause. An application-
 store failure, and the guard performs **no store I/O at all**. A message already committed to the
 ingress stage was ACKed on receipt; stopping its inbound unbinds the listener and touches no row, and
 pausing an outbound retains its rows PENDING un-errored. Nothing is un-ACKed, lost, or double-
-delivered — fix the disk, then re-arm both tiers, and the backlog drains: a reload or a restart of
-each inbound re-arms its internal stages, but a reload never resumes a paused outbound, so each
-needs a `start_outbound` or a service restart too (section 4's recovery note, which a test pins).
+delivered — fix the disk, then re-arm both tiers as section 4's recovery note says, and the
+backlog drains: a reload alone never resumes a paused outbound.
 That holds with at least these qualifications (BACKLOG #5704). Under the pooled claim mode, a router, transform or response lane that STOPPED
 while holding claimed rows whose re-pend never landed is not re-armed by the lift of the halt,
 which logs a WARNING. Any later `notify_work` broadcast re-arms such a lane, at least a reload, a

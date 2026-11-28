@@ -1806,9 +1806,10 @@ class Engine:
         except Exception:
             # Don't leave a half-started runner: a later reload would take the "runner exists"
             # path and no-op the start, wedging intake. Clear it so a retry re-enters cleanly.
-            # Exception only: RegistryRunner.start() does not tear itself down on a cancellation,
-            # so clearing the reference then would orphan a running runner that engine.stop()
-            # could no longer reach.
+            # Exception only: RegistryRunner.start() tears itself down on a cancellation within a
+            # bound (BACKLOG #5705), but a teardown it cut can leave state behind, so clearing the
+            # reference then could orphan what engine.stop() must still reach. Reading
+            # runner.start_cancel_unwound here is the engine half of that row, not built.
             self._registry_runner = None
             self._env_values = previous_env_values
             raise

@@ -69,7 +69,7 @@ async def test_a_cancelled_start_tears_down_what_it_built(
     assert runner._destinations and runner._inflight_watch is not None
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await asyncio.wait_for(task, 10)
     try:
         assert task.cancelled()
         assert not runner._destinations
@@ -93,7 +93,7 @@ async def test_a_failed_cancel_teardown_still_ends_in_the_cancel(
     await asyncio.wait_for(reached.wait(), 5)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await asyncio.wait_for(task, 10)
     try:
         assert task.cancelled()
         assert runner.start_cancel_unwound is False
@@ -143,4 +143,84 @@ async def test_a_teardown_that_absorbs_one_cut_does_not_outlive_the_start(
         assert not runner._pending_source_stops
         assert runner.start_cancel_unwound is False
     finally:
+        await eng.stop()
+
+
+async def test_a_teardown_that_ignores_every_cut_refuses_a_later_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It keeps running after the start returns, so a start built under it would be cleared."""
+    monkeypatch.setattr(wiring_runner, "_CANCELLED_STOP_GRACE_SECONDS", 0.05)
+    monkeypatch.setattr(wiring_runner, "_CONN_EVENT_FLUSH_GRACE", 0.05)
+    cfg = tmp_path / "cfg"
+    _graph(cfg, tmp_path)
+    eng = await _engine(tmp_path)
+    runner = eng.add_registry(load_config(cfg))
+    reached = _hold_start(monkeypatch)
+    real = RegistryRunner._teardown_unsafe
+    release = asyncio.Event()
+    calls = 0
+
+    async def deaf(self: RegistryRunner, *args: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            while not release.is_set():
+                try:  # noqa: SIM105
+                    await release.wait()
+                except asyncio.CancelledError:
+                    pass  # ignores every cut
+        await real(self, *args, **kwargs)
+
+    monkeypatch.setattr(RegistryRunner, "_teardown_unsafe", deaf)
+    task = asyncio.create_task(runner.start())
+    await asyncio.wait_for(reached.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 10)
+    try:
+        stuck = runner._stuck_start_teardown
+        assert stuck is not None and not stuck.done()
+        assert runner.start_cancel_unwound is False
+        with pytest.raises(RuntimeError, match="still running"):
+            await asyncio.wait_for(runner.start(), 5)
+        assert runner.running is False
+        release.set()
+        await asyncio.wait_for(stuck, 5)
+        assert not runner._destinations
+    finally:
+        release.set()
+        await eng.stop()
+
+
+async def test_a_coalesced_second_cancel_skips_the_uncut_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two cancels before the start wakes mean cut at once, not the full grace first."""
+    monkeypatch.setattr(wiring_runner, "_CANCELLED_STOP_GRACE_SECONDS", 0.4)
+    cfg = tmp_path / "cfg"
+    _graph(cfg, tmp_path)
+    eng = await _engine(tmp_path)
+    runner = eng.add_registry(load_config(cfg))
+    reached = _hold_start(monkeypatch)
+    release = asyncio.Event()
+
+    async def slow(self: RegistryRunner, *args: Any, **kwargs: Any) -> None:
+        await release.wait()
+
+    monkeypatch.setattr(RegistryRunner, "_teardown_unsafe", slow)
+    task = asyncio.create_task(runner.start())
+    await asyncio.wait_for(reached.wait(), 5)
+    loop = asyncio.get_running_loop()
+    task.cancel()
+    task.cancel()
+    began = loop.time()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 10)
+    try:
+        # One cut round of a quarter grace, never the 0.4 s + flush-grace uncut wait.
+        assert loop.time() - began < 1.0
+    finally:
+        release.set()
+        monkeypatch.undo()
         await eng.stop()
