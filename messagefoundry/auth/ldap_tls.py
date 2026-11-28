@@ -9,15 +9,16 @@ replaces the one method that builds the context. The context comes from
 :func:`messagefoundry.config.tls_policy.assert_ldap3_tls_suites`, whose docstring says what it holds.
 
 **What is copied from ldap3, and why.** The wrap step below is ldap3's own, for the arguments the
-engine passes: wrap the socket client-side, then, on a handshake with verification on, run ldap3's
-host name check. That check is ldap3's function, called, not copied. **Deliberate differences, at
-least these; keep each when re-deriving.** When that check refuses, this copy closes the TLS socket
-before it re-raises, where ldap3 leaves it open while the error's traceback is held. ldap3's
-``Connection.open`` re-raises a copy without the traceback, so on that path it was freed promptly
-anyway (BACKLOG #3017). The ClientHello names the host the connection dials, in the form
-:func:`_sni_name` gives, where ldap3 sends its ``sni`` attribute, normally none; this copy never
-reads ``sni``, and nothing in the engine sets it (BACKLOG #6879). The host name check still gets
-the host exactly as written, as ldap3's does.
+engine passes: wrap the socket client-side. **Deliberate differences, at least these; keep each
+when re-deriving.** ldap3 checks the host name itself after the handshake, and on Python 3.12 and
+later that check is its backport of the Python 3.4 matcher, which accepts a subject common name and
+a partial wildcard and refuses an IP address SAN. Here, with verification on, OpenSSL checks the
+name during the handshake instead, against :func:`_check_name` (BACKLOG #5623): the context has
+``check_hostname`` on and ``hostname_checks_common_name`` off. A handshake that fails that check is
+closed by ``ssl`` itself, so no TLS socket is left open behind the refusal (BACKLOG #3017). The
+ClientHello names the host the connection dials, in the form :func:`_sni_name` gives, where ldap3
+sends its ``sni`` attribute, normally none; this copy never reads ``sni``, and nothing in the
+engine sets it (BACKLOG #6879).
 The alternative was to patch ``ldap3.core.tls.create_default_context`` for the length of one call.
 That is a module global, and ``AuthService`` runs binds on worker threads, so two concurrent binds
 could each see the other's patch. ``tests/test_ldap_tls.py`` pins the source of ldap3's
@@ -29,6 +30,7 @@ never loads it.
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import socket
 import ssl
@@ -36,7 +38,6 @@ import threading
 from typing import Any
 
 import ldap3
-from ldap3.core.tls import check_hostname
 
 from messagefoundry.config.tls_policy import assert_ldap3_tls_suites
 from messagefoundry.netaddr import host_address
@@ -88,6 +89,36 @@ def _sni_name(host: str) -> str | None:
     return None
 
 
+def _check_name(host: str) -> str:
+    """The name a verifying bind to ``host`` has OpenSSL check the certificate against (BACKLOG
+    #5623). Raises ``ssl.SSLCertVerificationError`` before any ClientHello when there is none.
+
+    ``ssl`` sends this name as SNI too, so for a host name it must be the :func:`_sni_name` form.
+    That form folds the host (IDNA 2003 maps sharp s to ``ss``, a full-width dot becomes a dot, a
+    trailing dot goes), and checking a folded name would let a certificate for a different name
+    match. So a host name is checked only when its SNI form is the host as written, up to case;
+    any other host is refused, as ldap3's own check refused nearly all of them. An IP literal, in
+    an ASCII spelling :func:`_sni_name` reads as one, is checked as its canonical address, against
+    the certificate's IP address SANs, and ``ssl`` sends no SNI for it. ``*`` is refused outright,
+    so no host is ever a wildcard pattern."""
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address | None = host_address(host)
+    if address is None and host.isascii():
+        try:
+            address = ipaddress.IPv4Address(socket.inet_aton(host))
+        except (OSError, ValueError):
+            address = None
+    if address is not None:
+        return str(address)
+    name = _sni_name(host)
+    if name is None or name != host.lower() or "*" in name:
+        raise ssl.SSLCertVerificationError(
+            "the LDAPS host name has no exact form to check the domain controller's certificate "
+            "against; give [auth].ad_server as an ASCII host name with no trailing dot, or as an "
+            "IP address"
+        )
+    return name
+
+
 def _context_recovered() -> None:
     """Forget the logged refusals once a context builds, so a fault that returns is logged again."""
     if _REFUSALS_LOGGED:  # unlocked read: a stale answer costs one lock or one repeat line
@@ -100,8 +131,8 @@ class NarrowedTls(ldap3.Tls):  # type: ignore[misc]  # ldap3 ships no type infor
 
     The constructor builds the context factory from ``validate`` and ``ca_certs_data`` and runs it
     once, so a bad context fails here. It hands the same two values to ``ldap3.Tls``, so what ldap3
-    reads off this object stays true: ``validate`` decides its host name check. It takes no other
-    ldap3 argument, because the engine's context would not carry one. ``ciphers=`` in particular
+    reads off this object stays true: ``validate`` decides whether the name is checked. It takes no
+    other ldap3 argument, because the engine's context would not carry one. ``ciphers=`` in particular
     reached TLS 1.2 only.
 
     **Not reached: a followed referral, which is why the engine follows none.** ldap3 builds a plain
@@ -147,40 +178,22 @@ class NarrowedTls(ldap3.Tls):  # type: ignore[misc]  # ldap3 ships no type infor
         refusal's own text, the only place that names the setting, is logged here at WARNING, once
         per distinct text, or an operator would read a lapsed CRL as a directory outage. A
         ``ValueError`` is the refusals' own type; an ``OSError``, which ``ssl.SSLError`` is, covers a
-        file the account cannot read and an OpenSSL load fault."""
+        file the account cannot read and an OpenSSL load fault.
+
+        On a verifying context the host name is OpenSSL's check, during the handshake (BACKLOG
+        #5623): a mismatch raises ``ssl.SSLCertVerificationError``, which ldap3 turns into
+        ``LDAPSocketOpenError``, and so does a host :func:`_check_name` refuses, before any
+        ClientHello. Neither leaves a TLS socket for this method to close."""
         try:
             context = self._context_factory()
         except (ValueError, OSError) as exc:
             _warn_context_refusal(str(exc))
             raise
         _context_recovered()
-        sni = _sni_name(connection.server.host)
-        wrapped = context.wrap_socket(
+        host = connection.server.host
+        connection.socket = context.wrap_socket(
             connection.socket,
             server_side=False,
             do_handshake_on_connect=do_handshake,
-            server_hostname=sni,
+            server_hostname=_check_name(host) if context.check_hostname else _sni_name(host),
         )
-        if do_handshake and self.validate in (ssl.CERT_REQUIRED, ssl.CERT_OPTIONAL):
-            try:
-                # The host exactly as written, as ldap3 checks it, not the SNI name: the IDNA
-                # form folds distinct names (sharp s to ``ss``), and dropping a trailing dot
-                # would accept ``host.`` against a certificate for ``host``. The raw host is not
-                # a safe check name either: ldap3's match does not split labels at a full-width
-                # dot, so ``dc1``, U+3002, ``corp.example.test`` matches a ``*.example.test``
-                # wildcard that the dialled ``dc1.corp.example.test`` would not. Not built:
-                # refusing a non-ASCII ``ad_server`` at settings load.
-                check_hostname(wrapped, connection.server.host, self.valid_names)
-            except BaseException:
-                # ssl took the socket over, so ``connection.socket`` holds a detached one and
-                # ``wrapped`` is reachable only through the error's traceback: close it here
-                # (``_close_without_sending``). A close fault must not replace the refusal, so it
-                # is logged and dropped, as ssl does.
-                try:
-                    wrapped.close()
-                except OSError as failed:
-                    logger.debug(
-                        "LDAPS socket close after a host name refusal: %s", type(failed).__name__
-                    )
-                raise
-        connection.socket = wrapped

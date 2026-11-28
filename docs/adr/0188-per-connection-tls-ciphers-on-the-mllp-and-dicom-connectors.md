@@ -395,7 +395,16 @@ CA loading and verification mode are what ldap3 did, for the arguments the engin
 *(CHANGED 2026-11-25, BACKLOG #6879: this read "CA loading, verification mode and the absence of
 SNI are what ldap3 did". The ClientHello now names the host the connection dials, where
 `_sni_name` in `messagefoundry/auth/ldap_tls.py` gives a name.)* ldap3's post-handshake host name check still runs,
-and still only when verifying. Each connection gets a fresh context, as before. `tests/test_tls_cipher_assertion_sites.py` now
+and still only when verifying.
+
+> **Superseded in part by BACKLOG #5623.** On a verifying bind the host name is now OpenSSL's check,
+> during the handshake: the factory turns `check_hostname` on with `hostname_checks_common_name`
+> off, and `NarrowedTls.wrap_socket` passes `_check_name`'s form of the dialled host as
+> `server_hostname`. ldap3's own check, which on Python 3.12 and later is its backport of the 3.4
+> matcher, is no longer called. A host whose SNI form is not the host as written is refused before
+> the handshake. With verification off nothing changed.
+
+Each connection gets a fresh context, as before. `tests/test_tls_cipher_assertion_sites.py` now
 ties the context each connection wraps with to one the assertion ran on, by identity. The replica
 and its equivalence test are gone.
 
