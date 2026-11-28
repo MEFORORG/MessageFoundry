@@ -14,10 +14,7 @@ from pathlib import Path
 import pytest
 
 from messagefoundry.__main__ import main
-from messagefoundry.config.settings import _ENV_PREFIX, _REMOVED_KEYS, SecuritySettings
-
-#: The keys [security] defines, as the security CLI passes them to set_security.
-_SECURITY_KEYS = SecuritySettings.model_fields.keys()
+from messagefoundry.config.settings import _ENV_PREFIX, _REMOVED_KEYS
 
 
 def _show(path: Path, capsys: pytest.CaptureFixture[str]) -> dict:
@@ -105,7 +102,7 @@ def test_set_security_reports_a_reset_that_finds_nothing_as_unchanged(tmp_path: 
     seen: list[Path] = []
     toml = tmp_path / "mf.toml"
     result = security_edit.set_security(
-        toml, {"require_mfa": None}, validate=seen.append, known_keys=_SECURITY_KEYS
+        toml, {"require_mfa": None}, validate=seen.append, check_resets=lambda _k: None
     )
     # No file and no key changed: none is created, nothing is checked, and the result says the
     # file was not written rather than claim a rewrite.
@@ -122,7 +119,7 @@ def test_set_security_reports_a_reset_that_finds_nothing_as_unchanged(tmp_path: 
     # A file that is there goes through the validated replace like any set, and says so.
     toml.write_text("[security]\nrequire_mfa = false\n", encoding="utf-8")
     result = security_edit.set_security(
-        toml, {"require_mfa": False}, validate=seen.append, known_keys=_SECURITY_KEYS
+        toml, {"require_mfa": False}, validate=seen.append, check_resets=lambda _k: None
     )
     assert result == {
         "op": "unchanged",
@@ -141,7 +138,7 @@ def test_set_security_reports_a_reset_that_finds_nothing_as_unchanged(tmp_path: 
         toml,
         {"sign_out_after_idle_minutes": True},
         validate=lambda _c: None,
-        known_keys=_SECURITY_KEYS,
+        check_resets=lambda _k: None,
     )
     assert result["op"] == "set"
 
@@ -288,7 +285,7 @@ def test_null_reset_where_the_stat_is_refused_is_not_reported_absent(
             tmp_path / "mf.toml",
             {"require_mfa": None},
             validate=lambda _c: None,
-            known_keys=_SECURITY_KEYS,
+            check_resets=lambda _k: None,
         )
     # A folder whose stat is refused is refused in the gate's words, not called missing.
     monkeypatch.setattr(atomic_edit, "is_dir", refuse)
@@ -297,7 +294,7 @@ def test_null_reset_where_the_stat_is_refused_is_not_reported_absent(
             tmp_path / "mf.toml",
             {"require_mfa": None},
             validate=lambda _c: None,
-            known_keys=_SECURITY_KEYS,
+            check_resets=lambda _k: None,
         )
 
 
@@ -1227,7 +1224,7 @@ def test_a_reset_that_finds_nothing_on_a_directory_is_refused(
     toml.mkdir()
     with pytest.raises((security_edit.SecurityEditError, OSError)):
         security_edit.set_security(
-            toml, {"require_mfa": None}, validate=lambda _c: None, known_keys=_SECURITY_KEYS
+            toml, {"require_mfa": None}, validate=lambda _c: None, check_resets=lambda _k: None
         )
     assert toml.is_dir()
 
@@ -1241,7 +1238,7 @@ def test_a_security_table_holding_only_comments_is_kept(tmp_path: Path) -> None:
     toml.write_text("[security]\n# require_mfa = false  (kept for later)\n", encoding="utf-8")
     before = toml.read_bytes()
     result = security_edit.set_security(
-        toml, {"require_mfa": None}, validate=lambda _c: None, known_keys=_SECURITY_KEYS
+        toml, {"require_mfa": None}, validate=lambda _c: None, check_resets=lambda _k: None
     )
     assert result["op"] == "unchanged" and result["rewritten"] is True
     assert toml.read_bytes() == before
@@ -1251,7 +1248,7 @@ def _unchanged_set(toml: Path) -> None:
     from messagefoundry.config import security_edit
 
     result = security_edit.set_security(
-        toml, {"require_mfa": False}, validate=lambda _c: None, known_keys=_SECURITY_KEYS
+        toml, {"require_mfa": False}, validate=lambda _c: None, check_resets=lambda _k: None
     )
     assert result["op"] == "unchanged" and result["rewritten"] is True
 
@@ -1288,7 +1285,7 @@ def test_an_edit_that_changes_no_key_but_is_refused_keeps_the_mode_on_posix(
     os.chmod(toml, 0o644)
     with pytest.raises(security_edit.SecurityEditError):
         security_edit.set_security(
-            toml, {"require_mfa": False}, validate=refuse, known_keys=_SECURITY_KEYS
+            toml, {"require_mfa": False}, validate=refuse, check_resets=lambda _k: None
         )
     assert stat.S_IMODE(toml.stat().st_mode) == 0o644
 
@@ -1328,7 +1325,7 @@ def test_a_bare_security_header_is_dropped_by_a_full_reset(tmp_path: Path) -> No
     toml = tmp_path / "mf.toml"
     toml.write_text("[security]\n\n[api]\nport = 9000\n", encoding="utf-8")
     result = security_edit.set_security(
-        toml, {"require_mfa": None}, validate=lambda _c: None, known_keys=_SECURITY_KEYS
+        toml, {"require_mfa": None}, validate=lambda _c: None, check_resets=lambda _k: None
     )
     assert result["op"] == "unchanged"
     assert "[security]" not in toml.read_text(encoding="utf-8")
@@ -1337,49 +1334,71 @@ def test_a_bare_security_header_is_dropped_by_a_full_reset(tmp_path: Path) -> No
 # --- BACKLOG #5327: the editor itself refuses a null reset of an unknown key ------------------
 
 
-@pytest.mark.parametrize("existing", [False, True])
-def test_set_security_refuses_a_null_reset_of_an_unknown_key(
-    tmp_path: Path, existing: bool
+def _refuse_all(keys: list[str]) -> None:
+    from messagefoundry.config import security_edit
+
+    if keys:
+        raise security_edit.SecurityEditError(f"refused resets: {keys}")
+
+
+@pytest.mark.parametrize(
+    ("existing", "updates"),
+    [
+        (False, {"require_mfx": None}),
+        (True, {"require_mfx": None}),
+        # A value beside the reset skips the no-file path, so the check under the lock decides.
+        (False, {"require_mfa": False, "require_mfx": None}),
+        (True, {"require_mfa": True, "require_mfx": None}),
+    ],
+)
+def test_set_security_asks_check_resets_before_writing(
+    tmp_path: Path, existing: bool, updates: dict[str, object]
 ) -> None:
     """BACKLOG #5327, the editor half: before this, only the CLI refused a null reset of a key
     [security] does not define, so set_security itself returned "unchanged" and any other caller
-    would have reported success while the loosening stayed on disk."""
+    would have reported success while the loosening stayed on disk. The editor now asks its
+    caller about every reset the file does not carry, before it writes anything."""
     from messagefoundry.config import security_edit
 
     toml = tmp_path / "mf.toml"
     if existing:
         toml.write_text("[security]\nrequire_mfa = false\n", encoding="utf-8")
     before = toml.read_bytes() if existing else None
-    with pytest.raises(
-        security_edit.SecurityEditError, match="Not a \\[security\\] key: 'require_mfx'"
-    ):
+    with pytest.raises(security_edit.SecurityEditError, match=r"refused resets: \['require_mfx'\]"):
         security_edit.set_security(
-            toml, {"require_mfx": None}, validate=lambda _c: None, known_keys=_SECURITY_KEYS
+            toml, updates, validate=lambda _c: None, check_resets=_refuse_all
         )
     if existing:
         assert toml.read_bytes() == before
     else:
-        assert list(tmp_path.iterdir()) == []  # no file and no lock file
+        assert not toml.exists()
 
 
-def test_set_security_still_resets_an_unknown_key_the_file_carries(tmp_path: Path) -> None:
-    """Removing a key the load refuses is the repair for that file, so it is not refused."""
+def test_set_security_passes_only_resets_the_file_does_not_carry(tmp_path: Path) -> None:
+    """A key the file carries is never passed: removing it is the repair for a file the load
+    refuses, an unknown key among them."""
     from messagefoundry.config import security_edit
 
     toml = tmp_path / "mf.toml"
     toml.write_text("[security]\nrequire_mfx = false\n", encoding="utf-8")
+    seen: list[list[str]] = []
     result = security_edit.set_security(
-        toml, {"require_mfx": None}, validate=lambda _c: None, known_keys=_SECURITY_KEYS
+        toml,
+        {"require_mfx": None, "require_mfa": None, "local_access_only": True},
+        validate=lambda _c: None,
+        check_resets=seen.append,
     )
-    assert result["op"] == "set" and result["keys"] == ["require_mfx"]
+    assert seen == [["require_mfa"]]
+    assert result["keys"] == ["require_mfx", "local_access_only"]
 
 
 def test_cli_refuses_an_unknown_reset_the_file_lost_before_the_lock(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """BACKLOG #5327, the race: the CLI's own check reads the file before the edit lock. Where a
-    concurrent edit removed the misspelled key between that read and the lock, the reset used to
-    go through as "unchanged" with exit 0. The editor's check, under the lock, now refuses it."""
+    """BACKLOG #5327, the race: the CLI once judged a reset on its own read of the file, made
+    before the edit lock. Where a concurrent edit removed the misspelled key between that read and
+    the lock, the reset went through as "unchanged" with exit 0. The CLI's read is made stale here,
+    and the refusal still comes, from the check the editor makes under the lock."""
     from messagefoundry.config import security_edit
 
     toml = tmp_path / "mf.toml"
@@ -1397,6 +1416,7 @@ def test_cli_refuses_an_unknown_reset_the_file_lost_before_the_lock(
     monkeypatch.setattr(security_edit, "read_security", stale_first_read)
     rc = main(["security", "set", "--service-config", str(toml), "--data", '{"require_mfx": null}'])
     err = capsys.readouterr().err
+    assert calls and calls[0] == toml  # the stale read was the CLI's
     assert rc != 0
-    assert "require_mfx" in err
+    assert "require_mfx" in err and "did you mean 'require_mfa'" in err
     assert toml.read_bytes() == before

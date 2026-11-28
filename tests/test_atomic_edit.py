@@ -32,12 +32,8 @@ from messagefoundry.config import (
     security_edit,
 )
 from messagefoundry.config.code_sets import load_code_set
-from messagefoundry.config.settings import SecuritySettings
 from messagefoundry.config.wiring import WiringError, load_config
 from tests._win_acl import assert_owner_only, folder_granting, protected_entries
-
-#: The keys [security] defines, as the security CLI passes them to set_security.
-_SECURITY_KEYS = SecuritySettings.model_fields.keys()
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
 
@@ -97,7 +93,7 @@ def _security(tmp_path: Path) -> tuple[Path, Edit]:
     path = tmp_path / "messagefoundry.toml"
     path.write_text(SETTINGS_TOML, encoding="utf-8")
     return path, lambda v: security_edit.set_security(
-        path, {"require_mfa": False}, validate=v, known_keys=_SECURITY_KEYS
+        path, {"require_mfa": False}, validate=v, check_resets=lambda _k: None
     )
 
 
@@ -859,7 +855,7 @@ def test_a_refused_new_file_is_never_created(tmp_path: Path) -> None:
     path = tmp_path / "messagefoundry.toml"
     with pytest.raises(security_edit.SecurityEditError):
         security_edit.set_security(
-            path, {"require_mfa": True}, validate=_refuse, known_keys=_SECURITY_KEYS
+            path, {"require_mfa": True}, validate=_refuse, check_resets=lambda _k: None
         )
     assert not path.exists()
     assert _leftovers(tmp_path) == []
@@ -1079,7 +1075,7 @@ def test_a_mixed_ending_file_is_written_back_lf(tmp_path: Path) -> None:
     path = tmp_path / "messagefoundry.toml"
     path.write_bytes(b"# keep me\r\n[security]\nrequire_mfa = true\n")
     security_edit.set_security(
-        path, {"require_mfa": False}, validate=_noop, known_keys=_SECURITY_KEYS
+        path, {"require_mfa": False}, validate=_noop, check_resets=lambda _k: None
     )
     assert b"\r\n" not in path.read_bytes()
 
@@ -1089,7 +1085,7 @@ def test_an_edit_keeps_the_files_line_endings(tmp_path: Path, ending: bytes) -> 
     path = tmp_path / "messagefoundry.toml"
     path.write_bytes(SETTINGS_TOML.encode("utf-8").replace(b"\n", ending))
     security_edit.set_security(
-        path, {"require_mfa": False}, validate=_noop, known_keys=_SECURITY_KEYS
+        path, {"require_mfa": False}, validate=_noop, check_resets=lambda _k: None
     )
     data = path.read_bytes()
     assert b"require_mfa = false" in data
@@ -1131,7 +1127,7 @@ def test_a_stale_candidate_is_removed_and_a_fresh_one_kept(tmp_path: Path) -> No
     os.utime(other, (long_ago, long_ago))
     os.utime(sibling, (long_ago, long_ago))
     security_edit.set_security(
-        path, {"require_mfa": False}, validate=_noop, known_keys=_SECURITY_KEYS
+        path, {"require_mfa": False}, validate=_noop, check_resets=lambda _k: None
     )
     assert not stale.exists()
     assert fresh.is_dir(), "a young candidate may be a live edit"
@@ -1150,7 +1146,7 @@ def test_the_candidate_name_rule_matches_the_real_mkdtemp(tmp_path: Path) -> Non
         seen.append(candidate.parent.name)
 
     security_edit.set_security(
-        path, {"require_mfa": False}, validate=check, known_keys=_SECURITY_KEYS
+        path, {"require_mfa": False}, validate=check, check_resets=lambda _k: None
     )
     assert len(seen) == 1
     assert atomic_edit.is_candidate_dir_name(seen[0], of=path.name)
