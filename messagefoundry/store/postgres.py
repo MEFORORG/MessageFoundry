@@ -8566,11 +8566,15 @@ class PostgresStore(ServerCipherWalk):
         async with self._timed_acquire() as conn, conn.transaction():
             await self._release_message_attachments(conn, "message_id = $1", [message_id])
 
-    async def sweep_orphan_attachments(self) -> int:
+    async def sweep_orphan_attachments(self, *, older_than: float | None = None) -> int:
         """Reclaim orphaned attachment storage at startup so **no PHI chunk accumulates at rest** (#149,
         ADR 0105). Two disjoint classes: refcount-0 attachments (header + chunks deleted) and header-less
         incomplete-write chunk groups (a future incremental writer that crashed before finalizing the
-        header). Returns the number of attachments reclaimed. Idempotent: a second run finds nothing."""
+        header). Returns the number of attachments reclaimed. Idempotent: a second run finds nothing.
+        ``older_than`` limits the refcount-0 class to attachments created before it (see
+        :meth:`~messagefoundry.store.base.Store.sweep_orphan_attachments`)."""
+        aged = "" if older_than is None else " AND created_at<$1"
+        aged_args: tuple[float, ...] = () if older_than is None else (older_than,)
         async with self._timed_acquire() as conn:  # noqa: SIM117
             async with conn.transaction():
                 # Count header-less chunk groups BEFORE any delete (while refcount-0 headers still exist,
@@ -8582,12 +8586,14 @@ class PostgresStore(ServerCipherWalk):
                     )
                     or 0
                 )
-                # Reclaim refcount-0 attachments: chunks (gated on the header's refcount) then the header.
-                await conn.execute(
-                    "DELETE FROM attachment_chunk WHERE attachment_id IN"
-                    " (SELECT id FROM attachment WHERE refcount<=0)"
+                # Reclaim refcount-0 headers first; their chunks are then header-less and go below. One
+                # statement per class, so an incref landing between them finds no header and fails
+                # loud, rather than keeping a live header whose chunks are gone (BACKLOG #5615).
+                headers = _rowcount(
+                    await conn.execute(
+                        f"DELETE FROM attachment WHERE refcount<=0{aged}", *aged_args
+                    )
                 )
-                headers = _rowcount(await conn.execute("DELETE FROM attachment WHERE refcount<=0"))
                 # Reclaim any header-less orphan chunks (incomplete writes).
                 await conn.execute(
                     "DELETE FROM attachment_chunk WHERE attachment_id NOT IN (SELECT id FROM attachment)"
@@ -8671,17 +8677,34 @@ class PostgresStore(ServerCipherWalk):
         NOT re-pending it risks a row stranded ``inflight`` under a one-shot lease with no owner left to
         resolve it, which the count-and-log invariant forbids. This errs the way the invariant allows.
         The shipping SQL Server on-promotion ``reset_stale_inflight`` makes the same trade, less
-        precisely — it is owner-blind where this is owner-scoped. Returns the number of rows re-pended."""
+        precisely — it is owner-blind where this is owner-scoped. Returns the number of rows re-pended.
+
+        **Fenced on the held epoch, fail-closed, like a claim (BACKLOG #5759).** The caller's gate is
+        an in-memory leader check, so a node that stalled between it and this write could re-pend a
+        successor's live rows. With an epoch armed the write carries ``_EPOCH_GUARD_CLAIM`` and
+        matches nothing once a successor's acquire has bumped ``leader_lease.leader_epoch``; a
+        declined write returns 0. The successor runs this recovery on its own promotion, and the
+        lease-gated ``reclaim_expired_leases`` sweep re-pends what is left, so a decline costs
+        latency. The guard is read in this statement's snapshot, so a write already executing when
+        the acquire commits is not fenced. This guard's departure from the letter of ADR 0157 C1
+        awaits an owner ruling."""
         now = time.time() if now is None else now
+        args: list[object] = [
+            OutboxStatus.PENDING.value,
+            now,
+            OutboxStatus.INFLIGHT.value,
+            self._owner,
+        ]
+        epoch_guard = ""
+        if self._leader_epoch is not None:
+            epoch_guard = _EPOCH_GUARD_CLAIM.format(k=5, h=6)
+            args.extend([self._lease_key, self._leader_epoch])
         async with self._timed_acquire() as conn, conn.transaction():
             result = await conn.execute(
                 "UPDATE queue SET status=$1, owner=NULL, lease_expires_at=NULL,"
                 " next_attempt_at=$2, updated_at=$2"
-                " WHERE status=$3 AND owner IS DISTINCT FROM $4",
-                OutboxStatus.PENDING.value,
-                now,
-                OutboxStatus.INFLIGHT.value,
-                self._owner,
+                f" WHERE status=$3 AND owner IS DISTINCT FROM $4{epoch_guard}",
+                *args,
             )
         return _rowcount(result)
 
