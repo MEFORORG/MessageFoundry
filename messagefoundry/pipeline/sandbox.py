@@ -119,7 +119,7 @@ from messagefoundry.config.db_lookup import DbLookupError, db_lookup
 from messagefoundry.config.db_lookup import is_available as db_lookup_available
 from messagefoundry.config.fhir_lookup import FhirLookupError, fhir_lookup
 from messagefoundry.config.fhir_lookup import is_available as fhir_lookup_available
-from messagefoundry.config.run_context import RunContext
+from messagefoundry.config.run_context import RunContext, RunPhase
 from messagefoundry.config.settings import EgressSettings, SandboxSettings
 from messagefoundry.config.snapshot import ConfigSnapshot
 from messagefoundry.controlchars import scrub_control_chars
@@ -152,7 +152,7 @@ log = logging.getLogger(__name__)
 #: The phases a dispatch names (BACKLOG #5780 item C). ``"accepts"`` is a dispatch phase only: the
 #: worker runs a predicate under the run-context phase ``"router"``. Typed so strict mypy refuses a
 #: misspelt phase at a call site; the worker and the codec still refuse an unknown one at run time.
-SandboxPhase = Literal["router", "transform", "accepts"]
+SandboxPhase = Literal[RunPhase, "accepts"]
 
 #: The worker module. :func:`messagefoundry.childenv.python_child_argv` builds the command line
 #: that runs it, and says how the child imports the same ``messagefoundry`` build as the engine

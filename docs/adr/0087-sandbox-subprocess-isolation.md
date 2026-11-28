@@ -80,11 +80,12 @@ in-process, byte-identically and with zero overhead.
 - **Engine-side validation stays engine-side.** The worker describes only the *shape* of the
   Router/Handler result; the fail-closed unknown-handler / unknown-outbound validation in
   `route_only`/`transform_one` runs in the **parent**, so a compromised worker cannot smuggle an
-  unknown destination past the graph. (Amended 2026-11-28, BACKLOG #5780: the worker also refuses
-  a Router return holding a non-`str` name with `route_only`'s own rule, so the error text matches
-  `mode=off`; the parent's check is unchanged and stays the control.) That claim is only load-bearing because the codec builds
+  unknown destination past the graph. That claim is only load-bearing because the codec builds
   nothing but plain data *before* that validation runs — under the original pickle pipe the name
   validation ran long after `pickle.loads` had already executed whatever the child sent.
+  *Amended 2026-11-28 (BACKLOG #5780):* the worker also applies `route_only`'s name rule to a Router
+  return holding a non-`str` name, so the refusal's text inside the parent's `SandboxError` is the
+  `mode=off` text. The parent's own check is unchanged and stays the control.
 - **`db_lookup`/`fhir_lookup` in the sandbox = FORBIDDEN, fail-closed (this PR).** They bridge back
   onto the engine event loop via `run_coroutine_threadsafe`, which a subprocess boundary breaks. A
   sandboxed Handler that calls one gets a clear refusal, a `DbLookupError` or `FhirLookupError`; one

@@ -453,9 +453,12 @@ def _run_one(
     from messagefoundry.config.db_lookup import DbLookupError
     from messagefoundry.config.fhir_lookup import FhirLookupError
     from messagefoundry.config.run_context import run_contexts
-    from messagefoundry.config.wiring import accepts_verdict, handler_result_items
+    from messagefoundry.config.wiring import (
+        accepts_verdict,
+        check_router_names,
+        handler_result_items,
+    )
     from messagefoundry.pipeline._sandbox_codec import SandboxError
-    from messagefoundry.pipeline.dryrun import check_router_names
 
     phase = req.phase
     name = req.name
@@ -538,10 +541,12 @@ def _run_one(
                 # than an escape from the codec's list() in `_respond` that ends the worker (vault
                 # BACKLOG #3134). A non-iterable raises here as ``list()`` raises it at mode=off.
                 # A return holding a non-``str`` name, which the codec cannot describe, is refused by
-                # route_only's own rule, so the error text does not depend on ``[sandbox].mode``
-                # (BACKLOG #5780 item B). ``type()`` is read, never ``__class__``, so no user code
-                # runs in that scan. An all-``str`` return goes back as it is, for the parent's
-                # route_only to refuse an unknown name unwrapped, as it always has.
+                # route_only's own rule, check_router_names, so the refusal's text is mode=off's,
+                # inside the SandboxError the parent raises (BACKLOG #5780 item B). ``type()`` is
+                # read, never ``__class__``, so no user code runs in that scan. An all-``str`` return
+                # goes back as it is, for the parent's route_only to refuse an unknown name
+                # unwrapped, as it always has. A set's order follows the hash seed, so which unknown
+                # name is named first can differ between the processes.
                 result = list(result)
                 if any(not issubclass(type(h), str) for h in result):
                     check_router_names(registry.handlers, name, result)

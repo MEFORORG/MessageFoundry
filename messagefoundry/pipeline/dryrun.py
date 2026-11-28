@@ -40,6 +40,7 @@ from messagefoundry.config.wiring import (
     SetState,
     StateValue,
     accepts_verdict,
+    check_router_names,
     handler_item_fault,
     handler_result_items,
 )
@@ -173,15 +174,6 @@ def _handler_names(result: list[str] | str | None) -> list[str]:
     if result is None:
         return []
     return [result] if isinstance(result, str) else list(result)
-
-
-def check_router_names(handlers: Mapping[str, object], router: str, names: list[str]) -> None:
-    """Refuse the first name in ``names`` that is not a handler, in order. route_only applies it
-    engine-side, and the sandbox child applies it to a return holding a non-``str`` name, so the
-    error text does not depend on ``[sandbox].mode`` (BACKLOG #5780 item B)."""
-    for hname in names:
-        if hname not in handlers:
-            raise ValueError(f"router {router!r} returned unknown handler {hname!r}")
 
 
 def _partition(
@@ -495,7 +487,8 @@ def route_only(
     ``mode=subprocess`` the call is marshalled to the persistent worker (``run_context`` is marshalled
     with it) and a forbidden op / resource-cap / crash raises :class:`SandboxError` — the fail-closed
     handler-name validation below still runs **engine-side** on the returned result. The child also
-    applies :func:`check_router_names` to a return holding a non-``str`` name, for the error text
+    applies :func:`~messagefoundry.config.wiring.check_router_names` to a return holding a
+    non-``str`` name, for the error text
     only (BACKLOG #5780); the engine-side check stays the control.
     """
     route = registry.routers[ic.router]

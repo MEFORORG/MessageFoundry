@@ -1831,6 +1831,7 @@ def _router_shape_graph(tmp_path: Path) -> Registry:
         'inbound("IB_R_UNKNOWN_FIRST", MLLP(port=19463), router="r_unknown_first")\n'
         'inbound("IB_R_ACC", MLLP(port=19464), router="r_acc")\n'
         'inbound("IB_R_UNKNOWN_ONLY", MLLP(port=19466), router="r_unknown_only")\n'
+        'inbound("IB_R_SPOOF", MLLP(port=19467), router="r_spoof")\n'
         'outbound("OB_R", MLLP(host="127.0.0.1", port=19465))\n'
         '@router("r_int")\n'
         "def r_int(msg):\n"
@@ -1842,6 +1843,13 @@ def _router_shape_graph(tmp_path: Path) -> Registry:
         '@router("r_unknown_first")\n'
         "def r_unknown_first(msg):\n"
         '    return ["nope", 7]\n'
+        "class _LooksLikeStr:\n"
+        "    @property\n"
+        "    def __class__(self):\n"
+        "        return str\n"
+        '@router("r_spoof")\n'
+        "def r_spoof(msg):\n"
+        '    return ["h", _LooksLikeStr()]\n'
         '@router("r_unknown_only")\n'
         "def r_unknown_only(msg):\n"
         '    return ["nope"]\n'
@@ -1864,11 +1872,13 @@ def _router_shape_graph(tmp_path: Path) -> Registry:
     return load_config(tmp_path)
 
 
-@pytest.mark.parametrize("inbound", ["IB_R_INT", "IB_R_NONSTR", "IB_R_UNKNOWN_FIRST"])
+@pytest.mark.parametrize("inbound", ["IB_R_INT", "IB_R_NONSTR", "IB_R_UNKNOWN_FIRST", "IB_R_SPOOF"])
 def test_a_routers_refused_return_reads_the_same_in_the_child(tmp_path: Path, inbound: str) -> None:
     """BACKLOG #5780 item B: a Router returning a non-iterable, or a name that is not a str, is
     refused at ``mode=subprocess`` with the text ``route_only`` gives it at ``mode=off``, rather than
-    the codec's own "unmarshallable result" text. The first unknown name is the one named, in order."""
+    the codec's own "unmarshallable result" text. The first unknown name is the one named, in order.
+    ``r_spoof`` holds an object whose ``__class__`` claims ``str``: the child reads ``type()``, so it
+    is still refused in mode=off's words, named by its type, not its ``repr()``."""
     registry = _router_shape_graph(tmp_path)
     ic = registry.inbound[inbound]
     rc = RunContext(code_sets=registry.code_sets)
