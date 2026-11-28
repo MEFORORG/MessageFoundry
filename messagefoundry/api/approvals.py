@@ -538,10 +538,8 @@ _STRANDED_RECOVERY = (
     "GET /approvals/executing on the engine API lists it with its claim owner and an interrupt "
     "verdict. A restart of the engine that claimed it moves it to interrupted, with no "
     "attestation, when that engine comes back under the same claim owner. Otherwise interrupt it "
-    "through the engine API's interrupt route. The route refuses a release only while the process "
-    "that serves the interrupt is running it; another engine shard, or another node, may still be "
-    "running it, so call the route on the engine that claimed it. A cluster node's claim (node:<id>) is allowed once that node's heartbeat has "
-    "lapsed, as an unpinned node's old id has after it restarts. Any other owner, an engine shard "
+    "through the engine API's interrupt route. A cluster node's claim (node:<id>) is allowed once "
+    "that node's heartbeat has lapsed, as an unpinned node's old id has after it restarts. Any other owner, an engine shard "
     "or a plain engine among them, needs attest_owner_stopped, which you give only once you have "
     "checked that no engine process under that owner's name is running"
 )
@@ -622,8 +620,7 @@ class OperationInterrupted(Exception):
             )
         if self.record_cut or self.released:
             detail += (
-                f" If the approval still reads executing, it is stranded: {_STRANDED_RECOVERY}. "
-                "Then resolve it with what the audit log shows."
+                f" If the approval still reads executing, it is stranded: {_STRANDED_RECOVERY}."
             )
         return detail
 

@@ -234,13 +234,8 @@ async def test_a_record_write_cut_off_after_the_executor_finished_says_the_relea
         "A restart of the engine that claimed it moves it to interrupted, with no attestation, "
         "when that engine comes back under the same claim owner" in detail
     )
-    # Not the interrupt route by path: the text names when the route allows it, and that its
-    # refusal covers only the process that serves it (review round-ca2a83dd98 finding 2).
+    # Not the interrupt route by path: the text names when the route allows it.
     assert "/approvals/{id}/interrupt" not in detail
-    assert (
-        "The route refuses a release only while the process that serves the interrupt is running "
-        "it; another engine shard, or another node, may still be running it" in detail
-    )
     assert "needs attest_owner_stopped" in detail
     assert "resolve it if it reads interrupted" not in detail
 
@@ -522,7 +517,6 @@ async def test_a_cut_interrupted_record_tells_the_operator_how_to_recover_a_stra
     )
     assert "needs attest_owner_stopped" in detail
     assert "claim owner still runs" not in detail
-    assert "Then resolve it with what the audit log shows." in detail
 
 
 async def test_a_cut_claim_names_the_recovery_step_for_a_stranded_row(
