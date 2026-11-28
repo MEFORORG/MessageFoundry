@@ -733,21 +733,23 @@ class _RenameUndo:
         # names the old table after all, and one that cannot be read counts as left.
         unrestored = set(exc.unrestored)
         still_new = [f for f in impact.rewritten_files(self._prepared) if f in unrestored]
+        head = (
+            f"cannot rename code set {old!r} to {new!r}: {self._failed_write(exc)} "
+            f"({_cause_name(exc)})"
+        )
         if still_new:
             # A reference that may be left naming the new table would lose it to a move back, so
             # the code set stays. The error is named by its type only.
             left, others = _reference_split(self._config_dir, self._prepared, still_new)
             return WiringError(
-                f"cannot rename code set {old!r} to {new!r}: a reference write failed "
-                f"({_cause_name(exc)}), and these could not be restored and may still name "
+                f"{head}, and these could not be restored and may still name "
                 f"{new!r}: {left}. The code set stays as {_pair(self._dest, self._had_sidecar)}; "
                 f"these name {old!r}: {others}. Rewrite the references to one name by hand, and "
                 f"move the code set to match: to keep {old!r}, put it back as "
                 f"{_pair(self._src, self._had_sidecar)}"
             ), ""
         return None, (
-            f"cannot rename code set {old!r} to {new!r}: a reference write failed "
-            f"({_cause_name(exc)}); the files it reported unrestored still read as before "
+            f"{head}; the files it reported unrestored still read as before "
             f"the rename and name {old!r}: "
             f"{_reference_split(self._config_dir, self._prepared, exc.unrestored)[0]}"
         )
@@ -795,10 +797,13 @@ class _RenameUndo:
                 )
                 return
         if rewritten_left:
+            # A file another editor changed since the plan counts as left too, and it names
+            # whatever that edit wrote, so the log says it may name the new table, never that it
+            # does (BACKLOG #5776).
             left, others = _reference_split(self._config_dir, self._prepared, rewritten_left)
             _log.error(
-                "code set rename %s: %s left naming %r, so the code set stays as %s; these still "
-                "name %r: %s",
+                "code set rename %s: %s no longer read as before the rename and may name %r, so "
+                "the code set stays as %s; these still name %r: %s",
                 _stopped(cut),
                 left,
                 self._new,
@@ -830,6 +835,13 @@ class _RenameUndo:
                 self._new,
                 _pair(self._src, self._had_sidecar),
             )
+
+    def _failed_write(self, exc: RenameWriteError) -> str:
+        """Which reference write failed, config-relative, so the message names no host path
+        (BACKLOG #5776)."""
+        if exc.failed is None:
+            return "a reference write failed"
+        return f"writing the reference {_config_rel(self._config_dir, exc.failed)} failed"
 
     def _relative(self, text: str) -> str:
         """``text`` with each referencing file's path, as the write names it, made

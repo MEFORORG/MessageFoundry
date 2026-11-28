@@ -821,3 +821,152 @@ def test_the_codeset_rename_row_spells_its_steps_in_words() -> None:
         if line.startswith("| `messagefoundry codeset rename")
     )
     assert not any(ord(ch) > 0x7F for ch in row), row
+
+
+# --- BACKLOG #5776 steps 4 and 7: what a failed write reports, and the interrupt between files ---
+
+
+def _prepared_split(tmp_path: Path) -> tuple[Path, impact.PreparedRename, dict[str, bytes]]:
+    config_dir = _config(tmp_path, SPLIT)
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_X", "OB_Y")
+    before = {name: (config_dir / name).read_bytes() for name in SPLIT}
+    return config_dir, impact.prepare_rename(plan), before
+
+
+def _failing_writes(
+    monkeypatch: pytest.MonkeyPatch, fail: dict[int, str], *, land_then_raise: int | None = None
+) -> list[str]:
+    """Replace the atomic write so call ``n`` in ``fail`` raises before it changes anything, and
+    call ``land_then_raise`` raises only after its rename landed. Returns each call's file name.
+    A ``fail`` value of ``"blind"`` also makes that file unreadable afterwards."""
+    real_replace = atomic_edit.replace_validated
+    real_read = Path.read_bytes
+    writes: list[str] = []
+    blind: set[str] = set()
+
+    def replace(path: Path, data: bytes, *args: Any, **kwargs: Any) -> None:
+        writes.append(path.name)
+        how = fail.get(len(writes))
+        if how is not None:
+            if how == "blind":
+                blind.add(path.name)
+            raise PermissionError("held open")
+        real_replace(path, data, *args, **kwargs)
+        if len(writes) == land_then_raise:
+            raise OSError("directory sync failed after the rename")
+
+    def read(self: Path) -> bytes:
+        if self.name in blind:
+            raise PermissionError("cannot read")
+        return real_read(self)
+
+    monkeypatch.setattr(atomic_edit, "replace_validated", replace)
+    monkeypatch.setattr(Path, "read_bytes", read)
+    return writes
+
+
+def test_a_restore_that_raises_after_its_rename_landed_is_not_reported_unrestored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7: the second write fails, and the restore of the first raises only after its rename
+    put the old bytes back, as a failed directory sync would. The file is read again, so it is not
+    reported as still holding the new name."""
+    config_dir, prepared, before = _prepared_split(tmp_path)
+    writes = _failing_writes(monkeypatch, {2: "fail"}, land_then_raise=3)
+    with pytest.raises(impact.RenameWriteError) as caught:
+        impact.write_rename(prepared)
+    monkeypatch.undo()
+    assert len(writes) == 3, "control: the restore of the first file ran and raised"
+    assert {name: (config_dir / name).read_bytes() for name in SPLIT} == before
+    assert caught.value.unrestored == []
+    assert "still hold the new name" not in str(caught.value)
+
+
+def test_an_unrestored_file_that_cannot_be_read_back_is_not_said_to_hold_the_new_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 7: a file whose restore failed and that cannot then be read is still reported
+    unrestored, failing closed, but the message does not claim it holds the new name."""
+    config_dir, prepared, _before = _prepared_split(tmp_path)
+    _failing_writes(monkeypatch, {2: "fail", 3: "blind"})
+    with pytest.raises(impact.RenameWriteError) as caught:
+        impact.write_rename(prepared)
+    monkeypatch.undo()
+    first = prepared.files[0][0]
+    assert caught.value.unrestored == [first]
+    message = str(caught.value)
+    assert "still hold the new name" not in message
+    assert message.endswith(f"; these could not be read back as either version: {first}")
+    assert (config_dir / Path(first).name).read_bytes() == prepared.files[0][2], "control"
+
+
+def test_an_unrestored_file_holding_the_new_bytes_is_said_to_hold_the_new_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _config_dir, prepared, _before = _prepared_split(tmp_path)
+    _failing_writes(monkeypatch, {2: "fail", 3: "fail"})
+    with pytest.raises(impact.RenameWriteError) as caught:
+        impact.write_rename(prepared)
+    monkeypatch.undo()
+    first = prepared.files[0][0]
+    assert caught.value.unrestored == [first]
+    assert str(caught.value).endswith(f"; these still hold the new name: {first}")
+
+
+def test_a_failed_write_names_the_file_whose_write_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 4: the error carries which file's write failed, so a caller that rebuilds the message
+    can name it without the write's own text."""
+    _config_dir, prepared, _before = _prepared_split(tmp_path)
+    writes = _failing_writes(monkeypatch, {2: "fail"})
+    with pytest.raises(impact.RenameWriteError) as caught:
+        impact.write_rename(prepared)
+    monkeypatch.undo()
+    assert caught.value.failed == prepared.files[1][0]
+    assert Path(prepared.files[1][0]).name == writes[1]
+
+
+def test_a_write_error_with_nothing_written_names_no_failed_file(tmp_path: Path) -> None:
+    config_dir, prepared, _before = _prepared_split(tmp_path)
+    _drift(config_dir / "b.py")
+    with pytest.raises(impact.RenameWriteError, match="Nothing was written") as caught:
+        impact.write_rename(prepared)
+    assert caught.value.failed is None
+
+
+class _InterruptAfterFirstWrite(tuple[tuple[str, bytes, bytes], ...]):
+    """A prepared file list whose iteration is cut by Ctrl-C at the write loop's next turn, once
+    the first file on disk holds its new bytes: the window after a write returned and before the
+    next one starts."""
+
+    def __iter__(self) -> Iterator[tuple[str, bytes, bytes]]:
+        first = self[0]
+        for item in super().__iter__():
+            if item is not first and Path(first[0]).read_bytes() == first[2]:
+                raise KeyboardInterrupt
+            yield item
+
+
+def test_an_interrupt_after_a_write_returned_and_before_the_next_restores_it(
+    tmp_path: Path,
+) -> None:
+    """Ctrl-C landing between two files, outside any write, used to propagate with the first file
+    left rewritten; it is restored before the interrupt propagates."""
+    config_dir, prepared, before = _prepared_split(tmp_path)
+    assert len(prepared.files) == 2
+    cut = impact.PreparedRename(
+        plan=prepared.plan,
+        files=_InterruptAfterFirstWrite(prepared.files),
+        applied=prepared.applied,
+    )
+    with pytest.raises(KeyboardInterrupt):
+        impact.write_rename(cut)
+    assert {name: (config_dir / name).read_bytes() for name in SPLIT} == before
+
+
+def test_a_rename_write_error_keeps_its_failed_file_through_pickling() -> None:
+    import pickle
+
+    back = pickle.loads(pickle.dumps(impact.RenameWriteError("writing a.py failed", [], "a.py")))
+    assert (str(back), back.unrestored, back.failed) == ("writing a.py failed", [], "a.py")

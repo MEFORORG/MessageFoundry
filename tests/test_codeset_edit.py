@@ -1239,7 +1239,10 @@ def test_rename_cut_off_by_an_error_logs_it_as_one_not_as_an_interrupt(
     ):
         codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
     assert sorted(os.listdir(cs_dir)) == ["meals.csv", "meals.policy.toml"]
-    assert "code set rename failed (RuntimeError): mod_a.py left naming 'meals'" in caplog.text
+    assert (
+        "code set rename failed (RuntimeError): mod_a.py no longer read as before the rename and "
+        "may name 'meals'"
+    ) in caplog.text
     assert "interrupted" not in caplog.text
     assert str(tmp_path) not in caplog.text
 
@@ -1963,3 +1966,90 @@ def test_cli_list_empty(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     rc, out = _run(["codeset", "list", "--config", str(tmp_path), "--json"], capsys)
     assert rc == 0
     assert json.loads(out) == []
+
+
+# --- BACKLOG #5776 step 4, and PR 3135's "another editor's change counts as rewritten" ----------
+
+
+def test_rename_with_an_unrestored_reference_names_the_write_that_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 4: the rebuilt refusal said only "a reference write failed". Through the real write,
+    the second reference's write fails and the first one's restore fails too: the refusal names
+    the reference whose write failed, config-relative."""
+    from messagefoundry.config import atomic_edit
+
+    cs_dir = _with_referrers(tmp_path)
+    real_replace = atomic_edit.replace_validated
+    writes: list[str] = []
+
+    def second_write_and_first_restore_fail(
+        path: Path, data: bytes, *args: object, **kw: object
+    ) -> None:
+        writes.append(path.name)
+        if len(writes) in (2, 3):
+            raise PermissionError(13, "denied")
+        real_replace(path, data, *args, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(atomic_edit, "replace_validated", second_write_and_first_restore_fail)
+    with pytest.raises(WiringError) as err:
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    monkeypatch.undo()
+    first, second = writes[0], writes[1]
+    assert writes[2] == first, "control: the third write is the first file's restore"
+    message = str(err.value)
+    assert f"writing the reference {second} failed (PermissionError)" in message
+    assert f"may still name 'meals': {first}." in message
+    assert sorted(os.listdir(cs_dir)) == ["meals.csv", "meals.policy.toml"]
+    assert str(tmp_path) not in message
+
+
+def test_rename_moved_back_after_an_unrestored_report_names_the_write_that_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 4, the move-back branch: a reported-unrestored file that reads as the plan read it
+    moves the pair back, and the error names which reference's write failed."""
+    from messagefoundry.config import impact
+
+    cs_dir = _with_referrers(tmp_path)
+
+    def fail(prepared: impact.PreparedRename) -> list[object]:
+        (a,) = [f for f, _raw, _new in prepared.files if f.endswith("mod_a.py")]
+        (b,) = [f for f, _raw, _new in prepared.files if f.endswith("mod_b.py")]
+        raise impact.RenameWriteError(f"writing {b} failed", [a], b)
+
+    monkeypatch.setattr(impact, "write_rename", fail)
+    with pytest.raises(WiringError) as err:
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    message = str(err.value)
+    assert "writing the reference mod_b.py failed (RenameWriteError)" in message
+    assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml"]
+    assert str(tmp_path) not in message
+
+
+def test_rename_interrupted_after_another_editor_changed_a_reference_does_not_say_it_was_rewritten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Another editor changes ``mod_a.py`` after the plan, then Ctrl-C lands before any reference
+    is written. The one left-rewritten rule keeps the table under the new name, but the log said
+    ``mod_a.py`` was "left naming 'meals'", which nothing wrote: it says the file may name it."""
+    from messagefoundry.config import impact
+
+    cs_dir = _with_referrers(tmp_path)
+    mod_a = tmp_path / "mod_a.py"
+
+    def edited_then_interrupted(_files: object) -> Iterator[None]:
+        mod_a.write_text(mod_a.read_text(encoding="utf-8") + "# another editor\n", "utf-8")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(impact, "_rename_locks", edited_then_interrupted)
+    with (
+        caplog.at_level("ERROR", logger="messagefoundry.config.codeset_edit"),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    assert 'code_set("diets")' in mod_a.read_text(encoding="utf-8"), "control: nothing rewrote it"
+    assert sorted(os.listdir(cs_dir)) == ["meals.csv", "meals.policy.toml"]
+    assert "left naming" not in caplog.text
+    assert "mod_a.py no longer read as before the rename and may name 'meals'" in caplog.text
+    assert str(tmp_path) not in caplog.text

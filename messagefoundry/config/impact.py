@@ -456,15 +456,19 @@ class PreparedRename:
 
 
 class RenameWriteError(WiringError):
-    """A write failed partway; ``unrestored`` names the files left holding the new name."""
+    """A rename write that did not finish. ``unrestored`` names the files that read back as other
+    than the bytes the plan read once the write had restored what it could, or could not be read
+    back; ``failed`` names the file whose write failed, or is ``None`` when the write stopped before
+    writing any file (BACKLOG #5776)."""
 
-    def __init__(self, message: str, unrestored: list[str]) -> None:
+    def __init__(self, message: str, unrestored: list[str], failed: str | None = None) -> None:
         super().__init__(message)
         self.unrestored = unrestored
+        self.failed = failed
 
-    def __reduce__(self) -> tuple[type[RenameWriteError], tuple[str, list[str]]]:
+    def __reduce__(self) -> tuple[type[RenameWriteError], tuple[str, list[str], str | None]]:
         # Exception pickles as cls(*args), and args holds only the message.
-        return (type(self), (str(self), self.unrestored))
+        return (type(self), (str(self), self.unrestored, self.failed))
 
 
 def prepare_rename(plan: RenamePlan) -> PreparedRename:
@@ -550,7 +554,9 @@ def write_rename(prepared: PreparedRename) -> list[LiteralEdit]:
     like the lock: call it off the event loop.
 
     A write that fails restores every file already written, and the failing one if it changed, from
-    the bytes read, then raises :class:`RenameWriteError` naming any file it could not restore."""
+    the bytes read, then raises :class:`RenameWriteError` naming the file whose write failed and
+    any file that does not read back as restored. An interrupt inside a write or between two files
+    restores the same way before it propagates."""
     plan = prepared.plan
     with _rename_locks(file for file, _raw, _new in prepared.files):
         changed = rewritten_files(prepared)
@@ -561,30 +567,44 @@ def write_rename(prepared: PreparedRename) -> list[LiteralEdit]:
                 "Nothing was written; plan the rename again",
                 [],
             )
+        # Each file is listed before its write, so an interrupt landing after a write returned,
+        # such as at the loop's next turn, restores it too; _restore leaves alone a file that still
+        # holds the bytes read (BACKLOG #5776).
         written: list[tuple[str, bytes]] = []
-        for file, raw, new_bytes in prepared.files:
-            try:
+        try:
+            for file, raw, new_bytes in prepared.files:
+                written.append((file, raw))
                 _replace(file, new_bytes)
-            except (OSError, WiringError) as exc:
-                unrestored = _restore([*written, (file, raw)])
-                left = (
-                    f"; these still hold the new name: {', '.join(unrestored)}"
-                    if unrestored
-                    else ""
-                )
-                raise RenameWriteError(
-                    f"cannot apply the rename of {plan.target_kind} {plan.old!r}: writing {file} "
-                    f"failed ({type(exc).__name__}), so the files already written were "
-                    f"restored{left}",
-                    unrestored,
-                ) from exc
-            except BaseException:
-                # An interrupt between two files (Ctrl-C, SystemExit) must not leave the rename
-                # half applied: the files already written go back before it propagates.
-                _restore([*written, (file, raw)])
-                raise
-            written.append((file, raw))
+        except (OSError, WiringError) as exc:
+            unrestored = _restore(written)
+            raise RenameWriteError(
+                f"cannot apply the rename of {plan.target_kind} {plan.old!r}: writing {file} "
+                f"failed ({type(exc).__name__}), so the files already written were "
+                f"restored{_unrestored_text(prepared, unrestored)}",
+                unrestored,
+                file,
+            ) from exc
+        except BaseException:
+            # An interrupt (Ctrl-C, SystemExit) inside a write or between two files must not leave
+            # the rename half applied: the files written go back before it propagates.
+            _restore(written)
+            raise
     return list(prepared.applied)
+
+
+def _unrestored_text(prepared: PreparedRename, unrestored: list[str]) -> str:
+    """What a failed write's message says of the files it could not restore, each by what it was
+    read back as: the new bytes, or not read as either (BACKLOG #5776)."""
+    if not unrestored:
+        return ""
+    new_of = {file: new for file, _raw, new in prepared.files}
+    held_new: list[str] = []
+    other: list[str] = []
+    for file in unrestored:
+        (held_new if _still_reads(file, new_of[file]) else other).append(file)
+    return (f"; these still hold the new name: {', '.join(held_new)}" if held_new else "") + (
+        f"; these could not be read back as either version: {', '.join(other)}" if other else ""
+    )
 
 
 def rewritten_files(prepared: PreparedRename) -> list[str]:
@@ -645,18 +665,24 @@ def _accept_candidate(_candidate: Path) -> None:
 
 
 def _restore(files: list[tuple[str, bytes]]) -> list[str]:
-    """Write each file's original bytes back where they changed, returning the files that could
-    not be. A file whose write failed before it changed anything is left alone."""
+    """Write each file's original bytes back where they changed, returning the files that do not
+    read back as them. A file whose write failed before it changed anything is left alone. A
+    restore that raises is read again rather than taken at its word, since a replace can fail after
+    its rename landed, as in the directory sync or the permission rewrite (BACKLOG #5776)."""
     failed: list[str] = []
     for file, raw in files:
-        try:
-            if Path(file).read_bytes() == raw:
-                continue
-        except OSError as exc:
-            _log.debug("rename could not re-read %s: %s", file, type(exc).__name__)
+        if _still_reads(file, raw):
+            continue
         try:
             _replace(file, raw)
         except (OSError, WiringError) as exc:
+            if _still_reads(file, raw):
+                _log.warning(
+                    "rename restored %s, then a later step of its write failed: %s",
+                    file,
+                    type(exc).__name__,
+                )
+                continue
             _log.warning("rename could not restore %s: %s", file, type(exc).__name__)
             failed.append(file)
     return failed
