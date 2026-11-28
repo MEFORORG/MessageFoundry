@@ -230,7 +230,7 @@ class NarrowedTls(ldap3.Tls):  # type: ignore[misc]  # ldap3 ships no type infor
         try:
             if verifying != context.check_hostname:
                 raise ValueError(
-                    "the LDAPS TLS context's host name check does not match its verification mode"
+                    "the LDAPS context's host name check does not match its verification mode"
                 )
             server_hostname = _check_name(host) if verifying else _sni_name(host)
         except ValueError as exc:
