@@ -1354,9 +1354,7 @@ def _capath_entry_clear(path: str, name: str) -> bool:
     would pass the folder's own chain, then end at this probe with no cause. Anything else takes
     that full walk (:func:`_path_verdict`): a link, an entry the probe cannot read, and a name the
     walk ends on (a stream, or a trailing space or dot). So one ``lstat`` judges a plain entry,
-    not a walk from the volume root, and no entry the walk would refuse is cleared, except a DOS
-    device name, which the walk refuses once the folder is reached through a link or ``subst``
-    drive and this shortcut clears (vault BACKLOG #5515)."""
+    not a walk from the volume root."""
     if ":" not in name and not name.endswith((" ", ".")):
         try:
             kind, _target = _win_probe(path)
