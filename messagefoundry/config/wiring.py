@@ -12924,12 +12924,12 @@ def validate_config(
         except WiringError as exc:
             # Scrubbed like the arm below, and for the SAME reason: a WiringError out of the TOML
             # loader is a project-authored TEMPLATE wrapped around somebody else's exception text.
-            # MEASURED: `[outbound.retry] max_attempts = "<value>"` reaches `_policy`
-            # (connections_file.py), which raises `WiringError(f"{where}: invalid {key} — {exc}")`
-            # around a pydantic ValidationError, and pydantic prints `input_value='<value>'`
-            # verbatim. So "this arm is ours, therefore it withholds the value" is FALSE -- only the
-            # template is ours. Both arms get the same treatment because both carry the same kind of
-            # text.
+            # `_policy` (connections_file.py) no longer renders pydantic's `input_value` (BACKLOG
+            # #5778), but it still returns each validator's message as written, and at least
+            # ActiveWindow's refusals quote the value they refused; other loader arms interpolate an
+            # exception's text too. So "this arm is ours, therefore it withholds the value" is still
+            # FALSE -- only the template is ours. Both arms get the same treatment because both
+            # carry the same kind of text.
             diagnostics.append(Diagnostic(message=scrub_credentials(str(exc)), file=str(conn_file)))
             declaring_source_failed = True
         except Exception as exc:

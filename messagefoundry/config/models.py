@@ -566,7 +566,10 @@ class BuildupThreshold(NumbersRefuseBool):
     A set dimension must be greater than zero (BACKLOG #5778): a depth below one, or an age of zero
     or below, is crossed by every lane that holds a message, so it pages on each one; NaN is never
     crossed, so it would turn the alert off unseen. A boolean is refused rather than read as 1. An
-    infinite age loads as ``None``, the dimension off (:func:`infinite_age_is_off`)."""
+    infinite age loads as ``None``, the dimension off (:func:`infinite_age_is_off`). Assignment is
+    validated too, so a code-first ``threshold.max_depth = 0`` is refused as construction is."""
+
+    model_config = ConfigDict(validate_assignment=True)
 
     max_depth: int | None = Field(default=None, ge=1)
     max_oldest_seconds: float | None = Field(default=300.0, gt=0)
@@ -590,7 +593,10 @@ class StallThreshold(NumbersRefuseBool):
     ``stall=`` override > the ``[delivery]`` global default > built-in (off).
 
     A set threshold must be greater than zero, and not a boolean, for the reasons
-    :class:`BuildupThreshold` gives (BACKLOG #5778). An infinite age loads as ``None``, off."""
+    :class:`BuildupThreshold` gives (BACKLOG #5778). An infinite age loads as ``None``, off. Assignment
+    is validated, as on :class:`BuildupThreshold`."""
+
+    model_config = ConfigDict(validate_assignment=True)
 
     max_oldest_seconds: float | None = Field(default=None, gt=0)
 
@@ -629,7 +635,10 @@ class SaturationThreshold(NumbersRefuseBool):
 
     ``min_growth`` is the rise, in messages, the alert needs before it fires (BACKLOG #5768,
     :data:`SATURATION_MIN_GROWTH_DEFAULT`). A boolean on either field is refused rather than read as
-    1 or 0, by the guard the settings sections share (BACKLOG #5509)."""
+    1 or 0, by the guard the settings sections share (BACKLOG #5509). Assignment is validated, as on
+    :class:`BuildupThreshold` (BACKLOG #5778)."""
+
+    model_config = ConfigDict(validate_assignment=True)
 
     sustain_samples: int | None = Field(default=None, ge=2)
     min_growth: int = Field(
