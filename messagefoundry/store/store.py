@@ -14898,8 +14898,10 @@ class MessageStore:
 
         Inserts the ``attachment`` header (``refcount=0``) + its chunks in one transaction; the caller
         increfs (Phase 1, in the same transaction as the referencing skeleton/delivery row). A fresh
-        attachment therefore sits at ``refcount=0`` until increffed — reclaimable by the **next** startup
-        sweep, never mid-run (the sweep is startup-only, like ``reset_stale_inflight``)."""
+        attachment therefore sits at ``refcount=0`` until increffed — reclaimable by a later startup
+        sweep, never mid-run (the sweep is startup-only, like ``reset_stale_inflight``). On a store
+        another engine process shares, that sweep takes it only once it is older than the engine's
+        grace window (BACKLOG #5615)."""
         self._require_streaming_attachments()
 
         def _hash() -> tuple[str, int, list[str]]:
@@ -15160,7 +15162,7 @@ class MessageStore:
             await self._release_message_attachments("message_id = ?", (message_id,))
             await self._commit()
 
-    async def sweep_orphan_attachments(self) -> int:
+    async def sweep_orphan_attachments(self, *, older_than: float | None = None) -> int:
         """Reclaim orphaned attachment storage at startup so **no PHI chunk accumulates at rest** (#149,
         ADR 0105). Called once at startup where :meth:`reset_stale_inflight` runs. Two disjoint classes:
 
@@ -15171,8 +15173,11 @@ class MessageStore:
           the header-less chunks are deleted.
 
         Returns the number of attachments reclaimed (refcount-0 headers + distinct header-less chunk
-        groups). Idempotent: a second run finds nothing."""
+        groups). Idempotent: a second run finds nothing. ``older_than`` limits the refcount-0 class to
+        attachments created before it (see :meth:`~messagefoundry.store.base.Store.sweep_orphan_attachments`)."""
         self._require_streaming_attachments()
+        aged = "" if older_than is None else " AND created_at<?"
+        aged_args: tuple[float, ...] = () if older_than is None else (older_than,)
         async with _writer_guard(self._db, self._lock):
             # Count header-less chunk groups BEFORE any delete (while refcount-0 headers still exist,
             # so their chunks don't miscount as orphans — those are reclaimed as the refcount-0 class).
@@ -15182,12 +15187,12 @@ class MessageStore:
             )
             row = await cur.fetchone()
             incomplete = int(row["n"]) if row is not None else 0
-            # Reclaim refcount-0 attachments: chunks (gated on the header's refcount) then the header.
-            await self._db.execute(
-                "DELETE FROM attachment_chunk WHERE attachment_id IN"
-                " (SELECT id FROM attachment WHERE refcount<=0)"
+            # Reclaim refcount-0 headers first; their chunks are then header-less and go below. One
+            # statement per class, so an incref landing between them finds no header and fails
+            # loud, rather than keeping a live header whose chunks are gone (BACKLOG #5615).
+            cur = await self._db.execute(
+                f"DELETE FROM attachment WHERE refcount<=0{aged}", aged_args
             )
-            cur = await self._db.execute("DELETE FROM attachment WHERE refcount<=0")
             headers = cur.rowcount
             # Reclaim any header-less orphan chunks (incomplete writes).
             await self._db.execute(

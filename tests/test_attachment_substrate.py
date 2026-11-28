@@ -168,6 +168,24 @@ async def test_startup_sweep_reclaims_orphans_and_incomplete(store: MessageStore
     assert await store.sweep_orphan_attachments() == 0
 
 
+async def test_an_aged_sweep_keeps_a_fresh_refcount_0_attachment(store: MessageStore) -> None:
+    """BACKLOG #5615: on a store another engine process shares, a fresh refcount-0 attachment may be
+    a sibling's mid-ingest put, so ``older_than`` keeps it and reclaims only an older one."""
+    fresh = await store.put_attachment(["a sibling's mid-ingest document"], "text/plain")
+    old = await store.put_attachment(["an orphan from an old crash"], "text/plain")
+    await store._db.execute("UPDATE attachment SET created_at=? WHERE id=?", (1000.0, old))
+    await store._db.commit()
+
+    assert await store.sweep_orphan_attachments(older_than=2000.0) == 1
+    assert await _refcount(store, old) is None
+    assert await _chunk_count(store, old) == 0
+    assert await _refcount(store, fresh) == 0
+    assert "".join(await _read(store, fresh)) == "a sibling's mid-ingest document"
+    # Unaged, as a lone engine sweeps, it goes too.
+    assert await store.sweep_orphan_attachments() == 1
+    assert await _refcount(store, fresh) is None
+
+
 async def test_key_rotation_reseals_chunks(tmp_path: Path) -> None:
     path = tmp_path / "rotate.db"
     k1 = generate_key()

@@ -4097,6 +4097,20 @@ async def test_attachment_startup_sweep_reclaims_orphans_and_incomplete(store) -
     assert await store.sweep_orphan_attachments() == 0
 
 
+async def test_attachment_aged_sweep_keeps_a_fresh_refcount_0_attachment(store) -> None:
+    """BACKLOG #5615: ``older_than`` keeps a fresh refcount-0 attachment, a sibling's mid-ingest put
+    on a shared store, and reclaims an older one."""
+    fresh = await store.put_attachment(["a sibling's mid-ingest document"], "text/plain")
+    old = await store.put_attachment(["an orphan from an old crash"], "text/plain")
+    async with store._pool.acquire() as conn:
+        await conn.execute("UPDATE attachment SET created_at=$1 WHERE id=$2", 1000.0, old)
+    assert await store.sweep_orphan_attachments(older_than=2000.0) == 1
+    assert await _a_refcount(store, old) is None
+    assert await _a_chunks(store, old) == 0
+    assert await _a_refcount(store, fresh) == 0
+    assert await store.sweep_orphan_attachments() == 1
+
+
 async def test_attachment_ingress_two_object_commit(store) -> None:
     ref = await store.put_attachment(_A_CHUNKS, "application/pdf")
     assert await _a_refcount(store, ref) == 0
