@@ -7076,9 +7076,13 @@ class RegistryRunner:
 
     def _resume_inbound_processing(self, name: str) -> bool:
         """Lift the #122 claim gate (ADR 0162) for one inbound whose listener is being bound, the
-        rebind gate every start, restart and reload passes. Returns whether the inbound may run.
+        rebind gate an inbound start, restart or reload passes once the runner is running; the first
+        :meth:`start` does not come here, and takes intake down through
+        :meth:`_unbind_for_log_failure` instead. Returns whether the inbound may run.
 
-        The recovery path the ADR promises — fix the disk, restart the connection, the backlog drains.
+        The inbound half of the recovery the ADR promises: fix the disk and restart the connection,
+        and its router, transform and response backlog drains. A paused outbound still needs its own
+        :meth:`start_outbound`, which no inbound restart or reload performs (BACKLOG #5704).
         Per-inbound, so restarting A leaves B halted until B is restarted too. A no-op when the
         inbound is not gated (:meth:`_inbound_log_halted`).
 
@@ -7247,6 +7251,69 @@ class RegistryRunner:
         self._failed.pop(("outbound", name), None)
         self._spawn_worker(name)
 
+    # Set by a cancelled start() only when its teardown ran to completion (BACKLOG #5705).
+    _start_cancel_unwound: bool = False
+
+    @property
+    def start_cancel_unwound(self) -> bool:
+        """Whether the last :meth:`start` was cancelled and its teardown ran to completion over
+        everything registered. A source or connector the cancel caught inside its own bring-up
+        is not registered yet, so no teardown reaches it, and True does not cover it. False
+        means a caller must keep this runner so a later stop can reach what is left."""
+        return self._start_cancel_unwound
+
+    async def _unwind_cancelled_start(self) -> None:
+        """Tear a cancelled :meth:`start` down, within a bound, and never raise (BACKLOG #5705).
+
+        This runs holding the reload lock, which ``stop()`` needs, so a hung source stop must not
+        hold it for long. The teardown runs in its own task so it can be cut: it gets
+        :data:`_CANCELLED_STOP_GRACE_SECONDS`, or less on a further cancel of this start, and is
+        then cancelled twice per round, for up to four rounds. What a cut teardown leaves stays
+        registered for a later stop. A task that ignores every cut is held in
+        ``_pending_source_stops``, and a later stop can then overlap it, because that stop settles
+        the task only after its own teardown."""
+        teardown = asyncio.create_task(
+            self._teardown_unsafe(TeardownReason.SHUTDOWN), name="cancelled-start-teardown"
+        )
+        try:  # noqa: SIM105
+            await asyncio.wait({teardown}, timeout=_CANCELLED_STOP_GRACE_SECONDS)
+        except asyncio.CancelledError:
+            pass  # the caller re-raises the cancel it is already handling
+        # More than one round: the teardown's connection-event flush absorbs a cancel and carries
+        # on, and a teardown still running once the lock is released would overlap a later stop.
+        for _ in range(4):
+            if teardown.done():
+                break
+            teardown.cancel()
+            teardown.cancel()
+            try:  # noqa: SIM105
+                await asyncio.wait({teardown}, timeout=_CANCELLED_STOP_GRACE_SECONDS / 4)
+            except asyncio.CancelledError:
+                pass
+        if not teardown.done():
+            self._pending_source_stops.append(teardown)
+            teardown.add_done_callback(self._reap_cancelled_start_teardown)
+            log.error("a cancelled wiring start's teardown did not end; a later stop settles it")
+        elif teardown.cancelled():
+            log.error("a cancelled wiring start's teardown was cut; a later stop finishes it")
+        elif (failure := teardown.exception()) is not None:
+            log.error(
+                "a cancelled wiring start's teardown failed (%s); a later stop finishes it",
+                type(failure).__name__,
+            )
+        else:
+            self._start_cancel_unwound = True
+
+    def _reap_cancelled_start_teardown(self, task: asyncio.Task[None]) -> None:
+        """Drop a late teardown from the pending stops. Logs the class only: a connector's error
+        text can carry a partner host or path."""
+        if task in self._pending_source_stops:
+            self._pending_source_stops.remove(task)
+        if not task.cancelled() and (failure := task.exception()) is not None:
+            log.warning(
+                "a cancelled wiring start's late teardown failed: %s", type(failure).__name__
+            )
+
     async def start(
         self,
         *,
@@ -7265,6 +7332,8 @@ class RegistryRunner:
         check left them out, so their query-credential WARNING is logged here whatever
         ``warn_query_credentials`` says. ``None`` checks every lookup CA here."""
         async with self._reload_lock:
+            # Inside the lock, so a start queued behind a cancelled one clears that one's True.
+            self._start_cancel_unwound = False
             if self._running:
                 return
             if self._sources or self._workers or self._destinations or self._dispatchers:
@@ -7469,6 +7538,10 @@ class RegistryRunner:
                 # gate already (BACKLOG #5704), so nothing here needs the dispatchers.
                 if self._log_write_stopped:
                     await self._unbind_for_log_failure()
+            except asyncio.CancelledError:
+                # BACKLOG #5705: a cancel unwinds the partial start too, and always propagates.
+                await self._unwind_cancelled_start()
+                raise
             except Exception:
                 # A truly fatal startup error (store / DB-lookup executor — NOT a single connection, which
                 # is isolated above) must not leave half the graph wired with _running still False:
