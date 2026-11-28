@@ -1371,7 +1371,7 @@ class _GuardedSinkMixin(_SinkBase):
                 # A codec that raises anything else: the line is written as it came, and counted.
                 written = line
                 self._note_format_fault(
-                    f"{_CODEC_FAULT} ({self._type_name(codec_exc)}); its lines are written as "
+                    f"{_CODEC_FAULT} ({ascii(type(codec_exc).__name__)}); its lines are written as "
                     "they came"
                 )
         self._write_raw(written)
