@@ -20,12 +20,11 @@ from messagefoundry.pipeline.wiring_runner import RegistryRunner, TeardownReason
 from tests.test_cluster_graph_gating import _minimal_graph as _graph
 
 
-async def _engine(tmp_path: Path, **kwargs: Any) -> Engine:
+async def _engine(tmp_path: Path) -> Engine:
     return await Engine.create(
         tmp_path / "e.db",
         poll_interval=0.02,
         egress_settings=EgressSettings(deny_by_default=False),
-        **kwargs,
     )
 
 

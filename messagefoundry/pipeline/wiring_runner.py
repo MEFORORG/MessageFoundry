@@ -7268,28 +7268,33 @@ class RegistryRunner:
         This runs holding the reload lock, which ``stop()`` needs, so a hung source stop must not
         hold it for long. The teardown runs in its own task so it can be cut: it gets
         :data:`_CANCELLED_STOP_GRACE_SECONDS`, or less on a further cancel of this start, and is
-        then cancelled twice per round, for up to four rounds. What a cut teardown leaves stays
+        then cancelled twice per round, which :meth:`_join_cancelled_source_stops` reads as cut at
+        once, for up to four rounds. What a cut teardown leaves stays
         registered for a later stop. A task that ignores every cut is held in
         ``_pending_source_stops``, and a later stop can then overlap it, because that stop settles
         the task only after its own teardown."""
         teardown = asyncio.create_task(
             self._teardown_unsafe(TeardownReason.SHUTDOWN), name="cancelled-start-teardown"
         )
-        try:  # noqa: SIM105
-            await asyncio.wait({teardown}, timeout=_CANCELLED_STOP_GRACE_SECONDS)
-        except asyncio.CancelledError:
-            pass  # the caller re-raises the cancel it is already handling
-        # More than one round: the teardown's connection-event flush absorbs a cancel and carries
-        # on, and a teardown still running once the lock is released would overlap a later stop.
-        for _ in range(4):
-            if teardown.done():
-                break
-            teardown.cancel()
-            teardown.cancel()
-            try:  # noqa: SIM105
-                await asyncio.wait({teardown}, timeout=_CANCELLED_STOP_GRACE_SECONDS / 4)
-            except asyncio.CancelledError:
-                pass
+        # Round 0 waits the full grace uncut; then up to four cut rounds. More than one: the
+        # teardown's connection-event flush absorbs a cancel and carries on, and a teardown still
+        # running once the lock is released would overlap a later stop. A further cancel of this
+        # start only ends the current wait early; the caller re-raises the cancel it is handling.
+        for round_no in range(5):
+            if round_no:
+                if teardown.done():
+                    break
+                # Twice: _join_cancelled_source_stops reads a cancelling() rise above one as a
+                # cut at once, rather than as a cancel it gives its grace.
+                teardown.cancel()
+                teardown.cancel()
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait(
+                    {teardown},
+                    timeout=_CANCELLED_STOP_GRACE_SECONDS / 4
+                    if round_no
+                    else _CANCELLED_STOP_GRACE_SECONDS,
+                )
         if not teardown.done():
             self._pending_source_stops.append(teardown)
             teardown.add_done_callback(self._reap_cancelled_start_teardown)
