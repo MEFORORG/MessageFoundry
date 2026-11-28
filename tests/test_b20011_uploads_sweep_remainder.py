@@ -8,7 +8,8 @@ one no save has made yet. Two shapes read that way on origin/main and no longer 
 that fails for a cause other than absence, as on a flapping share, which ``os.path.lexists`` read
 as no name there; and a root this store has already seen as a folder, which is lost rather than
 never made, as after its share dropped under a POSIX mount point or it was deleted. Each now
-raises, and ``prune_expired`` logs it."""
+raises, and ``prune_expired`` logs it. A save through such a store refuses to make that root
+again, so an upload never lands on the local disk under a dropped mount point."""
 
 from __future__ import annotations
 
@@ -22,7 +23,11 @@ from typing import Any
 import pytest
 
 from messagefoundry.store.crypto import generate_key, make_cipher
-from messagefoundry.uploads import UploadStore
+from messagefoundry.uploads import (
+    UploadStorageUnreachableError,
+    UploadStore,
+    UploadUnavailableError,
+)
 
 
 def _store(root: Path) -> UploadStore:
@@ -57,7 +62,7 @@ def _faulting_lstat(monkeypatch: pytest.MonkeyPatch, faulty: Path) -> None:
 
 
 def test_a_root_whose_lstat_faults_is_not_a_root_never_made(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     # On origin/main os.path.lexists answered no for any lstat failure, so the pass returned 0
     # with no log. On Windows that lexists is a C fast path the os.lstat patch never reaches, so
@@ -65,8 +70,15 @@ def test_a_root_whose_lstat_faults_is_not_a_root_never_made(
     store = _store(tmp_path / "uploads")
     _absent_pin(monkeypatch, {store._root.absolute()})
     _faulting_lstat(monkeypatch, store._root)
-    with pytest.raises(FileNotFoundError):
+    with (
+        caplog.at_level(logging.WARNING, logger="messagefoundry.uploads"),
+        pytest.raises(FileNotFoundError),
+    ):
         store._sweep_orphans_sync(now=time.time())
+    # The raised error is the pin's absence, so the EIO that decided it is logged on its own.
+    assert [r.getMessage() for r in caplog.records] == [
+        "uploaded-logs orphan sweep could not check whether uploads is there: Input/output error"
+    ]
 
 
 def test_an_ancestor_whose_lstat_faults_is_not_a_root_never_made(
@@ -138,5 +150,40 @@ def test_a_seen_root_a_save_makes_again_is_swept(tmp_path: Path) -> None:
     store._root.rmdir()
     with pytest.raises(FileNotFoundError):
         store._sweep_orphans_sync(now=time.time())
-    store._ensure_root()
+    store._root.mkdir()  # an operator makes the folder again; a save no longer does (finding 1)
     assert store._sweep_orphans_sync(now=time.time()) == 0
+
+
+# --- a save does not re-make a root this store has seen ------------------------------------------
+
+
+@pytest.mark.parametrize("lost", ["root", "root-and-parent"])
+async def test_a_save_refuses_to_re_make_a_root_this_store_has_seen(
+    tmp_path: Path, lost: str
+) -> None:
+    # On 96971632 the next save's mkdir(parents=True) silently made the lost root again, as on the
+    # local disk under a dropped POSIX mount point, and stored the upload there.
+    share = tmp_path / "share"
+    store = _store(share / "uploads")
+    await store.save(data=b"synthetic line\n", filename="a.txt", uploader="op", uploader_id="u1")
+    for leftover in store._root.iterdir():
+        leftover.unlink()
+    store._root.rmdir()
+    if lost == "root-and-parent":
+        share.rmdir()
+    with pytest.raises(UploadStorageUnreachableError) as caught:
+        await store.save(
+            data=b"synthetic line\n", filename="b.txt", uploader="op", uploader_id="u1"
+        )
+    # An UploadUnavailableError, which the upload route answers 503: refused, never dropped.
+    assert isinstance(caught.value, UploadUnavailableError)
+    assert "b.txt" not in str(caught.value) and "synthetic" not in str(caught.value)
+    assert not store._root.exists()
+    assert share.exists() is (lost == "root")
+
+
+async def test_a_store_that_never_saw_its_root_still_makes_it(tmp_path: Path) -> None:
+    # The control: a fresh store's first save makes the root and its parents, as before.
+    store = _store(tmp_path / "share" / "uploads")
+    await store.save(data=b"synthetic line\n", filename="a.txt", uploader="op", uploader_id="u1")
+    assert store._root.is_dir()

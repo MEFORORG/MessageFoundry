@@ -5,8 +5,10 @@ BACKLOG #8341 items 2 and 4). Synthetic data only.
 
 Item 4: a listing error that reads as absence, as a lost drive's does, ended the pass at 0 with no
 log, so retention reported clean passes for good. Now a pin error that reads as absence is an
-empty pass only when the root reads as never made, under a folder that answers, or as a folder by
-the time the sweep looks again; anything else raises, and ``prune_expired`` logs it.
+empty pass only while the store has not seen its root as a folder, and then only when the root
+reads as never made, under a folder that answers, or as a folder by the time the sweep looks
+again; anything else raises, and ``prune_expired`` logs it. The seen-root cases are pinned in
+``test_b20011_uploads_sweep_remainder.py``.
 
 Item 2, in part: a sidecar the file system reports absent sent its body to the unlink even when the
 uploads root was no longer the folder the sweep listed, as after a share remounted under it. The

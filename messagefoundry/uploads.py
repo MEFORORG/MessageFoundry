@@ -461,11 +461,19 @@ def _name_absent(path: Path) -> bool:
     """Whether an ``lstat`` of ``path`` fails with an error
     :func:`~messagefoundry.path_reach.is_absent` reads as absence. ``False`` when it succeeds, and
     when it fails for any other cause, so a fault is never read as no name there (BACKLOG #8341
-    item 4); ``os.path.lexists`` answers no for every ``lstat`` failure."""
+    item 4); ``os.path.lexists`` answers no for every ``lstat`` failure. That other cause is
+    logged at WARNING, since the error the sweep then raises is the pin's absence and would hide
+    it."""
     try:
         os.lstat(path)
     except OSError as exc:
-        return is_absent(exc)
+        if is_absent(exc):
+            return True
+        _log.warning(
+            "uploaded-logs orphan sweep could not check whether %s is there: %s",
+            path.name,
+            exc.strerror or type(exc).__name__,
+        )
     return False
 
 
@@ -1098,6 +1106,13 @@ _REFUSED_NOT_UNSEALABLE = "the uploaded file's metadata is refused under the con
 _DAMAGED = "the uploaded file's {part} is damaged or is not this upload's, so it was not read"
 
 _STORAGE_UNREACHABLE = "the uploads directory could not be reached, so nothing was read or changed"
+
+#: :meth:`UploadStore._ensure_root`'s refusal for a root the store has seen that is now lost. It
+#: names no file and no path.
+_ROOT_LOST_ON_SAVE = (
+    "the uploads directory this engine was using no longer answers as a folder, so the upload was "
+    "not stored and the directory was not made again"
+)
 
 _STORAGE_UNCONFIRMED = (
     "the uploads directory could not be reached during the delete, so whether the file's content "
@@ -1880,9 +1895,10 @@ class UploadStore:
         # _REPORTED_MAX logs again sooner.
         self._link_logged = _OncePerInterval()
         # Whether this store has seen its root as a folder: a pin of it succeeded, or a save's
-        # _ensure_root made or found it. After that a pin that answers absence is a lost root, never one no save has made
-        # (BACKLOG #8341 item 4). Per store instance, so another instance over the same folder,
-        # and any instance after a restart, has not seen it.
+        # _ensure_root made or found it. After that a pin that answers absence is a lost root,
+        # never one no save has made, and a save does not make it again (BACKLOG #8341 item 4,
+        # #6575). Per store instance, so another instance over the same folder, and any instance
+        # after a restart, has not seen it.
         self._root_seen = False
 
     def wake_retention(self) -> bool:
@@ -1930,7 +1946,21 @@ class UploadStore:
 
     def _ensure_root(self) -> Path:
         """Create the uploads dir best-effort (owner-only where the OS honours it) and return its
-        canonical path. Directory ACL hardening is operator-owned (docs/PHI.md §10)."""
+        canonical path. Directory ACL hardening is operator-owned (docs/PHI.md §10).
+
+        A root this store instance has seen as a folder is never made again: when it no longer
+        answers as one, this raises :class:`UploadStorageUnreachableError` and makes nothing, so a
+        save is refused rather than written to whatever disk answers under that name, as the local
+        disk under a POSIX mount point whose share dropped does (BACKLOG #6575). An operator, or a
+        new store instance, makes it again."""
+        if self._root_seen:
+            try:
+                info = self._root.stat()
+            except OSError as exc:
+                raise UploadStorageUnreachableError(_ROOT_LOST_ON_SAVE) from exc
+            if not S_ISDIR(info.st_mode):
+                raise UploadStorageUnreachableError(_ROOT_LOST_ON_SAVE)
+            return self._root.resolve()
         self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._root_seen = True
         return self._root.resolve()
