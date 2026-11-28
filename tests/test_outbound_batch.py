@@ -799,13 +799,49 @@ async def test_a_member_over_the_escape_budget_is_dead_lettered_alone_on_a_raw_s
 
 
 async def test_a_verbatim_outbound_carries_a_member_over_the_escape_budget(store: Any) -> None:
-    # Control: an outbound that sends the envelope as joined never parses a member, so nothing
-    # expands its escapes and the member goes as queued, as a single send of it would.
+    # Control: an outbound that sends the envelope as joined parses no member behind the head, so
+    # nothing expands its escapes and the member goes as queued, as a single send of it would.
     mids = await _enqueue_bodies(store, [_msg(1), _OVER_BUDGET, _msg(3)])
     rec = await _run_one_batch(store, simulate=False)
     (envelope,) = rec.sent
     assert _OVER_BUDGET in envelope and envelope.endswith("BTS|3\r")
     assert await _states(store, mids) == [DELIVERED, DELIVERED, DELIVERED]
+
+
+@pytest.mark.parametrize("raw_separators", [False, True], ids=["plain", "raw-separators"])
+async def test_a_head_over_the_escape_budget_is_dead_lettered_alone_on_any_outbound(
+    store: Any, monkeypatch: pytest.MonkeyPatch, raw_separators: bool
+) -> None:
+    # The batch's header read parses its head, so a head over the budget refused every member
+    # with it, on a plain outbound too (BACKLOG #5919, review round-22c406b11d0b finding 2).
+    mids = await _enqueue_bodies(store, [_OVER_BUDGET, _msg(3), _msg(4)])
+    sent: list[str] = []
+    if raw_separators:
+        await _run_one_batch(store, simulate=False, dest=_raw_separators_dest(sent, monkeypatch))
+    else:
+        sent = (await _run_one_batch(store, simulate=False)).sent
+    (envelope,) = sent
+    assert [m.split("|")[9] for m in split_batch(envelope)] == ["MSG3", "MSG4"]
+    assert envelope.split("\r")[0].split("|")[10] == "MSG3"  # BHS-11, the first kept member
+    assert await _states(store, mids) == [DEAD_LETTERED, DELIVERED, DELIVERED]
+
+
+@pytest.mark.parametrize("raw_separators", [False, True], ids=["plain", "raw-separators"])
+async def test_a_head_refused_for_its_budget_does_not_hand_the_head_to_a_colliding_member(
+    store: Any, monkeypatch: pytest.MonkeyPatch, raw_separators: bool
+) -> None:
+    # The head is chosen after both verdicts, so a colliding member behind an over-budget head is
+    # a would-be head too and is refused alone, and the clean member heads (review
+    # round-22c406b11d0b finding 1). Before, it headed, and encode_batch refused the batch.
+    mids = await _enqueue_bodies(store, [_OVER_BUDGET, _COLLIDING, _msg(3)])
+    sent: list[str] = []
+    if raw_separators:
+        await _run_one_batch(store, simulate=False, dest=_raw_separators_dest(sent, monkeypatch))
+    else:
+        sent = (await _run_one_batch(store, simulate=False)).sent
+    (envelope,) = sent
+    assert [m.split("|")[9] for m in split_batch(envelope)] == ["MSG3"]
+    assert await _states(store, mids) == [DEAD_LETTERED, DEAD_LETTERED, DELIVERED]
 
 
 async def test_a_batch_of_colliding_members_only_sends_nothing(store: Any) -> None:

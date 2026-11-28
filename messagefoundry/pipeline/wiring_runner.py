@@ -180,8 +180,8 @@ from messagefoundry.parsing.sniff import (
     text_sniff_head,
 )
 from messagefoundry.parsing.split import (
+    batch_member_budget_refusal,
     batch_member_collides,
-    batch_member_over_budget,
     head_control_id,
 )
 from messagefoundry.pipeline.alerts import REMINDER_SECONDS, AlertSink, LoggingAlertSink
@@ -379,9 +379,9 @@ _REATTACH_CODE = "reattach"
 #: too few encoding characters and fills a delimiter with one it already uses, so it cannot be written in its own delimiters, as the head's BHS or as a
 #: send's delimiter rewrite would (BACKLOG #5972): :func:`_colliding_member_refusal` raises it.
 _COLLIDING_MEMBER_CODE = "colliding-delimiters"
-#: The code of a batch member refused for escapes over the parser's budget (BACKLOG #5919): the
-#: send's own code for the parse that refuses it, so the member reads as a single send of it would.
-_OVER_BUDGET_MEMBER_CODE = "reencode"
+#: The :class:`NegativeAckError` code of a batch member refused for escapes the parser's budget
+#: refuses (BACKLOG #5919): :func:`_over_budget_member_refusal` raises it.
+_OVER_BUDGET_MEMBER_CODE = "escape-budget"
 
 
 def _colliding_member_refusal() -> NegativeAckError:
@@ -395,16 +395,29 @@ def _colliding_member_refusal() -> NegativeAckError:
     )
 
 
-def _over_budget_member_refusal() -> NegativeAckError:
-    """The permanent refusal of a batch member whose escapes could expand past the parser's
-    budget, on an outbound whose send parses the envelope (BACKLOG #5919). Its text names the
-    budget only, never a byte of the member."""
+def _over_budget_member_refusal(reason: str) -> NegativeAckError:
+    """The permanent refusal of a batch member a parse refuses for its escapes (BACKLOG #5919).
+    ``reason`` is that refusal's own text, which is numeric only, never a byte of the member."""
     return NegativeAckError(
-        "its escapes could expand past the parser's budget, so the envelope holding it cannot be "
-        "re-emitted with raw separators",
+        f"its escapes cannot be batched: {reason}",
         code=_OVER_BUDGET_MEMBER_CODE,
         permanent=True,
     )
+
+
+def _budget_refusals(
+    members: Sequence[Message | str], collides: Sequence[bool], every: bool
+) -> list[str | None]:
+    """Each member's escape-budget refusal (:func:`batch_member_budget_refusal`), or ``None``.
+    With ``every`` each member is judged; otherwise only the run of would-be heads, ending at the
+    first member that is neither colliding nor refused, since only a head is parsed then. The
+    rest read ``None`` unjudged."""
+    out: list[str | None] = [None] * len(members)
+    for i, (member, hit) in enumerate(zip(members, collides, strict=True)):
+        out[i] = batch_member_budget_refusal(member)
+        if not every and not hit and out[i] is None:
+            break
+    return out
 
 
 #: The reason a refused batch member's log line gives, by the refusal's code: ``framing`` is
@@ -418,7 +431,7 @@ _MEMBER_REFUSAL_REASONS: Mapping[str, str] = {
     ENCODING_CODE: "its charset cannot encode it",
     _REATTACH_CODE: "its document cannot be re-attached",
     _COLLIDING_MEMBER_CODE: "its header cannot be written in its own delimiters",
-    _OVER_BUDGET_MEMBER_CODE: "its escapes could expand past the parser's budget",
+    _OVER_BUDGET_MEMBER_CODE: "a parse refuses its escapes",
 }
 _MEMBER_REFUSAL_REASON_OTHER = "its frame check refused it"
 
@@ -12374,8 +12387,10 @@ class RegistryRunner:
         fills a delimiter with one it already uses, since neither the head's BHS nor a send's
         delimiter rewrite can write it (BACKLOG #5972): wherever it sits on an outbound that
         rewrites delimiters (``encoding_characters``), and only where it would head the envelope
-        on any other, one with ``hl7_raw_separators`` included. The envelope's head is then the
-        first member that survived.
+        on any other, one with ``hl7_raw_separators`` included. So is a member whose escapes the
+        parser's budget refuses (BACKLOG #5919): wherever it sits on an ``hl7_raw_separators``
+        outbound, whose send parses the envelope, and only where it would head the envelope on any
+        other. The envelope's head is then the first member that survived.
 
         **Invariants.** Every member is INFLIGHT throughout the window, so a crash recovers the whole set in
         ``seq`` order (``reset_stale_inflight``). The members are the lane's oldest contiguous rows in
@@ -12596,38 +12611,49 @@ class RegistryRunner:
             # Each verdict reads a few characters of the member's first line, so it runs here
             # rather than in a thread.
             collides = [batch_member_collides(m) for m in members]
-            if not _rewrites_delimiters(connector):
-                heads = next((i for i, hit in enumerate(collides) if not hit), len(collides))
-                collides = [hit and i < heads for i, hit in enumerate(collides)]
-            colliding = [
-                self._refuse_alone_or_raise(it.id, _colliding_member_refusal())
-                for it, hit in zip(kept, collides, strict=True)
-                if hit
-            ]
+            # A member whose escapes could expand past the parser's budget (BACKLOG #5919): as the
+            # head, head_control_id and encode_batch refuse it, and the whole batch with it, so each
+            # would-be head is refused alone, as a colliding one is. hl7_raw_separators parses the
+            # whole envelope, whose parse refuses it for any member over the budget, so there one
+            # is refused wherever it sits; any other send carries one behind the head verbatim.
+            # The read scans each member it judges whole, so it runs in a thread, before the head
+            # is chosen, so a refusal there cannot hand the head to a member refused for another
+            # reason. split.batch_member_budget_refusal says what the envelope's parse still judges.
+            parses = _parses_envelope(connector)
+            budget = (
+                await asyncio.to_thread(_budget_refusals, members, collides, parses)
+                if members
+                else []
+            )
+            heads = next(
+                (
+                    i
+                    for i, (hit, over) in enumerate(zip(collides, budget, strict=True))
+                    if not hit and over is None
+                ),
+                len(members),
+            )
+            rewrites = _rewrites_delimiters(connector)
+            colliding: list[_RefusedMember] = []
+            out = [False] * len(members)
+            for i, (it, hit, over) in enumerate(zip(kept, collides, budget, strict=True)):
+                if over is not None and (parses or i < heads):
+                    colliding.append(
+                        self._refuse_alone_or_raise(it.id, _over_budget_member_refusal(over))
+                    )
+                elif hit and (rewrites or i < heads):
+                    colliding.append(
+                        self._refuse_alone_or_raise(it.id, _colliding_member_refusal())
+                    )
+                else:
+                    continue
+                out[i] = True
             if colliding:
-                kept = [it for it, hit in zip(kept, collides, strict=True) if not hit]
-                members = [m for m, hit in zip(members, collides, strict=True) if not hit]
-            # hl7_raw_separators parses the whole envelope, and the parse refuses it for one
-            # member's escapes over the budget, so that member is refused alone and the rest
-            # batch, as rule 1 refuses one (BACKLOG #5919). A send that does not parse the envelope
-            # carries such a member verbatim. The check reads each member whole, so it runs in a
-            # thread. split.batch_member_over_budget says what the envelope's parse still judges.
-            over_budget: list[_RefusedMember] = []
-            if members and _parses_envelope(connector):
-                over = await asyncio.to_thread(
-                    lambda: [batch_member_over_budget(m) for m in members]
-                )
-                over_budget = [
-                    self._refuse_alone_or_raise(it.id, _over_budget_member_refusal())
-                    for it, hit in zip(kept, over, strict=True)
-                    if hit
-                ]
-                if over_budget:
-                    kept = [it for it, hit in zip(kept, over, strict=True) if not hit]
-                    members = [m for m, hit in zip(members, over, strict=True) if not hit]
+                kept = [it for it, gone in zip(kept, out, strict=True) if not gone]
+                members = [m for m, gone in zip(members, out, strict=True) if not gone]
             # Assigned only once every loop is done, so a fault in one leaves it empty and its
             # arm takes every member. In claim order, so the refusal lines follow the lane's FIFO.
-            by_id = {r[0]: r for r in unhydratable + unframeable + colliding + over_budget}
+            by_id = {r[0]: r for r in unhydratable + unframeable + colliding}
             refused = [by_id[it.id] for it in items if it.id in by_id]
             ids = [it.id for it in kept]
             if kept:
@@ -12842,7 +12868,8 @@ class RegistryRunner:
         frame cannot carry (ADR 0205 rule 1), a ``multiple-messages`` one holds more than one
         message (ADR 0209), an ``encoding`` one is not in the charset, a ``reattach`` one is a
         payload that itself breaks its document's re-attach (vault BACKLOG #2809), a
-        ``colliding-delimiters`` one has a header that cannot be written (BACKLOG #5972), and any other reads as
+        ``colliding-delimiters`` one has a header that cannot be written (BACKLOG #5972), an
+        ``escape-budget`` one has escapes a parse refuses (BACKLOG #5919), and any other reads as
         refused by the frame check, with its code beside it."""
         for outbox_id, error, exc in refused:
             await self.store.dead_letter_now(outbox_id, error)

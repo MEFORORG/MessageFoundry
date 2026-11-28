@@ -51,7 +51,7 @@ from messagefoundry.parsing.sniff import _LEADING_WS_STR
 
 __all__ = [
     "batch_member_collides",
-    "batch_member_over_budget",
+    "batch_member_budget_refusal",
     "encode_batch",
     "head_control_id",
     "split_batch",
@@ -477,25 +477,29 @@ def batch_member_collides(member: Message | str) -> bool:
     )
 
 
-def batch_member_over_budget(member: Message | str) -> bool:
-    """Whether a parse of ``member`` alone refuses it for escapes that could expand past the
-    parser's budget (:func:`~messagefoundry.parsing.peek.enforce_expansion_budget`, ASVS 1.3.3),
-    measured on the text :func:`encode_batch` frames for it (BACKLOG #5919). That is the verdict
-    a single send of it through MLLP's ``hl7_raw_separators``, which parses what it sends, reaches.
+def batch_member_budget_refusal(member: Message | str) -> str | None:
+    """The text of the refusal a parse of ``member`` alone gives it for its escapes, or ``None``
+    when the parser's escape budget
+    (:func:`~messagefoundry.parsing.peek.enforce_expansion_budget`, ASVS 1.3.3) accepts them,
+    measured on the text :func:`encode_batch` frames for it (BACKLOG #5919). It is refused for
+    escapes that could expand past the budget, or for more counted escapes than the budget
+    measures. That is the verdict a single send of it through MLLP's ``hl7_raw_separators``,
+    which parses what it sends, reaches.
 
-    The delivery stage asks this of each member on such an outbound and refuses each such one
-    alone, where the parse of the whole envelope refused every member with it. A member that
-    shares the head's escape character, as a real feed's members do, counts the same inside the
-    envelope. The envelope's own parse still judges the members together, so at least members
-    each under the budget, or one whose escape character differs from the head's, can still
-    refuse the whole batch there. It reads the whole member, so its caller runs it off the event
-    loop."""
+    The delivery stage asks this of each would-be head, which a batch's header read parses, and
+    of every member on such an outbound, and refuses each such one alone, where a parse of the
+    head or of the whole envelope refused every member with it. The text is the parse's own,
+    which is numeric only. A member that shares the head's escape character, as a real feed's
+    members do, counts the same inside the envelope. The envelope's own parse still judges the
+    members together, so at least members each under the budget, or one whose escape character
+    differs from the head's, such as one led by a byte order mark, can still refuse the whole
+    batch there. It reads the whole member, so its caller runs it off the event loop."""
     text = member.encode() if isinstance(member, Message) else member
     try:
         enforce_expansion_budget(normalize(text))
-    except HL7PeekError:
-        return True
-    return False
+    except HL7PeekError as exc:
+        return str(exc)
+    return None
 
 
 #: The shortest MSH line the parser reads separators from: the id, MSH-1 and one more
