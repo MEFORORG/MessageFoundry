@@ -43,7 +43,8 @@ element **dynamic** — surfaced explicitly, never silently dropped (AC-3); so d
 Router (its *yielded* values route at runtime) and a Handler ``return`` expression that is not
 provably ``Send``-free (the runtime partitions by ``isinstance``, so a helper-built ``Send`` —
 ``return _mk(msg)`` — still delivers; ``Send`` calls themselves are recognized through
-``import ... as`` aliases). A **literal** target
+``import ... as`` aliases). So does an ``Http`` inbound whose ``reply_from`` is an ``env()``: the
+environment's value names the outbound, and this graph reads no values. A **literal** target
 that names nothing registered is reported as **dangling** (the ``send-target`` advisory, AC-2). The
 runtime fail-closed path (``transform_one``; a ``Send`` may target an outbound **or** a pass-through
 (PT) inbound) remains the authority — this module is tooling, pure and stdlib-only (no I/O beyond
@@ -59,7 +60,7 @@ from types import CodeType
 from typing import Literal
 
 from messagefoundry.config.models import ConnectorType
-from messagefoundry.config.wiring import Registry
+from messagefoundry.config.wiring import EnvRef, Registry
 
 __all__ = [
     "DATA_FLOW_RELATIONS",
@@ -119,7 +120,8 @@ class WiringGraph:
     """The whole estate's static wiring: edges + the elements whose targets are not fully static."""
 
     edges: tuple[WiringEdge, ...]
-    # Elements ("router"/"handler", name) with at least one statically-unresolvable target — their
+    # Elements ("router"/"handler", name, or ("inbound", name) for a reply_from written as an
+    # env()) with at least one statically-unresolvable target — their
     # edge list may be incomplete and MUST be rendered with an explicit dynamic marker (AC-3).
     dynamic: frozenset[tuple[str, str]]
     dangling: tuple[DanglingRef, ...]
@@ -1252,8 +1254,15 @@ def build_wiring_graph(registry: Registry) -> WiringGraph:
     # caller. Without this edge the outbound's referrer is invisible to the reference index, so a
     # delete-impact report would miss it (BACKLOG #5966). Every engine shard's view shares the whole
     # outbound map, so a name missing from it is a typo; build-check skips a not-deployed inbound.
+    # One written as an env() names whatever the environment's value names, which this static
+    # graph cannot read, default or no default: the inbound is marked dynamic, so its edge list is
+    # not shown as complete (BACKLOG #5966). (A reingress_to cannot be an env(): the outbound
+    # factory refuses anything but a name.)
     for iname, iconn in sorted(registry.inbound.items()):
         target = iconn.spec.settings.get("reply_from")
+        if isinstance(target, EnvRef):
+            dynamic.add(("inbound", iname))
+            continue
         if not isinstance(target, str) or not target:
             continue
         if target in outbound_names:
