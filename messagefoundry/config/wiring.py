@@ -73,7 +73,14 @@ from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 from signal import SIGINT, default_int_handler, getsignal
-from types import CodeType, FunctionType, MappingProxyType, MethodType, ModuleType
+from types import (
+    CodeType,
+    FunctionType,
+    MappingProxyType,
+    MemberDescriptorType,
+    MethodType,
+    ModuleType,
+)
 from typing import Any, Final, Literal, NamedTuple, NoReturn, TypeIs, cast
 
 from pydantic import TypeAdapter, ValidationError
@@ -6180,26 +6187,57 @@ def _is_accepts_container(kind: type) -> bool:
 #: The instructions that load a local, the first parameter included.
 _LOCAL_LOADS: Final = frozenset({"LOAD_FAST", "LOAD_FAST_BORROW", "LOAD_FAST_CHECK"})
 
+#: Combined instructions (Python 3.13 and later) whose SECOND name is the local they leave on top
+#: of the stack, where a ``LOAD_ATTR`` straight after reads off it (``return x, self.getter``).
+_PAIRED_LOCAL_LOADS: Final = frozenset(
+    {"LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW", "STORE_FAST_LOAD_FAST"}
+)
+
+
+def _loads_name(ins: dis.Instruction, name: str, *, cell: bool) -> bool:
+    """Whether ``ins`` leaves the variable ``name`` on top of the stack: a local load, the second
+    half of a combined load, or, when ``name`` is a closure cell here, a ``LOAD_DEREF``."""
+    if ins.opname in _LOCAL_LOADS:
+        return bool(ins.argval == name)
+    if ins.opname in _PAIRED_LOCAL_LOADS:
+        pair = ins.argval
+        return isinstance(pair, tuple) and len(pair) == 2 and pair[1] == name
+    return cell and ins.opname == "LOAD_DEREF" and ins.argval == name
+
+
+def _attributes_loaded_off(code: CodeType, name: str, *, cell: bool) -> set[str]:
+    """The attribute names ``code`` loads straight off the variable ``name``. ``EXTENDED_ARG``
+    prefixes are skipped, so a ``LOAD_ATTR`` with a wide argument still pairs with its load. When
+    ``name`` is a closure cell, code nested in ``code`` that holds it as a free variable reads the
+    same cell, so its loads count too."""
+    instructions = [ins for ins in dis.get_instructions(code) if ins.opname != "EXTENDED_ARG"]
+    found = {
+        ins.argval
+        for previous, ins in itertools.pairwise(instructions)
+        if ins.opname == "LOAD_ATTR"
+        and isinstance(ins.argval, str)
+        and _loads_name(previous, name, cell=cell)
+    }
+    if cell:
+        for const in code.co_consts:
+            if isinstance(const, CodeType) and name in const.co_freevars:
+                found |= _attributes_loaded_off(const, name, cell=True)
+    return found
+
 
 def _first_argument_attributes(code: CodeType) -> set[str]:
     """The attribute names ``code`` loads straight off its first parameter (``self.getter``), read
-    from the bytecode, where a plain local load of it comes right before the ``LOAD_ATTR``. Empty
-    for code with no parameter. Nested code is not read: there ``self`` is a closure cell, not the
-    first parameter. It misses at least a ``self`` loaded by Python 3.14's combined
-    ``LOAD_FAST_BORROW_LOAD_FAST_BORROW`` (as in ``return x, self.getter``), by ``LOAD_DEREF``
-    (when a nested function also uses ``self``), or with an ``EXTENDED_ARG`` before the
-    ``LOAD_ATTR``."""
+    from the bytecode, where a load of it comes right before the ``LOAD_ATTR``: a plain local load,
+    the second half of Python 3.14's combined two-local load, or a ``LOAD_DEREF`` when a nested
+    function also uses ``self``, with any ``EXTENDED_ARG`` before the ``LOAD_ATTR`` skipped. A
+    nested function or lambda that reads ``self`` through its closure cell counts too. Empty for
+    code with no parameter. It misses at least a ``self`` that is rebound before the read, which
+    it still reads as the first parameter, and a ``self`` passed to nested code any other way, such
+    as a default (``lambda s=self: s.getter``)."""
     if not code.co_argcount:
         return set()
     first = code.co_varnames[0]
-    return {
-        ins.argval
-        for previous, ins in itertools.pairwise(dis.get_instructions(code))
-        if ins.opname == "LOAD_ATTR"
-        and isinstance(ins.argval, str)
-        and previous.opname in _LOCAL_LOADS
-        and previous.argval == first
-    }
+    return _attributes_loaded_off(code, first, cell=first in code.co_cellvars)
 
 
 def _accepts_walk(start: object, expand: Callable[[object], Iterable[object]]) -> Iterator[object]:
@@ -6264,15 +6302,21 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
     the attributes a config bound method, or a callable instance's ``__call__``, reads straight off
     its first parameter (``self.getter``) in the bytecode forms :func:`_first_argument_attributes`
     reads, looked up on the bound ``__self__`` or the instance, a method found there bound to it in
-    turn, read with ``inspect.getattr_static``. It does not see at least: a call through
-    ``getattr`` or another computed name, a function in any other module, an attribute read off a
-    local or off an attribute (``self.a.b``), a subclass of a container, an object's methods the
-    walk does not reach by name, a value the predicate builds while it runs, a ``self`` load that
-    :func:`_first_argument_attributes` misses (Python 3.14's combined
-    ``LOAD_FAST_BORROW_LOAD_FAST_BORROW``, ``LOAD_DEREF``, an ``EXTENDED_ARG``), the reads off
-    ``self`` of a method reached as ``Name.attr`` off a module-level instance or class
-    (``FILTER.check(msg)``), since that edge is the plain function with no ``self`` to look them up
-    on, and a classmethod's ``cls.getter``."""
+    turn, read with ``inspect.getattr_static``.
+
+    Engine PR 3347's left list adds these (BACKLOG #5514): a method read as ``Name.attr`` off a
+    module-level instance (``FILTER.check(msg)``) is bound to that instance, and a classmethod
+    found by any static lookup to its class, so their reads off ``self`` and ``cls`` are followed;
+    a ``functools.partial`` with positional arguments has its function's reads off its first
+    parameter looked up on the first argument (``partial(Cls.m, obj)``); a slot's value is read
+    through its member descriptor; and :func:`_first_argument_attributes` reads the combined,
+    ``LOAD_DEREF`` and ``EXTENDED_ARG`` forms of a ``self`` load, and a nested function's reads of
+    ``self`` through its closure. It does not see at least: a call through ``getattr`` or another
+    computed name, a function in any other module, an attribute read off a local or off an
+    attribute (``self.a.b``), a subclass of a container, an object's methods the walk does not
+    reach by name, a value the predicate builds while it runs, a ``self`` load that
+    :func:`_first_argument_attributes` misses, a plain function called off a class with an explicit
+    first argument (``Cls.m(obj, msg)``), and a ``@property`` read through ``self.reader``."""
     # Lazy: both accessor modules are imported by handler code, not by the loader, and reachability
     # imports this module at its top level.
     from messagefoundry.config.reachability import (
@@ -6317,9 +6361,39 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
 
     bound: dict[tuple[int, int], MethodType] = {}
 
+    def method(func: FunctionType, owner: object) -> MethodType:
+        # One bound object per pair, kept alive here, so the walk's seen-by-id set ends a method
+        # that reads itself off ``self`` rather than looping on fresh bindings.
+        return bound.setdefault((id(func), id(owner)), MethodType(func, owner))
+
     def attribute(holder: object, name: str) -> object:
-        # Static, so no author __getattr__ runs for this lookup.
-        return inspect.getattr_static(holder, name, None)
+        """``holder.name`` as the walk follows it, looked up statically, so no author
+        ``__getattr__`` runs. A slot's value is read through its member descriptor, C code. A
+        function found on an instance's class, not in the instance's own ``__dict__``, is bound
+        to the instance, and a classmethod's function to the class, so its reads off ``self`` or
+        ``cls`` are followed (BACKLOG #5514)."""
+        value = inspect.getattr_static(holder, name, None)
+        on_class = issubclass(type(holder), type)
+        if type(value) is MemberDescriptorType and not on_class:
+            try:
+                return value.__get__(holder, type(holder))
+            except (AttributeError, TypeError):
+                return None  # an unset slot holds nothing to follow
+        if issubclass(type(value), classmethod):
+            func = cast("classmethod[Any, ..., object]", value).__func__
+            if issubclass(type(func), FunctionType):
+                owner = holder if on_class else type(holder)
+                return method(cast("FunctionType", func), owner)
+            return value
+        if issubclass(type(value), FunctionType) and not on_class:
+            # inspect.getattr_static reads the instance __dict__ the same way.
+            try:
+                table = object.__getattribute__(holder, "__dict__")
+            except AttributeError:
+                table = {}
+            if not (isinstance(table, dict) and dict.get(table, name) is value):
+                return method(cast("FunctionType", value), holder)
+        return value
 
     def self_reads(func: object, owner: object) -> list[object]:
         # What ``func``, a config function, reads off its first parameter, looked up on ``owner``.
@@ -6330,14 +6404,8 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
         edges: list[object] = []
         for name in _first_argument_attributes(cast("FunctionType", func).__code__):
             value = attribute(owner, name)
-            if not followed(value):
-                continue
-            if issubclass(type(value), FunctionType):
-                # One bound object per pair, kept alive here, so the walk's seen-by-id set ends
-                # a method that reads itself off ``self`` rather than looping on fresh bindings.
-                key = (id(value), id(owner))
-                value = bound.setdefault(key, MethodType(cast("FunctionType", value), owner))
-            edges.append(value)
+            if followed(value):
+                edges.append(value)
         return edges
 
     def expand(obj: object) -> list[object]:
@@ -6358,6 +6426,9 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
         elif issubclass(kind, functools.partial):
             part = cast("functools.partial[object]", obj)
             edges += [value for value in (*part.args, *part.keywords.values()) if followed(value)]
+            if part.args:
+                # partial(Cls.m, obj) calls m with obj as its first parameter.
+                edges += self_reads(part.func, part.args[0])
         elif issubclass(kind, MethodType):
             method = cast("MethodType", obj)
             edges += self_reads(method.__func__, method.__self__)
@@ -6365,9 +6436,10 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
             func = cast("FunctionType", obj)
             edges += [c.value for c in captured_values(func, home) if followed(c.value)]
             # ``Global.attr`` off a class or an instance: captured_values reads it off a module only.
-            # A method found here is never bound (a plain function, or a classmethod whose function
-            # is followed unbound), so self_reads does not run on it: ``FILTER.check``'s reads off
-            # ``self`` and a classmethod's reads off ``cls`` are missed.
+            # attribute() binds a method of a module-level instance (``FILTER.check``) and a
+            # classmethod, so their reads off ``self`` and ``cls`` are followed; a plain function
+            # read off a class (``Cls.m(obj, msg)``) is not bound, since its first argument is
+            # whatever the call passes.
             for holder_name, name in code_names(func.__code__)[1]:
                 holder = func.__globals__.get(holder_name)
                 if holder is not None and not issubclass(type(holder), ModuleType):
