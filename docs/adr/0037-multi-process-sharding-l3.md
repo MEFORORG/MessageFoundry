@@ -168,9 +168,12 @@ that ignores every cancellation, which only an injected spawn can make, is repor
 never cancels a task. On Windows, `supervise` replaces `asyncio.run`'s own SIGINT handler while
 the supervisor runs, so a second Ctrl-C during the drain repeats the stop request instead of
 raising `KeyboardInterrupt` out of the loop, and the drain finishes. One set of handlers spans the
-supervisor and the CRL reload's stop that follows, so a Ctrl-C there, or between the two, cuts
-that stop rather than cancelling the main task. A second Ctrl-C during the drain leaves the
-2026-11-18 note's known-limit list. A `SystemExit` or `KeyboardInterrupt` raised inside a task
-stays on it. So does at least a Ctrl-C that arrives before the handlers are installed, or after
-`supervise` returns, while `asyncio.run`'s teardown runs (it can wait on an abandoned CRL pass's
-worker thread): `asyncio.run`'s own handler takes it, and the exit code, 3 included, is lost.
+supervisor and the CRL reload's stop that follows, so a Ctrl-C during that stop cuts it rather
+than cancelling the main task. A signal between the two is dropped, and the stop runs; a further
+signal cuts it. A second Ctrl-C during the drain leaves the 2026-11-18 note's known-limit list. A
+`SystemExit` or `KeyboardInterrupt` raised inside a task stays on it. So does at least a signal
+that arrives before the handlers are installed, or after `supervise` returns, while
+`asyncio.run`'s teardown runs, which can wait up to 300 s for the executor to shut down, at least
+on an abandoned CRL pass's worker thread. On POSIX the loop handlers stay installed and swallow
+it, so the process can ignore SIGINT and SIGTERM for that long. On Windows `asyncio.run`'s own
+handler takes a Ctrl-C, and the exit code, 3 included, is lost.

@@ -1099,17 +1099,15 @@ async def _stop_crl_reload(
     """Stop ``crl_reload``, and let a shutdown signal cut the wait.
 
     Without this a signal sent while a pass hangs would do nothing until the stop timeout ran out.
-    Here a shutdown signal cancels the stop instead, which abandons the pass, and so does one that
-    arrived after the supervisor returned and before this began. ``route`` is the one
-    :func:`supervise` installed for both phases; without it, this installs its own handlers
-    (:func:`_install_shutdown_handlers`) when ``install_signal_handlers``. Loop handlers stay
-    installed after the stop, so a late signal there stays harmless until the loop closes. On
-    Windows, where the handler is a plain ``signal.signal`` one, it is put back once ``supervise``
-    returns, so at least a Ctrl-C during ``asyncio.run``'s teardown, which can wait on an abandoned
-    pass's worker thread, still reaches ``asyncio.run``'s own handler and loses the exit code. A
-    cut skips the runner's stop-time resolve of the alerts it still has open. Where the handlers
-    are installed, a signal that arrives once the runner has
-    abandoned the pass, while it waits for the pass's cancel to land, is absorbed by the runner,
+    Here a shutdown signal that arrives while the stop runs cancels it instead, which abandons the
+    pass. One that arrived after the supervisor returned and before this began is dropped, not
+    acted on: it asked for the shutdown already under way, and cancelling the stop before its first
+    step would skip the runner's stop altogether; a further signal cuts the wait. ``route`` is the
+    one :func:`supervise` installed for both phases; without it, this installs its own handlers
+    (:func:`_install_shutdown_handlers`) when ``install_signal_handlers``. What a signal during
+    ``asyncio.run``'s teardown does is stated in ADR 0037's BACKLOG #5894 note of 2026-11-28. A cut
+    skips the runner's stop-time resolve of the alerts it still has open. Where the handlers are
+    installed, a signal that arrives once the runner has abandoned the pass, while it waits for the pass's cancel to land, is absorbed by the runner,
     which resolves as usual, and no WARNING is logged here. The abandoned pass's worker thread
     cannot be cancelled: the process can still wait at exit for that thread to return, as the
     runner's :meth:`stop` says."""
@@ -1120,7 +1118,7 @@ async def _stop_crl_reload(
         return True
 
     phase, restore = _shutdown_phase(route, install_signal_handlers)
-    phase.enter(cut)
+    phase.enter(cut, replay=False)
     try:
         await asyncio.wait({stop})
     except asyncio.CancelledError:
@@ -1145,7 +1143,8 @@ async def _run_supervisor(
     *,
     route: _ShutdownRoute | None = None,
 ) -> int:
-    """Run ``supervisor`` until it returns or a shutdown signal arrives; :func:`supervise`'s code.
+    """Run ``supervisor`` until it returns, and return :func:`supervise`'s code. A shutdown signal
+    asks it to stop; it returns once its drain ends.
 
     ``route`` is the one :func:`supervise` installed for both phases; without it, this installs its
     own handlers when ``install_signal_handlers``."""
@@ -1216,8 +1215,9 @@ async def _run_supervisor(
 
 
 class _ShutdownRoute:
-    """Where a shutdown signal goes: the phase that is running, or, when none is or the running one
-    declines it (its ``target`` returns False), the next phase to :meth:`enter`."""
+    """Where a shutdown signal goes: the phase that is running. When none is, or the running one
+    declines it (its ``target`` returns False), the signal is held for the next phase to
+    :meth:`enter`, which acts on it when ``replay`` and otherwise drops it."""
 
     def __init__(self) -> None:
         self._target: Callable[[], bool] | None = None
@@ -1227,11 +1227,12 @@ class _ShutdownRoute:
         if self._target is None or not self._target():
             self._pending = True
 
-    def enter(self, target: Callable[[], bool]) -> None:
+    def enter(self, target: Callable[[], bool], *, replay: bool = True) -> None:
         self._target = target
         if self._pending:
             self._pending = False
-            self.fire()
+            if replay:
+                self.fire()
 
     def leave(self) -> None:
         self._target = None
@@ -1252,9 +1253,8 @@ def _install_shutdown_handlers(callback: Callable[[], None]) -> list[Callable[[]
     """Make every shutdown signal call ``callback`` on the loop, and return the undos to run once
     the phase it serves ends (:func:`_undo_all`).
 
-    Where the loop takes signal handlers, as on POSIX, they go through it, and stay installed after
-    the phase, so a late signal stays harmless until the next phase replaces them or the loop
-    closes. Where it does not, as on Windows, a plain ``signal.signal`` handler replaces the
+    Where the loop takes signal handlers, as on POSIX, they go through it, and stay installed until
+    the loop closes, so a late signal still reaches ``callback``. Where it does not, as on Windows, a plain ``signal.signal`` handler replaces the
     process's own, ``asyncio.run``'s SIGINT handler included, and hands ``callback`` to the loop
     thread-safely; its undo puts the previous handler back. A signal that cannot be given a
     handler, at least off the main thread, is logged at WARNING and keeps whatever handler the

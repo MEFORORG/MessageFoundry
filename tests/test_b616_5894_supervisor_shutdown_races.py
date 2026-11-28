@@ -859,15 +859,37 @@ def test_a_ctrl_c_on_windows_during_the_crl_stop_keeps_the_exit_code() -> None:
 
 @pytest.mark.timeout(30)
 @pytest.mark.asyncio
-async def test_a_signal_between_the_phases_cuts_the_crl_stop_that_follows() -> None:
-    # The supervisor has returned, so its phase declines the signal; the CRL stop takes it on
-    # entry, and does not wait out a hung pass.
+async def test_a_signal_between_the_phases_lets_the_crl_stop_run(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The supervisor has returned, so its phase declines the signal. The CRL stop must still run
+    # its body, not be cancelled before its first step, and nothing may claim a cut.
+    class _QuickCrlReload:
+        def __init__(self) -> None:
+            self.stopping = asyncio.Event()
+            self.stopped = False
+
+        async def stop(self) -> None:
+            self.stopping.set()
+            await asyncio.sleep(0)
+            self.stopped = True
+
     route = _ShutdownRoute()
     route.enter(lambda: False)
     route.fire()
     route.leave()
-    crl = _HungCrlReload()
+    crl = _QuickCrlReload()
     await asyncio.wait_for(_stop_crl_reload(crl, True, route=route), 5)  # type: ignore[arg-type]
+    assert crl.stopping.is_set()
+    assert crl.stopped
+    assert "cut the wait for the CRL reload" not in caplog.text
+    # A further signal, during a stop that hangs, still cuts it.
+    hung = _HungCrlReload()
+    stopping = asyncio.create_task(_stop_crl_reload(hung, True, route=route))  # type: ignore[arg-type]
+    await asyncio.wait_for(hung.stopping.wait(), 5)
+    route.fire()
+    await asyncio.wait_for(stopping, 5)
+    assert "cut the wait for the CRL reload" in caplog.text
 
 
 def test_a_handler_not_installed_from_python_is_restored_as_the_default() -> None:
