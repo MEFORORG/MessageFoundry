@@ -207,12 +207,14 @@ def test_a_line_with_no_password_prints_whole(line: str, call: Callable[[str], s
 
 
 #: KNOWN RESIDUALS of the JDBC member-tail reading, pinned as printed: a tail that ends at a
-#: quote, a separator or a "/" rather than at a ";", whitespace or the end. A red means the
-#: reading changed, and the comment on ``secretscrub._DSN_MEMBER_TAIL`` must change with it.
+#: quote, a separator or a "/" rather than at a ";", whitespace or the end, and one that
+#: whitespace and then a separator follow. A red means the reading changed, and the comment on
+#: ``secretscrub._DSN_MEMBER_TAIL`` must change with it.
 _MEMBER_TAIL_RESIDUALS = (
     ("url='jdbc:sqlserver://db.invalid:1433;sslpassword=P@ss_Sec9' refused", "ss_Sec9"),
     ("jdbc:sqlserver://db.invalid:1433;sslpassword=P@ss_Sec9|x", "ss_Sec9"),
     ("jdbc:sqlserver://db.invalid:1433;sslpassword=P@ss_Sec9/x", "ss_Sec9"),
+    ("jdbc:sqlserver://db.invalid:1433;sslpassword=P@ss_Sec9 = x", "ss_Sec9"),
 )
 
 

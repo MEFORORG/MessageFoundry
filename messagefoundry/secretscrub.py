@@ -173,8 +173,10 @@ alone.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 __all__ = [
     "CREDENTIAL_PLACEHOLDER",
@@ -2382,7 +2384,17 @@ def _mask_member(m: re.Match[str]) -> str:
 # a DSN needs, no quote and no separator. It may still hold a word another pass reads, such as a
 # PHI label (``name=``, ``MRN:``); what keeps that word is :func:`_mask_member_value`'s kept-word
 # rule, as in a member value, not the run's class. Where the run would end at anything but a ";",
-# whitespace or the end, nothing matches, and the narrow pass reads the line as before. A quote does
+# whitespace or the end, or where whitespace or a C0 control and then a ":", "=" or "#" follow it,
+# nothing matches, and the narrow pass reads the line as before. The second limit is the Lander's
+# second hold on engine PR 3397: in ``P@accessToken\x0b=Kv9Sec`` the run ended at the vertical
+# tab, the mask took ``accessToken``, whose separator only spaces and tabs may precede there, as a
+# password word, and the pass after this one that reads the label before ``\s*`` and a separator
+# found none, so ``Kv9Sec`` printed where ``origin/main`` hid it; a differential fuzz found that
+# class in 1,199 of 33,740 lines on the log and support-bundle surfaces, and through the audit tee.
+# Its cost is that a tail the limit refuses prints as on ``origin/main``, whether or not a label
+# ends it, as ``ss_Sec9`` does in ``jdbc:sqlserver://db:1433;sslpassword=P@ss_Sec9 = x``. The
+# audit tee's field scrub and line choice read without this pass
+# (:func:`dsn_readings_as_before_batch_20010` says why). A quote does
 # not end it: tried, a differential fuzz found a value ``origin/main`` hid printed in 56 of 600,000
 # line and surface pairs, at least on the store error path after a camelCase label, as in
 # ``cfg accessToken=jdbc:sqlserver://svc:1433;sslpassword=P@Sec'q@p%40Kv9@h;...``. The cost is that
@@ -2411,7 +2423,7 @@ _DSN_MEMBER_TAIL = re.compile(
     + _MEMBER_KEY_RUN
     + r"=)[^\s/@]++@(?P<dsn_member_tail>(?:"
     + _DSN_RUN_CHAR
-    + r")++)(?=[;\s]|\Z)"
+    + r")++)(?=[;\s]|\Z)(?![\s\x00-\x1f]*+[:=#])"
 )
 
 
@@ -3073,6 +3085,30 @@ def has_credential_like_segment(text: str) -> bool:
     return False
 
 
+#: False inside :func:`dsn_readings_as_before_batch_20010`, which :func:`_run` reads.
+_BATCH_20010_DSN_READINGS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "messagefoundry_batch_20010_dsn_readings", default=True
+)
+
+
+@contextlib.contextmanager
+def dsn_readings_as_before_batch_20010() -> Iterator[None]:
+    """Within it, every scrub here reads the DSN passes as before batch 20010 (BACKLOG #5386):
+    without :data:`_DSN_MEMBER_TAIL` and without the two readings that batch added to
+    :data:`_WIDE_DSN_PASSWORD`, as ``new_dsn_readings`` False reads them. For the audit tee's
+    field scrub and line choice (``store/audit_tee.py``), which compare readings of a value with
+    its C0 controls written, read as spaces, removed and JSON-escaped, and withhold a field, or
+    ship the line from before the field scrub, where those readings disagree. Those readings each
+    take the batch's readings differently, so with them the tee withheld or shipped where
+    ``origin/main`` did not, and a value ``origin/main`` hid printed (the Lander's second hold on
+    engine PR 3397, and code review). The handlers still read the line the tee ships with them."""
+    token = _BATCH_20010_DSN_READINGS.set(False)
+    try:
+        yield
+    finally:
+        _BATCH_20010_DSN_READINGS.reset(token)
+
+
 def _run(
     text: str,
     placeholder: str,
@@ -3113,7 +3149,9 @@ def _run(
 
     ``new_dsn_readings`` False leaves out :data:`_DSN_MEMBER_TAIL`, and applies the widened pass
     less the two readings batch 20010 added (:func:`_without_new_dsn_readings`), for
-    :func:`scrub_credentials_without_tails`, which says why."""
+    :func:`scrub_credentials_without_tails`, which says why. Inside
+    :func:`dsn_readings_as_before_batch_20010` every run reads as with it False."""
+    new_dsn_readings = new_dsn_readings and _BATCH_20010_DSN_READINGS.get()
     apply = _plain_sub if sub is None else sub
     # FIRST, so no label pass reads a key body (BACKLOG #5550; see the pattern).
     if _admits(folded, _KEY_BLOCK_HINT):

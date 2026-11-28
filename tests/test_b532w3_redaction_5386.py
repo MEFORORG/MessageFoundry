@@ -382,6 +382,29 @@ def test_the_member_tail_head_is_the_narrow_head_and_its_key_qualifier_the_membe
     assert scrub_mod._DSN_KEY_QUALIFIER not in scrub_mod._DSN_RUN_STOP
 
 
+def test_the_member_tail_declines_a_tail_whitespace_and_a_separator_follow() -> None:
+    """``_DSN_MEMBER_TAIL`` reads no tail that whitespace or a C0 control and then a separator
+    follow, so its mask cannot take a label a later pass reads there; its comment says why."""
+    tail = scrub_mod._DSN_MEMBER_TAIL
+    for gap in ("\x0b", "\x1c", "\x85", "\xa0", "\u2028", "\u3000", " \x0b", " "):
+        assert tail.search(f"jdbc:sqlserver://db:1433;sslpassword=P@accessToken{gap}=Kv9;") is None
+    assert tail.search("jdbc:sqlserver://db:1433;sslpassword=P@accessToken;") is not None
+    assert tail.search("jdbc:sqlserver://db:1433;sslpassword=P@ss_Sec9\x0bx;") is not None
+
+
+def test_the_switch_reads_the_dsn_passes_as_before_batch_20010_and_restores() -> None:
+    """Inside ``dsn_readings_as_before_batch_20010`` the scrub reads a line the batch's readings
+    hide as ``origin/main`` did, and outside it, again with them."""
+    line = "jdbc:sqlserver://db.invalid:1433;user=svc;sslpassword=P@ss_Sec9;"
+    assert "ss_Sec9" not in scrub_credentials(line)
+    with scrub_mod.dsn_readings_as_before_batch_20010():
+        assert "ss_Sec9" in scrub_credentials(line)
+        assert scrub_credentials(line) == scrub_mod.scrub_credentials_without_tails(
+            line, new_dsn_readings=False
+        )
+    assert "ss_Sec9" not in scrub_credentials(line)
+
+
 @pytest.mark.parametrize("call", [redact_log_line, _chain_then_bundle], ids=_IDS[2:])
 def test_the_bundle_still_hides_a_camelcase_value_after_a_jdbc_member(
     call: Callable[[str], str],
@@ -514,6 +537,8 @@ _MEMBER_TAIL_SHAPES: tuple[tuple[str, Callable[[int], str]], ...] = (
     ("a tail with no terminator", lambda n: "jdbc:x://db:1;pwd=P@" + "a" * n + "'"),
     ("a tail of label stops", lambda n: "jdbc:x://db:1;pwd=P@" + ("acc" * n)[:n] + "'"),
     ("glued heads", lambda n: ("a://b:;pwd=" * n)[:n]),
+    ("a tail before a whitespace run", lambda n: "jdbc:x://db:1;pwd=P@a" + (" \x0b" * n)[:n] + "x"),
+    ("tails before whitespace runs", lambda n: ("a://b:;pwd=P@a " * n)[:n] + "="),
 )
 
 _MEMBER_SHAPES: tuple[tuple[str, Callable[[int], str]], ...] = (
