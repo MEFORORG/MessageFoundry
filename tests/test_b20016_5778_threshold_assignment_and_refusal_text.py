@@ -28,6 +28,7 @@ from messagefoundry.config.models import (
     ActiveWindow,
     BatchConfig,
     BuildupThreshold,
+    RetryPolicy,
     SaturationThreshold,
     Schedule,
     StallThreshold,
@@ -103,9 +104,11 @@ def test_a_good_assignment_still_lands() -> None:
     buildup.max_depth = 25
     buildup.max_oldest_seconds = 90
     assert (buildup.max_depth, buildup.max_oldest_seconds) == (25, 90.0)
+    assert type(buildup.max_oldest_seconds) is float
     stall = StallThreshold()
     stall.max_oldest_seconds = 600
     assert stall.max_oldest_seconds == 600.0
+    assert type(stall.max_oldest_seconds) is float
     saturation = SaturationThreshold()
     saturation.sustain_samples = 3
     assert saturation.sustain_samples == 3
@@ -221,3 +224,30 @@ def test_the_tables_still_load_when_valid() -> None:
     assert out.outbound["OB"].buildup == BuildupThreshold(max_depth=5)
     inb = _load("[inbound.schedule]\n" + _window_table("inbound"), direction="inbound")
     assert inb.inbound["IB"].schedule == Schedule(windows=[_window()])
+
+
+@pytest.mark.parametrize(
+    ("model", "typo"),
+    [
+        (BuildupThreshold, "max_dpeth"),
+        (StallThreshold, "max_oldest_secs"),
+        (SaturationThreshold, "sustain_sample"),
+        (RetryPolicy, "max_attempt"),
+    ],
+)
+def test_a_code_first_typo_is_refused_not_dropped(model: type[BaseModel], typo: str) -> None:
+    """A misspelt keyword is refused at construction, as the same typo assigned is, rather than
+    dropped with the dimension left at its default."""
+    with pytest.raises(ValidationError, match=typo):
+        model(**{typo: 5})
+
+
+@pytest.mark.parametrize("field", ["start", "end"])
+def test_a_collapsed_span_is_refused_from_either_end(field: str) -> None:
+    window = _window()
+    other = window.end if field == "start" else window.start
+    with pytest.raises(ValidationError, match="start and end must differ"):
+        setattr(window, field, other)
+    assert (window.start, window.end) == (time(8, 0), time(17, 0))
+    with pytest.raises(ValidationError, match="start and end must differ"):
+        ActiveWindow(days=[0], start="08:00", end="08:00")  # type: ignore[arg-type]

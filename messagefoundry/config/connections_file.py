@@ -1026,8 +1026,8 @@ def _policy(  # noqa: UP047
     row limit (BACKLOG #5778). It is rendered and raised after the handler ends, so the pydantic
     error, whose text quotes the value, is on neither chain of the refusal. A validator's own
     message is shown as written, so a policy-model validator must name its rule, never the value.
-    Any other exception is not caught: it is a defect in a model, not a refusal of the operator's
-    table.
+    Only a ``ValidationError`` is caught here; any other exception from the model propagates with
+    its own text and traceback, since it is not a refusal of the operator's table.
 
     ``strict``, the default, refuses a value of the wrong TOML type instead of coercing it, so
     ``max_attempts = "3"``, ``max_depth = true`` or ``max_count = 10.0`` is a load error rather than

@@ -26,6 +26,7 @@ from pydantic import (
     Field,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -510,7 +511,7 @@ class RetryPolicy(NumbersRefuseBool):
 
     # Assignment is validated too, so a code-first ``policy.backoff_seconds = 0`` cannot step around
     # the bounds below.
-    model_config = ConfigDict(validate_assignment=True)
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     max_attempts: int | None = 100
     backoff_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
@@ -569,7 +570,7 @@ class BuildupThreshold(NumbersRefuseBool):
     infinite age loads as ``None``, the dimension off (:func:`infinite_age_is_off`). Assignment is
     validated too, so a code-first ``threshold.max_depth = 0`` is refused as construction is."""
 
-    model_config = ConfigDict(validate_assignment=True)
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     max_depth: int | None = Field(default=None, ge=1)
     max_oldest_seconds: float | None = Field(default=300.0, gt=0)
@@ -596,7 +597,7 @@ class StallThreshold(NumbersRefuseBool):
     :class:`BuildupThreshold` gives (BACKLOG #5778). An infinite age loads as ``None``, off. Assignment
     is validated, as on :class:`BuildupThreshold`."""
 
-    model_config = ConfigDict(validate_assignment=True)
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     max_oldest_seconds: float | None = Field(default=None, gt=0)
 
@@ -638,7 +639,7 @@ class SaturationThreshold(NumbersRefuseBool):
     1 or 0, by the guard the settings sections share (BACKLOG #5509). Assignment is validated, as on
     :class:`BuildupThreshold` (BACKLOG #5778)."""
 
-    model_config = ConfigDict(validate_assignment=True)
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     sustain_samples: int | None = Field(default=None, ge=2)
     min_growth: int = Field(
@@ -675,8 +676,7 @@ class ActiveWindow(NumbersRefuseBool):
     @field_validator("days")
     @classmethod
     def _check_days(cls, days: frozenset[int]) -> frozenset[int]:
-        # The refusal names the rule, not the value, as every policy-table refusal does (BACKLOG
-        # #5778): the load error is printed to at least stderr, the IDE and CI logs.
+        # Names the rule, never the value: connections_file._policy says why (BACKLOG #5778).
         if any(d < 0 or d > 6 for d in days):
             raise ValueError(
                 "active-window days must be datetime.weekday() ordinals 0..6 (0=Mon, 6=Sun)"
@@ -688,15 +688,16 @@ class ActiveWindow(NumbersRefuseBool):
     def _check_timezone(cls, tz: str) -> str:
         # Resolve the IANA name at load so a typo fails loud in dry-run / `messagefoundry check`,
         # not silently at the first schedule tick. ZoneInfo is stdlib (no new dependency).
-        # The refusal is raised outside the handler and quotes neither the name nor ZoneInfo's own
-        # text, which repeats it (BACKLOG #5778).
+        # Names the rule, never the value (connections_file._policy, BACKLOG #5778), and is raised
+        # after the handler, so ZoneInfo's own text, which repeats the name, is not chained.
+        known = True
         try:
             ZoneInfo(tz)
         except (ZoneInfoNotFoundError, ValueError):
-            pass
-        else:
-            return tz
-        raise ValueError("active-window timezone is not a known IANA zone name, such as UTC")
+            known = False
+        if not known:
+            raise ValueError("active-window timezone is not a known IANA zone name, such as UTC")
+        return tz
 
     @field_validator("start", "end")
     @classmethod
@@ -712,25 +713,21 @@ class ActiveWindow(NumbersRefuseBool):
             )
         return value
 
-    def __setattr__(self, name: str, value: Any) -> None:
-        # pydantic stores an assigned value before it runs the ``after`` span check, so a refused
-        # ``window.end = window.start`` would leave that span in place. Put the field back.
-        before = self.__dict__.get(name)
-        try:
-            super().__setattr__(name, value)
-        except ValidationError:
-            if name in type(self).model_fields:
-                self.__dict__[name] = before
-            raise
-
-    @model_validator(mode="after")
-    def _check_span(self) -> ActiveWindow:
-        if self.start == self.end:
+    @field_validator("start", "end")
+    @classmethod
+    def _check_span(cls, value: time, info: ValidationInfo) -> time:
+        # A field validator, not an ``after`` model validator: pydantic stores an assigned value
+        # before an ``after`` model validator runs, so a refused ``window.end = window.start``
+        # would leave that span in place. Here the other end is read from ``info.data``, which at
+        # construction holds ``start`` by the time ``end`` is checked, and on assignment holds
+        # both.
+        other = info.data.get("end" if info.field_name == "start" else "start")
+        if other is not None and value == other:
             raise ValueError(
                 "active-window start and end must differ (start == end is ambiguous — use "
                 "00:00..00:00 is not allowed; express a full day as a distinct start/end)"
             )
-        return self
+        return value
 
     def contains(self, now_utc: datetime) -> bool:
         """Whether ``now_utc`` (a timezone-aware UTC instant) lies within this window, evaluated in the
@@ -762,7 +759,8 @@ class Schedule(BaseModel):
     **availability** windows — the connection is UP *inside* any window and parked outside. With
     ``invert=True`` they are **maintenance** windows — the connection is parked *inside* any window and
     UP outside (the way to say "down every night 02:00–03:00 for the partner's maintenance").
-    Assignment is validated (BACKLOG #5778)."""
+    Assignment is validated (BACKLOG #5778); a ``windows`` list changed in place, such as by
+    ``windows.clear()``, is not."""
 
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
