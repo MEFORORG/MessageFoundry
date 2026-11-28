@@ -60,6 +60,27 @@ class FakeEditor {
     this.open?.();
   }
 
+  private landedGate: Promise<void> | undefined;
+  private openLanded: (() => void) | undefined;
+  private signalLanded: (() => void) | undefined;
+
+  /**
+   * Hold the next apply open AFTER its write has changed the text and before it returns, the window
+   * between the document change and the drain's record(). Resolves once the text has changed.
+   */
+  holdLanded(): Promise<void> {
+    this.landedGate = new Promise<void>((resolve) => {
+      this.openLanded = resolve;
+    });
+    return new Promise<void>((resolve) => {
+      this.signalLanded = resolve;
+    });
+  }
+
+  releaseLanded(): void {
+    this.openLanded?.();
+  }
+
   get rebase(): { rebaser: QueuedEditRebaser; readSource: () => string; onAck: (a: RowSourceAck) => void } {
     return { rebaser: this.rebaser, readSource: () => this.text, onAck: (a) => void this.acks.push(a) };
   }
@@ -81,8 +102,16 @@ class FakeEditor {
     assert.ok(m, `the fake row is not a set call: ${row}`);
     lines[msg.lineStart - 1] = msg.name === "path" ? ROW(String(msg.value), m[2]) : ROW(m[1], String(msg.value));
     const after = lines.join("\n");
+    // As applyOne does: the write is registered before the document changes.
+    this.rebaser.pend({ before, after });
     this.text = after;
     this.applied.push(String(msg.value));
+    const landed = this.landedGate;
+    this.landedGate = undefined;
+    if (landed) {
+      this.signalLanded?.();
+      await landed;
+    }
     return { before, after };
   };
 }
@@ -239,6 +268,7 @@ suite("Steps edit -- the rebaser keeps the shown projection's buffer by position
     const b1 = src("1", "0", "0");
     const b2 = src("1", "1", "0");
     r.project(1, b0);
+    r.pend({ before: b0, after: b1 }); // applyOne registers W1 before it changes the document
     const at = r.mark(b1); // the debounced render reads b1 before W1 is recorded
     r.record(e("a", "1", row("0", "0", "0"), 1), { before: b0, after: b1 }, "typed");
     const w2 = r.rebase(e("b", "1", row("0", "0", "0"), 1), () => b1);
@@ -261,6 +291,7 @@ suite("Steps edit -- the rebaser keeps the shown projection's buffer by position
     r.project(1, b0);
     r.record(e("a", "1", row("0", "0", "0"), 1), { before: b0, after: b1 }, "typed");
     r.record(e("a", "0", row("1", "0", "0"), 1), { before: b1, after: b0 }, "typed");
+    r.pend({ before: b0, after: b1 });
     const at = r.mark(b1);
     r.record(e("a", "1", row("0", "0", "0"), 1), { before: b0, after: b1 }, "typed");
     const b2 = src("1", "1", "0");
@@ -294,6 +325,144 @@ suite("Steps edit -- the rebaser keeps the shown projection's buffer by position
     r.record(edit("X", "value", ROW("PID-5", "A"), 2), { before: b1, after: source("PID-5", "X") }, "typed");
     const msg = edit("Y", "path", ROW("PID-5", "A"), 2);
     assert.strictEqual(r.rebase(msg, () => source("PID-5", "X")).expectSrc, ROW("PID-5", "X"));
+  });
+
+  // Review round-5692585a6a8b of f18c819: a render that read an in-flight write's output was placed by
+  // guessing "the mark's position plus one", which fails on each of the four paths below. The write is
+  // now registered (pend) before it changes the document, and the render names it. Each test fails at
+  // f18c819 and passes with the registration; what origin/main does on each sequence is in its comment.
+  const b000 = src("0", "0", "0");
+  const b100 = src("1", "0", "0");
+  const b110 = src("1", "1", "0");
+
+  test("path 1: a projection that trims the chain to start at the in-flight write still places a late render", () => {
+    // f18c819 required the mark's own position to be in the chain, so the trim made the late render
+    // restart it and page 4's edit was refused. origin/main carries it.
+    const r = new QueuedEditRebaser();
+    r.project(1, b000);
+    r.pend({ before: b000, after: b100 });
+    const late = r.mark(b100); // render R2 reads W1's output before W1 is recorded
+    r.record(e("a", "1", row("0", "0", "0"), 1), { before: b000, after: b100 }, "typed");
+    r.project(2, b100, r.mark(b100)); // R3
+    r.project(3, b100, r.mark(b100)); // R4: both kept bases are W1, so the chain now starts at W1
+    r.pend({ before: b100, after: b110 });
+    r.record(e("b", "1", row("1", "0", "0"), 3), { before: b100, after: b110 }, "typed");
+    r.project(4, b100, late); // R2 finishes last: page 4 shows W1's output
+    const c = e("c", "5", row("1", "0", "0"), 4);
+    assert.strictEqual(r.rebase(c, () => b110).expectSrc, row("1", "1", "0"));
+  });
+
+  test("path 2: an in-flight write that record() places by restarting the chain", () => {
+    // After an unrecorded undo, W2 read its own projection's buffer, so record() restarts the chain
+    // and W2 lands two positions after the render's mark. f18c819 looked one position on, missed it,
+    // and page 2's edit was refused. origin/main carries it.
+    const r = new QueuedEditRebaser();
+    const b010 = src("0", "1", "0");
+    const b011 = src("0", "1", "1");
+    r.project(1, b000);
+    r.record(e("a", "1", row("0", "0", "0"), 1), { before: b000, after: b100 }, "typed");
+    // An undo puts b000 back, unrecorded; page 1 then types b, sent as posted.
+    r.pend({ before: b000, after: b010 });
+    const at = r.mark(b010);
+    r.record(e("b", "1", row("0", "0", "0"), 1), { before: b000, after: b010 }, "typed");
+    const w3 = r.rebase(e("c", "1", row("0", "0", "0"), 1), () => b010);
+    assert.strictEqual(w3.expectSrc, row("0", "1", "0"));
+    r.pend({ before: b010, after: b011 });
+    r.record(w3, { before: b010, after: b011 }, "typed");
+    r.project(2, b010, at);
+    assert.strictEqual(r.rebase(e("a", "5", row("0", "1", "0"), 2), () => b011).expectSrc, row("0", "1", "1"));
+  });
+
+  test("path 3: a render that read an in-flight write's output while the chain was latched", () => {
+    // f18c819's mark() returned nothing while latched, so the render restarted the chain and page 2's
+    // edit was refused. origin/main carries it.
+    const r = new QueuedEditRebaser();
+    r.project(1, b000);
+    r.latch();
+    r.pend({ before: b000, after: b100 });
+    const at = r.mark(b100);
+    r.record(e("a", "1", row("0", "0", "0"), 1), { before: b000, after: b100 }, "typed");
+    const w2 = r.rebase(e("b", "1", row("0", "0", "0"), 1), () => b100);
+    assert.strictEqual(w2.expectSrc, row("1", "0", "0"));
+    r.pend({ before: b100, after: b110 });
+    r.record(w2, { before: b100, after: b110 }, "typed");
+    r.project(2, b100, at);
+    assert.strictEqual(r.rebase(e("c", "5", row("1", "0", "0"), 2), () => b110).expectSrc, row("1", "1", "0"));
+  });
+
+  test("path 3b: a render projected before the in-flight write is recorded awaits that write", () => {
+    // f18c819 restarted the chain at the render's buffer and dropped projection 1, so record(W1)
+    // latched and page 1's W2, queued behind W1, was refused. origin/main refuses W2 too.
+    const r = new QueuedEditRebaser();
+    r.project(1, b000);
+    r.pend({ before: b000, after: b100 });
+    r.project(2, b100, r.mark(b100));
+    r.record(e("a", "1", row("0", "0", "0"), 1), { before: b000, after: b100 }, "typed");
+    const w2 = r.rebase(e("b", "1", row("0", "0", "0"), 1), () => b100);
+    assert.strictEqual(w2.expectSrc, row("1", "0", "0"), "page 1's queued edit is carried over W1");
+    r.pend({ before: b100, after: b110 });
+    r.record(w2, { before: b100, after: b110 }, "typed");
+    assert.strictEqual(r.rebase(e("c", "5", row("1", "0", "0"), 2), () => b110).expectSrc, row("1", "1", "0"));
+    // The owner's ruling on finding 1 stands here too: page 2 never showed page 1's typed b.
+    const b = e("b", "2", row("1", "0", "0"), 2);
+    assert.strictEqual(r.rebase(b, () => b110), b);
+  });
+
+  test("a discarded pending write leaves the chain as it was, and a render of its output restarts it", () => {
+    const r = new QueuedEditRebaser();
+    r.project(1, b000);
+    r.record(e("a", "1", row("0", "0", "0"), 1), { before: b000, after: b100 }, "typed");
+    r.pend({ before: b100, after: b110 });
+    const at = r.mark(b110);
+    r.record(e("b", "1", row("1", "0", "0"), 1), undefined, "typed"); // applyEdit refused it
+    // The chain still ends at W1: projection 1's edit of c is carried over it.
+    assert.strictEqual(r.rebase(e("c", "5", row("0", "0", "0"), 1), () => b100).expectSrc, row("1", "0", "0"));
+    // A render that read the discarded write's output names no position in the chain.
+    r.project(2, b110, at);
+    const c = e("c", "5", row("1", "1", "0"), 2);
+    assert.strictEqual(r.rebase(c, () => b110), c, "a new chain at b110: nothing written since");
+    const old = e("c", "5", row("0", "0", "0"), 1);
+    assert.strictEqual(r.rebase(old, () => b110), old, "projection 1 is dropped with the restart");
+  });
+});
+
+suite("Steps edit -- a render in the window between a write's document change and its record (BACKLOG #5943)", () => {
+  test("drainEdits: a render projected in the window keeps the chain for a typed write", async () => {
+    // Path 3b through the drain. f18c819 refused page 1's queued path edit; origin/main refuses it too.
+    const ed = new FakeEditor(source());
+    const guard = new EditLoopGuard();
+    const landed = ed.holdLanded();
+    const first = drainEdits(guard, edit("A"), ed.apply, undefined, undefined, ed.rebase);
+    await landed;
+    ed.rebaser.project(2, ed.text, ed.rebaser.mark(ed.text)); // the debounced render, in the window
+    await drainEdits(guard, edit("PID-7", "path"), ed.apply, undefined, undefined, ed.rebase); // queued
+    ed.releaseLanded();
+    await first;
+    // Page 2 shows A, not page 1's path; its edit of the value is carried over the path write.
+    await drainEdits(guard, edit("B", "value", ROW("PID-5", "A"), 2), ed.apply, undefined, undefined, ed.rebase);
+    assert.deepStrictEqual(ed.refused, []);
+    assert.strictEqual(ed.text, source("PID-7", "B"));
+    assert.strictEqual(guard.isEditing, false);
+  });
+
+  test("drainHeldEdits: a pick as the in-flight write, with a render projected in the window", async () => {
+    // f18c819 refused page 1's typed value, queued behind the pick. origin/main records no pick and
+    // refuses it too.
+    const ed = new FakeEditor(source());
+    const guard = new EditLoopGuard();
+    const landed = ed.holdLanded();
+    const picking = pick(guard, ed, { ...edit("PID-7", "path"), arrival: ed.rebaser.arrive() });
+    await landed;
+    ed.rebaser.project(2, ed.text, ed.rebaser.mark(ed.text));
+    await drainEdits(guard, edit("NEW"), ed.apply, undefined, undefined, ed.rebase); // queued
+    ed.releaseLanded();
+    await picking;
+    assert.deepStrictEqual(ed.refused, [], "the queued typed edit is carried over the pick");
+    // Page 2 shows the picked path; its edit of the path is carried over page 1's value write.
+    await drainEdits(guard, edit("PID-9", "path", ROW("PID-7", "OLD"), 2), ed.apply, undefined, undefined, ed.rebase);
+    assert.deepStrictEqual(ed.refused, []);
+    assert.strictEqual(ed.text, source("PID-9", "NEW"));
+    assert.strictEqual(guard.isEditing, false);
   });
 });
 
@@ -591,6 +760,15 @@ suite("Steps edit -- the provider wires the acknowledgement and the pick drain (
     const parse = render.indexOf("await lensParseStdin(");
     assert.ok(readAt >= 0 && mark > readAt && parse > mark, "the mark is taken with the read, before the await");
     assert.ok(render.includes("rebaser.project(projection, source, at);"));
+  });
+
+  test("applyOne registers its write with the rebaser before it changes the document", () => {
+    const src = read("src", "stepsView.ts");
+    const body = src.slice(src.indexOf("const applyOne = async"), src.indexOf("const rebase: EditRebase ="));
+    const pend = body.indexOf("rebaser.pend(write);");
+    const applyEdit = body.indexOf("await vscode.workspace.applyEdit(edit)");
+    assert.ok(pend >= 0 && applyEdit > pend, "pend precedes the document change");
+    assert.ok(body.includes("return write;"), "the drain records the same write it registered");
   });
 
   test("the acknowledgement is posted with the channel token, only to the projection it names", () => {

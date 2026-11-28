@@ -396,8 +396,9 @@ export class StepsEditorProvider implements vscode.CustomTextEditorProvider {
       // view-models keeps every row's `expectSrc` aligned with the projected buffer (F7). Static parse —
       // never imports/executes the module (a module whose top level would raise still parses, §5).
       const source = document.getText();
-      // Where the rebaser's chain stood when this buffer was read: a write can land while the parse is
-      // awaited, and the page this render sets still shows `source`, not the write (BACKLOG #5943).
+      // What this buffer was when it was read: the chain's end, or a pending write's output that the
+      // drain has not recorded yet. A write can land while the parse is awaited, and the page this
+      // render sets still shows `source`, not the write (BACKLOG #5943).
       const at = rebaser.mark(source);
       let parse: LensParseResult | null = null;
       let error: string | null = null;
@@ -510,10 +511,14 @@ export class StepsEditorProvider implements vscode.CustomTextEditorProvider {
         document.positionAt(document.getText().length),
       );
       edit.replace(document.uri, fullRange, outcome.source);
+      const write = { before, after: outcome.source };
+      // Registered before the document changes, so a render that reads the output before the drain
+      // records the write is placed at it; the drain's record() confirms or discards it (#5943).
+      rebaser.pend(write);
       if (!(await vscode.workspace.applyEdit(edit))) {
         return undefined;
       }
-      return { before, after: outcome.source };
+      return write;
     };
 
     // One edit at a time. A change that races an in-flight rewrite is NOT dropped — it is queued and

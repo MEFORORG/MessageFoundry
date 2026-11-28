@@ -415,7 +415,8 @@ suite("Steps edit -- the provider wires the rebase (BACKLOG #5943)", () => {
     assert.ok(capture >= 0 && send > capture, "`before` is read before lens rewrite is awaited");
     assert.ok(/spec,\s*before,/.test(applyOne), "the buffer sent is `before` itself");
     const landed = applyOne.indexOf("if (!(await vscode.workspace.applyEdit(edit)))");
-    const ret = applyOne.indexOf("return { before, after: outcome.source };");
+    const ret = applyOne.indexOf("return write;");
+    assert.ok(applyOne.includes("const write = { before, after: outcome.source };"));
     assert.ok(landed >= 0 && ret > landed, "the write is returned only after applyEdit reports it landed");
   });
 

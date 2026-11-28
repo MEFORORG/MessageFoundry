@@ -3050,7 +3050,9 @@ export type EditKind = "typed" | "pick";
 /**
  * What a drain is given to carry an edit's `expectSrc` over the writes since its page was projected
  * (BACKLOG #5943). `onAck` posts a {@link RowSourceAck} to the page; a throw from it, from `readSource`
- * or from the rebaser is logged and latches the rebase off.
+ * or from the rebaser is logged and latches the rebase off. The drain's `apply` registers each write
+ * with {@link QueuedEditRebaser.pend} before it changes the document; the drain records every edit it
+ * applies, written or not, which settles that write.
  */
 export interface EditRebase {
   rebaser: QueuedEditRebaser;
@@ -3254,20 +3256,38 @@ interface ChainWrite {
   readonly projection: number;
 }
 
-/** A projection an edit may still be rebased from: its buffer, and that buffer's chain position. */
-interface KeptProjection {
-  readonly source: string;
-  base: number | undefined;
+/**
+ * A write registered with {@link QueuedEditRebaser.pend} before it is applied to the document, so a
+ * render that reads its output before {@link QueuedEditRebaser.record} runs can name it. `record`
+ * settles it: `seq` is the chain position it was recorded at, or stays `undefined` when it was
+ * discarded.
+ */
+interface PendingWrite {
+  readonly before: string;
+  readonly after: string;
+  seq: number | undefined;
+  settled: boolean;
 }
 
 /**
- * Where the chain stood when a render read the buffer it projects ({@link QueuedEditRebaser.mark}): the
- * chain's end position then, and whether the buffer read was exactly that end. Positions are never
- * reused, so a mark from an earlier chain names no buffer.
+ * A projection an edit may still be rebased from: its buffer, and that buffer's chain position. A
+ * projection whose render read a pending write's output has no base until that write is settled, and
+ * `awaiting` names the write until then.
+ */
+interface KeptProjection {
+  readonly source: string;
+  base: number | undefined;
+  awaiting: PendingWrite | undefined;
+}
+
+/**
+ * What a render read ({@link QueuedEditRebaser.mark}): the chain's end position when the buffer read was
+ * exactly the chain's end, or the pending write when it was that write's output. Neither means the
+ * buffer has no position. Positions are never reused, so a mark from an earlier chain names no buffer.
  */
 export interface ChainMark {
-  readonly seq: number;
-  readonly exact: boolean;
+  readonly seq: number | undefined;
+  readonly write: PendingWrite | undefined;
 }
 
 /**
@@ -3284,13 +3304,15 @@ export interface ChainMark {
  * a new chain there. So does an unexpected rejection or a throw.
  *
  * Every projection gets an id, which the page echoes in each edit ({@link EditMessage.projection}), and
- * a BASE: the chain position of the buffer it was projected from. The provider takes it with
- * {@link mark} when render reads the buffer, before the parse is awaited, so a render that finishes
- * after a write has landed still names the buffer the page shows by position: the chain's end at the
- * read, or the write after it when the render read that write's output before it was recorded. Buffer
- * text only confirms that position, never picks one.
- * The rebaser keeps the newest projection and the one before it when that one still has a base, and
- * drops every write before the older base. An edit from any other projection is sent as posted.
+ * a BASE: the chain position of the buffer it was projected from. The provider registers each write
+ * with {@link pend} before it applies it to the document, and takes a {@link mark} when render reads the
+ * buffer, before the parse is awaited. So a render that finishes after a write has landed still names
+ * the buffer the page shows by position: the chain's end at the read, or the pending write whose output
+ * it read, which takes the position {@link record} gives that write, or none when the write is
+ * discarded. A render of any other buffer starts a new chain at it. Buffer text only confirms a
+ * position, never picks one.
+ * The rebaser keeps the newest projection and the one before it, and drops every write before the
+ * older of their bases. An edit from any other projection, or from one with no base, is sent as posted.
  *
  * What the page shows is decided by evidence, not inferred from buffers. A page shows its own base, and
  * the value of each param it typed itself, in the field it typed into. It does not show a pick until it
@@ -3325,6 +3347,8 @@ export class QueuedEditRebaser {
   private projections = new Map<number, KeptProjection>();
   private arrivals = 0;
   private latest: number | undefined;
+  // The write being applied to the document, registered before it is applied (pend), until record().
+  private pending: PendingWrite | undefined;
   // Per projection, per row (`lineStart lineEnd`), the versions acknowledged to that page, oldest first.
   private readonly acked = new Map<number, Map<string, number[]>>();
 
@@ -3382,65 +3406,92 @@ export class QueuedEditRebaser {
   }
 
   /**
-   * Where the chain stands as render reads `source`, or `undefined` when there is no chain. Call it where
-   * render reads the buffer. A buffer that is not the chain's end may be the output of a write applied
-   * but not yet recorded, which {@link project} then finds at the next position.
+   * Settle `pending`: at chain position `seq`, or discarded when `seq` is `undefined`. A projection
+   * awaiting it takes that position as its base, or none.
    */
-  mark(source: string): ChainMark | undefined {
-    if (this.start === undefined) {
-      return undefined;
-    }
-    return { seq: this.endSeq, exact: source === this.bufferAt(this.endSeq) };
-  }
-
-  /**
-   * The chain position of `source` for a render that read it at `at`. A buffer read at the chain's end
-   * is that position. Any other buffer is placed only at the position just after `at`: writes are applied
-   * one at a time, so the only write a render can read before it is recorded is the next one, typed or
-   * picked (BACKLOG #5943). A buffer it is not, such as one after an undo, has no position. With no
-   * usable mark, `source` is placed only at the chain's end.
-   */
-  private locate(source: string, at: ChainMark | undefined): number | undefined {
-    if (this.start === undefined) {
-      return undefined;
-    }
-    if (at !== undefined && at.seq >= this.startSeq) {
-      const seq = at.exact ? at.seq : at.seq + 1;
-      if (this.bufferAt(seq) === source) {
-        return seq;
+  private settle(pending: PendingWrite, seq: number | undefined): void {
+    pending.settled = true;
+    pending.seq = seq;
+    for (const p of this.projections.values()) {
+      if (p.awaiting === pending) {
+        p.base = seq;
+        p.awaiting = undefined;
       }
     }
-    return source === this.bufferAt(this.endSeq) ? this.endSeq : undefined;
   }
 
   /**
-   * The page now shows projection `id`, projected from `source`, which the chain held at `at` when the
-   * render read it. A projection with no position in the chain starts a new chain at its buffer.
+   * Register `write`, about to be applied to the document, before it is applied. The next
+   * {@link record} settles it: it takes the position `record` gives it when `record` records exactly
+   * this write, and is discarded otherwise. A write still pending when another is registered is
+   * discarded. Registering changes no position in the chain.
+   */
+  pend(write: AppliedRewrite): void {
+    if (this.pending !== undefined) {
+      this.settle(this.pending, undefined);
+    }
+    this.pending = { before: write.before, after: write.after, seq: undefined, settled: false };
+  }
+
+  /**
+   * What render read when it read `source`. Call it where render reads the buffer, and pass it to
+   * {@link project}. `source` is named by the pending write when it is that write's output, and by the
+   * chain's end position when it is exactly the chain's end buffer; otherwise it has no position.
+   */
+  mark(source: string): ChainMark {
+    if (this.pending !== undefined && source === this.pending.after) {
+      return { seq: undefined, write: this.pending };
+    }
+    return { seq: source === this.bufferAt(this.endSeq) ? this.endSeq : undefined, write: undefined };
+  }
+
+  /**
+   * The page now shows projection `id`, projected from `source`, which render read as `at`. A buffer
+   * read at a position keeps it while the chain still holds that buffer there. A buffer read as a
+   * pending write's output takes that write's recorded position, or awaits it while the write is still
+   * pending. With no `at`, `source` is placed only at the chain's end. A projection with no position and
+   * no pending write starts a new chain at its buffer.
    */
   project(id: number, source: string, at?: ChainMark): void {
-    const base = this.locate(source, at);
+    let base: number | undefined;
+    let awaiting: PendingWrite | undefined;
+    const seq = at === undefined ? this.endSeq : (at.write?.seq ?? at.seq);
+    if (seq !== undefined && this.bufferAt(seq) === source) {
+      base = seq;
+    } else if (at?.write !== undefined && !at.write.settled) {
+      awaiting = at.write;
+    }
     const prevId = this.latest;
     const prev = prevId === undefined ? undefined : this.projections.get(prevId);
     this.projections = new Map();
     this.latest = id;
-    if (base === undefined) {
+    if (base === undefined && awaiting === undefined) {
       this.restart(source);
-      this.projections.set(id, { source, base: this.startSeq });
+      this.projections.set(id, { source, base: this.startSeq, awaiting: undefined });
       return;
     }
-    let oldest = base;
-    if (prevId !== undefined && prev !== undefined && prev.base !== undefined) {
+    // The previous projection is kept even with no base: a write from its page may be the one this
+    // projection awaits, and record() needs its buffer to place that write.
+    const bases: number[] = base === undefined ? [] : [base];
+    if (prevId !== undefined && prev !== undefined) {
       this.projections.set(prevId, prev);
-      oldest = Math.min(oldest, prev.base);
+      if (prev.base !== undefined) {
+        bases.push(prev.base);
+      }
     }
-    this.projections.set(id, { source, base });
+    this.projections.set(id, { source, base, awaiting });
     for (const kept of [...this.acked.keys()]) {
       if (!this.projections.has(kept)) {
         this.acked.delete(kept);
       }
     }
     // Drop the writes before the oldest kept base. Positions, not buffer text, so a value retyped back
-    // or a render that finished out of order can never drop a kept projection's own buffer.
+    // or a render that finished out of order can never drop a kept projection's own buffer. A pending
+    // write is recorded at the chain's end, so no trim drops the position a projection awaits.
+    if (bases.length === 0) {
+      return;
+    }
+    const oldest = Math.min(...bases);
     const buffer = this.bufferAt(oldest);
     if (oldest > this.startSeq && buffer !== undefined) {
       this.writes = this.writes.slice(oldest - this.startSeq);
@@ -3450,10 +3501,30 @@ export class QueuedEditRebaser {
   }
 
   /**
-   * Record what applying `msg` through `kind` wrote (`undefined` when nothing was written). Returns the
-   * acknowledgement to post to the page, when the page shows everything written on the row.
+   * Record what applying `msg` through `kind` wrote (`undefined` when nothing was written), and settle
+   * the pending write ({@link pend}): it takes this write's position when it is exactly this write and
+   * the write is recorded, and is discarded otherwise. Returns the acknowledgement to post to the page,
+   * when the page shows everything written on the row.
    */
   record(msg: EditMessage, write: AppliedRewrite | void, kind: EditKind): RowSourceAck | undefined {
+    const pending = this.pending;
+    this.pending = undefined;
+    try {
+      return this.append(msg, write, kind, pending);
+    } finally {
+      if (pending !== undefined && !pending.settled) {
+        this.settle(pending, undefined);
+      }
+    }
+  }
+
+  /** {@link record}'s write; settles `pending` at the write's position when it is exactly this write. */
+  private append(
+    msg: EditMessage,
+    write: AppliedRewrite | void,
+    kind: EditKind,
+    pending: PendingWrite | undefined,
+  ): RowSourceAck | undefined {
     if (write === undefined) {
       return undefined;
     }
@@ -3481,6 +3552,9 @@ export class QueuedEditRebaser {
       kind,
       projection: id,
     });
+    if (pending !== undefined && write.before === pending.before && write.after === pending.after) {
+      this.settle(pending, seq);
+    }
     if (kind !== "typed" || id !== this.latest || p.base === undefined) {
       return undefined;
     }
