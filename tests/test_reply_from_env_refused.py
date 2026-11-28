@@ -18,7 +18,7 @@ import pytest
 
 from messagefoundry.config.graph import build_wiring_graph
 from messagefoundry.config.settings import EgressSettings
-from messagefoundry.config.wiring import WiringError, load_config
+from messagefoundry.config.wiring import EnvRef, WiringError, load_config
 from messagefoundry.pipeline.wiring_runner import build_check_registry
 
 LOGIC = """\
@@ -70,6 +70,13 @@ def _config(tmp_path: Path, filename: str, connections: str) -> Path:
     (d / filename).write_text(connections, encoding="utf-8")
     (d / "logic.py").write_text(LOGIC, encoding="utf-8")
     return d
+
+
+def test_the_withheld_check_would_see_an_echo() -> None:
+    # The negative control for _assert_withheld: a message quoting the reference fails it.
+    ref = EnvRef(SECRET_KEY.lower(), default=SECRET_DEFAULT)
+    with pytest.raises(AssertionError):
+        _assert_withheld(f"reply_from names unknown outbound {ref!r}")
 
 
 def _assert_withheld(message: str) -> None:

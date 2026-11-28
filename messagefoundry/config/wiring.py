@@ -2000,27 +2000,33 @@ def _bool_literal_problems_in(settings: Mapping[str, Any]) -> Iterator[str]:
             yield bad
 
 
-#: The settings that name another connection, each with the kind it names and the ADR behind it.
-#: Build-check, the static graph and rename all read them as a name, so each must be a literal.
-_CONNECTION_NAME_SETTINGS: tuple[tuple[str, str, str], ...] = (
-    ("reingress_to", "inbound", "ADR 0013"),
-    ("reply_from", "outbound", "ADR 0154"),
-)
+#: The setting each connection direction names another connection in: (setting, kind it names,
+#: ADR). Build-check, the static graph and rename all read it as a name, so it must be a literal.
+#: Keyed by direction because a factory shared by both directions carries both keys, and the other
+#: direction's key is inert there (an MLLP inbound's reingress_to is never read).
+_CONNECTION_NAME_SETTINGS: dict[str, tuple[str, str, str]] = {
+    "outbound": ("reingress_to", "inbound", "ADR 0013"),
+    "inbound": ("reply_from", "outbound", "ADR 0154"),
+}
 
 
-def refuse_unnamed_connection_refs(settings: Mapping[str, Any], where: str) -> None:
-    """Refuse a set ``reingress_to`` or ``reply_from`` that is not a non-blank literal string.
+def refuse_unnamed_connection_refs(
+    settings: Mapping[str, Any], where: str, *, direction: Literal["inbound", "outbound"]
+) -> None:
+    """Refuse an outbound's ``reingress_to``, or an inbound's ``reply_from``, set to anything but a
+    non-blank literal string.
 
     Run at declaration and again at build, because the settings dict stays mutable after the
-    declaration returns. The message withholds the value: an ``env()`` reference's repr carries its
-    key and default (BACKLOG #5966)."""
-    for setting, kind, adr in _CONNECTION_NAME_SETTINGS:
-        value = settings.get(setting)
-        if value is not None and (not isinstance(value, str) or not value.strip()):
-            raise WiringError(
-                f"{where}: {setting} must be a non-empty {kind} name, written as a literal string "
-                f"(value withheld); env() is not accepted here ({adr})"
-            )
+    declaration returns; build-check skips a ``deployed=False`` connection, so only the
+    declaration refuses one there. The message withholds the value: an ``env()`` reference's repr
+    carries its key and default (BACKLOG #5966)."""
+    setting, kind, adr = _CONNECTION_NAME_SETTINGS[direction]
+    value = settings.get(setting)
+    if value is not None and (not isinstance(value, str) or not value.strip()):
+        raise WiringError(
+            f"{where}: {setting} must be a non-empty {kind} name, written as a literal string "
+            f"(value withheld); env() is not accepted here ({adr})"
+        )
 
 
 def refuse_bool_literals(settings: Mapping[str, Any], where: str) -> None:
@@ -9506,7 +9512,9 @@ def build_inbound_connection(
             )
     _check_metadata(name, metadata)
     # ADR 0154 D4: an env() reply_from would load and then always fail build-check (BACKLOG #5966).
-    refuse_unnamed_connection_refs(spec.settings, f"inbound connection {name!r}")
+    refuse_unnamed_connection_refs(
+        spec.settings, f"inbound connection {name!r}", direction="inbound"
+    )
     # Listen sources bind an interface and can carry a per-connection bind_address + peer-IP allowlist.
     # DIMSE (the C-STORE SCP) and X12 are listeners like MLLP/TCP — all bind an interface.
     listens = spec.type in (
@@ -9936,7 +9944,9 @@ def build_outbound_connection(
     # capture-validity guards below also gate a re-ingress declaration; the cross-registry check that
     # reingress_to names an existing Loopback() inbound runs in build_check_registry (it sees the whole
     # registry). A re-ingress on FILE/REMOTEFILE therefore fails with the "no synchronous response" error.
-    refuse_unnamed_connection_refs(spec.settings, f"outbound connection {name!r}")
+    refuse_unnamed_connection_refs(
+        spec.settings, f"outbound connection {name!r}", direction="outbound"
+    )
     if spec.settings.get("reingress_to") is not None:
         spec.settings["capture_response"] = True
     # #67 (ADR 0013 amendment): capturing a stored-proc's OUT params + scalar return value IMPLIES

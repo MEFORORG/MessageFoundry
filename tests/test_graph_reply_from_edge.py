@@ -125,6 +125,33 @@ def test_graph_cli_carries_replies_to(tmp_path: Path, capsys: pytest.CaptureFixt
     assert outbound["OB_OTHER"]["replies_to"] == []
     inbound = {i["name"]: i for i in data["inbound"]}
     assert inbound["IB_REQ"]["reingressed_from"] == []  # reply_from is no re-ingress
+    assert inbound["IB_REQ"]["dynamic"] is False
+    assert outbound["OB_PARTNER"]["dynamic"] is False
+
+
+def test_graph_cli_flags_a_connection_with_a_non_literal_name_setting(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A .py module can set an env() after the declaration returns; graph --json flags it.
+    body = """\
+from messagefoundry import Http, MLLP, Loopback, Rest, env, inbound, outbound
+
+spec = Http(port=18765, reply_from="OB_PARTNER")
+inbound("IB_REQ", spec, router="route_req")
+spec.settings["reply_from"] = env("REPLY_OB", default="OB_PARTNER")
+inbound("IB_LOOP", Loopback(), router="route_req")
+out = MLLP(host="127.0.0.1", port=2575, reingress_to="IB_LOOP")
+outbound("OB_MLLP", out)
+out.settings["reingress_to"] = env("LOOP_OB", default="IB_LOOP")
+outbound("OB_PARTNER", Rest(url="https://partner.example/ingest", capture_response=True))
+"""
+    config_dir = _config(tmp_path, "connections.py", body)
+    assert main(["graph", "--config", str(config_dir), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    inbound = {i["name"]: i["dynamic"] for i in data["inbound"]}
+    outbound = {o["name"]: o["dynamic"] for o in data["outbound"]}
+    assert inbound == {"IB_REQ": True, "IB_LOOP": False}
+    assert outbound == {"OB_MLLP": True, "OB_PARTNER": False}
 
 
 # --- the relation tag: what each edge's naming means ---------------------------------------------

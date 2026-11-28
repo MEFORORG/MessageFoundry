@@ -1263,7 +1263,7 @@ def build_wiring_graph(registry: Registry) -> WiringGraph:
     # outbound map, so a name missing from it is a typo; build-check skips a not-deployed inbound.
     for iname, iconn in sorted(registry.inbound.items()):
         target = iconn.spec.settings.get("reply_from")
-        if target is None or target == "":
+        if target is None:
             continue
         if not isinstance(target, str):
             # As for reingress_to above: refused at load, reachable only by a later mutation.

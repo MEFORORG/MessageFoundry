@@ -136,6 +136,18 @@ outbound("OB_RESULT", File(directory="out_result"))
     assert not graph.dangling
 
 
+def test_env_reingress_to_on_an_inbound_still_loads(tmp_path: Path) -> None:
+    # The MLLP factory carries reingress_to in both directions; on an inbound it is inert and was
+    # never refused, so the outbound-only refusal leaves it alone.
+    body = REINGRESS_PY.replace(
+        'inbound("IB_REQ", File(directory="in_req"), router="route_req")',
+        'inbound("IB_REQ", MLLP(port=2576, reingress_to=env("X", default="IB_LOOP")), '
+        'router="route_req")',
+    ).format(value='"IB_LOOP"')
+    assert "port=2576" in body
+    load_config(_config(tmp_path, "connections.py", body))
+
+
 def test_literal_reingress_to_is_not_dynamic(tmp_path: Path) -> None:
     graph = build_wiring_graph(
         load_config(_config(tmp_path, "connections.py", REINGRESS_PY.format(value='"IB_LOOP"')))
