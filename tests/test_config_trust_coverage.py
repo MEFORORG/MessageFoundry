@@ -290,7 +290,7 @@ def test_a_linked_config_directory_lists_the_real_directory(tmp_path: Path) -> N
     assert real.resolve() in listed
     assert home.resolve() in listed
     # The folder above the real directory, whose writer could rename it, is listed too, last
-    # (vault BACKLOG #2596 step 4). On origin/main it was left off.
+    # (vault BACKLOG #2596 step 4). Before that step it was left off.
     assert real.resolve().parent != home.resolve()
     assert real.resolve().parent in listed
     assert listed.index(real.resolve().parent) > listed.index(real.resolve())
@@ -484,7 +484,8 @@ _MODULE = "from messagefoundry import outbound, File\noutbound('o', File(directo
 
 def _link_module_under(tmp_path: Path) -> tuple[Path, Path, Path]:
     """``cfg/cfg.py`` linked to ``top/shared/cfg.py``. Returns the config directory, ``top`` (a
-    folder above the target's folder, which origin/main did not vet) and the real module."""
+    folder above the target's folder, unvetted before vault BACKLOG #2596 step 4) and the real
+    module."""
     cfg, top = tmp_path / "cfg", tmp_path / "top"
     top.mkdir()
     target = _link_module_into(cfg, top / "shared")
@@ -649,7 +650,8 @@ def test_a_member_that_is_another_name_surrogate_refuses_the_load(
 ) -> None:
     """Such a member names another object, as a link does, so it is walked like one, and the walk
     refuses a reparse point it cannot follow, past the dev/test escape: nothing it leads to was
-    vetted. On origin/main it was read as a plain file and judged by its own access list. The
+    vetted. Before vault BACKLOG #2596 step 4 it was read as a plain file and judged by its own
+    access list. The
     tag comes from a stand-in, as no test can make such a point without WSL."""
     monkeypatch.setenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, "1")
     monkeypatch.setenv(SECURITY_ENFORCEMENT_ENV, "warn")
@@ -683,7 +685,11 @@ def test_a_member_that_is_another_name_surrogate_refuses_the_load(
     monkeypatch.setattr(os, "lstat", lstat)
     with (
         caplog.at_level(logging.WARNING, logger="messagefoundry.config.wiring"),
-        pytest.raises(WiringError, match="could not be walked"),
+        pytest.raises(WiringError, match="could not be walked") as excinfo,
     ):
         load_config(cfg)
+    assert f"0x{_LX_SYMLINK_TAG:08x}" in str(excinfo.value)
     assert not any("dev/test override" in r.getMessage() for r in caplog.records)
+    # Control: the same member, with no tag reported, loads under the same setup.
+    monkeypatch.setattr(os, "lstat", real_lstat)
+    assert "o" in load_config(cfg).outbound

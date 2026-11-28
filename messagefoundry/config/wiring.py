@@ -10279,8 +10279,9 @@ def config_source_trust_paths(
 
     **Not on the list:** the value file and the settings file, which sit outside the config
     directory and are checked at ``serve`` start (:func:`assert_trusted_start_paths`), and the
-    folders above ``directory``. Where a path on the list is a link, every folder above each path
-    listed for it, other than those, is listed, last (:func:`_with_link_targets`). A link at ``connections.toml``,
+    folders above ``directory`` as such. Where a path on the list is a link, every folder above
+    each path listed for it, other than those, is listed, last (:func:`_with_link_targets`); a
+    folder holding a link the walk names is listed wherever it lies, above ``directory`` too. A link at ``connections.toml``,
     ``codesets`` or a code-set table is listed even when it leads to nothing, so that it is
     refused, as a dangling module link is: a writer of the folder it points into could create the
     missing name before the read. So is a ``__pycache__`` link.
@@ -10316,17 +10317,20 @@ def config_source_trust_paths(
     # The directory raises rather than being handed to refuse: see _with_link_targets.
     own, own_above = _with_link_targets(paths[:1])
     members, members_above = _with_link_targets(paths[1:], refuse=refuse)
-    above_directory = _folders_above_directory(directory)
-    above = [p for p in own_above + members_above if p not in above_directory]
+    above = own_above + members_above
+    if above:
+        above_directory = _folders_above_directory(directory)
+        above = [p for p in above if p not in above_directory]
     return list(dict.fromkeys(own + members + above))
 
 
 def _folders_above_directory(directory: Path) -> frozenset[Path]:
     """The folders above ``directory`` as given, and, where it is not itself a link, above the
-    real folder it names: they are not on the trust list, link or no link (docs/SERVICE.md, vault
+    real folder it names: none is listed as a folder above a link's paths (docs/SERVICE.md, vault
     BACKLOG #3106). A config directory that is a link has the folders above its real folder
-    listed, as the folders above any other link's target are."""
-    given = directory.absolute()
+    listed, as the folders above any other link's target are. On Windows the given path's ``..``
+    is folded first, as Win32 folds it before it follows a link."""
+    given = Path(os.path.abspath(directory)) if os.name == "nt" else directory.absolute()
     folders = set(given.parents)
     if not _is_link(given):
         try:
@@ -10349,13 +10353,23 @@ def _is_link(path: Path) -> bool:
     A name surrogate that is neither a symbolic link nor a junction names another object too, so
     it is walked as a link is, and :func:`_link_chain` refuses it (vault BACKLOG #2596 step 4).
     A path whose ``lstat`` fails is not a link, as ``Path.is_symlink`` answered when this used it:
-    the policy's own read of that path then judges it."""
+    the policy's own read of that path then judges it. A failure other than nothing being there is
+    logged."""
     # Lazy: atomic_edit imports the config layer's leaf modules, and only this test is needed.
     from messagefoundry.config.atomic_edit import _names_a_link
 
     try:
         info = os.lstat(path)
-    except (OSError, ValueError):  # ValueError: a name holding a NUL
+    except ValueError:  # a name holding a NUL, which no file can have
+        return False
+    except OSError as exc:
+        if not is_missing_directory(exc):
+            _logger.warning(
+                "the config trust check could not tell whether %s is a link (%s); it is judged "
+                "as a plain path",
+                scrub_log_argument(str(path)),
+                type(exc).__name__,
+            )
         return False
     return _names_a_link(info)
 

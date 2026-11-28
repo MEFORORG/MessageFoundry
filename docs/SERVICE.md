@@ -1148,13 +1148,15 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
     links in between for a link to a link, and on Windows each link itself, and it refuses the
     load where that walk cannot run, reaches nothing, or reaches another object than an open of
     the link does, a Windows reparse point other than a symbolic link or a junction among them
-    (vault BACKLOG #2596 step 4). A path on the list that is such a reparse point itself is
-    walked as a link is, and refused. Where a path on the list is a link, the loader also checks
+    (vault BACKLOG #2596 step 4). A path on the list that is itself a name-surrogate reparse
+    point other than a symbolic link or a junction is walked as a link is, and refused; any other
+    reparse point, such as a cloud-files placeholder, is read as a plain file. Where a path on the list is a link, the loader also checks
     the directories above each path it checked for that link, up to the root: above the link's
     target, above the folder holding the target, and above each folder and link the walk named.
-    It leaves out the directories above the config directory itself, as it does with no link,
-    for the reasons the next bullet gives, except, for a config directory that is a link, the
-    directories above the real one it leads to. Each is judged by the same rule as the config
+    It does not add the directories above the config directory itself, as it does not with no
+    link, for the reasons the next bullet gives, except, for a config directory that is a link,
+    the directories above the real one it leads to; a folder holding a link the walk names is
+    still checked wherever it lies. Each is judged by the same rule as the config
     directory, so a directory above that others may write refuses the load, a sticky one such as
     `/tmp` included, and on Windows one that lets a broad group add a file or a folder; the
     dev/test escape downgrades that refusal as it does the rule's others. So the layout also
