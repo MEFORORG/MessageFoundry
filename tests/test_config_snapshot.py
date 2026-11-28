@@ -402,6 +402,12 @@ def test_a_load_failure_reads_its_line_from_the_bytes_that_ran(
 
 # --- the points the row folds in -------------------------------------------------------------------
 
+#: Spellings of a code-set table the loader reads (vault BACKLOG #5323), one table each.
+_LOADED_SPELLINGS = ("X.CSV", "X.Csv", "x.cSv", "X.TOML", "x.Toml")
+#: Names in ``codesets/`` that look like a table and are not read, so not hashed either. No two
+#: differ only in case, so they can share one folder on a case-insensitive file system.
+_NEAR_MISSES = ("notes.txt", "x.csv.bak", "xcsv", "x.TSV", "x.policy")
+
 
 def test_a_code_set_spelled_in_upper_case_is_hashed_as_it_loads(tmp_path: Path) -> None:
     """``codesets/*.csv`` was a case-sensitive glob on POSIX, while the loader matches the suffix
@@ -419,7 +425,7 @@ def test_a_code_set_spelled_in_upper_case_is_hashed_as_it_loads(tmp_path: Path) 
 
 
 @pytest.mark.parametrize("strict", [False, True], ids=["observational", "strict"])
-@pytest.mark.parametrize("name", ["X.CSV", "X.Csv", "x.cSv", "X.TOML", "x.Toml"])
+@pytest.mark.parametrize("name", _LOADED_SPELLINGS)
 def test_every_code_set_spelling_the_loader_reads_is_in_the_digest(
     tmp_path: Path, name: str, strict: bool
 ) -> None:
@@ -448,7 +454,7 @@ def test_the_snapshot_selects_code_sets_by_the_loader_s_own_rule(
     the ``codesets/*.csv`` glob that was case-sensitive only on POSIX, would not consult it, and
     the rule itself folds the suffix to lower case without asking the platform."""
     (tmp_path / "codesets").mkdir()
-    names = ["X.CSV", "x.Toml", "x.csv.bak", "xcsv", "x.tsv", "keep.txt"]
+    names = ["X.CSV", "x.Toml", *_NEAR_MISSES, "keep.txt"]
     for name in names:
         (tmp_path / "codesets" / name).write_text("k,v\na,b\n", encoding="utf-8")
     asked: list[str] = []
@@ -474,7 +480,7 @@ def test_a_file_the_loader_does_not_read_as_a_code_set_is_not_in_the_digest(
     """The control for the tests above: the rule is the loader's, not "everything in the folder"."""
     (tmp_path / "graph.py").write_text(_graph("V1"), encoding="utf-8")
     (tmp_path / "codesets").mkdir()
-    skipped = [tmp_path / "codesets" / n for n in ("notes.txt", "x.csv.bak", "xcsv", "x.TSV")]
+    skipped = [tmp_path / "codesets" / n for n in _NEAR_MISSES]
     for path in skipped:
         path.write_text("k,v\na,b\n", encoding="utf-8")
     assert not load_config(tmp_path).code_sets
@@ -482,6 +488,25 @@ def test_a_file_the_loader_does_not_read_as_a_code_set_is_not_in_the_digest(
     for path in skipped:
         path.write_text("k,v\na,c\n", encoding="utf-8")
     assert config_fingerprint(tmp_path, strict=strict) == before
+
+
+@pytest.mark.parametrize("name", [*_LOADED_SPELLINGS, *_NEAR_MISSES, "x.policy.toml"])
+def test_the_digest_holds_a_code_set_file_exactly_when_the_loader_reads_it(
+    tmp_path: Path, name: str
+) -> None:
+    """Vault BACKLOG #5323: over one name list, the strict snapshot a dual-control reload binds
+    holds a lone file in ``codesets/`` if and only if the loader reads it as a table, rather than each
+    side being pinned on a sample of its own. A lone ``x.policy.toml`` has no table beside it, so
+    it loads as a code set of its own and is hashed. A sidecar beside a table is hashed and read as
+    that table's policy, and is not one of the cases here."""
+    (tmp_path / "graph.py").write_text(_graph("V1"), encoding="utf-8")
+    (tmp_path / "codesets").mkdir()
+    body = 'a = "b"\n' if name.lower().endswith(".toml") else "k,v\na,b\n"
+    (tmp_path / "codesets" / name).write_text(body, encoding="utf-8")
+    loaded = bool(load_config(tmp_path).code_sets)
+    hashed = f"codesets/{name}" in read_config_snapshot(tmp_path, strict=True).files
+    assert loaded == hashed
+    assert loaded == (name not in _NEAR_MISSES)
 
 
 def test_a_module_linked_in_beside_another_changes_the_digest(tmp_path: Path) -> None:
