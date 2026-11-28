@@ -453,7 +453,11 @@ def _run_one(
     from messagefoundry.config.db_lookup import DbLookupError
     from messagefoundry.config.fhir_lookup import FhirLookupError
     from messagefoundry.config.run_context import run_contexts
-    from messagefoundry.config.wiring import accepts_verdict, handler_result_items
+    from messagefoundry.config.wiring import (
+        accepts_verdict,
+        check_router_names,
+        handler_result_items,
+    )
     from messagefoundry.pipeline._sandbox_codec import SandboxError
 
     phase = req.phase
@@ -535,13 +539,17 @@ def _run_one(
                 # The same for a generator Router: iterate it here, inside the run context and the
                 # arms below, so a raise or a sys.exit() in its body is this Router's error rather
                 # than an escape from the codec's list() in `_respond` that ends the worker (vault
-                # BACKLOG #3134). A non-iterable is left for the codec to refuse with its own text.
-                try:
-                    names = iter(result)
-                except TypeError:
-                    pass
-                else:
-                    result = list(names)
+                # BACKLOG #3134). A non-iterable raises here as ``list()`` raises it at mode=off.
+                # A return holding a non-``str`` name, which the codec cannot describe, is refused by
+                # route_only's own rule, check_router_names, so the refusal's text is mode=off's,
+                # inside the SandboxError the parent raises (BACKLOG #5780 item B). ``type()`` is
+                # read, never ``__class__``, so no user code runs in that scan. An all-``str`` return
+                # goes back as it is, for the parent's route_only to refuse an unknown name
+                # unwrapped, as it always has. A set's order follows the hash seed, so which unknown
+                # name is named first can differ between the processes.
+                result = list(result)
+                if any(not issubclass(type(h), str) for h in result):
+                    check_router_names(registry.handlers, name, result)
     except (DbLookupError, FhirLookupError) as exc:
         if broker is not None:
             # mode=isolated: the lookup ran, or was refused, through the parent, so its error is the

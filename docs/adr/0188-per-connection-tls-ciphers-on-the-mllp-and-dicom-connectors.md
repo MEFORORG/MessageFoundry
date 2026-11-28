@@ -369,7 +369,9 @@ decision.
   asserts the context and a shared check holds it to the approved list. It runs once at
   construction, then once per connection.
 - `auth/ldap_tls.py` adds `NarrowedTls`, a subclass of `ldap3.Tls`. Its `wrap_socket` wraps the
-  socket with the factory's context and then calls ldap3's own host name check, unchanged. That
+  socket with the factory's context and then calls ldap3's own host name check, unchanged.
+  *(CHANGED 2026-11-28, BACKLOG #5623: OpenSSL now checks the name during the handshake, and
+  ldap3's check is not called; see the note under "What it keeps".)* That
   wrap step is copied from ldap3, and `tests/test_ldap_tls.py` pins a hash of ldap3's
   `wrap_socket` source. *(CHANGED 2026-11-25, BACKLOG #6879: the copy now also sends SNI where
   `_sni_name` in `messagefoundry/auth/ldap_tls.py` gives a name.)* Patching ldap3's module global for one call was
@@ -394,8 +396,15 @@ run, not a handshake reading.
 CA loading and verification mode are what ldap3 did, for the arguments the engine passes.
 *(CHANGED 2026-11-25, BACKLOG #6879: this read "CA loading, verification mode and the absence of
 SNI are what ldap3 did". The ClientHello now names the host the connection dials, where
-`_sni_name` in `messagefoundry/auth/ldap_tls.py` gives a name.)* ldap3's post-handshake host name check still runs,
-and still only when verifying. Each connection gets a fresh context, as before. `tests/test_tls_cipher_assertion_sites.py` now
+`_sni_name` in `messagefoundry/auth/ldap_tls.py` gives a name.)*
+
+> **Superseded in part by BACKLOG #5623.** On a verifying bind the host name is now OpenSSL's check,
+> during the handshake: the factory turns `check_hostname` on with `hostname_checks_common_name`
+> off, and `NarrowedTls.wrap_socket` passes `_check_name`'s form of the dialled host as
+> `server_hostname`. ldap3's own check, which on Python 3.12 and later is its backport of the 3.4
+> matcher, is no longer called.
+
+Each connection gets a fresh context, as before. `tests/test_tls_cipher_assertion_sites.py` now
 ties the context each connection wraps with to one the assertion ran on, by identity. The replica
 and its equivalence test are gone.
 
@@ -422,10 +431,12 @@ and its equivalence test are gone.
   handshake. -> `test_on_315_the_ldaps_bind_constructs_and_offers_no_tls13_aes128`,
   `test_on_315_the_ldaps_bind_refuses_a_tls13_aes128_only_dc`, and on 3.14
   `test_on_314_the_ldaps_bind_keeps_the_recorded_tls13_gap`
-- **AC-14** -- Every LDAPS connection SHALL wrap with a context the assertion ran on, and ldap3's
-  host name check SHALL still run when verifying.
+- **AC-14** -- Every LDAPS connection SHALL wrap with a context the assertion ran on, and the
+  host name SHALL be checked when verifying, by OpenSSL during the handshake.
   -> `test_every_ldaps_connection_wraps_with_a_context_the_assertion_ran_on`,
-  `test_ldap3s_host_name_check_still_runs_after_the_handshake`
+  `test_the_host_name_is_checked_in_the_handshake`
+  *(CHANGED 2026-11-28, BACKLOG #5623: this read "ldap3's host name check SHALL still run when
+  verifying", pinned by `test_ldap3s_host_name_check_still_runs_after_the_handshake`.)*
 - **AC-15** -- The LDAPS hop is a client hop in `tests/test_tls_default_suites.py`, so AC-7, AC-8
   and AC-10 apply to it.
 

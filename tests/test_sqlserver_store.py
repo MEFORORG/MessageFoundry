@@ -1156,6 +1156,19 @@ async def test_federated_binding_service_contract(store) -> None:
     await _assert_federated_binding_service_contract(store)
 
 
+async def test_case_variant_id_bind_contract(store) -> None:
+    """BACKLOG #5625 on real SQL Server, the one leg whose id lookup can fold case. Whether it does
+    is read from ``users.id``'s collation, not assumed."""
+    from tests._federated_binding_service_contract import _assert_case_variant_id_contract
+
+    collation = await _directory_id_collation(store, column="id")
+    assert collation is not None, "an NVARCHAR column with no collation cannot be compared"
+    if "_CI_" not in collation.upper():
+        # Visible as a skip, not a pass: the non-folding branch would pin nothing about the fix.
+        pytest.skip(f"users.id collation {collation} is case-sensitive; the fix needs a _CI_ one")
+    await _assert_case_variant_id_contract(store, id_lookup_folds_case=True)
+
+
 async def test_bind_audit_factor_state_contract(store) -> None:
     """Vault BACKLOG #2711 step 3 on real SQL Server: the clear reads the factor state after its
     ``UPDLOCK``, with a passkey probe on the same cursor. The shared body is the one the SQLite and
@@ -1522,17 +1535,18 @@ async def test_username_comparison_is_byte_exact_on_sqlserver(store) -> None:
     await _assert_username_compare_is_byte_exact(store)
 
 
-async def _directory_id_collation(store) -> str | None:
-    """The collation SQL Server reports for ``users.directory_object_id``, or None if it has none."""
+async def _directory_id_collation(store, column: str = "directory_object_id") -> str | None:
+    """The collation SQL Server reports for ``users.<column>``, or None if it has none."""
     async with store._pool.acquire() as conn:
         cur = await conn.cursor()
         await cur.execute(
             "SELECT collation_name FROM sys.columns"
-            " WHERE object_id = OBJECT_ID('users') AND name = 'directory_object_id'"
+            " WHERE object_id = OBJECT_ID('users') AND name = ?",
+            (column,),
         )
         row = await cur.fetchone()
         await cur.close()
-    assert row is not None, "users.directory_object_id is absent from sys.columns"
+    assert row is not None, f"users.{column} is absent from sys.columns"
     return str(row[0]) if row[0] is not None else None
 
 

@@ -7,7 +7,9 @@
    unbound and signed out. The holder check now reads the raw row and refuses before the clear.
 2. A case variant of the account's id found the row on SQL Server, whose ids compare in the
    database collation, and every later comparison and write used the variant. The bind now uses
-   the id the row holds. SQLite compares ids byte for byte, so the variant lookup is simulated.
+   the id the row holds. SQLite compares ids byte for byte, so the variant lookup is simulated,
+   here and in the folded run of ``_assert_case_variant_id_contract`` below, which the SQL Server
+   suite runs live.
 3. SQL Server read the bind's and the unbind's session counts from ``cursor.rowcount``, which a
    leaked ``SET NOCOUNT ON`` reports as -1, and the bind audited that. Both now count an
    ``OUTPUT`` rowset; an offline fake driver shows it here, and the live legs run the contract in
@@ -214,3 +216,26 @@ async def test_sqlserver_unbind_counts_its_sweep_from_output_not_rowcount(
     assert cleared is not None and not cleared.changed
     assert cleared.sessions_revoked == output_rows
     assert any("OUTPUT inserted.token_hash" in sql for sql in seen)
+
+
+async def test_the_case_variant_id_contract_folding_branch_on_a_folded_sqlite_store(
+    keyed: tuple[MessageStore, Path],
+) -> None:
+    """The live contract's folding branch, run on every PR: the store's id lookups and writes are
+    folded to lower case, as a _CI_ SQL Server compares them. RED when: the bind keeps the caller's
+    spelling, so its refusal and bound audit rows name the variant."""
+    from tests._federated_binding_service_contract import _assert_case_variant_id_contract
+
+    store, _ = keyed
+    folded: Any = store
+    for name in ("get_user", "clear_user_federated_subject", "set_user_federated_subject"):
+        real = getattr(store, name)
+
+        def fold(real: Any) -> Any:
+            async def call(user_id: str, *args: Any, **kwargs: Any) -> Any:
+                return await real(user_id.lower(), *args, **kwargs)
+
+            return call
+
+        setattr(folded, name, fold(real))
+    await _assert_case_variant_id_contract(folded, id_lookup_folds_case=True)

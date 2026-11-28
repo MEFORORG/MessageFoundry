@@ -872,7 +872,7 @@ document ([SECURITY-DOCS-POLICY.md](SECURITY-DOCS-POLICY.md)).
 | `mfa_verify_min_elapsed_seconds` | float | 1.0 | the least time between sign-in and the second factor ([BACKLOG #2301](BACKLOG.md), ASVS 2.4.2). It covers a TOTP code, a recovery code and a passkey on an MFA-pending session. It also covers the two enrolment legs, `POST /me/mfa/confirm` and a passkey registration, when they would satisfy a pending session ([BACKLOG #2389](BACKLOG.md)). One that arrives sooner after the session was minted gets the leg's ordinary failure, such as `401 invalid code` on `POST /auth/mfa-verify` and `400 invalid code` on `POST /me/mfa/confirm`. The response says nothing about timing, though a caller that knows its proof is good, or resubmits it, can tell the floor fired. It is audited with `reason=too_early`, charges no lockout and spends no code or passkey challenge. On an enrolment it runs from sign-in, not from the enrolment's begin. [SECURITY.md](SECURITY.md), *Two second steps have a time floor too*, lists at least the legs' answers and the timing tells, kept or left open, with the reasons ([BACKLOG #3194](BACKLOG.md)). Under the default `require_action_step_up`, the confirm route has already spent its single-use password step-up, as it does for a wrong code. A session whose factor is already satisfied, or that owes none, is not floored. The default is a **provisional** human-timing floor from the keystroke-level model, derived in the comment on the setting. `0` turns it off |
 | `admin_new_ip_step_up` | bool | `true` | admin-interface contextual-risk signal (WP-L3-13, ASVS 8.4.2): when on, a step-up (sensitive admin) request from a client IP the session has not verified from emits an `auth.new_address_reverify_required` audit + notice and **forces a fresh step-up** (a re-verify from that address clears it). Step-up-forcing only — never changes an RBAC decision. Since vault BACKLOG #2620 at least the PHI reads and the paced writes refuse a new address the same way, and the base gate (`require`) and `require_monitoring_read` never ask; [SECURITY.md](SECURITY.md#administrative-interface-defense-in-depth-wp-l3-13-asvs-842) names the gates. The audit + notice are debounced and capped per session in each engine process, as [SECURITY.md](SECURITY.md#administrative-interface-defense-in-depth-wp-l3-13-asvs-842) states. **On by default** since BACKLOG #288, and a no-op on loopback (`127.0.0.1` and `::1` are treated as one host). Setting it `false` is a **loosening** once auth is on — `security_loosenings()` names it; see [SECURITY-LOOSENING.md](SECURITY-LOOSENING.md). See [SECURITY.md](SECURITY.md) "Administrative-interface defense-in-depth". |
 | `ad_enabled` | bool | `false` | **directory bind capability**: the engine binds to AD as the `ad_bind_dn` service account to resolve principals and their groups. Windows SSO (`kerberos_enabled`), OIDC (`oidc_enabled`) and the session reconciler each need it. It does **not** turn on a directory-password sign-in: that pathway is retired (BACKLOG #1137), and `POST /auth/login` with `provider=ad` is refused and audited. A bind **as the user** survives only as the step-up re-bind at `POST /me/reauth` and `POST /ui/reauth` |
-| `ad_server` | str | — | e.g. `ldaps://dc1.example.com:636` (required when `ad_enabled`) |
+| `ad_server` | str | — | e.g. `ldaps://dc1.example.com:636` (required when `ad_enabled`). The host must be an ASCII host name with no trailing dot or wildcard, or an IP address; any other host is refused at each bind (BACKLOG #5623) |
 | `ad_domain` | str | — | UPN suffix, e.g. `example.com` |
 | `ad_user_search_base` | str | — | required when `ad_enabled` |
 | `ad_group_search_base` | str | — | base for nested-group resolution |
@@ -2545,7 +2545,9 @@ such a file was measured to pass its handshakes. Remove the bad copy.
 
 On a hop that checks the whole client chain, the build also refuses a CRL whose signature
 verifies, when each listed CA the engine judges it by, as above, whose key verifies it carries a
-key usage extension without `cRLSign` (vault BACKLOG #5896, RFC 5280 section 6.3.3).
+key usage extension without `cRLSign` (vault BACKLOG #5896, RFC 5280 section 6.3.3). It also
+refuses a CRL whose signature the engine cannot check, when each listed CA it judges the CRL by and
+could not check it with lacks `cRLSign`: OpenSSL checks that key usage before the signature.
 OpenSSL refuses to take a CRL from such a CA, so every handshake judged by that CRL would fail
 with `key usage does not include CRL signing`. A CA with no key usage extension is not refused.
 A hop that checks only the peer's own certificate does not refuse that CRL. There, a root that
@@ -2554,13 +2556,14 @@ build succeeds, it logs a WARNING that names the first such CRL in the file. Ano
 fixes nothing, since OpenSSL judges a peer by a CRL from its own issuer. Reissue that CA with
 `cRLSign` and give the setting a CRL it signs. Otherwise, on a whole-chain hop, remove the CA from
 the hop's CA setting where no peer's chain runs through it, and on a leaf hop remove the CRL where
-no peer the hop meets was issued by that CA. The running-hop reload and the expiry scan do not make
-this check.
+no peer the hop meets was issued by that CA. The running-hop reload makes this check on a hop that
+checks the whole chain, as a start does, and holds the file back as one to fix. A running hop reads
+its CA setting only at a restart, so restart once the CA is fixed. The expiry scan does not make it.
 
 A CRL whose signature the engine can neither confirm nor prove bad is not refused for its
 signature. Where the build succeeds, the engine logs one WARNING for the file, which names the
 first three such CRLs and counts the rest. On a hop that checks the whole chain, the own-CRL
-rule refuses some of these cases, and the build then logs no WARNING (the paragraph after this
+rule and the cRLSign rule above refuse some of these cases, and the build then logs no WARNING (the paragraph after this
 list says which). At least these three cases read that way:
 
 - The engine matches the CRL to no CA the hop lists. It compares the issuer name exactly but for
@@ -2600,7 +2603,8 @@ list says which). At least these three cases read that way:
   copy back gains nothing there. The engine checks with the
   `cryptography` library's OpenSSL and the handshake runs on Python's, so it cannot tell which
   kind of host it is on. A forged SHA-1 signature that names a listed CA's key is still proved
-  bad, and refuses the file.
+  bad, and refuses the file. A SHA-1 CRL from a CA without `cRLSign` on a whole-chain hop is not this
+  case: the cRLSign rule above refuses it at a start and at a reload, as a file to fix.
 
 **`[api].tls_client_crl_file` refuses more at start (vault BACKLOG #5627).** That hop checks the
 whole client chain, so each CA loaded from `[api].tls_client_ca_file` needs a CRL of its own in

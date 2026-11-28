@@ -801,6 +801,9 @@ def enc_result(phase: str, result: object, blobs: _Blobs) -> dict[str, Any]:
             raise SandboxCodecError(f"accepts verdict must be a bool, got {type(result).__name__}")
         return {"r": "bool", "b": result}
     if phase == "router":
+        # _sandbox_worker._run_one now materialises a Router's return first, inside the run context,
+        # and refuses most non-str names there (vault BACKLOG #3134, BACKLOG #5780). This check still
+        # refuses a non-str name that passes the handler lookup, and serves a direct codec caller.
         # Materialise with _handler_names' OWN logic HERE, in the child: that is what makes a
         # generator Router (documented-supported, and unpicklable) work under mode=subprocess. The
         # parent's _handler_names then sees a list[str] and its list(...) is a no-op copy.

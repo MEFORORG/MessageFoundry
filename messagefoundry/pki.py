@@ -58,10 +58,13 @@ __all__ = [
     "CrlSignature",
     "CrlSignatureFinding",
     "NO_CRL_SIGN",
+    "NO_CRL_SIGN_UNCHECKED",
     "PROVEN_BAD_SIGNATURE",
     "UNCONFIRMED_SIGNATURE",
     "UNLISTED_SIGNATURE",
     "crl_signature_finding",
+    "no_crl_sign",
+    "no_crl_sign_finding",
     "judge_crl_signatures",
     "judge_every_crl",
     "quoted_issuer",
@@ -602,7 +605,8 @@ class CrlSignature:
     * ``uncheckable``: no judged CA verifies, and some judged CA could not be checked: one the CRL
       names, or, where it names none, any fitting CA. "Cannot check" is not "does not verify"
       (:func:`_verifies`). It covers at least an RSA signature over SHA-1 that a judged CA did
-      make, which a start loads with a warning and the reload holds back until a restart; a
+      make, which a start loads with a warning and the reload holds back until a restart, except
+      where :attr:`without_crl_sign` refuses it on a whole-chain hop; a
       forged one that names a listed CA's key of the signature's kind is ``bad``.
       ``docs/CONFIGURATION.md`` states that trade-off, in the bullet on a signature the engine
       cannot check.
@@ -616,9 +620,12 @@ class CrlSignature:
 
     where: str
     state: CrlSignatureState
-    #: True only for a ``verified`` CRL whose every judged CA that verifies it carries a key
-    #: usage without ``cRLSign`` (vault BACKLOG #5896, RFC 5280 section 6.3.3). OpenSSL then
-    #: refuses every peer it judges by the CRL with 'key usage does not include CRL signing'.
+    #: True for a ``verified`` CRL whose every judged CA that verifies it carries a key usage
+    #: without ``cRLSign``, and for an ``uncheckable`` one whose every judged CA the engine could
+    #: not check does (vault BACKLOG #5896, RFC 5280 section 6.3.3). OpenSSL checks the issuer's
+    #: key usage before the signature, so it then refuses every peer it judges by the CRL with
+    #: 'key usage does not include CRL signing', whether or not the engine could check the
+    #: signature. :func:`no_crl_sign` gives the words for each state.
     without_crl_sign: bool = False
 
 
@@ -648,7 +655,8 @@ def judge_crl_signatures(pem: bytes, ca_ders: Iterable[bytes]) -> Iterator[CrlSi
         yield CrlSignature(
             f"CRL block {index} of {len(blocks)} (issuer {issuer})",
             state,
-            without_crl_sign=state == "verified" and _signed_without_crl_sign(crl, cas),
+            without_crl_sign=state in ("verified", "uncheckable")
+            and _signed_without_crl_sign(crl, cas, state),
         )
 
 
@@ -1157,17 +1165,23 @@ def _may_sign_crls(ca: x509.Certificate) -> bool:
         return True
 
 
-def _signed_without_crl_sign(crl: x509.CertificateRevocationList, cas: list[_ListedCa]) -> bool:
-    """Whether some judged CA's key verifies ``crl`` and every one that does may not sign CRLs
-    (:attr:`CrlSignature.without_crl_sign`). Only where a listed CA of the CRL's issuer name may
-    not sign CRLs are the judged CAs found and their signatures checked again, so a CA list whose
-    CAs of that name all carry ``cRLSign``, or no key usage, pays only the name comparison."""
+def _signed_without_crl_sign(
+    crl: x509.CertificateRevocationList, cas: list[_ListedCa], state: CrlSignatureState
+) -> bool:
+    """Whether ``crl``, in ``state`` ``verified`` or ``uncheckable``, has some judged CA that may
+    have signed it and every such CA may not sign CRLs (:attr:`CrlSignature.without_crl_sign`).
+    For ``verified`` those are the CAs whose key verifies it; for ``uncheckable``, which no judged
+    CA verifies, the CAs the engine could not check, since a CA proven not to have signed it is
+    not its signer. Only where a listed CA of the CRL's issuer name may not sign CRLs are the
+    judged CAs found and their signatures checked again, so a CA list whose CAs of that name all
+    carry ``cRLSign``, or no key usage, pays only the name comparison."""
     issuer = _issuer_name_key(crl.issuer)
     if all(_may_sign_crls(ca.cert) for ca in cas if ca.name == issuer):
         return False
     judged, _ = _judged_cas(crl, cas)
-    verifiers = [ca for ca in judged if _verifies(crl, ca)]
-    return bool(verifiers) and not any(map(_may_sign_crls, verifiers))
+    signs: bool | None = True if state == "verified" else None
+    signers = [ca for ca in judged if _verifies(crl, ca) is signs]
+    return bool(signers) and not any(map(_may_sign_crls, signers))
 
 
 #: Why a CRL reads :class:`CrlSignature` state ``unlisted``, for a start's warning and a reload's
@@ -1205,6 +1219,41 @@ NO_CRL_SIGN = (
     "'key usage does not include CRL signing'"
 )
 
+#: :data:`NO_CRL_SIGN`'s words for a CRL in state ``uncheckable``, whose signature the engine
+#: could not check, so it does not say the CA signed it (vault BACKLOG #5896).
+NO_CRL_SIGN_UNCHECKED = (
+    "fits a CA certificate this hop trusts whose key usage does not include cRLSign, and the "
+    "engine cannot check its signature with that CA's key. OpenSSL checks that key usage before "
+    "the signature, so a handshake whose chain runs through that CA and that OpenSSL judges by "
+    "this CRL fails with 'key usage does not include CRL signing'"
+)
+
+
+def no_crl_sign(signature: CrlSignature) -> str:
+    """What a refusal, a warning or a reload says of ``signature``, one whose
+    :attr:`CrlSignature.without_crl_sign` is set, after the block."""
+    return NO_CRL_SIGN if signature.state == "verified" else NO_CRL_SIGN_UNCHECKED
+
+
+def no_crl_sign_finding(pem: bytes, ca_ders: Iterable[bytes]) -> CrlSignatureFinding | None:
+    """The first CRL in ``pem`` whose :attr:`CrlSignature.without_crl_sign` is set against the
+    CAs in ``ca_ders``, as a :class:`CrlSignatureFinding`, or ``None`` (vault BACKLOG #5896). The
+    running-hop reload asks this of a whole-chain hop, where a start refuses that CRL, so the two
+    apply one rule. It judges the blocks as :func:`judge_crl_signatures` does. Where that judgment
+    fails part way, it logs a WARNING and answers from the blocks judged before the failure. The
+    reload asks it only after :func:`crl_signature_finding` returned, so a failure that one
+    raises still reaches the reload as a retry, where a start would refuse on a cRLSign block
+    judged before it."""
+    try:
+        for signature in judge_crl_signatures(pem, ca_ders):
+            if signature.without_crl_sign:
+                why = f"{signature.where} {no_crl_sign(signature)}"
+                return CrlSignatureFinding(why, signature.state)
+    except Exception:  # not a verdict; a start's check catches it as broadly
+        _log.warning("cRLSign check: the CRL signature judgment failed part way", exc_info=True)
+    return None
+
+
 #: What a start's refusal and a reload's refusal say of a CRL in state ``bad``, after the block
 #: or the CRL it names, so the two cannot drift apart (vault BACKLOG #3506).
 PROVEN_BAD_SIGNATURE = (
@@ -1217,9 +1266,10 @@ PROVEN_BAD_SIGNATURE = (
 @dataclass(frozen=True)
 class CrlSignatureFinding:
     """What a hop's CA list says against one CRL of a file, the one
-    :func:`crl_signature_finding` reports (vault BACKLOG #3506). ``state`` is a
-    :class:`CrlSignature` state other than ``verified``, and ``why`` names the block and says what
-    was found, for a message."""
+    :func:`crl_signature_finding` reports (vault BACKLOG #3506), or the one
+    :func:`no_crl_sign_finding` reports. ``state`` is the block's :class:`CrlSignature` state,
+    never ``verified`` from :func:`crl_signature_finding`, and ``why`` names the block and says
+    what was found, for a message."""
 
     why: str
     state: CrlSignatureState
@@ -1258,9 +1308,10 @@ def crl_signature_finding(pem: bytes, ca_ders: Iterable[bytes]) -> CrlSignatureF
     after a CA renews its key. Before #3506 the reload read one flag that folded those three
     states together.
 
-    **It does not hold back a CRL from a CA without cRLSign**, which a start refuses on a
-    whole-chain hop and only warns of on a leaf hop (vault BACKLOG #5896,
-    :attr:`CrlSignature.without_crl_sign`): that CRL reads ``verified`` here.
+    **It does not judge cRLSign**, which a start refuses on a whole-chain hop and only warns of
+    on a leaf hop (vault BACKLOG #5896, :attr:`CrlSignature.without_crl_sign`): a verified CRL
+    from such a CA reads as no finding here. The reload asks :func:`no_crl_sign_finding` of a
+    whole-chain hop for that.
 
     **Otherwise it holds back more than a start refuses (vault BACKLOG #2905).** A start refuses only
     ``bad``, the proven case, and loads ``unproven`` and ``uncheckable`` with a warning. So the
@@ -1340,7 +1391,8 @@ def _verifies(crl: x509.CertificateRevocationList, ca: x509.Certificate) -> bool
     50.0.2 and OpenSSL 3.5.7: an RSA PKCS1v15 signature over SHA-1 that the CA did make reads
     ``None`` that way, and a forged one reads False. So a genuine SHA-1 CRL from a judged CA
     (:class:`CrlSignature`) reads ``uncheckable``: a start warns, and the running-hop reload
-    holds it back. A forged one that names the CA's key still reads ``bad``. That is a
+    holds it back, except on a whole-chain hop where :attr:`CrlSignature.without_crl_sign` refuses
+    it. A forged one that names the CA's key still reads ``bad``. That is a
     trade-off; its cost and what it avoids are in ``docs/CONFIGURATION.md``, in the bullet on a
     signature the engine cannot check (vault BACKLOG #4159)."""
     try:
