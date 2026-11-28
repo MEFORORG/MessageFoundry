@@ -527,8 +527,10 @@ def _status_or_refuse(
     """The ``lstat`` of ``path``, or ``None`` when no file is there to lose, by the rule
     :func:`is_file` uses (:func:`_nothing_there`), so the edit creates it.
 
-    An embedded NUL, which ``is_file`` reads as no file, is refused here instead, since no file can
-    be written by that name. The link check and, on POSIX, the owner read both judge this one read
+    A path the stat rejects with ``ValueError``, at least one holding a NUL and on Windows one too
+    long for it, is refused here and logged, although ``is_file`` reads it as no file, since no file
+    can be written by it; the message says which of the two only from whether the path holds a NUL,
+    and names neither the path nor the file. The link check and, on POSIX, the owner read both judge this one read
     (vault BACKLOG #5619).
     On Windows the owner is read again from the file's security descriptor, and an owner that
     cannot be read there still leads to the owner-only rewrite (:func:`_foreign_windows_owner`).
@@ -538,8 +540,20 @@ def _status_or_refuse(
     (``_UNREACHABLE_WINERRORS``), which names a file nobody examined, not a missing one."""
     try:
         return os.lstat(path)
-    except ValueError as exc:  # an embedded NUL: no file can have the name, and none is written
-        message = f"{path.name} was not changed: its path holds a NUL, which no file name can"
+    except ValueError as exc:  # a path the system cannot take: no file is written by it
+        # The raw name may hold the NUL itself, so the message names no file, and the log scrubs it.
+        cause = (
+            "it holds a NUL, which no file name can"
+            if "\x00" in os.fspath(path)
+            else "it cannot be checked, for example because it is too long for this platform"
+        )
+        message = f"The edited file was not changed: its path is not one a file can have: {cause}"
+        _log.warning(
+            "refused an edit of %s: %s (%s)",
+            scrub_log_argument(str(path)),
+            cause,
+            scrub_log_argument(str(exc)),
+        )
         if refused_error is None:
             raise
         raise refused_error(message) from exc

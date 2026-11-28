@@ -327,12 +327,28 @@ def test_a_config_file_on_a_path_windows_cannot_reach_is_refused_not_read_as_mis
     assert _leftovers(tmp_path) == []
 
 
-def test_a_path_holding_a_nul_is_refused(tmp_path: Path) -> None:
-    with pytest.raises(WiringError, match="holds a NUL"):
+def test_a_path_holding_a_nul_is_refused(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    with (
+        caplog.at_level("WARNING", logger=atomic_edit.__name__),
+        pytest.raises(WiringError, match="holds a NUL") as refused,
+    ):
         atomic_edit.replace_validated(
             tmp_path / "conn\x00.toml", b"x = 1\n", _noop, refused_error=WiringError
         )
+    # The raw name holds the NUL, so the refusal names no file; the log records it, scrubbed.
+    assert "conn" not in str(refused.value) and "\x00" not in str(refused.value)
+    assert any("refused an edit" in r.getMessage() for r in caplog.records)
+    assert all("\x00" not in r.getMessage() for r in caplog.records)
     assert _leftovers(tmp_path) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' own path length limit")
+def test_a_path_too_long_for_windows_is_refused_without_claiming_a_nul(tmp_path: Path) -> None:
+    # os.lstat raises ValueError for a path over Windows' limit, which holds no NUL.
+    path = tmp_path / ("a" * 33000) / "connections.toml"
+    with pytest.raises(WiringError, match="cannot be checked") as refused:
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=WiringError)
+    assert "NUL" not in str(refused.value)
 
 
 def test_a_name_no_file_can_have_reads_as_no_file_to_lose(tmp_path: Path) -> None:
