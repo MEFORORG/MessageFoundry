@@ -1790,38 +1790,68 @@ def test_message_add_segment_at_boundaries() -> None:
     inserted.add_segment("REF*EI*1", index=1)  # right after ISA
     assert inserted.segment_ids()[1] == "REF"
     appended = X12Message.parse(base)
-    appended.add_segment("REF*EI*2")  # default -> last before the IEA trailer (BACKLOG #5809)
-    assert appended.segment_ids()[-2:] == ["REF", "IEA"]
+    appended.add_segment("REF*EI*2")  # default -> inside the last ST/SE (BACKLOG #5809)
+    assert appended.segment_ids() == ["ISA", "GS", "ST", "REF", "SE", "GE", "IEA"]
     count = len(X12Message.parse(base).segment_ids())
     last = X12Message.parse(base)
     last.add_segment("REF*EI*3", index=count - 1)  # the highest index: just before the IEA
     assert last.segment_ids()[-2:] == ["REF", "IEA"]
-    # count would put the segment after the IEA, where framing and a re-parse drop it.
+    # count would put the segment after the IEA, outside the interchange's frame.
     for bad_index in (0, -1, count, count + 1):
         with pytest.raises(ValueError):
             X12Message.parse(base).add_segment("REF*EI*9", index=bad_index)
 
 
+@pytest.mark.parametrize(
+    ("body", "ids"),
+    [
+        pytest.param(
+            "GS*HS*A*B*20240101*1200*1*X*005010X279A1~GE*0*1~", ["GS", "REF", "GE"], id="no-se"
+        ),
+        pytest.param("", ["REF"], id="no-envelope"),
+    ],
+)
+def test_message_add_segment_default_falls_back_to_the_next_closer(
+    body: str, ids: list[str]
+) -> None:
+    msg = X12Message.parse(isa() + body + "IEA*1*000000001~")
+    msg.add_segment("REF*EI*1")
+    assert msg.segment_ids() == ["ISA", *ids, "IEA"]
+
+
 def test_message_added_segment_survives_framing_and_reparse() -> None:
-    # BACKLOG #5809: the default add put the segment after IEA, so split and a re-parse, which both
-    # stop at the IEA, dropped it with no error.
+    # BACKLOG #5809: the default add put the segment after the IEA. The frame reader discarded it as
+    # noise, split returned it as an element of its own, and a re-parse left it out, with no error.
     msg = X12Message.parse(interchange())
     msg.add_segment("REF*EI*123456789")
     encoded = msg.encode()
     assert split(encoded) == [encoded]
-    assert X12Message.parse(encoded).count_segments("REF") == 1
+    for chunk in (4096, 7):
+        assert _frames_of(encoded.encode(), chunk) == [encoded.encode()]
+    ids = X12Message.parse(encoded).segment_ids()
+    assert ids.index("ST") < ids.index("REF") < ids.index("SE")
+    # Only the set's own count is now stale: add_segment updates no count.
+    assert [p for p in check_integrity(encoded) if not p.startswith("SE01")] == []
 
 
-def test_message_add_segment_without_an_iea_still_appends() -> None:
-    # An interchange with no IEA (a frame cut at the next ISA) has no trailer to stay in front of.
-    msg = X12Message.parse(_without_iea(interchange()))
-    count = len(msg.segment_ids())
-    msg.add_segment("REF*EI*1")
-    assert msg.segment_ids()[-1] == "REF"
-    msg.add_segment("REF*EI*2", index=count + 1)  # one segment longer now: still the last
-    assert msg.segment_ids()[-2:] == ["REF", "REF"]
+def test_message_add_segment_without_an_iea_ends_at_the_buffer_or_the_next_isa() -> None:
+    # An interchange with no IEA has no trailer: its frame ends at the buffer end or a later ISA.
+    lone = X12Message.parse(_without_iea(interchange()))
+    count = len(lone.segment_ids())
+    lone.add_segment("REF*EI*2", index=count)  # the highest index: last
+    assert lone.segment_ids()[-1] == "REF"
     with pytest.raises(ValueError):
-        msg.add_segment("REF*EI*3", index=count + 3)
+        lone.add_segment("REF*EI*3", index=count + 2)
+    # Parsed from a buffer whose first interchange has no IEA, the model runs on into the next one,
+    # which split frames apart at its ISA. The segment stays in the first.
+    first = _without_iea(interchange())
+    both = X12Message.parse(first + interchange(control="000000002"))
+    second_isa = both.segment_ids().index("ISA", 1)
+    both.add_segment("REF*EI*1")
+    frames = split(both.encode())
+    assert len(frames) == 2 and "REF*EI*1~" in frames[0]
+    with pytest.raises(ValueError):
+        both.add_segment("REF*EI*4", index=second_isa + 2)
 
 
 def test_message_large_interchange_round_trip() -> None:
