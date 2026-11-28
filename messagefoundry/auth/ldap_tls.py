@@ -53,26 +53,52 @@ _REFUSALS_LOGGED: set[str] = set()
 _REFUSALS_LOCK = threading.Lock()
 
 
-def _warn_context_refusal(text: str) -> None:
-    """Log a bind's context refusal at WARNING, once per text until a context builds again."""
+def _warn_context_refusal(text: str, because: str = "its TLS context could not be built") -> None:
+    """Log a bind's refusal before the handshake at WARNING, once per text until a context builds
+    again. ldap3 reports the refusal by type alone, so this is the only line naming the cause."""
     with _REFUSALS_LOCK:
         if text in _REFUSALS_LOGGED:
             return
         _REFUSALS_LOGGED.add(text)
     logger.warning(
-        "LDAPS bind refused before the handshake, because its TLS context could not be built: %s. "
+        "LDAPS bind refused before the handshake, because %s: %s. "
         "Reported once per distinct reason until a bind's context builds again.",
+        because,
         text.rstrip().rstrip("."),
     )
+
+
+#: The characters of every legacy IPv4 spelling ``inet_aton`` reads (decimal, octal, hex). Checked
+#: first because ``inet_aton`` itself also accepts an address followed by whitespace and any text,
+#: which ``getaddrinfo`` would dial as a DNS name instead (BACKLOG #5623).
+_IPV4_LEGACY_CHARS = frozenset("0123456789abcdefxABCDEFX.")
+
+
+#: The characters a checked host name may hold, in its lower-case SNI form (BACKLOG #5623).
+_HOST_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-_.")
+
+
+def _ip_literal(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """``text`` as an address when it is an IP literal ldap3 would dial as one, else ``None``.
+
+    That is :func:`messagefoundry.netaddr.host_address`'s reading, which drops an IPv6 zone and
+    reads an IPv4-mapped address as its IPv4 address, plus the legacy IPv4 spellings ``inet_aton``
+    reads, such as ``127.1``, because glibc's resolver dials those as an address."""
+    address = host_address(text)
+    if address is not None or not text or not _IPV4_LEGACY_CHARS.issuperset(text):
+        return address
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(text))
+    except (OSError, ValueError):
+        return None
 
 
 def _sni_name(host: str) -> str | None:
     """The ``server_name`` a ClientHello to ``host`` carries, or ``None`` for none (BACKLOG #6879).
 
     RFC 6066 section 3 bars an IP literal and a trailing dot. These rules run on the IDNA form,
-    which ssl and ``getaddrinfo`` also use, so a full-width dot counts as a dot. An IP literal
-    includes a scoped IPv6 one and the legacy IPv4 spellings ``inet_aton`` reads, such as
-    ``127.1``, because glibc's resolver dials those as an address. A host with no IDNA form gets
+    which ssl and ``getaddrinfo`` also use, so a full-width dot counts as a dot. An IP literal is
+    what :func:`_ip_literal` reads as one, a scoped IPv6 one included. A host with no IDNA form gets
     none, and so does one longer than a DNS name's 253 bytes: that limit is the engine's choice,
     under the 255 above which OpenSSL refuses the name at the wrap. Lower case is not an RFC rule:
     it is there because some SNI routers match case-sensitively."""
@@ -80,13 +106,9 @@ def _sni_name(host: str) -> str | None:
         name = host.encode("idna").decode("ascii").rstrip(".")
     except UnicodeError:
         return None
-    if not name or len(name) > 253 or host_address(name) is not None:
+    if not name or len(name) > 253 or _ip_literal(name) is not None:
         return None
-    try:
-        socket.inet_aton(name)
-    except (OSError, ValueError):
-        return name.lower()
-    return None
+    return name.lower()
 
 
 def _check_name(host: str) -> str:
@@ -96,21 +118,26 @@ def _check_name(host: str) -> str:
     ``ssl`` sends this name as SNI too, so for a host name it must be the :func:`_sni_name` form.
     That form folds the host (IDNA 2003 maps sharp s to ``ss``, a full-width dot becomes a dot, a
     trailing dot goes), and checking a folded name would let a certificate for a different name
-    match. So a host name is checked only when its SNI form is the host as written, up to case;
-    any other host is refused, as ldap3's own check refused nearly all of them. An IP literal, in
-    an ASCII spelling :func:`_sni_name` reads as one, is checked as its canonical address, against
-    the certificate's IP address SANs, and ``ssl`` sends no SNI for it. ``*`` is refused outright,
-    so no host is ever a wildcard pattern."""
-    address: ipaddress.IPv4Address | ipaddress.IPv6Address | None = host_address(host)
-    if address is None and host.isascii():
-        try:
-            address = ipaddress.IPv4Address(socket.inet_aton(host))
-        except (OSError, ValueError):
-            address = None
+    match. So a host name is checked only when it is ASCII and its SNI form is the host as
+    written, up to case; any other host is refused, as ldap3's own check refused nearly all of
+    them. An IP literal, as :func:`_ip_literal` reads the host as written, is checked as its
+    canonical address against the certificate's IP address SANs, and ``ssl`` sends no SNI for it;
+    an IPv4-mapped IPv6 host is checked as its IPv4 address, so only a 4-byte IP SAN matches it.
+    A name is letters, digits, ``-``, ``_`` and dots only, so ``*`` is refused and no host is
+    ever a wildcard pattern.
+
+    Not built: refusing such an ``[auth].ad_server`` at settings load, so it is refused per bind,
+    after ldap3 has connected and before any ClientHello."""
+    address = _ip_literal(host)
     if address is not None:
         return str(address)
     name = _sni_name(host)
-    if name is None or name != host.lower() or "*" in name:
+    if (
+        name is None
+        or not host.isascii()
+        or name != host.lower()
+        or not _HOST_CHARS.issuperset(name)
+    ):
         raise ssl.SSLCertVerificationError(
             "the LDAPS host name has no exact form to check the domain controller's certificate "
             "against; give [auth].ad_server as an ASCII host name with no trailing dot, or as an "
@@ -183,7 +210,10 @@ class NarrowedTls(ldap3.Tls):  # type: ignore[misc]  # ldap3 ships no type infor
         On a verifying context the host name is OpenSSL's check, during the handshake (BACKLOG
         #5623): a mismatch raises ``ssl.SSLCertVerificationError``, which ldap3 turns into
         ``LDAPSocketOpenError``, and so does a host :func:`_check_name` refuses, before any
-        ClientHello. Neither leaves a TLS socket for this method to close."""
+        ClientHello; that refusal is logged like a context refusal, since it names the setting.
+        Neither leaves a TLS socket for this method to close. The name check is tied to
+        ``validate``, not only to the context: a verifying bind whose context would check no name
+        is refused rather than handshaking unchecked."""
         try:
             context = self._context_factory()
         except (ValueError, OSError) as exc:
@@ -191,9 +221,23 @@ class NarrowedTls(ldap3.Tls):  # type: ignore[misc]  # ldap3 ships no type infor
             raise
         _context_recovered()
         host = connection.server.host
+        verifying = self.validate in (ssl.CERT_REQUIRED, ssl.CERT_OPTIONAL)
+        if verifying != context.check_hostname:
+            raise ValueError(
+                "the LDAPS TLS context's host name check does not match its verification mode"
+            )
+        server_hostname: str | None
+        if verifying:
+            try:
+                server_hostname = _check_name(host)
+            except ssl.SSLCertVerificationError as exc:
+                _warn_context_refusal(str(exc), because="its host name cannot be checked")
+                raise
+        else:
+            server_hostname = _sni_name(host)
         connection.socket = context.wrap_socket(
             connection.socket,
             server_side=False,
             do_handshake_on_connect=do_handshake,
-            server_hostname=_check_name(host) if context.check_hostname else _sni_name(host),
+            server_hostname=server_hostname,
         )

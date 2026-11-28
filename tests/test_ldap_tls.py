@@ -34,6 +34,7 @@ import ipaddress
 import socket
 import ssl
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -188,10 +189,23 @@ def test_a_verifying_bind_completes_against_a_dc_the_anchor_signed(pki: _Pki) ->
     assert suite in tls_policy._APPROVED_TLS_SUITES
 
 
+#: X509_V_ERR_HOSTNAME_MISMATCH and X509_V_ERR_IP_ADDRESS_MISMATCH.
+_NAME_MISMATCH_CODES = (62, 64)
+
+
+@contextlib.contextmanager
+def _name_mismatch() -> Iterator[None]:
+    """Expect OpenSSL's own host name refusal, by its verify code, so no other verification
+    failure the engine's context alone raises can pass for one."""
+    with pytest.raises(ssl.SSLCertVerificationError) as refused:
+        yield
+    assert refused.value.verify_code in _NAME_MISMATCH_CODES, refused.value
+
+
 def test_the_host_name_is_checked_in_the_handshake(pki: _Pki) -> None:
     """Same server as the positive control above; only the dialled name differs. OpenSSL refuses it
     during the handshake (BACKLOG #5623), so the refusal is a certificate verification error."""
-    with pytest.raises(ssl.SSLCertVerificationError):
+    with _name_mismatch():
         _bind(_tls(Path(pki.ca).read_text()), _server(pki), host="dc1.example.test")
 
 
@@ -270,7 +284,7 @@ def test_a_common_name_only_leaf_is_refused(tmp_path: Path) -> None:
     pki = _leaf_pki(tmp_path, cn="localhost", san=None)
     ca = Path(pki.ca).read_text()
     _bind(ldap3.Tls(validate=ssl.CERT_REQUIRED, ca_certs_data=ca), _server(pki))
-    with pytest.raises(ssl.SSLCertVerificationError):
+    with _name_mismatch():
         _bind(_tls(ca), _server(pki))
 
 
@@ -284,7 +298,7 @@ def test_a_partial_wildcard_leaf_is_refused(tmp_path: Path) -> None:
         _server(pki),
         host="localhost.example.test",
     )
-    with pytest.raises(ssl.SSLCertVerificationError):
+    with _name_mismatch():
         _bind(_tls(ca), _server(pki), host="localhost.example.test")
 
 
@@ -303,7 +317,7 @@ def test_an_ip_address_san_leaf_verifies_when_the_dc_is_dialled_by_address(
     suite, _protocol = _bind(_tls(ca), _server(pki), host=host)
     assert suite in tls_policy._APPROVED_TLS_SUITES
     # The address is the name checked: another address against the same leaf is refused.
-    with pytest.raises(ssl.SSLCertVerificationError):
+    with _name_mismatch():
         _bind(_tls(ca), _server(pki), host="127.0.0.2")
 
 
@@ -329,26 +343,52 @@ def _dc_sees_the_end_of_a_host_name_refusal(tls: Any, pki: _Pki, wait: float) ->
     """Run ``tls.wrap_socket`` against a TLS listener on localhost whose leaf names ``localhost``
     while the bind checks ``dc1.example.test``, so the host name check refuses: after the handshake
     for ldap3's own ``Tls``, during it for the engine's (BACKLOG #5623). With the refusal still
-    held, its traceback keeps every frame alive. Returns whether
-    the listener saw the connection end within ``wait`` seconds."""
+    held, its traceback keeps every frame alive. Returns whether the listener saw the TCP
+    connection end within ``wait`` seconds.
+
+    The listener runs TLS over memory BIOs, so a TLS alert the client sends ends the handshake and
+    not the read: only a TCP end (EOF or a reset) counts, and a socket the client leaves open reads
+    as no end however the handshake went."""
     listener = socket.create_server(("127.0.0.1", 0))
     listener.settimeout(10)
     ended = threading.Event()
     server = _server(pki)
 
     def serve() -> None:
-        # The client may close before this side's handshake finishes, so an end read during the
-        # handshake counts as well as one read after it. A timeout is not an end.
         try:
             raw, _addr = listener.accept()
-            raw.settimeout(10)
-            with server.wrap_socket(raw, server_side=True) as wrapped:
-                if wrapped.recv(1) == b"":
-                    ended.set()
-        except TimeoutError:
-            pass
         except OSError:
-            ended.set()
+            return
+        with raw:
+            raw.settimeout(10)
+            incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+            session = server.wrap_bio(incoming, outgoing, server_side=True)
+            handshaking = True
+            try:
+                while True:
+                    if handshaking:
+                        try:
+                            session.do_handshake()
+                            handshaking = False
+                        except ssl.SSLWantReadError:
+                            pass
+                        except ssl.SSLError:
+                            handshaking = False  # the client's alert; the TCP end is what counts
+                    pending = outgoing.read()
+                    if pending:
+                        raw.sendall(pending)
+                    chunk = raw.recv(4096)
+                    if chunk == b"":
+                        ended.set()
+                        return
+                    if handshaking:
+                        incoming.write(chunk)
+            except TimeoutError:
+                pass
+            except (
+                OSError
+            ):  # a reset is an end too; Windows resets a socket closed with unread data
+                ended.set()
 
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
@@ -397,8 +437,9 @@ def test_a_dc_outside_the_anchor_is_refused(pki: _Pki, tmp_path: Path) -> None:
 
 
 def test_with_verification_off_ldap3_skips_the_host_name_check_as_before(pki: _Pki) -> None:
-    """ldap3 runs its name check only for ``CERT_REQUIRED`` or ``CERT_OPTIONAL``. The override keeps
-    that, so ``ad_tls_verify=false`` (refused at startup since vault BACKLOG #3230) behaves as it did."""
+    """ldap3 runs its name check only for ``CERT_REQUIRED`` or ``CERT_OPTIONAL``. With verification
+    off the engine's context checks no name either, so ``ad_tls_verify=false`` (refused at startup
+    since vault BACKLOG #3230) behaves as it did."""
     suite, _protocol = _bind(
         _tls(Path(pki.ca).read_text(), ssl.CERT_NONE), _server(pki), host="dc1.example.test"
     )
@@ -486,22 +527,48 @@ def test_the_bind_names_the_directory_host_in_sni(pki: _Pki) -> None:
         "stra" + chr(0xDF) + "e.example.test",
         "localhost" + _FULL_WIDTH_DOT,
         "dc" + chr(0xE9) + ".example.test",
+        "dc" + chr(0x212A) + ".example.test",  # KELVIN SIGN, which str.lower() folds to "k"
         "a" * 64 + ".test",
+        "127.0.0.1 localhost",  # inet_aton reads the address and ignores the rest
     ],
 )
 def test_a_verifying_bind_refuses_a_host_it_cannot_check_as_written(pki: _Pki, host: str) -> None:
     """OpenSSL checks the name ``ssl`` sends as SNI, which is the ``_sni_name`` form. Where that
     form is not the host as written (a dropped trailing dot, an IDNA fold such as sharp s to
     ``ss``), checking it would let a certificate for a different name match, so the bind refuses
-    before any ClientHello (BACKLOG #5623, #6879). ``*`` is never a name to check. The undotted
-    dial, the control, verifies against the same leaf, and so does one in upper case."""
+    before any ClientHello (BACKLOG #5623, #6879). ``*`` is never a name to check. The positive
+    controls are the next test's."""
     ca = Path(pki.ca).read_text()
-    _bind(_tls(ca), _server(pki), host="localhost")
-    _bind(_tls(ca), _server(pki), host="LocalHost")
     seen: list[str | None] = []
     with pytest.raises(ssl.SSLCertVerificationError):
         _bind(_tls(ca), _sni_server(pki, seen), host=host)
     assert seen == []
+
+
+def test_a_verifying_bind_checks_an_ascii_host_in_any_case(pki: _Pki) -> None:
+    """The controls for the refusals above: the undotted dial verifies against the same leaf, and
+    so does one in upper case, since name matching ignores case."""
+    ca = Path(pki.ca).read_text()
+    _bind(_tls(ca), _server(pki), host="localhost")
+    _bind(_tls(ca), _server(pki), host="LocalHost")
+
+
+def test_a_verifying_bind_whose_context_checks_no_name_is_refused(
+    pki: _Pki, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The name check is tied to ``validate``: should the factory ever hand a verifying bind a
+    context with ``check_hostname`` off, the bind refuses instead of checking no name."""
+    tls = _tls(Path(pki.ca).read_text())
+    build = tls._context_factory
+
+    def unchecked() -> ssl.SSLContext:
+        ctx = build()
+        ctx.check_hostname = False
+        return ctx
+
+    monkeypatch.setattr(tls, "_context_factory", unchecked)
+    with pytest.raises(ValueError, match="host name check"):
+        _bind(tls, _server(pki))
 
 
 def test_a_real_ldap3_connection_sends_its_server_host_as_sni(pki: _Pki) -> None:

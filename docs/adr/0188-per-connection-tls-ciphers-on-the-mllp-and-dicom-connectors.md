@@ -369,7 +369,9 @@ decision.
   asserts the context and a shared check holds it to the approved list. It runs once at
   construction, then once per connection.
 - `auth/ldap_tls.py` adds `NarrowedTls`, a subclass of `ldap3.Tls`. Its `wrap_socket` wraps the
-  socket with the factory's context and then calls ldap3's own host name check, unchanged. That
+  socket with the factory's context and then calls ldap3's own host name check, unchanged.
+  *(CHANGED 2026-11-28, BACKLOG #5623: OpenSSL now checks the name during the handshake, and
+  ldap3's check is not called; see the note under "What it keeps".)* That
   wrap step is copied from ldap3, and `tests/test_ldap_tls.py` pins a hash of ldap3's
   `wrap_socket` source. *(CHANGED 2026-11-25, BACKLOG #6879: the copy now also sends SNI where
   `_sni_name` in `messagefoundry/auth/ldap_tls.py` gives a name.)* Patching ldap3's module global for one call was
@@ -431,10 +433,12 @@ and its equivalence test are gone.
   handshake. -> `test_on_315_the_ldaps_bind_constructs_and_offers_no_tls13_aes128`,
   `test_on_315_the_ldaps_bind_refuses_a_tls13_aes128_only_dc`, and on 3.14
   `test_on_314_the_ldaps_bind_keeps_the_recorded_tls13_gap`
-- **AC-14** -- Every LDAPS connection SHALL wrap with a context the assertion ran on, and ldap3's
-  host name check SHALL still run when verifying.
+- **AC-14** -- Every LDAPS connection SHALL wrap with a context the assertion ran on, and the
+  host name SHALL be checked when verifying, by OpenSSL during the handshake.
   -> `test_every_ldaps_connection_wraps_with_a_context_the_assertion_ran_on`,
-  `test_ldap3s_host_name_check_still_runs_after_the_handshake`
+  `test_the_host_name_is_checked_in_the_handshake`
+  *(CHANGED 2026-11-28, BACKLOG #5623: this read "ldap3's host name check SHALL still run when
+  verifying", pinned by `test_ldap3s_host_name_check_still_runs_after_the_handshake`.)*
 - **AC-15** -- The LDAPS hop is a client hop in `tests/test_tls_default_suites.py`, so AC-7, AC-8
   and AC-10 apply to it.
 

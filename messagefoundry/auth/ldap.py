@@ -1225,12 +1225,12 @@ def _close_without_sending(conn: Any, why: str) -> None:
     * Before ``ssl`` takes the socket over, it is the last socket ldap3 put on ``conn.socket``,
       connected or not, and it is closed here directly, whatever ``close`` did. Read from the
       ldap3 and ``ssl`` source, that covers at least a connect the directory refused, a TLS context
-      ``NarrowedTls`` could not build, and a receive timeout ``settimeout`` or ``setsockopt``
-      could not set.
+      ``NarrowedTls`` could not build, a host name ``NarrowedTls`` refuses to check (BACKLOG
+      #5623), and a receive timeout ``settimeout`` or ``setsockopt`` could not set.
     * Once ``ssl`` has taken it over, ``conn.socket`` holds only the detached socket. A failed
-      handshake is closed by ``ssl`` itself. Since BACKLOG #5623 a host name refusal is one of
-      those: OpenSSL checks the name during the handshake, so ``NarrowedTls.wrap_socket`` runs no
-      check after it that could leave a wrapped socket behind."""
+      handshake is closed by ``ssl`` itself. Since BACKLOG #5623 a certificate's host name
+      mismatch is one of those: OpenSSL checks the name during the handshake, so
+      ``NarrowedTls.wrap_socket`` runs no check after it that could leave a wrapped socket behind."""
     import ldap3
 
     try:

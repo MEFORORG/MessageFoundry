@@ -2129,11 +2129,12 @@ def assert_ldap3_tls_suites(
         ctx = ssl.create_default_context(purpose=ssl.Purpose.SERVER_AUTH, cadata=ca_certs_data)
         ctx.check_hostname = False  # ldap3's order: before CERT_NONE, or setting it raises
         ctx.verify_mode = validate
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         if validate != ssl.CERT_NONE:
             # BACKLOG #5623: OpenSSL matches the name (RFC 6125, IP SANs), never the subject CN.
             ctx.hostname_checks_common_name = False
             ctx.check_hostname = True
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        if validate != ssl.CERT_NONE:
             harden_verify_flags(ctx)
             harden_own_crl_check(
                 ctx,

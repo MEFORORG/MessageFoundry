@@ -4,4 +4,4 @@
   name or by a partial wildcard such as `l*.example.test`, and refused a domain controller dialled by
   IP address whose certificate names that address. The bind now refuses the first two and accepts
   the third. A verifying bind also refuses, before the handshake, an `[auth].ad_server` written
-  with a trailing dot, a wildcard or non-ASCII characters.
+  with a trailing dot, a wildcard or non-ASCII characters, and logs that reason at WARNING.
