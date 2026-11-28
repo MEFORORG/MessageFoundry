@@ -515,6 +515,15 @@ def _caller_cancelling() -> bool:
     return caller is not None and caller.cancelling() > 0
 
 
+#: How an operator recovers a release row left 'executing' by a cut write (BACKLOG #5903). Every
+#: answer that names a stranded row ends with it.
+_STRANDED_RECOVERY = (
+    "restart this engine, whose start-up reconcile moves it to interrupted with no attestation, "
+    "then resolve it with what the audit log shows. Do not interrupt it by hand while this engine "
+    "runs"
+)
+
+
 @dataclass(frozen=True)
 class _Operation:
     key: str
@@ -576,17 +585,13 @@ class OperationInterrupted(Exception):
                 " It ran as an approval's release, and the release's operation had finished, "
                 "successfully or not, before this record write was cut. Read the audit log for "
                 "what it did before approving it or requesting it again. If the approval still "
-                "reads executing, it is stranded: restart this engine, whose start-up reconcile "
-                "moves it to interrupted with no attestation, then resolve it with what the audit "
-                "log shows. Do not interrupt it by hand while this engine runs."
+                f"reads executing, it is stranded: {_STRANDED_RECOVERY}."
             )
         elif self.released:
             detail += (
                 " It ran as an approval's release: read that approval's state before approving it "
                 "or requesting the operation again, and resolve it if it reads interrupted. If it "
-                "still reads executing, it is stranded: restart this engine, whose start-up "
-                "reconcile moves it to interrupted with no attestation, then resolve it with what "
-                "the audit log shows. Do not interrupt it by hand while this engine runs."
+                f"still reads executing, it is stranded: {_STRANDED_RECOVERY}."
             )
         return detail
 
@@ -1864,9 +1869,7 @@ class ApprovalGate:
                 503,
                 "the claim of this release was interrupted before it answered. The operation did "
                 "not run. If the request still reads pending, approve it again. If it reads "
-                "executing, it is stranded with nothing run: restart this engine, whose start-up "
-                "reconcile moves it to interrupted with no attestation, then resolve it with what the "
-                "audit log shows. Do not interrupt it by hand while this engine runs",
+                f"executing, it is stranded with nothing run: {_STRANDED_RECOVERY}",
             ) from exc
         except Exception as exc:  # noqa: BLE001 - every store backend raises its own type
             # Mapped here rather than inside the claim's future: a cancelled claim's settle logs

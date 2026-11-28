@@ -178,3 +178,15 @@ async def test_an_interrupted_target_in_a_bulk_control_reads_outcome_unknown(
     assert r.status_code == 200, r.text
     assert "outcome unknown: connection stop was interrupted before it answered" in r.text
     assert ">error<" not in r.text
+
+
+def test_the_interrupted_page_escapes_the_engine_text() -> None:
+    """The Lander's open finding on PR 3415: no test pinned the page's escaping. The engine's text
+    carries an operation label, so markup in it must reach the browser as text."""
+    from messagefoundry_webconsole.pages import operation_interrupted
+
+    text = str(operation_interrupted('<script>alert("x")</script> & <b>bold</b>'))
+    assert "<script>alert(" not in text
+    assert "<b>bold</b>" not in text
+    assert "&lt;script&gt;" in text
+    assert "&amp;" in text
