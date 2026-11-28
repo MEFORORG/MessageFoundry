@@ -151,7 +151,7 @@ class LeaderMaintenanceRunner:
         multi-node-safe): this runs ONCE on promotion and is lease-BLIND but owner-scoped, recovering the
         prior leader's residue whose per-row leases have not yet aged out.
 
-        The store fences the write on the held epoch (BACKLOG #5759)."""
+        ``PostgresStore`` fences the write on the held epoch (BACKLOG #5759)."""
         if not self._coordinator.is_leader():
             return 0
         now = self._clock() if now is None else now
