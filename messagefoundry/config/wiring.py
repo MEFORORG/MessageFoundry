@@ -2016,7 +2016,9 @@ def _unnamed_connection_ref_problem(
     """The refusal :func:`refuse_unnamed_connection_refs` raises, without its location, or None."""
     setting, kind, adr = _CONNECTION_NAME_SETTINGS[direction]
     value = settings.get(setting)
-    if value is not None and (not isinstance(value, str) or not value.strip()):
+    # A blank string is off to every build-time reader, as on origin/main, so only a non-string
+    # (an env() reference) is refused here.
+    if value is not None and not isinstance(value, str):
         return (
             f"{setting} must be a non-empty {kind} name, written as a literal string "
             f"(value withheld); env() is not accepted here ({adr})"
@@ -2027,8 +2029,8 @@ def _unnamed_connection_ref_problem(
 def refuse_unnamed_connection_refs(
     settings: Mapping[str, Any], where: str, *, direction: Literal["inbound", "outbound"]
 ) -> None:
-    """Refuse an outbound's ``reingress_to``, or an inbound's ``reply_from``, set to anything but a
-    non-blank literal string.
+    """Refuse an outbound's ``reingress_to``, or an inbound's ``reply_from``, set to a non-string,
+    such as an ``env()`` reference. A blank string is not refused here.
 
     Run at declaration, again by :meth:`Registry.graph_problems` on the loaded graph (which sees a
     ``deployed=False`` connection, as build-check does not), and again at build, because the
@@ -9968,7 +9970,12 @@ def build_outbound_connection(
     refuse_unnamed_connection_refs(
         spec.settings, f"outbound connection {name!r}", direction="outbound"
     )
-    if spec.settings.get("reingress_to") is not None:
+    reingress_to = spec.settings.get("reingress_to")
+    if reingress_to is not None:
+        if not reingress_to.strip():  # a str here; refused at declaration as on origin/main
+            raise WiringError(
+                f"outbound connection {name!r}: reingress_to must be a non-empty inbound name (ADR 0013)"
+            )
         spec.settings["capture_response"] = True
     # #67 (ADR 0013 amendment): capturing a stored-proc's OUT params + scalar return value IMPLIES
     # capture, so the capture-validity guards (and the connector) treat it as a capturing outbound.

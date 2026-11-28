@@ -7,5 +7,8 @@
   value. Settings changed after the load still reach at least the build, which refuses them the
   same way. The static wiring graph marks a connection whose `reingress_to` or `reply_from` holds
   a non-string dynamic, and `graph --json` gains a `dynamic` flag on each inbound and outbound
-  entry, rather than drop the edge with no marker. The web console lists only the connections
-  whose data-flow edges are incomplete. The IDE does not draw that flag yet.
+  entry, rather than drop the edge with no marker. The flag is never true on a graph the loader
+  returns, which refuses such a value. The web console's note lists the elements whose data-flow
+  edges may be incomplete, routers and handlers included, and leaves out an inbound marked only
+  for its `reply_from`. The IDE does not draw that flag yet. A blank string is not refused by
+  this change.

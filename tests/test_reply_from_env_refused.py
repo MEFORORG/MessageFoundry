@@ -3,12 +3,14 @@
 """An ``Http`` inbound's ``reply_from`` cannot be an ``env()``: ``build_inbound_connection`` in
 ``config/wiring.py``, which both the ``.py`` and the ``connections.toml`` paths reach, refuses a set
 value that is not a string, as ``build_outbound_connection`` refuses one for ``reingress_to``
-(BACKLOG #5966). Before this, an ``env()`` ``reply_from`` loaded and then always failed build-check,
-whose refusal said "unknown outbound" and quoted the reference's repr, its default included. These
-tests pin the load-time refusal from a ``.py`` module and from ``connections.toml``, with and without
-a default, that the message echoes neither the key nor the default, and a literal control for each
-surface. A ``.py`` module can still set an ``env()`` after ``inbound()`` returns, and the static
-wiring graph then marks the inbound dynamic; a test pins that."""
+(BACKLOG #5966). Before this, an ``env()`` ``reply_from`` loaded and then failed build-check on a
+deployed inbound, whose refusal said "unknown outbound" and quoted the reference's repr, its
+default included. These tests pin the refusal from a ``.py`` module and from ``connections.toml``,
+with and without a default; that ``Registry.graph_problems`` refuses one a module sets after the
+declaration, ``deployed=False`` included; that the message echoes neither the key nor the default;
+and a literal control for each surface. Only settings changed after the load reach the static
+wiring graph, which then marks the connection dynamic, and the build, which refuses them. A blank
+string is off, as on origin/main, and is not refused."""
 
 from __future__ import annotations
 
@@ -221,6 +223,14 @@ def test_a_blank_reply_from_set_after_load_is_skipped(tmp_path: Path) -> None:
     graph = build_wiring_graph(registry)
     assert not graph.dangling
     assert not graph.is_dynamic("inbound", "IB_REQ")
+
+
+def test_a_blank_reply_from_set_after_load_is_off_at_load_and_build(tmp_path: Path) -> None:
+    # "" is off at load and at build, as on origin/main: only a non-string is refused.
+    registry = _loaded(tmp_path)
+    registry.inbound["IB_REQ"].spec.settings["reply_from"] = ""
+    registry.validate()
+    _build_check(registry)
 
 
 def test_literal_reply_from_is_not_dynamic(tmp_path: Path) -> None:
