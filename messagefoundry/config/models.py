@@ -660,9 +660,11 @@ class ActiveWindow(NumbersRefuseBool):
 
     Whether being *inside* a window means the connection is **up** (an availability window) or **down**
     (a maintenance window) is decided by :attr:`Schedule.invert`, not here — a window only answers
-    :meth:`contains`."""
+    :meth:`contains`.
 
-    model_config = ConfigDict(extra="forbid")
+    Assignment is validated, field and span checks included (BACKLOG #5778)."""
+
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     #: Weekdays the window's START falls on — ``datetime.weekday()`` ordinals (0=Mon … 6=Sun).
     days: frozenset[int] = Field(min_length=1)
@@ -673,11 +675,11 @@ class ActiveWindow(NumbersRefuseBool):
     @field_validator("days")
     @classmethod
     def _check_days(cls, days: frozenset[int]) -> frozenset[int]:
-        bad = sorted(d for d in days if d < 0 or d > 6)
-        if bad:
+        # The refusal names the rule, not the value, as every policy-table refusal does (BACKLOG
+        # #5778): the load error is printed to at least stderr, the IDE and CI logs.
+        if any(d < 0 or d > 6 for d in days):
             raise ValueError(
-                f"active-window days must be datetime.weekday() ordinals 0..6 (0=Mon, 6=Sun); "
-                f"got out-of-range {bad}"
+                "active-window days must be datetime.weekday() ordinals 0..6 (0=Mon, 6=Sun)"
             )
         return days
 
@@ -686,11 +688,15 @@ class ActiveWindow(NumbersRefuseBool):
     def _check_timezone(cls, tz: str) -> str:
         # Resolve the IANA name at load so a typo fails loud in dry-run / `messagefoundry check`,
         # not silently at the first schedule tick. ZoneInfo is stdlib (no new dependency).
+        # The refusal is raised outside the handler and quotes neither the name nor ZoneInfo's own
+        # text, which repeats it (BACKLOG #5778).
         try:
             ZoneInfo(tz)
-        except (ZoneInfoNotFoundError, ValueError) as exc:
-            raise ValueError(f"unknown IANA timezone {tz!r}: {exc}") from exc
-        return tz
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+        else:
+            return tz
+        raise ValueError("active-window timezone is not a known IANA zone name, such as UTC")
 
     @field_validator("start", "end")
     @classmethod
@@ -705,6 +711,17 @@ class ActiveWindow(NumbersRefuseBool):
                 "(set the window's zone with `timezone`)"
             )
         return value
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        # pydantic stores an assigned value before it runs the ``after`` span check, so a refused
+        # ``window.end = window.start`` would leave that span in place. Put the field back.
+        before = self.__dict__.get(name)
+        try:
+            super().__setattr__(name, value)
+        except ValidationError:
+            if name in type(self).model_fields:
+                self.__dict__[name] = before
+            raise
 
     @model_validator(mode="after")
     def _check_span(self) -> ActiveWindow:
@@ -744,9 +761,10 @@ class Schedule(BaseModel):
     ``invert`` picks the polarity of the ``windows``: with ``invert=False`` (default) they are
     **availability** windows — the connection is UP *inside* any window and parked outside. With
     ``invert=True`` they are **maintenance** windows — the connection is parked *inside* any window and
-    UP outside (the way to say "down every night 02:00–03:00 for the partner's maintenance")."""
+    UP outside (the way to say "down every night 02:00–03:00 for the partner's maintenance").
+    Assignment is validated (BACKLOG #5778)."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     windows: list[ActiveWindow] = Field(min_length=1)
     invert: bool = False
@@ -776,9 +794,10 @@ class BatchConfig(NumbersRefuseBool):
     Constraints (enforced at wiring time, not here): **MLLP (HL7v2) outbounds only** — there is no
     BHS/BTS analogue for other transports — and **not** on a response-capturing / re-ingressing outbound
     (ADR 0013), since one batch-level ACK cannot fan out to N per-row captured replies. ``max_wait_ms``
-    trades tail latency for envelope size."""
+    trades tail latency for envelope size. Assignment is validated, so a code-first
+    ``batch.max_count = 10**9`` cannot step around the bounds below (BACKLOG #5778)."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     # ge=2: framing a single message is not a batch. le=1000: an upper bound so the coalescing loop
     # (which holds the lane's processing slot for up to max_count sequential claims) can never pin a

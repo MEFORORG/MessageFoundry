@@ -1020,14 +1020,14 @@ def _policy(  # noqa: UP047
     """Build one policy sub-table (BACKLOG #5899).
 
     An unknown key at the table's top level is refused here, by name, before the model sees the
-    table, as every other table in the file does. Any other refusal is the model's, rendered as each
-    error's field path and message by :func:`~messagefoundry.config.settings.settings_error_detail`,
-    without pydantic's ``input_value`` (BACKLOG #5778): an unknown key in a nested table, such as a
-    schedule's ``windows``, is named by its path, and a wrong-typed or out-of-bounds value by its key
-    and the bound. The refusal is raised outside the handler, so the pydantic error, whose text
-    quotes the value, is not on its chain either. A message a model validator writes is returned as
-    written, so what it quotes is still in the text: at least ``ActiveWindow``'s out-of-range
-    ``days`` and unknown ``timezone`` refusals name the value they refused.
+    table, as every other table in the file does. Any other refusal is the model's
+    ``ValidationError``, rendered by :func:`~messagefoundry.config.settings.settings_error_detail`
+    as field path and message, without pydantic's ``input_value``, and capped at that function's
+    row limit (BACKLOG #5778). It is rendered and raised after the handler ends, so the pydantic
+    error, whose text quotes the value, is on neither chain of the refusal. A validator's own
+    message is shown as written, so a policy-model validator must name its rule, never the value.
+    Any other exception is not caught: it is a defect in a model, not a refusal of the operator's
+    table.
 
     ``strict``, the default, refuses a value of the wrong TOML type instead of coercing it, so
     ``max_attempts = "3"``, ``max_depth = true`` or ``max_count = 10.0`` is a load error rather than
@@ -1043,17 +1043,15 @@ def _policy(  # noqa: UP047
     if not isinstance(raw, dict):
         raise WiringError(f"{where}: [{key}] must be a table")
     _reject_unknown(raw, frozenset(model_cls.model_fields), f"{where} [{key}]")
+    refused: ValidationError
     try:
         return model_cls.model_validate(raw, strict=strict)
     except ValidationError as exc:
-        # Lazy: config.settings is large, and the loader needs it only to render a refusal.
-        from messagefoundry.config.settings import settings_error_detail
+        refused = exc
+    # Lazy: config.settings is large, and the loader needs it only to render a refusal.
+    from messagefoundry.config.settings import settings_error_detail
 
-        detail = settings_error_detail(exc)
-    except (ValueError, TypeError) as exc:
-        # Not a pydantic refusal, so its text is no one's rendering: name its type only.
-        detail = type(exc).__name__
-    raise WiringError(f"{where}: invalid {key} — {detail}")
+    raise WiringError(f"{where}: invalid {key} — {settings_error_detail(refused)}")
 
 
 def _coerce_retry_forever(raw: Any) -> Any:
