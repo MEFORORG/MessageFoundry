@@ -94,8 +94,11 @@ trailers, or the next batch's header, on it (`_ENVELOPE` in `validate.py` names 
 borrows a slot-bearing structure under another message code (`ADT^A01^MFN_M01`). Under the same
 code, MSH-9.2 decides: a dropped segment in `MFN^M02^MFN_M01` is refused, because `MFN_M02` is a
 structure of its own, while some same-code borrows keep the exemption, at least `PGL^PC7^PGL_PC6`
-in 2.5, a Z event with no structure of that name in `hl7apy`, such as `QBP^Z44^QBP_Q15` in 2.5, and a
-table 0003 event with none, such as `MFN^M14^MFN_M01` or even `MFN^A01^MFN_M01`. The exact
+in 2.5, a site-defined Z event (`Z` and two letters or digits) with no structure of that name in
+`hl7apy`, such as `QBP^Z44^QBP_Q15` in 2.5, and a table 0003 event code no `hl7apy` structure is
+named for, such as `MFN^M14^MFN_M01`. A Z-led value that is no such code (`MFN^Zebra^MFN_M01`),
+table 0003's `Varies` placeholder, and an event a structure under another message code is named
+for (`MFN^A01^MFN_M01`, since `ADT_A01` is one) get none. The exact
 rule is in `_exempts_defined_segments` in [`validate.py`](../messagefoundry/parsing/validate.py).
 Where the slot is required and its group is present, `hl7apy`'s own check
 refuses at least some such messages, since the slot is never filled (`Missing required child ...

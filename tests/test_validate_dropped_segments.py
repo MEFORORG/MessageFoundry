@@ -262,7 +262,6 @@ def test_a_same_code_borrow_for_an_event_with_its_own_structure_gets_no_exemptio
         "MFN^ZZZ^MFN_M01",
         "MFN^Z44 ^MFN_M01",
         "MFN^M14^MFN_M01",
-        "MFN^A01^MFN_M01",
     ],
 )
 def test_the_own_structure_or_one_for_an_event_without_one_keeps_the_exemption(
@@ -272,12 +271,39 @@ def test_the_own_structure_or_one_for_an_event_without_one_keeps_the_exemption(
     padded or lower-case, as it did before this check; so does the structure MSH-9.1 and MSH-9.2
     name, padded or lower-case in MSH-9.2, a site-defined Z event (the Z test is on the raw
     MSH-9.2, so a trailing pad keeps it), and a same-code borrow for a table 0003 event with no
-    ``MFN_<event>`` structure in hl7apy (no MFN_M14, no MFN_A01). The last two are a known
-    limit: the standard gives M14 the MFN_Znn structure, and A01 is an ADT event."""
+    ``MFN_<event>`` structure in hl7apy and none under another code (no ``*_M14``). The last is
+    a known limit: the standard gives M14 the MFN_Znn structure."""
     message = _MFN_M01.replace("MFN^M01^MFN_M01", msh_9)
     result = validate(message + "\rORC|NW|ORD1\r" + _PV1)
     assert result.ok, result.errors
     assert result.unvalidated_segments == (("ORC", 4), ("PV1", 5))
+
+
+@pytest.mark.parametrize(
+    "msh_9",
+    [
+        "MFN^Zebra^MFN_M01",
+        "MFN^Z4^MFN_M01",
+        "MFN^Varies^MFN_M01",
+        "MFN^A01^MFN_M01",
+        "MFN^Q11^MFN_M01",
+    ],
+)
+def test_a_same_code_borrow_that_is_no_site_event_or_names_another_family_gets_none(
+    msh_9: str,
+) -> None:
+    """BACKLOG #5920 step 1, the remainder: a Z test now takes only a site-defined event code,
+    "Z" and two letters or digits, so ``Zebra`` and ``Z4`` fail it; table 0003's ``Varies`` is a
+    placeholder, not an event code; and an event a structure under another message code serves
+    (``ADT_A01``, ``QBP_Q11``) is that message's, not MFN's. NEGATIVE CONTROL: on origin/main
+    6901bebc07f each kept the exemption, with ORC and PV1 listed in unvalidated_segments."""
+    borrowed = _MFN_M01.replace("MFN^M01^MFN_M01", msh_9)
+    result = validate(borrowed + "\rORC|NW|ORD1\r" + _PV1)
+    assert not result.ok
+    assert result.errors == [
+        "segment ORC at line 4 has no place in this message's structure (and 1 more)"
+    ]
+    assert result.unvalidated_segments == ()
 
 
 def test_the_structure_lookup_keeps_no_sender_text() -> None:
