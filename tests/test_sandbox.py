@@ -1804,16 +1804,17 @@ def test_a_generator_routers_body_runs_inside_the_childs_run_context(tmp_path: P
     assert type(off_err.value) is WiringError  # BACKLOG #5780 item D: the exact mode=off error
     miss_session = _session(str(tmp_path), inbound="IB_C_MISS", code_sets=registry.code_sets)
     try:
-        pids: list[int] = []
+        procs: list[object] = []
         for _ in range(2):
             with pytest.raises(SandboxError) as sub_err:
                 route_only(registry, miss_ic, RAW, sandbox=miss_session, run_context=rc)
             assert str(sub_err.value) == f"sandbox failed router 'r_gen_missing': {off_text}"
             proc = miss_session._proc
             assert proc is not None and proc.poll() is None
-            pids.append(proc.pid)
-        # The SAME worker answered both (item D): a respawn after a crash would also read as alive.
-        assert pids[0] == pids[1]
+            procs.append(proc)
+        # The SAME worker answered both (item D): a respawn after a crash would also read as alive,
+        # and could even reuse the PID, so the Popen object itself is compared.
+        assert procs[0] is procs[1]
     finally:
         miss_session.close()
 
@@ -1829,6 +1830,7 @@ def _router_shape_graph(tmp_path: Path) -> Registry:
         'inbound("IB_R_NONSTR", MLLP(port=19462), router="r_nonstr")\n'
         'inbound("IB_R_UNKNOWN_FIRST", MLLP(port=19463), router="r_unknown_first")\n'
         'inbound("IB_R_ACC", MLLP(port=19464), router="r_acc")\n'
+        'inbound("IB_R_UNKNOWN_ONLY", MLLP(port=19466), router="r_unknown_only")\n'
         'outbound("OB_R", MLLP(host="127.0.0.1", port=19465))\n'
         '@router("r_int")\n'
         "def r_int(msg):\n"
@@ -1840,6 +1842,9 @@ def _router_shape_graph(tmp_path: Path) -> Registry:
         '@router("r_unknown_first")\n'
         "def r_unknown_first(msg):\n"
         '    return ["nope", 7]\n'
+        '@router("r_unknown_only")\n'
+        "def r_unknown_only(msg):\n"
+        '    return ["nope"]\n'
         '@router("r_acc")\n'
         "def r_acc(msg):\n"
         '    return "h_acc"\n'
@@ -1877,6 +1882,25 @@ def test_a_routers_refused_return_reads_the_same_in_the_child(tmp_path: Path, in
         assert str(sub_err.value) == f"sandbox failed router {ic.router!r}: {off_text}"
     finally:
         session.close()
+
+
+def test_an_unknown_str_router_name_is_refused_unwrapped_in_both_modes(tmp_path: Path) -> None:
+    """BACKLOG #5780 item B, the other side: an all-``str`` return goes back from the child as it
+    is, so the parent's route_only refuses an unknown name with the bare ``ValueError`` it raises at
+    ``mode=off``, not a ``SandboxError`` wrapping it."""
+    registry = _router_shape_graph(tmp_path)
+    ic = registry.inbound["IB_R_UNKNOWN_ONLY"]
+    rc = RunContext(code_sets=registry.code_sets)
+    with run_contexts(rc, phase="router"), pytest.raises(ValueError) as off_err:
+        route_only(registry, ic, RAW, run_context=rc)
+    session = _session(str(tmp_path), inbound="IB_R_UNKNOWN_ONLY", code_sets=registry.code_sets)
+    try:
+        with pytest.raises(ValueError) as sub_err:
+            route_only(registry, ic, RAW, sandbox=session, run_context=rc)
+    finally:
+        session.close()
+    assert type(sub_err.value) is ValueError and type(off_err.value) is ValueError
+    assert str(sub_err.value) == str(off_err.value)
 
 
 def test_an_accepts_verdicts_truth_value_is_read_inside_the_childs_run_context(

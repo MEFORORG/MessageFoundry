@@ -33,6 +33,7 @@ determinism is assumed. See docs/adr/0009-run-scoped-context-providers.md.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from collections.abc import Set as AbstractSet
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any, Final, Literal, get_args
@@ -102,7 +103,7 @@ _providers: list[tuple[str, RunContextProvider, frozenset[str]]] = []
 
 
 def register_run_context(
-    name: str, provider: RunContextProvider, *, phases: frozenset[RunPhase] | set[RunPhase]
+    name: str, provider: RunContextProvider, *, phases: AbstractSet[RunPhase]
 ) -> None:
     """Register a run-scoped context ``provider`` under ``name``, applied in the given ``phases``.
 
