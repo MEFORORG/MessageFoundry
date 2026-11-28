@@ -535,6 +535,18 @@ def test_a_clean_workbook_still_parses(
             _xlsx(xl__worksheets__sheet1_dot_xml=b'<?xml version="1.0" encoding="nope"?><r/>'),
             id="unknown-encoding",
         ),
+        pytest.param(
+            _xlsx(
+                xl__worksheets__sheet1_dot_xml=b'<?xml version="1.0" encoding="ebcdic'
+                + b"-" * 43
+                + b'cp-us"?><r/>'
+            ),
+            id="long-encoding-name",
+        ),
+        pytest.param(
+            _xlsx(xl__worksheets__sheet1_dot_xml=b'<?xml version="1.0" encoding=cp037?><r/>'),
+            id="unquoted-encoding",
+        ),
     ],
 )
 def test_the_screen_refuses_quietly(

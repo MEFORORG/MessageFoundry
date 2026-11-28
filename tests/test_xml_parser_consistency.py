@@ -533,6 +533,8 @@ def _workbook_zip(sheet: bytes) -> bytes:
 #: The hostile documents the runbook hook's screen is built to refuse: every one that declares a
 #: DOCTYPE. The rest of the corpus is malformed rather than entity-bearing, and is openpyxl's to refuse.
 SCREENED = sorted(n for n, d in HOSTILE.items() if "<!DOCTYPE" in d)
+# The floor, here rather than in the test, which an empty SCREENED would never collect.
+assert len(SCREENED) >= 5, SCREENED
 
 
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-16"])
@@ -541,7 +543,6 @@ def test_the_runbook_hook_screen_refuses_every_dtd_bearing_hostile_document(
     name: str, encoding: str
 ) -> None:
     hook = _runbook_hook()
-    assert len(SCREENED) >= 5, SCREENED
     document = HOSTILE[name]
     if encoding != "utf-8":
         document = document.replace('<?xml version="1.0"?>', "")

@@ -85,7 +85,7 @@ _FOREIGN_START = (
     b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00", b"\x4c\x6f\xa7\x94",
 )  # fmt: skip
 _XML_DECL = re.compile(rb"\A(?:\xef\xbb\xbf)?<\?xml\b")
-_DECL_ENCODING = re.compile(rb"""\bencoding\s*=\s*["']([^"']{0,40})["']""")
+_DECL_ENCODING = re.compile(rb"""\bencoding\s*=\s*["']([^"']*)["']""")
 # Declared encodings, as codecs.lookup() names them, in which the marks above are the bytes they are.
 _PLAIN_ENCODINGS = frozenset(
     {"utf-8", "utf-16", "utf-16-le", "utf-16-be", "ascii", "iso8859-1", "cp1252"}
@@ -312,7 +312,7 @@ def _encoding_ok(head: bytes) -> bool:
         return False  # a declaration this long is no declaration Excel writes
     found = _DECL_ENCODING.search(head, 0, end)
     if found is None:
-        return True
+        return b"encoding" not in head[:end]  # one it cannot read is refused
     try:
         return codecs.lookup(found.group(1).decode("ascii")).name in _PLAIN_ENCODINGS
     except (LookupError, UnicodeDecodeError):
