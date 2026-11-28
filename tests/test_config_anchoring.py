@@ -1304,9 +1304,10 @@ async def test_managed_start_with_a_deployed_env_connection_and_no_value_file_is
 
 
 def test_a_not_deployed_connections_directory_env_still_counts(tmp_path: Path) -> None:
-    """The archive sweep's guard resolves a directory on every outbound, deployed or not, and
-    deletes nothing when it cannot, so a switched-off connection's directory env() still needs
-    the value file."""
+    """Where an archive sweep could run, its guard resolves a directory on every outbound, deployed
+    or not, and deletes nothing when it cannot, so a switched-off connection's directory env()
+    needs the value file there. With no window given, as here, it counts; where no sweep could
+    run it does not (tests/test_anchor_archive_sweep_env.py)."""
     cfg = tmp_path / "cfg"
     cfg.mkdir()
     out = tmp_path / "out"

@@ -113,10 +113,81 @@ def test_validate_still_refuses_where_the_sweep_reads_it(
 
 
 def test_validate_reads_an_explicit_zero_window(tmp_path: Path) -> None:
-    (tmp_path / "messagefoundry.toml").write_text(
+    """An explicit --service-config is the file serve given the same flag reads."""
+    toml = tmp_path / "messagefoundry.toml"
+    toml.write_text("[retention]\nprocessed_archive_days = 0\n", encoding="utf-8")
+    cfg = _graph(tmp_path / "cfg", tmp_path, after_read="'move'")
+    args = ["--project-root", str(tmp_path), "--config", str(cfg), "--env", "prod"]
+    assert main(["validate", *args, "--service-config", str(toml)]) == 0
+
+
+@pytest.mark.parametrize("command", ["validate", "graph", "check"])
+def test_a_root_settings_file_serve_does_not_read_gives_no_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    """With no --service-config the offline commands read the root's messagefoundry.toml, while
+    serve reads its working directory's. A root file whose window would skip the switched-off
+    directory env() is not the window serve judges by, so the offline check still counts it."""
+    root, elsewhere = tmp_path / "root", tmp_path / "elsewhere"
+    root.mkdir()
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)  # serve's default file here is absent: its window auto-bounds
+    (root / "messagefoundry.toml").write_text(
         "[retention]\nprocessed_archive_days = 0\n", encoding="utf-8"
     )
-    assert _validate(tmp_path, _graph(tmp_path / "cfg", tmp_path, after_read="'move'")) == 0
+    cfg = _graph(root / "cfg", root, after_read="'move'")
+    rc = main([command, "--project-root", str(root), "--config", str(cfg), "--env", "prod"])
+    assert rc == 2
+    assert "references env()" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("window", [0, 30])
+@pytest.mark.parametrize("after_read", ["'move'", "'leave'", "'delete'"])
+async def test_the_predicate_matches_when_the_retention_runner_resolves_guard_dirs(
+    tmp_path: Path, window: int, after_read: str
+) -> None:
+    """_sweep_may_resolve_guard_dirs must say yes wherever the retention runner reads the guard
+    source, which is what resolves a switched-off connection's directories. Drift in the runner's
+    run condition fails here."""
+    from messagefoundry.config.anchor import _sweep_may_resolve_guard_dirs
+    from messagefoundry.config.models import Source
+    from messagefoundry.config.settings import RetentionSettings
+    from messagefoundry.pipeline.retention import RetentionRunner
+    from messagefoundry.store import MessageStore
+    from messagefoundry.transports.file import FileSource
+
+    reg = load_config(_graph(tmp_path / "cfg", tmp_path, after_read=after_read))
+    spec = reg.inbound["IB_T"].spec
+    bound = FileSource(Source(type=spec.type, name="IB_T", settings=dict(spec.settings)))
+    calls: list[int] = []
+
+    def guard() -> tuple[Path, ...]:
+        calls.append(1)
+        return ()
+
+    store = await MessageStore.open(tmp_path / "tie.db")
+    try:
+        runner = RetentionRunner(
+            store,
+            RetentionSettings.model_validate(
+                {
+                    "min_free_disk_mb": 0,
+                    "wal_checkpoint_seconds": 0,
+                    "audit_log_warn_rows": 0,
+                    "processed_archive_days": window,
+                }
+            ),
+            archive_source=lambda: (bound,),
+            guard_source=guard,
+        )
+        await runner.run_once()
+    finally:
+        await store.close()
+    predicted = _sweep_may_resolve_guard_dirs(reg, window)
+    assert bool(calls) is predicted, (window, after_read)
 
 
 def _managed_app(tmp_path: Path, cfg: Path, retention: Any) -> Any:

@@ -1592,15 +1592,26 @@ def _offline_cli(args: argparse.Namespace) -> dict[str, dict[str, object]]:
     return cli
 
 
-def _offline_archive_window(args: argparse.Namespace, service_config: str | None) -> int | None:
-    """The ``[retention].processed_archive_days`` serve's retention gate would leave on the
-    settings this command resolves (``service_config`` with serve's flag overrides), for the AC-3
-    check (BACKLOG #5775). None, which counts every setting the archive sweep could read, where
-    those settings do not load. Where serve reads another settings file, such as its working
-    directory's while this command reads the root's, the two can judge differently."""
+def _offline_archive_window(
+    args: argparse.Namespace,
+    service_config: str | None,
+    settings: ServiceSettings | None = None,
+) -> int | None:
+    """The ``[retention].processed_archive_days`` serve's retention gate would leave, for the AC-3
+    check (BACKLOG #5775), read only where this command reads the settings file serve would: an
+    explicit ``--service-config``, which serve anchors as :func:`_resolve_offline_anchor` does, or
+    no file chosen here, which both read as the working directory's default. Where
+    :func:`_resolve_offline_anchor` chose the root's ``messagefoundry.toml`` in place of serve's
+    working-directory default, and where the settings do not load, it is None, which counts every
+    setting the archive sweep could read: the offline verdict never passes where serve's would
+    refuse for a window serve does not read. ``settings`` is the load the caller already made from
+    ``service_config``, if any."""
     from messagefoundry.config.retention_classification import effective_window_days
 
-    settings, _ = _load_service_settings(service_config, cli=_offline_cli(args))
+    if args.service_config is None and service_config is not None:
+        return None  # the root's file stands in for serve's; serve reads another one
+    if settings is None:
+        settings, _ = _load_service_settings(service_config, cli=_offline_cli(args))
     return None if settings is None else effective_window_days(settings, "processed_archive_days")
 
 
@@ -1673,15 +1684,13 @@ def _offline_env_values(
     # serve's AC-3 root is the merged base_dir, so a file- or environment-set one counts too.
     root = resolve_project_root(settings.environments.base_dir or None, cwd=cwd)
     if root is not None and value_file_check:
-        from messagefoundry.config.retention_classification import effective_window_days
-
         rc = _check_env_file_present(
             config_dir,
             root,
             args.env,
             dir_name,
             # The window serve's retention gate would leave on these settings (BACKLOG #5775).
-            archive_window_days=effective_window_days(settings, "processed_archive_days"),
+            archive_window_days=_offline_archive_window(args, service_config, settings),
             anchor=(
                 "the explicit --project-root"
                 if args.project_root is not None

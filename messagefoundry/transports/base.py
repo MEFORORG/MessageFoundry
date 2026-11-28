@@ -1315,7 +1315,8 @@ def may_archive(kind: ConnectorType, settings: Mapping[str, Any]) -> bool:
     so the caller asks without naming a connector type. It answers True wherever it cannot tell: at
     least a type nothing has registered, a builder that is not a class, such as a factory function
     whose product cannot be seen, and a class that can prune an archive but declares no
-    ``archives`` callable, or one that raises."""
+    ``archives`` callable, or one that raises ``TypeError``, ``AttributeError``, ``KeyError`` or
+    ``ValueError``. Any other exception the hook raises propagates."""
     builder = _SOURCES.get(kind)
     declare = getattr(builder, "archives", None)
     if callable(declare):
