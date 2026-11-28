@@ -1243,6 +1243,79 @@ class _UsesAClassmethod(_ClassReader):
         return bool(self.accepts(msg))
 
 
+class _HarmlessUsesAClassmethod(_HarmlessClassReader):
+    def check(self, msg: Any) -> bool:
+        return bool(self.accepts(msg))
+
+
+def _reads_getter_off_first(holder: Any, msg: Any) -> bool:
+    return holder.getter("ns", "k", default=None) is not None
+
+
+class _PartialInClass(_Service):
+    """A ``functools.partial`` and a ``functools.partialmethod`` in the class dict, which Python
+    3.14 binds to the instance as it binds a function."""
+
+    check = functools.partial(_reads_getter_off_first)
+    check_method = functools.partialmethod(_reads_getter_off_first)
+
+
+_PARTIAL_HOLDER = _PartialInClass(state_get)
+_HARMLESS_PARTIAL_HOLDER = _PartialInClass(lambda *a, **k: None)
+
+
+def _calls_a_class_partial(msg: Any) -> bool:
+    return _PARTIAL_HOLDER.check(msg)
+
+
+def _calls_a_class_partialmethod(msg: Any) -> bool:
+    return _PARTIAL_HOLDER.check_method(msg)
+
+
+def _calls_harmless_class_partials(msg: Any) -> bool:
+    return _HARMLESS_PARTIAL_HOLDER.check(msg) and _HARMLESS_PARTIAL_HOLDER.check_method(msg)
+
+
+class _ClassBodySelf(_Service):
+    """A class body nested in the method reads ``self`` with ``LOAD_FROM_DICT_OR_DEREF``."""
+
+    def accepts(self, msg: Any) -> bool:
+        class _Inner:
+            reader = self.getter
+
+        return _Inner.reader("ns", "k", default=None) is not None
+
+
+class _OwnDictFunction(_Service):
+    """``reader`` lives in the instance's own ``__dict__``, so ``self.reader(msg)`` calls it
+    unbound with ``msg`` first, and ``msg.getter`` is not this instance's ``getter``."""
+
+    def __init__(self, getter: Any) -> None:
+        super().__init__(getter)
+        self.reader = _reads_getter_off_first
+
+    def accepts(self, msg: Any) -> bool:
+        return bool(self.reader(msg, msg))
+
+
+class _ShadowedDict:
+    """An author ``__dict__`` property: the walk's static lookups must not run it."""
+
+    @property
+    def __dict__(self) -> Any:  # type: ignore[override]
+        raise RuntimeError("an author __dict__ ran")
+
+    def accepts(self, msg: Any) -> bool:
+        return msg is not None
+
+
+_SHADOWED = _ShadowedDict()
+
+
+def _calls_a_shadowed_dict_method(msg: Any) -> bool:
+    return _SHADOWED.accepts(msg)
+
+
 def _wide_class(getter: Any) -> Any:
     """A class whose method loads ``self.getter`` with a name index past 255, so an
     ``EXTENDED_ARG`` comes before its ``LOAD_ATTR``. Its module is this one."""
@@ -1278,6 +1351,10 @@ def test_the_shapes_below_hold_the_bytecode_they_name() -> None:
     assert _loads_before(_PairLoad.accepts, "getter") == "LOAD_FAST_BORROW_LOAD_FAST_BORROW"
     assert _loads_before(_CellSelfOuter.accepts, "getter") == "LOAD_DEREF"
     assert _loads_before(_wide_class(None).accepts, "getter") == "EXTENDED_ARG"
+    inner = next(c for c in _ClassBodySelf.accepts.__code__.co_consts if hasattr(c, "co_code"))
+    assert _loads_before(inner, "getter") == "LOAD_FROM_DICT_OR_DEREF"
+    bound_partial: Any = _PARTIAL_HOLDER.check  # Python 3.14 binds a partial to the instance
+    assert bound_partial.__self__ is _PARTIAL_HOLDER
 
 
 @pytest.mark.parametrize(
@@ -1293,6 +1370,10 @@ def test_the_shapes_below_hold_the_bytecode_they_name() -> None:
         (_Slotted(state_get).accepts, "state_get"),
         (_calls_a_classmethod, "state_get"),
         (_UsesAClassmethod().check, "state_get"),
+        (functools.partial(_Service.accepts, self=_Service(state_get)), "state_get"),
+        (_calls_a_class_partial, "state_get"),
+        (_calls_a_class_partialmethod, "state_get"),
+        (_ClassBodySelf(state_get).accepts, "state_get"),
     ],
     ids=[
         "global_instance_method",
@@ -1305,6 +1386,10 @@ def test_the_shapes_below_hold_the_bytecode_they_name() -> None:
         "slots_attribute",
         "classmethod_cls_reader",
         "classmethod_off_self",
+        "partial_keyword_first_argument",
+        "partial_in_class_dict",
+        "partialmethod_in_class_dict",
+        "class_body_cell_self",
     ],
 )
 def test_a_run_scoped_read_through_self_or_cls_fails_validate(
@@ -1332,6 +1417,11 @@ def test_a_run_scoped_read_through_self_or_cls_fails_validate(
         _wide_class(lambda *a, **k: None).accepts,
         _Slotted(lambda *a, **k: None).accepts,
         _calls_a_harmless_classmethod,
+        _HarmlessUsesAClassmethod().check,
+        _calls_harmless_class_partials,
+        _ClassBodySelf(lambda *a, **k: None).accepts,
+        _OwnDictFunction(state_get).accepts,
+        _calls_a_shadowed_dict_method,
     ],
     ids=[
         "global_instance_method",
@@ -1342,6 +1432,11 @@ def test_a_run_scoped_read_through_self_or_cls_fails_validate(
         "extended_arg_self",
         "slots_attribute",
         "classmethod_cls_reader",
+        "classmethod_off_self",
+        "partials_in_class_dict",
+        "class_body_cell_self",
+        "own_dict_function_unbound",
+        "shadowed_dict_not_run",
     ],
 )
 def test_a_harmless_read_through_self_or_cls_still_validates(tmp_path: Path, pred: Any) -> None:

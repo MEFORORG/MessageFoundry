@@ -85,6 +85,7 @@ from typing import Any, Final, Literal, NamedTuple, NoReturn, TypeIs, cast
 
 from pydantic import TypeAdapter, ValidationError
 
+from messagefoundry import win32_sid
 from messagefoundry.author_output import author_code_stdout
 from messagefoundry.config.code_sets import (
     CODESETS_DIR_NAME,
@@ -6194,15 +6195,19 @@ _PAIRED_LOCAL_LOADS: Final = frozenset(
 )
 
 
+#: The instructions that load a closure cell, a class body nested in a method included.
+_CELL_LOADS: Final = frozenset({"LOAD_DEREF", "LOAD_FROM_DICT_OR_DEREF"})
+
+
 def _loads_name(ins: dis.Instruction, name: str, *, cell: bool) -> bool:
     """Whether ``ins`` leaves the variable ``name`` on top of the stack: a local load, the second
-    half of a combined load, or, when ``name`` is a closure cell here, a ``LOAD_DEREF``."""
+    half of a combined load, or, when ``name`` is a closure cell here, a cell load."""
     if ins.opname in _LOCAL_LOADS:
         return bool(ins.argval == name)
     if ins.opname in _PAIRED_LOCAL_LOADS:
         pair = ins.argval
         return isinstance(pair, tuple) and len(pair) == 2 and pair[1] == name
-    return cell and ins.opname == "LOAD_DEREF" and ins.argval == name
+    return cell and ins.opname in _CELL_LOADS and ins.argval == name
 
 
 def _attributes_loaded_off(code: CodeType, name: str, *, cell: bool) -> set[str]:
@@ -6271,6 +6276,10 @@ def _accepts_is_async(pred: object) -> bool:
     )
 
 
+#: No object fills a bound partial's first parameter (``partial_self_reads``).
+_NO_OWNER: Final = object()
+
+
 def _accepts_run_scoped_reads(pred: object) -> set[str]:
     """The fail-open run-scoped accessors ``pred`` can reach, by name (BACKLOG #5514).
 
@@ -6316,7 +6325,10 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
     attribute (``self.a.b``), a subclass of a container, an object's methods the walk does not
     reach by name, a value the predicate builds while it runs, a ``self`` load that
     :func:`_first_argument_attributes` misses, a plain function called off a class with an explicit
-    first argument (``Cls.m(obj, msg)``), and a ``@property`` read through ``self.reader``."""
+    first argument (``Cls.m(obj, msg)``), a method reached through ``super()``
+    (``LOAD_SUPER_ATTR``), a descriptor other than a function, ``functools.partial``,
+    ``functools.partialmethod``, classmethod or slot that binds or computes what ``self.name``
+    gives, and a ``@property`` read through ``self.reader``."""
     # Lazy: both accessor modules are imported by handler code, not by the loader, and reachability
     # imports this module at its top level.
     from messagefoundry.config.reachability import (
@@ -6359,19 +6371,28 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
             id(inner) in accessors or _is_config_module(inner.__module__, home)
         )
 
-    bound: dict[tuple[int, int], MethodType] = {}
+    bound: dict[tuple[int, int], object] = {}
 
-    def method(func: FunctionType, owner: object) -> MethodType:
-        # One bound object per pair, kept alive here, so the walk's seen-by-id set ends a method
-        # that reads itself off ``self`` rather than looping on fresh bindings.
-        return bound.setdefault((id(func), id(owner)), MethodType(func, owner))
+    def bind_to(value: object, owner: object) -> object:
+        """``value`` bound to ``owner``. One bound object per pair, kept alive here, so the walk's
+        seen-by-id set ends a method that reads itself off ``self`` rather than looping on fresh
+        bindings. A ``functools.partialmethod`` binds through its own ``__get__``, stdlib code."""
+        key = (id(value), id(owner))
+        if key not in bound:
+            if type(value) is functools.partialmethod:
+                bound[key] = value.__get__(owner, type(owner))
+            else:
+                bound[key] = MethodType(cast("Callable[..., object]", value), owner)
+        return bound[key]
 
     def attribute(holder: object, name: str) -> object:
         """``holder.name`` as the walk follows it, looked up statically, so no author
-        ``__getattr__`` runs. A slot's value is read through its member descriptor, C code. A
-        function found on an instance's class, not in the instance's own ``__dict__``, is bound
-        to the instance, and a classmethod's function to the class, so its reads off ``self`` or
-        ``cls`` are followed (BACKLOG #5514)."""
+        ``__getattr__`` and no author ``__dict__`` runs. A slot's value is read through its member
+        descriptor, C code. A classmethod's function is bound to the class. On an instance, a
+        function, ``functools.partial`` or ``functools.partialmethod`` found on its class binds to
+        the instance, as Python 3.14 binds each, so its reads off ``self`` are followed (BACKLOG
+        #5514). A value found in the instance's own ``__dict__`` stays unbound, except one that is
+        also the very object its class holds under that name, which is bound: that errs closed."""
         value = inspect.getattr_static(holder, name, None)
         on_class = issubclass(type(holder), type)
         if type(value) is MemberDescriptorType and not on_class:
@@ -6382,23 +6403,20 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
         if issubclass(type(value), classmethod):
             func = cast("classmethod[Any, ..., object]", value).__func__
             if issubclass(type(func), FunctionType):
-                owner = holder if on_class else type(holder)
-                return method(cast("FunctionType", func), owner)
+                return bind_to(func, holder if on_class else type(holder))
             return value
-        if issubclass(type(value), FunctionType) and not on_class:
-            # inspect.getattr_static reads the instance __dict__ the same way.
-            try:
-                table = object.__getattribute__(holder, "__dict__")
-            except AttributeError:
-                table = {}
-            if not (isinstance(table, dict) and dict.get(table, name) is value):
-                return method(cast("FunctionType", value), holder)
+        if on_class or inspect.getattr_static(type(holder), name, None) is not value:
+            return value  # off a class, or out of the instance's own __dict__: not bound
+        if issubclass(type(value), (FunctionType, functools.partial)) or (
+            type(value) is functools.partialmethod
+        ):
+            return bind_to(value, holder)
         return value
 
     def self_reads(func: object, owner: object) -> list[object]:
         # What ``func``, a config function, reads off its first parameter, looked up on ``owner``.
-        # A followed plain function found there is bound to ``owner``, so its own reads off
-        # ``self`` are followed too. Engine and library code is not read, as elsewhere here.
+        # attribute() binds what it finds there as Python would, so a method's own reads off
+        # ``self`` are followed in turn. Engine and library code is not read, as elsewhere here.
         if not (issubclass(type(func), FunctionType) and followed(func)):
             return []
         edges: list[object] = []
@@ -6407,6 +6425,23 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
             if followed(value):
                 edges.append(value)
         return edges
+
+    def partial_self_reads(part: functools.partial[object], then: object) -> list[object]:
+        # The reads off the first parameter of a partial's function, looked up on what fills it:
+        # the first positional argument, a keyword naming the parameter, or else ``then``, the
+        # object a bound partial passes first (``_NO_OWNER`` for none).
+        func = part.func
+        if not issubclass(type(func), FunctionType):
+            return []
+        code = cast("FunctionType", func).__code__
+        if not code.co_argcount:
+            return []
+        if part.args:
+            return self_reads(func, part.args[0])
+        first = code.co_varnames[0]
+        if first in part.keywords:
+            return self_reads(func, part.keywords[first])
+        return [] if then is _NO_OWNER else self_reads(func, then)
 
     def expand(obj: object) -> list[object]:
         if id(obj) in accessors:
@@ -6426,12 +6461,16 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
         elif issubclass(kind, functools.partial):
             part = cast("functools.partial[object]", obj)
             edges += [value for value in (*part.args, *part.keywords.values()) if followed(value)]
-            if part.args:
-                # partial(Cls.m, obj) calls m with obj as its first parameter.
-                edges += self_reads(part.func, part.args[0])
+            # partial(Cls.m, obj) calls m with obj as its first parameter.
+            edges += partial_self_reads(part, _NO_OWNER)
         elif issubclass(kind, MethodType):
-            method = cast("MethodType", obj)
-            edges += self_reads(method.__func__, method.__self__)
+            bound_method = cast("MethodType", obj)
+            target, owner = bound_method.__func__, bound_method.__self__
+            if issubclass(type(target), functools.partial):
+                # A partial bound as a method passes the instance after its own arguments.
+                edges += partial_self_reads(cast("functools.partial[object]", target), owner)
+            else:
+                edges += self_reads(target, owner)
         elif issubclass(kind, FunctionType):
             func = cast("FunctionType", obj)
             edges += [c.value for c in captured_values(func, home) if followed(c.value)]
@@ -11210,13 +11249,13 @@ _WIN_ADMIN_GROUP_RIDS = frozenset({512, 518, 519})
 
 # ACE type byte (ACE_HEADER.AceType) for an ACCESS_ALLOWED_ACE, the only granting type whose
 # trustee the reader parses.
-_WIN_ACCESS_ALLOWED_ACE_TYPE = 0x00
+_WIN_ACCESS_ALLOWED_ACE_TYPE: Final = win32_sid.ACCESS_ALLOWED_ACE_TYPE
 
 # ACE types that can GRANT a right in a DACL: allowed, compound, object, callback and callback-object.
 # A callback or object entry grants conditionally, so the policy cannot say whom it applies to and
 # refuses one that carries a write-class right (BACKLOG #5622; ``auth/anchor_path.py`` reads the
 # same set). Deny entries are not here: they can only take a right away.
-_WIN_GRANTING_ACE_TYPES = frozenset({0x00, 0x04, 0x05, 0x09, 0x0B})
+_WIN_GRANTING_ACE_TYPES: Final = win32_sid.GRANTING_ACE_TYPES
 
 # LocalService and NetworkService run many services, so the engine running as one of them does not
 # make that SID the engine's alone: self-trust skips them, as a grantee and as an owner.
@@ -11436,6 +11475,8 @@ class _WinPathSecurity:
     owner_sid: str | None = None
     # (ace_type, access_mask, trustee_sid) per ACE, or None when the DACL walk could not read it all.
     aces: tuple[tuple[int, int, str], ...] | None = None
+    # Why ``aces`` is None, when the walk said, such as an entry too short to hold its rights.
+    aces_reason: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -11524,8 +11565,9 @@ def _enforce_windows_paths(
             )
             continue
         if sec.aces is None:
+            why = f" ({sec.aces_reason})" if sec.aces_reason else ""
             refuse(
-                f"{lead} {path}: its DACL could not be enumerated, so it "
+                f"{lead} {path}: its DACL could not be enumerated{why}, so it "
                 f"cannot be shown safe to execute; see docs/SERVICE.md for required permissions"
             )
             continue
@@ -11579,7 +11621,7 @@ def _win32_config_source_probes() -> _WinConfigSourceProbes:
 
     from messagefoundry import win32_sid
 
-    # The SID, entry, account and token prototypes come from the leaf win32_sid, which
+    # The SID, account and token prototypes and the DACL walk come from the leaf win32_sid, which
     # auth/anchor_path.py's reader also uses.
     advapi32, kernel32 = win32_sid.sid_libraries()
 
@@ -11819,7 +11861,7 @@ def _win32_config_source_probes() -> _WinConfigSourceProbes:
                 walk, lambda offset: _sid_to_str(ctypes.addressof(acl) + offset)
             )
             if reason is not None:
-                return _WinPathSecurity(owner_sid=owner_sid, aces=None)
+                return _WinPathSecurity(owner_sid=owner_sid, aces=None, aces_reason=reason)
             aces = tuple((ace_type, mask, trustee) for ace_type, _flags, mask, trustee in entries)
             return _WinPathSecurity(owner_sid=owner_sid, aces=aces)
         finally:
