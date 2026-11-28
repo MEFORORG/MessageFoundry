@@ -6,7 +6,8 @@ tolerant X12Peek/X12Message hot path (ADR 0012, BACKLOG #32).
 Covers: a clean interchange validates; a conformance-violating interchange reports structural errors +
 emits a 999 ack; non-X12 input raises X12ValidationError (not a generic crash); and the PHI guard —
 an offending element *value* does not appear in the surfaced errors, and a segment id is kept only
-when pyx12's bundled maps define it. A sender value equal to a real id (``LIN``) is still kept."""
+when pyx12 found the segment in the map and its bundled maps define the id, so a sender value equal
+to a real id (``LIN``) where no node accepts it is dropped."""
 
 from __future__ import annotations
 
@@ -785,7 +786,10 @@ def test_a_sender_value_equal_to_a_real_id_is_not_kept(
 )
 def test_a_segment_the_walk_matched_keeps_its_id(before: str, after: str) -> None:
     # Positive control for the not-found drop: pyx12's other code 1 names sit on matched segments.
+    # pyx12 files the invalid id's error on the next segment, so DMG carries an error 1 that belongs
+    # to the line before it; that is pyx12's placement, not a claim that DMG's id is wrong.
     result = validate(_conformant_270(dob="19431399").replace(before, after, 1))
+    assert "segment DMG: error 1" in [e.message for e in result.errors]  # the code 1 is on DMG
     element = [e for e in result.errors if e.element_position is not None]
     assert [(e.segment_id, e.element_position, e.message) for e in element] == [
         ("DMG", 2, "element DMG02: error 8")
@@ -796,6 +800,16 @@ def test_the_not_found_name_is_pyx12s() -> None:
     import pyx12.error_codes
 
     assert pyx12.error_codes.SEG_1_SEGMENT_NOT_FOUND == _X12_VALIDATE._SEGMENT_NOT_FOUND
+
+
+def test_a_pyx12_without_the_not_found_name_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    import pyx12.error_codes
+
+    table = dict(pyx12.error_codes.ERROR_CODES)
+    del table[_X12_VALIDATE._SEGMENT_NOT_FOUND]
+    monkeypatch.setattr(pyx12.error_codes, "ERROR_CODES", table)
+    with pytest.raises(RuntimeError, match="does not define the error"):
+        validate(_270_with("LIN*A~"))
 
 
 def test_no_id_is_kept_when_the_map_set_is_empty(monkeypatch: pytest.MonkeyPatch) -> None:

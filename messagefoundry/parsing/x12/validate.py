@@ -51,6 +51,7 @@ from messagefoundry.parsing.x12._deps import (
     load_x12_code_resolver,
     load_x12_map_segment_ids,
     load_x12_validator,
+    require_x12_error_name,
 )
 from messagefoundry.parsing.x12.errors import X12ValidationError
 from messagefoundry.redaction import json_loads_or_refusal
@@ -74,9 +75,10 @@ class X12SegmentError:
     (it did not report it ``SEG_1_segment_not_found``), the id has an X12 segment id's shape (a
     capital, then one or two capitals or digits), and a map in pyx12's bundled index defines it; it
     is ``None`` otherwise (BACKLOG #5370). So ``LIN`` standing where an id goes in a 270, which no
-    node there accepts, is dropped, and ``line`` still locates it. Sender text the walk accepts as
-    a segment is still kept: a name's tail after a stray terminator that equals an id the map
-    accepts at that point, such as ``DMG`` in ``O~DMG*A*B``, is kept in ``segment_id`` and in
+    node the walk can reach accepts, is dropped, and ``line`` still locates it. Sender text the walk
+    accepts as a segment is still kept: a name's tail after a stray terminator that equals any id
+    the walk can reach from there, later in the loop, in an enclosing loop or opening a later one
+    (in a 270, ``DMG``, ``DTP`` or ``EQ``, as in ``O~DMG*A*B``), is kept in ``segment_id`` and in
     ``message``, with ``loop`` naming the node it matched."""
 
     code: str
@@ -205,8 +207,9 @@ def _last_group_version(report: dict[str, Any]) -> str:
 
 
 #: The error pyx12's map walker puts on a segment it found no node for, on a node built from that
-#: segment. Only this exact name: pyx12's other ``SEG_1_`` names come from its parser, and land on a
-#: segment the walk did match (``SEG_1_leading_space``) or on the next one (``SEG_1_invalid_seg_id``).
+#: segment. Only this exact name: pyx12's other ``SEG_1_`` names come from its parser and can land
+#: on a segment the walk did match, at least ``SEG_1_leading_space`` on its own segment and
+#: ``SEG_1_invalid_seg_id`` on the next one. :func:`validate` refuses a pyx12 that lacks the name.
 _SEGMENT_NOT_FOUND = "SEG_1_segment_not_found"
 
 
@@ -216,8 +219,7 @@ def _found_no_node(seg: dict[str, Any]) -> bool:
 
 
 def _structural_segment_id(seg: dict[str, Any]) -> str | None:
-    """pyx12's ``seg_id`` when pyx12 found the segment in the map, the id has an X12 segment id's
-    shape, and a map in pyx12's bundled index defines it, otherwise ``None``.
+    """pyx12's ``seg_id`` under the three conditions :class:`X12SegmentError` states, else ``None``.
 
     pyx12 takes everything before the first element separator as the id, so a wrongly delimited
     segment (``NM1|IL|1|DOE|ROBERT``) puts the sender's whole segment there, and a terminator inside
@@ -401,6 +403,7 @@ def validate(raw: str | bytes) -> X12ValidationResult:
 
     x12n_document, make_params = load_x12_validator()
     resolve = load_x12_code_resolver()  # before the walk, so a pyx12 older than 4.0.1 fails first
+    require_x12_error_name(_SEGMENT_NOT_FOUND)  # a rename would turn the segment id guard off
     fd_ack = _AckBuffer()
     fd_json = io.StringIO()
 
