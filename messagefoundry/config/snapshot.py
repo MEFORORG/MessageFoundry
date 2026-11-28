@@ -148,22 +148,29 @@ def _covered_only(rel: str) -> bool:
 
 def _is_module_rel(rel: str) -> bool:
     """Whether ``rel`` names a top-level config module, by the rule the listing selects one by
-    (:func:`_covered_name`), so a received frame names no module a listing would not return
-    (vault BACKLOG #5323)."""
+    (:func:`_covered_name`), so a received frame names a module only where that rule would select
+    the same name from a listing (vault BACKLOG #5323)."""
     return "/" not in rel and _covered_name(".", rel)
+
+
+#: The characters Windows refuses in a file name, beside the separators: a colon names a drive or
+#: a file's alternate data stream (``x.txt:y.py``), and no NTFS name holds the rest, control
+#: characters included. A reserved device name such as ``NUL.py`` is not refused, since Windows 11
+#: lists a file so named.
+_WINDOWS_REFUSED_CHARS: frozenset[str] = frozenset(':*?"<>|' + "".join(map(chr, range(1, 32))))
 
 
 def _plain_name(part: str) -> bool:
     """Whether ``part`` names one entry of a folder on this platform, and nothing else: joined to
     a directory it stays in that directory, and its ``name`` is itself. On Windows that refuses a
-    backslash, a drive (``C:x.py``) and any other colon, which names a file's alternate data stream
-    (``x.txt:y.py``) and is in no name a listing there returns; on POSIX all three are ordinary
-    characters, and a file so named is one the listing can return, so it is accepted there."""
+    backslash, a drive (``C:x.py``) and at least the characters in :data:`_WINDOWS_REFUSED_CHARS`,
+    which an NTFS listing never returns; on POSIX all of them are ordinary characters, and a file
+    so named is one the listing can return, so it is accepted there."""
     return (
         part not in ("", ".", "..")
         and PurePath(part).name == part
         and not PurePath(part).anchor
-        and not (os.name == "nt" and ":" in part)
+        and not (os.name == "nt" and not _WINDOWS_REFUSED_CHARS.isdisjoint(part))
     )
 
 

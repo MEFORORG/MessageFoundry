@@ -22,6 +22,7 @@ import importlib
 import importlib.machinery
 import importlib.util
 import marshal
+import ntpath
 import os
 import posixpath
 import re
@@ -321,13 +322,12 @@ def test_a_posix_module_named_with_a_backslash_loads(tmp_path: Path) -> None:
 def test_a_snapshot_holds_a_module_by_the_listing_s_case_rule(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A received frame names a module by the rule the listing reads one by: ``X.PY`` is a module
-    on Windows, which matches the suffix without case, and on POSIX no listing returns it, so a
-    frame naming it is refused there (vault BACKLOG #5323 item B). It was accepted on both."""
-    # The control: on the platform's own rule, a name the listing returns is held and run.
-    names = ["x.py", "X.PY"] if os.name == "nt" else ["x.py"]
-    held = ConfigSnapshot(directory=Path("cfg"), files=dict.fromkeys(names, b""))
-    assert sorted(held.modules) == sorted(names)
+    """A received frame names a module by the rule the listing selects one by: ``X.PY`` is a
+    module where ``normcase`` folds case, as on Windows, and where it does not, as on POSIX, the
+    listing does not select it, so a frame naming it is refused there (vault BACKLOG #5323 item
+    B). It was held on both. Each rule is set by hand, so every platform pins both."""
+    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
+    assert ConfigSnapshot(directory=Path("cfg"), files={"X.PY": b""}).modules == ("X.PY",)
     monkeypatch.setattr(os.path, "normcase", posixpath.normcase)
     assert ConfigSnapshot(directory=Path("cfg"), files={"x.py": b""}).modules == ("x.py",)
     for rel in ("X.PY", "x.Py"):
@@ -335,13 +335,36 @@ def test_a_snapshot_holds_a_module_by_the_listing_s_case_rule(
             ConfigSnapshot(directory=Path("cfg"), files={rel: b""})
 
 
-@pytest.mark.skipif(os.name != "nt", reason="a colon is an ordinary character on POSIX")
-@pytest.mark.parametrize("rel", ["x.txt:y.py", "graph.py:$DATA.py", "codesets/x:y.csv"])
-def test_a_snapshot_refuses_a_windows_stream_name(rel: str) -> None:
-    """``x.txt:y.py`` names a stream of ``x.txt``, which no Windows listing returns, so a frame
-    naming it is refused as a backslash or a drive is (vault BACKLOG #5323 item B)."""
+@pytest.mark.skipif(os.name != "nt", reason="these are ordinary characters on POSIX")
+@pytest.mark.parametrize(
+    "rel",
+    [
+        "x.txt:y.py",
+        "graph.py:$DATA.py",
+        "codesets/tab.csv:s.csv",
+        "a?.py",
+        "a*.py",
+        "codesets/a|b.csv",
+        "a\x01.py",
+    ],
+)
+def test_a_snapshot_refuses_a_name_no_windows_listing_returns(rel: str) -> None:
+    """``x.txt:y.py`` names a stream of ``x.txt``, and no NTFS name holds ``?``, ``*``, ``|`` or a
+    control character, so a frame naming one is refused as a backslash or a drive is (vault
+    BACKLOG #5323 item B)."""
     with pytest.raises(ValueError, match="is not a plain relative path"):
         ConfigSnapshot(directory=Path("cfg"), files={rel: b""})
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows refuses a colon in a file name")
+def test_a_posix_module_named_with_a_colon_loads(tmp_path: Path) -> None:
+    """The Windows refusal is Windows only: on POSIX a colon is an ordinary character, so a module
+    so named loads rather than escaping the load as a bare ValueError."""
+    (tmp_path / "a:graph.py").write_text(_graph("V1"), encoding="utf-8")
+    registry = load_config(tmp_path)
+    assert _ran(registry) == "V1"
+    assert registry.config_snapshot is not None
+    assert registry.config_snapshot.modules == ("a:graph.py",)
 
 
 def test_modules_run_in_the_order_the_directory_listing_gave(tmp_path: Path) -> None:
