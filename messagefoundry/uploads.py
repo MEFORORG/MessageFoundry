@@ -438,21 +438,33 @@ def _root_never_made(root: Path) -> bool:
     or when an ancestor's ``stat`` fails for any other cause. The sweep then raises rather than
     reports a clean pass, unless the root answers as a folder by the time it checks again, which
     :meth:`UploadStore._sweep_orphans_sync` reads as a save having just made it (BACKLOG #8341
-    item 4). At least these still read as a root never made: a root deleted after
-    its first save; a root under a POSIX mount point whose share dropped, since that mount point
-    still answers; and a root, or an ancestor whose ``stat`` reads as absence, whose ``lstat`` then
-    fails for a cause other than absence, as on a flapping share, since ``os.path.lexists``, which
-    reads whether a name is there, answers no for any ``lstat`` failure."""
-    if os.path.lexists(root):
+    item 4). ``False`` too when the ``lstat`` of the root, or of an ancestor whose ``stat`` read as
+    absence, fails for a cause :func:`~messagefoundry.path_reach.is_absent` does not read as
+    absence, as on a flapping share (:func:`_name_absent`). At least these still read as a root never made: a root deleted,
+    or under a POSIX mount point whose share dropped, before this store saw it; and a name whose
+    ``lstat`` wrongly answers absence, as a stale client cache can."""
+    if not _name_absent(root):
         return False
     for parent in root.absolute().parents:
         try:
             info = parent.stat()
         except OSError as exc:
-            if is_absent(exc) and not os.path.lexists(parent):
+            if is_absent(exc) and _name_absent(parent):
                 continue
             return False
         return S_ISDIR(info.st_mode)
+    return False
+
+
+def _name_absent(path: Path) -> bool:
+    """Whether an ``lstat`` of ``path`` fails with an error
+    :func:`~messagefoundry.path_reach.is_absent` reads as absence. ``False`` when it succeeds, and
+    when it fails for any other cause, so a fault is never read as no name there (BACKLOG #8341
+    item 4); ``os.path.lexists`` answers no for every ``lstat`` failure."""
+    try:
+        os.lstat(path)
+    except (OSError, ValueError) as exc:
+        return isinstance(exc, OSError) and is_absent(exc)
     return False
 
 
@@ -1866,6 +1878,10 @@ class UploadStore:
         # interval, so a lasting fault can log on every scheduled pass, and a key pushed out past
         # _REPORTED_MAX logs again sooner.
         self._link_logged = _OncePerInterval()
+        # Whether this store has seen its root as a folder: a pin of it succeeded, or a save made
+        # it. After that a pin that answers absence is a lost root, never one no save has made
+        # (BACKLOG #8341 item 4). Per process, so a restart forgets it.
+        self._root_seen = False
 
     def wake_retention(self) -> bool:
         """Ask the running :class:`UploadRetentionRunner` over this store to sweep now, and return
@@ -1914,6 +1930,7 @@ class UploadStore:
         """Create the uploads dir best-effort (owner-only where the OS honours it) and return its
         canonical path. Directory ACL hardening is operator-owned (docs/PHI.md §10)."""
         self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._root_seen = True
         return self._root.resolve()
 
     def _paths(self, file_id: str) -> tuple[Path, Path]:
@@ -4531,7 +4548,9 @@ class UploadStore:
         **A fault whose code does not mean a missing name keeps the body (BACKLOG #6575).** The root
         is listed once, whole, before anything is removed, and its ``stat``, the pin, is taken
         first. A pin error :func:`~messagefoundry.path_reach.is_absent` reads as absence is an
-        empty pass, returning 0 with no log, in exactly two cases: :func:`_root_never_made` reads
+        empty pass, returning 0 with no log, only while this store has not seen the root as a
+        folder (no pin of it has succeeded as one and no save has made it in this process), and
+        then in exactly two cases: :func:`_root_never_made` reads
         the root as one no save has made yet, under a folder that answers (BACKLOG #8341 item 4),
         or ``Path.is_dir`` then reads the root as a folder, as when a save makes it between the pin
         and that check, which a root that flaps back as a folder in that gap passes too. Any other
@@ -4622,15 +4641,18 @@ class UploadStore:
         # The root's identity is pinned first, so a file goes only while the root is still this
         # folder. A pin error is_absent reads as no root ends the pass at 0 only when the root
         # reads as never made, or is a folder by now; any other raises, and prune_expired logs
-        # that and keeps its result (BACKLOG #6575, #8341 item 4).
+        # that and keeps its result (BACKLOG #6575, #8341 item 4). A root this store has seen is
+        # lost, not never made, so its pin error always raises.
         try:
             pinned = root.stat()
         except OSError as exc:
             # A save may make the root between the failed pin and this check, so a root that is
             # now a folder is an empty pass too, and the next one lists it.
-            if is_absent(exc) and (_root_never_made(root) or root.is_dir()):
+            if not self._root_seen and is_absent(exc) and (_root_never_made(root) or root.is_dir()):
                 return 0  # no root answered the pin, and none was there or a save just made it
             raise
+        if S_ISDIR(pinned.st_mode):
+            self._root_seen = True
         if stop.is_set():
             return 0  # a stop set while the pin hung; the listing could take as long again
         # The one listing, read whole before anything goes, so a failure at any point removes

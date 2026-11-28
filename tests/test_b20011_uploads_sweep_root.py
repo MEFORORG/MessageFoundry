@@ -59,19 +59,22 @@ def _lose_the_drive(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
     absence)."""
     lost = {root.absolute(), *root.absolute().parents}
     real = Path.stat
-    real_lexists = os.path.lexists
+    real_lstat = os.lstat
 
     def _stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
         if self.absolute() in lost:
             raise FileNotFoundError(errno.ENOENT, "The system cannot find the path specified")
         return real(self, follow_symlinks=follow_symlinks)
 
-    def _lexists(path: Any) -> bool:
-        # No name is there either, so the walk runs off the anchor, as above a lost drive.
-        return False if Path(path).absolute() in lost else real_lexists(path)
+    def _lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        # No name is there either, so the walk runs off the anchor, as above a lost drive. The
+        # sweep reads whether a name is there with os.lstat (BACKLOG #8341 item 4).
+        if Path(path).absolute() in lost:
+            raise FileNotFoundError(errno.ENOENT, "The system cannot find the path specified")
+        return real_lstat(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "stat", _stat)
-    monkeypatch.setattr(os.path, "lexists", _lexists)
+    monkeypatch.setattr(os, "lstat", _lstat)
 
 
 def test_a_lost_drive_raises_rather_than_reading_as_a_clean_sweep(
