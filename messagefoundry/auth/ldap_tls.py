@@ -62,7 +62,7 @@ def _warn_context_refusal(text: str, because: str = "its TLS context could not b
         _REFUSALS_LOGGED.add(text)
     logger.warning(
         "LDAPS bind refused before the handshake, because %s: %s. "
-        "Reported once per distinct reason until a bind's context builds again.",
+        "Reported once per distinct reason.",
         because,
         text.rstrip().rstrip("."),
     )
@@ -136,12 +136,7 @@ def _check_name(host: str) -> str:
     if address is not None:
         return str(address)
     name = _sni_name(host)
-    if (
-        name is None
-        or not host.isascii()
-        or name != host.lower()
-        or not _HOST_CHARS.issuperset(name)
-    ):
+    if name is None or not host.isascii() or name != host.lower():
         raise ValueError(
             "the LDAPS host name has no exact form to check the domain controller's certificate "
             "against; give [auth].ad_server as an ASCII host name with no trailing dot, or as an "

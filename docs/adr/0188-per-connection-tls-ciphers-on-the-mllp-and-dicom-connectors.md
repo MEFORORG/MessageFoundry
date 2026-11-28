@@ -403,8 +403,7 @@ and still only when verifying.
 > during the handshake: the factory turns `check_hostname` on with `hostname_checks_common_name`
 > off, and `NarrowedTls.wrap_socket` passes `_check_name`'s form of the dialled host as
 > `server_hostname`. ldap3's own check, which on Python 3.12 and later is its backport of the 3.4
-> matcher, is no longer called. A host whose SNI form is not the host as written is refused before
-> the handshake. With verification off nothing changed.
+> matcher, is no longer called.
 
 Each connection gets a fresh context, as before. `tests/test_tls_cipher_assertion_sites.py` now
 ties the context each connection wraps with to one the assertion ran on, by identity. The replica
