@@ -163,3 +163,11 @@ these can leave a child running with no exit 3: a second Ctrl-C on Windows, and 
 that ignores every cancellation, which only an injected spawn can make, is reported as exit 3, and
 `asyncio.run`'s teardown may then still wait on it. The `supervise` docstring in
 `messagefoundry/pipeline/supervisor.py` lists every code.
+
+**Note (2026-11-28, BACKLOG #5894):** a shutdown signal now only calls `Supervisor.stop()`, and
+never cancels a task. On Windows, `supervise` replaces `asyncio.run`'s own SIGINT handler while
+the supervisor runs, so a second Ctrl-C during the drain repeats the stop request instead of
+raising `KeyboardInterrupt` out of the loop; the drain finishes and exit 3 is kept. That case
+leaves the 2026-11-18 note's known-limit list. A `SystemExit` or `KeyboardInterrupt` raised inside
+a task stays on it, as does a Ctrl-C that arrives before or after the supervisor runs, which
+`asyncio.run`'s own handler still takes.

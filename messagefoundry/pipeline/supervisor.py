@@ -45,6 +45,7 @@ graceful in-flight drain on restart.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import math
 import os
@@ -503,9 +504,17 @@ class Supervisor:
                 "a launch stranded by an earlier run is still pending; not starting another run"
             )
         self._launches.clear()
-        self._stopping.clear()
         self.crash_looped.clear()
         self.drain_failure = None
+        try:
+            await self._run()
+        finally:
+            # Cleared here, at the end, not at the start: a :meth:`stop` that lands before this
+            # run's first step, as a shutdown signal can, still ends this run.
+            self._stopping.clear()
+
+    async def _run(self) -> None:
+        """:meth:`run`'s body, once its state is reset."""
         watchers = [
             asyncio.create_task(self._watch(spec), name=f"shard:{spec.shard}")
             for spec in self.specs
@@ -712,8 +721,11 @@ class Supervisor:
     def stop(self) -> None:
         """Signal a cooperative shutdown (idempotent). The watchers stop relaunching and return, so
         the running :meth:`run` drains the children itself — no cancellation needed. A launch in
-        flight does not hold its watcher up; the drain bounds it (:meth:`_settle_launches`). Safe
-        to call from a signal handler."""
+        flight does not hold its watcher up; the drain bounds it (:meth:`_settle_launches`). A stop
+        made before :meth:`run` starts ends that run as soon as it starts; :meth:`run` clears the
+        request when it returns. Safe to call from a signal handler, and :func:`supervise`'s
+        shutdown-signal handlers call nothing else, so a second signal during the drain only
+        repeats the request (BACKLOG #5894)."""
         self._stopping.set()
 
     def _request_stop(self, child: _Child) -> None:
@@ -1071,16 +1083,17 @@ def _supervisor_crl_alert_sink() -> AlertSink:
 async def _stop_crl_reload(crl_reload: CrlReloadRunner, install_signal_handlers: bool) -> None:
     """Stop ``crl_reload``, and let a shutdown signal cut the wait.
 
-    The handlers :func:`_run_supervisor` installed point at its finished task, so without this a
-    signal sent while a pass hangs would do nothing until the stop timeout ran out. Here they
-    cancel the stop instead, which abandons the pass. They stay installed after the stop ends, as
-    :func:`_run_supervisor`'s did, so a late signal stays harmless until the loop closes. Where
-    the loop takes no signal handler, as on Windows, a Ctrl-C cancels the main task, which cuts
-    the wait the same way. A cut skips the runner's stop-time resolve of the alerts it still has
-    open. Where the handlers are installed, a signal that arrives once the runner has abandoned
-    the pass, while it waits for the pass's cancel to land, is absorbed by the runner, which
-    resolves as usual, and no WARNING is logged here. The abandoned pass's worker thread cannot be cancelled: the process can still wait at
-    exit for that thread to return, as the runner's :meth:`stop` says."""
+    The loop handlers :func:`_run_supervisor` installed only ask the finished supervisor to stop,
+    so without this a signal sent while a pass hangs would do nothing until the stop timeout ran
+    out. Here they cancel the stop instead, which abandons the pass. They stay installed after the
+    stop ends, as :func:`_run_supervisor`'s did, so a late signal stays harmless until the loop
+    closes. Where the loop takes no signal handler, as on Windows, a Ctrl-C cancels the main task,
+    which cuts the wait the same way. A cut skips the runner's stop-time resolve of the alerts it
+    still has open. Where the handlers are installed, a signal that arrives once the runner has
+    abandoned the pass, while it waits for the pass's cancel to land, is absorbed by the runner,
+    which resolves as usual, and no WARNING is logged here. The abandoned pass's worker thread
+    cannot be cancelled: the process can still wait at exit for that thread to return, as the
+    runner's :meth:`stop` says."""
     stop = asyncio.ensure_future(crl_reload.stop())
     if install_signal_handlers:
         loop = asyncio.get_running_loop()
@@ -1110,35 +1123,31 @@ async def _run_supervisor(
 ) -> int:
     """Run ``supervisor`` until it returns or a shutdown signal arrives; :func:`supervise`'s code."""
     runner = asyncio.create_task(supervisor.run(), name="supervisor")
-
-    if install_signal_handlers:
-        loop = asyncio.get_running_loop()
-        for sig in _shutdown_signals():
-            try:  # noqa: SIM105
-                loop.add_signal_handler(sig, runner.cancel)
-            except (NotImplementedError, ValueError):
-                # add_signal_handler is unsupported on Windows event loops; KeyboardInterrupt below
-                # backstops Ctrl-C there. Non-fatal.
-                pass
+    restore = _install_stop_handlers(supervisor) if install_signal_handlers else []
 
     # The drain's outcome is read from the supervisor, not from how run() ended.
     try:
         await runner
     except asyncio.CancelledError as exc:
         if isinstance(exc.__cause__, Exception) and supervisor.drain_failure is None:
-            # run() raises this when a shutdown signal arrived while it drained after a watcher
-            # failed. The failure still is one, as it is without the signal.
+            # run() raises this when it was cancelled from outside (a signal only calls stop())
+            # while it drained after a watcher failed. The failure still is one, as it is
+            # without the cancellation.
             raise exc.__cause__ from exc
         logger.info("supervise: shutting down")
     except ShardDrainError:
         pass
     except KeyboardInterrupt:
-        # Interactive Ctrl-C on Windows, or a watcher's KeyboardInterrupt.
+        # At least a watcher's KeyboardInterrupt, or a Ctrl-C where no stop handler could be
+        # installed (off the main thread).
         runner.cancel()
         await asyncio.gather(runner, return_exceptions=True)
     except SystemExit:
         if supervisor.drain_failure is None:
             raise
+    finally:
+        for undo in restore:
+            undo()
     drain_failure = supervisor.drain_failure
     # run() returns on its own only once every watcher has. With every shard tripped, the whole
     # fleet is down, which is not a clean shutdown.
@@ -1159,6 +1168,56 @@ async def _run_supervisor(
         )
         return 3
     return 1 if len(supervisor.crash_looped) == len(specs) else 0
+
+
+def _install_stop_handlers(supervisor: Supervisor) -> list[Callable[[], None]]:
+    """Make every shutdown signal call :meth:`Supervisor.stop`, and return the undos to run once
+    the supervisor has returned.
+
+    A signal never cancels a task here. A cancellation can cut the drain short: on Windows a second
+    Ctrl-C under ``asyncio.run`` raises ``KeyboardInterrupt`` out of the loop, whose teardown then
+    cancels the drain's own task, leaving a child running and losing exit 3 (BACKLOG #5894). A stop
+    request repeats harmlessly instead, however many signals arrive. Where the loop takes signal
+    handlers, as on POSIX, they go through it. Where it does not, as on Windows, a plain
+    ``signal.signal`` handler replaces ``asyncio.run``'s own SIGINT handler while the supervisor
+    runs, and hands the stop to the loop thread-safely; its undo puts the previous handler back,
+    so a Ctrl-C during :func:`_stop_crl_reload` cancels the main task as before. A loop handler
+    stays installed, as before, so a late signal stays harmless until the loop closes. Off the
+    main thread neither can be installed, and a signal there reaches whatever handler the process
+    already has."""
+    loop = asyncio.get_running_loop()
+
+    def on_signal() -> None:
+        if not supervisor._stopping.is_set():
+            logger.info("supervise: shutdown signal; draining the engine shards")
+        else:
+            logger.info("supervise: shutdown signal while draining; the drain continues")
+        supervisor.stop()
+
+    def on_os_signal(signum: int, frame: object) -> None:
+        loop.call_soon_threadsafe(on_signal)
+
+    undo: list[Callable[[], None]] = []
+    for sig in _shutdown_signals():
+        try:
+            loop.add_signal_handler(sig, on_signal)
+        except NotImplementedError:
+            try:
+                previous = signal.signal(sig, on_os_signal)
+            except (ValueError, OSError):
+                continue  # off the main thread, or a signal this platform will not take
+            undo.append(functools.partial(_restore_signal, sig, on_os_signal, previous))
+        except (ValueError, RuntimeError):
+            continue  # off the main thread
+    return undo
+
+
+def _restore_signal(
+    sig: signal.Signals, ours: Callable[[int, object], None], previous: object
+) -> None:
+    """Put back ``previous`` for ``sig``, unless something replaced ``ours`` since."""
+    if signal.getsignal(sig) is ours:
+        signal.signal(sig, previous)  # type: ignore[arg-type]
 
 
 def _shutdown_signals() -> tuple[signal.Signals, ...]:

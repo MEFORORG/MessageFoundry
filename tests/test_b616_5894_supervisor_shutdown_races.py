@@ -2,13 +2,16 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """Supervisor shutdown races: a cancel during a spawn, and a second cancel during the drain.
 
-Each signal handler calls ``runner.cancel()`` on the supervisor task directly, so both races are
-a cancellation of :meth:`Supervisor.run` at an awkward moment. The tests inject a fake spawn and a
+Most tests here drive a cancellation of :meth:`Supervisor.run` at an awkward moment, as the
+signal handlers did before; the last ones send real signals, which now only call
+:meth:`Supervisor.stop` (BACKLOG #5894). The tests inject a fake spawn and a
 fake process, so no real subprocess is launched."""
 
 from __future__ import annotations
 
 import asyncio
+import signal
+import sys
 from collections.abc import Awaitable, Callable
 
 import pytest
@@ -656,3 +659,138 @@ async def test_a_fatal_watcher_exit_is_not_replaced_when_the_drain_task_is_cance
     with pytest.raises(_Fatal):
         await asyncio.wait_for(runner, 5)
     assert proc.returncode is None
+
+
+# BACKLOG #5894, remainder: a shutdown signal only calls Supervisor.stop(), so a second signal
+# during the drain repeats the request instead of cutting the drain. The Windows case is driven
+# through a real asyncio.run, as `supervise` runs, with the loop's add_signal_handler refusing as
+# a Windows event loop's does. raise_signal runs the handler on this, the main, thread.
+
+
+def _windows_like_loop() -> asyncio.AbstractEventLoop:
+    loop = asyncio.new_event_loop()
+
+    def refuse(*args: object, **kwargs: object) -> None:
+        raise NotImplementedError
+
+    loop.add_signal_handler = refuse  # type: ignore[method-assign]
+    return loop
+
+
+def _two_ctrl_c_during_the_drain(
+    proc: _Proc, grace: float, handlers: list[object] | None = None
+) -> int | BaseException:
+    """Run ``_run_supervisor`` under ``asyncio.run``, send Ctrl-C, then a second one once the drain
+    has asked the child to stop. Return the exit code, or what escaped ``asyncio.run``. When given
+    ``handlers``, it gets the SIGINT handler from before and after ``_run_supervisor``."""
+    previous = signal.getsignal(signal.SIGINT)
+    specs = [_spec("default")]
+
+    async def main() -> int:
+        async def spawn(spec: ShardSpec) -> _Proc:
+            return proc
+
+        sup = Supervisor(specs, spawn=_spawner(spawn), terminate_grace=grace)
+
+        async def operator() -> None:
+            await proc.waiting.wait()
+            signal.raise_signal(signal.SIGINT)
+            await proc.terminated.wait()
+            signal.raise_signal(signal.SIGINT)
+
+        ctrl_c = asyncio.create_task(operator())
+        before = signal.getsignal(signal.SIGINT)
+        try:
+            return await _run_supervisor(sup, specs, install_signal_handlers=True)
+        finally:
+            ctrl_c.cancel()
+            if handlers is not None:
+                handlers.extend([before, signal.getsignal(signal.SIGINT)])
+
+    try:
+        return asyncio.run(main(), loop_factory=_windows_like_loop)
+    except BaseException as exc:  # noqa: BLE001 - the escape is the defect under test
+        return exc
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+@pytest.mark.timeout(30)
+def test_a_second_ctrl_c_on_windows_during_the_drain_still_forces_the_child() -> None:
+    proc = _Proc()  # ignores the stop request, so the drain waits out the grace, then kills
+    assert _two_ctrl_c_during_the_drain(proc, grace=0.3) == 0
+    assert proc.killed
+    assert proc.returncode == -9
+
+
+@pytest.mark.timeout(30)
+def test_a_second_ctrl_c_on_windows_during_a_failed_drain_keeps_exit_3() -> None:
+    proc = _Proc(terminate_error=PermissionError("refused"), kill_error=PermissionError("refused"))
+    assert _two_ctrl_c_during_the_drain(proc, grace=0.3) == 3
+    assert proc.killed
+
+
+@pytest.mark.timeout(30)
+def test_the_windows_stop_handler_is_removed_once_the_supervisor_returns() -> None:
+    handlers: list[object] = []
+    proc = _Proc(exit_on_terminate=True)
+    assert _two_ctrl_c_during_the_drain(proc, grace=0.3, handlers=handlers) == 0
+    # asyncio.run's own SIGINT handler is back once the supervisor has returned.
+    assert len(handlers) == 2
+    assert handlers[0] is handlers[1]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the loop takes signal handlers on POSIX only")
+@pytest.mark.timeout(30)
+@pytest.mark.asyncio
+async def test_a_second_sigterm_during_the_drain_still_forces_the_child() -> None:
+    proc = _Proc()
+
+    async def spawn(spec: ShardSpec) -> _Proc:
+        return proc
+
+    specs = [_spec("default")]
+    sup = Supervisor(specs, spawn=_spawner(spawn), terminate_grace=0.3)
+    loop = asyncio.get_running_loop()
+    code = asyncio.create_task(_run_supervisor(sup, specs, install_signal_handlers=True))
+    try:
+        await asyncio.wait_for(proc.waiting.wait(), 5)
+        signal.raise_signal(signal.SIGTERM)
+        await asyncio.wait_for(proc.terminated.wait(), 5)
+        signal.raise_signal(signal.SIGTERM)
+        assert await asyncio.wait_for(code, 5) == 0
+        assert proc.killed
+    finally:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.remove_signal_handler(sig)
+        code.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_stop_made_before_run_starts_ends_that_run() -> None:
+    # A shutdown signal can land after _run_supervisor creates the run task and before its first
+    # step; that stop must not be lost.
+    spawned = False
+
+    async def spawn(spec: ShardSpec) -> _Proc:
+        nonlocal spawned
+        spawned = True
+        return _Proc(exit_on_terminate=True)
+
+    sup = Supervisor([_spec("default")], spawn=_spawner(spawn), terminate_grace=0.2)
+    runner = asyncio.create_task(sup.run())
+    sup.stop()
+    await asyncio.wait_for(runner, 5)
+    assert not spawned
+    # The request is spent: the next run runs until its own stop.
+    proc = _Proc(exit_on_terminate=True)
+
+    async def spawn_again(spec: ShardSpec) -> _Proc:
+        return proc
+
+    sup.spawn = _spawner(spawn_again)
+    runner = asyncio.create_task(sup.run())
+    await asyncio.wait_for(proc.waiting.wait(), 5)
+    sup.stop()
+    await asyncio.wait_for(runner, 5)
+    assert proc.terminated.is_set()
