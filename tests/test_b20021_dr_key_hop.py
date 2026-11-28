@@ -276,3 +276,81 @@ async def test_a_failed_backups_record_keeps_the_leftover_the_part_name_and_the_
     error = str(detail["error"])
     assert f"{name}.part" in error and "disk I/O error" in error
     assert leftover not in error
+
+
+async def test_a_verify_fail_with_a_leftover_records_it_as_a_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The verify's own leftover ends its reason; the failure row takes it as a field and keeps
+    the kept-for-diagnosis name inside the cut of ``error``."""
+    leftover = (
+        "the plaintext staging directory mefor-verify-left9 could not be removed " + "q" * 150
+    )
+    monkeypatch.setattr(
+        dr_backup,
+        "_verify_archive_blocking",
+        lambda **_kw: dr_backup.VerifyResult(
+            "FAIL", reason=f"the archive verified, but {leftover}", staging_leftover=leftover
+        ),
+    )
+    recorded: list[dict[str, object]] = []
+
+    class _Store:
+        async def record_audit(self, _action: str, *, detail: str, **_kw: object) -> None:
+            recorded.append(json.loads(detail))
+
+    runner = BackupRunner(
+        cast(Any, _Store()),
+        BackupSettings(enabled=True, destination=str(tmp_path / "dest"), verify_after_backup=True),
+        store_settings=StoreSettings(path=str(tmp_path / "msg.db")),
+        config_dir=None,
+        instance="dev",
+    )
+    name = "mefor-backup-dev-20261128T000000Z.mfbak"
+    (tmp_path / f"{name}.part").write_bytes(b"synthetic")
+    with pytest.raises(BackupError) as caught:
+        await runner._verify_and_publish(
+            tmp_path / f"{name}.part",
+            tmp_path / name,
+            key=None,
+            staging_root=tmp_path,
+            secure=False,
+        )
+    assert str(caught.value).startswith(leftover)
+    assert str(caught.value).count(leftover) == 1
+    await runner._record_failure(caught.value.kind, caught.value, 1.0)
+    (detail,) = recorded
+    assert detail["staging_leftover"] == leftover
+    error = str(detail["error"])
+    assert "kept for diagnosis" in error and leftover not in error
+
+
+async def test_an_unexpected_error_with_a_leftover_note_records_and_alerts_it(
+    tmp_path: Path,
+) -> None:
+    leftover = "the plaintext staging directory mefor-backup-left3 could not be removed"
+    recorded: list[dict[str, object]] = []
+    alerts: list[str | None] = []
+
+    class _Store:
+        async def record_audit(self, _action: str, *, detail: str, **_kw: object) -> None:
+            recorded.append(json.loads(detail))
+
+    class _Sink:
+        def backup_failed(self, _name: str, *, kind: str, detail: str | None = None) -> None:
+            alerts.append(detail)
+
+    runner = BackupRunner(
+        cast(Any, _Store()),
+        BackupSettings(enabled=True, destination=str(tmp_path / "dest")),
+        store_settings=StoreSettings(path=str(tmp_path / "msg.db")),
+        config_dir=None,
+        instance="dev",
+        alert_sink=cast(Any, _Sink()),
+    )
+    exc = sqlite3.OperationalError("disk I/O error")
+    exc.add_note(leftover)
+    await runner._record_failure("backup", exc, 1.0)
+    (detail,) = recorded
+    assert detail["staging_leftover"] == leftover
+    assert alerts and str(alerts[0]).startswith(leftover)

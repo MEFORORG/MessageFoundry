@@ -293,6 +293,15 @@ def _with_leftover(exc: BackupError, leftover: str, lead: str) -> BackupError:
     )
 
 
+def _notes_leftover(exc: BaseException) -> str | None:
+    """The staging leftovers ``exc`` carries as notes, in order, or ``None``. Every note this module
+    adds to an error is such a sentence."""
+    leftover: str | None = None
+    for note in reversed(getattr(exc, "__notes__", None) or []):
+        leftover = _lead(str(note), leftover)
+    return leftover
+
+
 def _lead[R: (str, str | None)](first: str | None, rest: R) -> R | str:
     """``first`` ahead of ``rest``, joined by :func:`join_before_checks`; whichever is set when
     the other is ``None``."""
@@ -319,6 +328,9 @@ class VerifyResult:
     #: migration makes readable, is authenticated toward the verdict but not counted here
     #: (:func:`_full_open_check`).
     decrypted_cells: int = 0
+    #: The sentence naming a verify staging directory its teardown could not clear, which also
+    #: ends ``reason``; ``None`` when it was cleared (vault BACKLOG #5887).
+    staging_leftover: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -736,7 +748,9 @@ class BackupRunner:
             raise
         except Exception as exc:  # any unexpected failure → a generic backup_failed (no body leaks)
             await self._record_failure("backup", exc, now)
-            raise BackupError("backup", _error_reason(exc)) from exc
+            raise BackupError(
+                "backup", _error_reason(exc), staging_leftover=_notes_leftover(exc)
+            ) from exc
         await self._record_success(result, now)
         return result
 
@@ -1093,10 +1107,7 @@ class BackupRunner:
                 # records it whole in its own field, so the cut of that row's `error` keeps the
                 # `.part` name, which under `allow_unencrypted` is itself a plaintext archive,
                 # and the cause (vault BACKLOG #5887, added step 1).
-                leftover: str | None = None
-                for note in reversed(getattr(exc, "__notes__", None) or []):
-                    leftover = _lead(str(note), leftover)
-                raise BackupError("write", message, staging_leftover=leftover) from exc
+                raise BackupError("write", message, staging_leftover=_notes_leftover(exc)) from exc
             if not verify.ok:
                 # A verify FAIL means the archive is unusable, so it never earns the canonical name
                 # (AC-6). Skipping only THIS run's prune — what this path used to do — does not
@@ -1104,15 +1115,21 @@ class BackupRunner:
                 # counted it as a retention slot and evicted an older GOOD copy instead
                 # (BACKLOG #1587). Deferring the eviction one run is not preventing it.
                 kept = self._keep_failed_archive(staging_path, archive_path)
+                # A verify staging directory its teardown could not clear ends the reason; it is
+                # taken off there to lead instead, and to be a field of the audit row (#5887).
+                left = verify.staging_leftover
+                why = verify.reason or "archive did not verify"
+                if left is not None:
+                    why = why.removesuffix(f", but {left}")
                 raise BackupError(
                     "verify",
                     join_before_checks(
-                        f"restore-verify {verify.status}: "
-                        f"{verify.reason or 'archive did not verify'}",
+                        f"restore-verify {verify.status}: {why}",
                         " ",
                         f"(kept for diagnosis as {kept.name}; it holds no retention slot, and "
                         "nothing in the engine expires it)",
                     ),
+                    staging_leftover=left,
                 )
 
         # Only now does the archive earn the canonical name.
@@ -1624,12 +1641,18 @@ class BackupRunner:
     async def _record_failure(self, kind: str, exc: BaseException, now: float) -> None:
         reason = _error_reason(exc) if isinstance(exc, BaseException) else str(exc)
         detail = {"outcome": "error", "kind": kind, "error": reason}
-        if isinstance(exc, BackupError) and exc.staging_leftover is not None:
+        leftover = exc.staging_leftover if isinstance(exc, BackupError) else _notes_leftover(exc)
+        if leftover is not None:
             # Whole, in its own field, as a good run's row records it: a path and file names,
             # PHI-free. `error` is then the cause alone, so its cut keeps the `.part` name and the
             # cause, which the leftover leading the message pushed past it (vault BACKLOG #5887).
-            detail["staging_leftover"] = exc.staging_leftover
-            detail["error"] = _error_reason(BackupError(exc.kind, exc.cause))
+            # Any other error carries its leftover as a note, which `safe_exc` does not render,
+            # so the alert gets it put first here.
+            detail["staging_leftover"] = leftover
+            if isinstance(exc, BackupError):
+                detail["error"] = _error_reason(BackupError(exc.kind, exc.cause))
+            else:
+                reason = _lead(leftover, reason)
         try:
             await self._store.record_audit(
                 "dr_backup", actor="system", detail=json.dumps(detail, sort_keys=True), now=now
@@ -2034,7 +2057,12 @@ def _verify_archive_blocking(
     status = "FAIL" if result.status == "PASS" else result.status
     prefix = "the archive verified" if result.status == "PASS" else "the verify failed"
     detail = f" ({result.reason})" if result.reason else ""
-    return replace(result, status=status, reason=f"{prefix}{detail}, but {leftover}")
+    return replace(
+        result,
+        status=status,
+        reason=f"{prefix}{detail}, but {leftover}",
+        staging_leftover=leftover,
+    )
 
 
 def _verify_failure(exc: BaseException) -> VerifyResult:
@@ -4655,7 +4683,11 @@ async def _resolve_off_loop[T](store_settings: object, resolve: Callable[[], T])
 
     try:
         threading.Thread(target=work, name="mefor-dr-key-resolve", daemon=True).start()
-    except RuntimeError:  # no thread to be had; resolve as the loop always did
+    except RuntimeError:
+        log.warning(
+            "DR key resolve: no thread could be started, so the store key resolves on the event "
+            "loop, and a caller's timeout cannot fire until it returns"
+        )
         return resolve()
     return await asyncio.wrap_future(done)
 
