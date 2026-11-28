@@ -1139,18 +1139,22 @@ def test_rename_interrupted_while_rereading_an_unrestored_reference_logs_and_kee
     assert str(tmp_path) not in caplog.text
 
 
-def _cut_once(monkeypatch: pytest.MonkeyPatch, owner: object, attr: str) -> None:
-    """Make ``owner.attr`` raise ``KeyboardInterrupt`` on its first call, then behave as before."""
+def _cut_once(
+    monkeypatch: pytest.MonkeyPatch, owner: object, attr: str, cs_dir: Path
+) -> list[list[str]]:
+    """Make ``owner.attr`` raise ``KeyboardInterrupt`` on its first call, then behave as before.
+    Returns the codesets listing seen at the cut, so a test can show the table had moved."""
     real = getattr(owner, attr)
-    calls: list[int] = []
+    seen: list[list[str]] = []
 
     def once(*args: object, **kwargs: object) -> object:
-        calls.append(1)
-        if len(calls) == 1:
+        if not seen:
+            seen.append(sorted(os.listdir(cs_dir)))
             raise KeyboardInterrupt
         return real(*args, **kwargs)
 
     monkeypatch.setattr(owner, attr, once)
+    return seen
 
 
 def test_rename_interrupted_while_rereading_moves_the_table_back_once_a_read_tells(
@@ -1163,9 +1167,10 @@ def test_rename_interrupted_while_rereading_moves_the_table_back_once_a_read_tel
 
     cs_dir = _with_referrers(tmp_path)
     _unrestored_write(monkeypatch, rewrite=False)
-    _cut_once(monkeypatch, impact, "rewritten_files")
+    seen = _cut_once(monkeypatch, impact, "rewritten_files", cs_dir)
     with pytest.raises(KeyboardInterrupt):
         codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    assert seen == [["meals.csv", "meals.policy.toml"]], "control: the cut came after the move"
     assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml"]
 
 
@@ -1177,9 +1182,10 @@ def test_rename_interrupted_while_building_the_error_still_settles_the_table(
     name. It now settles as an interrupt in the write does: the pair moves back."""
     cs_dir = _with_referrers(tmp_path)
     _unrestored_write(monkeypatch, rewrite=False)
-    _cut_once(monkeypatch, codeset_edit, "_reference_split")
+    seen = _cut_once(monkeypatch, codeset_edit, "_reference_split", cs_dir)
     with pytest.raises(KeyboardInterrupt):
         codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    assert seen == [["meals.csv", "meals.policy.toml"]], "control: the cut came after the move"
     assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml"]
 
 
@@ -1234,6 +1240,80 @@ def test_rename_restored_write_error_names_the_files_config_relative(
     assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml"]
     assert "writing mod_a.py failed (PermissionError)" in message
     assert str(tmp_path) not in message
+
+
+def test_rename_cut_twice_after_a_fully_restored_write_still_moves_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write that restored every file and said so leaves the references naming the old table,
+    so a cut while its error is built, then another in the re-read, still moves the pair back."""
+    from messagefoundry.config import impact
+
+    cs_dir = _with_policy(tmp_path, "diets").parent
+    _fail_referent_write(monkeypatch)
+    seen = _cut_once(monkeypatch, codeset_edit._RenameUndo, "_relative", cs_dir)
+
+    def reread(_prepared: object) -> list[str]:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(impact, "rewritten_files", reread)
+    with pytest.raises(KeyboardInterrupt):
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    assert seen == [["meals.csv", "meals.policy.toml"]]
+    assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml"]
+
+
+def test_rename_restored_write_error_drops_the_config_dir_from_other_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lock refusal's text names the lock file, which is no referencing file, by its host path;
+    that path goes relative too."""
+    from messagefoundry.config import impact
+
+    _with_policy(tmp_path, "diets")
+    lock = tmp_path / "sub" / ".mefor-edit.lock"
+
+    def fail(_prepared: object) -> list[object]:
+        raise impact.RenameWriteError(
+            f"cannot take the config edit lock for the rename (it holds {lock}). Nothing was "
+            "written",
+            [],
+        )
+
+    monkeypatch.setattr(impact, "write_rename", fail)
+    with pytest.raises(WiringError) as err:
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    message = str(err.value)
+    assert str(tmp_path) not in message
+    assert f"it holds sub{os.sep}.mefor-edit.lock" in message
+
+
+def test_rename_refuses_a_folder_at_an_upper_case_target(tmp_path: Path) -> None:
+    """A source spelled ``diets.CSV`` renames to ``meals.CSV``; a folder of that name refuses
+    the rename before anything moves, naming it config-relative. Only a case-sensitive file
+    system discriminates: elsewhere the ``meals.csv`` check already finds the folder."""
+    cs_dir = _codesets_on(tmp_path, case_sensitive=True)
+    _table_files(cs_dir, "diets.CSV")
+    (cs_dir / "meals.CSV").mkdir()
+    with pytest.raises(WiringError, match=r"codesets/meals\.CSV already exists and is not a code"):
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    assert sorted(os.listdir(cs_dir)) == ["diets.CSV", "meals.CSV"]
+
+
+def test_edit_of_a_lone_upper_case_table_on_a_case_sensitive_system_overwrites_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once show finds ``diets.CSV``, a save of it must write that file, not refuse it as a
+    duplicate of the ``diets.csv`` it would otherwise write beside it."""
+    cs_dir = _codesets(tmp_path)
+    cs_dir.mkdir()
+    _table_files(cs_dir, "diets.CSV")
+    _probe_by_listed_name(monkeypatch)
+    codeset_edit.upsert_code_set(
+        tmp_path, "diets", ["code", "value"], [["B", "Banana"]], validate=_validate
+    )
+    assert os.listdir(cs_dir) == ["diets.CSV"]
+    assert codeset_edit.show_code_set(tmp_path, "diets")["rows"] == [["B", "Banana"]]
 
 
 def test_rename_move_back_names_the_sidecar_too(

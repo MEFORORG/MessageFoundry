@@ -107,8 +107,8 @@ UNREADABLE_FILES_KEY = "unreadable_files"
 # with a keyed MAC instead (:func:`value_file_material`; vault BACKLOG #2596). ``__pycache__`` is
 # never read: the loader compiles the source itself. Both are why neither is in the digest (vault
 # BACKLOG #5323 item 1): ``tests/test_config_snapshot.py`` pins that a planted cache file neither
-# runs nor moves the digest, and ``tests/test_config_snapshot_value_file.py`` that an edit to a value
-# file outside this folder changes what a dual-control hold binds of it.
+# runs nor moves the digest, and ``tests/test_config_snapshot_value_file.py`` that the published
+# digest leaves a value file outside this folder out while a dual-control hold binds it keyed.
 
 
 def _entries(snapshot: ConfigSnapshot) -> list[tuple[str, bytes]]:

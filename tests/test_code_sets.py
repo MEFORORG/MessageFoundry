@@ -304,3 +304,34 @@ def test_reload_swaps_to_edited_code_set(tmp_path: Path) -> None:
     reg2 = load_config(tmp_path)
     out2 = dry_run(reg2, _MSG, inbound="in").deliveries[0].payload
     assert "SECOND" in out2 and "FIRST" not in out2
+
+
+def test_a_policy_beside_an_upper_case_table_is_its_sidecar_on_a_case_sensitive_system(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BACKLOG #5776: the loader reads ``diets.CSV`` as table ``diets`` and applies
+    ``diets.policy.toml`` to it, but looked for a sidecar's companion only as ``diets.csv`` or
+    ``diets.toml``, so on a case-sensitive file system the policy also loaded as a code set of its
+    own, ``diets.policy``. Case-preserving ``normcase`` stands in for POSIX on any platform."""
+    import posixpath
+
+    from messagefoundry.config.code_sets import code_sets_from_files
+
+    monkeypatch.setattr("os.path.normcase", posixpath.normcase)
+    files = {"diets.CSV": b"code,value\nA,Apple\n", "diets.policy.toml": b'kind = "passthrough"\n'}
+    loaded = code_sets_from_files(files, "codesets")
+    assert sorted(loaded) == ["diets"]
+    assert loaded["diets"].translate("Z") == "Z"
+
+
+def test_is_policy_sidecar_finds_an_upper_case_companion(tmp_path: Path) -> None:
+    """BACKLOG #5776: the directory form of the rule above. Only a case-sensitive file system
+    discriminates; a case-insensitive one opens ``diets.csv`` as ``diets.CSV`` already."""
+    from messagefoundry.config.code_sets import is_policy_sidecar
+
+    (tmp_path / "diets.CSV").write_text("code,value\nA,Apple\n", encoding="utf-8")
+    sidecar = tmp_path / "diets.policy.toml"
+    sidecar.write_text('kind = "passthrough"\n', encoding="utf-8")
+    assert is_policy_sidecar(sidecar)
+    (tmp_path / "diets.CSV").unlink()
+    assert not is_policy_sidecar(sidecar), "control: with no table it is a code set of its own"

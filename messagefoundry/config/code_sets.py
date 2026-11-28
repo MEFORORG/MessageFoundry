@@ -524,7 +524,16 @@ def is_policy_sidecar(path: Path) -> bool:
         return False
     base = name[: -len(POLICY_SIDECAR_SUFFIX)]
     parent = path.parent
-    return (parent / f"{base}.csv").is_file() or (parent / f"{base}.toml").is_file()
+    if (parent / f"{base}.csv").is_file() or (parent / f"{base}.toml").is_file():
+        return True
+    # A companion spelled ``<base>.CSV``, which the loader reads as table ``<base>`` and a
+    # case-sensitive file system does not open under the lower-case name (BACKLOG #5776).
+    try:
+        return any(
+            p.stem == base and is_code_set_name(p.name) and p.is_file() for p in parent.iterdir()
+        )
+    except OSError:
+        return False
 
 
 def load_policy(codeset_path: str | Path) -> UnmappedPolicy:
@@ -601,11 +610,14 @@ def code_sets_from_files(
     def sibling(name: str) -> str | None:
         return by_key.get(os.path.normcase(name))
 
+    # The stems of every table, an extension in another case included (``diets.CSV``), so its
+    # sidecar is a sidecar on a case-sensitive file system too (BACKLOG #5776).
+    table_stems = {os.path.normcase(Path(name).stem) for name in files if is_code_set_name(name)}
+
     def is_sidecar(name: str) -> bool:
         if not name.endswith(POLICY_SIDECAR_SUFFIX):
             return False
-        base = name[: -len(POLICY_SIDECAR_SUFFIX)]
-        return sibling(f"{base}.csv") is not None or sibling(f"{base}.toml") is not None
+        return os.path.normcase(name[: -len(POLICY_SIDECAR_SUFFIX)]) in table_stems
 
     out: dict[str, CodeSet] = {}
     # Sorted for a deterministic load order, so a clash error names a stable "first" file. In path

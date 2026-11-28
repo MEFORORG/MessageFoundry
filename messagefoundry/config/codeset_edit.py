@@ -171,6 +171,10 @@ def upsert_code_set(
             # A create must not silently overwrite an existing code set — refuse loud (mirrors the
             # wizard/form collision refusal, PR #1081). An edit (create=False) overwrites the .csv.
             raise WiringError(_create_collision_message(name, codesets_dir))
+        if existing is not None and existing.suffix.lower() == ".csv":
+            # A lone ``name.CSV`` on a case-sensitive file system is the table edited, so the
+            # edit overwrites it rather than write ``name.csv`` beside it (BACKLOG #5776).
+            path = existing
         _reject_toml_collision(path)
 
         text = _build_csv_text(headers, emitted)
@@ -231,6 +235,13 @@ def rename_code_set(
                 )
 
         dest = codesets_dir / f"{new}{src.suffix}"
+        # A source spelled ``diets.CSV`` makes ``meals.CSV`` the target, which the checks above,
+        # of the lower-case names and of other tables, do not cover when it is a folder or a link.
+        if _taken(dest):
+            raise WiringError(
+                f"cannot rename code set {old!r} to {new!r}: {_rel(dest)} already exists "
+                "and is not a code set file; rename or remove it first"
+            )
         # A <new>.policy.toml with no <new> table is a standalone code set: beside the renamed table
         # it would silently become its policy, and a moving sidecar would overwrite it (#5776).
         dest_sidecar = _policy_sidecar_path(dest)
@@ -268,9 +279,10 @@ def rename_code_set(
         # the plan refuses here, with nothing moved (BACKLOG #5980).
         prepared = impact.prepare_rename(plan)
         had_sidecar = atomic_edit.is_file(_policy_sidecar_path(src), refused_error=WiringError)
-        # Where table and policy belong if the rename must be undone by hand. Built before the
-        # move, so the move's return leads straight into the try that undoes it.
+        # Where table and policy belong if the rename must be undone by hand, and the undo. Built
+        # before the move, so the move's return leads straight into the try that undoes it.
         home = _pair(src, had_sidecar)
+        undo = _RenameUndo(config_dir, prepared, src, dest, had_sidecar, old, new)
         result: dict[str, Any] = {"op": "rename", "name": old, "to": new}
         try:
             _move_with_sidecar(src, dest, has_sidecar=had_sidecar)
@@ -281,7 +293,6 @@ def rename_code_set(
             ) from exc
         # The referent rewrite stays under the lock: a second rename planned between the move
         # and the rewrite would read literals naming a table that is already gone.
-        undo = _RenameUndo(config_dir, prepared, src, dest, had_sidecar, old, new)
         try:
             rewritten = len(impact.write_rename(prepared))
         except impact.RenameWriteError as exc:
@@ -674,8 +685,8 @@ def _reference_split(
 
 def _stopped(exc: BaseException) -> str:
     """How a rename was cut off, for a log line: an interrupt (Ctrl-C, ``SystemExit``) is one, and
-    any other error is named by its type only, since its text may carry a host path."""
-    return f"failed ({_cause_name(exc)})" if isinstance(exc, Exception) else "interrupted"
+    any other error is named by its own type only, since its text may carry a host path."""
+    return f"failed ({type(exc).__name__})" if isinstance(exc, Exception) else "interrupted"
 
 
 class _RenameUndo:
@@ -709,6 +720,8 @@ class _RenameUndo:
         old, new = self._old, self._new
         if not exc.unrestored:
             # Every file was restored, so the write's own text is true; its paths go relative.
+            # A path the write's text names under the config dir that is no referencing file, such
+            # as an edit lock's, goes relative by the config dir's own prefix.
             return None, self._relative(str(exc))
         # A file the write could not restore, read again: one that holds the bytes the plan read
         # names the old table after all, and one that cannot be read counts as left.
@@ -736,30 +749,35 @@ class _RenameUndo:
     def settle(self, cut: BaseException, *, maybe_left: list[str] | None) -> None:
         """After ``cut``, an interrupt or an unexpected error once the table moved: read the
         references, and move the table back only when none is left rewritten, so table and
-        references agree. ``maybe_left`` is what the failed write reported unrestored, if it got
-        that far; it is what the log names when the read itself is cut off."""
+        references agree. ``maybe_left`` is what a failed write that finished its own restore
+        reported unrestored, if it got that far: when the read itself is cut off, an empty one
+        still moves the table back, and otherwise it is what the log names."""
         from messagefoundry.config import impact
 
         try:
             rewritten_left = impact.rewritten_files(self._prepared)
-        except BaseException:
-            # The read cannot tell which name the references hold, so the table stays where one
-            # may read it, and the log says where each file is.
-            may = (
-                maybe_left if maybe_left is not None else [f for f, _r, _n in self._prepared.files]
-            )
-            left, others = _reference_split(self._config_dir, self._prepared, may)
-            _log.error(
-                "code set rename %s, and reading its references again was cut off: the code set "
-                "stays as %s; these may name %r: %s; these name %r: %s",
-                _stopped(cut),
-                _pair(self._dest, self._had_sidecar),
-                self._new,
-                left,
-                self._old,
-                others,
-            )
-            return
+        except BaseException as reread:
+            if maybe_left == []:
+                # The write restored every file it wrote and said so, so the references name
+                # the old table: the move back below needs no read.
+                rewritten_left = []
+            else:
+                # The read cannot tell which name the references hold, so the table stays where
+                # one may read it, and the log says where each file is.
+                may = maybe_left or [f for f, _r, _n in self._prepared.files]
+                left, others = _reference_split(self._config_dir, self._prepared, may)
+                _log.error(
+                    "code set rename %s, and reading its references again was cut off (%s): the "
+                    "code set stays as %s; these may name %r: %s; these name %r: %s",
+                    _stopped(cut),
+                    _stopped(reread),
+                    _pair(self._dest, self._had_sidecar),
+                    self._new,
+                    left,
+                    self._old,
+                    others,
+                )
+                return
         if rewritten_left:
             left, others = _reference_split(self._config_dir, self._prepared, rewritten_left)
             _log.error(
@@ -791,9 +809,13 @@ class _RenameUndo:
 
     def _relative(self, text: str) -> str:
         """``text`` with each referencing file's path, as the write names it, made
-        config-relative, longest first, so one path that prefixes another is not cut short."""
+        config-relative, longest first, so one path that prefixes another is not cut short; then
+        any other path under the config dir, by dropping the config dir's own prefix."""
         for file in sorted((f for f, _r, _n in self._prepared.files), key=len, reverse=True):
             text = text.replace(file, _config_rel(self._config_dir, file))
+        prefixes = {str(Path(self._config_dir)), str(Path(self._config_dir).resolve())}
+        for prefix in sorted(prefixes, key=len, reverse=True):
+            text = text.replace(prefix + os.sep, "")
         return text
 
 
@@ -839,7 +861,9 @@ def _case_variant(codesets_dir: Path, name: str, *, besides: Path | None = None)
     another case. Compared by listed name, never by path (``WindowsPath`` equality ignores case)
     or by inode (a link beside the table is a second table to the loader)."""
     with atomic_edit.refused_as(codesets_dir, WiringError, atomic_edit.READ_STEP):
-        entries = list(codesets_dir.iterdir())
+        # A ``.csv`` variant first, then by name, so the table found does not depend on the
+        # file system's listing order, and a CSV is preferred as ``_existing_path`` prefers one.
+        entries = sorted(codesets_dir.iterdir(), key=lambda p: (p.suffix.lower() != ".csv", p.name))
     itself = (
         besides.name.lower()
         if besides is not None
