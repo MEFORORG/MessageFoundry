@@ -797,8 +797,9 @@ def _referrer_sites(
     """The ``.py`` sites one referent edge reads ``old`` from, and whether every value the referrer
     captures holding ``old`` was located; ``None`` for a ``connections.toml`` router binding
     (recorded in ``toml_targets`` instead). ``held``, when given, gets ``True`` appended when a
-    module container a role reads holds ``old``, located or not, or a value passed where it is
-    never rewritten may hold it; ``opaque`` gets ``True`` when a role reads a value the scan cannot
+    module container a role reads holds ``old``, located or not, a value passed where it is
+    never rewritten may hold it, or a role takes the return of a call no scanned function answers
+    (a builtin, a lambda, a nested def, a function from outside the config); ``opaque`` gets ``True`` when a role reads a value the scan cannot
     follow.
 
     A router/handler's sites are its own body and, for a handler, its ``accepts=`` predicate's; for a
@@ -1211,6 +1212,9 @@ def _default_positions(
 
 #: Calls that hand back their first argument's elements, so a name inside it is still the value.
 _COPY_CALLS = frozenset({"list", "tuple", "set", "frozenset", "sorted", "reversed"})
+
+#: Builtins that, called with no argument, build an empty container.
+_EMPTY_CONSTRUCTORS = frozenset({"list", "tuple", "set", "frozenset", "dict"})
 
 #: The keyword each table accessor takes its table name under (``code_set(name="diets")``).
 _ACCESSOR_NAME_PARAMS = {
@@ -1917,6 +1921,15 @@ def _carried_call(
     """A call's share of :func:`_carried`: a copying call or ``.get()``/``.copy()`` passes its
     container through; any other call's return value is recorded as a helper's to scan."""
     called = _call_name(call.func)
+    if (
+        called in _EMPTY_CONSTRUCTORS
+        and isinstance(call.func, ast.Name)
+        and not call.args
+        and not call.keywords
+    ):
+        # set(), list(), dict(): an empty collector or default carries no value at all, so it is no
+        # helper return the scan fails to follow (BACKLOG #5980).
+        return
     if called in _COPY_CALLS and isinstance(call.func, ast.Name) and call.args:
         # list(d) and sorted(d) build from d's elements, which for a dict are its keys.
         _carried_elements(call.args[0], values, seen, flow)

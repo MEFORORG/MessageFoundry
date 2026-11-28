@@ -963,7 +963,7 @@ def test_a_router_returning_a_name_through_a_builtin_reports_the_router(tmp_path
         },
     )
     plan = plan_rename(load_config(config_dir), config_dir, "handler", "h_p", "h_new")
-    assert Reference("router", "r_b", "handler", "h_p") in plan.unresolved
+    assert plan.unresolved == (Reference("router", "r_b", "handler", "h_p"),)
 
 
 def test_a_table_name_read_through_a_builtin_reports_the_handler(tmp_path: Path) -> None:
@@ -979,4 +979,41 @@ def test_a_table_name_read_through_a_builtin_reports_the_handler(tmp_path: Path)
         },
     )
     plan = plan_rename(load_config(config_dir), config_dir, "code_set", "diets", "meals")
-    assert Reference("handler", "h_p", "code_set", "diets") in plan.unresolved
+    assert plan.unresolved == (Reference("handler", "h_p", "code_set", "diets"),)
+
+
+def test_an_empty_collector_built_by_a_builtin_keeps_the_rename_resolved(tmp_path: Path) -> None:
+    """The control: ``set()`` and ``list()`` build an empty collector, which carries no name, so a
+    router and a handler that fill one with literals still rename cleanly."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _HEAD + 'inbound("IB_P", MLLP(port=2943), router="r_s")\n'
+            'outbound("OB_A", MLLP(host="127.0.0.1", port=6943))\n\n\n'
+            '@router("r_s")\ndef r_s(msg):\n    out = set()\n    out.add("h_p")\n    return out\n\n\n'
+            '@handler("h_p")\ndef h_p(msg):\n    dests = list()\n    dests.append("OB_A")\n'
+            "    return [Send(d, msg) for d in dests]\n"
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "handler", "h_p", "h_new")
+    assert plan.unresolved == ()
+    apply_rename(plan)
+    assert 'out.add("h_new")' in _text(config_dir)
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_A", "OB_B")
+    assert plan.unresolved == ()
+
+
+def test_a_router_iterating_an_unfollowed_call_reports_the_router(tmp_path: Path) -> None:
+    """The elements variant: ``filter(None, NAMES)`` hands back elements the scan does not follow."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _HEAD + 'NAMES = ["h_p"]\n\n'
+            'inbound("IB_P", MLLP(port=2945), router="r_f")\n'
+            'outbound("OB_A", MLLP(host="127.0.0.1", port=6945))\n\n\n'
+            '@router("r_f")\ndef r_f(msg):\n    return filter(None, NAMES)\n\n\n'
+            '@handler("h_p")\ndef h_p(msg):\n    return Send("OB_A", msg)\n'
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "handler", "h_p", "h_new")
+    assert plan.unresolved == (Reference("router", "r_f", "handler", "h_p"),)
