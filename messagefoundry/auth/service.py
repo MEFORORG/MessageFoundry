@@ -448,6 +448,12 @@ class _RotationStoreError(Exception):
         self.reason = reason
 
 
+class _AccountChangedAfterProof(Exception):
+    """The revoke cause :meth:`AuthService._revoke_rotated_shielded` logs when ``verify_mfa``'s
+    post-rotation clear found the account gone or changed since its re-read (BACKLOG #5782). It is
+    never raised: the revoke takes a cause and logs its class, so this names that event there."""
+
+
 def _warn_if_corpus_unreadable(path: str | None) -> None:
     """Eagerly load (and cache) an operator breach corpus at startup so a misconfigured path surfaces
     as a clear warning rather than silently disabling the check on every later password change."""
@@ -19328,12 +19334,14 @@ class AuthService:
 
         A refused write fails closed, as the stamp window does before the rotation
         (:meth:`_stamp_to_rotation`): ANY exception revokes the ROTATED session, best effort,
-        shielded from a cancel and tried once more if refused, so no live session is left behind a
-        success that is not on record. A refusal :func:`_rotation_store_errors` names, at either
+        shielded from a cancel and tried once more if refused, unless a cancel lands during a
+        refused first attempt. A refusal :func:`_rotation_store_errors` names, at either
         write, and the success row's own ``CipherError`` (on ``vault_transit``, the audit-chain MAC
         under a Transit Outage) are then answered: ``auth.session_rotation_failed`` is written
         softly with ``after_rotation`` set, and this returns ``False``, so the ceremony answers
-        ``session_lost``. Every other exception is re-raised after the revoke.
+        ``session_lost``. Every other exception is re-raised after the revoke. A cancel that lands
+        during the revoke is re-raised after it, so no ``auth.session_rotation_failed`` row is then
+        written, here or when the account changed.
 
         Known costs. When the row is the write refused, the counters stay cleared, since that clear
         has committed; the code was proved, so the clear is not false, and clearing last would
@@ -19409,8 +19417,10 @@ class AuthService:
     ) -> bool:
         """Revoke a session :meth:`verify_mfa` rotated and will not hand back (BACKLOG #5782),
         through :meth:`_revoke_stamped_shielded`, once more if the first revoke did not land, as
-        ``confirm_mfa_enrollment`` retries its own (BACKLOG #3025). ``True`` when one landed."""
-        why = cause if cause is not None else RuntimeError("the account changed after the proof")
+        ``confirm_mfa_enrollment`` retries its own (BACKLOG #3025), unless a cancel lands during a
+        refused first attempt. ``True`` when one landed. A cancel that lands during either attempt
+        is re-raised after that attempt, as :meth:`_revoke_stamped_shielded` re-raises one."""
+        why = cause if cause is not None else _AccountChangedAfterProof()
         if await self._revoke_stamped_shielded(rotated_hash, why):
             return True
         return await self._revoke_stamped_shielded(rotated_hash, why)

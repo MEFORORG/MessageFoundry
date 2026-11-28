@@ -233,7 +233,8 @@ revoke, at least Forged, Unverifiable, any other `CipherError`, a cancel and a c
 *Correction, 2026-11-28 (BACKLOG #5782).* `verify_mfa`'s `record_login_success` and its
 `auth.mfa_verified` row are no longer in the window: both now follow the rotation, so the window's
 coverage of them, stated above, no longer holds for that ceremony. A refusal of either after the
-rotation is answered the same way on the ROTATED hash, which is revoked, and the
+rotation is answered the same way on the ROTATED hash, which is revoked, best effort, the revoke
+tried once more if refused, unless a cancel lands during a refused first attempt, and the
 `auth.session_rotation_failed` row carries `after_rotation`. The passkey assertion's sites are
 unchanged.
 

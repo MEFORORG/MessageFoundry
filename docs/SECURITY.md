@@ -4065,13 +4065,14 @@ make. The re-read narrows it from the whole proof check to those writes.
 after the rotation, so a session revoked before the rotation, or lost at it, records no success
 and clears nothing. The clear is a compare-and-set on the row the re-read returned: a failure or
 a lock committed since, at least during the rotation's wait for the account's re-proof lock, is
-kept, and the success row is still written; an account disabled, re-bound or gone since ends the
-rotated session, and so does an account whose session epoch moved. Any exception at the clear
-or the row also ends the rotated session. At least an account change, a store refusal, a Transit
-Outage, a refused success row and an account record failing its seal are then recorded as
-`auth.session_rotation_failed` with `after_rotation` set, and the caller signs in again; at least
-a cancel and a code defect are re-raised after the revoke, with no such row. A revoke landing
-after the rotation and before the clear is not seen.
+kept, and the success row is still written; an account disabled, re-bound or gone since, or an
+account whose session epoch moved, revokes the rotated session, best effort, and never hands back
+its token; the row's `revokes_landed` says whether the revoke landed. Any exception at the clear
+or the row also revokes the rotated session, best effort. At least an account change, a store
+refusal, a Transit Outage, a refused success row and an account record failing its seal are then
+recorded as `auth.session_rotation_failed` with `after_rotation` set, and the caller signs in
+again; at least a cancel and a code defect are re-raised after the revoke, with no such row. A
+revoke landing after the rotation and before the clear is not seen.
 
 **The password re-auth leg's lockout clear is a compare-and-set (BACKLOG #5900).** The re-proof
 decides whether a clear is due: the account holds lockout state, no lock is live, and the session

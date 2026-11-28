@@ -400,6 +400,54 @@ async def _revoked_unanswered(store: MessageStore, service: AuthService, token: 
     assert await store.list_audit(action="auth.session_rotation_failed") == []
 
 
+@pytest.mark.parametrize("exc", [asyncio.CancelledError()], ids=["cancelled"])
+async def test_any_other_exception_after_the_stamp_revokes_then_reraises(
+    monkeypatch: pytest.MonkeyPatch, exc: BaseException
+) -> None:
+    """A cancel at the second stamp, after the first armed the window and before the rotation,
+    revokes the stamped OLD hash, then re-raises, with no refused-rotation row."""
+    store, service = await _service()
+    try:
+        token, secret, t1 = await _pre_mfa(service, monkeypatch)
+
+        async def raising(*_args: object, **_kwargs: object) -> None:
+            raise exc
+
+        monkeypatch.setattr(store, "mark_session_reauthed", raising)
+        with pytest.raises(type(exc)):
+            await service.verify_mfa(token, totp.totp(secret, now=t1))
+        monkeypatch.undo()
+        await _revoked_unanswered(store, service, token)
+    finally:
+        await store.close()
+
+
+async def test_a_real_cancel_after_the_stamp_still_lands_the_revoke(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The task is cancelled while its second stamp waits, before the rotation; the revoke of the
+    stamped OLD hash is shielded."""
+    store, service = await _service()
+    try:
+        token, secret, t1 = await _pre_mfa(service, monkeypatch)
+        entered = asyncio.Event()
+
+        async def hang(*_args: object, **_kwargs: object) -> None:
+            entered.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(store, "mark_session_reauthed", hang)
+        task = asyncio.ensure_future(service.verify_mfa(token, totp.totp(secret, now=t1)))
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        monkeypatch.undo()
+        await _revoked_unanswered(store, service, token)
+    finally:
+        await store.close()
+
+
 @pytest.mark.parametrize(
     "exc",
     [
@@ -939,10 +987,14 @@ async def test_a_lock_committed_during_the_rotation_survives_the_success(
 
 
 async def test_an_account_disabled_during_the_rotation_ends_the_rotated_session(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """An account that changed after the proof is no full authentication: the rotated session is
-    ended, nothing is cleared, no success row is written, and the ceremony answers session_lost."""
+    ended, nothing is cleared, no success row is written, and the ceremony answers session_lost.
+    The revoke's log line names that event, not an exception nothing raised."""
+    import logging
+
+    caplog.set_level(logging.WARNING, logger="messagefoundry.auth.service")
     store, service = await _service()
     try:
         token, secret, t1 = await _pre_mfa(service, monkeypatch)
@@ -961,6 +1013,9 @@ async def test_an_account_disabled_during_the_rotation_ends_the_rotated_session(
         await _assert_lost_after_rotation(store, service, token, rotated, reason="account_changed")
         after = await store.get_user(user_id)
         assert after is not None and after.second_step_failed_attempts == 1
+        messages = [r.getMessage() for r in caplog.records]
+        window = [m for m in messages if "ceremony did not complete" in m]
+        assert window and all("on _AccountChangedAfterProof" in m for m in window)
     finally:
         await store.close()
 
