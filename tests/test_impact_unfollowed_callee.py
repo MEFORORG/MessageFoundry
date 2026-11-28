@@ -11,11 +11,14 @@ loads a real config and checks the plan either rewrites the name or reports the 
 
 from __future__ import annotations
 
+import os
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from messagefoundry.config import impact
 from messagefoundry.config.impact import apply_rename, plan_rename
 from messagefoundry.config.reachability import Reference
 from messagefoundry.config.wiring import load_config
@@ -335,20 +338,100 @@ def test_a_nested_parameter_named_like_a_helper_does_not_hide_it(tmp_path: Path)
     assert 'return "OB_NEW"' in _text(config_dir)
 
 
-def test_a_module_list_appended_to_in_place_is_not_left_on_the_old_name(tmp_path: Path) -> None:
-    """Rewritten or reported, never planned clean with the old name left."""
+@pytest.mark.parametrize(
+    ("module", "fill"),
+    [
+        # The module binding holds the name: main read TARGETS as a local and left it.
+        ('TARGETS = ["OB_OLD"]\n', '    TARGETS.append("OB_A")\n'),
+        # What the module list is filled with holds it.
+        ('TARGETS = []\nOTHER = "OB_OLD"\n', "    TARGETS.append(OTHER)\n"),
+        ('TARGETS = []\nOTHER = ["OB_OLD"]\n', "    TARGETS.extend(OTHER)\n"),
+    ],
+)
+def test_a_module_list_filled_in_place_reports_the_referrer(
+    tmp_path: Path, module: str, fill: str
+) -> None:
+    config_dir = _write(
+        tmp_path,
+        {"mod.py": _handler(module, fill + "    return [Send(d, msg) for d in TARGETS]\n")},
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == (_H_P,)
+
+
+@pytest.mark.parametrize(
+    ("files", "body"),
+    [
+        # A generator's own iteration variable named like a reached helper.
+        (
+            {
+                "mod.py": 'TARGET = "OB_OLD"\nFNS = [lambda: TARGET]\n\n\n'
+                'def pick():\n    return "OB_A"\n'
+            },
+            '    first = pick()\n    out = [Send("OB_OLD", msg), Send(first, msg)]\n'
+            "    return out + [Send(d, msg) for d in (pick() for pick in FNS)]\n",
+        ),
+        # A nested def importing a function of a reached helper's name.
+        (
+            {
+                "_x.py": 'def pick():\n    return "OB_OLD"\n',
+                "mod.py": 'def pick():\n    return "OB_A"\n',
+            },
+            "    first = pick()\n    def inner():\n        from _x import pick\n"
+            '        return Send(pick(), msg)\n    return [Send("OB_OLD", msg), Send(first, msg), inner()]\n',
+        ),
+        # A **kw collector keyed by an identifier.
+        ({"mod.py": ""}, ""),
+    ],
+)
+def test_a_form_review_round_two_found_reports_the_referrer(
+    tmp_path: Path, files: dict[str, str], body: str
+) -> None:
+    files = dict(files)
+    if body:
+        files["mod.py"] = _handler(files["mod.py"], body)
+    else:
+        files["mod.py"] = (
+            _HEAD + _WIRE + '@handler("h_p")\ndef h_p(msg, **kw):\n    kw.update(OB_OLD=1)\n'
+            '    return [Send("OB_OLD", msg)] + [Send(d, msg) for d in kw]\n'
+        )
+    config_dir = _write(tmp_path, files)
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == (_H_P,)
+
+
+@pytest.mark.parametrize(
+    ("normcase", "expected"),
+    [(str.lower, {"Feed.PY", "mod.py"}), (lambda name: name, {"mod.py"})],
+)
+def test_the_reader_census_matches_py_files_by_the_platform_case_rule(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    normcase: Callable[[str], str],
+    expected: set[str],
+) -> None:
+    """The census of modules that may read a rewritten binding uses the loader's suffix rule. With
+    Windows' case folding, ``Feed.PY`` is loaded, so it must be checked as a reader; before, it was
+    skipped on every platform, and a rename could miss a reader there."""
+    for name in ("mod.py", "Feed.PY", "notes.txt"):
+        (tmp_path / name).write_text("", encoding="utf-8")
+    monkeypatch.setattr(os.path, "normcase", normcase)
+    found = impact._config_modules(tmp_path)
+    assert found is not None
+    assert {Path(f).name for f in found} == expected
+
+
+def test_a_config_module_function_named_get_is_followed_as_a_helper(tmp_path: Path) -> None:
+    """``_routes.get(...)`` on a config module is that module's function, not a dict method, so its
+    returned name is rewritten. Before, it was read as a dict ``.get`` and left on the old name."""
     config_dir = _write(
         tmp_path,
         {
-            "mod.py": _handler(
-                'TARGETS = ["OB_OLD"]\n',
-                '    TARGETS.append("OB_A")\n    return [Send(d, msg) for d in TARGETS]\n',
-            )
+            "_routes.py": 'def get(kind):\n    return "OB_OLD"\n',
+            "mod.py": _handler("import _routes\n", '    return Send(_routes.get("adt"), msg)\n'),
         },
     )
     plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
-    if plan.unresolved == ():
-        apply_rename(plan)
-        assert 'TARGETS = ["OB_NEW"]' in _text(config_dir)
-    else:
-        assert plan.unresolved == (_H_P,)
+    assert plan.unresolved == ()
+    apply_rename(plan)
+    assert 'return "OB_NEW"' in (config_dir / "_routes.py").read_text(encoding="utf-8")

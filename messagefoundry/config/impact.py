@@ -1270,6 +1270,8 @@ _OPAQUE_CALLEE = "<opaque>"
 
 _FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 
+_COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
 _FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda
 
 #: A ``(line, char col)`` source position, as :meth:`SourceCache.position` gives it.
@@ -1708,23 +1710,29 @@ def _scan_function(
 
 
 def _nested_locals(node: _FunctionNode) -> frozenset[str]:
-    """The names a function or lambda nested in ``node`` binds and calls inside itself."""
+    """The names a function, lambda or comprehension nested in ``node`` binds (a parameter, an
+    assignment, an import, an ``except ... as``, a nested def or class, a match capture) and
+    calls inside itself."""
     out: set[str] = set()
     for inner in ast.walk(node):
-        if inner is node or not isinstance(inner, _FUNCTION_NODES):
+        if inner is node or not isinstance(inner, (*_FUNCTION_NODES, *_COMPREHENSIONS)):
             continue
-        args = inner.args
-        bound = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
-        bound |= {a.arg for a in (args.vararg, args.kwarg) if a is not None}
-        called: set[str] = set()
-        for child in ast.walk(inner):
-            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
-                bound.add(child.id)
-            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child is not inner:
-                bound.add(child.name)
-            elif isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
-                called.add(child.func.id)
-        out |= bound & called
+        called = {
+            child.func.id
+            for child in ast.walk(inner)
+            if isinstance(child, ast.Call) and isinstance(child.func, ast.Name)
+        }
+        params: set[str] = set()
+        if isinstance(inner, _FUNCTION_NODES):
+            args = inner.args
+            params = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+            params |= {a.arg for a in (args.vararg, args.kwarg) if a is not None}
+        children = [child for child in ast.walk(inner) if child is not inner]
+        out |= {
+            name
+            for name in called
+            if name in params or any(_binds(child, name) for child in children)
+        }
     return frozenset(out)
 
 
@@ -1874,9 +1882,10 @@ def _local_values(scope: _FunctionNode) -> dict[str, list[ast.expr]]:
     value a name is ever given counts."""
     values: dict[str, list[ast.expr]] = {}
     # Only a name the function binds is its own collector: a module global filled in place
-    # (``ROUTES.setdefault(...)``) is still read as the global.
+    # (``TARGETS.append(...)``, ``ROUTES.setdefault(...)``) is untracked.
     args = scope.args
-    own = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)} | {
+    own = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+    own |= {a.arg for a in (args.vararg, args.kwarg) if a is not None} | {
         node.id
         for node in _own_nodes(scope)
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
@@ -1925,12 +1934,14 @@ def _local_values(scope: _FunctionNode) -> dict[str, list[ast.expr]]:
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
             and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in own
             and node.func.attr in (*_COLLECTOR_METHODS, "setdefault", "__setitem__")
         ):
             name = node.func.value.id
             if (
-                node.keywords
+                # A module global filled in place: its own binding and what it is filled with
+                # would both have to be read, so it is not tracked.
+                name not in own
+                or node.keywords
                 or node.func.attr == "__setitem__"
                 or any(isinstance(arg, ast.Starred) for arg in node.args)
             ):
@@ -2056,7 +2067,11 @@ def _carried_call(
         # name is the builtin, which the caller checks.
         flow.unfollowable.add((call.func.id, "copy"))
         _carried_elements(call.args[0], values, seen, flow)
-    elif isinstance(call.func, ast.Attribute) and called in ("get", "copy"):
+    elif (
+        isinstance(call.func, ast.Attribute)
+        and called in ("get", "copy")
+        and _helper_name(call.func, flow.modules) is None
+    ):
         _carried(call.func.value, values, seen, flow)
         if called == "get" and len(call.args) > 1:
             _carried(call.args[1], values, seen, flow)
@@ -2117,7 +2132,8 @@ def _followed_callee(
         # A copying call is read through its argument, never followed as a helper.
         return False
     if len(parts) == 2:
-        obj = obj.__dict__.get(parts[1], missing) if isinstance(obj, ModuleType) else missing
+        # type() only: isinstance() falls back to obj.__class__, which may be author code.
+        obj = obj.__dict__.get(parts[1], missing) if type(obj) is ModuleType else missing
     target = _function_of(obj)
     return target is not None and target.__name__ == parts[-1] and id(target) in reached_ids
 
@@ -2659,7 +2675,9 @@ def _config_modules(config_dir: Path) -> tuple[str, ...] | None:
         found.extend(
             str(Path(folder, n))
             for n in sorted(names)
-            if n.endswith(".py") and not n.startswith(".")
+            # The loader's rule (config_py_files): the suffix in the case the platform matches,
+            # so Feed.PY, which the loader runs on Windows, is a reader there.
+            if os.path.normcase(n).endswith(".py") and not n.startswith(".")
         )
     if failed:
         _log.debug("rename could not list %s for readers: %s", config_dir, type(failed[0]).__name__)
