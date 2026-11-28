@@ -492,3 +492,23 @@ async def test_a_cursor_refusal_with_no_timeout_on_the_handle_is_not_the_timeout
     with pytest.raises(DeliveryError) as info:
         await _load_database_source(dict(_BASE), _EGRESS, name="codes")
     assert "statement_timeout" not in str(info.value)
+
+
+async def test_a_refused_cursor_is_classified_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The handle's timeout is read once per refusal, so a read that warns warns once."""
+    pool = _patch_pool(monkeypatch, [("A", "1")], raw=_NoTimeoutRaw())
+    reads: list[object] = []
+    real = database._carries_query_timeout
+
+    def counted(conn: object) -> bool:
+        reads.append(conn)
+        return real(conn)
+
+    async def refuse_cursor() -> _Cursor:
+        raise DriverError("HYC00", "[HYC00] optional feature not implemented")
+
+    monkeypatch.setattr(database, "_carries_query_timeout", counted)
+    monkeypatch.setattr(pool.conn, "cursor", refuse_cursor)
+    with pytest.raises(DeliveryError):
+        await _load_database_source(dict(_BASE), _EGRESS, name="codes")
+    assert len(reads) == 1

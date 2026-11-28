@@ -4521,7 +4521,9 @@ def _cursor_refused_the_timeout(state: str | None, pool: Any, conn: Any) -> bool
     return bool(seconds) and _carries_query_timeout(conn)
 
 
-def _cursor_refused(exc: Exception, pool: Any, conn: Any) -> DeliveryError | None:
+def _cursor_refused(
+    exc: Exception, pool: Any, conn: Any, *, refused_timeout: bool | None = None
+) -> DeliveryError | None:
     """The classified error for a ``conn.cursor()`` that raised ``exc``, or ``None`` when ``exc``
     is no driver error, which the caller re-raises unchanged (BACKLOG #5749).
 
@@ -4529,12 +4531,15 @@ def _cursor_refused(exc: Exception, pool: Any, conn: Any) -> DeliveryError | Non
     it is classified as a connect failure is: retried, or a stopped lane, never a dead-lettered
     message. pyodbc sets the connection's query timeout on each cursor as it makes it, so a driver
     that refuses that attribute refuses every cursor; that is a ``config_fault`` naming the
-    setting, not a retry, read by :func:`_cursor_refused_the_timeout`."""
+    setting, not a retry, read by :func:`_cursor_refused_the_timeout`, or given as
+    ``refused_timeout`` by a caller that has already read it, so it is read once."""
     state = _log_sqlstate(exc)  # never a codec name read as a SQLSTATE, as _connect reads it
     if state is None:
         return None
     shown = _shown_state(state, exc)
-    if _cursor_refused_the_timeout(state, pool, conn):
+    if refused_timeout is None:
+        refused_timeout = _cursor_refused_the_timeout(state, pool, conn)
+    if refused_timeout:
         return NegativeAckError(
             f"database driver refused a cursor [{shown or 'SQLSTATE withheld'}]; if it cannot take "
             "the ODBC query timeout, set statement_timeout = 0 on this connection",

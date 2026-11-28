@@ -447,14 +447,16 @@ async def _load_database_source(
                         try:
                             cur = await conn.cursor()
                         except Exception as exc:
-                            # The connector's own reading of a refused cursor, so the two agree.
-                            if _cursor_refused_the_timeout(_log_sqlstate(exc), pool, conn):
+                            # The connector's own reading of a refused cursor, so the two agree,
+                            # read once and handed on.
+                            state = _log_sqlstate(exc)
+                            if state is not None and _cursor_refused_the_timeout(state, pool, conn):
                                 timeout_refused = True  # raised below, outside the handler
                             else:
                                 # Any other driver refusal is the connection's failure, classified
                                 # as a DATABASE connector's is, and the handle is not lent again
                                 # (BACKLOG #5749).
-                                refused = _cursor_refused(exc, pool, conn)
+                                refused = _cursor_refused(exc, pool, conn, refused_timeout=False)
                                 if refused is None:
                                     raise
                                 discard = _cursor_refusal_discards(refused)
