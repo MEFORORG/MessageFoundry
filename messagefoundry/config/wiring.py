@@ -6333,8 +6333,10 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
     ``functools.partial``, ``functools.partialmethod``, classmethod or slot that binds or computes
     what ``self.name`` gives, a classmethod over a ``functools.partial``
     (``classmethod(functools.partial(f))``), whose reads off ``cls`` are not followed, a function
-    held in ``__slots__`` and passed ``self`` by hand, which is not bound, and a ``@property``
-    read through ``self.reader``. The
+    held in ``__slots__`` and passed ``self`` by hand, which is not bound, a classmethod defined
+    on a metaclass and called through the class (``C.m(msg)``), which the walk binds to the class
+    rather than the metaclass, so its reads off ``cls`` are looked up on the wrong object, and a
+    ``@property`` read through ``self.reader``. The
     ``functools.partialmethod`` edge reads its ``func``, ``args`` and ``keywords`` as plain
     attributes, which a subclass can override, as it can a ``functools.partial``'s."""
     # Lazy: both accessor modules are imported by handler code, not by the loader, and reachability
