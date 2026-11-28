@@ -457,6 +457,13 @@ class _LifecycleSink:
     async def prime_suspensions(self) -> None:
         pass
 
+    # The counts and the state drain a failed start's unwind reads (BACKLOG #5907).
+    sends_cut = 0
+    undelivered = 0
+
+    async def drain_state(self, timeout: float) -> None:
+        pass
+
 
 def test_serve_alerts_when_a_planted_state_value_blocks_the_open(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
