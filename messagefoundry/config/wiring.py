@@ -6315,20 +6315,25 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
 
     Engine PR 3347's left list adds these (BACKLOG #5514): a method read as ``Name.attr`` off a
     module-level instance (``FILTER.check(msg)``) is bound to that instance, and a classmethod
-    found by any static lookup to its class, so their reads off ``self`` and ``cls`` are followed;
-    a ``functools.partial`` with positional arguments has its function's reads off its first
-    parameter looked up on the first argument (``partial(Cls.m, obj)``); a slot's value is read
-    through its member descriptor; and :func:`_first_argument_attributes` reads the combined,
+    found by any static lookup to its class, so their reads off ``self`` and ``cls`` are followed,
+    and a function found anywhere else by such a lookup is bound to its holder too, which errs
+    closed (see ``attribute`` below); a ``functools.partial`` with positional arguments has its
+    function's reads off its first parameter looked up on the first argument (``partial(Cls.m,
+    obj)``), a partial or ``functools.partialmethod`` held on a class has them looked up on the
+    instance; a slot's value is read through its member descriptor; and
+    :func:`_first_argument_attributes` reads the combined,
     ``LOAD_DEREF`` and ``EXTENDED_ARG`` forms of a ``self`` load, and a nested function's reads of
     ``self`` through its closure. It does not see at least: a call through ``getattr`` or another
     computed name, a function in any other module, an attribute read off a local or off an
     attribute (``self.a.b``), a subclass of a container, an object's methods the walk does not
     reach by name, a value the predicate builds while it runs, a ``self`` load that
     :func:`_first_argument_attributes` misses, a plain function called off a class with an explicit
-    first argument (``Cls.m(obj, msg)``), a method reached through ``super()``
-    (``LOAD_SUPER_ATTR``), a descriptor other than a function, ``functools.partial``,
-    ``functools.partialmethod``, classmethod or slot that binds or computes what ``self.name``
-    gives, and a ``@property`` read through ``self.reader``."""
+    first argument (``Cls.m(obj, msg)``), whose reads off ``obj`` are looked up on the class, a
+    method reached through ``super()`` (``LOAD_SUPER_ATTR``), a descriptor other than a function,
+    ``functools.partial``, ``functools.partialmethod``, classmethod or slot that binds or computes
+    what ``self.name`` gives, and a ``@property`` read through ``self.reader``. The
+    ``functools.partialmethod`` edge reads its ``func``, ``args`` and ``keywords`` as plain
+    attributes, which a subclass can override, as it can a ``functools.partial``'s."""
     # Lazy: both accessor modules are imported by handler code, not by the loader, and reachability
     # imports this module at its top level.
     from messagefoundry.config.reachability import (
@@ -6371,77 +6376,64 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
             id(inner) in accessors or _is_config_module(inner.__module__, home)
         )
 
-    bound: dict[tuple[int, int], object] = {}
+    bound: dict[tuple[int, int], MethodType] = {}
 
-    def bind_to(value: object, owner: object) -> object:
-        """``value`` bound to ``owner``. One bound object per pair, kept alive here, so the walk's
-        seen-by-id set ends a method that reads itself off ``self`` rather than looping on fresh
-        bindings. A ``functools.partialmethod`` binds through its own ``__get__``, stdlib code."""
+    def bind_to(value: object, owner: object) -> MethodType:
+        # One bound object per pair, kept alive here, so the walk's seen-by-id set ends a method
+        # that reads itself off ``self`` rather than looping on fresh bindings.
         key = (id(value), id(owner))
         if key not in bound:
-            if type(value) is functools.partialmethod:
-                bound[key] = value.__get__(owner, type(owner))
-            else:
-                bound[key] = MethodType(cast("Callable[..., object]", value), owner)
+            bound[key] = MethodType(cast("Callable[..., object]", value), owner)
         return bound[key]
 
-    def attribute(holder: object, name: str) -> object:
-        """``holder.name`` as the walk follows it, looked up statically, so no author
-        ``__getattr__`` and no author ``__dict__`` runs. A slot's value is read through its member
-        descriptor, C code. A classmethod's function is bound to the class. On an instance, a
-        function, ``functools.partial`` or ``functools.partialmethod`` found on its class binds to
-        the instance, as Python 3.14 binds each, so its reads off ``self`` are followed (BACKLOG
-        #5514). A value found in the instance's own ``__dict__`` stays unbound, except one that is
-        also the very object its class holds under that name, which is bound: that errs closed."""
+    def attribute(holder: object, name: str) -> list[object]:
+        """What the walk follows for ``holder.name``, looked up statically, so no author
+        ``__getattr__`` runs. A slot's value is read through its member descriptor, C code. A
+        classmethod's function is bound to the class. A function or ``functools.partial`` is bound
+        to ``holder`` wherever it is found: where Python binds it (on an instance's class), and
+        also where it does not (in an instance's own ``__dict__``, or off a class or metaclass),
+        because there the caller passes the first argument and it may well be ``holder``
+        (``self.reader(self, msg)``, ``cls.helper(cls, msg)``); that errs closed. A
+        ``functools.partialmethod`` yields its function, arguments and keywords, and its
+        function's reads off its first parameter are looked up on ``holder``, without running its
+        ``__get__`` (BACKLOG #5514)."""
         value = inspect.getattr_static(holder, name, None)
         on_class = issubclass(type(holder), type)
         if type(value) is MemberDescriptorType and not on_class:
             try:
-                return value.__get__(holder, type(holder))
-            except (AttributeError, TypeError):
-                return None  # an unset slot holds nothing to follow
+                return [value.__get__(holder, type(holder))]
+            except AttributeError:
+                return []  # an unset slot holds nothing to follow; any other raise refuses
         if issubclass(type(value), classmethod):
             func = cast("classmethod[Any, ..., object]", value).__func__
             if issubclass(type(func), FunctionType):
-                return bind_to(func, holder if on_class else type(holder))
-            return value
-        if on_class or inspect.getattr_static(type(holder), name, None) is not value:
-            return value  # off a class, or out of the instance's own __dict__: not bound
-        if issubclass(type(value), (FunctionType, functools.partial)) or (
-            type(value) is functools.partialmethod
-        ):
-            return bind_to(value, holder)
-        return value
+                return [bind_to(func, holder if on_class else type(holder))]
+            return [value]
+        if issubclass(type(value), (FunctionType, functools.partial)):
+            return [bind_to(value, holder)]
+        if issubclass(type(value), functools.partialmethod):
+            pm = cast("functools.partialmethod[object]", value)
+            return [pm.func, *pm.args, *pm.keywords.values(), *self_reads(pm.func, holder)]
+        return [value]
 
     def self_reads(func: object, owner: object) -> list[object]:
         # What ``func``, a config function, reads off its first parameter, looked up on ``owner``.
-        # attribute() binds what it finds there as Python would, so a method's own reads off
-        # ``self`` are followed in turn. Engine and library code is not read, as elsewhere here.
+        # attribute() binds what it finds there, so a method's own reads off ``self`` are
+        # followed in turn. Engine and library code is not read, as elsewhere here.
         if not (issubclass(type(func), FunctionType) and followed(func)):
             return []
         edges: list[object] = []
         for name in _first_argument_attributes(cast("FunctionType", func).__code__):
-            value = attribute(owner, name)
-            if followed(value):
-                edges.append(value)
+            edges += [value for value in attribute(owner, name) if followed(value)]
         return edges
 
     def partial_self_reads(part: functools.partial[object], then: object) -> list[object]:
         # The reads off the first parameter of a partial's function, looked up on what fills it:
-        # the first positional argument, a keyword naming the parameter, or else ``then``, the
-        # object a bound partial passes first (``_NO_OWNER`` for none).
-        func = part.func
-        if not issubclass(type(func), FunctionType):
-            return []
-        code = cast("FunctionType", func).__code__
-        if not code.co_argcount:
-            return []
-        if part.args:
-            return self_reads(func, part.args[0])
-        first = code.co_varnames[0]
-        if first in part.keywords:
-            return self_reads(func, part.keywords[first])
-        return [] if then is _NO_OWNER else self_reads(func, then)
+        # the first positional argument, or else ``then``, the object a bound partial passes
+        # first (``_NO_OWNER`` for none). A ``functools.Placeholder`` there is filled by ``then``.
+        if part.args and part.args[0] is not functools.Placeholder:
+            return self_reads(part.func, part.args[0])
+        return [] if then is _NO_OWNER else self_reads(part.func, then)
 
     def expand(obj: object) -> list[object]:
         if id(obj) in accessors:
@@ -6476,17 +6468,15 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
             edges += [c.value for c in captured_values(func, home) if followed(c.value)]
             # ``Global.attr`` off a class or an instance: captured_values reads it off a module only.
             # attribute() binds a method of a module-level instance (``FILTER.check``) and a
-            # classmethod, so their reads off ``self`` and ``cls`` are followed; a plain function
-            # read off a class (``Cls.m(obj, msg)``) is not bound, since its first argument is
-            # whatever the call passes.
+            # classmethod, so their reads off ``self`` and ``cls`` are followed. A plain function
+            # read off a class (``Cls.m(obj, msg)``) is bound to the class, so its reads off
+            # ``obj`` are looked up on the class instead and can be missed.
             for holder_name, name in code_names(func.__code__)[1]:
                 holder = func.__globals__.get(holder_name)
                 if holder is not None and not issubclass(type(holder), ModuleType):
-                    value = attribute(holder, name)
-                    if followed(value):
-                        edges.append(value)
+                    edges += [value for value in attribute(holder, name) if followed(value)]
         elif callable(obj) and not issubclass(kind, type):
-            edges += self_reads(attribute(kind, "__call__"), obj)
+            edges += self_reads(inspect.getattr_static(kind, "__call__", None), obj)
         return edges
 
     found: set[str] = set()

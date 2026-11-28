@@ -1287,15 +1287,63 @@ class _ClassBodySelf(_Service):
 
 
 class _OwnDictFunction(_Service):
-    """``reader`` lives in the instance's own ``__dict__``, so ``self.reader(msg)`` calls it
-    unbound with ``msg`` first, and ``msg.getter`` is not this instance's ``getter``."""
+    """``reader`` lives in the instance's own ``__dict__``, so Python calls it unbound, and the
+    method passes ``self`` to it by hand."""
 
     def __init__(self, getter: Any) -> None:
         super().__init__(getter)
         self.reader = _reads_getter_off_first
 
     def accepts(self, msg: Any) -> bool:
-        return bool(self.reader(msg, msg))
+        return bool(self.reader(self, msg))
+
+
+class _ClsHelper:
+    """A classmethod that passes ``cls`` by hand to a plain function held on the class."""
+
+    getter = staticmethod(state_get)
+    helper = _reads_getter_off_first
+
+    @classmethod
+    def accepts(cls, msg: Any) -> bool:
+        return bool(cls.helper(cls, msg))
+
+
+class _ReaderMeta(type):
+    def reader(cls, msg: Any) -> bool:
+        return cls.getter("ns", "k", default=None) is not None  # type: ignore[attr-defined]
+
+
+class _MetaReader(metaclass=_ReaderMeta):
+    """``cls.reader`` is a metaclass method, which Python binds to the class."""
+
+    getter = staticmethod(state_get)
+
+    @classmethod
+    def accepts(cls, msg: Any) -> bool:
+        return cls.reader(msg)
+
+
+def _names_state_get(holder: Any, msg: Any) -> bool:
+    return state_get("ns", "k", default=None) is not None
+
+
+class _PartialMethodOffClass:
+    pm = functools.partialmethod(_names_state_get)
+
+
+def _calls_a_partialmethod_off_a_class(msg: Any) -> bool:
+    return bool(_PartialMethodOffClass.pm(None, msg))
+
+
+def _reads_getter_with_extra(holder: Any, extra: Any, msg: Any) -> bool:
+    return holder.getter("ns", "k", default=None) is not None
+
+
+class _PlaceholderPartial(_Service):
+    """A partial whose first slot is ``functools.Placeholder``, which the bound instance fills."""
+
+    check = functools.partial(_reads_getter_with_extra, functools.Placeholder, "x")
 
 
 class _ShadowedDict:
@@ -1370,7 +1418,11 @@ def test_the_shapes_below_hold_the_bytecode_they_name() -> None:
         (_Slotted(state_get).accepts, "state_get"),
         (_calls_a_classmethod, "state_get"),
         (_UsesAClassmethod().check, "state_get"),
-        (functools.partial(_Service.accepts, self=_Service(state_get)), "state_get"),
+        (_OwnDictFunction(state_get).accepts, "state_get"),
+        (_ClsHelper.accepts, "state_get"),
+        (_MetaReader.accepts, "state_get"),
+        (_calls_a_partialmethod_off_a_class, "state_get"),
+        (_PlaceholderPartial(state_get).check, "state_get"),
         (_calls_a_class_partial, "state_get"),
         (_calls_a_class_partialmethod, "state_get"),
         (_ClassBodySelf(state_get).accepts, "state_get"),
@@ -1386,7 +1438,11 @@ def test_the_shapes_below_hold_the_bytecode_they_name() -> None:
         "slots_attribute",
         "classmethod_cls_reader",
         "classmethod_off_self",
-        "partial_keyword_first_argument",
+        "own_dict_function_passed_self",
+        "classmethod_passes_cls",
+        "metaclass_method",
+        "partialmethod_off_a_class",
+        "placeholder_partial",
         "partial_in_class_dict",
         "partialmethod_in_class_dict",
         "class_body_cell_self",
@@ -1420,7 +1476,8 @@ def test_a_run_scoped_read_through_self_or_cls_fails_validate(
         _HarmlessUsesAClassmethod().check,
         _calls_harmless_class_partials,
         _ClassBodySelf(lambda *a, **k: None).accepts,
-        _OwnDictFunction(state_get).accepts,
+        _OwnDictFunction(lambda *a, **k: None).accepts,
+        _PlaceholderPartial(lambda *a, **k: None).check,
         _calls_a_shadowed_dict_method,
     ],
     ids=[
@@ -1435,7 +1492,8 @@ def test_a_run_scoped_read_through_self_or_cls_fails_validate(
         "classmethod_off_self",
         "partials_in_class_dict",
         "class_body_cell_self",
-        "own_dict_function_unbound",
+        "own_dict_function_passed_self",
+        "placeholder_partial",
         "shadowed_dict_not_run",
     ],
 )
