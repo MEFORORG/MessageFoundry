@@ -506,6 +506,11 @@ SITES: dict[str, Site] = {
     "messagefoundry/api/tls.py::_generated_pair_lock": Site(
         1, INTERNAL, "A fixed name in the engine's state directory."
     ),
+    "messagefoundry/api/tls.py::_replaced_files": Site(
+        2,
+        INTERNAL,
+        "A fixed suffix on the generated pair's fixed names in the engine's state directory.",
+    ),
     "messagefoundry/api/tls.py::_staged_files": Site(
         3, OPERATOR, "A fixed suffix on the certificate paths the operator configured."
     ),
@@ -1238,12 +1243,15 @@ IDE_SITES: dict[str, Site] = {
     ),
     "ide/src/promote.ts": Site(1, OPERATOR, _IDE_WORKSPACE),
     "ide/src/securityEditorModel.ts": Site(
-        4,
+        5,
         OPERATOR,
         "Every join runs only after securityConfigTarget has refused an untrusted workspace, so each "
         "part is the workspace folder, the messagefoundry.serviceConfig setting from user settings "
         "or from a workspace the operator has trusted, or a component of the path those two "
         "resolve to, a user value spelled with a non-ASCII case variant of the folder included. "
+        "The folders on a user-set path outside the workspace folder, and on their real paths, are "
+        "joined one at a time to read their real path and file id, and nothing is opened through "
+        "them (BACKLOG #8237 item 16). "
         "Not guarded: the containment and link checks run on the joined path. "
         "The rules are in the securityConfigTarget docblock (BACKLOG #5411).",
     ),

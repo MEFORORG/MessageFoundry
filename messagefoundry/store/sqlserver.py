@@ -214,6 +214,7 @@ from messagefoundry.store.row_seal import (
     RevokedRowSealError,
     RowSealError,
     SealPager,
+    cipher_bulk_call,
     cipher_call,
     classify_unrotated,
     reseal_pass_refusals,
@@ -4978,6 +4979,13 @@ class SqlServerStore(ServerCipherWalk):
             found.setdefault(str(r["table_name"]), set()).add(str(r["column_name"]))
         return {t: frozenset(c) for t, c in found.items()}
 
+    async def cipher_walk_row_filtered(self, tables: Sequence[str]) -> frozenset[str] | None:
+        """``None``: this backend's row filter, a SQL Server security policy, is not read yet, so
+        a walk under one is not reported as not audited whole, and ``cipher-audit --json`` prints
+        ``row_filtered`` as null. Its PostgreSQL twin reads row-level security (BACKLOG #1719
+        item 35); reading security policies here is a follow-up, unfiled."""
+        return None
+
     async def cipher_walk_keyed_surface(self) -> tuple[str, str] | None:
         """The first ``keyed_surface`` row, by name, or ``None``. The caller checks the table exists."""
         row = await self._fetchone(
@@ -6170,6 +6178,14 @@ class SqlServerStore(ServerCipherWalk):
                 await conn.rollback()
                 raise
         return found
+
+    @classmethod
+    def cipher_walk_probe(
+        cls, settings: StoreSettings, *, posture: HopPosture | None
+    ) -> AbstractAsyncContextManager[SqlServerStore]:
+        """The one-connection store, for ``base.open_cipher_walk_probe``, which says what
+        it is for and what it never does (BACKLOG #1719 item 22)."""
+        return cls._one_connection_store(settings, posture=posture)
 
     @classmethod
     async def probe_privileges(
@@ -10402,7 +10418,7 @@ class SqlServerStore(ServerCipherWalk):
 
     async def _load_state_cache(self) -> None:
         """Warm the transform-state read-through cache from the ``state`` table at open (ADR 0005)."""
-        self._state_cache = await cipher_call(
+        self._state_cache = await cipher_bulk_call(
             self._cipher,
             self._decode_state_rows,
             await self._fetchall("SELECT namespace, [key], value FROM state"),
@@ -10465,7 +10481,7 @@ class SqlServerStore(ServerCipherWalk):
         ``reference_version`` (the authoritative active-version list) LEFT JOIN ``reference`` so a set
         synced to ZERO rows is still a present empty ``{}``. Returns
         ``({name: {key: value}}, {name: version})``."""
-        return await cipher_call(
+        return await cipher_bulk_call(
             self._cipher, self._decode_reference_rows, await self._reference_rows()
         )
 
@@ -10482,7 +10498,7 @@ class SqlServerStore(ServerCipherWalk):
         self, rows: Sequence[Mapping[str, Any]]
     ) -> tuple[dict[str, MutableMapping[str, Any]], dict[str, str]]:
         """The decrypt half of :meth:`_read_active_reference_snapshots`. Synchronous, so the
-        whole read decrypts in one :func:`cipher_call` (BACKLOG #3929)."""
+        whole read decrypts in one :func:`cipher_bulk_call` (BACKLOG #3929)."""
         cache: dict[str, MutableMapping[str, Any]] = {}
         versions: dict[str, str] = {}
         for r in rows:
@@ -10637,7 +10653,7 @@ class SqlServerStore(ServerCipherWalk):
         # next converge to compare again.
         held = dict(self._reference_versions)
         rows = await self._reference_rows()
-        cache, versions = await cipher_call(self._cipher, self._decode_reference_rows, rows)
+        cache, versions = await cipher_bulk_call(self._cipher, self._decode_reference_rows, rows)
         refreshed: list[str] = []
         for name, version in versions.items():
             current = self._reference_versions.get(name)
@@ -15490,7 +15506,7 @@ class SqlServerStore(ServerCipherWalk):
         :func:`hmac.compare_digest` over :func:`~messagefoundry.store.store.audit_mac_bytes`."""
         # The walk is `verify_audit_rows`, shared by all three backends (BACKLOG #1904): each keyed row
         # is checked under the key of its OWN range, so a rotation no longer reads as tampering.
-        return await cipher_call(
+        return await cipher_bulk_call(
             self._audit_mac_fn,
             verify_audit_rows,
             await self._audit_rows(),

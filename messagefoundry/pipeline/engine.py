@@ -80,6 +80,7 @@ from messagefoundry.pipeline.config_convergence import ConfigConvergenceRunner
 from messagefoundry.pipeline.crl_reload import CrlReloadRunner
 from messagefoundry.pipeline.dr import (
     DrCoordinator,
+    DrProfileGraphStopped,
     DrProfileNotLeading,
     warn_unset_pass_environment,
 )
@@ -117,6 +118,7 @@ from messagefoundry.pipeline.wiring_runner import (
     FhirLookupAnchorPass,
     RegistryRunner,
     RunnerLeaseLostError,
+    RunnerNotRunningError,
     TeardownReason,
     check_pt_backend_supported,
     check_reference_backend_supported,
@@ -126,7 +128,7 @@ from messagefoundry.redaction import safe_exc
 from messagefoundry.store import MessageStore, SecretRotationMetaStore, Store
 from messagefoundry.store.base import sealed_read_errors, store_connect_errors
 from messagefoundry.store.crypto import Cipher
-from messagefoundry.store.row_seal import probe_row_sealer_at_start
+from messagefoundry.store.row_seal import TransitPoolLease, probe_row_sealer_at_start
 from messagefoundry.store.store import (
     REINGRESS_TARGET_PREFIX,
     AuditAnchorError,
@@ -195,13 +197,18 @@ _STOP_WAIT_SHARE_SECONDS = 0.3
 #: Under a stop budget: what is kept back for the store's close, which no budget cuts, since a
 #: store left open keeps a non-daemon worker thread alive (BACKLOG #2087). An estimate, not a bound.
 _STOP_CLOSE_ALLOWANCE_SECONDS = 0.5
+#: How long stop waits, after the store closes, for Transit calls still running on the seal and
+#: bulk pools (BACKLOG #3929). Under a stop budget it gets what is left, at least the floor. A call
+#: still running then is left to finish, so the stop does not wait out a whole bulk walk.
+_TRANSIT_POOL_DRAIN_SECONDS = 2.0
 
 
 class _StopBudget:
     """What each of :meth:`Engine.stop`'s budgeted waits may spend (BACKLOG #3191).
 
     The budgeted waits are the retention runner's stop (BACKLOG #6526), the CRL reload runner's
-    stop, the remote-debug refusal watch's stop and the alert-state drain. With no budget each
+    stop, the remote-debug refusal watch's stop, the alert-state drain and, after the store closes,
+    the Transit pools' drain (BACKLOG #3929). With no budget each
     keeps its fixed bound. Under one, a wait gets the shorter of its fixed bound and what is left
     of the budget once the time kept for the steps after it is taken out, and never less than
     :data:`_STOP_WAIT_FLOOR_SECONDS` unless its fixed bound is less. So a wait is shortened only
@@ -462,6 +469,14 @@ class ReloadStepFailure:
 
     step: str
     detail: str
+
+
+def _dr_profile_not_leading() -> DrProfileNotLeading:
+    """The DR profile step's lease refusal (BACKLOG #5906), in its own words: a follower's graph
+    has already stopped, and a DR activation is not a reload to retry on the leader."""
+    return DrProfileNotLeading(
+        "this node does not hold the cluster lease, so the DR profile step applied nothing"
+    )
 
 
 def _outbound_close_failure(close_failures: Sequence[tuple[str, str]]) -> ReloadStepFailure:
@@ -1022,6 +1037,10 @@ class Engine:
         # vault BACKLOG #3109: the shared version whose stored initiator's digest was last logged
         # as unreadable, so a version the runner retries every tick logs it once.
         self._initiator_digest_warned: int | None = None
+        # This engine's hold on the process-wide Transit pools (BACKLOG #3929), released once the
+        # stop reaches the store's close. Taken last, so a constructor that raises leaks none.
+        self._store_close_reached = False
+        self._transit_pool_lease = TransitPoolLease()
 
     def _engine_owned_dirs(self) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
         """The engine's own directories and trees for the ``.processed`` sweep's guard (BACKLOG
@@ -1264,8 +1283,21 @@ class Engine:
                 alert_sink=self._alert_sink,
                 owned_lanes=self._owned_lanes,  # ADR 0073: scoped activation recovery when sharded
                 hop_posture=self._hop_posture,
+                not_leading=self._dr_not_leading,
             )
         return self._dr_coordinator
+
+    def _lease_lost(self) -> bool:
+        """Whether the runner reads this node as lease-lost (BACKLOG #5906), read at each call
+        since the engine's runner is set only once its graph is first added."""
+        rr = self._registry_runner
+        return rr is not None and rr.lease_lost
+
+    def _dr_not_leading(self) -> bool:
+        """Whether a DR activation must refuse here (BACKLOG #5906): the runner reads this node as
+        lease-lost, or it is a cluster follower, whose graph is down and whose store recovery
+        would re-pend the leader's in-flight rows. A single node always leads."""
+        return self._lease_lost() or not self._coordinator.is_leader()
 
     async def _dr_config_fingerprint(self) -> str | None:
         """The config digest a DR activation's seed marker records, or ``None`` when there is none.
@@ -1329,6 +1361,9 @@ class Engine:
         # What an operator had bound before this call, which a failed activation does not unbind.
         # It does not bind again one the attempt's own reload had parked.
         listening = rr.listening_inbounds() if rr is not None else frozenset()
+        # Whether the graph ran when the profile step began, so the reload refuses one that has
+        # stopped since, rather than binding nothing on a box recorded active (BACKLOG #5906).
+        was_running = rr is not None and rr.running
         # Re-apply the graph the runner holds in memory, not a config dir read from disk. The running
         # graph is what the operator last applied, through whatever approval that reload needed, so
         # an activation must not swap in bytes edited since then with no second person, nor the
@@ -1344,6 +1379,12 @@ class Engine:
         # lock, so an operator reload that lands first is re-evaluated rather than reverted. A local
         # DR decision is never a cluster-wide config bump.
         close_failures: tuple[tuple[str, str], ...] = ()
+        if self._dr_not_leading():
+            # BACKLOG #5906: before the preflight reads the anchors and writes their rows, as
+            # reload_detail refuses first. The coordinator's test, not the runner's alone: a node
+            # demoted during the takeover hook has a stopped runner, whose reload would answer
+            # with nothing bound. Nothing is changed yet, so nothing is rolled back.
+            raise _dr_profile_not_leading()
         try:
             lookups: FhirLookupAnchorPass | None = None
             if rr is not None:
@@ -1354,7 +1395,12 @@ class Engine:
                 # (vault BACKLOG #3094, #3582), unless a reload landed first and changed the graph.
                 # The reload's build check and executor build still load each lookup CA file,
                 # with no bound, as a lane's build loads its own.
-                close_failures = await rr.reload(fhir_lookup_anchors=lookups)
+                # require_running: a demotion whose Engine._stop_graph finishes during the
+                # preflight, or while the reload waits on its lock, leaves the graph stopped. The
+                # runner refuses that under its lock, before it changes anything (BACKLOG #5906).
+                close_failures = await rr.reload(
+                    fhir_lookup_anchors=lookups, require_running=was_running
+                )
         except BaseException as exc:
             # A refused reload (BACKLOG #2034: a settings trust anchor, say) applied no DR profile,
             # so the latch and the runner's threshold go back too. Left set, the next operator
@@ -1362,6 +1408,9 @@ class Engine:
             # as not active. BaseException, not Exception (vault BACKLOG #2751): a cancelled reload
             # rolls its intake back to the previous graph (RegistryRunner.reload), so the latch has
             # to follow it there too.
+            # BACKLOG #5906: read before the awaits below, so a lease regained or lost while they
+            # run does not change which refusal the abort names.
+            not_leading = isinstance(exc, RunnerNotRunningError) and self._dr_not_leading()
             self._set_dr_active(was_active)
             standby = self._dr_standby_threshold()
             if rr is not None and standby is not None:
@@ -1387,10 +1436,16 @@ class Engine:
                         "DR activation failed, and closing the outbound sessions it had opened "
                         "failed too; POST /config/reload closes them"
                     )
-            if isinstance(exc, RunnerLeaseLostError):
+            if isinstance(exc, RunnerLeaseLostError) or not_leading:
                 # BACKLOG #5906: the DR coordinator's own type, so its abort row can name the
                 # lease without importing the runner.
-                raise DrProfileNotLeading(str(exc)) from exc
+                raise _dr_profile_not_leading() from exc
+            if isinstance(exc, RunnerNotRunningError):
+                # A graph stopped on a node that still leads: its own DR type, for the same
+                # reason, so the abort does not say a bind failed (BACKLOG #5906).
+                raise DrProfileGraphStopped(
+                    "this engine's graph is not running, so the DR profile step applied nothing"
+                ) from exc
             raise
         # Only now may a backup pass run: the latch flipped before the reload, which can still
         # fail and roll it back (vault BACKLOG #5712).
@@ -3068,11 +3123,9 @@ class Engine:
         shared row; read after the reload, a refresh could have moved the cache to a later bump."""
         initiator_digest = self._initiator_digest(version)
         try:
-            rr = self._registry_runner
-            if rr is not None and rr.lease_lost:
-                # BACKLOG #5906: the runner would refuse this reload once it holds its lock. Refused
-                # here, before the load runs the config modules and the preflights read the
-                # anchors, since the convergence runner retries it every interval.
+            if self._lease_lost():
+                # BACKLOG #5906: refused before reload_detail, which would refuse it too but only
+                # after its target check, since this pass is retried every interval.
                 raise RunnerLeaseLostError.for_reload()
             outcome = await self.reload_detail(propagate=False)
         except Exception as exc:
@@ -3781,7 +3834,8 @@ class Engine:
         (no digest to check) or ``WiringError`` (invalid / empty config / unresolved env value / a
         config directory or environment value file this reload could not read), or the runner's
         ``RunnerLeaseLostError`` (a cluster node that lost its lease while its graph runs, BACKLOG
-        #5906) — the caller maps these to HTTP errors.
+        #5906; an ungated non-dry-run reload refuses it right after the target check, before the
+        preflights and the load) — the caller maps these to HTTP errors.
         Every one of them is raised BEFORE the swap, so a raise from this method always means the
         live graph is the one that was already running. A reload applies the environment values it
         re-read only with the swap, a refused or rolled-back swap puts the old ones back, and a dry
@@ -3796,6 +3850,16 @@ class Engine:
         """
         failures: list[ReloadStepFailure] = []
         restart_required: tuple[str, ...] = ()
+        if not dry_run and approval is None and self._lease_lost():
+            # BACKLOG #5906: the runner would refuse this reload once it holds its lock. Refused
+            # here, before the settings preflight reads the anchors and the load runs the config
+            # modules, for the inline route; convergence refuses before it calls this method, and
+            # this read backs that one. The target check still runs first, so
+            # a directory outside the reload roots is still refused and audited as denied. A dry
+            # run swaps nothing, so it still runs. A released reload is left to the gate's
+            # before-claim check and the runner's, so its refusal still follows its digest check.
+            await self._existing_reload_target(config_dir)
+            raise RunnerLeaseLostError.for_reload()
         try:
             if not dry_run:
                 # First, so every reload route refuses a bad settings anchor at the point the
@@ -4374,10 +4438,47 @@ class Engine:
 
         A tight budget can cut those waits to :data:`_STOP_WAIT_FLOOR_SECONDS` and lose the work
         they wait for (the owner ruled on 2026-11-22 that the budget wins).
-        docs/SERVICE.md, *Start / stop / status*, says what each cut loses."""
+        docs/SERVICE.md, *Start / stop / status*, says what each cut loses.
+
+        Last, once the store's close has run or raised, this engine's lease on the Transit pools
+        is released, once (BACKLOG #3929). A stop that raises before it reaches the close keeps the
+        lease, since the store and the graph may still be using the pools; a later stop that
+        reaches the close releases it. It waits for the pools' running calls only when the steps
+        ended or raised an ordinary error; a cancel, KeyboardInterrupt or SystemExit gets no
+        wait."""
+        budget = _StopBudget(budget_seconds)
+        waits = False
+        try:
+            await self._stop_steps(budget)
+            waits = True
+        except Exception:
+            waits = True
+            raise
+        finally:
+            if self._store_close_reached:
+                drain = budget.wait(_TRANSIT_POOL_DRAIN_SECONDS, kept=0.0) if waits else 0.0
+                await self.release_transit_pools(drain)
+
+    async def release_transit_pools(self, timeout: float) -> None:
+        """Release this engine's lease on the Transit pools, once; later calls do nothing. Where it
+        was the last lease, the pools are shut down and their running calls waited for up to
+        ``timeout`` seconds, after which they are left to finish (BACKLOG #3929). The failed-start
+        unwind, which never stops the engine, calls this too."""
+        try:
+            drained = await self._transit_pool_lease.release(timeout)
+        except RuntimeError:  # a join thread that could not start; logged, the stop goes on
+            log.exception("the Transit call pools did not shut down cleanly")
+            return
+        if not drained and timeout > 0:
+            log.warning(
+                "Transit calls were still running when the engine stopped; the process exit "
+                "waits for them to finish"
+            )
+
+    async def _stop_steps(self, budget: _StopBudget) -> None:
+        """:meth:`stop`'s steps, up to and including the store's close."""
         log.info("engine stopping")
         self._stopping = True
-        budget = _StopBudget(budget_seconds)
         # Kept back, at each budgeted wait, for the waits after it and the store's close: each
         # later budgeted wait its share, the watch's cancel wait its floor, and the config-write
         # drain the bound it will use, or nothing when the gate is closed and no write runs.
@@ -4533,6 +4634,7 @@ class Engine:
             cancelled = True
         except BaseException as exc:  # noqa: BLE001 - held until the store closes, then re-raised
             failure = exc
+        self._store_close_reached = True  # stop() releases the Transit pool lease from here on
         try:
             await self.store.close()
         except Exception as exc:
