@@ -2389,11 +2389,23 @@ def _mask_member(m: re.Match[str]) -> str:
 # ``origin/main`` too. Its cost is that the text after the backslash prints, as on
 # ``origin/main``: in ``P@ss\Sec9;`` the run masks ``ss`` and ``\Sec9`` prints. It may still hold
 # a word another pass reads, such as a PHI label (``name=``, ``MRN:``); what keeps that word is
-# :func:`_mask_member_value`'s kept-word rule, as in a member value, not the run's class. Where
-# the run would end at anything but a ";", whitespace, a backslash or the end, or where whitespace
-# or a C0 control and then a ":", "=" or "#" follow it, each raw or as a JSON escape behind one
-# or more backslashes (``\t``, ``\u000b``, ``\u003A``, ``\u003D``, ``\u0023``),
-# nothing matches, and the narrow pass reads the line as before. The second limit is the Lander's
+# :func:`_mask_member_value`'s kept-word rule, as in a member value, not the run's class. The run
+# also stops before a binary carriage marker in any case (``mfb64:v1:``, ``MFB64:V1:``,
+# ``Mfb64:v1:``), so a tail that holds one matches nothing and that DSN reads as on
+# ``origin/main``. The log chain's carriage pass reads the marker in any case, and the mask keeps
+# only the lower case one whole (:data:`_MEMBER_VALUE_UNIT`), so a tail that ended at the
+# backslash of an escaped "/" or "+" in the marker's body wrote ``V1`` as ``x0``, the pass found
+# no marker, and the body after the escape printed on all three handlers and the audit tee's
+# sink readings where ``origin/main`` hid it (the Lander's hold on engine PR 3397 at
+# ``d7765f8eed1``). Its cost is that such a tail prints as on ``origin/main``. Where
+# the run would end at anything but a ";", whitespace, a backslash or the end, or where
+# whitespace or a C0 control and then a ":", "=" or "#" follow it, nothing matches, and the
+# narrow pass reads the line as before. Raw, that whitespace is any the pattern reads as ``\s``.
+# As a JSON escape behind one or more backslashes, only a C0 control's escape is refused
+# (``\b``, ``\f``, ``\n``, ``\r``, ``\t`` and ``\u0000`` to ``\u001f``), and of an escaped
+# separator only ``\u003A``, ``\u003D`` and ``\u0023``. Any other escape before the separator,
+# at least ``\u2028``, ``\u00a0`` and an escaped quote, does not stop the mask from taking the
+# label. The second limit is the Lander's
 # second hold on engine PR 3397: in ``P@accessToken\x0b=Kv9Sec`` the run ended at the vertical
 # tab, the mask took ``accessToken``, whose separator only spaces and tabs may precede there, as a
 # password word, and the pass after this one that reads the label before ``\s*`` and a separator
@@ -2430,7 +2442,7 @@ def _mask_member(m: re.Match[str]) -> str:
 _DSN_MEMBER_TAIL = re.compile(
     r"(?i)(?<![a-z0-9+.\-])([a-z0-9+.\-]++://[^\s:/@]++):(?=[^\s/@]*?;"
     + _MEMBER_KEY_RUN
-    + r"=)[^\s/@]++@(?P<dsn_member_tail>(?:(?!\\)"
+    + r"=)[^\s/@]++@(?P<dsn_member_tail>(?:(?!\\|mfb64:v1:)"
     + _DSN_RUN_CHAR
     + r")++)(?=[;\s\\]|\Z)"
     + r"(?!(?:[\s\x00-\x1f]|\\++(?:[bfnrt]|u00[01][0-9a-f]))*+(?:[:=#]|\\++u00(?:3[ad]|23)))"

@@ -16,8 +16,8 @@ member-tail pass; the carriage test fails on the hold's candidate, a tail that e
 backslash with no refusal of an escaped separator after it, and passes on both heads. The tee
 cases put the same text, and that line, in an audit tee field; they pass on both heads, so they
 guard that the tee line still parses on every modelled sink rather than reproduce the defect.
-The comment on ``secretscrub._DSN_MEMBER_TAIL`` says how the run reads
-a backslash now.
+The mixed-case carriage tests fail on ``d7765f8eed1`` and pass on ``origin/main``. The comment on
+``secretscrub._DSN_MEMBER_TAIL`` says how the run reads a backslash and a carriage marker now.
 """
 
 from __future__ import annotations
@@ -121,6 +121,44 @@ def test_a_carriage_marker_after_a_member_tail_keeps_its_body_hidden(line: str) 
     assert not {name: out for name, out in shown.items() if _CARRIAGE_BODY in out}
 
 
+#: A carriage marker not all in lower case, then an escaped or raw "/" or "+" inside its body. The
+#: carriage pass reads the marker in any case and the escape as part of the body, so
+#: ``origin/main`` hides the whole body. At ``d7765f8eed1`` the member-tail run ended at the
+#: backslash and its mask, which kept only a lower case marker, wrote ``V1`` as ``x0``, so the
+#: carriage pass found no marker and the body after the escape printed on every handler (the
+#: Lander's hold on engine PR 3397 at that head). The doubled ``\\/`` in a JSON line, four
+#: backslashes, prints its body on ``origin/main`` too, so only its plain form is here.
+_MIXED_CASE_MARKERS = ("MFB64:V1:", "Mfb64:v1:", "mfb64:V1:", "mFb64:V1:")
+_BODY_AFTER_ESCAPE = "R0hJSktMTU5PUFFSU1RVVldYWVo"
+_MIXED_CASE_ESCAPES = ("\\/", "\\\\/", "\\u002F", "\\u002f", "\\u002B", "\\u002b", "/", "+")
+
+
+def _mixed_case_lines() -> list[object]:
+    params: list[object] = []
+    for marker in _MIXED_CASE_MARKERS:
+        for escape in _MIXED_CASE_ESCAPES:
+            text = f"{_DSN[:-2]}{marker}QUJDREVG{escape}{_BODY_AFTER_ESCAPE};"
+            params.append(pytest.param(text, id=f"{marker}{escape}"))
+            if escape != "\\\\/":
+                line = _line(text, False)
+                params.append(pytest.param(line, id=f"{marker}{escape} in a json line"))
+    return params
+
+
+@pytest.mark.parametrize("line", _mixed_case_lines())
+def test_a_mixed_case_carriage_marker_before_an_escape_keeps_its_body_hidden(line: str) -> None:
+    first, second, third = sink_readings(line)
+    shown = {
+        "first handler": first,
+        "second handler": second,
+        "third handler": third,
+        "chain then bundle": redact_log_line(scrub_log_text(line)),
+    }
+    assert not {name: out for name, out in shown.items() if _BODY_AFTER_ESCAPE in out}
+    if _parses(line):
+        assert all(_parses(out) for out in shown.values()), shown
+
+
 class _Capture(logging.Handler):
     def __init__(self) -> None:
         super().__init__()
@@ -158,3 +196,24 @@ def test_the_same_text_as_a_tee_actor_parses_on_every_sink(
     )
     (line,) = audit_lines
     assert all(_parses(reading) for reading in sink_readings(line))
+
+
+@pytest.mark.parametrize("marker", _MIXED_CASE_MARKERS)
+@pytest.mark.parametrize("escape", ("\\/", "\\u002F", "\\u002b"))
+def test_a_mixed_case_carriage_marker_in_a_tee_actor_keeps_its_body_hidden(
+    marker: str, escape: str, audit_lines: list[str]
+) -> None:
+    emit_audit_tee(
+        action="auth.login",
+        actor=f"{_DSN[:-2]}{marker}QUJDREVG{escape}{_BODY_AFTER_ESCAPE};",
+        channel_id=None,
+        detail=None,
+        ts=1.0,
+        row_id=1,
+        seq=1,
+        row_hash="a" * 64,
+    )
+    (line,) = audit_lines
+    readings = sink_readings(line)
+    assert not [reading for reading in readings if _BODY_AFTER_ESCAPE in reading], readings
+    assert all(_parses(reading) for reading in readings)
