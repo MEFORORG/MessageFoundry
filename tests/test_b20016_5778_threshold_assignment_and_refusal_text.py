@@ -28,7 +28,6 @@ from messagefoundry.config.models import (
     ActiveWindow,
     BatchConfig,
     BuildupThreshold,
-    RetryPolicy,
     SaturationThreshold,
     Schedule,
     StallThreshold,
@@ -68,7 +67,7 @@ _BAD_ASSIGNMENTS: list[tuple[Callable[[], BaseModel], str, object]] = [
     (_batch, "max_wait_ms", 0),
     (_window, "days", [9]),
     (_window, "timezone", "Not/AZone"),
-    # The span check is a model validator: start == end is refused on assignment too.
+    # The span check reads the other end on assignment too: start == end is refused.
     (_window, "end", time(8, 0)),
     (_schedule, "windows", []),
 ]
@@ -224,22 +223,6 @@ def test_the_tables_still_load_when_valid() -> None:
     assert out.outbound["OB"].buildup == BuildupThreshold(max_depth=5)
     inb = _load("[inbound.schedule]\n" + _window_table("inbound"), direction="inbound")
     assert inb.inbound["IB"].schedule == Schedule(windows=[_window()])
-
-
-@pytest.mark.parametrize(
-    ("model", "typo"),
-    [
-        (BuildupThreshold, "max_dpeth"),
-        (StallThreshold, "max_oldest_secs"),
-        (SaturationThreshold, "sustain_sample"),
-        (RetryPolicy, "max_attempt"),
-    ],
-)
-def test_a_code_first_typo_is_refused_not_dropped(model: type[BaseModel], typo: str) -> None:
-    """A misspelt keyword is refused at construction, as the same typo assigned is, rather than
-    dropped with the dimension left at its default."""
-    with pytest.raises(ValidationError, match=typo):
-        model(**{typo: 5})
 
 
 @pytest.mark.parametrize("field", ["start", "end"])

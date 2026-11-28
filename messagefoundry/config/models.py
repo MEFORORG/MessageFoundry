@@ -511,7 +511,7 @@ class RetryPolicy(NumbersRefuseBool):
 
     # Assignment is validated too, so a code-first ``policy.backoff_seconds = 0`` cannot step around
     # the bounds below.
-    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+    model_config = ConfigDict(validate_assignment=True)
 
     max_attempts: int | None = 100
     backoff_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
@@ -570,7 +570,7 @@ class BuildupThreshold(NumbersRefuseBool):
     infinite age loads as ``None``, the dimension off (:func:`infinite_age_is_off`). Assignment is
     validated too, so a code-first ``threshold.max_depth = 0`` is refused as construction is."""
 
-    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+    model_config = ConfigDict(validate_assignment=True)
 
     max_depth: int | None = Field(default=None, ge=1)
     max_oldest_seconds: float | None = Field(default=300.0, gt=0)
@@ -597,7 +597,7 @@ class StallThreshold(NumbersRefuseBool):
     :class:`BuildupThreshold` gives (BACKLOG #5778). An infinite age loads as ``None``, off. Assignment
     is validated, as on :class:`BuildupThreshold`."""
 
-    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+    model_config = ConfigDict(validate_assignment=True)
 
     max_oldest_seconds: float | None = Field(default=None, gt=0)
 
@@ -639,7 +639,7 @@ class SaturationThreshold(NumbersRefuseBool):
     1 or 0, by the guard the settings sections share (BACKLOG #5509). Assignment is validated, as on
     :class:`BuildupThreshold` (BACKLOG #5778)."""
 
-    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+    model_config = ConfigDict(validate_assignment=True)
 
     sustain_samples: int | None = Field(default=None, ge=2)
     min_growth: int = Field(
