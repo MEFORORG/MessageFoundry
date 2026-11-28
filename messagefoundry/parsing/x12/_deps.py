@@ -182,3 +182,20 @@ def load_x12_code_resolver() -> Callable[..., str | None]:
         return code
 
     return resolve
+
+
+def require_x12_error_name(name: str) -> None:
+    """Raise :class:`RuntimeError` unless pyx12's error table still defines ``name``.
+
+    The strict validator keys a PHI guard on one of pyx12's error names (BACKLOG #5370), and the
+    ``[x12]`` extra has no upper bound, so a pyx12 that renamed it would quietly turn the guard off.
+    This makes that a refused pass instead."""
+    try:
+        import pyx12.error_codes
+    except ImportError as exc:  # pragma: no cover - exercised only without the [x12] extra
+        raise _missing_extra("strict X12 validation") from exc
+    if name not in pyx12.error_codes.ERROR_CODES:
+        raise RuntimeError(
+            f"strict X12 validation could not run: this pyx12 does not define the error {name!r} "
+            "it relies on; install a pyx12 the 'x12' extra supports: pip install 'messagefoundry[x12]'"
+        )

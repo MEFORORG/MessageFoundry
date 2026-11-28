@@ -11,6 +11,7 @@ key-fingerprint / PASS-FAIL-KEY_MISMATCH cases stay in ``test_restore_verify.py`
 from __future__ import annotations
 
 import base64
+import inspect
 import io
 import tarfile
 from pathlib import Path
@@ -129,7 +130,7 @@ def test_extract_member_rejects_oversize_member(tmp_path) -> None:
 
 def test_verify_refuses_plaintext_archive_when_a_store_key_is_configured(tmp_path) -> None:
     # Symmetric to the write-side fail-closed: with a store key configured, a PLAINTEXT archive is a
-    # downgrade signal and is refused (KEY_MISMATCH) — unless allow_unencrypted opts a no-PHI box back in.
+    # downgrade signal and is refused (KEY_MISMATCH), with no opt-out (BACKLOG #5818).
     plain = tmp_path / "mefor-backup.mfbak.plain"
     # A well-formed but PLAINTEXT archive (a real manifest, no store.db, no .mfbak MAGIC → looks plaintext).
     _write_plain_tar(plain, {"manifest.json": b'{"config_only": false}'})
@@ -141,14 +142,13 @@ def test_verify_refuses_plaintext_archive_when_a_store_key_is_configured(tmp_pat
     assert refused.status == "KEY_MISMATCH"
     assert "plaintext" in (refused.reason or "")
 
-    # allow_unencrypted lets it proceed past the refusal (it then FAILs for the ordinary reason: no
-    # store.db member) — proving the guard is the ONLY thing the flag relaxes.
-    allowed = _verify_archive_blocking(
-        staging_root=tmp_path / "staging",
-        archive_path=str(plain),
-        keys=[key],
-        full=False,
-        allow_unencrypted=True,
+    # The guard has no escape: the keyword that used to lift it is gone (BACKLOG #5818).
+    assert "allow_unencrypted" not in inspect.signature(_verify_archive_blocking).parameters
+
+    # The control: the same archive with no key passes the guard and FAILs for the ordinary reason
+    # (no store.db member), so the refusal above depends on the key.
+    keyless = _verify_archive_blocking(
+        staging_root=tmp_path / "staging", archive_path=str(plain), keys=[], full=False
     )
-    assert allowed.status == "FAIL"
-    assert "plaintext" not in (allowed.reason or "")
+    assert keyless.status == "FAIL"
+    assert "plaintext" not in (keyless.reason or "")

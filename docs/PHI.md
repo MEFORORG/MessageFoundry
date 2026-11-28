@@ -794,9 +794,9 @@ for defense-in-depth without swapping the `aiosqlite` connector.
    before it writes anything (BACKLOG #4940),** with exit 2, because a volume that is not mounted
    reads the same as one with no uploads, and its uploads may still be under the prior key. One that
    its uploads pass cannot list, after that check passed, aborts the run with exit 1 before the
-   audit chain step: that is not a skip, so the chain does not roll, nothing is stamped and the
-   rotation record stays open. The directory is created on the first upload, so a site that has
-   never stored one creates it, empty, and re-runs. **Create it readable only by the account the
+   audit chain step: that is not a skip, so the chain does not roll and nothing is stamped. The
+   directory is created on the first upload, so a site that has never stored one creates it,
+   empty, and re-runs. **Create it readable only by the account the
    engine runs as:** the engine creates the directory with mode 0700 where the OS honours that, and
    never tightens one that is already there. **It refuses only a path it cannot list: it cannot
    tell a directory it can list from the one that holds the uploads.** When `uploads_dir` names a listable directory other than that
@@ -820,10 +820,13 @@ for defense-in-depth without swapping the `aiosqlite` connector.
    after the re-seal passes, which reads the tables it checks once, is atomic against a writer
    running alongside. A seal such a writer commits during the run may be missed, or counted with
    the refused records, rather than stopping the run, or it may stop the run after the re-seal
-   passes have committed under the active key, which you must then keep. So stop the engine
+   passes have committed under the active key, which you must then keep. Those tables are read
+   again after the cell passes and right before the audit roll: more seals under another key there
+   than the re-seal passes refused stops the run before the roll, exit 1, with nothing stamped.
+   That compares counts and covers those four tables only, never a message cell or an uploaded
+   file, so it is no check that nothing else wrote. So stop the engine
    before rotating, and before dropping the prior key.
-   Supply that key and re-run, or remove a record no key you hold opens. A seal that fails under a
-   key the run holds, or is malformed, does not stop it; the run notes it. When a start finds that the key in
+   Supply that key and re-run, or remove a record no key you hold opens. When a start finds that the key in
    use differs from its stamp, or has none, and the record names that key or cannot be read, `serve`
    logs a WARNING and reads the key's age from the prior date, or from the date the record opened
    where there is none. On a key that matches its stamp it says nothing about the record. Under

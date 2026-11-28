@@ -228,6 +228,7 @@ from messagefoundry.store.row_seal import (
     cipher_call,
     classify_unrotated,
     require_seal_for_write,
+    reseal_pass_refusals,
     revoke_seal_refusals,
     row_sealer_for_cipher,
     seal_bytes,
@@ -5768,10 +5769,8 @@ def unheld_seal_refusal(outcome: ResealOutcome, *, before_writes: bool) -> Ciphe
 
 def unrotated_seal_queries(placeholder: str, *, collate: str = "") -> tuple[tuple[str, str], ...]:
     """``(table, SELECT)`` for each of :data:`RESEALED_SEAL_COLUMNS`: its seals that are not blank
-    and do not name the active key, whose ``LIKE`` pattern the one ``placeholder`` takes. Each
-    backend runs these after its re-seal passes and hands the rows to ``classify_unrotated``.
-    ``collate`` is SQL Server's binary collation. The filter only saves work, and does not
-    mirror each pass's own: ``classify_unrotated`` decides what counts."""
+    and do not name the active key, whose ``LIKE`` pattern the one ``placeholder`` takes.
+    ``collate`` is SQL Server's binary collation."""
     return tuple(
         (
             table,
@@ -12593,6 +12592,8 @@ class MessageStore:
     backend = StoreBackend.SQLITE
     # Vault BACKLOG #5635: reencrypt_to_active's side result; frozen, so the shared default is safe.
     _reseal_outcome: ResealOutcome = ResealOutcome()
+    # What each re-seal pass of the last reencrypt_to_active refused (vault BACKLOG #5635).
+    _refused_by_pass: Mapping[str, int] | None = None
 
     def __init__(
         self,
@@ -13762,6 +13763,7 @@ class MessageStore:
         number of values rewritten."""
         cipher = self._cipher
         self._reseal_outcome = ResealOutcome()  # this run's alone (vault BACKLOG #5635)
+        self._refused_by_pass = None
         if not isinstance(cipher, AesGcmCipher):
             # BACKLOG #1165 (ASVS 11.2.2). Two very different cases used to share this return,
             # and the comment named only the harmless one. IdentityCipher means NO key is
@@ -13799,10 +13801,16 @@ class MessageStore:
         if preflight.unheld:
             self._reseal_outcome = preflight
             raise unheld_seal_refusal(preflight, before_writes=True)
-        report_user_reseal(*await self.reseal_user_records())
-        report_role_reseal(*await self.reseal_role_records())
-        report_approval_reseal(*await self.reseal_approval_records())
-        # Vault BACKLOG #5635: what the passes left under another key, for the command to read.
+        users = await self.reseal_user_records()
+        report_user_reseal(*users)
+        roles = await self.reseal_role_records()
+        report_role_reseal(*roles)
+        approvals = await self.reseal_approval_records()
+        report_approval_reseal(*approvals)
+        self._refused_by_pass = reseal_pass_refusals(users=users, roles=roles, approvals=approvals)
+        # Vault BACKLOG #5635: what the passes left under another key, for the command to read,
+        # with what each pass refused, so a seal written during the run is told apart. Read again
+        # at the end, below, for a seal written during the cell passes.
         self._reseal_outcome = classify_unrotated(self._row_sealer, await self._unrotated_seals())
         if self._reseal_outcome.unheld:  # only a writer running alongside can make one now
             raise unheld_seal_refusal(self._reseal_outcome, before_writes=False)
@@ -13893,6 +13901,7 @@ class MessageStore:
             log.info("re-encrypted %d value(s) under the active key (rotation)", total)
         if ended:
             log.info("ended %d session(s): a store key rotation signs every operator out", ended)
+        await self.recheck_reseal_outcome()
         return total
 
     def _rotation_scan(self, column: str) -> str:
@@ -21251,6 +21260,29 @@ class MessageStore:
         """What the last :meth:`reencrypt_to_active` left sealed under a key other than the active
         one (vault BACKLOG #5635); empty before one has run."""
         return self._reseal_outcome
+
+    async def recheck_reseal_outcome(self) -> ResealOutcome:
+        """Read the re-sealed tables again against what the last :meth:`reencrypt_to_active`'s
+        re-seal passes refused, record it as :meth:`reseal_outcome` and return it (vault BACKLOG
+        #5635). ``reencrypt_to_active`` runs it last, and ``rotate-key`` again right before its
+        audit roll."""
+        if self._refused_by_pass is not None:
+            self._reseal_outcome = classify_unrotated(
+                self._row_sealer,
+                await self._unrotated_seals(),
+                pass_refused=self._refused_by_pass,
+            )
+        return self._reseal_outcome
+
+    async def stray_directory_map_seals(self) -> list[tuple[object, str]]:
+        """``(name, seal)`` for each ``authority_set_seal`` row with a seal under a name outside
+        :data:`AD_MAPS`, which no re-seal pass reaches (vault BACKLOG #5635). Unchecked and
+        unfiltered by key."""
+        async with self._read() as db:
+            cur = await db.execute("SELECT name, seal FROM authority_set_seal WHERE seal <> ''")
+            rows = await cur.fetchall()
+        # The name as stored: NULL, or a non-text value, can be one (vault BACKLOG #5635).
+        return [(r[0], str(r[1])) for r in rows if r[0] not in AD_MAPS]
 
     async def _unrotated_seals(self) -> list[tuple[str, object]]:
         """``(table, seal)`` for every seal :func:`unrotated_seal_queries` selects, read after the

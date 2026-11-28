@@ -563,9 +563,6 @@ SITES: dict[str, Site] = {
     "messagefoundry/config/code_sets.py::_policy_sidecar_path": Site(
         1, OPERATOR, "A fixed suffix on a code-set file found in the config directory."
     ),
-    "messagefoundry/config/code_sets.py::is_policy_sidecar": Site(
-        2, REVIEWED, "A listed file's own stem, tested for a companion's existence."
-    ),
     "messagefoundry/config/codeset_edit.py::_codesets_dir": Site(1, OPERATOR, _CODESETS),
     "messagefoundry/config/codeset_edit.py::_existing_path_or_none": Site(
         1,

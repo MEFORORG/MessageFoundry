@@ -217,6 +217,7 @@ from messagefoundry.store.row_seal import (
     cipher_bulk_call,
     cipher_call,
     classify_unrotated,
+    reseal_pass_refusals,
     row_sealer_for_cipher,
     seal_chunks,
 )
@@ -1014,6 +1015,14 @@ _MSSQL_AD_MAP_SQL: Final[Mapping[str, AdMapSql]] = MappingProxyType(
             insert="INSERT INTO ad_group_scope_map (ad_group, channel) VALUES (?,?)",
         ),
     }
+)
+#: The ``authority_set_seal`` rows no map read above reaches (vault BACKLOG #5635): the name is
+#: compared as those reads' ``WHERE name=?`` compares it, under the column's collation, so a case
+#: or trailing-space variant of a map's name, which they read as that map, is not stray. One
+#: placeholder per :data:`AD_MAPS` name, bound in its order.
+_MSSQL_STRAY_MAP_SEALS_SQL: Final = (
+    "SELECT name, seal FROM authority_set_seal WHERE seal <> ''"
+    " AND name NOT IN (" + ", ".join("?" for _ in AD_MAPS) + ")"
 )
 #: The passkey deletes, each counted from ``OUTPUT`` for the same reason.
 _MSSQL_WEBAUTHN_DELETE_ONE: Final = (
@@ -3743,6 +3752,8 @@ class SqlServerStore(ServerCipherWalk):
     backend = StoreBackend.SQLSERVER
     # Vault BACKLOG #5635: reencrypt_to_active's side result; frozen, so the shared default is safe.
     _reseal_outcome: ResealOutcome = ResealOutcome()
+    # What each re-seal pass of the last reencrypt_to_active refused (vault BACKLOG #5635).
+    _refused_by_pass: Mapping[str, int] | None = None
     # H1 fence state (ADR 0157). Class defaults so a store built via object.__new__ (several offline
     # suites) reads as unfenced, and its SQL stays character-identical, instead of raising.
     _leader_epoch: int | None = None
@@ -10841,6 +10852,7 @@ class SqlServerStore(ServerCipherWalk):
         UPDATE (all-or-nothing; PHI never dropped). Skips rows already under the active key and
         blank/purged values."""
         self._reseal_outcome = ResealOutcome()  # this run's alone (vault BACKLOG #5635)
+        self._refused_by_pass = None
         cipher = self._cipher
         if not isinstance(cipher, AesGcmCipher):
             # BACKLOG #1165 (ASVS 11.2.2). Two very different cases used to share this return,
@@ -10875,10 +10887,15 @@ class SqlServerStore(ServerCipherWalk):
         if preflight.unheld:
             self._reseal_outcome = preflight
             raise unheld_seal_refusal(preflight, before_writes=True)
-        report_user_reseal(*await self.reseal_user_records())
-        report_role_reseal(*await self.reseal_role_records())
-        report_approval_reseal(*await self.reseal_approval_records())
-        # Vault BACKLOG #5635: what the passes left under another key; store.py's twin says why.
+        users = await self.reseal_user_records()
+        report_user_reseal(*users)
+        roles = await self.reseal_role_records()
+        report_role_reseal(*roles)
+        approvals = await self.reseal_approval_records()
+        report_approval_reseal(*approvals)
+        self._refused_by_pass = reseal_pass_refusals(users=users, roles=roles, approvals=approvals)
+        # Vault BACKLOG #5635: what the passes left under another key, read again at the end;
+        # store.py's twin says why.
         self._reseal_outcome = classify_unrotated(self._row_sealer, await self._unrotated_seals())
         if self._reseal_outcome.unheld:  # only a writer running alongside can make one now
             raise unheld_seal_refusal(self._reseal_outcome, before_writes=False)
@@ -11117,6 +11134,7 @@ class SqlServerStore(ServerCipherWalk):
         ended = len(await self._execute_output("DELETE FROM sessions OUTPUT deleted.token_hash"))
         if ended:
             log.info("ended %d session(s): a store key rotation signs every operator out", ended)
+        await self.recheck_reseal_outcome()
         return total
 
     def _rotation_scan(self, column: str) -> str:
@@ -16364,9 +16382,27 @@ class SqlServerStore(ServerCipherWalk):
         2)."""
         await _hold_account_row(cur, user_id, "UPDLOCK, ROWLOCK")
 
+    async def recheck_reseal_outcome(self) -> ResealOutcome:
+        """store.py's ``MessageStore.recheck_reseal_outcome`` states the contract (vault
+        BACKLOG #5635)."""
+        if self._refused_by_pass is not None:
+            self._reseal_outcome = classify_unrotated(
+                self._row_sealer,
+                await self._unrotated_seals(),
+                pass_refused=self._refused_by_pass,
+            )
+        return self._reseal_outcome
+
     def reseal_outcome(self) -> ResealOutcome:
         """store.py's ``MessageStore.reseal_outcome`` states the contract (vault BACKLOG #5635)."""
         return self._reseal_outcome
+
+    async def stray_directory_map_seals(self) -> list[tuple[object, str]]:
+        """store.py's ``MessageStore.stray_directory_map_seals`` states the contract (vault
+        BACKLOG #5635). The names are compared in SQL under the column's own collation, as the
+        role pass's ``WHERE name=?`` reads a map, so a row that pass reaches is never stray."""
+        rows = await self._fetchall(_MSSQL_STRAY_MAP_SEALS_SQL, tuple(AD_MAPS))
+        return [(r["name"], str(r["seal"])) for r in rows]
 
     async def _unrotated_seals(self) -> list[tuple[str, object]]:
         """store.py's ``MessageStore._unrotated_seals`` states the contract (vault BACKLOG #5635)."""
@@ -17826,8 +17862,11 @@ class SqlServerStore(ServerCipherWalk):
         sealer = self._row_sealer
         if sealer is None:
             return 0, 0
+        # The binary collation the read after the passes uses, so a seal that read selects is one
+        # this pass selected and either re-sealed or counted (vault BACKLOG #5635).
         rows = await self._fetchall(
-            "SELECT id FROM roles WHERE seal <> '' AND seal NOT LIKE ? ORDER BY id",
+            "SELECT id FROM roles WHERE seal <> ''"
+            " AND seal COLLATE Latin1_General_100_BIN2 NOT LIKE ? ORDER BY id",
             (f"{SEAL_PREFIX}{sealer.key_id}:%",),
         )
         resealed = refused = 0

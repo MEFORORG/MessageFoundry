@@ -53,9 +53,10 @@ import logging
 import math
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Hashable, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Hashable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Any, Final, Protocol
 
 from messagefoundry.controlchars import scrub_control_chars
@@ -416,8 +417,8 @@ class RowSealer:
         ``rotate-key`` asks this of each row its re-seal passes left as they were: such a row may
         be genuine and sealed under a retired key the run was not given, so the run stops short
         until a run that holds that key re-seals it. A row whose seal names a key this sealer
-        holds, or that is malformed, answers ``False`` and does not hold the rotation open;
-        :class:`ResealOutcome` says what such a row may be. A key id that is not one
+        holds, or that is malformed, answers ``False``; :class:`ResealOutcome` says what such a
+        row may be. A key id that is not one
         :func:`row_seal_key_id` could return is malformed."""
         parsed = self._parse(stored)
         if parsed is None or parsed[0] == self.key_id or parsed[0] in self._retired:
@@ -1275,25 +1276,66 @@ class ResealOutcome:
     malformed. The read-back does not verify them, so ``refused`` holds at least a seal that fails
     under a key the run holds, which no key re-seals, and a sound seal a writer running alongside
     made under a retired key the run holds after its pass (vault BACKLOG #5635 items 14 and
-    15). They never hold a rotation open: failing on a seal no
-    key re-seals would fail every later run too."""
+    15). Those the passes refused never hold a rotation open: failing on a seal no key re-seals
+    would fail every later run too. ``appeared`` counts, at a read after the re-seal passes, the
+    ``refused`` ones beyond what the passes themselves refused, pass by pass, plus any ``unheld``
+    one: such a seal may be sound and still under a prior key, so the command stops before its
+    audit roll (vault BACKLOG #5635). It is no check
+    that nothing else wrote to the store: it covers these four seal tables only, never a message
+    cell or an uploaded file, it compares counts rather than rows, and it misses at least a write
+    made after its last read and the cases ``classify_unrotated`` names."""
 
     unheld: int = 0
     refused: int = 0
+    appeared: int = 0
     unheld_tables: tuple[str, ...] = ()
     unheld_key_ids: tuple[str, ...] = ()
 
 
+#: The re-seal pass whose refusals each table of the read-back is held to: the role pass also
+#: re-seals both directory maps.
+_RESEAL_PASS_OF: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "users": "users",
+        "roles": "roles",
+        "authority_set_seal": "roles",
+        "pending_approvals": "pending_approvals",
+    }
+)
+
+
+def reseal_pass_refusals(
+    *, users: tuple[int, int], roles: tuple[int, int], approvals: tuple[int, int]
+) -> Mapping[str, int]:
+    """What each re-seal pass refused, from its ``(re-sealed, refused)``, for
+    :func:`classify_unrotated` (vault BACKLOG #5635)."""
+    return MappingProxyType(
+        {"users": users[1], "roles": roles[1], "pending_approvals": approvals[1]}
+    )
+
+
 def classify_unrotated(
-    sealer: AnyRowSealer | None, seals: Iterable[tuple[str, object]]
+    sealer: AnyRowSealer | None,
+    seals: Iterable[tuple[str, object]],
+    *,
+    pass_refused: Mapping[str, int] | None = None,
 ) -> ResealOutcome:
     """The :class:`ResealOutcome` for ``seals``, each ``(table, stored seal)`` a re-seal pass's
     table held after it ran. A blank seal or one under the active key is not counted. Under a
     Transit sealer, or no sealer, nothing is: ``rotate-key`` refuses vault_transit before it opens
-    the store."""
+    the store.
+
+    ``pass_refused`` is :func:`reseal_pass_refusals`. Given it, every ``unheld`` seal, and the
+    refused seals of a pass's tables beyond that pass's own count, are counted ``appeared``. A
+    pass checks every non-active seal it selects, re-seals each that holds and counts each that
+    fails. The count can miss a write: at
+    least a refused row that is then removed or repaired, and one a pass refused that the read
+    does not select, such as a closed request or a user seal under the active key, cancel one
+    out each."""
     if not isinstance(sealer, RowSealer):
         return ResealOutcome()
     unheld = refused = 0
+    per_pass: dict[str, int] = {}
     tables: set[str] = set()
     key_ids: set[str] = set()
     for table, stored in seals:
@@ -1305,9 +1347,17 @@ def classify_unrotated(
             key_ids.add(str(stored)[len(SEAL_PREFIX) :].partition(":")[0])
         else:
             refused += 1
+            group = _RESEAL_PASS_OF[table]
+            per_pass[group] = per_pass.get(group, 0) + 1
+    appeared = (
+        unheld + sum(max(0, n - pass_refused[group]) for group, n in per_pass.items())
+        if pass_refused is not None
+        else 0
+    )
     return ResealOutcome(
         unheld=unheld,
         refused=refused,
+        appeared=appeared,
         unheld_tables=tuple(sorted(tables)),
         unheld_key_ids=tuple(sorted(key_ids)),
     )

@@ -1417,6 +1417,23 @@ def test_a_legacy_isa11_u_on_00501_is_not_split_in_component_paths() -> None:
     assert msg["ZZ1-01"] == "ABF:U071"
 
 
+def test_a_legacy_isa11_u_on_00501_still_refuses_a_written_u() -> None:
+    # BACKLOG #5922 step 2, kept on purpose: the read treats ISA-11 "U" as data, but a partner that
+    # honours 00501 reads it as the repetition separator, so a written "U" could add a repetition
+    # there. The asymmetry is the injection-safe direction; the value is never echoed.
+    msg = X12Message.parse(_repeating(rep="U", between="^"))
+    before = msg.encode()
+    for path in ("ZZ1-01", "ZZ1-01.1"):
+        with pytest.raises(ValueError, match="delimiter") as caught:
+            msg[path] = "UHC"
+        assert "UHC" not in str(caught.value)
+    assert msg.encode() == before
+    msg["ZZ1-01.1"] = "AHC"  # controls: the same writes without the "U" go through
+    assert msg["ZZ1-01.1"] == "AHC"
+    msg["ZZ1-01"] = "AHC"
+    assert msg["ZZ1-01"] == "AHC"
+
+
 @pytest.mark.parametrize("delims", _REPEATING_DELIMS)
 def test_a_repetition_after_the_first_is_reached_by_get_and_set(delims: dict[str, str]) -> None:
     # Only the first repetition was reachable: a component path read it and nothing named another.

@@ -51,6 +51,7 @@ from messagefoundry.parsing.x12._deps import (
     load_x12_code_resolver,
     load_x12_map_segment_ids,
     load_x12_validator,
+    require_x12_error_name,
 )
 from messagefoundry.parsing.x12.errors import X12ValidationError
 from messagefoundry.redaction import json_loads_or_refusal
@@ -70,13 +71,15 @@ class X12SegmentError:
     walk was at, which for a segment that matched no node is the last node it did match;
     ``element_name`` is the *schema* data-element label (e.g. ``"Transaction Set Creation Date"``).
 
-    ``segment_id`` comes from the input, so it is kept only when it has an X12 segment id's shape (a
-    capital, then one or two capitals or digits) and a map in pyx12's bundled index defines it, and
-    is ``None`` otherwise (BACKLOG #5370). The set is the union of those maps, so a sender value equal
-    to any id in it, for example ``LIN`` or ``PAT``, standing where the id goes is still kept, in
-    ``segment_id`` and in ``message``, even in a transaction whose own map does not define that id.
-    A terminator inside a name can put the name's tail there: ``O~LE`` keeps ``LE``, with ``loop``
-    naming the segment the name was in."""
+    ``segment_id`` comes from the input, so it is kept only when pyx12 found the segment in the map
+    (it did not report it ``SEG_1_segment_not_found``), the id has an X12 segment id's shape (a
+    capital, then one or two capitals or digits), and a map in pyx12's bundled index defines it; it
+    is ``None`` otherwise (BACKLOG #5370). So ``LIN`` standing where an id goes in a 270, which no
+    node the walk can reach accepts, is dropped, and ``line`` still locates it. Sender text the walk
+    accepts as a segment is still kept: a name's tail after a stray terminator that equals any id
+    the walk can reach from there, later in the loop, in an enclosing loop or opening a later one
+    (in a 270, ``DMG``, ``DTP`` or ``EQ``, as in ``O~DMG*A*B``), is kept in ``segment_id`` and in
+    ``message``, with ``loop`` naming the node it matched."""
 
     code: str
     message: str
@@ -203,19 +206,32 @@ def _last_group_version(report: dict[str, Any]) -> str:
     return vriic
 
 
+#: The error pyx12's map walker puts on a segment it found no node for, on a node built from that
+#: segment. Only this exact name: pyx12's other ``SEG_1_`` names come from its parser and can land
+#: on a segment the walk did match, at least ``SEG_1_leading_space`` on its own segment and
+#: ``SEG_1_invalid_seg_id`` on the next one. :func:`validate` refuses a pyx12 that lacks the name.
+_SEGMENT_NOT_FOUND = "SEG_1_segment_not_found"
+
+
+def _found_no_node(seg: dict[str, Any]) -> bool:
+    """Whether pyx12's walker found no map node for this segment."""
+    return any(err.get("err_cde") == _SEGMENT_NOT_FOUND for err in seg.get("errors", []))
+
+
 def _structural_segment_id(seg: dict[str, Any]) -> str | None:
-    """pyx12's ``seg_id`` when it has an X12 segment id's shape and a map in pyx12's bundled index
-    defines it, otherwise ``None``.
+    """pyx12's ``seg_id`` under the three conditions :class:`X12SegmentError` states, else ``None``.
 
     pyx12 takes everything before the first element separator as the id, so a wrongly delimited
     segment (``NM1|IL|1|DOE|ROBERT``) puts the sender's whole segment there, and a terminator inside
-    a name (``NM1*IL*1*O~LEE*A*B~``) puts the name's tail there, in an id's shape. The error code
-    cannot tell those apart: pyx12 emits code 1 for sender text and for a real id in the wrong place.
-    The map check drops ``LEE``; :class:`X12SegmentError` states what it cannot drop.
-    The shape is checked first, so text without it never makes this read the maps."""
+    a name (``NM1*IL*1*O~LEE*A*B~``) puts the name's tail there, in an id's shape. Unless the map
+    accepts that tail at that point, the walk finds no node for it and reports it not found, as it
+    does a real id in the wrong place, which nothing here can tell apart from it; so such a segment
+    keeps no id. The shape and map checks stay as a second layer; the shape is checked first, so
+    text without it never makes this read the maps."""
     seg_id = seg.get("seg_id")
     if (
         isinstance(seg_id, str)
+        and not _found_no_node(seg)
         and _SEGMENT_ID.fullmatch(seg_id)
         and seg_id in load_x12_map_segment_ids()
     ):
@@ -387,6 +403,7 @@ def validate(raw: str | bytes) -> X12ValidationResult:
 
     x12n_document, make_params = load_x12_validator()
     resolve = load_x12_code_resolver()  # before the walk, so a pyx12 older than 4.0.1 fails first
+    require_x12_error_name(_SEGMENT_NOT_FOUND)  # a rename would turn the segment id guard off
     fd_ack = _AckBuffer()
     fd_json = io.StringIO()
 

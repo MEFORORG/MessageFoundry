@@ -14,6 +14,7 @@ Adding a new transport still touches this file, for at least its :class:`Connect
 
 from __future__ import annotations
 
+import errno
 from collections.abc import Mapping
 from datetime import datetime, time
 from enum import Enum
@@ -26,6 +27,7 @@ from pydantic import (
     Field,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -566,7 +568,10 @@ class BuildupThreshold(NumbersRefuseBool):
     A set dimension must be greater than zero (BACKLOG #5778): a depth below one, or an age of zero
     or below, is crossed by every lane that holds a message, so it pages on each one; NaN is never
     crossed, so it would turn the alert off unseen. A boolean is refused rather than read as 1. An
-    infinite age loads as ``None``, the dimension off (:func:`infinite_age_is_off`)."""
+    infinite age loads as ``None``, the dimension off (:func:`infinite_age_is_off`). Assignment is
+    validated too, so a code-first ``threshold.max_depth = 0`` is refused as construction is."""
+
+    model_config = ConfigDict(validate_assignment=True)
 
     max_depth: int | None = Field(default=None, ge=1)
     max_oldest_seconds: float | None = Field(default=300.0, gt=0)
@@ -590,7 +595,10 @@ class StallThreshold(NumbersRefuseBool):
     ``stall=`` override > the ``[delivery]`` global default > built-in (off).
 
     A set threshold must be greater than zero, and not a boolean, for the reasons
-    :class:`BuildupThreshold` gives (BACKLOG #5778). An infinite age loads as ``None``, off."""
+    :class:`BuildupThreshold` gives (BACKLOG #5778). An infinite age loads as ``None``, off. Assignment
+    is validated, as on :class:`BuildupThreshold`."""
+
+    model_config = ConfigDict(validate_assignment=True)
 
     max_oldest_seconds: float | None = Field(default=None, gt=0)
 
@@ -629,12 +637,24 @@ class SaturationThreshold(NumbersRefuseBool):
 
     ``min_growth`` is the rise, in messages, the alert needs before it fires (BACKLOG #5768,
     :data:`SATURATION_MIN_GROWTH_DEFAULT`). A boolean on either field is refused rather than read as
-    1 or 0, by the guard the settings sections share (BACKLOG #5509)."""
+    1 or 0, by the guard the settings sections share (BACKLOG #5509). Assignment is validated, as on
+    :class:`BuildupThreshold` (BACKLOG #5778)."""
+
+    model_config = ConfigDict(validate_assignment=True)
 
     sustain_samples: int | None = Field(default=None, ge=2)
     min_growth: int = Field(
         default=SATURATION_MIN_GROWTH_DEFAULT, ge=1, le=SATURATION_MIN_GROWTH_MAX
     )
+
+
+_ZONE_NAME_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/_+-")
+
+
+def _malformed_zone_name(name: str) -> bool:
+    """Whether ``name`` cannot be an IANA zone key on its face: a ``/`` component longer than 255
+    characters, or a character outside ``[A-Za-z0-9/_+-]``."""
+    return any(len(part) > 255 for part in name.split("/")) or not set(name) <= _ZONE_NAME_CHARS
 
 
 class ActiveWindow(NumbersRefuseBool):
@@ -651,9 +671,11 @@ class ActiveWindow(NumbersRefuseBool):
 
     Whether being *inside* a window means the connection is **up** (an availability window) or **down**
     (a maintenance window) is decided by :attr:`Schedule.invert`, not here — a window only answers
-    :meth:`contains`."""
+    :meth:`contains`.
 
-    model_config = ConfigDict(extra="forbid")
+    Assignment is validated, field and span checks included (BACKLOG #5778)."""
+
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     #: Weekdays the window's START falls on — ``datetime.weekday()`` ordinals (0=Mon … 6=Sun).
     days: frozenset[int] = Field(min_length=1)
@@ -664,11 +686,10 @@ class ActiveWindow(NumbersRefuseBool):
     @field_validator("days")
     @classmethod
     def _check_days(cls, days: frozenset[int]) -> frozenset[int]:
-        bad = sorted(d for d in days if d < 0 or d > 6)
-        if bad:
+        # Names the rule, never the value: connections_file._policy says why (BACKLOG #5778).
+        if any(d < 0 or d > 6 for d in days):
             raise ValueError(
-                f"active-window days must be datetime.weekday() ordinals 0..6 (0=Mon, 6=Sun); "
-                f"got out-of-range {bad}"
+                "active-window days must be datetime.weekday() ordinals 0..6 (0=Mon, 6=Sun)"
             )
         return days
 
@@ -677,10 +698,27 @@ class ActiveWindow(NumbersRefuseBool):
     def _check_timezone(cls, tz: str) -> str:
         # Resolve the IANA name at load so a typo fails loud in dry-run / `messagefoundry check`,
         # not silently at the first schedule tick. ZoneInfo is stdlib (no new dependency).
+        # Names the rule, never the value (connections_file._policy, BACKLOG #5778), and is raised
+        # after the handler, so ZoneInfo's own text, which repeats the name, is not chained.
+        known = True
+        unreadable: str | None = None
         try:
             ZoneInfo(tz)
-        except (ZoneInfoNotFoundError, ValueError) as exc:
-            raise ValueError(f"unknown IANA timezone {tz!r}: {exc}") from exc
+        except (ZoneInfoNotFoundError, ValueError):
+            known = False
+        except OSError as exc:
+            # ENAMETOOLONG or EINVAL on a malformed name is the name's fault. The Windows UCRT also
+            # maps every Win32 error missing from its table to EINVAL, so on a well-formed name, and
+            # on any other errno, it is the database failing to read. strerror only: the filename
+            # repeats the name.
+            if exc.errno in (errno.ENAMETOOLONG, errno.EINVAL) and _malformed_zone_name(tz):
+                known = False
+            else:
+                unreadable = exc.strerror or type(exc).__name__
+        if unreadable is not None:
+            raise ValueError(f"active-window timezone database could not be read: {unreadable}")
+        if not known:
+            raise ValueError("active-window timezone is not a known IANA zone name, such as UTC")
         return tz
 
     @field_validator("start", "end")
@@ -697,14 +735,21 @@ class ActiveWindow(NumbersRefuseBool):
             )
         return value
 
-    @model_validator(mode="after")
-    def _check_span(self) -> ActiveWindow:
-        if self.start == self.end:
+    @field_validator("start", "end")
+    @classmethod
+    def _check_span(cls, value: time, info: ValidationInfo) -> time:
+        # A field validator, not an ``after`` model validator: pydantic stores an assigned value
+        # before an ``after`` model validator runs, so a refused ``window.end = window.start``
+        # would leave that span in place. Here the other end is read from ``info.data``, which at
+        # construction holds ``start`` by the time ``end`` is checked, and on assignment holds
+        # both.
+        other = info.data.get("end" if info.field_name == "start" else "start")
+        if other is not None and value == other:
             raise ValueError(
                 "active-window start and end must differ (start == end is ambiguous — use "
                 "00:00..00:00 is not allowed; express a full day as a distinct start/end)"
             )
-        return self
+        return value
 
     def contains(self, now_utc: datetime) -> bool:
         """Whether ``now_utc`` (a timezone-aware UTC instant) lies within this window, evaluated in the
@@ -735,9 +780,11 @@ class Schedule(BaseModel):
     ``invert`` picks the polarity of the ``windows``: with ``invert=False`` (default) they are
     **availability** windows — the connection is UP *inside* any window and parked outside. With
     ``invert=True`` they are **maintenance** windows — the connection is parked *inside* any window and
-    UP outside (the way to say "down every night 02:00–03:00 for the partner's maintenance")."""
+    UP outside (the way to say "down every night 02:00–03:00 for the partner's maintenance").
+    Assignment is validated (BACKLOG #5778); a ``windows`` list changed in place, such as by
+    ``windows.clear()``, is not."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     windows: list[ActiveWindow] = Field(min_length=1)
     invert: bool = False
@@ -767,9 +814,10 @@ class BatchConfig(NumbersRefuseBool):
     Constraints (enforced at wiring time, not here): **MLLP (HL7v2) outbounds only** — there is no
     BHS/BTS analogue for other transports — and **not** on a response-capturing / re-ingressing outbound
     (ADR 0013), since one batch-level ACK cannot fan out to N per-row captured replies. ``max_wait_ms``
-    trades tail latency for envelope size."""
+    trades tail latency for envelope size. Assignment is validated, so a code-first
+    ``batch.max_count = 10**9`` cannot step around the bounds below (BACKLOG #5778)."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     # ge=2: framing a single message is not a batch. le=1000: an upper bound so the coalescing loop
     # (which holds the lane's processing slot for up to max_count sequential claims) can never pin a

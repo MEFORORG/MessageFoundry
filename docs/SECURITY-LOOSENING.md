@@ -1548,9 +1548,7 @@ count is above `0` (vault BACKLOG #2613).
   every `.mfbak.plain` file as PHI.
 - **Where it is reported:** `security_loosenings()` names it as `backup.allow_unencrypted`
   whenever the flag is `true`, with or without a store key. So the serve-time loosening warning,
-  `messagefoundry security show` and `GET /security/posture` name it. With a store key the flag
-  still relaxes one refusal: the restore-verify accepts a plaintext archive it would otherwise
-  refuse as a possible downgrade. The `dr_backup` audit row of each backup also carries
+  `messagefoundry security show` and `GET /security/posture` name it. The `dr_backup` audit row of each cleartext backup also carries
   `encrypted: false`. Nothing refuses the flag, and `messagefoundry check` has no line for it.
 - **Reversible:** yes. Configure a store key, set the flag back to `false` (or delete the line) and
   restart. Archives already written in cleartext stay cleartext; delete them once a sealed one exists.
