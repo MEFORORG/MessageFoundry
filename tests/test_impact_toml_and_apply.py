@@ -991,7 +991,10 @@ def test_an_interrupt_whose_restore_fails_logs_the_files_left(
         impact.write_rename(prepared)
     monkeypatch.undo()
     first = Path(prepared.files[0][0]).name
-    assert f"not restored; these still hold the new name: {first}" in caplog.text
+    assert (
+        f"interrupted, and not every file written could be restored; these still hold the new "
+        f"name: {first}"
+    ) in caplog.text
     assert str(tmp_path) not in caplog.text
 
 

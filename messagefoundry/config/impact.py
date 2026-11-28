@@ -456,10 +456,11 @@ class PreparedRename:
 
 
 class RenameWriteError(WiringError):
-    """A rename write that did not finish. ``unrestored`` names the files that read back as other
-    than the bytes the plan read once the write had restored what it could, or could not be read
-    back; ``failed`` names the file whose write failed, or is ``None`` when the write stopped before
-    writing any file (BACKLOG #5776)."""
+    """A rename write that did not finish. ``unrestored`` names the files this write changed and
+    could not restore, read back as other than the bytes the plan read or not read at all; it is
+    empty when the write restored what it wrote or wrote nothing, which says nothing of a file
+    another editor changed. ``failed`` names the file whose write failed, or is ``None`` when the
+    write stopped before writing any file (BACKLOG #5776)."""
 
     def __init__(self, message: str, unrestored: list[str], failed: str | None = None) -> None:
         super().__init__(message)
@@ -584,16 +585,19 @@ def write_rename(prepared: PreparedRename) -> list[LiteralEdit]:
                 [f for f, _held_new in left],
                 file,
             ) from exc
-        except BaseException:
-            # An interrupt (Ctrl-C, SystemExit) inside a write or between two files must not leave
-            # the rename half applied: the files written go back before it propagates, and any that
-            # could not be is logged, since an interrupt carries no report of its own.
+        except BaseException as cut:
+            # An interrupt (Ctrl-C, SystemExit) or an unexpected error inside a write or between
+            # two files must not leave the rename half applied: the files written go back before it
+            # propagates, and any that could not be is logged, since it carries no such report.
             left = _restore(written)
             if left:
                 _log.error(
-                    "rename of %s %r interrupted, and these were not restored%s",
+                    "rename of %s %r %s, and not every file written could be restored%s",
                     plan.target_kind,
                     plan.old,
+                    f"failed ({type(cut).__name__})"
+                    if isinstance(cut, Exception)
+                    else "interrupted",
                     _unrestored_text(left, names=True),
                 )
             raise
@@ -632,11 +636,7 @@ def renamed_files(prepared: PreparedRename) -> list[str]:
 
 def _still_reads(file: str, raw: bytes) -> bool:
     """Whether ``file`` still holds ``raw``; one that cannot be read does not."""
-    try:
-        return Path(file).read_bytes() == raw
-    except OSError as exc:
-        _log.debug("rename could not re-read %s under the lock: %s", file, type(exc).__name__)
-        return False
+    return _read_or_none(file) == raw
 
 
 @contextlib.contextmanager

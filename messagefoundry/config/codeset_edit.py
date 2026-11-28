@@ -727,12 +727,13 @@ class _RenameUndo:
         old, new = self._old, self._new
         head = (
             f"cannot rename code set {old!r} to {new!r}: {self._failed_write(exc)} "
-            f"({_cause_name(exc)})"
+            # The refusal under the wrapper, so a cause with no OS error is named by its own type.
+            f"({_cause_name(exc.__cause__ or exc)})"
         )
         if not exc.unrestored:
             if exc.failed is not None:
                 # A write failed and every file was restored: named as the other branches name it.
-                return None, f"{head}, so the references already written were restored"
+                return None, f"{head}, and any reference written before it was restored"
             # Nothing was written, so the write's own text is true; its paths go relative. A
             # path the write's text names under the config dir that is no referencing file, such
             # as an edit lock's, goes relative by the config dir's own prefix.
@@ -803,26 +804,14 @@ class _RenameUndo:
         if rewritten_left:
             # A file another editor changed since the plan counts as left too, though nothing in
             # the rename wrote it: the log names the files the rename wrote apart from those, which
-            # may name either table (BACKLOG #5776).
-            written = set(impact.renamed_files(self._prepared))
-            names_new = [f for f in rewritten_left if f in written]
-            changed = [f for f in rewritten_left if f not in written]
-
-            def rel(files: list[str]) -> str:
-                return ", ".join(_config_rel(self._config_dir, f) for f in files) or "none"
-
-            _log.error(
-                "code set rename %s, so the code set stays as %s; rewritten to name %r: %s; "
-                "changed otherwise or unreadable, and may name %r: %s; these still name %r: %s",
-                _stopped(cut),
-                _pair(self._dest, self._had_sidecar),
-                self._new,
-                rel(names_new),
-                self._new,
-                rel(changed),
-                self._old,
-                _reference_split(self._config_dir, self._prepared, rewritten_left)[1],
-            )
+            # may name either table (BACKLOG #5776). A cut during that second read still logs,
+            # with every file left unsplit.
+            try:
+                written = set(impact.renamed_files(self._prepared))
+            except BaseException:
+                self._log_left(cut, rewritten_left, set())
+                raise
+            self._log_left(cut, rewritten_left, written)
             return
         try:
             _move_with_sidecar(
@@ -847,6 +836,27 @@ class _RenameUndo:
                 self._new,
                 _pair(self._src, self._had_sidecar),
             )
+
+    def _log_left(self, cut: BaseException, left: list[str], written: set[str]) -> None:
+        """The ERROR line for a settle that keeps the table under the new name: the files ``left``
+        rewritten that hold the rename's bytes (``written``), the rest of ``left``, and the files
+        that read the old name, each config-relative."""
+
+        def rel(files: list[str]) -> str:
+            return _reference_split(self._config_dir, self._prepared, files)[0] or "none"
+
+        _log.error(
+            "code set rename %s, so the code set stays as %s; rewritten to name %r: %s; changed "
+            "otherwise, unreadable or not read again, and may name either table: %s; these still "
+            "name %r: %s",
+            _stopped(cut),
+            _pair(self._dest, self._had_sidecar),
+            self._new,
+            rel([f for f in left if f in written]),
+            rel([f for f in left if f not in written]),
+            self._old,
+            _reference_split(self._config_dir, self._prepared, left)[1],
+        )
 
     def _failed_write(self, exc: RenameWriteError) -> str:
         """Which reference write failed, config-relative, so the message names no host path
