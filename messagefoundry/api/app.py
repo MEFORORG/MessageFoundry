@@ -1169,6 +1169,7 @@ _ALERT_EVENT_SIDE: Final[Mapping[str, str]] = MappingProxyType(
                 "peer_refused_burst",
                 "remote_debug_refused",
                 "store_restored",
+                "cert_monitor_stalled",
             ),
             "none",
         ),
