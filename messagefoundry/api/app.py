@@ -1972,23 +1972,21 @@ async def _unwind_failed_start(
     engine.start(), so it runs the managed teardown, not this. The drain's own wait ends at
     _INNER_SHARE of its bound, before the teardown would cut it. Once _run_teardown returns or
     raises, and after the lease release below, it logs the ERROR :func:`_log_unwind_undelivered`
-    describes, for the alerts not confirmed delivered. Where it can tell, that ERROR names what
-    ended the close, at least: the drain's own wait, with that wait; the teardown's cut, with the
-    step's bound; or a cancel of the drain, or of the step's task, from elsewhere, which it does
-    not call a cut. A close that ended without any of those names no reason. A failure to read the
-    counts or to log is itself logged, and never replaces an exception the unwind is raising.
-    Logged there rather than in the step, so a loop stall that lets the teardown cut the step
-    before its own wait ends cannot lose it. A step the teardown left running past its cut grace
-    may still change the count after it is read. NotifierAlertSink._handle says what that count
-    holds, the same rule on a cut as on a drain that ends in time.
-    A send slower than the drain's own wait, from a relay that is slow rather than blackholed, is
-    cut the same way, so the alert that explains the refusal can be lost to that cut, under the
-    same counting rule. A blackholed webhook does not hold the alert being sent from a healthy email
-    relay, though an alert queued behind it is still lost to the cut (NotifierAlertSink's
-    docstring). A send still
-    running at the cut is named by transport in NotifierAlertSink._cut_sends's WARNING. The cut
-    does not end every send: NotifierAlertSink._cut_sends and the _BackgroundDispatcher docstring
-    say which run on.
+    describes, for the alerts not confirmed delivered. The reasons that ERROR names for what ended
+    the close include at least the drain's own wait, with that wait; the teardown's cut, with the
+    step's bound; and a cancel of the drain, or of the step's task, from elsewhere, which it does
+    not call a cut. A failure to read the counts or to log is itself logged, and never replaces an
+    exception the unwind is raising. Logged there rather than in the step, so a loop stall that
+    lets the teardown cut the step before its own wait ends cannot lose it. A step the teardown
+    left running past its cut grace may still change the count after it is read.
+    NotifierAlertSink._handle says what that count holds, the same rule on a cut as on a drain that
+    ends in time. A send slower than the drain's own wait, from a relay that is slow rather than
+    blackholed, is cut the same way, so the alert that explains the refusal can be lost to that
+    cut, under the same counting rule. A blackholed webhook does not hold the alert being sent from
+    a healthy email relay, though an alert queued behind it is still lost to the cut
+    (NotifierAlertSink's docstring). A send still running at the cut is named by transport in
+    NotifierAlertSink._cut_sends's WARNING. The cut does not end every send:
+    NotifierAlertSink._cut_sends and the _BackgroundDispatcher docstring say which run on.
 
     On every way out, once the steps have run, an engine built before the failure releases its
     lease on the Transit pools, with no wait for their running calls (BACKLOG #3929); only the
@@ -2005,7 +2003,7 @@ async def _unwind_failed_start(
             close.wait = bound * _INNER_SHARE
             # Read in the step, before its first await, so the count below covers a send the
             # teardown's own cut reached. Guarded, so a sink whose read raises is still drained and
-            # the steps after this one still run; the count then leaves the cut sends out.
+            # the steps after this one still run; the count then names the cut sends as unknown.
             try:
                 close.sends_cut_before = notifier.sends_cut
             except Exception:
@@ -2082,14 +2080,18 @@ def _log_unwind_undelivered(notifier: NotifierAlertSink, close: _UnwindNotifierC
     its rise is read whether or not the step saw its cut: a step the teardown cut and left running
     past its grace has not seen it yet. The teardown's cut is read from where
     :func:`_await_step` records it, so a cancel of the step's task or of the drain from elsewhere
-    is not called a cut. When the step could not read ``sends_cut``, the cut sends are named as an
-    unknown number, never as zero.
+    is not called a cut. When the step could not read ``sends_cut``, a cut by the drain's own wait
+    or by the teardown is logged at any count, and its sends are named as an unknown number, never
+    as zero; no shipped sink's read raises.
     Counts only: an alert's content can carry a partner's text (docs/PHI.md)."""
     before = close.sends_cut_before
     sends_cut = 0 if before is None else notifier.sends_cut - before
-    if not (sends_cut or notifier.undelivered):
-        return
     teardown_cut = close.step is not None and close.step in _cut_at_bound
+    # With the cut sends unknown, a cut may have reached a running send, so it is logged even at a
+    # zero count rather than read as having reached none.
+    unknown_cut = before is None and (teardown_cut or close.own_cut)
+    if not (sends_cut or notifier.undelivered or unknown_cut):
+        return
     cut_sends = "an unknown number of" if before is None else str(sends_cut)
     reason = ""
     if teardown_cut:

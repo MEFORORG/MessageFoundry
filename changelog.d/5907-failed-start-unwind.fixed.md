@@ -5,7 +5,8 @@
   startup unwind's bounds, and a cancel still propagates once those bounded steps have run. The
   unwind's ERROR counting the alerts not confirmed delivered is now logged after the unwind's steps
   return, so a loop stall that lets the teardown cut the notifier's close before its own wait ends
-  no longer loses it. When the notifier's count of cut sends cannot be read, that ERROR names the
-  cut sends as an unknown number rather than as zero. As hardening, a seal page disarm that raised
+  no longer loses it. As hardening, where a notifier's count of cut sends cannot be read, which
+  no shipped notifier's read can fail, that ERROR names a cut's sends as an unknown number rather
+  than as zero, and is logged for the cut even when no alert is counted. Also as hardening, a seal page disarm that raised
   an `Exception` at shutdown would now be logged rather than skip the steps that stop the engine
   and close the store. (`BACKLOG #5907`)

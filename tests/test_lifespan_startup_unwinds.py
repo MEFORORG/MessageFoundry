@@ -1012,6 +1012,34 @@ async def test_a_cut_whose_send_count_could_not_be_read_does_not_name_zero_sends
     assert "cutting an unknown number of running send(s)" in errors[0], errors[0]
 
 
+async def test_a_cut_with_an_unreadable_send_count_is_logged_when_no_alert_is_counted(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """BACKLOG #5907: with ``sends_cut`` unreadable the unwind read the cut sends as zero, so a
+    cut beside a sibling transport that took the alert, which leaves nothing counted, logged no
+    ERROR, though the same cut on a readable sink names the send it cut."""
+    _pin_the_drain_wait(monkeypatch)
+    webhook, email = _BlackholedTransport(), _HealthyEmail()
+    sink = _UnreadableCountSink([webhook, email])
+    drains = _track_drains(sink)
+    sink.connection_stopped("IB_TEST_ADT", detail="probe")
+    store = _ClosingStore()
+    store_any: Any = store
+    caplog.set_level(logging.ERROR)
+    try:
+        await asyncio.wait_for(appmod._unwind_failed_start(store_any, sink), 30.0)
+    finally:
+        await _end_drains(drains)
+    assert webhook.entered.is_set()  # the control: the webhook send hung and was cut
+    assert [e["connection"] for e in email.events] == ["IB_TEST_ADT"]  # the email took it
+    assert sink.undelivered == 0 and store.closed
+    errors = [r.getMessage() for r in caplog.records if "not confirmed delivered" in r.getMessage()]
+    assert errors == [
+        f"startup unwind: the alert notifier did not drain within {_DRAIN_WAIT_SECONDS:.2f}s, "
+        "cutting an unknown number of running send(s); 0 alert(s) not confirmed delivered"
+    ], caplog.text
+
+
 async def test_a_failing_count_log_does_not_replace_a_propagating_cancel(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
