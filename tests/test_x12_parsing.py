@@ -1428,8 +1428,10 @@ def test_a_legacy_isa11_u_on_00501_still_refuses_a_written_u() -> None:
             msg[path] = "UHC"
         assert "UHC" not in str(caught.value)
     assert msg.encode() == before
-    msg["ZZ1-01.1"] = "AHC"  # control: the same write without the "U" goes through
+    msg["ZZ1-01.1"] = "AHC"  # controls: the same writes without the "U" go through
     assert msg["ZZ1-01.1"] == "AHC"
+    msg["ZZ1-01"] = "AHC"
+    assert msg["ZZ1-01"] == "AHC"
 
 
 @pytest.mark.parametrize("delims", _REPEATING_DELIMS)
