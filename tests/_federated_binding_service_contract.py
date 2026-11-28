@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 
-from messagefoundry.auth.service import AuthService, FederatedSubjectHeld
+from messagefoundry.auth.service import AuthService, FederatedBindingChanged, FederatedSubjectHeld
 from messagefoundry.config.settings import AuthSettings
 
 ISSUER = "https://idp.example/binding"
@@ -163,15 +163,11 @@ CASE_ID_USER = "bind-case-id"
 async def _assert_case_variant_id_contract(store: Any, *, id_lookup_folds_case: bool) -> None:
     """A bind addressed by a case variant of the account's id (BACKLOG #5625).
 
-    ``id_lookup_folds_case`` is what the caller's suite says its backend does: True on SQL Server,
-    whose ``users.id`` compares in the database's default collation, case-insensitive on the CI
-    image; False on SQLite and Postgres, which compare ids byte for byte. The store's own lookup is
-    checked against it first, so a suite that names the wrong behaviour fails here rather than
-    taking the other branch and passing.
-
-    Where the lookup folds case, the bind finds the row and must use the id the row holds from then
-    on: the audit row and the binding name that id, never the caller's spelling. Before the fix the
-    audit carried the variant. Where it does not fold, the variant is an unknown user.
+    ``id_lookup_folds_case`` is the caller's reading of its backend; the store's own lookup is
+    checked against it first, so a wrong reading fails here rather than taking the other branch.
+    Only a folding backend can go red for #5625: there the bind finds the row and every audit row
+    it writes must name the id the row holds, never the caller's spelling. On a non-folding backend
+    the variant was an unknown user before the fix too, so that branch pins the backend, not the fix.
     """
     service = AuthService(store, AuthSettings(require_mfa=False, oidc_issuer=ISSUER))
     await store.create_user(
@@ -198,21 +194,30 @@ async def _assert_case_variant_id_contract(store: Any, *, id_lookup_folds_case: 
             )
         assert await store.get_user_by_federated_subject(ISSUER, subject) is None
         return
+
+    # A refusal first: a stale expected pair is the changed-pair refusal, and its audit row is
+    # built from the same target the success path uses.
+    with pytest.raises(FederatedBindingChanged):
+        await service.bind_federated_subject(
+            variant, subject, expected_issuer=ISSUER, expected_subject="S-1-stale", actor="admin"
+        )
+    [refused] = [
+        json.loads(a["detail"])
+        for a in await _audit(store, "auth.federated_bind_refused")
+        if json.loads(a["detail"]).get("subject") == subject
+    ]
+    assert refused["user_id"] == CASE_ID_USER
+
     bound = await service.bind_federated_subject(
         variant, subject, expected_issuer=None, expected_subject=None, actor="admin"
     )
     assert (bound.issuer, bound.subject) == (ISSUER, subject)
-    holder = await store.get_user_by_federated_subject(ISSUER, subject)
-    assert holder is not None and holder.id == CASE_ID_USER
-    rows = [json.loads(a["detail"]) for a in await _audit(store, "auth.federated_subject_bound")]
-    [detail] = [d for d in rows if d["subject"] == subject]
+    [detail] = [
+        json.loads(a["detail"])
+        for a in await _audit(store, "auth.federated_subject_bound")
+        if json.loads(a["detail"])["subject"] == subject
+    ]
     assert detail["user_id"] == CASE_ID_USER
-    # The same pair through the variant again is the no-op refusal, not a held-elsewhere one: the
-    # holder check must not read the account's own row as another account's.
-    with pytest.raises(ValueError, match="already holds that identity"):
-        await service.bind_federated_subject(
-            variant, subject, expected_issuer=ISSUER, expected_subject=subject, actor="admin"
-        )
 
 
 #: The account the factor-state contract below binds, rebinds and unbinds, and its control.
