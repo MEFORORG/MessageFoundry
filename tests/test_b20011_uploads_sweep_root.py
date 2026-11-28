@@ -320,7 +320,9 @@ def test_a_root_a_save_makes_after_a_failed_pin_is_a_quiet_empty_sweep(
     def _stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
         if self == store._root and not made:
             made.append(1)
-            self.mkdir(mode=0o700)  # the racing save's mkdir lands after this stat missed
+            # The racing save's mkdir lands after this stat missed. Through _ensure_root, which
+            # also marks the root seen, so the sweep must read that flag before its pin (#8341).
+            store._ensure_root()
             raise FileNotFoundError(errno.ENOENT, "No such file or directory")
         return real(self, follow_symlinks=follow_symlinks)
 

@@ -1879,8 +1879,8 @@ class UploadStore:
         # interval, so a lasting fault can log on every scheduled pass, and a key pushed out past
         # _REPORTED_MAX logs again sooner.
         self._link_logged = _OncePerInterval()
-        # Whether this store has seen its root as a folder: a pin of it succeeded, or a save made
-        # it. After that a pin that answers absence is a lost root, never one no save has made
+        # Whether this store has seen its root as a folder: a pin of it succeeded, or a save's
+        # _ensure_root made or found it. After that a pin that answers absence is a lost root, never one no save has made
         # (BACKLOG #8341 item 4). Per store instance, so another instance over the same folder,
         # and any instance after a restart, has not seen it.
         self._root_seen = False
@@ -4551,8 +4551,8 @@ class UploadStore:
         is listed once, whole, before anything is removed, and its ``stat``, the pin, is taken
         first. A pin error :func:`~messagefoundry.path_reach.is_absent` reads as absence is an
         empty pass, returning 0 with no log, only while this store has not seen the root as a
-        folder before its pin (no pin of it has succeeded as one and no save through this store
-        instance has made it), and
+        folder before its pin (no pin of it has succeeded as one, and no save through this store
+        instance has made or found it), and
         then in exactly two cases: :func:`_root_never_made` reads
         the root as one no save has made yet, under a folder that answers (BACKLOG #8341 item 4),
         or ``Path.is_dir`` then reads the root as a folder, as when a save makes it between the pin

@@ -85,7 +85,9 @@ def test_an_ancestor_whose_lstat_faults_is_not_a_root_never_made(
 
 
 @pytest.mark.parametrize("seen_by", ["sweep", "save"])
-def test_a_root_this_store_has_seen_is_not_a_root_never_made(tmp_path: Path, seen_by: str) -> None:
+async def test_a_root_this_store_has_seen_is_not_a_root_never_made(
+    tmp_path: Path, seen_by: str
+) -> None:
     # On origin/main a root deleted, or dropped with its share, after the store had seen it read
     # as one no save had made, so every later pass returned 0 with no log.
     store = _store(tmp_path / "uploads")
@@ -93,7 +95,11 @@ def test_a_root_this_store_has_seen_is_not_a_root_never_made(tmp_path: Path, see
         store._root.mkdir()
         assert store._sweep_orphans_sync(now=time.time()) == 0
     else:
-        store._ensure_root()  # what a save runs before it writes
+        await store.save(
+            data=b"synthetic line\n", filename="a.txt", uploader="op", uploader_id="u1"
+        )
+    for leftover in store._root.iterdir():
+        leftover.unlink()
     store._root.rmdir()
     with pytest.raises(FileNotFoundError):
         store._sweep_orphans_sync(now=time.time())
@@ -134,27 +140,3 @@ def test_a_seen_root_a_save_makes_again_is_swept(tmp_path: Path) -> None:
         store._sweep_orphans_sync(now=time.time())
     store._ensure_root()
     assert store._sweep_orphans_sync(now=time.time()) == 0
-
-
-def test_a_save_that_makes_the_root_after_a_failed_pin_is_still_a_quiet_empty_sweep(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    # The control for the race: a save's _ensure_root makes a root never made, and marks it seen,
-    # between the failed pin and the sweep's next read. That root was not seen at the pin, so the
-    # root.is_dir() fallback still makes this an empty pass rather than a false ERROR.
-    store = _store(tmp_path / "uploads")
-    real = Path.stat
-    made: list[int] = []
-
-    def _stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
-        if self == store._root and not made:
-            made.append(1)
-            store._ensure_root()  # the racing save lands after this stat missed
-            raise FileNotFoundError(errno.ENOENT, "No such file or directory")
-        return real(self, follow_symlinks=follow_symlinks)
-
-    monkeypatch.setattr(Path, "stat", _stat)
-    with caplog.at_level(logging.DEBUG, logger="messagefoundry.uploads"):
-        assert store._sweep_orphans_sync(now=time.time()) == 0
-    assert made == [1] and store._root.is_dir()
-    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
