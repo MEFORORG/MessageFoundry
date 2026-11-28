@@ -61,7 +61,7 @@ def test_restore_verify_refuses_a_plaintext_archive_on_a_keyed_box_whatever_the_
     assert "plaintext archive" in reason and "possible downgrade" in reason, out
     # ...and the remedy no longer names a setting that does not lift it.
     assert "allow_unencrypted" not in reason, out
-    assert "No setting lifts this refusal" in reason, out
+    assert "no setting on a keyed box accepts it" in reason, out
 
 
 def test_restore_verify_takes_no_downgrade_escape() -> None:

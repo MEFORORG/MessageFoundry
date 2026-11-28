@@ -1907,9 +1907,8 @@ def _verify_archive_blocking(
             return VerifyResult(
                 "KEY_MISMATCH",
                 reason="archive is plaintext but a store key is configured; refusing to verify a "
-                "plaintext archive (possible downgrade). No setting lifts this refusal. The check "
-                "runs only where the verifying process resolves a store key, so verify from a "
-                "process that resolves it.",
+                "plaintext archive (possible downgrade). Treat it as possibly tampered: no setting "
+                "on a keyed box accepts it.",
             )
         if encrypted:
             with open(archive_path, "rb") as fh:
@@ -4628,7 +4627,7 @@ async def run_restore_verify(
 def _looks_encrypted(archive_path: str) -> bool:
     """Whether the file begins with the ``.mfbak`` magic (an encrypted/codec archive) vs a plaintext tar
     or an unreadable file (both ``False``). It reads the header only and cannot tell who wrote the
-    file, which is why a keyed verify refuses any file without the magic. Cheap header sniff."""
+    file. Cheap header sniff."""
     from messagefoundry.store.backup_codec import MAGIC
 
     try:
@@ -5542,7 +5541,7 @@ async def run_restore(
     there. See :func:`_restore_blocking`.
 
     **There is deliberately no ``allow_unencrypted`` here**, as on :func:`run_restore_verify`
-    (BACKLOG #5818 removed it there for the same reason). It carried such a
+    (BACKLOG #5818 removed it there too). It carried such a
     parameter and nothing ever set it: the CLI documented in a comment that it withheld it on purpose,
     so the refusal's own remedy (*"set [backup].allow_unencrypted"*) named a setting this path does not
     read — a prescription an operator would have followed to no effect. The parameter is gone and the
