@@ -1110,6 +1110,45 @@ def test_a_secured_staging_directory_is_private(tmp_path) -> None:
         work.release()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
+def test_a_staging_root_the_run_creates_has_no_group_or_other_write_bit(tmp_path) -> None:
+    # Vault BACKLOG #5656 step 1 (a): a restore's --to directory is made here, and the engine then
+    # mints its TLS key into it; under a umask of 002 it came out 0775, and the key-file check
+    # refused that key on the next start. RED on origin/main: 0o775.
+    root = tmp_path / "store"
+    old = os.umask(0o002)
+    try:
+        work = dr_backup._open_staging(root, dr_backup._RESTORE_STAGING_PREFIX, secure=True)
+    finally:
+        os.umask(old)
+    try:
+        assert stat.S_IMODE(root.stat().st_mode) == 0o755
+    finally:
+        work.release()
+
+
+@pytest.mark.parametrize(("platform", "mode"), [("linux", 0o755), ("win32", None)])
+def test_the_staging_root_asks_for_no_group_or_other_write_on_posix_only(
+    tmp_path, monkeypatch, platform: str, mode: int | None
+) -> None:
+    """The seam on every platform, as ``api.tls._make_state_dir``'s test pins it: POSIX asks for
+    0755, and Windows passes no mode, so the directory inherits its parent's access list."""
+    import sys
+
+    seen: list[object] = []
+    real_mkdir = Path.mkdir
+
+    def record(self: Path, *args: object, **kwargs: object) -> None:
+        seen.append(kwargs.pop("mode", args[0] if args else None))
+        real_mkdir(self, parents=True, exist_ok=True)
+
+    monkeypatch.setattr(Path, "mkdir", record)
+    monkeypatch.setattr(sys, "platform", platform)
+    dr_backup._make_staging_root(tmp_path / "store")
+    monkeypatch.undo()
+    assert seen == [mode] and (tmp_path / "store").is_dir()
+
+
 def test_a_directory_others_can_open_is_not_private(tmp_path) -> None:
     """The control: the check can say no. A plain `mkdir` inherits its parent's access on Windows,
     and a 0755 directory admits group and other on POSIX."""
