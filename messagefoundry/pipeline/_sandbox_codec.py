@@ -243,6 +243,9 @@ class _Blobs:
     def ref(self, text: object) -> Any:
         if not isinstance(text, str):
             raise SandboxCodecError(f"expected a str slot, got {type(text).__name__}")
+        # An exact copy first, so a str subclass's own __len__ never runs here, whatever the slot
+        # (a SetMeta value, a SetState value or one nested in it; vault BACKLOG #5890).
+        text = str.__str__(text)
         if len(text) < _BLOB_MIN:
             return text
         self.items.append(text)
@@ -877,9 +880,10 @@ def _enc_item(item: object, blobs: _Blobs) -> dict[str, Any]:
     if isinstance(item, Send):
         # On the worker path `_run_one` has already encoded every Send's message, inside its run
         # context and exception arms (BACKLOG #5890), so this `.encode()` call serves only a direct
-        # codec caller. It mirrors dryrun.py's `send.message if isinstance(..., str) else
-        # send.message.encode()`, which is the SOLE parent-side consumer of Send.message. Carrying text (never a live Message) is what makes
-        # the parent's Send() rebuild a provable no-op for ADR 0104's copy-on-Send choke point.
+        # codec caller. It makes the same text test as `wiring.send_text`, with the codec's own error
+        # class, and `blobs.ref` copies a str subclass to exact text. Carrying text (never a live
+        # Message) is what makes the parent's Send() rebuild a provable no-op for ADR 0104's
+        # copy-on-Send choke point.
         try:
             text = item.message if isinstance(item.message, str) else item.message.encode()
         except (AttributeError, TypeError, ValueError) as exc:

@@ -6108,6 +6108,43 @@ def handler_item_fault(item: object) -> str | None:
     )
 
 
+def send_text(message: object) -> str:
+    """The exact ``str`` a :class:`Send` delivers: its ``message`` if that is text, otherwise what the
+    message's ``encode()`` returns, refused with ``TypeError`` unless that is text (vault BACKLOG #5890).
+
+    The one rule for both ``[sandbox]`` modes: the in-process transform
+    (:func:`messagefoundry.pipeline.dryrun.transform_one`) and the sandbox child
+    (``_sandbox_worker._encode_sends``) both apply it to every ``Send`` a Handler returns, in the
+    Handler's order, whatever the target, so the mode never decides whether a Handler whose
+    ``encode()`` raises or returns ``bytes`` fails. The text is copied through ``str.__str__``, so a
+    ``str`` subclass's own methods never run after this, here or downstream."""
+    if type(message) is str:
+        return message
+    text = message if isinstance(message, str) else cast("Any", message).encode()
+    if not isinstance(text, str):
+        hint = " (an XmlMessage's .text() gives its text)" if isinstance(text, bytes) else ""
+        raise TypeError(f"Send message encoded to {type(text).__name__}, expected a str{hint}")
+    return str.__str__(text)
+
+
+def exact_send(item: Send) -> Send:
+    """``item`` carrying :func:`send_text` of its message, and its destination as an exact ``str``
+    where it is text; ``item`` itself where both already are exact ``str``."""
+    if type(item.message) is str and type(item.to) is str:
+        return item
+    to = str.__str__(item.to) if isinstance(item.to, str) else item.to
+    return Send(to, send_text(item.message))
+
+
+def exact_set_meta(item: SetMeta) -> SetMeta:
+    """``item`` with its key and value copied to exact ``str``, so a ``str`` subclass's own methods
+    never run on them later at ``mode=off``, as they never run in the sandbox codec (vault BACKLOG
+    #5890)."""
+    if type(item.key) is str and type(item.value) is str:
+        return item
+    return SetMeta(str.__str__(item.key), str.__str__(item.value))
+
+
 #: An optional **router-stage** applicability predicate a Handler may declare (``@handler(name,
 #: accepts=...)``; ADR 0084). It is evaluated while the Router's selection is still being computed —
 #: *before* any routed row is materialized — so a handler that declines costs **0** transactions
