@@ -18,9 +18,11 @@ Synthetic HL7 and marker strings only."""
 
 from __future__ import annotations
 
+import errno
 import importlib
 import importlib.machinery
 import importlib.util
+import logging
 import marshal
 import ntpath
 import os
@@ -326,9 +328,12 @@ def test_a_snapshot_holds_a_module_by_the_listing_s_case_rule(
     module where ``normcase`` folds case, as on Windows, and where it does not, as on POSIX, the
     listing does not select it, so a frame naming it is refused there (vault BACKLOG #5323 item
     B). It was held on both. Each rule is set by hand, so every platform pins both."""
-    monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
+    # Captured first: on POSIX os.path is posixpath, so after the first patch the name
+    # posixpath.normcase would read back ntpath's.
+    nt_rule, posix_rule = ntpath.normcase, posixpath.normcase
+    monkeypatch.setattr(os.path, "normcase", nt_rule)
     assert ConfigSnapshot(directory=Path("cfg"), files={"X.PY": b""}).modules == ("X.PY",)
-    monkeypatch.setattr(os.path, "normcase", posixpath.normcase)
+    monkeypatch.setattr(os.path, "normcase", posix_rule)
     assert ConfigSnapshot(directory=Path("cfg"), files={"x.py": b""}).modules == ("x.py",)
     for rel in ("X.PY", "x.Py"):
         with pytest.raises(ValueError, match="is not a file a config load reads"):
@@ -349,8 +354,9 @@ def test_a_snapshot_holds_a_module_by_the_listing_s_case_rule(
     ],
 )
 def test_a_snapshot_refuses_a_name_no_windows_listing_returns(rel: str) -> None:
-    """``x.txt:y.py`` names a stream of ``x.txt``, and no NTFS name holds ``?``, ``*``, ``|`` or a
-    control character, so a frame naming one is refused as a backslash or a drive is (vault
+    """``x.txt:y.py`` names a stream of ``x.txt``, and Win32 refuses at least ``?``, ``*``, ``|``
+    and a control character in a name (``snapshot._WINDOWS_REFUSED_CHARS`` says where a listing
+    can still return one), so a frame naming one is refused as a backslash or a drive is (vault
     BACKLOG #5323 item B)."""
     with pytest.raises(ValueError, match="is not a plain relative path"):
         ConfigSnapshot(directory=Path("cfg"), files={rel: b""})
@@ -375,7 +381,7 @@ def _refuse_tilde(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_a_listed_name_the_frame_check_refuses_is_unreadable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A listed name the frame check refuses is a fault in reading a file the load would run, as
     an unreadable file is: a lax read records it, a strict one raises ``OSError``, and a load
@@ -385,14 +391,36 @@ def test_a_listed_name_the_frame_check_refuses_is_unreadable(
     (cfg / "graph.py").write_text(_graph("V1"), encoding="utf-8")
     (cfg / "a~b.py").write_text("X = 1\n", encoding="utf-8")
     _refuse_tilde(monkeypatch)
-    lax = read_config_snapshot(cfg, strict=False)
+    with caplog.at_level(logging.WARNING, logger="messagefoundry.config.snapshot"):
+        lax = read_config_snapshot(cfg, strict=False)
     assert lax.unreadable_loaded == ("a~b.py",)
     assert lax.modules == ("graph.py",)
+    assert any("a~b.py" in r.getMessage() and "rename" in r.getMessage() for r in caplog.records)
     with pytest.raises(OSError) as raised:
         read_config_snapshot(cfg, strict=True)
-    assert not isinstance(raised.value, ConfigDirMissing)
-    with pytest.raises(WiringError, match="could not read a~b.py"):
+    assert raised.value.errno == errno.EINVAL
+    assert "a~b.py" in str(raised.value.filename)
+    with pytest.raises(WiringError, match="could not read a~b.py; rename") as refused:
         load_config(cfg)
+    assert "permissions" not in str(refused.value)
+    assert validate_config(cfg)[0].message.startswith("could not read a~b.py; rename")
+
+
+def test_refusal_text_escapes_a_refused_name_and_names_its_cause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A listed name can hold any character, so the refusal escapes it rather than carrying a
+    line break or a terminal control into a log or a diagnostic, and it names the cause: a name
+    to rename, with the permissions hint only for an entry that is a read fault."""
+    _refuse_tilde(monkeypatch)
+    text = snapshot_module.unreadable_text(["a~\x1b[2J\r\nFAKE.py"])
+    assert "\x1b" not in text and "\r" not in text and "\n" not in text
+    assert "rename" in text and "permissions" not in text
+    mixed = snapshot_module.unreadable_text(["a~b.py", "graph.py"])
+    assert "rename" in mixed and "permissions" in mixed
+    assert snapshot_module.unreadable_text(["graph.py"], permissions_hint=False) == (
+        "could not read graph.py"
+    )
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows refuses a colon in a file name")

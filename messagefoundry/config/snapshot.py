@@ -20,15 +20,19 @@ inventory."""
 from __future__ import annotations
 
 import errno
+import logging
 import os
 import stat
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from types import MappingProxyType
 
 from messagefoundry.config.code_sets import CODESETS_DIR_NAME, is_code_set_name
+from messagefoundry.controlchars import scrub_log_argument
 from messagefoundry.path_reach import UNREACHABLE_WINERRORS, is_absent
+
+_logger = logging.getLogger(__name__)
 
 __all__ = [
     "CONNECTIONS_REL",
@@ -37,7 +41,9 @@ __all__ = [
     "NotInSnapshot",
     "config_py_files",
     "is_missing_directory",
+    "is_refused_name",
     "is_regular_file",
+    "unreadable_text",
     "is_value_file_entry",
     "value_file_rel",
     "read_config_snapshot",
@@ -173,6 +179,27 @@ def _plain_name(part: str) -> bool:
         and not PurePath(part).anchor
         and not (os.name == "nt" and not _WINDOWS_REFUSED_CHARS.isdisjoint(part))
     )
+
+
+def is_refused_name(rel: str) -> bool:
+    """Whether ``rel``, a listed name or an entry of :attr:`ConfigSnapshot.unreadable`, has a part
+    the frame check refuses as not a plain name on this platform (:func:`_plain_name`), as against
+    a file or folder that could not be read. ``.``, the directory itself, is never one."""
+    return rel != "." and not all(_plain_name(part) for part in rel.split("/"))
+
+
+def unreadable_text(unreadable: Sequence[str], *, permissions_hint: bool = True) -> str:
+    """``unreadable`` as refusal text: each entry with its control characters escaped
+    (:func:`~messagefoundry.controlchars.scrub_log_argument`), since a name a listing returned can
+    hold any. A refused name (:func:`is_refused_name`) is told to be renamed; the permissions hint,
+    with ``permissions_hint``, is given only where some entry is not a refused name."""
+    shown = ", ".join(scrub_log_argument(rel) for rel in unreadable)
+    hints = []
+    if any(is_refused_name(rel) for rel in unreadable):
+        hints.append("rename a file whose name this platform refuses in a config snapshot")
+    if permissions_hint and not all(is_refused_name(rel) for rel in unreadable):
+        hints.append("see the engine log and docs/SERVICE.md for required permissions")
+    return "; ".join([f"could not read {shown}", *hints])
 
 
 def _check_rel(rel: object) -> str:
@@ -415,8 +442,10 @@ def with_value_file(
     absent, so creating one changes a hold's binding. With ``strict`` a fault reading it raises its
     ``OSError``; without, it is named in :attr:`ConfigSnapshot.unreadable`. Absent and faulted are
     judged by :func:`is_regular_file`, as a start judges them. The file name is held under
-    ``@value-file/<name>`` when it is a plain name (:func:`_plain_name`); on Windows a name holding
-    a character in :data:`_WINDOWS_REFUSED_CHARS` raises ``ValueError`` instead. Its access list is not vetted here: a caller that applies the bytes,
+    ``@value-file/<name>`` when it is a plain name (:func:`_plain_name`), and raises
+    ``ValueError`` otherwise: at least on every platform a name that is empty, ``.`` or ``..``
+    (``Path.absolute`` does not resolve ``x/..``), and on Windows one holding a character in
+    :data:`_WINDOWS_REFUSED_CHARS`. Its access list is not vetted here: a caller that applies the bytes,
     as a reload does, vets the file and the folders its links lead through before this read. A
     caller that only binds them, such as a request-time hold, applies nothing it read."""
     if value_file is None:
@@ -492,16 +521,19 @@ def read_config_snapshot(directory: str | Path, *, strict: bool) -> ConfigSnapsh
                 continue
             rel = name if folder == "." else f"{folder}/{name}"
             path = base / folder / name
-            try:
-                # The frame check itself, so a listed name is held only where a received frame
-                # naming it would be (vault BACKLOG #5323). One it refuses is a fault in reading a
-                # file the load was going to run, as an unreadable one is, so a load refuses it.
-                _check_rel(rel)
-            except ValueError:
+            # The frame check itself, so a listed name is held only where a received frame naming
+            # it would be (vault BACKLOG #5323). One it refuses is a fault in reading a file the
+            # load was going to run, as an unreadable one is, so a load refuses it.
+            if is_refused_name(rel):
                 if strict:
                     raise OSError(
                         errno.EINVAL, "a listed name a config snapshot refuses", str(path)
-                    ) from None
+                    )
+                _logger.warning(
+                    "config file %s has a name this platform refuses in a config snapshot; "
+                    "rename it",
+                    scrub_log_argument(str(path)),
+                )
                 unreadable.add(rel)
                 continue
             candidates.append((rel, path))
