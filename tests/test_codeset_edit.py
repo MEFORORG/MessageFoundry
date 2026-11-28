@@ -1128,6 +1128,8 @@ def test_rename_interrupted_while_rereading_an_unrestored_reference_logs_and_kee
         raise KeyboardInterrupt
 
     monkeypatch.setattr(impact, "rewritten_files", interrupt)
+    # The settle's own read once more, cut off too, so it still cannot tell.
+    monkeypatch.setattr(codeset_edit._RenameUndo, "_naming_new", interrupt)
     with (
         caplog.at_level("ERROR", logger="messagefoundry.config.codeset_edit"),
         pytest.raises(KeyboardInterrupt),
@@ -1243,24 +1245,86 @@ def test_rename_restored_write_error_names_the_files_config_relative(
 
 
 def test_rename_cut_twice_after_a_fully_restored_write_still_moves_back(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A write that restored every file and said so leaves the references naming the old table,
     so a cut while its error is built, then another in the re-read, still moves the pair back."""
-    from messagefoundry.config import impact
-
     cs_dir = _with_policy(tmp_path, "diets").parent
     _fail_referent_write(monkeypatch)
     seen = _cut_once(monkeypatch, codeset_edit._RenameUndo, "_relative", cs_dir)
 
-    def reread(_prepared: object) -> list[str]:
+    def reread(_self: object) -> list[str]:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(impact, "rewritten_files", reread)
-    with pytest.raises(KeyboardInterrupt):
+    monkeypatch.setattr(codeset_edit._RenameUndo, "_naming_new", reread)
+    with (
+        caplog.at_level("ERROR", logger="messagefoundry.config.codeset_edit"),
+        pytest.raises(KeyboardInterrupt),
+    ):
         codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
     assert seen == [["meals.csv", "meals.policy.toml"]]
     assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml"]
+    assert "cut off (interrupted); the write had restored every file" in caplog.text
+
+
+def test_rename_interrupt_keeps_no_table_for_a_reference_another_editor_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reference that changed since the plan, but not to the bytes the rename writes, was not
+    written by it, so it does not keep the table under the new name after an interrupt."""
+    from messagefoundry.config import impact
+
+    cs_dir = _with_referrers(tmp_path)
+
+    def other_editor(prepared: impact.PreparedRename) -> list[object]:
+        (file,) = [f for f, _raw, _new in prepared.files if f.endswith("mod_a.py")]
+        with Path(file).open("ab") as fh:
+            fh.write(b"# another editor's change\n")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(impact, "write_rename", other_editor)
+    with pytest.raises(KeyboardInterrupt):
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml"]
+
+
+def test_rename_restored_write_error_drops_a_repr_rendered_config_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An OSError's text renders a path by ``repr``; that form of the config dir goes too."""
+    from messagefoundry.config import impact
+
+    _with_policy(tmp_path, "diets")
+    lock = tmp_path / "sub" / ".mefor-edit.lock"
+
+    def fail(_prepared: object) -> list[object]:
+        raise impact.RenameWriteError(
+            f"cannot take the config edit lock for the rename ({OSError(28, 'full', str(lock))})",
+            [],
+        )
+
+    monkeypatch.setattr(impact, "write_rename", fail)
+    with pytest.raises(WiringError) as err:
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    assert str(tmp_path) not in str(err.value)
+    assert repr(str(tmp_path))[1:-1] not in str(err.value)
+
+
+def test_a_case_variant_table_linked_out_of_the_folder_is_not_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``diets.CSV`` as a link to a table outside ``codesets/`` is refused as ``diets.csv`` is."""
+    cs_dir = _codesets(tmp_path)
+    cs_dir.mkdir()
+    outside = tmp_path / "outside.csv"
+    outside.write_text("code,value\nA,Apple\n", encoding="utf-8")
+    try:
+        (cs_dir / "diets.CSV").symlink_to(outside)
+    except OSError:
+        pytest.skip("this host cannot create a symbolic link")
+    _probe_by_listed_name(monkeypatch)
+    with pytest.raises(WiringError, match="escapes the codesets directory"):
+        codeset_edit.show_code_set(tmp_path, "diets")
 
 
 def test_rename_restored_write_error_drops_the_config_dir_from_other_paths(

@@ -495,9 +495,10 @@ def test_the_digest_holds_a_code_set_file_exactly_when_the_loader_reads_it(
     tmp_path: Path, name: str
 ) -> None:
     """Vault BACKLOG #5323: over one name list, the strict snapshot a dual-control reload binds
-    holds a file in ``codesets/`` if and only if the loader reads it as a table, rather than each
+    holds a lone file in ``codesets/`` if and only if the loader reads it as a table, rather than each
     side being pinned on a sample of its own. A lone ``x.policy.toml`` has no table beside it, so
-    it loads as a code set of its own and is hashed."""
+    it loads as a code set of its own and is hashed. A sidecar beside a table is hashed and read as
+    that table's policy, and is not one of the cases here."""
     (tmp_path / "graph.py").write_text(_graph("V1"), encoding="utf-8")
     (tmp_path / "codesets").mkdir()
     body = 'a = "b"\n' if name.lower().endswith(".toml") else "k,v\na,b\n"

@@ -528,11 +528,20 @@ def is_policy_sidecar(path: Path) -> bool:
         return True
     # A companion spelled ``<base>.CSV``, which the loader reads as table ``<base>`` and a
     # case-sensitive file system does not open under the lower-case name (BACKLOG #5776).
+    # Stems compared as code_sets_from_files compares them, so the two rules agree.
     try:
         return any(
-            p.stem == base and is_code_set_name(p.name) and p.is_file() for p in parent.iterdir()
+            os.path.normcase(p.stem) == os.path.normcase(base)
+            and is_code_set_name(p.name)
+            and p.is_file()
+            for p in parent.iterdir()
         )
-    except OSError:
+    except OSError as exc:
+        _log.warning(
+            "policy %s: its folder could not be listed (%s), so it is read as a code set of its own",
+            name,
+            type(exc).__name__,
+        )
         return False
 
 

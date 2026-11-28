@@ -225,23 +225,16 @@ def rename_code_set(
             for ext in _SUPPORTED_EXTS
         ) or _case_variant(codesets_dir, new):
             raise WiringError(_collision_message(new, codesets_dir))
+        dest = codesets_dir / f"{new}{src.suffix}"
         # Anything else at those names, such as a folder, refuses the move with a misleading
-        # error, or stays beside the renamed table.
-        for ext in _SUPPORTED_EXTS:
-            if _taken(other := codesets_dir / f"{new}{ext}"):
+        # error, or stays beside the renamed table. The target itself is checked too: a source
+        # spelled ``diets.CSV`` makes it ``meals.CSV``, which the lower-case names do not cover.
+        for other in [*(codesets_dir / f"{new}{ext}" for ext in _SUPPORTED_EXTS), dest]:
+            if _taken(other):
                 raise WiringError(
                     f"cannot rename code set {old!r} to {new!r}: {_rel(other)} already exists "
                     "and is not a code set file; rename or remove it first"
                 )
-
-        dest = codesets_dir / f"{new}{src.suffix}"
-        # A source spelled ``diets.CSV`` makes ``meals.CSV`` the target, which the checks above,
-        # of the lower-case names and of other tables, do not cover when it is a folder or a link.
-        if _taken(dest):
-            raise WiringError(
-                f"cannot rename code set {old!r} to {new!r}: {_rel(dest)} already exists "
-                "and is not a code set file; rename or remove it first"
-            )
         # A <new>.policy.toml with no <new> table is a standalone code set: beside the renamed table
         # it would silently become its policy, and a moving sidecar would overwrite it (#5776).
         dest_sidecar = _policy_sidecar_path(dest)
@@ -579,7 +572,12 @@ def _existing_path_or_none(codesets_dir: Path, name: str) -> Path | None:
             return candidate
     if not atomic_edit.is_dir(codesets_dir, refused_error=WiringError):
         return None
-    return _case_variant(codesets_dir, name)
+    variant = _case_variant(codesets_dir, name)
+    # The containment check _validate_name makes of ``name.csv``, made of the file found: a
+    # variant that is a link out of the folder is not opened.
+    if variant is not None and variant.resolve().parent != codesets_dir.resolve():
+        raise WiringError(f"code set name {name!r} escapes the codesets directory")
+    return variant
 
 
 class _SplitPairError(WiringError):
@@ -749,17 +747,25 @@ class _RenameUndo:
     def settle(self, cut: BaseException, *, maybe_left: list[str] | None) -> None:
         """After ``cut``, an interrupt or an unexpected error once the table moved: read the
         references, and move the table back only when none is left rewritten, so table and
-        references agree. ``maybe_left`` is what a failed write that finished its own restore
+        references agree. A file left rewritten is one that holds the bytes the rename wrote, or
+        cannot be read; one another editor changed since the plan names whatever it now names,
+        which the rename did not write. ``maybe_left`` is what a failed write that finished its own restore
         reported unrestored, if it got that far: when the read itself is cut off, an empty one
         still moves the table back, and otherwise it is what the log names."""
-        from messagefoundry.config import impact
 
         try:
-            rewritten_left = impact.rewritten_files(self._prepared)
+            rewritten_left = self._naming_new()
         except BaseException as reread:
             if maybe_left == []:
                 # The write restored every file it wrote and said so, so the references name
                 # the old table: the move back below needs no read.
+                _log.error(
+                    "code set rename %s, and reading its references again was cut off (%s); the "
+                    "write had restored every file, so the code set moves back to %s",
+                    _stopped(cut),
+                    _stopped(reread),
+                    _pair(self._src, self._had_sidecar),
+                )
                 rewritten_left = []
             else:
                 # The read cannot tell which name the references hold, so the table stays where
@@ -806,6 +812,27 @@ class _RenameUndo:
                 self._old,
                 _pair(self._src, self._had_sidecar),
             )
+        else:
+            _log.error(
+                "code set rename %s: no reference was left naming %r, so the code set was moved "
+                "back to %s",
+                _stopped(cut),
+                self._new,
+                _pair(self._src, self._had_sidecar),
+            )
+
+    def _naming_new(self) -> list[str]:
+        """The referencing files that hold the bytes the rename wrote, or cannot be read, read
+        from disk now."""
+        left: list[str] = []
+        for file, _raw, new in self._prepared.files:
+            try:
+                if Path(file).read_bytes() != new:
+                    continue
+            except OSError as exc:
+                _log.debug("rename could not re-read a reference: %s", type(exc).__name__)
+            left.append(file)
+        return left
 
     def _relative(self, text: str) -> str:
         """``text`` with each referencing file's path, as the write names it, made
@@ -813,9 +840,13 @@ class _RenameUndo:
         any other path under the config dir, by dropping the config dir's own prefix."""
         for file in sorted((f for f, _r, _n in self._prepared.files), key=len, reverse=True):
             text = text.replace(file, _config_rel(self._config_dir, file))
-        prefixes = {str(Path(self._config_dir)), str(Path(self._config_dir).resolve())}
+        # Absolute forms only: a relative config dir such as ``cfg`` would match inside other
+        # names. Each also as a ``repr`` renders it, with doubled backslashes on Windows.
+        config = Path(self._config_dir)
+        prefixes = {str(config.absolute()) + os.sep, str(config.resolve()) + os.sep}
+        prefixes |= {prefix.replace("\\", "\\\\") for prefix in prefixes}
         for prefix in sorted(prefixes, key=len, reverse=True):
-            text = text.replace(prefix + os.sep, "")
+            text = text.replace(prefix, "")
         return text
 
 
