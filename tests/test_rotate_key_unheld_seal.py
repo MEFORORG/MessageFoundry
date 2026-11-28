@@ -33,6 +33,7 @@ from messagefoundry.pipeline.secret_rotation import ROTATION_RECORD_ID, dek_fing
 from messagefoundry.store.crypto import generate_key, make_cipher
 from messagefoundry.store.row_seal import _RESEAL_PASS_OF, RowSealer, RowSealError
 from messagefoundry.store.store import (
+    AD_MAPS,
     RESEALED_SEAL_COLUMNS,
     MessageStore,
     require_user_seal_for_write,
@@ -459,3 +460,40 @@ def test_an_unheld_seal_written_during_the_cell_passes_stops_the_run_and_names_i
     assert f"seal key id(s) {UNHELD_KEY_ID} in {table}" in captured.err
     rows = asyncio.run(_rows(db, key_b, key_a))
     assert rows[_DEK].fingerprint == dek_fingerprint(_key_id(key_a))  # no stamp
+
+
+def test_a_stray_map_row_with_a_null_name_gets_no_delete_line(
+    rig: tuple[Path, Path, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A stray row whose name is NULL, which SQLite's TEXT primary key allows, is named by kind,
+    with no ``DELETE ... WHERE name = <name>`` that could never match it."""
+    db, uploads, key_a, key_b = rig
+    asyncio.run(
+        _raw_for(db)(
+            "INSERT INTO authority_set_seal (name, seal) VALUES (NULL, ?)", (MALFORMED_SEAL,)
+        )
+    )
+    _env(monkeypatch, key_b, key_a, uploads)
+    assert main(["rotate-key", "--db", str(db)]) == 1
+    captured = capsys.readouterr()
+    assert "rotation refused -- the authority_set_seal table holds 1" in captured.err
+    assert "(name a NULL name)" in captured.err
+    assert "DELETE FROM" not in captured.err
+    assert "inspect the authority_set_seal table" in captured.err
+    assert "before any write" not in captured.err
+    assert "backup" not in captured.err
+
+
+def test_sql_server_reads_a_stray_map_name_under_the_map_reads_collation() -> None:
+    """On SQL Server a map read's ``WHERE name=?`` compares under the column's collation, so a case
+    or trailing-space variant of a map name is that map. The stray read compares in SQL the same
+    way, never by exact match in Python or under the binary collation, so the variant is not
+    reported as stray (and no DELETE is printed for a live map). No SQL Server runs here, so the
+    query text is pinned."""
+    from messagefoundry.store import sqlserver
+
+    sql = sqlserver._MSSQL_STRAY_MAP_SEALS_SQL
+    assert sql.endswith(" AND name NOT IN (" + ", ".join("?" for _ in AD_MAPS) + ")")
+    assert "COLLATE" not in sql

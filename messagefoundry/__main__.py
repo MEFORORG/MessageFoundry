@@ -13146,7 +13146,7 @@ class _StrayDirectoryMapSeals(Exception):
     2026-11-28). Raised from the open's ``before_first_write`` hook, so before the rotation record
     opens and before any write."""
 
-    def __init__(self, names: list[str]) -> None:
+    def __init__(self, names: list[object]) -> None:
         super().__init__(len(names))
         self.names = names
 
@@ -13637,15 +13637,32 @@ def _rotate_key(args: argparse.Namespace) -> int:
     except _StrayDirectoryMapSeals as exc:
         # Vault BACKLOG #5635, owner ruling 2026-11-28. Names are stored values, so each is shown
         # through repr, which escapes any control character.
-        names = ", ".join(repr(name) for name in exc.names)
+        texts = [name for name in exc.names if isinstance(name, str)]
+        # A NULL or non-text name gets no DELETE line: no ``name = '<text>'`` matches it.
+        others = [
+            "NULL" if name is None else type(name).__name__
+            for name in exc.names
+            if not isinstance(name, str)
+        ]
+        shown = ", ".join([repr(name) for name in texts] + [f"a {kind} name" for kind in others])
+        remedy = (
+            " Remove each row named as text with every engine stopped (DELETE FROM "
+            "authority_set_seal WHERE name = <name>)."
+            if texts
+            else ""
+        ) + (
+            " A row whose name is NULL or not text cannot be named here: inspect the "
+            "authority_set_seal table and remove it there with every engine stopped."
+            if others
+            else ""
+        )
         print(
             f"error: rotation refused -- the authority_set_seal table holds {len(exc.names)} "
-            f"directory-map row(s) under a name no re-seal pass reaches (name {names}), with a "
+            f"directory-map row(s) under a name no re-seal pass reaches (name {shown}), with a "
             "seal that is malformed or under a prior key. rotate-key cannot re-seal such a row, "
             "so retiring that key would leave it under none. Nothing was rotated: the check ran "
-            "in the store open, before the rotation record opened and before any write. Remove "
-            "each row with every engine stopped (DELETE FROM authority_set_seal WHERE name = "
-            "<name>), or restore it from a backup, then re-run rotate-key.",
+            "in the store open, before the rotation record opened." + remedy + " Then re-run "
+            "rotate-key.",
             file=sys.stderr,
         )
         return 1

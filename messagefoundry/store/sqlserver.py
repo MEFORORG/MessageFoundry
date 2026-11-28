@@ -1016,6 +1016,14 @@ _MSSQL_AD_MAP_SQL: Final[Mapping[str, AdMapSql]] = MappingProxyType(
         ),
     }
 )
+#: The ``authority_set_seal`` rows no map read above reaches (vault BACKLOG #5635): the name is
+#: compared as those reads' ``WHERE name=?`` compares it, under the column's collation, so a case
+#: or trailing-space variant of a map's name, which they read as that map, is not stray. One
+#: placeholder per :data:`AD_MAPS` name, bound in its order.
+_MSSQL_STRAY_MAP_SEALS_SQL: Final = (
+    "SELECT name, seal FROM authority_set_seal WHERE seal <> ''"
+    " AND name NOT IN (" + ", ".join("?" for _ in AD_MAPS) + ")"
+)
 #: The passkey deletes, each counted from ``OUTPUT`` for the same reason.
 _MSSQL_WEBAUTHN_DELETE_ONE: Final = (
     "DELETE FROM webauthn_credentials OUTPUT deleted.credential_id_hash"
@@ -16389,13 +16397,12 @@ class SqlServerStore(ServerCipherWalk):
         """store.py's ``MessageStore.reseal_outcome`` states the contract (vault BACKLOG #5635)."""
         return self._reseal_outcome
 
-    async def stray_directory_map_seals(self) -> list[tuple[str, str]]:
+    async def stray_directory_map_seals(self) -> list[tuple[object, str]]:
         """store.py's ``MessageStore.stray_directory_map_seals`` states the contract (vault
-        BACKLOG #5635)."""
-        rows = await self._fetchall(
-            "SELECT name, seal FROM authority_set_seal WHERE seal <> ''", ()
-        )
-        return [(str(r["name"]), str(r["seal"])) for r in rows if r["name"] not in AD_MAPS]
+        BACKLOG #5635). The names are compared in SQL under the column's own collation, as the
+        role pass's ``WHERE name=?`` reads a map, so a row that pass reaches is never stray."""
+        rows = await self._fetchall(_MSSQL_STRAY_MAP_SEALS_SQL, tuple(AD_MAPS))
+        return [(r["name"], str(r["seal"])) for r in rows]
 
     async def _unrotated_seals(self) -> list[tuple[str, object]]:
         """store.py's ``MessageStore._unrotated_seals`` states the contract (vault BACKLOG #5635)."""
