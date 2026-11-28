@@ -126,9 +126,9 @@ an hl7apy tree; the two trees stay disjoint, sharing only `normalize()` + MSH se
   separators, such as `MSH|~|`, so `Peek` and every read see it as the sender sent it; a
   `Message` write that would join a value on those separators (`set`, `set_data`,
   `add_repetition`, `add_segment`) raises `ValueError` there instead.)*
-- `SegmentGroup` (from `Message.groups()`): `boundary`, `ordinal` (re-indexes after delete; stale view →
-  `LookupError`), `segment_ids`, `__len__`, `count`, `field`, `append_segment`, `clear`, `delete`,
-  `rebuild`; `DEFAULT_BOUNDARY='OBR'`; `groups_of` raises `ValueError` on `boundary='MSH'`.
+- `SegmentGroup` (from `Message.groups()`), at least: `boundary`, `ordinal` (re-indexes after delete;
+  stale view → `LookupError`), `segment_ids`, `__len__`, `count`, `field`, `repetitions`, `set`,
+  `set_data`, `add_repetition`, `append_segment`, `clear`, `delete`, `rebuild`; `DEFAULT_BOUNDARY='OBR'`; `groups_of` raises `ValueError` on `boundary='MSH'`.
 - `validate(...) -> ValidationResult` (hl7apy, **unchanged**) and `parse_tree(raw) -> list[TreeNode]`
   (separators from MSH-1/MSH-2; raises `HL7PeekError` only on no parseable MSH).
 

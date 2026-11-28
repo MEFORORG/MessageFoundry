@@ -185,14 +185,17 @@ class SegmentGroup:
         """:meth:`Message.add_repetition` within this group, with ``occurrence`` scoped to the
         group as :meth:`set` scopes it. Use it, not
         ``Message.add_repetition(..., occurrence=group.ordinal)``, for the reason :meth:`set`
-        gives (BACKLOG #5917). A CR or LF in ``value`` and a component path raise ``ValueError``
-        before the group is looked at, as :meth:`Message.add_repetition` raises them before its
-        presence check; then ``KeyError`` when the group holds fewer than ``occurrence``
-        addressable segments of that id."""
+        gives (BACKLOG #5917). A CR or LF in ``value``, an ``occurrence`` below 1 and a component
+        path raise ``ValueError`` before the group is looked at, in the order
+        :meth:`Message.add_repetition` raises them before its presence check; then ``KeyError``
+        when the group holds fewer than ``occurrence`` addressable segments of that id. That
+        differs from :meth:`set`, which raises its ``KeyError`` before any check on ``value``."""
         from messagefoundry.parsing.peek import parse_path
 
         if "\r" in value or "\n" in value:
             raise ValueError("HL7 field value may not contain a segment separator (CR/LF)")
+        if occurrence < 1:
+            raise ValueError("occurrence is 1-based (>= 1)")
         if parse_path(path)[2] is not None:
             raise ValueError("add_repetition takes a whole-field path (no component)")
         self._m.add_repetition(path, value, occurrence=self._write_occurrence(path, occurrence))

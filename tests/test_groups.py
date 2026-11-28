@@ -308,7 +308,7 @@ def test_message_set_at_a_group_ordinal_hits_another_order() -> None:
 
 def test_group_add_repetition_after_a_bare_boundary_writes_its_own_order() -> None:
     m = Message.parse(BARE_OBR_FIRST)
-    _bare, cbc, lipid = m.groups()
+    bare, cbc, lipid = m.groups()
     cbc.add_repetition("OBR-4", "HEME^Hematology")
     lipid.add_repetition("OBX-6", "mmol/L")
     out = Message.parse(m.encode()).groups()
@@ -318,7 +318,7 @@ def test_group_add_repetition_after_a_bare_boundary_writes_its_own_order() -> No
     assert out[1].field("OBX-6") == "10*9/L"
     assert "\rOBR\r" in m.encode()  # the bare line is untouched
     assert out[1].repetitions("OBR-4.1") == ["CBC", "HEME"]
-    assert _bare.repetitions("OBR-4") == []
+    assert bare.repetitions("OBR-4") == []
 
 
 def test_group_add_repetition_skips_a_fieldless_member_line() -> None:
@@ -328,6 +328,11 @@ def test_group_add_repetition_skips_a_fieldless_member_line() -> None:
     cbc.add_repetition("OBX-6", "x")
     assert "\rOBX\rOBR|2|" in m.encode()  # the fieldless member is no occurrence
     assert cbc.repetitions("OBX-6") == ["10*9/L", "x"]
+    # Counted positionally, the fieldless OBX would be group occurrence 2 and the write would land
+    # on message OBX occurrence 2, the LIPID order's.
+    with pytest.raises(KeyError, match="group 2 holds no OBX occurrence 2"):
+        cbc.add_repetition("OBX-6", "y", occurrence=2)
+    assert m.groups()[2].repetitions("OBX-6") == ["mg/dL"]
 
 
 def test_group_add_repetition_refuses_what_the_group_does_not_hold() -> None:
@@ -345,6 +350,8 @@ def test_group_add_repetition_refuses_what_the_group_does_not_hold() -> None:
     # The ValueErrors Message.add_repetition raises before its presence check come first here too.
     with pytest.raises(ValueError, match="whole-field path"):
         bare.add_repetition("OBR-4.1", "X")
+    with pytest.raises(ValueError, match="1-based"):
+        cbc.add_repetition("OBX-6.1", "X", occurrence=0)  # occurrence first, as on Message
     with pytest.raises(ValueError, match="segment separator"):
         bare.add_repetition("OBR-4", "X\rY")
     assert m.encode() == before
