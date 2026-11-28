@@ -1404,8 +1404,11 @@ def DatabaseRef(
     ``statement_timeout`` (whole seconds, ``0`` for no limit), read by the DATABASE connector's rule
     (unset is :data:`~messagefoundry.config.models.DEFAULT_DB_STATEMENT_TIMEOUT`), bounds the sync's
     statement; docs/CONNECTIONS.md, *The statement timeout*, says how, and names at least the
-    cases it does not. A statement that runs past it fails that sync, the last-good snapshot stays,
-    and a set never synced stays unloaded. Checked when declared, like ``max_rows``.
+    cases it does not. A call the driver cuts with ``HYT00``, or a statement still running when
+    the wall-clock bound (the value plus 1 s) fires, fails that sync as
+    ``ReferenceStatementTimedOut``: the last-good snapshot stays, and a set never synced stays
+    unloaded. A statement that had already fetched its rows, or failed, before its cursor close
+    overran the bound keeps that outcome. Checked when declared, like ``max_rows``.
 
     A result that does not fit ``key_column`` and ``value_column`` fails the sync too, rather than
     replacing the last-good snapshot. At least these do: a named column the result lacks or holds

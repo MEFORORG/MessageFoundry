@@ -4163,9 +4163,11 @@ async def _close_and_release(pool: Any, conn: Any, cur: Any, *, discard: bool = 
     :func:`_return_when_settled` at once. Until the running call returns,
     the connection keeps its pool slot, and counts as held back, so a close of the pool stops
     waiting for it at a bound (:func:`_close_pool_bounded`). The connection's
-    ``statement_timeout`` bounds that time, unless it is ``0`` or the pool set none (BACKLOG
-    #5756; a ``DatabaseRef`` sync's pool sets one since BACKLOG #5891; ADR 0159, amendment of
-    2026-10-30, recorded the connector before it had one).
+    ``statement_timeout`` bounds that time, unless at least it is ``0``, the pool set none, or
+    the driver connection carries no timeout, where nothing bounds it (BACKLOG #5756; a
+    ``DatabaseRef`` sync's pool sets one since BACKLOG #5891, and that sync's wall-clock deadline
+    abandons such a call rather than bounding it; ADR 0159, amendment of 2026-10-30, recorded the
+    connector before it had one).
 
     **The cancel paths the gate itself closes (BACKLOG #2394).** A cancellation during
     ``conn.cursor()`` reaches this function with no cursor. On a gated connection the rollback
@@ -4367,7 +4369,8 @@ async def _close_pool_bounded(pool: Any, what: str, *, bound: float | None = Non
     of each tick of :data:`_POOL_CLOSE_TIMEOUT_S`: a close that starts with one held back waits one
     tick, and one held back mid-wait ends the wait at the end of its tick. Such a connection goes back only once its
     cancelled call returns, which only the connection's ``statement_timeout`` bounds, and nothing
-    when that is ``0`` or its pool set none (BACKLOG #5756; ADR 0159, amendment of 2026-10-30), so
+    at least when that is ``0``, its pool set none, or its driver connection carries no timeout
+    (BACKLOG #5756, #5891; ADR 0159, amendment of 2026-10-30), so
     a stop or a reload
     would otherwise wait as long as that call runs. With no connection held back, an
     in-flight call is an ordinary one, and the close waits for it as it did before #2394, however
@@ -4532,7 +4535,11 @@ def _cursor_refused(
     message. pyodbc sets the connection's query timeout on each cursor as it makes it, so a driver
     that refuses that attribute refuses every cursor; that is a ``config_fault`` naming the
     setting, not a retry, read by :func:`_cursor_refused_the_timeout`, or given as
-    ``refused_timeout`` by a caller that has already read it, so it is read once."""
+    ``refused_timeout`` by a caller that has already read it, so it is read once.
+
+    The same states on a pool that set a timeout, from a handle that holds none, are still static,
+    so they stop the lane too (BACKLOG #5891), but as a ``config_fault`` that does not blame the
+    timeout: none reached that cursor. Neither is retried or discarded."""
     state = _log_sqlstate(exc)  # never a codec name read as a SQLSTATE, as _connect reads it
     if state is None:
         return None
@@ -4547,6 +4554,17 @@ def _cursor_refused(
             permanent=True,
             config_fault=True,
         )
+    if state in _QUERY_TIMEOUT_REFUSED_STATES:
+        seconds = _tracked(_STATEMENT_TIMEOUTS, pool)
+        if seconds:
+            return NegativeAckError(
+                f"database driver refused a cursor [{shown or 'SQLSTATE withheld'}] as an "
+                "unsupported feature or attribute; no query timeout reached it, so check the "
+                "ODBC driver and its version",
+                code=shown or "db",
+                permanent=True,
+                config_fault=True,
+            )
     return _classify_db_error(state, str(exc), connecting=True, shown=shown)
 
 

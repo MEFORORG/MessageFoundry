@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import builtins
 from collections.abc import Iterator
 
 import pytest
@@ -288,8 +289,26 @@ def _conversions(nodes: list[ast.stmt]) -> list[str]:
 
 
 _WITHS = (ast.With, ast.AsyncWith)
-# Handler types under which a TimeoutError can be caught, so each such arm must tell the expiry.
-_TIMEOUT_CATCHERS = frozenset({"TimeoutError", "OSError", "Exception", "BaseException"})
+
+
+def _may_catch_a_timeout(handler: ast.ExceptHandler) -> bool:
+    """Whether ``handler`` may catch a ``TimeoutError``, so it must tell the expiry. Only a builtin
+    exception class named bare, and not ``TimeoutError`` or a base of it, is known not to; any
+    other name, an attribute (``socket.timeout``), a variable, a call or a tuple holding any of
+    those, cannot be resolved here and is read as a possible catcher (owner ruling 2026-11-28,
+    owner ruling in the Manager's session)."""
+    if handler.type is None:
+        return True
+    parts = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    for part in parts:
+        if not isinstance(part, ast.Name):
+            return True
+        cls = getattr(builtins, part.id, None)
+        if not (isinstance(cls, type) and issubclass(cls, BaseException)):
+            return True
+        if issubclass(TimeoutError, cls):
+            return True
+    return False
 
 
 def _tells_expiry(handler: ast.ExceptHandler, name: str) -> bool:
@@ -335,7 +354,7 @@ def _expiry_told(item: ast.withitem, with_node: ast.AST, parents: dict[ast.AST, 
     owner = parents.get(with_node)
     if not (isinstance(owner, _TRIES) and with_node in owner.body):
         return False
-    catching = [h for h in owner.handlers if h.type is None or _names(h.type) & _TIMEOUT_CATCHERS]
+    catching = [h for h in owner.handlers if _may_catch_a_timeout(h)]
     if not any("TimeoutError" in _names(h.type) for h in catching):
         return False
     return all(_tells_expiry(h, item.optional_vars.id) for h in catching)
@@ -442,7 +461,8 @@ async def f():
     except TimeoutError:
         timed_out = True
 """,
-    "a bound deadline with a broader arm that does not check expired()": """
+    **{
+        f"a bound deadline with an earlier {label} arm that does not check expired()": f"""
 async def f():
     try:
         async with asyncio.timeout(bound) as deadline:
@@ -450,12 +470,23 @@ async def f():
                 await cur.execute(sql)
             finally:
                 await _close_and_release(pool, conn, cur)
-    except Exception:
+    except {catcher}:
         timed_out = True
     except TimeoutError:
         if not deadline.expired():
             raise
-""",
+"""
+        for label, catcher in (
+            ("Exception", "Exception"),
+            ("BaseException", "BaseException"),
+            ("OSError", "OSError"),
+            ("socket.timeout", "socket.timeout"),
+            ("asyncio.TimeoutError", "asyncio.TimeoutError"),
+            ("tuple", "(ValueError, OSError)"),
+            ("tuple holding a variable", "(ValueError, CATCH)"),
+            ("variable", "CATCH"),
+        )
+    },
     "asyncio.timeout": """
 async def f():
     try:
@@ -692,6 +723,21 @@ async def f():
                 await cur.execute(sql)
             finally:
                 await _close_and_release(pool, conn, cur)
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+        timed_out = True
+""",
+    "a bound deadline beside an arm no TimeoutError reaches": """
+async def f():
+    try:
+        async with asyncio.timeout(bound) as deadline:
+            try:
+                await cur.execute(sql)
+            finally:
+                await _close_and_release(pool, conn, cur)
+    except (ValueError, KeyError):
+        pass
     except TimeoutError:
         if not deadline.expired():
             raise
