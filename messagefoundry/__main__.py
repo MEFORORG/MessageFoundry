@@ -1592,27 +1592,44 @@ def _offline_cli(args: argparse.Namespace) -> dict[str, dict[str, object]]:
     return cli
 
 
-def _offline_archive_window(
-    args: argparse.Namespace,
-    service_config: str | None,
-    settings: ServiceSettings | None = None,
-) -> int | None:
-    """The ``[retention].processed_archive_days`` serve's retention gate would leave, for the AC-3
-    check (BACKLOG #5775), read only where this command reads the settings file serve would: an
-    explicit ``--service-config``, which serve anchors as :func:`_resolve_offline_anchor` does, or
-    no file chosen here, which both read as the working directory's default. Where
-    :func:`_resolve_offline_anchor` chose the root's ``messagefoundry.toml`` in place of serve's
-    working-directory default, and where the settings do not load, it is None, which counts every
-    setting the archive sweep could read: the offline verdict never passes where serve's would
-    refuse for a window serve does not read. ``settings`` is the load the caller already made from
-    ``service_config``, if any."""
-    from messagefoundry.config.retention_classification import effective_window_days
+#: The environment variables that can set the archive window serve judges by, which an offline
+#: command cannot see in serve's own environment (BACKLOG #5775).
+_WINDOW_ENV_PREFIX = "MEFOR_RETENTION_"
+_WINDOW_ENV_NAMES = frozenset({"MEFOR_SECURITY_ALLOW_KEEPING_PHI_INDEFINITELY"})
 
-    if args.service_config is None and service_config is not None:
-        return None  # the root's file stands in for serve's; serve reads another one
-    if settings is None:
-        settings, _ = _load_service_settings(service_config, cli=_offline_cli(args))
-    return None if settings is None else effective_window_days(settings, "processed_archive_days")
+
+def _offline_archive_window(args: argparse.Namespace, service_config: str | None) -> int | None:
+    """The ``[retention].processed_archive_days`` serve's retention gate would leave, for the AC-3
+    check (BACKLOG #5775), or None, which counts every setting the archive sweep could read.
+
+    It is read only from an explicit ``--service-config``, which serve given the same flag anchors
+    as :func:`_resolve_offline_anchor` does, loaded with no default file (``default_file=False``,
+    as ``check``'s settings legs load, vault BACKLOG #2355) and with this shell's ``MEFOR_RETENTION_*``
+    and ``MEFOR_SECURITY_ALLOW_KEEPING_PHI_INDEFINITELY`` variables left out, since serve's own
+    environment may differ. Without ``--service-config``, and where the file does not load, it is
+    None. What it still does not see includes at least serve's own environment: a service whose
+    environment sets the window differently from the file is judged here by the file alone."""
+    import os
+
+    from pydantic import ValidationError
+
+    from messagefoundry.config.retention_classification import effective_window_days
+    from messagefoundry.config.settings import load_settings
+
+    if args.service_config is None or service_config is None:
+        return None
+    environ = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.upper().startswith(_WINDOW_ENV_PREFIX) and name.upper() not in _WINDOW_ENV_NAMES
+    }
+    try:
+        settings = load_settings(
+            config_path=service_config, cli=_offline_cli(args), environ=environ, default_file=False
+        )
+    except (FileNotFoundError, ValueError, ValidationError, OSError, RecursionError):
+        return None  # the command's own load reports the fault; here it only means "unknown"
+    return effective_window_days(settings, "processed_archive_days")
 
 
 def _offline_env_values(
@@ -1690,7 +1707,7 @@ def _offline_env_values(
             args.env,
             dir_name,
             # The window serve's retention gate would leave on these settings (BACKLOG #5775).
-            archive_window_days=_offline_archive_window(args, service_config, settings),
+            archive_window_days=_offline_archive_window(args, service_config),
             anchor=(
                 "the explicit --project-root"
                 if args.project_root is not None

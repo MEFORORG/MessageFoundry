@@ -92,10 +92,17 @@ def test_may_archive_answers_true_where_it_cannot_tell() -> None:
     assert may_archive("unregistered-kind", {}) is True  # type: ignore[arg-type]
 
 
+def _service_config(tmp_path: Path) -> str:
+    """An explicit settings file with the window unset, so it auto-bounds as serve's would. Only
+    an explicit --service-config gives an offline command a window at all."""
+    toml = tmp_path / "service.toml"
+    toml.write_text("", encoding="utf-8")
+    return str(toml)
+
+
 def _validate(tmp_path: Path, cfg: Path) -> int:
-    return main(
-        ["validate", "--project-root", str(tmp_path), "--config", str(cfg), "--env", "prod"]
-    )
+    args = ["--project-root", str(tmp_path), "--config", str(cfg), "--env", "prod"]
+    return main(["validate", *args, "--service-config", _service_config(tmp_path)])
 
 
 def test_validate_skips_a_switched_off_directory_env_no_sweep_reads(tmp_path: Path) -> None:
@@ -321,10 +328,10 @@ def test_file_archives_agrees_with_the_built_source(tmp_path: Path, after_read: 
 def test_graph_pre_check_takes_the_window_from_the_settings(
     tmp_path: Path, after_read: str, rc: int
 ) -> None:
-    """graph's settings-free AC-3 pre-check reads the window serve's settings would leave."""
+    """graph's AC-3 pre-check reads the window from an explicit --service-config."""
     cfg = _graph(tmp_path / "cfg", tmp_path, after_read=after_read)
-    got = main(["graph", "--project-root", str(tmp_path), "--config", str(cfg), "--env", "prod"])
-    assert got == rc
+    args = ["--project-root", str(tmp_path), "--config", str(cfg), "--env", "prod"]
+    assert main(["graph", *args, "--service-config", _service_config(tmp_path)]) == rc
 
 
 async def test_reload_that_makes_an_inbound_archive_is_refused(tmp_path: Path) -> None:
@@ -355,3 +362,55 @@ async def test_window_is_read_at_each_check(tmp_path: Path) -> None:
     with pytest.raises(WiringError, match=r"references env\(\)"):
         async with app.router.lifespan_context(app):
             pass
+
+
+@pytest.mark.parametrize("command", ["validate", "graph", "check"])
+def test_a_stray_working_directory_settings_file_gives_no_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: str,
+) -> None:
+    """A messagefoundry.toml in the directory the command runs from is not the file a service
+    reads, so with no --service-config its window 0 must not let the check pass."""
+    root, here = tmp_path / "root", tmp_path / "here"
+    root.mkdir()
+    here.mkdir()
+    (here / "messagefoundry.toml").write_text(
+        "[retention]\nprocessed_archive_days = 0\n", encoding="utf-8"
+    )
+    monkeypatch.chdir(here)
+    cfg = _graph(root / "cfg", root, after_read="'move'")
+    rc = main([command, "--project-root", str(root), "--config", str(cfg), "--env", "prod"])
+    assert rc == 2
+    assert "references env()" in capsys.readouterr().err
+
+
+def test_a_shell_retention_variable_is_not_the_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This shell's MEFOR_RETENTION_* variables are not serve's environment, so they neither
+    widen nor narrow the window read from an explicit --service-config."""
+    toml = tmp_path / "messagefoundry.toml"
+    toml.write_text("[retention]\nprocessed_archive_days = 30\n", encoding="utf-8")
+    monkeypatch.setenv("MEFOR_RETENTION_PROCESSED_ARCHIVE_DAYS", "0")
+    cfg = _graph(tmp_path / "cfg", tmp_path, after_read="'move'")
+    args = ["--project-root", str(tmp_path), "--config", str(cfg), "--env", "prod"]
+    assert main(["validate", *args, "--service-config", str(toml)]) == 2
+
+
+def test_a_raising_archives_hook_counts_and_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from messagefoundry.config.models import ConnectorType
+    from messagefoundry.transports import base
+
+    class _Broken:
+        @staticmethod
+        def archives(settings: Any) -> bool:
+            raise KeyError("after_read")
+
+    monkeypatch.setitem(base._SOURCES, ConnectorType.FILE, _Broken)
+    with caplog.at_level("WARNING", logger="messagefoundry.transports.base"):
+        assert base.may_archive(ConnectorType.FILE, {}) is True
+    assert "archives() hook raised KeyError" in caplog.text

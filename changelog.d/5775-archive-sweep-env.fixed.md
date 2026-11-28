@@ -6,6 +6,7 @@
   `[retention].processed_archive_days` is 0, or a managed app is handed no retention settings,
   or no deployed inbound could archive (a File inbound counts unless its `after_read` is a
   literal other than `move`). Where a sweep could read them, or the window cannot be read, they
-  still count. The offline commands read the window only from the settings file serve would read
-  (an explicit `--service-config`, or the working directory's default); where they would read the
-  root's `messagefoundry.toml` in place of serve's default, they count. (`BACKLOG #5775`)
+  still count. The offline commands read the window only from an explicit `--service-config`,
+  with no default file and without this shell's `MEFOR_RETENTION_*` variables; otherwise they
+  count. They still cannot see at least serve's own environment, so a service whose environment
+  sets the window differently from that file is judged offline by the file. (`BACKLOG #5775`)

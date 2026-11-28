@@ -1322,8 +1322,16 @@ def may_archive(kind: ConnectorType, settings: Mapping[str, Any]) -> bool:
     if callable(declare):
         try:
             return bool(declare(settings))
-        except (TypeError, AttributeError, KeyError, ValueError):
-            return True  # an unrelated `archives`, or one that cannot judge these settings
+        except (TypeError, AttributeError, KeyError, ValueError) as exc:
+            # An unrelated `archives`, or one that cannot judge these settings: count (R8: logged,
+            # by type only, since a message could quote a setting).
+            logging.getLogger(__name__).warning(
+                "source type %s: its archives() hook raised %s, so the value-file check counts "
+                "its switched-off connections' directory settings",
+                kind,
+                type(exc).__name__,
+            )
+            return True
     if not isinstance(builder, type):
         return True
     return callable(getattr(builder, "prune_processed_archive", None))
