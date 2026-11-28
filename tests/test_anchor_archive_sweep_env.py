@@ -193,12 +193,11 @@ def test_effective_window_days_matches_the_retention_gate(
     assert effective_window_days(settings, "processed_archive_days") == expected
 
 
-def test_effective_window_days_refuses_a_window_that_is_not_auto_bounded() -> None:
+def test_effective_window_days_is_none_for_a_window_that_is_not_auto_bounded() -> None:
     from messagefoundry.config.retention_classification import effective_window_days
     from messagefoundry.config.settings import ServiceSettings
 
-    with pytest.raises(ValueError):
-        effective_window_days(ServiceSettings(), "state_max_age_days")
+    assert effective_window_days(ServiceSettings(), "state_max_age_days") is None
 
 
 @pytest.mark.parametrize(("window", "rc"), [(0, None), (30, 2)])
@@ -220,3 +219,38 @@ def test_serve_anchor_diagnostics_take_the_window(
         archive_window_days=window,
     )
     assert got == rc
+
+
+def test_may_archive_answers_true_for_a_factory_builder(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A builder that is not a class may build an archiving source nobody can see beforehand."""
+    from messagefoundry.config.models import ConnectorType
+    from messagefoundry.transports import base
+    from messagefoundry.transports.file import FileSource
+
+    def factory(config: Any) -> Any:
+        return FileSource(config)
+
+    monkeypatch.setitem(base._SOURCES, ConnectorType.FILE, factory)
+    assert base.may_archive(ConnectorType.FILE, {"after_read": "leave"}) is True
+
+
+@pytest.mark.parametrize("after_read", [None, "move", "leave", "delete"])
+def test_file_archives_agrees_with_the_built_source(tmp_path: Path, after_read: str | None) -> None:
+    from messagefoundry.config.models import ConnectorType, Source
+    from messagefoundry.transports.file import FileSource
+
+    settings: dict[str, Any] = {"directory": str(tmp_path)}
+    if after_read is not None:
+        settings["after_read"] = after_read
+    built = FileSource(Source(type=ConnectorType.FILE, name="IB_T", settings=settings))
+    assert FileSource.archives(settings) is built.archiving
+
+
+@pytest.mark.parametrize(("after_read", "rc"), [("'leave'", 0), ("'move'", 2)])
+def test_graph_pre_check_takes_the_window_from_the_settings(
+    tmp_path: Path, after_read: str, rc: int
+) -> None:
+    """graph's settings-free AC-3 pre-check reads the window serve's settings would leave."""
+    cfg = _graph(tmp_path / "cfg", tmp_path, after_read=after_read)
+    got = main(["graph", "--project-root", str(tmp_path), "--config", str(cfg), "--env", "prod"])
+    assert (got == 2) is (rc == 2)

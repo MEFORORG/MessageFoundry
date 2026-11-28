@@ -257,19 +257,25 @@ def auto_bounded_windows() -> tuple[RetentionWindow, ...]:
     return tuple(w for w in PHI_RETENTION_WINDOWS if w.auto_bound_days is not None)
 
 
-def effective_window_days(settings: ServiceSettings, field: str) -> int:
+def _auto_bound_applies(settings: ServiceSettings, window: RetentionWindow) -> bool:
+    """Whether :func:`evaluate_retention_gate` sets ``window`` to its auto-bound: it is unset and
+    ``[security].allow_keeping_phi_indefinitely`` is not."""
+    section = getattr(settings, window.reads_from.strip("[]"))
+    return (
+        not settings.retention.allow_unbounded_phi and window.field not in section.model_fields_set
+    )
+
+
+def effective_window_days(settings: ServiceSettings, field: str) -> int | None:
     """The days an auto-bounded window ``field`` holds once :func:`evaluate_retention_gate` has run
-    on ``settings``, without changing ``settings``: its auto-bound where it is unset and
-    ``[security].allow_keeping_phi_indefinitely`` is not, else its value. For a command that does
-    not run the gate but must judge as ``serve`` would (BACKLOG #5775). Raises ``ValueError`` for a
-    field that is not auto-bounded."""
+    on ``settings``, without changing ``settings``, for a command that does not run the gate but
+    must judge as ``serve`` would (BACKLOG #5775). None for a field that is not auto-bounded."""
     for window in auto_bounded_windows():
         if window.field == field and window.auto_bound_days is not None:
-            section = getattr(settings, window.reads_from.strip("[]"))
-            if not settings.retention.allow_unbounded_phi and field not in section.model_fields_set:
+            if _auto_bound_applies(settings, window):
                 return window.auto_bound_days
-            return int(getattr(section, field))
-    raise ValueError(f"{field!r} is not an auto-bounded retention window")
+            return int(getattr(getattr(settings, window.reads_from.strip("[]")), field))
+    return None
 
 
 def warn_only_windows() -> tuple[RetentionWindow, ...]:
@@ -418,11 +424,7 @@ def evaluate_retention_gate(
     # last use since #306; the 2026-07-30 ruling still covers it.) Since BACKLOG #1967 they are not
     # merely warned either: each needs a window or its own acknowledgement, below.
     if not settings.retention.allow_unbounded_phi:
-        defaulted = [
-            w
-            for w in auto_bounded_windows()
-            if w.field not in getattr(settings, w.reads_from.strip("[]")).model_fields_set
-        ]
+        defaulted = [w for w in auto_bounded_windows() if _auto_bound_applies(settings, w)]
         for window in defaulted:
             setattr(
                 getattr(settings, window.reads_from.strip("[]")),

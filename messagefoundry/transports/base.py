@@ -1312,15 +1312,16 @@ def may_archive(kind: ConnectorType, settings: Mapping[str, Any]) -> bool:
     could write an archive the ``.processed`` age sweep ages out (:class:`ProcessedArchive`), so
     that the sweep would run for it and resolve every connection's guarded directories (BACKLOG
     #5775). A connector declares it with an ``archives(settings)`` callable on what it registered,
-    so the caller asks without naming a connector type. It answers True wherever it cannot tell: a
-    type nothing has registered, and a registered builder that can prune an archive but declares
-    no ``archives`` callable."""
+    so the caller asks without naming a connector type. It answers True wherever it cannot tell: at
+    least a type nothing has registered, a builder that is not a class, such as a factory function
+    whose product cannot be seen, and a class that can prune an archive but declares no
+    ``archives`` callable."""
     builder = _SOURCES.get(kind)
-    if builder is None:
-        return True
     declare = getattr(builder, "archives", None)
     if callable(declare):
         return bool(declare(settings))
+    if not isinstance(builder, type):
+        return True
     return callable(getattr(builder, "prune_processed_archive", None))
 
 

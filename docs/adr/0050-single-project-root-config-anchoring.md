@@ -266,13 +266,19 @@ given** — which is exactly AC-6.
   **AMENDED 2026-11-20 (BACKLOG #5775):** an `env()` reference counts on a deployed connection, a
   lookup or a reference set. On a `deployed=False` connection, which is never built, it counts
   only in a setting its guarded directories come from, because the `.processed` archive sweep's
-  guard still resolves those. A managed engine given an explicit `[environments].base_dir` in its
+  guard still resolves those, and only where such a sweep could run: the effective
+  `[retention].processed_archive_days`, after the auto-bound, is above 0, the engine is handed
+  retention settings, and at least one deployed inbound may archive (a File inbound may unless
+  its `after_read` is a literal other than `move`). A caller that cannot name the window counts
+  them. A managed engine given an explicit `[environments].base_dir` in its
   resolved settings and a value provider that names a value file, as `serve` gives it, also runs
   this check at its first load and on every reload, a dry run included, so a reload that turns
   such a connection on is refused when the value file is absent. An embedder that lacks either
   gets no such check.
   → `tests/test_config_anchoring.py::test_explicit_root_env_only_on_not_deployed_connection_does_not_fail`
   → `tests/test_config_anchoring.py::test_reload_turning_on_an_env_connection_without_value_file_is_refused`
+  → `tests/test_anchor_archive_sweep_env.py::test_switched_off_directory_env_counts_only_where_a_sweep_reads_it`
+  → `tests/test_anchor_archive_sweep_env.py::test_managed_start_with_a_sweep_still_refuses_the_switched_off_directory`
 - **AC-4** — WHEN a project root is set AND the working directory differs from the resolved root, THE
   SYSTEM SHALL emit a single startup WARNING that names the resolved root, `<dir>/<env>.toml`,
   `messagefoundry.toml`, and `[store].path` (file **paths only**, no values), by stat-ing each member for

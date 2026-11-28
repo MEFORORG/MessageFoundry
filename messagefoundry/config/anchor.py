@@ -182,18 +182,17 @@ def _iter_settings_values(
 
     A ``deployed=False`` connection counts only for the settings its guarded directories come
     from (BACKLOG #5775). It is never built (ADR 0111 AC-1), so counting all of it failed the AC-3
-    check under an explicit root for a connection that is switched off. The ``.processed`` archive
-    sweep's guard still resolves those directory settings on every connection, deployed or not
-    (``RegistryRunner.archive_guard_dirs``), so they still count: with no value file, a missing
-    value there makes the sweep delete nothing, and an ``env(default=...)`` there makes the guard
-    protect the default directory rather than the one the value file would name. Turning the connection on is a config change that takes a reload, and a
-    reload runs the same check again (:func:`explicit_root_value_file_guard`).
-
+    check under an explicit root for a connection that is switched off. Where a ``.processed``
+    archive sweep could run (:func:`_sweep_may_resolve_guard_dirs`), its guard resolves those
+    directory settings on every connection, deployed or not (``RegistryRunner.archive_guard_dirs``),
+    so they count there: with no value file, a missing value there makes the sweep delete nothing,
+    and an ``env(default=...)`` there makes the guard protect the default directory rather than
+    the one the value file would name. Where no sweep could run they do not count.
     ``archive_window_days`` is the effective ``[retention].processed_archive_days``, after the
-    auto-bound, of the retention runner that would sweep, ``0`` where none runs. Where it is ``0``,
-    or no deployed inbound could archive (:func:`_sweep_may_resolve_guard_dirs`), no sweep reads
-    those directory settings, so they do not count. ``None``, a caller that cannot say, counts
-    them, which is the direction that fails closed.
+    auto-bound, of the retention runner that would sweep, ``0`` where none runs; ``None``, a caller
+    that cannot say, counts them, which is the direction that fails closed. Turning the connection
+    on is a config change that takes a reload, and a reload runs the same check again
+    (:func:`explicit_root_value_file_guard`).
     """
     from messagefoundry.transports.base import guard_dir_settings
 
@@ -245,8 +244,8 @@ def referenced_env_keys_in_graph(
     registry: Registry, *, archive_window_days: int | None = None
 ) -> list[str]:
     """The sorted, de-duplicated ``env()`` keys the loaded graph references, on its deployed
-    connections, in a switched-off connection's directory settings, and on every lookup and
-    reference set (:func:`_iter_settings_values`).
+    connections, in a switched-off connection's directory settings where a sweep could read them,
+    and on every lookup and reference set (:func:`_iter_settings_values`).
 
     The graph-wide analogue of :func:`messagefoundry.config.wiring.referenced_env_keys` (which is
     per-settings-dict). Empty ⇒ a zero-``env()`` deployment — the case ADR 0050 AC-3 must never

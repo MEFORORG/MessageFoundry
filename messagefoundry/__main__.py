@@ -1569,10 +1569,29 @@ def _resolve_offline_anchor(
         and not deferred
     ):
         env_dir = _env_dir_name(service_config)
-        rc = _check_env_file_present(config_dir, root, args.env, env_dir)
+        rc = _check_env_file_present(
+            config_dir,
+            root,
+            args.env,
+            env_dir,
+            archive_window_days=_offline_archive_window(args, service_config),
+        )
         if rc is not None:
             return rc
     return config_dir, service_config
+
+
+def _offline_archive_window(args: argparse.Namespace, service_config: str | None) -> int | None:
+    """The ``[retention].processed_archive_days`` serve's retention gate would leave, read from the
+    settings serve would load for these flags, for the AC-3 check (BACKLOG #5775). None, which
+    counts every setting the archive sweep could read, where those settings do not load."""
+    from messagefoundry.config.retention_classification import effective_window_days
+
+    cli: dict[str, dict[str, object]] = {"ai": {"environment": args.env}}
+    if args.project_root is not None:
+        cli["environments"] = {"base_dir": args.project_root}
+    settings, _ = _load_service_settings(service_config, cli=cli)
+    return None if settings is None else effective_window_days(settings, "processed_archive_days")
 
 
 def _offline_env_values(

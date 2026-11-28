@@ -982,7 +982,8 @@ class FileSource(SourceConnector):
                 "file source min_age_seconds must be a number of seconds, zero or more "
                 "(value withheld)"
             )
-        self.after_read: str = s.get("after_read", "move")  # "move" | "delete" | "leave" (#142)
+        # "move" | "delete" | "leave" (#142)
+        self.after_read: str = s.get("after_read", self._AFTER_READ_DEFAULT)
         if self.after_read not in ("move", "delete", "leave"):
             raise ValueError(
                 f"file source after_read must be 'move', 'delete', or 'leave', got "
@@ -2402,6 +2403,9 @@ class FileSource(SourceConnector):
                 _describe_os_error(exc, file_name=path.name),
             )
 
+    #: ``after_read`` where it is unset, read by ``__init__`` and :meth:`archives`.
+    _AFTER_READ_DEFAULT: ClassVar[str] = "move"
+
     #: The settings :meth:`guarded_dirs` reads, the only ones the guard resolves.
     guarded_setting_keys: ClassVar[tuple[str, ...]] = ("directory", "error_subdir")
 
@@ -2429,7 +2433,7 @@ class FileSource(SourceConnector):
         archive (:attr:`archiving`), for :func:`~messagefoundry.transports.base.may_archive`
         (BACKLOG #5775). An ``after_read`` that is not a string, an ``env()`` reference say, may
         resolve to ``"move"``, so it answers True."""
-        value = settings.get("after_read", "move")
+        value = settings.get("after_read", FileSource._AFTER_READ_DEFAULT)
         return not isinstance(value, str) or value == "move"
 
     @property
