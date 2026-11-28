@@ -3755,6 +3755,20 @@ def _staging_is_private(path: Path) -> bool:
     return all(sid in allowed for kind, _f, _r, sid in dacl.aces if kind not in _SDDL_DENY_TYPES)
 
 
+def _make_staging_root(root: Path) -> None:
+    """Make ``root`` if it is missing. On POSIX the directory this creates is ``0o755`` at most,
+    whatever the umask: a restore's ``--to`` directory is created here, and it is the store
+    directory the engine then mints its TLS key into, which the key-file check refuses in a
+    directory a group or other may write (vault BACKLOG #5636, #5656). It is the rule
+    ``api.tls._make_state_dir`` applies. A missing parent above it gets the umask's mode. On
+    Windows no mode is passed, as there, so the directory inherits its parent's access list. An
+    existing directory is left as it is."""
+    if sys.platform == "win32":
+        root.mkdir(parents=True, exist_ok=True)
+    else:
+        root.mkdir(mode=0o755, parents=True, exist_ok=True)
+
+
 def _open_staging(root: Path, prefix: str, *, secure: bool) -> _Staging:
     """Create a staging directory under ``root`` and take its lock before anything is written there.
 
@@ -3768,7 +3782,7 @@ def _open_staging(root: Path, prefix: str, *, secure: bool) -> _Staging:
     fails with a reason naming the directory, rather than staging plaintext the engine cannot
     protect. Falling back to a local directory was the other choice, and was not taken: the run's
     free-space check and its verify both name one staging root, and a second one would split them."""
-    root.mkdir(parents=True, exist_ok=True)
+    _make_staging_root(root)
     path = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
     if secure and not _staging_is_private(path):
         # Empty, so a leftover holds no plaintext; but it has no lock file, so no sweep will take it.

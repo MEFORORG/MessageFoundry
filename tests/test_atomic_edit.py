@@ -639,7 +639,7 @@ def test_a_foreign_owners_file_can_be_edited_again_on_windows(
         monkeypatch.setattr(store_mod, "_current_user_sid", lambda: _EDITOR_SID)
     else:
         engine = _SERVICE_SID
-        monkeypatch.setattr(atomic_edit, "_foreign_windows_owner", lambda _path: _SERVICE_SID)
+        monkeypatch.setattr(atomic_edit, "_foreign_windows_owner", lambda _owner: _SERVICE_SID)
 
     for text in (b"x = 1\n", b"x = 2\n"):
         atomic_edit.replace_validated(path, text, _noop)
@@ -895,7 +895,6 @@ def test_a_failed_list_write_still_restricts_the_file_on_windows(
         ("SY", _EDITOR_SID, True, "S-1-5-18"),
         ("BU", _EDITOR_SID, False, None),
         ("WD", _EDITOR_SID, False, None),
-        ("SY", None, False, None),
     ],
     ids=[
         "alias-is-self",
@@ -904,7 +903,6 @@ def test_a_failed_list_write_still_restricts_the_file_on_windows(
         "system",
         "users-is-never-granted",
         "everyone-is-never-granted",
-        "no-token",
     ],
 )
 def test_who_counts_as_another_owner(
@@ -925,7 +923,113 @@ def test_who_counts_as_another_owner(
     monkeypatch.setattr(store_mod, "_current_user_sid", lambda: editor)
     monkeypatch.setattr(restricted_mod, "administrators_enabled", lambda: admins)
 
-    assert atomic_edit._foreign_windows_owner(tmp_path / "x.toml") == foreign
+    path = tmp_path / "x.toml"
+    read = atomic_edit._owner_of(path)
+    assert read is not None
+    assert atomic_edit._foreign_windows_owner(read) == foreign
+
+
+@windows_only
+@pytest.mark.parametrize("unread", ["token", "token-broad-owner", "groups"])
+@pytest.mark.parametrize("refusal", [WiringError, None], ids=["refusal-type", "os-error"])
+def test_an_owner_the_edit_cannot_judge_is_refused_on_windows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unread: str,
+    refusal: type[Exception] | None,
+) -> None:
+    # With this process's token, or for an Administrators owner its groups, unread, the edit cannot
+    # tell whether another account owns the file, so it must not make the owner-only rewrite
+    # (vault BACKLOG #5619). RED at f74bea82c4a: the unread token or groups read as this account's
+    # own file, and the edit replaced it.
+    import messagefoundry.restricted_file as restricted_mod
+    import messagefoundry.store.store as store_mod
+
+    path = tmp_path / "connections.toml"
+    path.write_text(CONNECTIONS_TOML, encoding="utf-8")
+    before = path.read_bytes()
+    real_read = store_mod._read_dacl_sddl
+
+    def _administrators_own_it(target: Path, *, owner: bool = False) -> str | None:
+        return "O:BAD:P" if owner and target == path else real_read(target, owner=owner)
+
+    def _groups_unread() -> bool:
+        raise restricted_mod.RestrictedFileError("refused for the test")
+
+    def _users_own_it(target: Path, *, owner: bool = False) -> str | None:
+        return "O:BUD:P" if owner and target == path else real_read(target, owner=owner)
+
+    if unread.startswith("token"):
+        # A broad owner too: with no token the file could not be restricted to this account.
+        monkeypatch.setattr(store_mod, "_current_user_sid", lambda: None)
+        if unread == "token-broad-owner":
+            monkeypatch.setattr(store_mod, "_read_dacl_sddl", _users_own_it)
+    else:
+        monkeypatch.setattr(store_mod, "_read_dacl_sddl", _administrators_own_it)
+        monkeypatch.setattr(store_mod, "_current_user_sid", lambda: _EDITOR_SID)
+        monkeypatch.setattr(restricted_mod, "administrators_enabled", _groups_unread)
+    secured: list[Path] = []
+    monkeypatch.setattr(atomic_edit, "_secure_file", lambda target, **_kw: secured.append(target))
+
+    expected: type[Exception] = refusal if refusal is not None else OSError
+    with pytest.raises(
+        expected, match="was not changed: this process.s .* could not be read"
+    ) as caught:
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=refusal)
+
+    if refusal is None:
+        assert isinstance(caught.value, OSError) and caught.value.errno == errno.EACCES
+    assert path.read_bytes() == before
+    assert secured == []
+    assert _leftovers(path.parent) == []
+
+
+@windows_only
+@pytest.mark.parametrize("descriptor", [None, "D:P"], ids=["unreadable", "no-owner"])
+@pytest.mark.parametrize("refusal", [WiringError, None], ids=["refusal-type", "os-error"])
+def test_an_owner_that_cannot_be_read_is_refused_on_windows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    descriptor: str | None,
+    refusal: type[Exception] | None,
+) -> None:
+    # The edit cannot tell whether another account owns the file, so it must not make the
+    # owner-only rewrite, which would drop that account's grant (vault BACKLOG #5619). RED on
+    # origin/main: an unread owner read as this account's own, and the edit replaced the file.
+    import messagefoundry.store.store as store_mod
+
+    path = tmp_path / "connections.toml"
+    path.write_text(CONNECTIONS_TOML, encoding="utf-8")
+    before = path.read_bytes()
+    real_read = store_mod._read_dacl_sddl
+
+    def _owner_unread(target: Path, *, owner: bool = False) -> str | None:
+        return descriptor if owner and target == path else real_read(target, owner=owner)
+
+    monkeypatch.setattr(store_mod, "_read_dacl_sddl", _owner_unread)
+    secured: list[Path] = []
+    monkeypatch.setattr(atomic_edit, "_secure_file", lambda target, **_kw: secured.append(target))
+
+    expected: type[Exception] = refusal if refusal is not None else OSError
+    # A descriptor read with no owner in it is a volume that keeps none: its remedy is the volume.
+    match = (
+        "could not read which account owns it"
+        if descriptor is None
+        else "keeps no owner for its files.*on a volume that keeps owners and access lists, "
+        "such as NTFS"
+    )
+    with pytest.raises(expected, match=match) as caught:
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=refusal)
+
+    if refusal is None:
+        assert isinstance(caught.value, OSError) and caught.value.errno == errno.EACCES
+        text = caught.value.strerror or ""
+    else:
+        text = str(caught.value)
+    assert path.name in text and str(path.parent) not in text
+    assert path.read_bytes() == before
+    assert secured == []
+    assert _leftovers(path.parent) == []
 
 
 @EDITORS

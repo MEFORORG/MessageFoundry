@@ -8933,7 +8933,7 @@ def _key_file_access_gate(
     path: str,
     *,
     what: str,
-    remedy: str,
+    remedy: str | Callable[[], str],
     enforcing: bool,
     absent_ok: bool = False,
     engine_owned: bool = False,
@@ -8944,7 +8944,8 @@ def _key_file_access_gate(
     preflight for connection key files applies too (BACKLOG #3402). Under
     ``[security].enforcement = enforce`` a problem is an error and the answer is ``False``; under
     ``warn`` it is a warning and the start goes on. ``what`` names the file for the operator and
-    ``remedy`` says what to do about it. With ``absent_ok`` a missing file passes, for the loader
+    ``remedy`` says what to do about it, or is called for that text only when a problem is
+    reported, under ``warn`` as under ``enforce``. With ``absent_ok`` a missing file passes, for the loader
     to fail on. ``engine_owned`` is :func:`key_file_problem`'s, for a file only the engine writes."""
     from messagefoundry.config.key_file_access import key_file_problem
 
@@ -9005,12 +9006,29 @@ def _engine_account_name() -> str:
         return str(uid)
 
 
-def _generated_tls_key_remedy(state_dir: Path) -> str:
+def _generated_tls_key_remedy(state_dir: Path, *, file_backed_store: bool = True) -> str:
     """What :func:`_generated_tls_key_gate` tells the operator to do. It also covers the store
     directory the key sits in, which the check judges on every platform (vault BACKLOG #5636,
     #5657): on POSIX with the commands to fix its mode and owner, the path shell-quoted so they can
-    be pasted as printed, and on Windows in words, since a new pair would land in it again."""
+    be pasted as printed, and on Windows in words, since a new pair would land in it again.
+
+    ``file_backed_store`` is ``False`` for a PostgreSQL or SQL Server store, which keeps no data
+    in that directory: the pair is still minted beside ``[store].path``, unused for data there, so
+    the remedy says which directory that is rather than calling it the store's (vault BACKLOG
+    #5656)."""
     import shlex
+
+    if file_backed_store:
+        holder, place = "that is the store's directory", "the store"
+    else:
+        # The folder that holds the store path, as --db or [store].path names it, though such a
+        # store keeps no data there (api.tls.generated_state_dir).
+        holder = (
+            "that is the directory the engine mints its own pair in, the folder that holds its "
+            "store path (--db, or [store].path), which a PostgreSQL or SQL Server store keeps no "
+            "data in"
+        )
+        place = "that store path"
 
     remedy = (
         "Where the refusal names who owns the key itself, rather than the directory that "
@@ -9022,11 +9040,11 @@ def _generated_tls_key_remedy(state_dir: Path) -> str:
     if sys.platform != "win32":
         directory = shlex.quote(str(state_dir))
         remedy += (
-            "Where the refusal names the directory that holds it, that is the store's directory. "
+            f"Where the refusal names the directory that holds it, {holder}. "
             f"Where it names the directory's mode, remove the write bits: chmod go-w {directory}. "
             "Where it names the directory's owner, give it to the account the engine runs as: "
             f"chown {shlex.quote(_engine_account_name())} {directory}. "
-            "Where it names a link on its path, keep the store where no link above it, or folder "
+            f"Where it names a link on its path, keep {place} where no link above it, or folder "
             "holding or above one, is owned by an account other than root or the engine's own "
             "or may be written by a group or other without the sticky bit, since a new pair would be "
             "minted in the same place. Where it names a mount type, a part of the key's path is on that "
@@ -9035,11 +9053,11 @@ def _generated_tls_key_remedy(state_dir: Path) -> str:
         )
     else:
         remedy += (
-            "Where the refusal names the directory that holds it, that is the store's directory: "
-            "remove a broad group's right to delete files in it or change its access list, and "
+            f"Where the refusal names the directory that holds it, {holder}. In that "
+            "directory, remove a broad group's right to delete files in it or change its access list, and "
             "give it an owner that is not such a group. Where it names a folder, junction or link "
-            "on its path, keep "
-            "the store where no junction or link above it, or folder holding or above one, can be "
+            f"on its path, keep {place} "
+            "where no junction or link above it, or folder holding or above one, can be "
             "changed by an account the check does not trust (it trusts at least SYSTEM and "
             "Administrators, and the engine's own account unless it is Local service or Network "
             "service, or cannot be read). A new pair would be minted in the same place again. "
@@ -9057,6 +9075,7 @@ def _generated_tls_key_gate(settings: ServiceSettings, state_dir: Path, *, enfor
     or re-granted since. Only the generated pair, as the plan names it: an operator's own
     ``[api].tls_key_file`` is judged by :func:`_operator_tls_key_gate`."""
     from messagefoundry.api.tls import plan_api_tls_material
+    from messagefoundry.config.settings import StoreBackend
 
     plan = plan_api_tls_material(settings.api, state_dir=state_dir)
     if plan.source != "generated" or plan.key_file is None:
@@ -9064,7 +9083,11 @@ def _generated_tls_key_gate(settings: ServiceSettings, state_dir: Path, *, enfor
     return _key_file_access_gate(
         plan.key_file,
         what=f"the generated TLS private key {plan.key_file}",
-        remedy=_generated_tls_key_remedy(state_dir),
+        # Built only for a refusal: the POSIX remedy reads the engine's account name, which a
+        # passing start need not look up (vault BACKLOG #5656).
+        remedy=lambda: _generated_tls_key_remedy(
+            state_dir, file_backed_store=settings.store.backend == StoreBackend.SQLITE
+        ),
         enforcing=enforcing,
         engine_owned=True,  # only the engine mints this key, so its owner is vetted
     )
