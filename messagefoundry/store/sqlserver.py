@@ -16378,10 +16378,14 @@ class SqlServerStore(ServerCipherWalk):
         """store.py's ``MessageStore.recheck_reseal_outcome`` states the contract (vault
         BACKLOG #5635)."""
         if self._refused_by_pass is not None:
-            self._reseal_outcome = classify_unrotated(
+            narrowed = classify_unrotated(
                 self._row_sealer,
                 await self._unrotated_seals(recheck=True),
                 pass_refused=self._refused_by_pass,
+            )
+            self._reseal_outcome = replace(
+                classify_unrotated(self._row_sealer, await self._unrotated_seals()),
+                appeared=narrowed.appeared,
             )
         return self._reseal_outcome
 

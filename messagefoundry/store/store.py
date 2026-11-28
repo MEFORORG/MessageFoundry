@@ -5731,7 +5731,6 @@ RESEALED_SEAL_COLUMNS: Final = (
     ("users", "authz_seal", ""),
     ("roles", "seal", ""),
     ("pending_approvals", "seal", " AND status IN ('pending', 'executing', 'interrupted')"),
-    # Narrowed to the maps the role pass re-seals (AD_MAPS) by unrotated_seal_queries.
     ("authority_set_seal", "seal", ""),
 )
 
@@ -5772,12 +5771,8 @@ def unrotated_seal_queries(
     placeholder: str, *, collate: str = "", recheck: bool = False
 ) -> tuple[tuple[str, str], ...]:
     """``(table, SELECT)`` for each of :data:`RESEALED_SEAL_COLUMNS`: its seals that are not blank
-    and do not name the active key, whose ``LIKE`` pattern the one ``placeholder`` takes. Each
-    backend runs these after its re-seal passes and hands the rows to ``classify_unrotated``.
-    ``collate`` is SQL Server's binary collation. Each filter must select no seal its re-seal
-    pass does not also select: ``classify_unrotated`` counts a refused seal beyond its pass's own
-    refusals as written during the run, so a wider filter here would fail every rotation on a
-    seal no pass reaches (vault BACKLOG #5635)."""
+    and do not name the active key, whose ``LIKE`` pattern the one ``placeholder`` takes.
+    ``collate`` is SQL Server's binary collation."""
     # On the recheck read only, the maps the role pass re-seals, so a stray row it never reaches
     # is not read as a seal written during the run (vault BACKLOG #5635). The unheld checks read
     # every row. The names are code constants.
@@ -21237,10 +21232,16 @@ class MessageStore:
         #5635). ``reencrypt_to_active`` runs it last, and ``rotate-key`` again right before its
         audit roll."""
         if self._refused_by_pass is not None:
-            self._reseal_outcome = classify_unrotated(
+            # Every count from the full read, so the refused note still names a stray map row;
+            # only ``appeared`` from the read narrowed to the maps the role pass re-seals.
+            narrowed = classify_unrotated(
                 self._row_sealer,
                 await self._unrotated_seals(recheck=True),
                 pass_refused=self._refused_by_pass,
+            )
+            self._reseal_outcome = replace(
+                classify_unrotated(self._row_sealer, await self._unrotated_seals()),
+                appeared=narrowed.appeared,
             )
         return self._reseal_outcome
 

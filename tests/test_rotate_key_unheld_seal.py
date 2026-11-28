@@ -436,3 +436,24 @@ def test_an_unheld_seal_written_during_the_cell_passes_stops_the_run_and_names_i
     assert f"seal key id(s) {UNHELD_KEY_ID} in roles" in captured.err
     rows = asyncio.run(_rows(db, key_b, key_a))
     assert rows[_DEK].fingerprint == dek_fingerprint(_key_id(key_a))  # no stamp
+
+
+def test_a_malformed_stray_map_row_is_still_named_in_the_refused_note(
+    rig: tuple[Path, Path, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The refused note counts a directory-map row under a name no pass re-seals, as on main: the
+    recheck before the roll narrows only what counts as written during the run."""
+    db, uploads, key_a, key_b = rig
+    asyncio.run(
+        _raw_for(db)(
+            "INSERT INTO authority_set_seal (name, seal) VALUES (?, ?)",
+            ("stray_map", MALFORMED_SEAL),
+        )
+    )
+    _env(monkeypatch, key_b, key_a, uploads)
+    assert main(["rotate-key", "--db", str(db)]) == 0, capsys.readouterr()
+    captured = capsys.readouterr()
+    assert "OK:" in captured.out
+    assert "note: 1 user, role, open approval or directory-map record(s) were left" in captured.out
