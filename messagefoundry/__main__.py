@@ -13142,9 +13142,8 @@ class _UploadsRootLost(Exception):
 
 class _StrayDirectoryMapSeals(Exception):
     """``rotate-key``'s open found ``authority_set_seal`` rows under names no re-seal pass reaches,
-    with a seal that is malformed or under a held prior key (vault BACKLOG #5635, owner ruling
-    2026-11-28). Raised from the open's ``before_first_write`` hook, so before the rotation record
-    opens and before any write."""
+    with a seal that is not under the active key (vault BACKLOG #5635, owner ruling 2026-11-28).
+    Raised from the open's ``before_first_write`` hook, so before the rotation record opens."""
 
     def __init__(self, names: list[object]) -> None:
         super().__init__(len(names))
@@ -13433,18 +13432,13 @@ def _rotate_key(args: argparse.Namespace) -> int:
             # included, leaves any record it opened open until a run closes it.
             nonlocal record_named
             # Vault BACKLOG #5635, owner ruling 2026-11-28 ("Refuse at pre-flight"): a directory-map
-            # row no re-seal pass reaches, malformed or under a held prior key, stops the run here,
-            # before the rotation record opens and before any write. One under a key the run does
-            # not hold is left to the store pass's pre-flight, which names its seal key id.
+            # row no re-seal pass reaches, with a seal not under the active key, stops the run
+            # here, before the rotation record opens.
             sealer_of = getattr(opening, "row_sealer", None)
             strays_of = getattr(opening, "stray_directory_map_seals", None)
             sealer = sealer_of() if callable(sealer_of) else None
             if isinstance(sealer, RowSealer) and callable(strays_of):
-                stray = [
-                    name
-                    for name, seal in await strays_of()
-                    if not sealer.is_active(seal) and not sealer.names_unheld_key(seal)
-                ]
+                stray = [name for name, seal in await strays_of() if not sealer.is_active(seal)]
                 if stray:
                     raise _StrayDirectoryMapSeals(stray)
             # Every backend's store has cipher_info(); the hook is typed for any of them.
@@ -13638,31 +13632,19 @@ def _rotate_key(args: argparse.Namespace) -> int:
         # Vault BACKLOG #5635, owner ruling 2026-11-28. Names are stored values, so each is shown
         # through repr, which escapes any control character.
         texts = [name for name in exc.names if isinstance(name, str)]
-        # A NULL or non-text name gets no DELETE line: no ``name = '<text>'`` matches it.
         others = [
             "NULL" if name is None else type(name).__name__
             for name in exc.names
             if not isinstance(name, str)
         ]
         shown = ", ".join([repr(name) for name in texts] + [f"a {kind} name" for kind in others])
-        remedy = (
-            " Remove each row named as text with every engine stopped (DELETE FROM "
-            "authority_set_seal WHERE name = <name>)."
-            if texts
-            else ""
-        ) + (
-            " A row whose name is NULL or not text cannot be named here: inspect the "
-            "authority_set_seal table and remove it there with every engine stopped."
-            if others
-            else ""
-        )
         print(
             f"error: rotation refused -- the authority_set_seal table holds {len(exc.names)} "
             f"directory-map row(s) under a name no re-seal pass reaches (name {shown}), with a "
             "seal that is malformed or under a prior key. rotate-key cannot re-seal such a row, "
             "so retiring that key would leave it under none. Nothing was rotated: the check ran "
-            "in the store open, before the rotation record opened." + remedy + " Then re-run "
-            "rotate-key.",
+            "in the store open, before the rotation record opened. Remove each such row from the "
+            "authority_set_seal table with every engine stopped. Then re-run rotate-key.",
             file=sys.stderr,
         )
         return 1

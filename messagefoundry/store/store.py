@@ -21234,8 +21234,8 @@ class MessageStore:
 
     async def stray_directory_map_seals(self) -> list[tuple[object, str]]:
         """``(name, seal)`` for each ``authority_set_seal`` row with a seal under a name outside
-        :data:`AD_MAPS`, which no re-seal pass reaches; ``rotate-key`` refuses on them before its
-        first write (vault BACKLOG #5635). Unchecked and unfiltered by key."""
+        :data:`AD_MAPS`, which no re-seal pass reaches (vault BACKLOG #5635). Unchecked and
+        unfiltered by key."""
         async with self._read() as db:
             cur = await db.execute("SELECT name, seal FROM authority_set_seal WHERE seal <> ''")
             rows = await cur.fetchall()

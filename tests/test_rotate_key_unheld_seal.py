@@ -105,6 +105,15 @@ async def _user_with_totp(db: Path, key: str) -> None:
         await store.close()
 
 
+def _dump(db: Path) -> list[str]:
+    """The whole store as ``iterdump`` writes it, read with no store key."""
+    conn = sqlite3.connect(db)
+    try:
+        return list(conn.iterdump())
+    finally:
+        conn.close()
+
+
 def _snapshot(db: Path) -> dict[str, list[tuple[Any, ...]]]:
     """Every column of every users and roles row, read with no store key."""
     conn = sqlite3.connect(db)
@@ -386,7 +395,11 @@ def test_a_stray_map_row_no_pass_reaches_refuses_at_the_pre_flight(
     assert "OK:" not in captured.out
     assert "rotation refused -- the authority_set_seal table holds 1" in captured.err
     assert "(name 'stray')" in captured.err
-    assert "DELETE FROM authority_set_seal" in captured.err
+    assert (
+        "Remove each such row from the authority_set_seal table with every engine stopped."
+        in captured.err
+    )
+    assert "DELETE FROM" not in captured.err
     assert _snapshot(db) == before
     rows = asyncio.run(_rows(db, key_a))
     assert rows[_DEK].fingerprint == before_rows[_DEK].fingerprint  # no stamp
@@ -399,29 +412,33 @@ def test_a_stray_map_row_no_pass_reaches_refuses_at_the_pre_flight(
     assert "OK:" in capsys.readouterr().out
 
 
-def test_a_stray_map_row_under_a_key_not_supplied_still_stops_the_pre_flight(
+def test_a_stray_map_row_under_a_key_not_supplied_refuses_at_the_pre_flight(
     rig: tuple[Path, Path, str, str],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """The unheld checks read every directory-map row, not only the names the role pass re-seals:
-    a stray row sealed under a key the run does not hold stops the run before any write, as on
-    main."""
+    """A stray directory-map row sealed under a key the run does not hold is refused at the same
+    pre-flight as one under a held prior key (Manager decision d20261128T193156514-a19fcc): no pass
+    re-seals it whichever key is supplied, so the run no longer sends the operator to supply the
+    prior key first. The whole store, compared by ``iterdump``, is unchanged."""
     db, uploads, key_a, key_b = rig
     asyncio.run(
         _raw_for(db)(
             "INSERT INTO authority_set_seal (name, seal) VALUES (?, ?)", ("stray_map", UNHELD_SEAL)
         )
     )
-    before = _snapshot(db)
+    before = _dump(db)
     _env(monkeypatch, key_b, key_a, uploads)
     assert main(["rotate-key", "--db", str(db)]) == 1
     captured = capsys.readouterr()
-    assert _snapshot(db) == before
+    assert _dump(db) == before
     assert "OK:" not in captured.out
-    assert "Nothing was written by this pass" in captured.err
-    assert "in authority_set_seal" in captured.err
-    assert UNHELD_KEY_ID in captured.err
+    assert "rotation refused -- the authority_set_seal table holds 1" in captured.err
+    assert "(name 'stray_map')" in captured.err
+    assert (
+        "Remove each such row from the authority_set_seal table with every engine stopped."
+        in captured.err
+    )
 
 
 @pytest.mark.parametrize(
@@ -481,7 +498,10 @@ def test_a_stray_map_row_with_a_null_name_gets_no_delete_line(
     assert "rotation refused -- the authority_set_seal table holds 1" in captured.err
     assert "(name a NULL name)" in captured.err
     assert "DELETE FROM" not in captured.err
-    assert "inspect the authority_set_seal table" in captured.err
+    assert (
+        "Remove each such row from the authority_set_seal table with every engine stopped."
+        in captured.err
+    )
     assert "before any write" not in captured.err
     assert "backup" not in captured.err
 
