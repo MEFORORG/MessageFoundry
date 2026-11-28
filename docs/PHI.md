@@ -1250,7 +1250,10 @@ per tier which of those its code provides, and an operator carries the rest
   #1560), and for dead rows at **every** stage by `purge_dead_letters`; `response.body` is set to
   `NULL` in place by the same pass;
   `shared_body.body` is refcount-decremented and GC'd at 0 when its **last** referrer is purged;
-  streaming attachments are decref'd + GC'd at 0 (plus a startup `sweep_orphan_attachments`).
+  streaming attachments are decref'd + GC'd at 0 (plus a startup `sweep_orphan_attachments`;
+  on a store that engine shards or cluster nodes share, it reclaims only refcount-0 attachments
+  older than an hour, so one orphaned within the hour before a restart stays at rest until a later
+  restart).
   The legacy SQL Server `outbox.payload` no longer exists to be purged — its rows were folded into
   `queue` and the table DROPped ([§2](#2-where-phi-lives--data-at-rest-inventory)), so they now ride the
   same window as any other outbound row. `[store].uploads_dir` blobs auto-prune
@@ -1453,7 +1456,10 @@ on the store-file ACL plus the volume/whole-DB layer for the rest.
   `[retention].connection_event_retention_hours`.
 - `attachment` header + `message_attachment` linkage — the join rows are `DELETE`d and the header's
   `refcount` decremented (GC at 0) inside `purge_message_bodies` / `purge_dead_letters`
-  (`_release_message_attachments`), with a startup `sweep_orphan_attachments` reclaiming orphans.
+  (`_release_message_attachments`), with a startup `sweep_orphan_attachments` reclaiming orphans;
+  on a store that engine shards or cluster nodes share, it reclaims only refcount-0 attachments
+  older than an hour, so one orphaned within the hour before a restart stays at rest until a later
+  restart.
 - `secret_rotation_meta`, its `secret_rotation_meta.fingerprint` cell included — **no purge path on any
   backend**; one row per tracked secret, replaced in place by the watcher's upsert (all three backends
   since #1186).
@@ -2583,7 +2589,7 @@ method exists for `Store`-protocol completeness and deliberately does nothing), 
 | `purge_reference_snapshots` (`reference.value` + its key columns) | `[retention].reference_snapshot_days`; `0` = keep forever | `DELETE` of whole rows for a set config **no longer declares** whose `reference_version.synced_at` predates the cutoff — eligibility is re-asserted **inside** the delete (a config reload can commit a fresh snapshot between the decision and the statement). The `reference_version` pointer **survives** with its version bumped to `purged:<v>` and `row_count = 0`, which is what makes a cluster follower converge — `converge_reference_cache` only reloads a set whose version CHANGED, so leaving it would let a follower serve purged PHI from RAM until restart, and deleting the pointer is worse (converge only adds names present in a fresh read). **Orphan-only** — a declared set is never purged | enforced | **enforced** | **enforced** |
 | `purge_alert_instances` (incl. `alert_instance.reason`) | same window as connection events | `DELETE` by `resolved_at`, **RESOLVED instances only** | enforced | **enforced** | **enforced** |
 | `strip_embedded_documents` | per-inbound `prune_documents_after` + `prune_documents_min_bytes` (**no global default** — nothing is stripped without an override) | in-place strip of bulky base64 documents; sets `messages.documents_pruned`. A compare-and-swap guard keeps a body purge or re-seal that lands between the strip's read and its write from being overwritten; the guard, and its limit on PostgreSQL and SQL Server, are stated in the `messagefoundry/store/document_strip.py` module docstring (BACKLOG #5651) | enforced | **enforced** | **enforced** |
-| Streaming-attachment release (`release_message_attachments`) | rides the two body windows | refcount decref + GC at 0, plus a startup `sweep_orphan_attachments` | enforced | **enforced** | **enforced** |
+| Streaming-attachment release (`release_message_attachments`) | rides the two body windows | refcount decref + GC at 0, plus a startup `sweep_orphan_attachments`; on a store that engine shards or cluster nodes share, that sweep reclaims only refcount-0 attachments older than an hour, so one orphaned within the hour before a restart stays at rest until a later restart | enforced | **enforced** | **enforced** |
 | Application **log-file** sweep + compression (`app_log_days`, `app_log_compress_days`) | `[retention].app_log_days` / `[retention].app_log_compress_days` over `[logging].log_dir` | `DELETE` of `.log`/`.txt` files by **mtime** (content never read), plus optional in-place **gzip** of aged files — free-space prechecked, and the archive is decompressed off disk and compared byte-for-byte **before** the original is removed (a failure keeps the original). Bytes are read to compress/verify but never logged or exported; the archive inherits the source mtime, so the delete window still ages it out | enforced | enforced | enforced |
 | File-source **.processed** sweep (`processed_archive_days`) | `[retention].processed_archive_days` (auto-bounded at 30 on a PHI instance) over each bound File inbound's `processed_subdir` | `DELETE` of regular files one level deep by archive time: **mtime**, which the File source sets as it archives, and on POSIX the later of that and ctime, which a later change to the copy's metadata also moves; content never read, no file name logged, never through a link; refused for an archive directory that is or holds any configured inbound's watch or `.error` directory or any File outbound's target directory, or one of the engine's own directories; the refusals are listed under `processed_archive_days` in [CONFIGURATION.md](CONFIGURATION.md). Filesystem, so the store backend does not matter | enforced | enforced | enforced |
 | `wal_checkpoint` | `[retention].wal_checkpoint_seconds` (default `3600`, on) | `PRAGMA wal_checkpoint(TRUNCATE)`, after the pass's purges; PASSIVE, which does not truncate, while a DR snapshot copy runs (BACKLOG #1937) | enforced | **no-op (DBA-owned)** — log management is `.ldf` backup / recovery model | **no-op (DBA-owned)** — checkpointer/autovacuum |
