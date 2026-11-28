@@ -16864,9 +16864,8 @@ class AuthService:
         def reauth_detail(*, interrupted: bool = False, clear_id: str | None = None) -> str:
             return _json(
                 {
-                    # The re-proof's verdict, not the elevation's: session_lost says whether
-                    # anything was granted. A correct password on a session lost at its stamp or
-                    # rotation keeps ok true, so its row does not read as a session already gone,
+                    # The re-proof's verdict, not the elevation's. A correct password on a session
+                    # lost at its stamp or rotation keeps ok true, so its row does not read as a session already gone,
                     # which judges no password (BACKLOG #5900). ok is false on at least a wrong
                     # password, a session already gone, a demoted directory account, and a
                     # proof whose re-read of the account found no row.
