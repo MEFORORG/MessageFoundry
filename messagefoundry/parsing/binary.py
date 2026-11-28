@@ -46,6 +46,7 @@ from messagefoundry.parsing._builtin_hl7 import (
     escape_leaf_alters,
     header_line_head,
 )
+from messagefoundry.parsing.peek import starts_with_msh
 
 if TYPE_CHECKING:
     # Type-only import: keep parsing.message out of this module's *runtime* imports so the dependency
@@ -941,6 +942,7 @@ def strip_documents(
     min_bytes: int = 0,
     content_type: str | None = None,
     on_unwritable: Callable[[], object] | None = None,
+    on_unparsed: Callable[[], object] | None = None,
 ) -> tuple[str, int, int]:
     """Strip embedded documents from a stored ``raw`` body in place, returning
     ``(new_raw, documents_stripped, bytes_reclaimed)`` (#47, ADR 0042).
@@ -967,17 +969,27 @@ def strip_documents(
     (BACKLOG #5972), when one of its OBX segments has ``OBX-2`` ``ED``: the document it claims
     outlives its strip window. The claim is all it judges, since under some such headers no OBX-5
     component reads as written, so it is called too for an ED value the strip would not strip
-    under a readable header, such as one under ``min_bytes``, not Base64, or empty."""
+    under a readable header, such as one under ``min_bytes``, not Base64, or empty.
+
+    ``on_unparsed`` is called, with nothing, once for a body holding ``OBX`` that is returned
+    unchanged without being examined, so a document it may hold outlives its strip window
+    (BACKLOG #5916): one whose first eight characters hold ``MSH`` but which does not parse, and
+    one that the parser reads as opening with ``MSH`` past leading white space longer than those
+    eight characters allow for. It judges no ED claim, since neither body is read as segments."""
     pruned_at = time.time() if pruned_at is None else pruned_at
     if is_document_tombstone(raw):
         return raw, 0, 0  # already stripped — idempotent
     if is_marked(raw):
         return _strip_whole_body_mfb64(raw, pruned_at, min_bytes, content_type)
-    if "OBX" in raw and "MSH" in raw[:8]:
-        # Only attempt the HL7/OBX path on something that looks like an HL7 message (starts with MSH).
-        # A non-HL7 body that merely contains the substring "OBX" is left untouched by the parse guard
-        # below (a parse failure / no OBX-5 ED → returned unchanged).
-        return _strip_obx_ed(raw, pruned_at, min_bytes, on_unwritable)
+    if "OBX" not in raw:
+        return raw, 0, 0
+    if "MSH" in raw[:8]:
+        # Only attempt the HL7/OBX path on something that looks like an HL7 message (starts with
+        # MSH). A non-HL7 body that merely contains the substring "OBX" is left untouched by the
+        # parse guard below (a parse failure / no OBX-5 ED → returned unchanged).
+        return _strip_obx_ed(raw, pruned_at, min_bytes, on_unwritable, on_unparsed)
+    if on_unparsed is not None and starts_with_msh(raw):
+        on_unparsed()  # an HL7 body the eight-character test above does not reach
     return raw, 0, 0
 
 
@@ -1034,12 +1046,17 @@ def strip_documents_in_hl7(
 
 
 def _strip_obx_ed(
-    raw: str, pruned_at: float, min_bytes: int, on_unwritable: Callable[[], object] | None
+    raw: str,
+    pruned_at: float,
+    min_bytes: int,
+    on_unwritable: Callable[[], object] | None,
+    on_unparsed: Callable[[], object] | None,
 ) -> tuple[str, int, int]:
     """Parse ``raw`` as HL7, strip its OBX-5 ED embeds, and re-encode. Returns the original unchanged on
-    a parse failure, on a header ``Message`` refuses every write to (a short MSH-2 whose separators
-    repeat, BACKLOG #5972; calling ``on_unwritable`` first where an OBX claims a document), or when
-    nothing was stripped (so the caller skips the write)."""
+    a parse failure (calling ``on_unparsed`` first, BACKLOG #5916), on a header ``Message`` refuses
+    every write to (a short MSH-2 whose separators repeat, BACKLOG #5972; calling ``on_unwritable``
+    first where an OBX claims a document), or when nothing was stripped (so the caller skips the
+    write)."""
     # Local import keeps the one-way dependency (message.py imports binary.py, never the reverse) — the
     # cycle is broken by importing inside the function, not at module top.
     from messagefoundry.parsing.message import Message
@@ -1047,7 +1064,10 @@ def _strip_obx_ed(
     try:
         message = Message.parse(raw)
     except Exception:
-        # A malformed body that merely looked like HL7 — never crash a retention pass on it.
+        # A malformed body that merely looked like HL7 — never crash a retention pass on it. The
+        # skip is reported, since a document it holds outlives its window; this codec logs nothing.
+        if on_unparsed is not None:
+            on_unparsed()
         return raw, 0, 0
     if message._delimiters_collide():
         # No write to it can be read back, so no document of it can be tombstoned, and under
