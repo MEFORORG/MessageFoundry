@@ -3261,10 +3261,14 @@ interface KeptProjection {
 }
 
 /**
- * Where the chain stood when a render read the buffer it projects ({@link QueuedEditRebaser.mark}): a
- * chain position. Positions are never reused, so a mark from an earlier chain names no buffer.
+ * Where the chain stood when a render read the buffer it projects ({@link QueuedEditRebaser.mark}): the
+ * chain's end position then, and whether the buffer read was exactly that end. Positions are never
+ * reused, so a mark from an earlier chain names no buffer.
  */
-export type ChainMark = number;
+export interface ChainMark {
+  readonly seq: number;
+  readonly exact: boolean;
+}
 
 /**
  * Carries an edit's `expectSrc` forward over the param writes applied since the page it was made on
@@ -3282,7 +3286,9 @@ export type ChainMark = number;
  * Every projection gets an id, which the page echoes in each edit ({@link EditMessage.projection}), and
  * a BASE: the chain position of the buffer it was projected from. The provider takes it with
  * {@link mark} when render reads the buffer, before the parse is awaited, so a render that finishes
- * after a write has landed still names the buffer the page shows, by position, never by matching text.
+ * after a write has landed still names the buffer the page shows by position: the chain's end at the
+ * read, or the write after it when the render read that write's output before it was recorded. Buffer
+ * text only confirms that position, never picks one.
  * The rebaser keeps the newest projection and the one before it when that one still has a base, and
  * drops every write before the older base. An edit from any other projection is sent as posted.
  *
@@ -3375,12 +3381,36 @@ export class QueuedEditRebaser {
     return ++this.arrivals;
   }
 
-  /** The chain's position when `source` is its end, or `undefined`. Call it where render reads the buffer. */
+  /**
+   * Where the chain stands as render reads `source`, or `undefined` when there is no chain. Call it where
+   * render reads the buffer. A buffer that is not the chain's end may be the output of a write applied
+   * but not yet recorded, which {@link project} then finds at the next position.
+   */
   mark(source: string): ChainMark | undefined {
-    if (this.start === undefined || source !== this.bufferAt(this.endSeq)) {
+    if (this.start === undefined) {
       return undefined;
     }
-    return this.endSeq;
+    return { seq: this.endSeq, exact: source === this.bufferAt(this.endSeq) };
+  }
+
+  /**
+   * The chain position of `source` for a render that read it at `at`. A buffer read at the chain's end
+   * is that position. Any other buffer is placed only at the position just after `at`: writes are applied
+   * one at a time, so the only write a render can read before it is recorded is the next one, typed or
+   * picked (BACKLOG #5943). A buffer it is not, such as one after an undo, has no position. With no
+   * usable mark, `source` is placed only at the chain's end.
+   */
+  private locate(source: string, at: ChainMark | undefined): number | undefined {
+    if (this.start === undefined) {
+      return undefined;
+    }
+    if (at !== undefined && at.seq >= this.startSeq) {
+      const seq = at.exact ? at.seq : at.seq + 1;
+      if (this.bufferAt(seq) === source) {
+        return seq;
+      }
+    }
+    return source === this.bufferAt(this.endSeq) ? this.endSeq : undefined;
   }
 
   /**
@@ -3388,7 +3418,7 @@ export class QueuedEditRebaser {
    * render read it. A projection with no position in the chain starts a new chain at its buffer.
    */
   project(id: number, source: string, at?: ChainMark): void {
-    const base = at !== undefined && this.bufferAt(at) === source ? at : this.mark(source);
+    const base = this.locate(source, at);
     const prevId = this.latest;
     const prev = prevId === undefined ? undefined : this.projections.get(prevId);
     this.projections = new Map();

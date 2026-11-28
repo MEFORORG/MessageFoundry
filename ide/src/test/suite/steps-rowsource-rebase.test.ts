@@ -215,6 +215,74 @@ suite("Steps edit -- the rebaser keeps the shown projection's buffer by position
     assert.strictEqual(r.rebase(fromOne, () => b2), fromOne, "projection 1 is no longer kept");
   });
 
+  // A row with three params, so an edit of one can be told from writes of the other two.
+  const row = (a: string, b: string, c: string): string => `    op(a=${a}, b=${b}, c=${c})`;
+  const src = (a: string, b: string, c: string): string => ["@handler", "def h(msg):", row(a, b, c), "    return msg"].join("\n");
+  const e = (name: string, value: string, expectSrc: string, projection: number): EditMessage => ({
+    command: "edit",
+    handler: "h",
+    lineStart: 3,
+    lineEnd: 3,
+    name,
+    value,
+    expectSrc,
+    projection,
+  });
+
+  test("a render that read a typed write's buffer before the write was recorded keeps the chain", () => {
+    // BACKLOG #5943, the Lander's hold N1 on e91cdde225b. The render read b1 between W1's document
+    // change and record(W1), so b1 was not yet the chain's end; by the time it completes, page 1 has
+    // also typed W2. Restarting the chain at b1 dropped projection 1's writes, and page 2's edit of a
+    // third param was refused as stale.
+    const r = new QueuedEditRebaser();
+    const b0 = src("0", "0", "0");
+    const b1 = src("1", "0", "0");
+    const b2 = src("1", "1", "0");
+    r.project(1, b0);
+    const at = r.mark(b1); // the debounced render reads b1 before W1 is recorded
+    r.record(e("a", "1", row("0", "0", "0"), 1), { before: b0, after: b1 }, "typed");
+    const w2 = r.rebase(e("b", "1", row("0", "0", "0"), 1), () => b1);
+    assert.strictEqual(w2.expectSrc, row("1", "0", "0"));
+    r.record(w2, { before: b1, after: b2 }, "typed");
+    r.project(2, b1, at); // the render completes: page 2 shows b1
+    const c = e("c", "5", row("1", "0", "0"), 2);
+    assert.strictEqual(r.rebase(c, () => b2).expectSrc, row("1", "1", "0"), "written over W2, as on main");
+    // The owner's ruling of 2026-11-28 on finding 1 of the e91cdde225b review stands: page 2 never
+    // showed page 1's typed b, so its own edit of b is sent as posted and refused.
+    const b = e("b", "2", row("1", "0", "0"), 2);
+    assert.strictEqual(r.rebase(b, () => b2), b, "a same-param edit over the previous page's typed write");
+  });
+
+  test("such a render is placed at the write it read, never at an earlier buffer with the same text", () => {
+    // Page 1 types a=1, a=0, a=1: W3's output repeats W1's. The render reads it before record(W3).
+    const r = new QueuedEditRebaser();
+    const b0 = src("0", "0", "0");
+    const b1 = src("1", "0", "0");
+    r.project(1, b0);
+    r.record(e("a", "1", row("0", "0", "0"), 1), { before: b0, after: b1 }, "typed");
+    r.record(e("a", "0", row("1", "0", "0"), 1), { before: b1, after: b0 }, "typed");
+    const at = r.mark(b1);
+    r.record(e("a", "1", row("0", "0", "0"), 1), { before: b0, after: b1 }, "typed");
+    const b2 = src("1", "1", "0");
+    r.record(e("b", "1", row("1", "0", "0"), 1), { before: b1, after: b2 }, "typed");
+    r.project(2, b1, at);
+    // Page 2 shows W3's a=1, so its own edit of a is carried over W4, which wrote b.
+    assert.strictEqual(r.rebase(e("a", "5", row("1", "0", "0"), 2), () => b2).expectSrc, row("1", "1", "0"));
+  });
+
+  test("a render of a buffer the chain did not write, such as after an undo, still restarts the chain", () => {
+    const r = new QueuedEditRebaser();
+    const b0 = src("0", "0", "0");
+    const b1 = src("1", "0", "0");
+    r.project(1, b0);
+    r.record(e("a", "1", row("0", "0", "0"), 1), { before: b0, after: b1 }, "typed");
+    r.project(2, b1, r.mark(b1));
+    r.project(3, b0, r.mark(b0)); // an undo, unrecorded, renders b0
+    // A redo, also unrecorded, puts b1 back before page 3 is projected again.
+    const c = e("c", "5", row("0", "0", "0"), 3);
+    assert.strictEqual(r.rebase(c, () => b1), c, "a change between recorded writes leaves the edit as posted");
+  });
+
   test("a mark taken before the chain was replaced does not name a position in the new chain", () => {
     const r = new QueuedEditRebaser();
     const b0 = source();
