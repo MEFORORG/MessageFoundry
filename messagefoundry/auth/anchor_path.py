@@ -525,8 +525,9 @@ _TRAILING = "a name in the path ends in a space or a dot"
 def walk_name_cause(name: str, child: str, *, device: bool) -> WalkCause | None:
     """Why :func:`windows_chain` stops at the one ``name`` it reached as ``child``, before probing
     it, or ``None``: a stream name, a name ending in a space or a dot, and, where ``device`` is set,
-    a DOS device name (:data:`_DOS_DEVICE_NAMES`). The one copy of the walk's name rules, so a
-    caller that clears a name with one probe instead of the walk reads the same rules."""
+    a DOS device name (:data:`_DOS_DEVICE_NAMES`). The walk's own copy of its name rules, so a
+    caller that clears a name with one probe instead of the walk reads the same rules.
+    ``config/wiring.py``'s config walk keeps a separate copy, without the device-name rule."""
     if ":" in name:
         return WalkCause.plain(_STREAM)
     if name.endswith((" ", ".")) and name not in (".", ".."):

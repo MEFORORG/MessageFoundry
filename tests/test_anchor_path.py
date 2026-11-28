@@ -645,7 +645,7 @@ def test_a_share_folder_named_like_a_device_is_still_a_share() -> None:
 
 
 def test_walk_name_cause_is_the_walks_name_rule() -> None:
-    """The one copy of the walk's name rules, which the ODBC entry shortcut reads too."""
+    """The walk's own name rules, which the ODBC entry shortcut reads too."""
     assert ap.walk_name_cause("ca.pem", r"C:\x\ca.pem", device=True) is None
     assert ap.walk_name_cause("ca.pem:s", r"C:\x\ca.pem:s", device=False) is not None
     assert ap.walk_name_cause("ca.pem.", r"C:\x\ca.pem.", device=False) is not None
