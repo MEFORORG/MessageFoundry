@@ -5,8 +5,10 @@ BACKLOG #8341 items 2 and 4). Synthetic data only.
 
 Item 4: a listing error that reads as absence, as a lost drive's does, ended the pass at 0 with no
 log, so retention reported clean passes for good. Now a pin error that reads as absence is an
-empty pass only when the root reads as never made, under a folder that answers, or as a folder by
-the time the sweep looks again; anything else raises, and ``prune_expired`` logs it.
+empty pass only while the store has not seen its root as a folder, and then only when the root
+reads as never made, under a folder that answers, or as a folder by the time the sweep looks
+again; anything else raises, and ``prune_expired`` logs it. The seen-root cases are pinned in
+``test_b20011_uploads_sweep_remainder.py``.
 
 Item 2, in part: a sidecar the file system reports absent sent its body to the unlink even when the
 uploads root was no longer the folder the sweep listed, as after a share remounted under it. The
@@ -59,19 +61,22 @@ def _lose_the_drive(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
     absence)."""
     lost = {root.absolute(), *root.absolute().parents}
     real = Path.stat
-    real_lexists = os.path.lexists
+    real_lstat = os.lstat
 
     def _stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
         if self.absolute() in lost:
             raise FileNotFoundError(errno.ENOENT, "The system cannot find the path specified")
         return real(self, follow_symlinks=follow_symlinks)
 
-    def _lexists(path: Any) -> bool:
-        # No name is there either, so the walk runs off the anchor, as above a lost drive.
-        return False if Path(path).absolute() in lost else real_lexists(path)
+    def _lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        # No name is there either, so the walk runs off the anchor, as above a lost drive. The
+        # sweep reads whether a name is there with os.lstat (BACKLOG #8341 item 4).
+        if Path(path).absolute() in lost:
+            raise FileNotFoundError(errno.ENOENT, "The system cannot find the path specified")
+        return real_lstat(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "stat", _stat)
-    monkeypatch.setattr(os.path, "lexists", _lexists)
+    monkeypatch.setattr(os, "lstat", _lstat)
 
 
 def test_a_lost_drive_raises_rather_than_reading_as_a_clean_sweep(
@@ -317,7 +322,9 @@ def test_a_root_a_save_makes_after_a_failed_pin_is_a_quiet_empty_sweep(
     def _stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
         if self == store._root and not made:
             made.append(1)
-            self.mkdir(mode=0o700)  # the racing save's mkdir lands after this stat missed
+            # The racing save's mkdir lands after this stat missed. Through _ensure_root, which
+            # also marks the root seen, so the sweep must read that flag before its pin (#8341).
+            store._ensure_root()
             raise FileNotFoundError(errno.ENOENT, "No such file or directory")
         return real(self, follow_symlinks=follow_symlinks)
 
