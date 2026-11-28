@@ -290,7 +290,9 @@ def test_the_own_structure_or_one_for_an_event_without_one_keeps_the_exemption(
         "MFN^Z82^MFN_M01",
         "MFN^Z73^MFN_M01",
         "MFN^Z44\x1f^MFN_M01",
-        "MFN^Z44　^MFN_M01",
+        "MFN^M01\x1f^MFN_M01",
+        "MFN^Zab^MFN_M01",
+        "MFN^Z44\u3000^MFN_M01",
     ],
 )
 def test_a_same_code_borrow_that_is_no_site_event_or_names_another_family_gets_none(
@@ -314,7 +316,8 @@ def test_a_same_code_borrow_that_is_no_site_event_or_names_another_family_gets_n
 
 def test_a_master_file_response_borrowing_a_sibling_event_keeps_the_exemption() -> None:
     """Review round-54bec12e16: MFN, MFK, MFQ and MFR share the M events, so a staff master-file
-    response under MFR_M01 for M02 keeps the "any HL7 segment" exemption, though MFN_M02 exists."""
+    response under MFR_M01 for M02 keeps the "any HL7 segment" exemption: hl7apy has no MFR_M02,
+    and M02 is of MFR_M01's own family by the letter test."""
     message = (
         "MSH|^~\\&|A|B|C|D|20260101||MFR^M02^MFR_M01|N1|P|2.5\r"
         "MSA|AA|Q1\rQRD|20260101|R|I|Q1|||1^RD|STF|MFI|DEPT\r"
@@ -378,6 +381,18 @@ def test_a_structure_serving_several_events_keeps_the_exemption_for_each(msh_9: 
     assert result.ok, result.errors
     assert result.unvalidated_segments == (("LOC", 4),)
     assert validate(head + "2.5.1" + _PGL).errors == [
+        "segment LOC at line 4 has no place in this message's structure"
+    ]
+
+
+@pytest.mark.parametrize("msh_9", ["PGL^P01^PGL_PC6", "PGL^P03^PGL_PC6"])
+def test_a_patient_accounting_event_under_a_care_plan_structure_gets_no_exemption(
+    msh_9: str,
+) -> None:
+    """Review round-f872368757: P01 and P03 are patient-accounting events, not PGL_PC6's PCn
+    family, so a letter match alone does not keep the exemption; a digit after it differs."""
+    head = "MSH|^~\\&|A|B|C|D|20260101||" + msh_9 + "|N1|P|2.5"
+    assert validate(head + _PGL).errors == [
         "segment LOC at line 4 has no place in this message's structure"
     ]
 
