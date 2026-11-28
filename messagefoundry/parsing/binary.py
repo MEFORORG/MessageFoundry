@@ -1064,7 +1064,7 @@ def _strip_obx_ed(
         message = Message.parse(raw)
     except Exception:
         # A malformed body that merely looked like HL7 — never crash a retention pass on it. The
-        # skip is reported, since a document it holds outlives its window; this codec logs nothing.
+        # skip is reported, since a document it holds outlives its window; the caller logs it.
         if on_unparsed is not None:
             on_unparsed()
         return raw, 0, 0

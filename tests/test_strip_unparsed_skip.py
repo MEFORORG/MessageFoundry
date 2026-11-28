@@ -52,7 +52,8 @@ def test_an_hl7_body_that_does_not_parse_is_reported(raw: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "lead", [pytest.param("\r\n" * 3, id="six-line-breaks"), pytest.param(" " * 5000, id="long")]
+    "lead",
+    [pytest.param("\r\n" * 3, id="three-crlf-six-characters"), pytest.param(" " * 5000, id="long")],
 )
 def test_a_body_led_by_long_white_space_is_stripped(lead: str) -> None:
     """Red on the code before BACKLOG #5916 added item 1: a body whose MSH follows more than five
