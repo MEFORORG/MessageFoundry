@@ -1,0 +1,265 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""Rename false successes the unfollowed-call rule still let through (BACKLOG #5980).
+
+The rule took a role call as followed when any reached function shared the callee's bare name,
+so a nested def, a builtin or another module's function named like a reached helper passed. A
+method call on a value, a starred or splatted ``Send()`` argument, and a collector filled through
+``update``, ``|=``, ``+=`` or a subscript store were not seen at all. In each case the plan reported
+no unresolved referrer and ``impact --apply`` left the referrer naming the old object. Each test
+loads a real config and checks the plan either rewrites the name or reports the referrer."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+from messagefoundry.config.impact import apply_rename, plan_rename
+from messagefoundry.config.reachability import Reference
+from messagefoundry.config.wiring import load_config
+
+_HEAD = "from messagefoundry import MLLP, Send, handler, inbound, outbound, router\n\n"
+
+_WIRE = (
+    'inbound("IB_P", MLLP(port=2961), router="r_p")\n'
+    'outbound("OB_OLD", MLLP(host="127.0.0.1", port=6961))\n'
+    'outbound("OB_A", MLLP(host="127.0.0.1", port=6962))\n'
+    "\n"
+    '@router("r_p")\n'
+    "def r_p(msg):\n"
+    '    return ["h_p"]\n'
+    "\n"
+)
+
+_H_P = Reference("handler", "h_p", "outbound", "OB_OLD")
+
+
+@pytest.fixture(autouse=True)
+def _forget_helper_modules(tmp_path: Path) -> object:
+    """Config helper modules are imported by name, so one test's ``_util`` must not serve the next."""
+    before = set(sys.modules)
+    yield None
+    root = tmp_path.resolve()
+    for name in set(sys.modules) - before:
+        file = getattr(sys.modules[name], "__file__", None)
+        if file and Path(file).resolve().is_relative_to(root):
+            del sys.modules[name]
+
+
+def _write(tmp_path: Path, files: dict[str, str]) -> Path:
+    d = tmp_path / "config"
+    d.mkdir()
+    for name, body in files.items():
+        (d / name).write_text(body, encoding="utf-8", newline="")
+    return d
+
+
+def _text(config_dir: Path) -> str:
+    return (config_dir / "mod.py").read_text(encoding="utf-8")
+
+
+def _handler(module: str, body: str) -> str:
+    return _HEAD + module + "\n" + _WIRE + '@handler("h_p")\ndef h_p(msg):\n' + body
+
+
+#: A helper module whose ``pick``, ``max`` and ``getitem`` are reached through ``label()``.
+_UTIL = (
+    "def pick():\n    return 'label'\n\n\n"
+    "def max(xs):\n    return 'label'\n\n\n"
+    "def getitem(a, b):\n    return 'label'\n\n\n"
+    "def label():\n    return pick() + max([1]) + getitem(1, 2)\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("module", "body"),
+    [
+        # A nested def named like a reached function.
+        (
+            'from _util import label\n\nTARGET = "OB_OLD"\n',
+            "    tag = label()\n    def pick():\n        return TARGET\n"
+            "    return Send(pick(), msg) if tag else None\n",
+        ),
+        # A local lambda named like one.
+        (
+            'from _util import label\n\nTARGET = "OB_OLD"\n',
+            "    tag = label()\n    pick = lambda: TARGET\n"
+            "    return Send(pick(), msg) if tag else None\n",
+        ),
+        # The builtin max while another module's max is reached.
+        (
+            'from _util import label\n\nTARGETS = ["OB_OLD"]\n',
+            "    tag = label()\n    return Send(max(TARGETS), msg) if tag else None\n",
+        ),
+        # operator.getitem while another module's getitem is reached.
+        (
+            'import operator\n\nfrom _util import label\n\nROUTES = {"adt": "OB_OLD"}\n',
+            '    tag = label()\n    return Send(operator.getitem(ROUTES, "adt"), msg) if tag else None\n',
+        ),
+    ],
+)
+def test_a_callee_named_like_a_reached_function_is_not_taken_for_it(
+    tmp_path: Path, module: str, body: str
+) -> None:
+    config_dir = _write(tmp_path, {"_util.py": _UTIL, "mod.py": _handler(module, body)})
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == (_H_P,)
+
+
+@pytest.mark.parametrize(
+    ("module", "body"),
+    [
+        # A module lambda bound to a builtin's name, called with no argument.
+        ('set = lambda: ["OB_OLD"]\n', "    return [Send(d, msg) for d in set()]\n"),
+        ('list = lambda: ["OB_OLD"]\n', "    return [Send(d, msg) for d in list()]\n"),
+        # ... and one called like a copying builtin.
+        ('list = lambda xs: ["OB_OLD"]\n', '    return [Send(d, msg) for d in list("x")]\n'),
+    ],
+)
+def test_a_module_binding_that_shadows_a_builtin_is_not_the_builtin(
+    tmp_path: Path, module: str, body: str
+) -> None:
+    config_dir = _write(tmp_path, {"mod.py": _handler(module, body)})
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == (_H_P,)
+
+
+@pytest.mark.parametrize(
+    ("module", "body"),
+    [
+        # A method on a class the module defines. Before, the plan rewrote the literal Send and
+        # reported clean, leaving Routes.D on the old name.
+        (
+            "class Routes:\n    D = 'OB_OLD'\n\n    @staticmethod\n    def pick():\n"
+            "        return Routes.D\n",
+            '    return [Send("OB_OLD", msg), Send(Routes.pick(), msg)]\n',
+        ),
+        # Pins: a method on a literal or a module constant was already reported.
+        ("", '    return Send("OB_OLD".strip(), msg)\n'),
+        ('DEST = "OB_OLD"\n', '    return [Send("OB_OLD", msg), Send(DEST.strip(), msg)]\n'),
+    ],
+)
+def test_a_method_call_on_a_value_in_a_role_reports_the_referrer(
+    tmp_path: Path, module: str, body: str
+) -> None:
+    config_dir = _write(tmp_path, {"mod.py": _handler(module, body)})
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == (_H_P,)
+
+
+@pytest.mark.parametrize(
+    ("module", "body"),
+    [
+        ("", '    return Send(*("OB_OLD", msg))\n'),
+        ("", '    return Send(**{"to": "OB_OLD", "message": msg})\n'),
+        (
+            "def _send(d, m):\n    return Send(d, m)\n",
+            '    return _send(*("OB_OLD", msg))\n',
+        ),
+        (
+            "def _send(d, m):\n    return Send(d, m)\n",
+            '    return _send(**{"d": "OB_OLD", "m": msg})\n',
+        ),
+    ],
+)
+def test_a_starred_or_splatted_target_reports_the_referrer(
+    tmp_path: Path, module: str, body: str
+) -> None:
+    config_dir = _write(tmp_path, {"mod.py": _handler(module, body)})
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == (_H_P,)
+
+
+@pytest.mark.parametrize(
+    "fill",
+    [
+        # A list extended by a name, and a dict filled by subscript (the {} form is a pin: it was
+        # already reported).
+        "    out = []\n    out += TARGETS\n",
+        "    out = dict()\n    for t in TARGETS:\n        out[t] = 1\n",
+        "    out = {}\n    for t in TARGETS:\n        out[t] = 1\n",
+        # A dict keyed by an identifier, which no literal rewrite reaches.
+        "    out = dict()\n    out.update(dict(OB_OLD=1))\n",
+        "    out = dict()\n    out.update(OB_OLD=1)\n",
+        "    out = dict(OB_OLD=1)\n",
+    ],
+)
+def test_a_collector_filled_in_a_form_the_scan_does_not_pair_reports_the_referrer(
+    tmp_path: Path, fill: str
+) -> None:
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _handler(
+                'TARGETS = ["OB_OLD"]\n', fill + "    return [Send(d, msg) for d in out]\n"
+            )
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == (_H_P,)
+
+
+@pytest.mark.parametrize(
+    "fill",
+    [
+        "    out = set()\n    out.update(TARGETS)\n",
+        "    out = dict()\n    out.update(TARGETS)\n",
+        "    out = {}\n    out.update(TARGETS)\n",
+        "    out = set()\n    out |= set(TARGETS)\n",
+        "    out = {}\n    out.setdefault(TARGETS[0], 1)\n",
+    ],
+)
+def test_a_collector_filled_by_update_is_renamed(tmp_path: Path, fill: str) -> None:
+    """``out.update(TARGETS)`` and ``out |= ...`` give ``out`` the elements of ``TARGETS``, and
+    ``out.setdefault(k, v)`` keys it by ``k``, so the module binding is rewritten. Before, a
+    ``set()`` or ``dict()`` collector planned clean and kept the old name, and a ``{}`` one or a
+    ``setdefault`` was reported unresolved."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _handler(
+                'TARGETS = ["OB_OLD"]\n', fill + "    return [Send(d, msg) for d in out]\n"
+            )
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == ()
+    apply_rename(plan)
+    assert 'TARGETS = ["OB_NEW"]' in _text(config_dir)
+
+
+def test_a_router_filling_a_dict_by_subscript_reports_the_router(tmp_path: Path) -> None:
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _HEAD + 'NAMES = ["h_p"]\n\n'
+            'inbound("IB_P", MLLP(port=2969), router="r_d")\n'
+            'outbound("OB_A", MLLP(host="127.0.0.1", port=6969))\n\n\n'
+            '@router("r_d")\ndef r_d(msg):\n    out = dict()\n    for t in NAMES:\n'
+            "        out[t] = 1\n    return out\n\n\n"
+            '@handler("h_p")\ndef h_p(msg):\n    return Send("OB_A", msg)\n'
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "handler", "h_p", "h_new")
+    assert plan.unresolved == (Reference("router", "r_d", "handler", "h_p"),)
+
+
+def test_a_helper_imported_from_a_sibling_module_is_still_followed(tmp_path: Path) -> None:
+    """The control: a helper a role calls by its own name, imported or attribute-qualified, is the
+    reached function, so its returned name is rewritten and the plan stays clean."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "_dests.py": 'def dest():\n    return "OB_OLD"\n',
+            "mod.py": _handler(
+                "import _dests\nfrom _dests import dest\n",
+                "    return [Send(dest(), msg), Send(_dests.dest(), msg)]\n",
+            ),
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == ()
+    apply_rename(plan)
+    assert 'return "OB_NEW"' in (config_dir / "_dests.py").read_text(encoding="utf-8")

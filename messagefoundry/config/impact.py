@@ -44,6 +44,7 @@ nothing written (BACKLOG #5980)."""
 from __future__ import annotations
 
 import ast
+import builtins
 import codecs
 import contextlib
 import io
@@ -55,7 +56,7 @@ import tomllib
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from types import FunctionType
+from types import CodeType, FunctionType, ModuleType
 
 from messagefoundry.config import atomic_edit
 from messagefoundry.config.code_sets import CodeSet
@@ -66,6 +67,8 @@ from messagefoundry.config.reachability import (
     Reference,
     ReferenceIndex,
     SourceCache,
+    _cell_value,
+    _function_of,
     build_reference_index,
     captured_values,
     reached_functions,
@@ -798,9 +801,11 @@ def _referrer_sites(
     captures holding ``old`` was located; ``None`` for a ``connections.toml`` router binding
     (recorded in ``toml_targets`` instead). ``held``, when given, gets ``True`` appended when a
     module container a role reads holds ``old``, located or not, a value passed where it is
-    never rewritten may hold it, or a role takes the return of a call no scanned function answers
-    by name (at least a builtin other than a zero-argument ``set()``, ``list()``, ``tuple()``,
-    ``frozenset()`` or ``dict()``, which is never held, or a function from outside the config);
+    never rewritten may hold it, or a role takes the return of a call that does not resolve to a
+    scanned function of the name it is called by (at least a builtin other than the builtin
+    zero-argument ``set()``, ``list()``, ``tuple()``, ``frozenset()`` or ``dict()`` or a copying
+    ``list(x)``-like call, a name the function binds itself, a method on a value whose receiver
+    carries anything, or a function from outside the config);
     ``opaque`` gets ``True``
     when a role reads a value the scan cannot follow.
 
@@ -871,11 +876,17 @@ def _referrer_sites(
         complete = complete and not any(
             len(codes) > 1 and name in used for name, codes in by_name.items()
         )
-        # A role that takes the return of a call no scanned function answers by name -- at least a
-        # builtin such as ``str(TARGET)``, or a module-level lambda -- carries a value the scan never
-        # sees, so the referrer is unresolved rather than reported clean (BACKLOG #5980).
-        unfollowable = {name for scan in scans for name in scan.unfollowable}
-        unfollowed_call = not unfollowable <= {func.__name__ for _depth, func, *_rest in funcs}
+        # A role that takes the return of a call no scanned function answers -- at least a builtin
+        # such as ``str(TARGET)``, a module-level lambda, a local def, or a method on a value --
+        # carries a value the scan never sees, so the referrer is unresolved rather than reported
+        # clean. The callee is resolved to the object it names where the call sits, so a builtin or
+        # a local def sharing a reached helper's name is not taken for it (BACKLOG #5980).
+        reached_ids = {id(func) for func in reached}
+        unfollowed_call = any(
+            not _followed_callee(func, callee, reached_ids)
+            for (_depth, func, *_rest), scan in zip(funcs, scans, strict=True)
+            for callee in scan.unfollowable
+        )
         complete = complete and not unfollowed_call
         if held is not None and unfollowed_call:
             held.append(True)
@@ -1105,6 +1116,21 @@ def _scanned_referrers(
     return out
 
 
+def _spells_keyword(sources: SourceCache, file: str, span: _Span, old: str) -> bool:
+    """Whether a call inside ``span`` passes a keyword named ``old`` (``dict(OB_X=1)``,
+    ``out.update(OB_X=1)``): a dict keyed by it names ``old`` with no string literal, so the
+    function is scanned, and a role reading it is unfollowed (BACKLOG #5980)."""
+    parsed = sources.parse(file) if old.isidentifier() else None
+    if parsed is None or not any(old in line for line in parsed[1][span.start - 1 : span.end]):
+        return False
+    return any(
+        isinstance(node, ast.keyword)
+        and node.arg == old
+        and span.start <= getattr(node, "lineno", 0) <= span.end
+        for node in ast.walk(parsed[0])
+    )
+
+
 #: The code kinds that may name a target of each kind without an index edge: a handler sends to
 #: an outbound or a pass-through inbound, a router returns a handler, and either reads a table.
 _SCANNED_REFERRER_KINDS: dict[str, tuple[str, ...]] = {
@@ -1134,8 +1160,9 @@ def _may_read(fn: object, old: str, sources: SourceCache) -> bool:
         file, span = _fn_span(func)
         if file is None or span is None:
             return True
-        if any(
-            span.start <= line <= span.end for line, _col in sources.occurrences(file, old)
+        if (
+            any(span.start <= line <= span.end for line, _col in sources.occurrences(file, old))
+            or _spells_keyword(sources, file, span, old)
         ) or any(
             _holds_either(captured.value, old)
             for captured in captured_values(func, func.__module__)
@@ -1225,8 +1252,19 @@ _ACCESSOR_NAME_PARAMS = {
     "fhir_lookup": "connection",
 }
 
-#: Methods through which a local list or set collects names (``handlers.append("h")``).
-_COLLECTOR_METHODS = frozenset({"append", "extend", "add", "insert"})
+#: Methods through which a local list, set or dict collects names (``handlers.append("h")``,
+#: ``out.update(TARGETS)``): the collector takes the last argument's value or elements.
+_COLLECTOR_METHODS = frozenset({"append", "extend", "add", "insert", "update", "setdefault"})
+
+#: A call a role reads, as ``(spelling, form)``: the callee as written (``pick``, ``_mod.pick``, or
+#: :data:`_OPAQUE_CALLEE` for one the scan cannot name), and ``"call"`` for a helper call,
+#: ``"empty"`` for a zero-argument ``set()``-like call, ``"copy"`` for a copying ``list(x)``-like
+#: call.
+_Callee = tuple[str, str]
+
+#: The spelling of a call no name resolves: a method on a value, a computed callee, or a local
+#: collector filled in a form the scan does not pair.
+_OPAQUE_CALLEE = "<opaque>"
 
 _FUNCTION_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 
@@ -1273,9 +1311,10 @@ class _Flow:
     attrs: set[str] = field(default_factory=set)
     iter_attrs: set[str] = field(default_factory=set)
     calls: set[str] = field(default_factory=set)
-    # The calls in ``calls`` that, unless a scanned function answers them, carry a value the scan
-    # never sees: every one but a zero-argument ``set()``, ``list()`` or the like (BACKLOG #5980).
-    unfollowable: set[str] = field(default_factory=set)
+    # Every call a role reads the return or the elements of, as a :data:`_Callee`: unless the
+    # callee resolves to a scanned function (or, for a copying or empty-constructor call, to the
+    # builtin itself), it carries a value the scan never sees (BACKLOG #5980).
+    unfollowable: set[_Callee] = field(default_factory=set)
     # The helpers whose return value a role iterates.
     iter_calls: set[str] = field(default_factory=set)
     # The keys of the name and attribute nodes the flow read.
@@ -1326,8 +1365,8 @@ class _Scan:
     slots: set[tuple[int, str]]
     passes: set[tuple[int, str]] = field(default_factory=set)
     iter_calls: set[str] = field(default_factory=set)
-    # The calls of ``calls`` that carry a value unless a scanned function answers them.
-    unfollowable: set[str] = field(default_factory=set)
+    # The calls a role reads that carry a value unless they resolve to what the scan follows.
+    unfollowable: set[_Callee] = field(default_factory=set)
     # The same, for what a role reads through its elements (a loop, a comprehension, list(...)).
     iter_globals: set[str] = field(default_factory=set)
     iter_attrs: set[str] = field(default_factory=set)
@@ -1802,16 +1841,38 @@ def _local_values(scope: _FunctionNode) -> dict[str, list[ast.expr]]:
     comprehension iterable, or collected through a list or set method. Flow-insensitive: every
     value a name is ever given counts."""
     values: dict[str, list[ast.expr]] = {}
+
+    def untracked(target: ast.expr) -> None:
+        # A value the scan does not pair with its role (a subscript store, ``dest += suffix``):
+        # read in a role, it is an unfollowed call, so the referrer is unresolved (BACKLOG #5980).
+        if isinstance(target, ast.Subscript):
+            target = target.value
+        if isinstance(target, ast.Name):
+            marker = ast.Call(
+                func=ast.Name(id=_OPAQUE_CALLEE, ctx=ast.Load()), args=[], keywords=[]
+            )
+            values.setdefault(target.id, []).append(marker)
+
     for node in _own_nodes(scope):
         if isinstance(node, ast.Assign):
             for target in node.targets:
+                if isinstance(target, ast.Subscript):
+                    untracked(target)
                 _bind(target, node.value, values, element=False)
         elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
             if node.value is not None:
+                if isinstance(node.target, ast.Subscript):
+                    untracked(node.target)
                 _bind(node.target, node.value, values, element=False)
         elif isinstance(node, ast.AugAssign):
-            # names += ["h"] extends a list; dest += "x" builds a string, which is not the name.
-            if isinstance(node.op, ast.Add) and isinstance(node.value, (ast.List, ast.Tuple)):
+            # names += ["h"] extends a list, and out |= other unions a set or merges a dict; any
+            # other += may build a string, whose parts are not the name, so it is not tracked.
+            extends = isinstance(node.op, ast.Add) and isinstance(node.value, (ast.List, ast.Tuple))
+            if isinstance(node.target, ast.Subscript) or (
+                isinstance(node.op, ast.Add) and not extends
+            ):
+                untracked(node.target)
+            elif extends or isinstance(node.op, (ast.BitOr, ast.BitXor)):
                 _bind(node.target, node.value, values, element=False)
         elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
             _bind(node.target, node.iter, values, element=True)
@@ -1820,9 +1881,18 @@ def _local_values(scope: _FunctionNode) -> dict[str, list[ast.expr]]:
             and isinstance(node.func, ast.Attribute)
             and isinstance(node.func.value, ast.Name)
             and node.func.attr in _COLLECTOR_METHODS
-            and node.args
         ):
-            values.setdefault(node.func.value.id, []).append(node.args[-1])
+            name = node.func.value.id
+            if node.keywords or any(isinstance(arg, ast.Starred) for arg in node.args):
+                # out.update(OB_X=1) keys a dict by an identifier, which no literal rewrite reaches.
+                untracked(node.func.value)
+            elif node.func.attr == "setdefault" and node.args:
+                # out.setdefault(k, v) keys the dict by k, and its value is v.
+                default = node.args[1] if len(node.args) > 1 else ast.Constant(value=None)
+                entry = ast.Dict(keys=[node.args[0]], values=[default])
+                values.setdefault(name, []).append(entry)
+            elif node.args:
+                values.setdefault(name, []).append(node.args[-1])
     return values
 
 
@@ -1929,7 +1999,9 @@ def _carried_call(
     container through; any other call's return value is recorded as a helper's to scan."""
     called = _call_name(call.func)
     if called in _COPY_CALLS and isinstance(call.func, ast.Name) and call.args:
-        # list(d) and sorted(d) build from d's elements, which for a dict are its keys.
+        # list(d) and sorted(d) build from d's elements, which for a dict are its keys -- when the
+        # name is the builtin, which the caller checks.
+        flow.unfollowable.add((call.func.id, "copy"))
         _carried_elements(call.args[0], values, seen, flow)
     elif isinstance(call.func, ast.Attribute) and called in ("get", "copy"):
         _carried(call.func.value, values, seen, flow)
@@ -1939,8 +2011,7 @@ def _carried_call(
         flow.calls.add(helper)
         # The builtin set(), list() or dict() builds an empty collector; a config function of that
         # name is still followed through ``calls`` (BACKLOG #5980).
-        if not _is_empty_constructor(call):
-            flow.unfollowable.add(helper)
+        flow.unfollowable.add(_callee(call))
         # The helper's name is read here for its return value, which is in a role.
         flow.read.add(_key(call.func))
         # This call's value is in a role, so a pass-through helper's argument is too.
@@ -1948,6 +2019,62 @@ def _carried_call(
             _carried(root, values, seen, flow)
         for root in _slot_arguments(call, flow.iter_passes.get(helper, ())):
             _carried_elements(root, values, seen, flow)
+    else:
+        # A method on a value (``Routes.pick()``, ``TARGET.strip()``) or a computed callee: its
+        # name says nothing about which function runs, so a role reading its return over a
+        # receiver that carries anything is unfollowed (BACKLOG #5980).
+        receiver = call.func.value if isinstance(call.func, ast.Attribute) else call.func
+        probe = _Flow(params=flow.params, modules=flow.modules)
+        _carried(receiver, values, set(seen), probe)
+        if not probe.is_empty():
+            flow.unfollowable.add((_OPAQUE_CALLEE, "call"))
+
+
+def _callee(call: ast.Call) -> _Callee:
+    """The :data:`_Callee` of a helper call (``helper(...)`` or ``module.helper(...)``)."""
+    return ast.unparse(call.func), "empty" if _is_empty_constructor(call) else "call"
+
+
+def _followed_callee(func: FunctionType, callee: _Callee, reached_ids: set[int]) -> bool:
+    """Whether a call ``func`` makes in a role reads only what the scan follows: the callee
+    resolves, through ``func``'s closure, its globals or the builtins (and a module's own
+    ``__dict__`` for ``module.helper``), to a reached function of the name the scan matched it by;
+    or, for an empty-constructor or copying call, to the builtin itself. Anything else -- a name
+    ``func`` or a function nested in it binds, a builtin, a function from outside the config, an
+    empty cell -- is unfollowed (BACKLOG #5980)."""
+    spelling, form = callee
+    parts = spelling.split(".")
+    if len(parts) > 2 or not all(part.isidentifier() for part in parts):
+        return False
+    code = func.__code__
+    if parts[0] in _bound_names(code):
+        return False
+    missing = object()
+    obj: object
+    if parts[0] in code.co_freevars:
+        cells = dict(zip(code.co_freevars, func.__closure__ or (), strict=False))
+        obj = _cell_value(cells[parts[0]]) if parts[0] in cells else missing
+    else:
+        obj = func.__globals__.get(parts[0], vars(builtins).get(parts[0], missing))
+    if form != "call" and obj is not missing and obj is vars(builtins).get(parts[0]):
+        return True
+    if form == "copy":
+        # A copying call is read through its argument, never followed as a helper.
+        return False
+    if len(parts) == 2:
+        obj = obj.__dict__.get(parts[1], missing) if isinstance(obj, ModuleType) else missing
+    target = _function_of(obj)
+    return target is not None and target.__name__ == parts[-1] and id(target) in reached_ids
+
+
+def _bound_names(code: CodeType) -> set[str]:
+    """The names ``code`` and every function nested in it bind as locals or cells: a local
+    ``pick`` is never the module function of that name."""
+    names = {*code.co_varnames, *code.co_cellvars}
+    for const in code.co_consts:
+        if isinstance(const, CodeType):
+            names |= _bound_names(const)
+    return names
 
 
 def _is_empty_constructor(call: ast.Call) -> bool:
@@ -2003,8 +2130,7 @@ def _carried_elements(
         # A helper's return taken for its elements: the helper is scanned for its returned
         # elements, and a pass-through argument is iterated with it.
         flow.iter_calls.add(helper)
-        if not _is_empty_constructor(expr):
-            flow.unfollowable.add(helper)
+        flow.unfollowable.add(_callee(expr))
         flow.read.add(_key(expr.func))
         for root in _slot_arguments(
             expr, [*flow.passes.get(helper, ()), *flow.iter_passes.get(helper, ())]
