@@ -45,11 +45,13 @@ class _SlowKeys:
 
     def __init__(self, answer: object) -> None:
         self.release = threading.Event()
+        self.entered = threading.Event()
         self.threads: list[threading.Thread] = []
         self._answer = answer
 
     def __call__(self, *_a: object, **_kw: object) -> Any:
         self.threads.append(threading.current_thread())
+        self.entered.set()
         self.release.wait(_BLOCK)
         return self._answer
 
@@ -76,7 +78,8 @@ async def _times_out_while_the_loop_runs(call: Any, slow: _SlowKeys) -> None:
         slow.release.set()
     assert elapsed < _BLOCK / 2, elapsed
     assert ticks > 0
-    assert slow.threads and slow.threads[0] is not threading.main_thread()
+    assert slow.entered.wait(_BLOCK)  # the thread may start after the timeout on a slow runner
+    assert slow.threads[0] is not threading.main_thread()
     assert slow.threads[0].daemon
 
 
@@ -399,8 +402,11 @@ async def test_a_key_that_lands_after_the_timeout_is_not_kept(tmp_path: Path) ->
     made: list[weakref.ref[_Keys]] = []
     threads: list[threading.Thread] = []
 
+    entered = threading.Event()
+
     def resolve() -> _Keys:
         threads.append(threading.current_thread())
+        entered.set()
         release.wait(_BLOCK)
         keys = _Keys([b"\x01" * 32])
         made.append(weakref.ref(keys))
@@ -412,6 +418,7 @@ async def test_a_key_that_lands_after_the_timeout_is_not_kept(tmp_path: Path) ->
             await asyncio.wait_for(dr_backup._resolve_off_loop(settings, resolve), _TIMEOUT)
     finally:
         release.set()
+    assert entered.wait(_BLOCK)
     threads[0].join(_BLOCK)
     assert not threads[0].is_alive()
     gc.collect()
