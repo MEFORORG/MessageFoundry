@@ -383,6 +383,43 @@ def test_a_dict_updated_from_pairs_reports_the_referrer(tmp_path: Path) -> None:
     assert plan.unresolved == (_H_P,)
 
 
+def test_a_config_module_filled_in_place_keeps_its_get_a_helper(tmp_path: Path) -> None:
+    """``_routes.add(...)`` does not make ``_routes`` a local, so ``_routes.get(...)`` is still the
+    module's function and its returned name is rewritten."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "_routes.py": 'def add(x):\n    return x\n\n\ndef get(kind):\n    return "OB_OLD"\n',
+            "mod.py": _handler(
+                "import _routes\n",
+                '    _routes.add("x")\n    return Send(_routes.get("adt"), msg)\n',
+            ),
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == ()
+    apply_rename(plan)
+    assert 'return "OB_NEW"' in (config_dir / "_routes.py").read_text(encoding="utf-8")
+
+
+def test_a_local_dict_named_like_a_module_is_iterated_as_the_local(tmp_path: Path) -> None:
+    """``for d in cfg.get(...)`` on a local dict reads the dict, as on main, when another function
+    imports a module as ``cfg``."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _handler(
+                "def _other():\n    import json as cfg\n    return cfg\n",
+                '    cfg = {"adt": ["OB_OLD"]}\n    return [Send(d, msg) for d in cfg.get("adt")]\n',
+            )
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == ()
+    apply_rename(plan)
+    assert 'cfg = {"adt": ["OB_NEW"]}' in _text(config_dir)
+
+
 def test_a_local_dict_named_like_a_module_imported_elsewhere_is_the_local(tmp_path: Path) -> None:
     """``cfg.get(...)`` on a local dict is a dict read even when another function imports a module
     as ``cfg``, so the literal is rewritten, as on main."""

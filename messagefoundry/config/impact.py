@@ -2097,8 +2097,7 @@ def _carried_call(
         and (
             _helper_name(call.func, flow.modules) is None
             # A local or parameter named like a module imported elsewhere in the file is no module.
-            or isinstance(call.func.value, ast.Name)
-            and (call.func.value.id in values or call.func.value.id in flow.params)
+            or _local_receiver(call.func, values, flow)
         )
     ):
         _carried(call.func.value, values, seen, flow)
@@ -2125,6 +2124,21 @@ def _carried_call(
         _carried(receiver, values, set(seen), probe)
         if not probe.is_empty():
             flow.unfollowable.add((_OPAQUE_CALLEE, "call"))
+
+
+def _local_receiver(func: ast.expr, values: Mapping[str, list[ast.expr]], flow: _Flow) -> bool:
+    """Whether ``func`` is a method on a name the function binds itself: a parameter, or a local
+    with a value. A module global filled in place has values too, but carries the global marker
+    (a ``Store`` name), so a config module named that way stays a module."""
+    if not (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)):
+        return False
+    name = func.value.id
+    if name in flow.params:
+        return True
+    given = values.get(name, ())
+    return bool(given) and not any(
+        isinstance(v, ast.Name) and isinstance(v.ctx, ast.Store) for v in given
+    )
 
 
 def _callee(call: ast.Call) -> _Callee:
@@ -2217,6 +2231,9 @@ def _carried_elements(
     elif isinstance(expr, ast.Call) and (
         (helper := _helper_name(expr.func, flow.modules)) is not None
         and not (_call_name(expr.func) in _COPY_CALLS and isinstance(expr.func, ast.Name))
+        and not (
+            _call_name(expr.func) in ("get", "copy") and _local_receiver(expr.func, values, flow)
+        )
     ):
         # Before the dict methods, so ``_routes.all()`` is a helper call, not a method.
         # A helper's return taken for its elements: the helper is scanned for its returned
