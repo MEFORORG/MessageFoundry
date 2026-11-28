@@ -1769,7 +1769,9 @@ _XML_PARSER_ALLOWLIST = {
         "2026-11-28) it is not. There openpyxl reads workbook-level parts with lxml under "
         "resolve_entities=False, but worksheet and shared-string parts with the stdlib "
         "xml.etree iterparse, which expands an internal DTD entity (measured). load_workbook takes "
-        "no keyword that changes this. Recorded by owner decision 2026-11-28; "
+        "no keyword that changes this. A DOCTYPE or ENTITY in any XML part refuses the workbook "
+        "before openpyxl parses it, so the entity expansion is unreachable through this hook. "
+        "Recorded by owner decision 2026-11-28; "
         "tests/test_xml_parser_consistency.py records it as outside the corpus"
     ),
     "scripts/ci/tooling_receipt.py": (

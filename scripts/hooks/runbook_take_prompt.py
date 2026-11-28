@@ -47,8 +47,10 @@ printed command except a batch number.
 from __future__ import annotations
 
 import argparse
+import codecs
 import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -56,6 +58,8 @@ import subprocess  # nosec B404 - fixed argv, no shell
 import sys
 import time
 import unicodedata
+import zipfile
+import zlib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,6 +68,28 @@ from typing import Any
 
 COOLDOWN_SECONDS = 30 * 60
 STATE_RETENTION_DAYS = 14
+# The workbook screen in _screen(): what it reads at most, and what it refuses.
+WORKBOOK_MAX_BYTES = 64 * 1024 * 1024
+PART_MAX_BYTES = 64 * 1024 * 1024
+PARTS_MAX_BYTES = 256 * 1024 * 1024
+PARTS_MAX = 10_000
+_CHUNK = 64 * 1024
+_MARKS = tuple(
+    m.encode(e) for m in ("<!DOCTYPE", "<!ENTITY") for e in ("utf-8", "utf-16-le", "utf-16-be")
+)
+_OVERLAP = max(len(m) for m in _MARKS) - 1
+# The first four bytes by which libxml2 detects UCS-4 or EBCDIC, where the marks above would not
+# match a DOCTYPE. Excel writes UTF-8.
+_FOREIGN_START = (
+    b"\x00\x00\x00\x3c", b"\x3c\x00\x00\x00", b"\x00\x00\x3c\x00", b"\x00\x3c\x00\x00",
+    b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00", b"\x4c\x6f\xa7\x94",
+)  # fmt: skip
+_XML_DECL = re.compile(rb"\A(?:\xef\xbb\xbf)?<\?xml\b")
+_DECL_ENCODING = re.compile(rb"""\bencoding\s*=\s*["']([^"']{0,40})["']""")
+# Declared encodings, as codecs.lookup() names them, in which the marks above are the bytes they are.
+_PLAIN_ENCODINGS = frozenset(
+    {"utf-8", "utf-16", "utf-16-le", "utf-16-be", "ascii", "iso8859-1", "cp1252"}
+)
 # Only a Manager takes a batch, so only a Manager seat label (manager, manager-2) is told, plus a
 # session that has declared no seat yet: a respawned Manager may not have, and its --holder then
 # carries a <seat> placeholder it is told to replace. Every other label, aliases included, is not.
@@ -271,8 +297,73 @@ def _at(row: tuple[object, ...], i: int) -> object:
     return row[i] if i < len(row) else None
 
 
+class UnsafeWorkbook(ValueError):
+    """The workbook was refused before any XML parser saw it."""
+
+
+def _encoding_ok(head: bytes) -> bool:
+    """False for a part whose start or declared encoding could hide a DOCTYPE from the marks."""
+    if head[:4] in _FOREIGN_START:
+        return False
+    if not _XML_DECL.match(head):
+        return True
+    end = head.find(b"?>")
+    if end < 0:
+        return False  # a declaration this long is no declaration Excel writes
+    found = _DECL_ENCODING.search(head, 0, end)
+    if found is None:
+        return True
+    try:
+        return codecs.lookup(found.group(1).decode("ascii")).name in _PLAIN_ENCODINGS
+    except (LookupError, UnicodeDecodeError):
+        return False
+
+
+def _screen(data: bytes) -> None:
+    """Refuse a workbook any of whose parts carries a DOCTYPE or ENTITY declaration.
+
+    Every part is scanned, whatever its name, because openpyxl finds a worksheet by its
+    relationship target rather than by its extension. Each part is read in bounded chunks and
+    capped. A bad zip, an oversized part or a read error refuses too. Raises UnsafeWorkbook.
+    """
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            infos = zf.infolist()
+            if len(infos) > PARTS_MAX:
+                raise UnsafeWorkbook(f"{len(infos)} parts")
+            total = 0
+            for info in infos:
+                name = info.filename
+                if info.file_size > PART_MAX_BYTES:
+                    raise UnsafeWorkbook(f"part {name!r} is too large")
+                size = 0
+                tail = b""
+                with zf.open(info) as part:
+                    while chunk := part.read(_CHUNK):
+                        if size == 0 and not _encoding_ok(chunk[:512]):
+                            raise UnsafeWorkbook(f"part {name!r} has an unscreened encoding")
+                        size += len(chunk)
+                        total += len(chunk)
+                        if size > PART_MAX_BYTES or total > PARTS_MAX_BYTES:
+                            raise UnsafeWorkbook(f"part {name!r} is too large")
+                        window = tail + chunk
+                        if any(m in window for m in _MARKS):
+                            raise UnsafeWorkbook(f"part {name!r} declares a DOCTYPE or ENTITY")
+                        tail = window[-_OVERLAP:]
+    except UnsafeWorkbook:
+        raise
+    except (zipfile.BadZipFile, OSError, EOFError, RuntimeError, ValueError, zlib.error) as exc:
+        raise UnsafeWorkbook(f"unreadable zip: {type(exc).__name__}: {exc}") from exc
+
+
 def read_book(path: Path) -> Book:
     """Both tabs, read-only. Raises on anything it cannot read; the caller stays silent then."""
+    # Read once and screened in memory, so the bytes openpyxl parses are the bytes screened.
+    with path.open("rb") as f:
+        data = f.read(WORKBOOK_MAX_BYTES + 1)
+    if len(data) > WORKBOOK_MAX_BYTES:
+        raise UnsafeWorkbook("the workbook is too large")
+    _screen(data)
     import openpyxl  # type: ignore[import-untyped]  # noqa: PLC0415 - only the tools interpreter has it
 
     # An XML parse surface (OOXML is XML), recorded in tests/test_security_static.py's ASVS 1.5.3
@@ -280,8 +371,10 @@ def read_book(path: Path) -> Book:
     # decision 2026-11-28. The input is the owner's own local runbook workbook, never engine data. It
     # is opened read_only (nothing is written back) and data_only (cached values, not formulas), from
     # a dev hook under scripts/ that the wheel does not ship. It is not fully defused on the tools
-    # interpreter; the allowlist entry states which parser reads which part.
-    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    # interpreter; the allowlist entry states which parser reads which part. A DOCTYPE or ENTITY
+    # in any XML part refuses the workbook in _screen() above, before openpyxl parses it, so the
+    # entity expansion is unreachable through this hook.
+    wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     try:
         q = wb["Batch queue"]
         it = q.iter_rows(values_only=True)

@@ -16,11 +16,13 @@ they take ``MEFOR_RUNBOOK_PYTHON`` or the tools interpreter, and skip when neith
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from types import ModuleType
 
@@ -405,6 +407,173 @@ def test_run_is_quiet_on_a_missing_workbook_and_on_a_read_failure(
     assert rt.main(_args(tmp_path, wt, claims, workbook, 1.0)) == 0
     assert capsys.readouterr().out == ""
     assert rt.main(["--bogus"]) == 0
+
+
+# --------------------------------------------------------------------------------------------------
+# The workbook screen: a DOCTYPE or ENTITY in any part refuses before openpyxl is reached.
+# --------------------------------------------------------------------------------------------------
+
+_DTD = b'<?xml version="1.0"?><!DOCTYPE r [<!ENTITY a "b">]><r>&a;</r>'
+
+
+def _xlsx(**parts: bytes) -> bytes:
+    """A workbook-shaped zip: the parts Excel writes, any of which a caller may replace."""
+    base = {
+        "[Content_Types].xml": b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types/>',
+        "_rels/.rels": b'<?xml version="1.0" encoding="UTF-8"?><Relationships/>',
+        "xl/workbook.xml": b'<?xml version="1.0" encoding="UTF-8"?><workbook/>',
+        "xl/worksheets/sheet1.xml": b'<?xml version="1.0" encoding="UTF-8"?><worksheet/>',
+        "xl/sharedStrings.xml": b'<?xml version="1.0" encoding="UTF-8"?><sst/>',
+    }
+    base.update({k.replace("__", "/").replace("_dot_", "."): v for k, v in parts.items()})
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, data in base.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+class _Sheet:
+    def __init__(self, rows: list[tuple[object, ...]]) -> None:
+        self.rows = rows
+
+    def iter_rows(self, values_only: bool) -> object:
+        assert values_only
+        return iter(self.rows)
+
+
+class _Wb:
+    def __init__(self) -> None:
+        self.sheets = {
+            "Batch queue": _Sheet(
+                [("Batch", "State", "Status", "Manager / session"), (501, "FREE", "FREE", None)]
+            ),
+            "Rows": _Sheet([("Batch", "Row", "Status"), (501, 9001, "Not started")]),
+        }
+
+    def __getitem__(self, name: str) -> _Sheet:
+        return self.sheets[name]
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.fixture
+def fake_openpyxl(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
+    """A stand-in openpyxl that records every load_workbook call and returns a parsed book."""
+    calls: list[dict[str, object]] = []
+    mod = ModuleType("openpyxl")
+
+    def load_workbook(source: object, **kw: object) -> _Wb:
+        assert isinstance(source, io.BytesIO)
+        calls.append({"zip": zipfile.is_zipfile(source), **kw})
+        return _Wb()
+
+    mod.load_workbook = load_workbook  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "openpyxl", mod)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        "xl__worksheets__sheet1_dot_xml",
+        "xl__sharedStrings_dot_xml",
+        "xl__worksheets__sheet1_dot_bin",
+    ],
+)
+def test_a_doctype_in_a_workbook_part_prints_nothing_and_never_reaches_load_workbook(
+    part: str,
+    tmp_path: Path,
+    fake_openpyxl: list[dict[str, object]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    wt = tmp_path / WT
+    wt.mkdir()
+    claims = _claims(tmp_path, wt, "9001")
+    workbook = tmp_path / "wb.xlsx"
+    workbook.write_bytes(_xlsx(**{part: _DTD}))
+    assert rt.main(_args(tmp_path, wt, claims, workbook, 1.0)) == 0
+    got = capsys.readouterr()
+    assert got.out == "" and "UnsafeWorkbook" in got.err, got.err
+    assert fake_openpyxl == []
+    # The control: the same package without the DOCTYPE reaches load_workbook and warns.
+    workbook.write_bytes(_xlsx())
+    assert rt.main(_args(tmp_path, wt, claims, workbook, 2.0)) == 0
+    assert "--take 501" in capsys.readouterr().out
+    assert fake_openpyxl == [{"zip": True, "read_only": True, "data_only": True}]
+
+
+def test_a_clean_workbook_still_parses(
+    tmp_path: Path, fake_openpyxl: list[dict[str, object]]
+) -> None:
+    workbook = tmp_path / "wb.xlsx"
+    workbook.write_bytes(_xlsx())
+    book = rt.read_book(workbook)
+    assert book.queue == {501: rt.QueueEntry("FREE", "FREE", "")}
+    assert book.rows == {9001: [(501, "Not started")]}
+    assert len(fake_openpyxl) == 1
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param(b"PK\x03\x04 not a zip at all", id="corrupt-zip"),
+        pytest.param(_xlsx()[:-30], id="truncated-zip"),
+        pytest.param(
+            _xlsx(xl__worksheets__sheet1_dot_xml=_DTD.decode().encode("utf-16")), id="utf-16"
+        ),
+        pytest.param(_xlsx(xl__worksheets__sheet1_dot_xml=b'<!ENTITY a "b">'), id="entity-alone"),
+        pytest.param(
+            _xlsx(xl__worksheets__sheet1_dot_xml=b'<?xml version="1.0" encoding="cp037"?><r/>'),
+            id="ebcdic-declared",
+        ),
+        pytest.param(
+            _xlsx(xl__worksheets__sheet1_dot_xml=b"\x4c\x6f\xa7\x94\x40"), id="ebcdic-detected"
+        ),
+        pytest.param(
+            _xlsx(xl__worksheets__sheet1_dot_xml=b'<?xml version="1.0" encoding="nope"?><r/>'),
+            id="unknown-encoding",
+        ),
+    ],
+)
+def test_the_screen_refuses_quietly(
+    data: bytes,
+    tmp_path: Path,
+    fake_openpyxl: list[dict[str, object]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    wt = tmp_path / WT
+    wt.mkdir()
+    claims = _claims(tmp_path, wt, "9001")
+    workbook = tmp_path / "wb.xlsx"
+    workbook.write_bytes(data)
+    assert rt.main(_args(tmp_path, wt, claims, workbook, 1.0)) == 0
+    got = capsys.readouterr()
+    assert got.out == "" and "UnsafeWorkbook" in got.err, got.err
+    assert fake_openpyxl == []
+
+
+def test_a_mark_split_across_two_chunks_is_still_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    sheet = b"<r>" + b" " * (rt._CHUNK - 5) + _DTD[21:] + b"</r>"
+    assert sheet.find(b"<!DOCTYPE") < rt._CHUNK < sheet.find(b"<!DOCTYPE") + 9
+    with pytest.raises(rt.UnsafeWorkbook, match="DOCTYPE"):
+        rt._screen(_xlsx(xl__worksheets__sheet1_dot_xml=sheet))
+
+
+def test_an_oversized_part_or_workbook_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = _xlsx(xl__worksheets__sheet1_dot_xml=b"<r>" + b"x" * 5000 + b"</r>")
+    rt._screen(data)
+    monkeypatch.setattr(rt, "PART_MAX_BYTES", 4096)
+    with pytest.raises(rt.UnsafeWorkbook, match="too large"):
+        rt._screen(data)
+    workbook = tmp_path / "wb.xlsx"
+    workbook.write_bytes(data)
+    monkeypatch.setattr(rt, "WORKBOOK_MAX_BYTES", len(data) - 1)
+    with pytest.raises(rt.UnsafeWorkbook, match="workbook is too large"):
+        rt.read_book(workbook)
 
 
 # --------------------------------------------------------------------------------------------------
