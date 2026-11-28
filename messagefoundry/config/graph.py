@@ -43,7 +43,9 @@ element **dynamic** — surfaced explicitly, never silently dropped (AC-3); so d
 Router (its *yielded* values route at runtime) and a Handler ``return`` expression that is not
 provably ``Send``-free (the runtime partitions by ``isinstance``, so a helper-built ``Send`` —
 ``return _mk(msg)`` — still delivers; ``Send`` calls themselves are recognized through
-``import ... as`` aliases). A **literal** target
+``import ... as`` aliases). A connection whose ``reingress_to`` or ``reply_from`` holds a
+non-string (an ``env()`` a ``.py`` module set after the declaration returned) is marked dynamic
+too, as ``("outbound", name)`` or ``("inbound", name)``. A **literal** target
 that names nothing registered is reported as **dangling** (the ``send-target`` advisory, AC-2). The
 runtime fail-closed path (``transform_one``; a ``Send`` may target an outbound **or** a pass-through
 (PT) inbound) remains the authority — this module is tooling, pure and stdlib-only (no I/O beyond

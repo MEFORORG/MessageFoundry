@@ -684,7 +684,9 @@ reply_from = { env = "REPLY_OB", default = "OB_PARTNER" }
     head = "from messagefoundry import Rest, Send, handler, outbound, router\n\n"
     ob = 'outbound("OB_PARTNER", Rest(url="https://partner.example/ingest", capture_response=True))\n'
     config_dir = _config(tmp_path, {"connections.toml": toml, "logic.py": head + ob + logic})
-    with pytest.raises(WiringError, match="'IB_HTTP2': reply_from must name an outbound"):
+    with pytest.raises(
+        WiringError, match="'IB_HTTP2': reply_from must be a non-empty outbound name"
+    ):
         load_config(config_dir)
 
 

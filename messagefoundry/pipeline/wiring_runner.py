@@ -130,6 +130,7 @@ from messagefoundry.config.wiring import (
     refuse_capture_conflicts,
     refuse_raw_declarations,
     refuse_resolved_verify_off,
+    refuse_unnamed_connection_refs,
     refuse_unresolved_hop_flags,
     resolve_env_settings,
     resolve_listener_binding,
@@ -15608,6 +15609,7 @@ def _refuse_declared_settings(settings: Mapping[str, Any], where: str) -> None:
     than as a bad value."""
     refuse_raw_declarations(settings, where)
     refuse_bool_literals(settings, where)
+    refuse_unnamed_connection_refs(settings, where)
 
 
 def _source_config(
@@ -16940,6 +16942,9 @@ def check_http_sync_reply(
     a ref with no default as missing.
     """
     settings = ic.spec.settings
+    # Before the lookup, whose refusal quotes the target: an env() set after the declaration would
+    # otherwise reach it as its repr, key and default included (BACKLOG #5966).
+    refuse_unnamed_connection_refs(settings, f"inbound connection {ic.name!r}")
     reply_from = settings.get("reply_from")
     if not reply_from:
         return

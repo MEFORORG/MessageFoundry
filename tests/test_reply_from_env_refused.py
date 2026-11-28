@@ -17,7 +17,9 @@ from pathlib import Path
 import pytest
 
 from messagefoundry.config.graph import build_wiring_graph
+from messagefoundry.config.settings import EgressSettings
 from messagefoundry.config.wiring import WiringError, load_config
+from messagefoundry.pipeline.wiring_runner import build_check_registry
 
 LOGIC = """\
 from messagefoundry import Send, handler, router
@@ -70,13 +72,26 @@ def _config(tmp_path: Path, filename: str, connections: str) -> Path:
     return d
 
 
-def _assert_refused(config_dir: Path) -> None:
-    with pytest.raises(WiringError, match="reply_from must name an outbound") as caught:
-        load_config(config_dir)
-    message = str(caught.value)
-    assert SECRET_KEY not in message
-    assert SECRET_DEFAULT not in message
+def _assert_withheld(message: str) -> None:
+    # env() lower-cases its key, so an echo would carry the key lower-cased.
+    assert SECRET_KEY.lower() not in message.lower()
+    assert SECRET_DEFAULT.lower() not in message.lower()
     assert "EnvRef" not in message
+
+
+def _assert_refused(config_dir: Path) -> None:
+    with pytest.raises(WiringError, match="reply_from must be a non-empty outbound name") as caught:
+        load_config(config_dir)
+    _assert_withheld(str(caught.value))
+
+
+def _build_check(config_dir: Path) -> None:
+    build_check_registry(
+        load_config(config_dir),
+        inbound_bind_host="127.0.0.1",
+        env_values={},
+        egress=EgressSettings(deny_by_default=False),
+    )
 
 
 @pytest.mark.parametrize("deployed", [True, False])
@@ -146,3 +161,42 @@ def test_literal_reply_from_is_not_dynamic(tmp_path: Path) -> None:
     graph = build_wiring_graph(load_config(_config(tmp_path, "connections.py", body)))
     assert not graph.is_dynamic("inbound", "IB_REQ")
     assert "reply_from" in [e.relation for e in graph.referrers("outbound", "OB_PARTNER")]
+
+
+def test_env_reply_from_set_after_inbound_is_refused_at_build_check(tmp_path: Path) -> None:
+    # Loads, since the declaration saw a literal; build-check refuses it before the target lookup,
+    # whose refusal would quote the reference's repr, key and default included.
+    body = f"""from messagefoundry import Http, Rest, env, inbound, outbound
+
+spec = Http(port=18765, reply_from="OB_PARTNER")
+inbound("IB_REQ", spec, router="route_req")
+spec.settings["reply_from"] = env("{SECRET_KEY}", default="{SECRET_DEFAULT}")
+outbound("OB_PARTNER", Rest(url="https://partner.example/ingest", capture_response=True))
+"""
+    config_dir = _config(tmp_path, "connections.py", body)
+    with pytest.raises(WiringError, match="reply_from must be a non-empty outbound name") as caught:
+        _build_check(config_dir)
+    _assert_withheld(str(caught.value))
+
+
+def test_env_reingress_to_set_after_outbound_is_refused_at_build_check(tmp_path: Path) -> None:
+    body = f"""from messagefoundry import MLLP, File, Loopback, env, inbound, outbound
+
+inbound("IB_REQ", File(directory="in_req"), router="route_req")
+inbound("IB_LOOP", Loopback(), router="route_req")
+spec = MLLP(host="127.0.0.1", port=2575, reingress_to="IB_LOOP")
+outbound("OB_PARTNER", spec)
+spec.settings["reingress_to"] = env("{SECRET_KEY}", default="{SECRET_DEFAULT}")
+"""
+    config_dir = _config(tmp_path, "connections.py", body)
+    with pytest.raises(
+        WiringError, match="reingress_to must be a non-empty inbound name"
+    ) as caught:
+        _build_check(config_dir)
+    _assert_withheld(str(caught.value))
+
+
+def test_literal_reply_from_passes_build_check(tmp_path: Path) -> None:
+    # The control: the refusal is not what fails a literal config.
+    body = REPLY_PY.format(value='"OB_PARTNER"', deployed=True)
+    _build_check(_config(tmp_path, "connections.py", body))
