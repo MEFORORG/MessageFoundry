@@ -403,13 +403,14 @@ async def _revoked_unanswered(store: MessageStore, service: AuthService, token: 
 @pytest.mark.parametrize(
     "exc",
     [
-        RowSealError("user", ""),
-        RowSealUnverifiableError("user", ""),
+        RowSealError("session", ""),
+        RowSealUnverifiableError("session", ""),
         CipherError("synthetic: not the audit row"),
         KeyError("synthetic code defect"),
         asyncio.CancelledError(),
     ],
-    ids=["forged", "unverifiable", "cipher_error_elsewhere", "code_defect", "cancelled"],
+    ids=["forged_not_the_account", "unverifiable_not_the_account", "cipher_error_elsewhere"]
+    + ["code_defect", "cancelled"],
 )
 async def test_any_other_exception_after_the_rotation_revokes_then_reraises(
     monkeypatch: pytest.MonkeyPatch, exc: BaseException
@@ -991,6 +992,30 @@ async def test_an_unanswered_exception_at_the_success_row_revokes_then_reraises(
             await service.verify_mfa(token, totp.totp(secret, now=t1))
         monkeypatch.undo()
         await _rotated_revoked_unanswered(store, service, token, rotated)
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [RowSealError("user", ""), RowSealUnverifiableError("user", "")],
+    ids=["forged", "unverifiable"],
+)
+async def test_an_account_record_failing_its_seal_at_the_clear_is_answered(
+    monkeypatch: pytest.MonkeyPatch, exc: Exception
+) -> None:
+    """verify_mfa never raises for a bad row: the account record's seal answer at the clear ends
+    the rotated session and answers session_lost, recorded ``account_unverified``."""
+    store, service = await _service()
+    try:
+        token, secret, t1 = await _pre_mfa(service, monkeypatch)
+        rotated = _capture_rotations(monkeypatch, service)
+        monkeypatch.setattr(store, "record_login_success", _raising(exc))
+        lost = await service.verify_mfa(token, totp.totp(secret, now=t1))
+        assert lost.session_lost and lost.token is None
+        await _assert_lost_after_rotation(
+            store, service, token, rotated, reason="account_unverified"
+        )
     finally:
         await store.close()
 

@@ -1825,8 +1825,8 @@ def test_the_sixth_sweep_states_both_adr_0197_locks_in_the_lock_prose() -> None:
         "_clear_after_reauth",
         "_complete_ad_login",
         "_login_local",
+        "_mfa_verified_after_rotation",
         "finish_webauthn_assertion",
-        "verify_mfa",
     ], f"record_login_success is now written by {writers}; restate the Recovery paragraph."
     for fn_name in ("identity_for_token", "_build_identity"):
         read = _names_read(_service_func(fn_name)) & (

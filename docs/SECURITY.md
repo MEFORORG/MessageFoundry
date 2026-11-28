@@ -4057,9 +4057,12 @@ after the rotation, so a session revoked before the rotation, or lost at it, rec
 and clears nothing. The clear is a compare-and-set on the row the re-read returned: a failure or
 a lock committed since, at least during the rotation's wait for the account's re-proof lock, is
 kept, and the success row is still written; an account disabled, re-bound or gone since ends the
-rotated session. A refused clear or row also ends the rotated session. Each of those ends is
-recorded as `auth.session_rotation_failed` with `after_rotation` set, and the caller signs in
-again. A revoke landing after the rotation and before the clear is not seen.
+rotated session, and so does an account whose session epoch moved. Any exception at the clear
+or the row also ends the rotated session. At least an account change, a store refusal, a Transit
+Outage, a refused success row and an account record failing its seal are then recorded as
+`auth.session_rotation_failed` with `after_rotation` set, and the caller signs in again; at least
+a cancel and a code defect are re-raised after the revoke, with no such row. A revoke landing
+after the rotation and before the clear is not seen.
 
 **The password re-auth leg's lockout clear is a compare-and-set (BACKLOG #5900).** The re-proof
 decides whether a clear is due: the account holds lockout state, no lock is live, and the session
@@ -7801,7 +7804,9 @@ lock, and only once that lock has lapsed. Control 1 refuses a password-only sign
 credential is verified, so a sign-in reaches the successful-login write under a live sign-in lock
 only as a combined sign-in with both factors right. A session holder reaches it too, with a good
 TOTP or recovery code (`verify_mfa`) or a good passkey assertion (`finish_webauthn_assertion`),
-because the sign-in lock refuses neither leg and each success makes that write. Nothing reaches the
+because the sign-in lock refuses neither leg. Each success makes that write, the code leg's
+(BACKLOG #5782, from `_mfa_verified_after_rotation`) only while the row still holds what its
+re-read saw before the stamp, so a lock or failure committed since is kept. Nothing reaches the
 successful-login write under a live second-step lock, which refuses every sign-in and both of those
 legs. A good password re-proof or IdP step-up clears neither lock: the re-auth leg's clear is
 decided only with neither lock live and written only while the row still holds what the proof

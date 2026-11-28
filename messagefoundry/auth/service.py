@@ -215,6 +215,7 @@ from messagefoundry.store.store import (
     KeyedAuditEvidenceStore,
     LockoutCounter,
     LockoutIncrement,
+    LoginSuccessAnswer,
     PasskeyCounts,
     PasskeyRowMalformed,
     PendingFactorAnchor,
@@ -19255,38 +19256,65 @@ class AuthService:
         recorded and the token handed back no longer authenticates."""
         rotated_hash = hash_token(rotated)
         auditing = False
+        answer: LoginSuccessAnswer | None = None
         try:
             answer = await self._store.record_login_success(
                 user.id, now=now, expected=full_authentication_snapshot(user), audits=()
             )
-            if answer not in ("written", "lockout_changed"):
-                revoked = await self._revoke_rotated_shielded(rotated_hash, None)
-                await self._audit_rotation_failed(
-                    ceremony="mfa_verify",
-                    actor=user.username,
-                    client=client,
-                    failure={"reason": answer, "revokes_landed": revoked, "after_rotation": True},
-                )
-                return False
-            auditing = True
-            await self._audit("auth.mfa_verified", actor=user.username, client=client)
+            if answer in ("written", "lockout_changed"):
+                if answer == "lockout_changed":
+                    _log.info(
+                        "a TOTP verify of account id %r found its lockout state changed since its "
+                        "re-read, so it cleared nothing",
+                        user.id,
+                    )
+                auditing = True
+                await self._audit("auth.mfa_verified", actor=user.username, client=client)
         except (Exception, asyncio.CancelledError) as exc:
             revoked = await self._revoke_rotated_shielded(rotated_hash, exc)
             audit_refused = auditing and isinstance(exc, CipherError)
-            if not (audit_refused or isinstance(exc, _rotation_store_errors())):
+            account_unverified = (
+                not auditing
+                and isinstance(exc, RowSealError | RowSealUnverifiableError)
+                and exc.kind == USER_KIND
+            )
+            if account_unverified:
+                # The account's record failed its seal, or Vault transit could not verify it, at
+                # the clear: reported as the re-auth's deferred clear reports it, and answered,
+                # since verify_mfa never raises for a bad row.
+                if isinstance(exc, RowSealError):
+                    await self._user_seal_failed(user.id)
+                elif isinstance(exc, RowSealUnverifiableError):
+                    await self._user_seal_unverifiable(user.id, exc)
+            elif not (audit_refused or isinstance(exc, _rotation_store_errors())):
                 raise
             await self._audit_rotation_failed(
                 ceremony="mfa_verify",
                 actor=user.username,
                 client=client,
                 failure={
-                    "reason": "audit_refused" if audit_refused else _rotation_failure_reason(exc),
+                    "reason": "audit_refused"
+                    if audit_refused
+                    else "account_unverified"
+                    if account_unverified
+                    else _rotation_failure_reason(exc),
                     "revokes_landed": revoked,
                     "after_rotation": True,
                 },
             )
             return False
-        return True
+        if answer in ("written", "lockout_changed"):
+            return True
+        # An account gone or changed since the re-read is no full authentication. Outside the try,
+        # so an exception from this revoke or row is not taken for a refused write.
+        revoked = await self._revoke_rotated_shielded(rotated_hash, None)
+        await self._audit_rotation_failed(
+            ceremony="mfa_verify",
+            actor=user.username,
+            client=client,
+            failure={"reason": answer, "revokes_landed": revoked, "after_rotation": True},
+        )
+        return False
 
     async def _revoke_rotated_shielded(
         self, rotated_hash: str, cause: BaseException | None
