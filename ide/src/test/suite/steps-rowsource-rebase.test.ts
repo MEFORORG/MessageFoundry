@@ -332,8 +332,10 @@ suite("Steps edit -- the rebaser keeps the shown projection's buffer by position
 
   // Review round-5692585a6a8b of f18c819: a render that read an in-flight write's output was placed by
   // guessing "the mark's position plus one", which fails on each of the four paths below. The write is
-  // now registered (pend) before it changes the document, and the render names it. Each test fails at
-  // f18c819 and passes with the registration. Each comment says what main does on the same sequence:
+  // now registered (pend) before it changes the document, and the render names it. pend(), begin() and
+  // a mark's `kind` do not exist at f18c819, so "fails at f18c819" below means: run against f18c819's
+  // stepsModel with no-op pend() and begin() methods added, the assertion named fails. Each comment
+  // also says what main does on the same sequence:
   // "main" is origin/main at 8cf537f6a500, run in a scratch probe, not whatever main is when you read it.
   const b000 = src("0", "0", "0");
   const b100 = src("1", "0", "0");
@@ -480,6 +482,30 @@ suite("Steps edit -- the rebaser keeps the shown projection's buffer by position
     assert.strictEqual(ack.from, row("1", "0", "0"));
   });
 
+  test("a render whose mark names a position the chain no longer holds is placed at an equal end", () => {
+    // Review round-2f94878235c3 finding 3. f18c819 carries it; main carries it.
+    const r = new QueuedEditRebaser();
+    r.project(1, b000);
+    const r1 = r.mark(b000); // render R1 reads b000 at the chain's end
+    r.latch();
+    r.project(2, b000, r.mark(b000)); // R2 starts a new chain at b000
+    r.project(3, b000, r1); // R1 finishes last: its position is gone, but b000 is exactly the end
+    r.record(e("a", "1", row("0", "0", "0"), 3), { before: b000, after: b100 }, "typed");
+    assert.strictEqual(r.rebase(e("c", "5", row("0", "0", "0"), 2), () => b100).expectSrc, row("1", "0", "0"));
+  });
+
+  test("the previous projection is kept with no base, so a restart from its buffer gives it one", () => {
+    // Review round-2f94878235c3 finding 2. f18c819 refuses page 2's edit; main carries it.
+    const r = new QueuedEditRebaser();
+    r.project(1, b000);
+    r.project(2, b000, r.mark(b000));
+    r.latch(); // for example an undelivered acknowledgement
+    r.pend({ before: b000, after: b100 }, 1);
+    r.project(3, b100, r.mark(b100)); // awaits page 1's a
+    r.record(e("a", "1", row("0", "0", "0"), 1), { before: b000, after: b100 }, "typed");
+    assert.strictEqual(r.rebase(e("b", "5", row("0", "0", "0"), 2), () => b100).expectSrc, row("1", "0", "0"));
+  });
+
   test("a write still pending when another is registered is discarded", () => {
     const r = new QueuedEditRebaser();
     r.project(1, b000);
@@ -510,6 +536,23 @@ suite("Steps edit -- a render in the window between a write's document change an
     assert.deepStrictEqual(ed.refused, []);
     assert.strictEqual(ed.text, source("PID-7", "B"));
     assert.strictEqual(guard.isEditing, false);
+  });
+
+  test("drainEdits: a render that finishes while the in-flight edit's rewrite runs keeps that edit's page", async () => {
+    // Review round-2f94878235c3 finding 1: before pend(), during the lens rewrite. f18c819 dropped
+    // page 1 and refused page 2's edit; main refuses it too.
+    const ed = new FakeEditor(source());
+    const guard = new EditLoopGuard();
+    await drainEdits(guard, edit("A"), ed.apply, undefined, undefined, ed.rebase);
+    ed.rebaser.project(2, ed.text, ed.rebaser.mark(ed.text)); // page 2 shows A
+    ed.hold(); // page 1's path edit is held in its rewrite, before it registers its write
+    const running = drainEdits(guard, edit("PID-7", "path"), ed.apply, undefined, undefined, ed.rebase);
+    ed.rebaser.project(3, ed.text, ed.rebaser.mark(ed.text)); // keeps page 2 as the one before it
+    ed.release();
+    await running;
+    await drainEdits(guard, edit("B", "value", ROW("PID-5", "A"), 2), ed.apply, undefined, undefined, ed.rebase);
+    assert.deepStrictEqual(ed.refused, []);
+    assert.strictEqual(ed.text, source("PID-7", "B"));
   });
 
   test("drainHeldEdits: a pick as the in-flight write, with a render projected in the window", async () => {
