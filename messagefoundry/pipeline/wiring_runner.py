@@ -367,7 +367,8 @@ def _member_error(error: str, outbox_id: str | None, *, lead: str = "") -> str:
 
 
 type _RefusedMember = tuple[str, str, NegativeAckError]
-"""A batch member its frame check or the batch re-attach refused: its outbox row id, the
+"""A batch member refused alone, by at least its frame check, the batch re-attach, the
+header-collision check or the escape-budget check: its outbox row id, the
 content-free error the store keeps, and the refusal, with no traceback, whose class name and code
 the log line reads (BACKLOG #3043)."""
 
@@ -423,7 +424,8 @@ def _budget_refusals(
 #: The reason a refused batch member's log line gives, by the refusal's code: ``framing`` is
 #: ADR 0205 rule 1, ``multiple-messages`` ADR 0209, ``encoding`` ``encode_wire_body``'s, and
 #: ``reattach`` the batch path's own re-attach refusal, which no frame check raised, and
-#: ``colliding-delimiters`` a member whose header cannot be written.
+#: ``colliding-delimiters`` a member whose header cannot be written, and ``escape-budget`` one
+#: whose escapes a parse refuses.
 #: A code not named here, or none, reads as the neutral reason below; the line names the code too.
 _MEMBER_REFUSAL_REASONS: Mapping[str, str] = {
     FRAMING_CODE: "its frame cannot carry it",
@@ -12847,9 +12849,9 @@ class RegistryRunner:
         return None
 
     def _refuse_alone_or_raise(self, outbox_id: str, exc: NegativeAckError) -> _RefusedMember:
-        """The ``(id, error, refusal)`` of a batch member refused alone, by the re-attach, the
-        frame check or the header-collision check, which share this one rule (vault BACKLOG
-        #5100, BACKLOG #5972). A refusal that is not
+        """The ``(id, error, refusal)`` of a batch member refused alone, by at least the
+        re-attach, the frame check, the header-collision check or the escape-budget check, which
+        share this one rule (vault BACKLOG #5100, BACKLOG #5972, #5919). A refusal that is not
         permanent, or one that must stop the lane, is the whole batch's, so it is re-raised for
         the batch's own arm, as a send would raise it."""
         if not exc.permanent or self._lane_stopping_fault(exc) is not None:
@@ -12859,8 +12861,8 @@ class RegistryRunner:
         return outbox_id, safe_exc(exc), exc.with_traceback(None)
 
     async def _dead_letter_refused(self, name: str, refused: Sequence[_RefusedMember]) -> None:
-        """Dead-letter each batch member :meth:`_check_member_frame`, the batch re-attach or the
-        header-collision check refused, alone, then log it. The line used to be written in the frame check, before any write, so
+        """Dead-letter each batch member :meth:`_check_member_frame`, the batch re-attach, the
+        header-collision check or the escape-budget check refused, alone, then log it. The line used to be written in the frame check, before any write, so
         a member a later refusal sent back with the whole batch was logged as dead-lettered when it
         was not. It goes through the same throttle as the other permanent-refusal lines (BACKLOG
         #3043). Its reason
@@ -15602,7 +15604,7 @@ def _parses_envelope(connector: object) -> bool:
     ``hl7_raw_separators`` on, whose parse refuses an envelope for one member's escapes over the
     budget (BACKLOG #5919). Read off the instance, so a connector without it, or a test double,
     reads as not parsing."""
-    return bool(getattr(connector, "hl7_raw_separators", False))
+    return getattr(connector, "hl7_raw_separators", False) is True
 
 
 def _frames(connector: object) -> bool:

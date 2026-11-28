@@ -250,7 +250,9 @@ def test_a_member_over_the_escape_budget_is_named_as_a_parse_refuses_it() -> Non
     # BACKLOG #5919: the delivery stage asks this of each member where the send parses the
     # envelope, so it must refuse what that parse refuses and pass what it accepts.
     assert _parser_reading(_OVER_BUDGET)[0] == "HL7PeekError"  # positive control
-    assert batch_member_budget_refusal(_OVER_BUDGET)
+    with pytest.raises(HL7PeekError) as refused:
+        Message.parse(_OVER_BUDGET)
+    assert batch_member_budget_refusal(_OVER_BUDGET) == str(refused.value)  # the parse's own text
     assert batch_member_budget_refusal(" \n" + _OVER_BUDGET.replace("\r", "\n"))
     assert not batch_member_budget_refusal(M1) and not batch_member_budget_refusal(
         Message.parse(M1)

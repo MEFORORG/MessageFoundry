@@ -50,8 +50,8 @@ from messagefoundry.parsing.peek import (
 from messagefoundry.parsing.sniff import _LEADING_WS_STR
 
 __all__ = [
-    "batch_member_collides",
     "batch_member_budget_refusal",
+    "batch_member_collides",
     "encode_batch",
     "head_control_id",
     "split_batch",
@@ -483,8 +483,8 @@ def batch_member_budget_refusal(member: Message | str) -> str | None:
     (:func:`~messagefoundry.parsing.peek.enforce_expansion_budget`, ASVS 1.3.3) accepts them,
     measured on the text :func:`encode_batch` frames for it (BACKLOG #5919). It is refused for
     escapes that could expand past the budget, or for more counted escapes than the budget
-    measures. That is the verdict a single send of it through MLLP's ``hl7_raw_separators``,
-    which parses what it sends, reaches.
+    measures. Where no ``encoding_characters`` rewrite runs first, that is the verdict a single
+    send of it through MLLP's ``hl7_raw_separators``, which parses what it sends, reaches.
 
     The delivery stage asks this of each would-be head, which a batch's header read parses, and
     of every member on such an outbound, and refuses each such one alone, where a parse of the
