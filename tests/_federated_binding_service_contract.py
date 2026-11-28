@@ -156,6 +156,65 @@ async def _assert_federated_binding_service_contract(store: Any) -> None:
     assert by_original is not None and by_original.id == "bind-a"
 
 
+#: The account the case-variant id contract below binds, spelled as the row holds it.
+CASE_ID_USER = "bind-case-id"
+
+
+async def _assert_case_variant_id_contract(store: Any, *, id_lookup_folds_case: bool) -> None:
+    """A bind addressed by a case variant of the account's id (BACKLOG #5625).
+
+    ``id_lookup_folds_case`` is what the caller's suite says its backend does: True on SQL Server,
+    whose ``users.id`` compares in the database's default collation, case-insensitive on the CI
+    image; False on SQLite and Postgres, which compare ids byte for byte. The store's own lookup is
+    checked against it first, so a suite that names the wrong behaviour fails here rather than
+    taking the other branch and passing.
+
+    Where the lookup folds case, the bind finds the row and must use the id the row holds from then
+    on: the audit row and the binding name that id, never the caller's spelling. Before the fix the
+    audit carried the variant. Where it does not fold, the variant is an unknown user.
+    """
+    service = AuthService(store, AuthSettings(require_mfa=False, oidc_issuer=ISSUER))
+    await store.create_user(
+        user_id=CASE_ID_USER,
+        username=CASE_ID_USER,
+        auth_provider="ad",
+        directory_object_id=f"guid-{CASE_ID_USER}",
+        now=1_000.0,
+        password_generated=False,
+        audits=(),
+    )
+    variant = CASE_ID_USER.upper()
+    assert variant != CASE_ID_USER
+    found = await store.get_user(variant)
+    assert (found is not None) is id_lookup_folds_case, (
+        f"this backend's id lookup folds case: {found is not None}, the suite said"
+        f" {id_lookup_folds_case}"
+    )
+    subject = "S-1-bind-case-id"
+    if not id_lookup_folds_case:
+        with pytest.raises(ValueError, match="no such user"):
+            await service.bind_federated_subject(
+                variant, subject, expected_issuer=None, expected_subject=None, actor="admin"
+            )
+        assert await store.get_user_by_federated_subject(ISSUER, subject) is None
+        return
+    bound = await service.bind_federated_subject(
+        variant, subject, expected_issuer=None, expected_subject=None, actor="admin"
+    )
+    assert (bound.issuer, bound.subject) == (ISSUER, subject)
+    holder = await store.get_user_by_federated_subject(ISSUER, subject)
+    assert holder is not None and holder.id == CASE_ID_USER
+    rows = [json.loads(a["detail"]) for a in await _audit(store, "auth.federated_subject_bound")]
+    [detail] = [d for d in rows if d["subject"] == subject]
+    assert detail["user_id"] == CASE_ID_USER
+    # The same pair through the variant again is the no-op refusal, not a held-elsewhere one: the
+    # holder check must not read the account's own row as another account's.
+    with pytest.raises(ValueError, match="already holds that identity"):
+        await service.bind_federated_subject(
+            variant, subject, expected_issuer=ISSUER, expected_subject=subject, actor="admin"
+        )
+
+
 #: The account the factor-state contract below binds, rebinds and unbinds, and its control.
 FACTOR_USER = "bind-factors"
 FACTORLESS_USER = "bind-factorless"

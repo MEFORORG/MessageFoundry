@@ -1156,6 +1156,15 @@ async def test_federated_binding_service_contract(store) -> None:
     await _assert_federated_binding_service_contract(store)
 
 
+async def test_case_variant_id_bind_contract(store) -> None:
+    """BACKLOG #5625 on real SQL Server: ``users.id`` compares in the database's default
+    collation, case-insensitive on the CI image, so a case variant finds the row and the bind must
+    carry on under the id the row holds. The only leg that reads that branch."""
+    from tests._federated_binding_service_contract import _assert_case_variant_id_contract
+
+    await _assert_case_variant_id_contract(store, id_lookup_folds_case=True)
+
+
 async def test_bind_audit_factor_state_contract(store) -> None:
     """Vault BACKLOG #2711 step 3 on real SQL Server: the clear reads the factor state after its
     ``UPDLOCK``, with a passkey probe on the same cursor. The shared body is the one the SQLite and

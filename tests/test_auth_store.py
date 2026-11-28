@@ -647,6 +647,17 @@ async def test_the_federated_binding_service_contract_on_sqlite() -> None:
         await store.close()
 
 
+async def test_the_case_variant_id_bind_contract_on_sqlite() -> None:
+    """BACKLOG #5625 on SQLite: ids compare byte for byte, so a case variant is an unknown user."""
+    from tests._federated_binding_service_contract import _assert_case_variant_id_contract
+
+    store = await _store()
+    try:
+        await _assert_case_variant_id_contract(store, id_lookup_folds_case=False)
+    finally:
+        await store.close()
+
+
 async def test_the_bind_audit_factor_state_contract_on_sqlite() -> None:
     """Vault BACKLOG #2711 step 3 on the SQLite backend: the bind, rebind and unbind audit rows say
     whether the account holds an engine factor, against the shared body the server suites run."""

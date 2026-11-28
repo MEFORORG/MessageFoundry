@@ -1466,6 +1466,14 @@ async def test_federated_binding_service_contract(store) -> None:
     await _assert_federated_binding_service_contract(store)
 
 
+async def test_case_variant_id_bind_contract(store) -> None:
+    """BACKLOG #5625 on real Postgres: ids compare byte for byte, so a case variant is an
+    unknown user."""
+    from tests._federated_binding_service_contract import _assert_case_variant_id_contract
+
+    await _assert_case_variant_id_contract(store, id_lookup_folds_case=False)
+
+
 async def test_bind_audit_factor_state_contract(store) -> None:
     """Vault BACKLOG #2711 step 3 on the real Postgres backend: the clear reads the factor state
     after its ``FOR UPDATE``, in a statement of its own. The shared body is the one the SQLite and
