@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""An outbound's ``reingress_to`` cannot be an ``env()``: ``outbound()`` in ``config/wiring.py``
-refuses anything but a non-empty name, so the static wiring graph never meets an ``env()``
+"""An outbound's ``reingress_to`` cannot be an ``env()``: ``build_outbound_connection`` in
+``config/wiring.py``, which both the ``.py`` and the ``connections.toml`` paths reach, refuses a set
+value that is not a non-blank string, so the static wiring graph never meets an ``env()``
 ``reingress_to`` it would have to draw or mark (BACKLOG #5966). These tests pin that refusal, from a
-``.py`` module and from ``connections.toml``, with and without a default."""
+``.py`` module and from ``connections.toml``, with and without a default, each with a literal
+control."""
 
 from __future__ import annotations
 
@@ -102,5 +104,14 @@ def test_toml_env_reingress_to_is_refused_at_load(tmp_path: Path, value: str) ->
 
 
 def test_literal_reingress_to_loads(tmp_path: Path) -> None:
-    # The control: the same file with a name loads.
-    load_config(_config(tmp_path, "connections.py", REINGRESS_PY.format(value='"IB_LOOP"')))
+    # The control: the same file with a name loads, and the name reaches the outbound.
+    reg = load_config(_config(tmp_path, "connections.py", REINGRESS_PY.format(value='"IB_LOOP"')))
+    assert reg.outbound["OB_PARTNER"].spec.settings["reingress_to"] == "IB_LOOP"
+
+
+def test_toml_literal_reingress_to_loads(tmp_path: Path) -> None:
+    # The control for the connections.toml surface.
+    config_dir = _config(tmp_path, "connections.toml", REINGRESS_TOML.format(value='"IB_LOOP"'))
+    (config_dir / "loopback.py").write_text(TOML_LOOPBACK, encoding="utf-8")
+    reg = load_config(config_dir)
+    assert reg.outbound["OB_PARTNER"].spec.settings["reingress_to"] == "IB_LOOP"
