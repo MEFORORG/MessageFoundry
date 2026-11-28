@@ -293,11 +293,23 @@ def _with_leftover(exc: BackupError, leftover: str, lead: str) -> BackupError:
     )
 
 
+#: The attribute :func:`_note_leftover` lists its notes under, so :func:`_notes_leftover` reads
+#: those and not a note another module or a library added to the same error.
+_LEFTOVER_NOTES = "_mefor_staging_leftovers"
+
+
+def _note_leftover(exc: BaseException, leftover: str) -> None:
+    """Add the staging leftover sentence ``leftover`` to ``exc`` as a note, and record it as one."""
+    exc.add_note(leftover)
+    noted: list[str] = [*getattr(exc, _LEFTOVER_NOTES, ()), leftover]
+    with contextlib.suppress(AttributeError, TypeError):  # an error that takes no attribute
+        setattr(exc, _LEFTOVER_NOTES, noted)
+
+
 def _notes_leftover(exc: BaseException) -> str | None:
-    """The staging leftovers ``exc`` carries as notes, in order, or ``None``. Every note this module
-    adds to an error is such a sentence."""
+    """The staging leftovers :func:`_note_leftover` added to ``exc``, in order, or ``None``."""
     leftover: str | None = None
-    for note in reversed(getattr(exc, "__notes__", None) or []):
+    for note in reversed(getattr(exc, _LEFTOVER_NOTES, None) or []):
         leftover = _lead(str(note), leftover)
     return leftover
 
@@ -1009,7 +1021,7 @@ class BackupRunner:
             if isinstance(exc, BackupError):
                 # First, so the 200-character cut the failure record applies keeps the directory.
                 raise _with_leftover(exc, leftover, "the run failed: ") from exc
-            exc.add_note(leftover)
+            _note_leftover(exc, leftover)
             raise
 
         verify: VerifyResult | None = None
@@ -1021,12 +1033,15 @@ class BackupRunner:
                 staging_root=staging_root,
                 secure=secure,
             )
-        except BackupError as exc:
+        except BaseException as exc:
             if staging_leftover is None:
                 raise
             # The staging teardown failed too; that must not ride only in the log. It leads, so the
             # 200-character cut the failure record applies keeps the directory.
-            raise _with_leftover(exc, staging_leftover, "the run failed: ") from exc
+            if isinstance(exc, BackupError):
+                raise _with_leftover(exc, staging_leftover, "the run failed: ") from exc
+            _note_leftover(exc, staging_leftover)
+            raise
 
         # keep-N prune runs only after that rename, so the candidate set contains this archive and
         # every earlier archive that also passed — and nothing that failed (AC-6).
@@ -1121,6 +1136,7 @@ class BackupRunner:
                 why = verify.reason or "archive did not verify"
                 if left is not None:
                     why = why.removesuffix(f", but {left}")
+                    why = f"{why}, but its verify staging directory could not be cleared"
                 raise BackupError(
                     "verify",
                     join_before_checks(
@@ -1289,7 +1305,7 @@ class BackupRunner:
                 raise BackupError(
                     kind, f"the build failed: {safe_exc(exc)}", staging_leftover=leftover
                 ) from exc
-            exc.add_note(leftover)
+            _note_leftover(exc, leftover)
             raise
         return (*built, work.release())
 
@@ -1652,7 +1668,7 @@ class BackupRunner:
             if isinstance(exc, BackupError):
                 detail["error"] = _error_reason(BackupError(exc.kind, exc.cause))
             else:
-                reason = _lead(leftover, reason)
+                reason = safe_text(_lead(leftover, reason))
         try:
             await self._store.record_audit(
                 "dr_backup", actor="system", detail=json.dumps(detail, sort_keys=True), now=now
@@ -2047,7 +2063,7 @@ def _verify_archive_blocking(
         # living only in the log.
         leftover = work.release()
         if leftover is not None:
-            exc.add_note(leftover)
+            _note_leftover(exc, leftover)
         raise
     leftover = work.release()
     if leftover is None:
@@ -6242,7 +6258,7 @@ def _restore_blocking(
                         joined = f"{joined.rstrip('.')}."
                     refusal = BackupError(refusal.kind, joined)
                 else:
-                    exc.add_note(leftover)
+                    _note_leftover(exc, leftover)
             if refusal is exc:
                 raise
             raise refusal from exc

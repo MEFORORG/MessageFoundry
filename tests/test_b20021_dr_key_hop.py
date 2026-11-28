@@ -242,7 +242,7 @@ async def test_a_failed_backups_record_keeps_the_leftover_the_part_name_and_the_
     def _faulted_verify(**_kw: object) -> object:
         exc = sqlite3.OperationalError("disk I/O error")
         exc.sqlite_errorcode = sqlite3.SQLITE_IOERR
-        exc.add_note(leftover)
+        dr_backup._note_leftover(exc, leftover)
         raise exc
 
     recorded: list[dict[str, object]] = []
@@ -349,8 +349,16 @@ async def test_an_unexpected_error_with_a_leftover_note_records_and_alerts_it(
         alert_sink=cast(Any, _Sink()),
     )
     exc = sqlite3.OperationalError("disk I/O error")
-    exc.add_note(leftover)
+    exc.add_note("a note another module added, not a leftover")
+    dr_backup._note_leftover(exc, leftover)
     await runner._record_failure("backup", exc, 1.0)
     (detail,) = recorded
+    # Only the note this module recorded as a leftover is read as one.
     assert detail["staging_leftover"] == leftover
     assert alerts and str(alerts[0]).startswith(leftover)
+
+
+def test_a_note_another_module_added_is_not_a_leftover() -> None:
+    exc = RuntimeError("synthetic")
+    exc.add_note("a note another module added, not a leftover")
+    assert dr_backup._notes_leftover(exc) is None
