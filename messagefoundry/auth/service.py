@@ -13427,9 +13427,10 @@ class AuthService:
         rotation's own load and re-key, for an Unverifiable answer. A cause's message may carry a
         row value there (CLAUDE.md section 9), so the WARNING names the cause's class and the
         session's 12-character ref only, with no message and no traceback; the traceback goes at
-        DEBUG. Its wording says the rotation did not complete, which holds for every such caller,
-        and names no window, since the rotation's own revoke happens after the window closed and a
-        ceremony may have none."""
+        DEBUG. Its wording says the ceremony did not complete, which holds for every such caller,
+        :meth:`verify_mfa`'s success writes after its rotation included (BACKLOG #5782), and names
+        no window, since the rotation's own revoke happens after the window closed and a ceremony
+        may have none."""
         refused: list[str] = []
         for token_hash in (old_hash, new_hash):
             if token_hash is None:
@@ -13445,7 +13446,7 @@ class AuthService:
         )
         if stamped:
             _log.warning(
-                "auth: a stamped session's rotation did not complete, on %s (session %s); %s",
+                "auth: a stamped session's ceremony did not complete, on %s (session %s); %s",
                 type(cause).__name__,
                 old_hash[:_SESSION_REF_LEN],
                 outcome,
@@ -19104,23 +19105,23 @@ class AuthService:
                     token, user, client=client, factor_checked=True
                 ):
                     return Elevation(session_lost=True)
-                # ORDER-CRITICAL: this whole write group lands against the OLD hash, and only then
-                # does the session rotate. Moving any of them after the rotation writes NOTHING and
+                # ORDER-CRITICAL: the session stamps below land against the OLD hash, and only then
+                # does the session rotate. Moving a stamp after the rotation writes NOTHING and
                 # reports success — every session stamp UPDATE is rowcount-blind. The group is not
                 # all-or-nothing: a stamp whose seal is refused ends the session (BACKLOG #2592),
                 # and a factor stamp written before a refused reauth stamp stays on the revoked row.
-                # So each refusal check must stay ahead of record_login_success, the
-                # auth.mfa_verified row, the rotation and the address record below it.
-                # The 2nd factor is now satisfied; clear the failure counter, and on any session but
-                # an OIDC one also seed the step-up window (the session has completed password +
-                # MFA). (Initial enrollment has no factor to verify, so this never fires there —
-                # keeping the enrollment step-up gate honest, WP-14.)
+                # So each refusal check must stay ahead of the rotation, and of the success writes
+                # and the address record after it.
+                # The 2nd factor is now satisfied; on any session but an OIDC one also seed the
+                # step-up window (the session has completed password + MFA). (Initial enrollment
+                # has no factor to verify, so this never fires there — keeping the enrollment
+                # step-up gate honest, WP-14.)
                 # The window from this stamp to the rotation (_stamp_to_rotation) says what an
                 # exception in it does to the stamped hash and to the answer.
                 elevation = Elevation(session_lost=True)
                 async with self._stamp_to_rotation(
                     ceremony="mfa_verify", actor=user.username, client=client
-                ) as window:
+                ):
                     async with self._sealed_stamp(hash_token(token)) as factor_stamp:
                         await self._store.mark_session_mfa_verified(hash_token(token))
                     if factor_stamp.refused:
@@ -19144,20 +19145,25 @@ class AuthService:
                             # BACKLOG #2592: as above, the session has been ended.
                             return Elevation(session_lost=True)
                         self._restart_new_ip_dedupe(hash_token(token))
-                    await self._store.record_login_success(user.id, now=now, audits=())
-                    await self._window_audit(
-                        window, "auth.mfa_verified", actor=user.username, client=client
-                    )
                     elevation = await self._elevated(
                         token, ceremony="mfa_verify", actor=user.username, client=client
                     )
-                if elevation.ok:
-                    # vault BACKLOG #2145: the factor is proved from this address. Recorded INSIDE
-                    # the account's queue: a local ``login`` classifies under the same queue, so a
-                    # sign-in queued behind this one finds the address written rather than reading
-                    # NEW and writing a spurious ``auth.login_new_ip`` row and notice. Kerberos, OIDC
-                    # and passkey legs take no queue, so on those that race stays open.
-                    await self._mark_login_address_known(user.id, client)
+                if elevation.token is None:  # not ``ok``, spelled so mypy narrows the token below
+                    return elevation
+                # BACKLOG #5782: the counter clear and the auth.mfa_verified row come AFTER the
+                # rotation, as confirm_mfa_enrollment's success row does, so a session revoked
+                # concurrently or lost at the rotation leaves neither on record. Neither is a
+                # session stamp, so neither is keyed on the old hash.
+                if not await self._mfa_verified_after_rotation(
+                    elevation.token, user, now=now, client=client
+                ):
+                    return Elevation(session_lost=True)
+                # vault BACKLOG #2145: the factor is proved from this address. Recorded INSIDE
+                # the account's queue: a local ``login`` classifies under the same queue, so a
+                # sign-in queued behind this one finds the address written rather than reading
+                # NEW and writing a spurious ``auth.login_new_ip`` row and notice. Kerberos, OIDC
+                # and passkey legs take no queue, so on those that race stays open.
+                await self._mark_login_address_known(user.id, client)
                 return elevation
             # BACKLOG #3780 item 1: a self-service disable or re-enrolment takes no queue, and either
             # clears what the check spends, so a CORRECT code whose factor was turned off or
@@ -19208,6 +19214,45 @@ class AuthService:
                 user, "second_step", failure, client=client, audit_detail=None, factor="first_step"
             )
             return Elevation()
+
+    async def _mfa_verified_after_rotation(
+        self, rotated: str, user: UserRecord, *, now: float, client: str | None
+    ) -> bool:
+        """Record :meth:`verify_mfa`'s success once the session has rotated: the failure counters
+        cleared, then the ``auth.mfa_verified`` row (BACKLOG #5782). ``True`` when both landed.
+
+        Either write refused fails closed, as the stamp window does before the rotation
+        (:meth:`_stamp_to_rotation`): ANY exception revokes the ROTATED session, best effort and
+        shielded from a cancel, so no live session is left behind a success that is not on record.
+        A refusal :func:`_rotation_store_errors` names, at either write, and the success row's own
+        ``CipherError`` (on ``vault_transit``, the audit-chain MAC under a Transit Outage) are then
+        answered: ``auth.session_rotation_failed`` is written softly with ``after_rotation`` set,
+        and this returns ``False``, so the ceremony answers ``session_lost``. Every other exception
+        is re-raised after the revoke. Known residue: when the row is the write refused, the
+        counters stay cleared, since that clear has committed. The code was proved, so the clear is
+        not false; clearing last would instead leave a success row for an ended session."""
+        auditing = False
+        try:
+            await self._store.record_login_success(user.id, now=now, audits=())
+            auditing = True
+            await self._audit("auth.mfa_verified", actor=user.username, client=client)
+        except (Exception, asyncio.CancelledError) as exc:
+            revoked = await self._revoke_stamped_shielded(hash_token(rotated), exc)
+            audit_refused = auditing and isinstance(exc, CipherError)
+            if not (audit_refused or isinstance(exc, _rotation_store_errors())):
+                raise
+            await self._audit_rotation_failed(
+                ceremony="mfa_verify",
+                actor=user.username,
+                client=client,
+                failure={
+                    "reason": "audit_refused" if audit_refused else _rotation_failure_reason(exc),
+                    "revokes_landed": revoked,
+                    "after_rotation": True,
+                },
+            )
+            return False
+        return True
 
     async def _code_owes_nothing_to_oidc_session(
         self, session: SessionRecord, user: UserRecord, *, client: str | None

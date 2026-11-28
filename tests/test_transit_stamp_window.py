@@ -17,6 +17,10 @@ other exception (Forged, Unverifiable, any other ``CipherError``, a cancel, a de
 
 Decision d20261110T004920629-fb8ff6 (Q4) arms the window before the first stamp's write, so the
 control above no longer holds: the first stamp's own refusal revokes too.
+
+BACKLOG #5782 moved ``verify_mfa``'s counter clear and ``auth.mfa_verified`` row out of the window
+to after the rotation. A refusal there keeps the window's fail-closed answer, on the ROTATED
+session: it is revoked, and the row says ``after_rotation``.
 """
 
 from __future__ import annotations
@@ -112,21 +116,91 @@ async def _pre_mfa(service: AuthService, monkeypatch: pytest.MonkeyPatch) -> tup
     return out.token, secret, t1
 
 
-@pytest.mark.parametrize(
-    ("site", "exc", "reason"),
-    [
-        ("mark_session_reauthed", TransitSealUnavailableError(), "transit_unavailable"),
-        ("record_login_success", TransitSealUnavailableError(), "transit_unavailable"),
-        ("record_audit", OSError("synthetic socket loss"), "store_error"),
-    ],
-    ids=["second_stamp", "record_login_success", "audit_after_the_stamp"],
-)
-async def test_verify_mfa_after_its_stamp_answers_session_lost(
-    monkeypatch: pytest.MonkeyPatch, site: str, exc: Exception, reason: str
+def _capture_rotations(monkeypatch: pytest.MonkeyPatch, service: AuthService) -> list[str]:
+    """The tokens ``_elevated`` hands back, so a test can find the ROTATED session."""
+    rotated: list[str] = []
+    elevated = service._elevated
+
+    async def capturing(*args: Any, **kwargs: Any) -> Any:
+        elevation = await elevated(*args, **kwargs)
+        if elevation.token is not None:
+            rotated.append(elevation.token)
+        return elevation
+
+    monkeypatch.setattr(service, "_elevated", capturing)
+    return rotated
+
+
+async def _rotated_revoked(
+    store: MessageStore, service: AuthService, token: str, rotated: list[str]
 ) -> None:
+    """BACKLOG #5782: the session rotated, then a success write after it failed, so the ROTATED
+    session is revoked, the old hash is gone with the re-key, and no success row is on record."""
+    assert len(rotated) == 1
+    assert await store.get_session(hash_token(token)) is None
+    session = await store.get_session(hash_token(rotated[0]))
+    assert session is not None and session.revoked_at is not None
+    assert await service.identity_for_token(rotated[0]) is None
+    assert await service.identity_for_token(token) is None
+    assert await store.list_audit(action="auth.mfa_verified") == []
+
+
+async def _assert_lost_after_rotation(
+    store: MessageStore, service: AuthService, token: str, rotated: list[str], *, reason: str
+) -> None:
+    await _rotated_revoked(store, service, token, rotated)
+    rows = await store.list_audit(action="auth.session_rotation_failed")
+    assert [json.loads(str(r["detail"])) for r in rows] == [
+        {
+            "ceremony": "mfa_verify",
+            "reason": reason,
+            "revokes_landed": True,
+            "after_rotation": True,
+        }
+    ]
+
+
+async def _rotated_revoked_unanswered(
+    store: MessageStore, service: AuthService, token: str, rotated: list[str]
+) -> None:
+    await _rotated_revoked(store, service, token, rotated)
+    assert await store.list_audit(action="auth.session_rotation_failed") == []
+
+
+async def test_verify_mfa_after_its_stamp_answers_session_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The second stamp is the window's last store call before the rotation."""
     store, service = await _service()
     try:
         token, secret, t1 = await _pre_mfa(service, monkeypatch)
+        monkeypatch.setattr(store, "mark_session_reauthed", _raising(TransitSealUnavailableError()))
+        lost = await service.verify_mfa(token, totp.totp(secret, now=t1))
+        assert lost.session_lost and lost.token is None
+        await _assert_lost(
+            store, service, token, ceremony="mfa_verify", reason="transit_unavailable"
+        )
+        assert await store.list_audit(action="auth.mfa_verified") == []
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize(
+    ("site", "exc", "reason"),
+    [
+        ("record_login_success", TransitSealUnavailableError(), "transit_unavailable"),
+        ("record_audit", OSError("synthetic socket loss"), "store_error"),
+    ],
+    ids=["record_login_success", "audit_after_the_rotation"],
+)
+async def test_verify_mfa_success_writes_after_its_rotation_answer_session_lost(
+    monkeypatch: pytest.MonkeyPatch, site: str, exc: Exception, reason: str
+) -> None:
+    """BACKLOG #5782: a refused success write after the rotation revokes the ROTATED session."""
+    store, service = await _service()
+    try:
+        token, secret, t1 = await _pre_mfa(service, monkeypatch)
+        rotated = _capture_rotations(monkeypatch, service)
         if site == "record_audit":
             record_audit = store.record_audit
 
@@ -140,7 +214,7 @@ async def test_verify_mfa_after_its_stamp_answers_session_lost(
             monkeypatch.setattr(store, site, _raising(exc))
         lost = await service.verify_mfa(token, totp.totp(secret, now=t1))
         assert lost.session_lost and lost.token is None
-        await _assert_lost(store, service, token, ceremony="mfa_verify", reason=reason)
+        await _assert_lost_after_rotation(store, service, token, rotated, reason=reason)
     finally:
         await store.close()
 
@@ -337,12 +411,15 @@ async def _revoked_unanswered(store: MessageStore, service: AuthService, token: 
     ],
     ids=["forged", "unverifiable", "cipher_error_elsewhere", "code_defect", "cancelled"],
 )
-async def test_any_other_exception_after_the_stamp_revokes_then_reraises(
+async def test_any_other_exception_after_the_rotation_revokes_then_reraises(
     monkeypatch: pytest.MonkeyPatch, exc: BaseException
 ) -> None:
+    """BACKLOG #5782: the counter clear runs after the rotation, and any exception there revokes
+    the ROTATED session before it propagates, as the window does before the rotation."""
     store, service = await _service()
     try:
         token, secret, t1 = await _pre_mfa(service, monkeypatch)
+        rotated = _capture_rotations(monkeypatch, service)
 
         async def raising(*_args: object, **_kwargs: object) -> None:
             raise exc
@@ -351,7 +428,7 @@ async def test_any_other_exception_after_the_stamp_revokes_then_reraises(
         with pytest.raises(type(exc)):
             await service.verify_mfa(token, totp.totp(secret, now=t1))
         monkeypatch.undo()
-        await _revoked_unanswered(store, service, token)
+        await _rotated_revoked_unanswered(store, service, token, rotated)
     finally:
         await store.close()
 
@@ -393,13 +470,15 @@ async def test_an_exception_at_the_lapse_check_still_revokes_the_stamped_hash(
         await store.close()
 
 
-async def test_a_real_cancel_after_the_stamp_still_lands_the_revoke(
+async def test_a_real_cancel_after_the_rotation_still_lands_the_revoke(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The task is cancelled while it waits after the stamp; the revoke is shielded."""
+    """The task is cancelled while its counter clear waits after the rotation (BACKLOG #5782); the
+    revoke of the rotated session is shielded."""
     store, service = await _service()
     try:
         token, secret, t1 = await _pre_mfa(service, monkeypatch)
+        rotated = _capture_rotations(monkeypatch, service)
         entered = asyncio.Event()
 
         async def hang(*_args: object, **_kwargs: object) -> None:
@@ -413,7 +492,7 @@ async def test_a_real_cancel_after_the_stamp_still_lands_the_revoke(
         with pytest.raises(asyncio.CancelledError):
             await task
         monkeypatch.undo()
-        await _revoked_unanswered(store, service, token)
+        await _rotated_revoked_unanswered(store, service, token, rotated)
     finally:
         await store.close()
 
@@ -455,10 +534,12 @@ async def test_verify_mfa_answers_a_refused_success_audit_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The audit set's CipherError at ``auth.mfa_verified`` (on vault_transit, the audit MAC under
-    a Transit Outage) answers session_lost."""
+    a Transit Outage) answers session_lost. The row is written after the rotation (BACKLOG
+    #5782), so it is the ROTATED session that is revoked."""
     store, service = await _service()
     try:
         token, secret, t1 = await _pre_mfa(service, monkeypatch)
+        rotated = _capture_rotations(monkeypatch, service)
         record_audit = store.record_audit
 
         async def refused(action: str, **kwargs: Any) -> Any:
@@ -469,7 +550,7 @@ async def test_verify_mfa_answers_a_refused_success_audit_row(
         monkeypatch.setattr(store, "record_audit", refused)
         lost = await service.verify_mfa(token, totp.totp(secret, now=t1))
         assert lost.session_lost and lost.token is None
-        await _assert_lost(store, service, token, ceremony="mfa_verify", reason="audit_refused")
+        await _assert_lost_after_rotation(store, service, token, rotated, reason="audit_refused")
     finally:
         await store.close()
 
@@ -774,6 +855,41 @@ async def test_a_lost_registration_writes_its_enrolled_row_softly(
 # --- CLAUDE.md section 9: the window's revoke logs no message text or traceback at WARNING --------
 
 
+async def test_a_session_revoked_before_the_rotation_records_no_mfa_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BACKLOG #5782: a revoke that lands between the factor stamp and the rotation loses the
+    session at the rotation, so the good code leaves no ``auth.mfa_verified`` row and does not
+    clear the second-step failure counter. Before the fix both were written ahead of the
+    rotation."""
+    store, service = await _service()
+    try:
+        token, secret, t1 = await _pre_mfa(service, monkeypatch)
+        good = totp.totp(secret, now=t1)
+        wrong = await service.verify_mfa(token, "000000" if good != "000000" else "111111")
+        assert not wrong.ok and not wrong.session_lost
+        session = await store.get_session(hash_token(token))
+        assert session is not None
+        charged = await store.get_user(session.user_id)
+        assert charged is not None and charged.second_step_failed_attempts == 1
+        stamp = store.mark_session_mfa_verified
+
+        async def revoked_meanwhile(token_hash: str, *args: Any, **kwargs: Any) -> Any:
+            result = await stamp(token_hash, *args, **kwargs)
+            await store.revoke_session(token_hash)  # a concurrent sign-out, synthetic
+            return result
+
+        monkeypatch.setattr(store, "mark_session_mfa_verified", revoked_meanwhile)
+        lost = await service.verify_mfa(token, good)
+        assert lost.session_lost and lost.token is None
+        assert await store.list_audit(action="auth.mfa_verified") == []
+        after = await store.get_user(session.user_id)
+        assert after is not None and after.second_step_failed_attempts == 1
+        assert await service.identity_for_token(token) is None
+    finally:
+        await store.close()
+
+
 async def test_the_window_revoke_logs_the_class_and_ref_only(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -784,6 +900,7 @@ async def test_the_window_revoke_logs_the_class_and_ref_only(
     store, service = await _service()
     try:
         token, secret, t1 = await _pre_mfa(service, monkeypatch)
+        rotated = _capture_rotations(monkeypatch, service)
         monkeypatch.setattr(
             store, "record_login_success", _raising(KeyError("synthetic-row-value-7f3a"))
         )
@@ -791,10 +908,10 @@ async def test_the_window_revoke_logs_the_class_and_ref_only(
         with pytest.raises(KeyError):
             await service.verify_mfa(token, totp.totp(secret, now=t1))
         warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
-        window = [r for r in warnings if "rotation did not complete" in r.getMessage()]
+        window = [r for r in warnings if "ceremony did not complete" in r.getMessage()]
         assert len(window) == 1
         assert "KeyError" in window[0].getMessage()
-        assert hash_token(token)[:12] in window[0].getMessage()
+        assert hash_token(rotated[0])[:12] in window[0].getMessage()
         for record in warnings:
             assert "synthetic-row-value-7f3a" not in record.getMessage()
             assert record.exc_info is None
