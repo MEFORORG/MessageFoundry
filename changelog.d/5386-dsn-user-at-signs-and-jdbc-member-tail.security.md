@@ -9,9 +9,6 @@
   and `_DSN_MEMBER_TAIL` in `messagefoundry/secretscrub.py`; that list is not complete.
   Text that `messagefoundry.verify_leaf.safe_detail_text` scrubs, including at least the text
   `safe_exc_detail` and `safe_exc_text` pass it, does not take this change: each value above
-  still prints there, as it did before. That text includes at least the text a
-  `messagefoundry verify` check quotes from a driver, a config module or the OS and the
-  acceptance harness's probe rows that quote an
-  exception (`scrubbed_exc` in `harness/acceptance/probes.py`); the docstring of
+  still prints there, as it did before. The docstring of
   `scrub_credentials_without_tails` in `messagefoundry/secretscrub.py` says why.
   (`BACKLOG #5386`)
