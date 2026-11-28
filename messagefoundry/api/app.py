@@ -5279,9 +5279,10 @@ def create_app(
     @app.exception_handler(OperationInterrupted)
     async def _operation_interrupted(request: Request, exc: OperationInterrupted) -> Response:
         # BACKLOG #5903: an outliving operation cancelled while its request still waited. The
-        # label and fixed text only are logged and answered; the text names an approval only for a
-        # release. A /ui path gets the console's page when the console installed one, so no /ui
-        # route has to catch it to keep the browser off raw JSON.
+        # label and fixed text only are logged and answered. Every label the approval gate's
+        # shielded writes use carries the approval id; only the release sentence of
+        # operator_detail is limited to a release. A /ui path gets the console's page when the
+        # console installed one, so no /ui route has to catch it to keep the browser off raw JSON.
         _log.warning(
             "%s %s: %s",
             scrub_log_argument(request.method),

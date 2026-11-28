@@ -546,13 +546,17 @@ class OperationInterrupted(Exception):
     page for a ``/ui`` path when the console is mounted, and JSON otherwise. A route that catches
     it first answers it its own way.
 
-    ``released`` is set only by :meth:`ApprovalGate.approve`, on one that leaves a release after
-    its claim landed, so :attr:`operator_detail` names an approval only then."""
+    Only :meth:`ApprovalGate.approve` sets the two release marks, on one that leaves a release
+    after its claim landed: ``released`` while the release's executor may not have finished, and
+    ``record_cut`` once the executor had returned or raised and only a record write was cut. Only
+    the release sentence of :attr:`operator_detail` depends on them. The label itself is not
+    limited to a release: every label the gate's shielded writes use carries the approval id."""
 
     def __init__(self, label: str) -> None:
         super().__init__(f"{label} was interrupted before it answered, and its outcome is unknown")
         self.label = label
         self.released = False
+        self.record_cut = False
 
     @property
     def operator_detail(self) -> str:
@@ -560,7 +564,16 @@ class OperationInterrupted(Exception):
         operation, and the gate's labels also carry an approval id. Not "retry": the operation may
         have landed."""
         detail = f"{self}. Check the audit log and the state it changes before running it again."
-        if self.released:
+        if self.record_cut:
+            detail += (
+                " It ran as an approval's release, and the release's operation had finished, "
+                "successfully or not, before this record write was cut. Read the audit log for "
+                "what it did before approving it or requesting it again. If the approval still "
+                "reads executing, it is stranded: move it to interrupted through POST "
+                "/approvals/{id}/interrupt once this engine has stopped writing it, then resolve it "
+                "with what the audit log shows."
+            )
+        elif self.released:
             detail += (
                 " It ran as an approval's release: read that approval's state before approving it "
                 "or requesting the operation again, and resolve it if it reads interrupted."
@@ -1862,8 +1875,10 @@ class ApprovalGate:
         if not claimed:
             raise ApprovalError(409, "request was already decided")
         handed_off = False
-        # Every OperationInterrupted that leaves the release from here on, the executor's or an
-        # outcome write's, is marked, so its answer names the approval (BACKLOG #5903).
+        # Every OperationInterrupted that leaves the release from here on is marked, so its answer
+        # names the approval (BACKLOG #5903): ``released`` while the executor may not have finished,
+        # ``record_cut`` once it has returned or raised and only a record write was cut.
+        executor_finished = False
         try:
             try:
                 # Encodable once, here, so the audit row and the caller's answer carry one form, and
@@ -1903,6 +1918,7 @@ class ApprovalGate:
                 # because a cancelled approve has an unknown outcome and must not be recorded as a failure,
                 # and so is OperationInterrupted.
                 # Shielded for the same reason as the interrupted record above.
+                executor_finished = True
                 handed_off = True
                 await self._shielded(
                     self._compensate_failed_execution(
@@ -1923,6 +1939,7 @@ class ApprovalGate:
                 # skip it. Shielded (BACKLOG #1562): a cancellation that lands while the outcome is being
                 # written must not leave the row in 'executing' for an operation that completed. The
                 # caller still sees the cancellation; the record completes.
+                executor_finished = True
                 handed_off = True
                 await self._shielded(
                     self._record_approved_execution(
@@ -1960,7 +1977,10 @@ class ApprovalGate:
                         approval_id,
                     )
         except OperationInterrupted as exc:
-            exc.released = True
+            if executor_finished:
+                exc.record_cut = True
+            else:
+                exc.released = True
             raise
         return {
             "operation": operation,

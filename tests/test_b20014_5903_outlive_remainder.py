@@ -185,11 +185,16 @@ async def _cut_short(*_a: Any, **_k: Any) -> None:
     raise asyncio.CancelledError
 
 
-async def test_an_outcome_write_cut_off_after_the_release_ran_is_marked_too(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("raises", "cut"),
+    [(False, "_record_approved_execution"), (True, "_compensate_failed_execution")],
+)
+async def test_a_record_write_cut_off_after_the_executor_finished_says_the_release_ran(
+    monkeypatch: pytest.MonkeyPatch, raises: bool, cut: str
 ) -> None:
-    """Review round 1: only the executor's interruption was marked. One from the approved-row
-    write, after the operation ran, must name the approval as well."""
+    """Review rounds 1 and 3. The executor returned (or raised), and only the record write after it
+    was cut. The answer must name the approval, say the release's operation had finished, and say
+    what to do with a row left 'executing'; it must not say the release's outcome is unknown."""
     from messagefoundry.store.store import MessageStore
     from tests._pending_approval_store_contract import _APPROVER, _APPROVER_ID, _gate, _request
 
@@ -197,13 +202,15 @@ async def test_an_outcome_write_cut_off_after_the_release_ran_is_marked_too(
 
     async def _execute(_p: Mapping[str, Any]) -> dict[str, Any]:
         ran.append(True)
+        if raises:
+            raise RuntimeError("synthetic executor failure")
         return {"ran": True}
 
     store = await MessageStore.open(":memory:")
     try:
         gate = _gate(store, _execute)
         approval_id = await _request(gate)
-        monkeypatch.setattr(gate, "_record_approved_execution", _cut_short)
+        monkeypatch.setattr(gate, cut, _cut_short)
         with pytest.raises(OperationInterrupted, match="a write for approval") as info:
             await asyncio.wait_for(
                 gate.approve(approval_id, approver=_APPROVER, approver_user_id=_APPROVER_ID),
@@ -212,8 +219,16 @@ async def test_an_outcome_write_cut_off_after_the_release_ran_is_marked_too(
     finally:
         await store.close()
     assert ran == [True]
-    assert info.value.released is True
-    assert "It ran as an approval's release" in info.value.operator_detail
+    assert info.value.record_cut is True
+    assert info.value.released is False
+    detail = info.value.operator_detail
+    assert (
+        "the release's operation had finished, successfully or not, before this record write was "
+        "cut" in detail
+    )
+    assert "If the approval still reads executing, it is stranded" in detail
+    assert "POST /approvals/{id}/interrupt" in detail
+    assert "resolve it if it reads interrupted" not in detail
 
 
 async def test_a_claim_cut_off_under_an_approve_answers_its_own_503(
