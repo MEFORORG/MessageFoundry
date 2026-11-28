@@ -2006,6 +2006,7 @@ async def _unwind_failed_start(
             try:
                 close.sends_cut_before = notifier.sends_cut
             except Exception:
+                close.read_failed = True
                 _log.exception(
                     "startup unwind: the alert notifier's cut-send count could not be read"
                 )
@@ -2014,8 +2015,12 @@ async def _unwind_failed_start(
                     await notifier.aclose()
             except TimeoutError:
                 if not deadline.expired():
+                    close.failed = True
                     raise
                 close.own_cut = True
+            except Exception:
+                close.failed = True
+                raise
             else:
                 close.finished = True
 
@@ -2067,11 +2072,14 @@ class _UnwindNotifierClose:
     step: asyncio.Task[Any] | None = None
     bound: float = 0.0
     wait: float = 0.0
-    #: None until the step reads it; a sink whose read raised leaves it None.
+    #: None until the step reads it; a sink whose read raised leaves it None, and sets read_failed.
     sends_cut_before: int | None = None
+    read_failed: bool = False
     own_cut: bool = False
     #: Whether the close returned before the drain's own wait ended.
     finished: bool = False
+    #: Whether the close raised an Exception other than its own wait's timeout.
+    failed: bool = False
 
 
 def _log_unwind_undelivered(notifier: NotifierAlertSink, close: _UnwindNotifierClose) -> None:
@@ -2086,23 +2094,26 @@ def _log_unwind_undelivered(notifier: NotifierAlertSink, close: _UnwindNotifierC
     cut, with the step's bound. The teardown's cut is read from where :func:`_await_step` records
     it, so a cancel of the step's task or of the drain from elsewhere is not called a cut. When
     ``sends_cut`` could not be read, before the close or here, the cut sends are named as an
-    unknown number, never as zero; no shipped sink's read raises.
+    unknown number, never as zero; no shipped sink's read raises. A close that raised an Exception
+    is named as failed, with its cut sends unknown, and a step that never took its count is named
+    as not started, never as having ended sends.
     Counts only: an alert's content can carry a partner's text (docs/PHI.md)."""
     before = close.sends_cut_before
+    read_failed = close.read_failed
     sends_cut = 0
     if before is not None:
         try:
             sends_cut = notifier.sends_cut - before
         except Exception:
             _log.exception("startup unwind: the alert notifier's cut-send count could not be read")
-            before = None
+            read_failed = True
     teardown_cut = close.step is not None and close.step in _cut_at_bound
     # With the cut sends unknown, a close that did not finish may have cut a running send, so it is
     # logged even at a zero count rather than read as having cut none.
-    unknown_cut = before is None and not close.finished
+    unknown_cut = read_failed and not close.finished
     if not (sends_cut or notifier.undelivered or unknown_cut):
         return
-    cut_sends = "an unknown number of" if before is None else str(sends_cut)
+    cut_sends = "an unknown number of" if read_failed else str(sends_cut)
     reason = ""
     if teardown_cut:
         reason = (
@@ -2116,11 +2127,15 @@ def _log_unwind_undelivered(notifier: NotifierAlertSink, close: _UnwindNotifierC
         )
     elif sends_cut:
         reason = f"the alert notifier's drain was cancelled, ending {sends_cut} running send(s); "
+    elif unknown_cut and close.failed:
+        reason = "the alert notifier's close failed, so the number of sends it cut is unknown; "
     elif unknown_cut:
         reason = (
             "the alert notifier's close did not finish, ending an unknown number of running "
             "send(s); "
         )
+    elif before is None and not read_failed:
+        reason = "the alert notifier's close did not start, so no cut-send count was taken; "
     _log.error(
         "startup unwind: %s%d alert(s) not confirmed delivered", reason, notifier.undelivered
     )

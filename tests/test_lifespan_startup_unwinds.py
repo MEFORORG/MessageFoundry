@@ -1122,6 +1122,69 @@ async def test_a_count_read_that_fails_after_the_close_still_logs_the_undelivere
     ], caplog.text
 
 
+class _StartRaisingSink(NotifierAlertSink):
+    """A sink whose ``start()`` raises, so the notifier step never reaches its count read."""
+
+    def start(self) -> None:
+        raise RuntimeError("PROBE: the notifier's start raised")
+
+
+async def test_a_notifier_step_that_never_took_its_count_is_not_said_to_have_ended_sends(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """BACKLOG #5907: a step that failed before its ``sends_cut`` read left the count unset, which
+    the unwind read as an unreadable count, so it logged that the close "did not finish, ending an
+    unknown number of running send(s)" though no drain ever ran."""
+    _pin_the_drain_wait(monkeypatch)
+    sink = _StartRaisingSink([_HealthyEmail()])
+    sink.connection_stopped("IB_TEST_ADT", detail="probe")
+    store = _ClosingStore()
+    store_any: Any = store
+    caplog.set_level(logging.ERROR)
+    await asyncio.wait_for(appmod._unwind_failed_start(store_any, sink), 30.0)
+    assert "the alert notifier's close failed" in caplog.text  # the control: the step raised
+    assert store.closed, "the store was never closed"
+    errors = [r.getMessage() for r in caplog.records if "not confirmed delivered" in r.getMessage()]
+    for error in errors:
+        assert "ending" not in error and "did not finish" not in error, error
+        assert "did not start, so no cut-send count was taken" in error, error
+
+
+class _CloseRaisingUnreadableSink(_UnreadableCountSink):
+    """An unreadable-count sink whose close raises a plain Exception and cancels nothing."""
+
+    async def aclose(self) -> None:
+        raise RuntimeError("PROBE: the notifier's close raised")
+
+
+async def test_a_close_that_raised_on_an_unreadable_sink_is_named_as_failed_not_as_ending_sends(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """BACKLOG #5907: with ``sends_cut`` unreadable, a close that raised an ordinary Exception was
+    logged as having ended "an unknown number of running send(s)", though nothing cut a send."""
+    _pin_the_drain_wait(monkeypatch)
+    sink = _CloseRaisingUnreadableSink([_HealthyEmail()])
+    drains = _track_drains(sink)
+    sink.connection_stopped("IB_TEST_ADT", detail="probe")
+    store = _ClosingStore()
+    store_any: Any = store
+    caplog.set_level(logging.ERROR)
+    try:
+        await asyncio.wait_for(appmod._unwind_failed_start(store_any, sink), 30.0)
+    finally:
+        # The raising close never stops the delivery task start() made; end it here.
+        await _end_drains(drains)
+    assert "the alert notifier's close failed; continuing" in caplog.text  # the control
+    assert store.closed, "the store was never closed"
+    errors = [r.getMessage() for r in caplog.records if "not confirmed delivered" in r.getMessage()]
+    assert len(errors) == 1, caplog.text
+    assert "ending" not in errors[0], errors[0]
+    assert errors[0].startswith(
+        "startup unwind: the alert notifier's close failed, so the number of sends it cut is "
+        "unknown; "
+    ), errors[0]
+
+
 async def test_a_failing_count_log_does_not_replace_a_propagating_cancel(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
