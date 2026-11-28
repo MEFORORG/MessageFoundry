@@ -53,7 +53,8 @@ keeps every explicit entry. Where it fails too, the file keeps the candidate's o
 directory's list, which can hold more entries.
 A config file that is itself a link is refused rather than replaced: the rename would put a detached
 regular file where the link was and leave its target unedited. So is one whose status cannot be
-read for any reason but a missing name, since the edit could then tell neither.
+read for any reason but there being no file to lose, since the edit could not tell whether it is
+a link.
 
 The candidate keeps the live file's NAME because the loaders read meaning from it: a code set's name is
 its file stem and its format is its suffix, and ``connections.toml`` is found by name. ``companions``
@@ -402,8 +403,8 @@ def replace_validated(
     ``path`` and re-restricted to its owner, which stays the live file's owner (vault BACKLOG #5619,
     as the module docstring says). A ``path`` that is itself a link is refused before anything is
     written, as ``refused_error(message)``, or with no ``refused_error`` as an ``OSError``
-    (``ELOOP``). So is a ``path`` whose status cannot be read for any reason but a missing name
-    (:func:`_status_or_refuse`). The private directory is removed either way, and a
+    (``ELOOP``). So is a ``path`` whose status cannot be read for any reason but there being no
+    file to lose (:func:`_status_or_refuse`). The private directory is removed either way, and a
     stale one a killed editor of ``path`` left behind is removed first.
 
     On Windows the replace rides out a momentary hold on either file, such as a virus scanner reading
@@ -522,31 +523,25 @@ def _give_candidate_the_owner(
 def _status_or_refuse(
     path: Path, refused_error: Callable[[str], Exception] | None
 ) -> os.stat_result | None:
-    """The ``lstat`` of ``path``, or ``None`` when nothing is at that name, so the edit creates it.
+    """The ``lstat`` of ``path``, or ``None`` when no file is there to lose, by the rule
+    :func:`is_file` uses (:func:`_nothing_there`), so the edit creates it.
 
-    The link check and the owner read both judge this one read (vault BACKLOG #5619). Any other
-    failure is refused, as ``refused_error(message)`` or with no ``refused_error`` as the
-    ``OSError`` itself: an edit that cannot tell whether the file is a link, or whose it is, must
-    not replace it. That includes a ``FileNotFoundError`` Windows raises for a network path it
-    could not reach (``_UNREACHABLE_WINERRORS``), which names a file nobody examined, not a
-    missing one."""
+    The link check and, on POSIX, the owner read both judge this one read (vault BACKLOG #5619).
+    On Windows the owner is read again from the file's security descriptor, and an owner that
+    cannot be read there still leads to the owner-only rewrite (:func:`_foreign_windows_owner`).
+    Any other failure is refused, as ``refused_error(message)`` (:func:`_refusal`, which logs the
+    full error) or with no ``refused_error`` as the ``OSError`` itself, since the edit could not
+    tell whether the file is a link. That includes a share Windows says it cannot reach
+    (``_UNREACHABLE_WINERRORS``), which names a file nobody examined, not a missing one."""
     try:
         return os.lstat(path)
-    except FileNotFoundError as exc:
-        if getattr(exc, "winerror", None) not in _UNREACHABLE_WINERRORS:
-            return None
-        failure: OSError = exc
-    except NotADirectoryError:
-        return None  # a folder on the path is a file, so no file can be at this name
     except OSError as exc:
-        failure = exc
-    message = (
-        f"{path.name} was not changed: its status could not be read, so whether it is a link and "
-        f"which account owns it are not known: {_reason(failure)}"
-    )
-    if refused_error is None:
-        raise OSError(failure.errno, message, str(path)) from failure
-    raise refused_error(message) from failure
+        if _nothing_there(path, exc):
+            return None
+        if refused_error is None:
+            raise
+        step = READ_STEP if exc.errno in _REFUSED else _STAT_STEP
+        raise refused_error(_refusal(path, exc, step)) from exc
 
 
 def _refuse_a_link(

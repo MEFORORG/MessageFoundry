@@ -289,36 +289,49 @@ def test_a_config_file_whose_status_cannot_be_read_is_refused(
     before = path.read_bytes()
     _fail_one_lstat(monkeypatch, path, PermissionError(errno.EACCES, "Permission denied"))
 
-    with pytest.raises(WiringError, match="its status could not be read") as refused:
+    with pytest.raises(WiringError, match="could not be read") as refused:
         atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=WiringError)
     assert "Permission denied (EACCES)" in str(refused.value)
 
-    with pytest.raises(OSError, match="its status could not be read") as raw:
+    with pytest.raises(PermissionError):
         atomic_edit.replace_validated(path, b"x = 1\n", _noop)
-    assert raw.value.errno == errno.EACCES
 
     monkeypatch.undo()
     assert path.read_bytes() == before
     assert _leftovers(tmp_path) == []
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="a Windows network-path error")
 def test_a_config_file_on_a_path_windows_cannot_reach_is_refused_not_read_as_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Windows raises FileNotFoundError, ERROR_BAD_NETPATH, for a share it cannot reach: a file
-    # nobody examined, not a missing one, so the edit may not treat it as a new file.
+    # nobody examined, not a missing one, so the edit may not treat it as a new file. The rule reads
+    # only the error's winerror, so it is modelled on every platform.
     path = tmp_path / "connections.toml"
     path.write_text(CONNECTIONS_TOML, encoding="utf-8")
     before = path.read_bytes()
-    unreachable = FileNotFoundError(errno.ENOENT, "The network path was not found", str(path), 53)
+    unreachable = FileNotFoundError(errno.ENOENT, "The network path was not found")
+    unreachable.winerror = 53  # type: ignore[attr-defined]
     _fail_one_lstat(monkeypatch, path, unreachable)
 
-    with pytest.raises(WiringError, match="its status could not be read"):
+    with pytest.raises(WiringError, match="could not be read"):
         atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=WiringError)
+    # With no refusal type the error is the one the stat raised, its winerror kept, so a caller
+    # cannot read it as a missing file.
+    with pytest.raises(FileNotFoundError) as raw:
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop)
+    assert raw.value is unreachable
 
     monkeypatch.undo()
     assert path.read_bytes() == before
+
+
+def test_a_name_no_file_can_have_reads_as_no_file_to_lose(tmp_path: Path) -> None:
+    # The rule is is_file's: a folder on the path that is a file leaves nothing to lose, so the
+    # status step passes and the edit's own later steps answer for the path.
+    folder = tmp_path / "not-a-folder"
+    folder.write_text("", encoding="utf-8")
+    assert atomic_edit._status_or_refuse(folder / "connections.toml", WiringError) is None
 
 
 def test_a_config_file_the_edit_creates_is_still_written(tmp_path: Path) -> None:
