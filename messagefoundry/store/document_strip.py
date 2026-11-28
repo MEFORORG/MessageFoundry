@@ -169,7 +169,7 @@ def log_unwritable_skips(message_ids: Sequence[object]) -> None:
     if not message_ids:
         return
     log.warning(
-        "document strip skipped %d stored HL7 bodies whose short MSH-2 leaves their delimiters "
+        "document strip skipped %d stored HL7 bodies whose header leaves their delimiters "
         "not distinct, so they cannot be written (first: message %s); any document they hold "
         "stays past the strip window",
         len(message_ids),

@@ -103,10 +103,9 @@ class DelimiterRewriteRefused(ValueError):
 
 
 class CollidingDelimitersRefused(ValueError):
-    """A message's first line leaves two of its five delimiters one character: it names too few
-    encoding characters and a default filled in for one is already another of its delimiters, or
-    it declares all four and repeats one (:func:`filled_default_collides`, BACKLOG #5972), so a
-    write to it, or an OBX-5 document read from it, could not be what the sender wrote. Raised by
+    """A message's first line leaves two of its five delimiters one character, its defaults
+    filled in for any encoding character it does not name (:func:`filled_default_collides`, which
+    gives the shapes, BACKLOG #5972), so a write to it, or an OBX-5 document read from it, could not be what the sender wrote. Raised by
     ``Message``'s writes, by a batch header written in such a head's delimiters, and by
     ``extract_obx_document`` on an OBX that holds an ED document. Deliberately not a
     ``BinaryCarriageError``: a Handler that skips an OBX on that error does not skip, and
