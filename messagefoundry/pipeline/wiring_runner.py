@@ -7076,9 +7076,13 @@ class RegistryRunner:
 
     def _resume_inbound_processing(self, name: str) -> bool:
         """Lift the #122 claim gate (ADR 0162) for one inbound whose listener is being bound, the
-        rebind gate every start, restart and reload passes. Returns whether the inbound may run.
+        rebind gate an inbound start, restart or reload passes once the runner is running. No
+        :meth:`start` comes here: it re-checks the log through the guard's revalidation and takes
+        intake down through :meth:`_unbind_for_log_failure` instead. Returns whether the inbound
+        may run.
 
-        The recovery path the ADR promises — fix the disk, restart the connection, the backlog drains.
+        The inbound half of the recovery ADR 0162 section 4 describes (BACKLOG #5704): fix the
+        disk and restart the connection, and its router, transform and response backlog drains.
         Per-inbound, so restarting A leaves B halted until B is restarted too. A no-op when the
         inbound is not gated (:meth:`_inbound_log_halted`).
 
