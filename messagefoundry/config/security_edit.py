@@ -21,7 +21,7 @@ next engine restart (``POST /config/reload`` re-runs the ``--config`` graph, not
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -53,7 +53,11 @@ def read_security(service_config: str | Path) -> dict[str, Any]:
 
 
 def set_security(
-    service_config: str | Path, updates: Mapping[str, Any], *, validate: Validate
+    service_config: str | Path,
+    updates: Mapping[str, Any],
+    *,
+    validate: Validate,
+    known_keys: Collection[str],
 ) -> dict[str, Any]:
     """Merge ``updates`` into the ``[security]`` table (creating the file + table when a key
     changes), validate the whole file still loads, then write comment-preservingly. A value of
@@ -74,10 +78,15 @@ def set_security(
     exists, nothing is created or checked and ``rewritten`` is false. No edit lock is taken when
     the file is absent at the first check; if it is deleted between that check and the lock, the
     lock is taken and its lock file left as any edit leaves it. A missing folder, or a missing
-    drive, is refused, so a mistyped path does not read as a successful reset. This
-    module cannot tell a known ``[security]`` key from a misspelled one, since it stays outside the
-    settings import graph, so refusing a reset of an unknown key is the caller's job; the
-    ``security`` CLI does it."""
+    drive, is refused, so a mistyped path does not read as a successful reset.
+
+    ``known_keys`` names the keys ``[security]`` defines. A ``None`` reset of a key outside it that
+    the file does not carry is refused and nothing is written (BACKLOG #5327), since it would
+    change nothing and leave the loosening the operator meant to reset in place. The check is made
+    here, against the file read under the edit lock, so a concurrent edit cannot slip a misspelled
+    reset through as unchanged. One the file does carry may be reset, since removing it is the
+    repair for a file the load refuses. The caller supplies the keys because this module stays
+    outside the settings import graph; a non-``None`` unknown key is refused by ``validate``."""
     if not isinstance(updates, Mapping):
         raise SecurityEditError("security updates must be a JSON object of {key: value}")
     path = Path(service_config)
@@ -90,6 +99,7 @@ def set_security(
                 f"is no settings file {path.name} to reset; check the settings file path"
             )
         if _nothing_at(path):
+            _refuse_unknown_resets(updates, known_keys)
             # Only resets, and no file to reset them in: nothing can change, so take no lock,
             # whose file would be the edit's only trace. Anything at the path, a directory or a
             # link among them, goes on to the replace, which fails on it.
@@ -106,6 +116,9 @@ def set_security(
         changed: list[str] = []
         unchanged: list[str] = []
         current = sec.unwrap()
+        _refuse_unknown_resets(
+            (k for k, v in updates.items() if v is None and k not in sec), known_keys
+        )
         for key, value in updates.items():
             if value is None:
                 if key in sec:
@@ -167,6 +180,18 @@ def _nothing_at(path: Path) -> bool:
     if not os.path.isdir(path.parent):
         return False
     return not atomic_edit.is_file(path, refused_error=SecurityEditError)
+
+
+def _refuse_unknown_resets(keys: Iterable[str], known_keys: Collection[str]) -> None:
+    """Refuse a ``None`` reset of any of ``keys`` that ``[security]`` does not define; the caller
+    passes only keys the file does not carry."""
+    unknown = sorted(k for k in keys if k not in known_keys)
+    if unknown:
+        raise SecurityEditError(
+            "refused, nothing written: a null value resets a [security] key, and resetting a key "
+            "that is neither a [security] key nor set in the file would change nothing. Not a "
+            f"[security] key: {', '.join(map(repr, unknown))}."
+        )
 
 
 def _absent_result(path: Path, unchanged: list[str]) -> dict[str, Any]:

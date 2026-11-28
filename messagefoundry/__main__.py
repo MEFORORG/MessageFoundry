@@ -15718,7 +15718,9 @@ def _security(args: argparse.Namespace) -> int:
             sec = SecuritySettings.model_validate(merged)
         except ValidationError as exc:
             return _emit_error(f"invalid [security] value: {exc}", as_json=args.json)
-        result = security_edit.set_security(path, updates, validate=validate)
+        result = security_edit.set_security(
+            path, updates, validate=validate, known_keys=SecuritySettings.model_fields.keys()
+        )
         # The candidate the write validated, so the preview reports the posture the edit left.
         view = saved_sec[-1] if saved_sec else sec
         degraded = reread_failed[-1] if reread_failed else None

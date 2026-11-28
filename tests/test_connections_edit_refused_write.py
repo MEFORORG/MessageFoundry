@@ -38,8 +38,12 @@ from messagefoundry.config import (
     connections_edit,
     security_edit,
 )
+from messagefoundry.config.settings import SecuritySettings
 from messagefoundry.config.wiring import WiringError
 from tests._log_absence import assert_capture_sees
+
+#: The keys [security] defines, as the security CLI passes them to set_security.
+_SECURITY_KEYS = SecuritySettings.model_fields.keys()
 
 CONNECTIONS_TOML = textwrap.dedent(
     """
@@ -326,7 +330,9 @@ def _alerts_remove(path: Path) -> Any:
 
 
 def _security_set(path: Path) -> Any:
-    return security_edit.set_security(path, {"require_mfa": False}, validate=_noop)
+    return security_edit.set_security(
+        path, {"require_mfa": False}, validate=_noop, known_keys=_SECURITY_KEYS
+    )
 
 
 def _codeset_upsert(

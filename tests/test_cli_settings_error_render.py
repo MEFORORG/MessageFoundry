@@ -40,9 +40,12 @@ from pydantic import BaseModel, ValidationError
 from messagefoundry.__main__ import main
 from messagefoundry.config import security_edit
 from messagefoundry.config import settings as settings_module
-from messagefoundry.config.settings import BackupSettings, DrSettings
+from messagefoundry.config.settings import BackupSettings, DrSettings, SecuritySettings
 from tests.test_cli_offline_resolution import _assert_prints_the_fixed_line
 from tests.test_settings_errors_echo_no_input import _renderings
+
+#: The keys [security] defines, as the security CLI passes them to set_security.
+_SECURITY_KEYS = SecuritySettings.model_fields.keys()
 
 #: Synthetic, never a real credential, and deliberately low-entropy so the secret scanner does not
 #: read it as one (no allowlist entry needed). Short, so pydantic's middle abbreviation of a long
@@ -423,7 +426,9 @@ def test_security_edit_rolls_back_when_the_callback_refuses_in_its_own_type(
         raise security_edit.SecurityEditError("refused by the callback")
 
     with pytest.raises(security_edit.SecurityEditError, match="refused by the callback"):
-        security_edit.set_security(path, {"require_mfa": True}, validate=refuse)
+        security_edit.set_security(
+            path, {"require_mfa": True}, validate=refuse, known_keys=_SECURITY_KEYS
+        )
     if existed:
         assert path.read_text(encoding="utf-8") == original
     else:
