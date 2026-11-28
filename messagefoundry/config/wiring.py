@@ -1401,12 +1401,13 @@ def DatabaseRef(
     checked by the build check (``messagefoundry check``'s build leg, reload) and at each sync, once
     resolved.
 
-    ``statement_timeout`` (whole seconds, ``0`` for no limit) bounds each statement call of the sync
-    (the execute, each fetch), not the statement or the pass, by the DATABASE connector's rule:
-    unset is :data:`~messagefoundry.config.models.DEFAULT_DB_STATEMENT_TIMEOUT`. A call that runs
-    past it fails that sync, the last-good snapshot stays, and a set never synced stays unloaded.
-    Some cases leave a call unbounded, at least ``0``; docs/CONNECTIONS.md, *The statement
-    timeout*, lists them. Checked when declared, like ``max_rows``.
+    ``statement_timeout`` (whole seconds, ``0`` for no limit), read by the DATABASE connector's rule
+    (unset is :data:`~messagefoundry.config.models.DEFAULT_DB_STATEMENT_TIMEOUT`), bounds each
+    statement call of the sync (the execute, each fetch) as the ODBC query timeout, and the
+    statement as a whole, cursor to last fetch, on the wall clock. A statement that runs past it
+    fails that sync, the last-good snapshot stays, and a set never synced stays unloaded. At ``0``
+    neither bound applies; docs/CONNECTIONS.md, *The statement timeout*, lists at least the other
+    cases a call is not cut. Checked when declared, like ``max_rows``.
 
     A result that does not fit ``key_column`` and ``value_column`` fails the sync too, rather than
     replacing the last-good snapshot. At least these do: a named column the result lacks or holds

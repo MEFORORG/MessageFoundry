@@ -11,6 +11,7 @@ last-good snapshot. Synthetic data only; no driver, no database (``_make_pool`` 
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ from messagefoundry.pipeline.reference_sync import (
 from messagefoundry.pipeline.wiring_runner import build_check_registry
 from messagefoundry.store.store import MessageStore
 from messagefoundry.transports import database
+from messagefoundry.transports.base import DeliveryError
 from tests._fake_dbapi_driver import DriverError
 
 _EGRESS = EgressSettings(deny_by_default=False)
@@ -336,3 +338,119 @@ async def test_a_refused_result_keeps_the_last_good_snapshot_and_logs_why(
         assert "rows #0 and #1" in caplog.text
     finally:
         await store.close()
+
+
+# --- the sync pass's bound (BACKLOG #5891, batch 20022) ---------------------------------------------
+#
+# Before this, statement_timeout bounded each statement call only as the ODBC query timeout, so a
+# driver that did not cut a call, or a result that trickled in one fetch call at a time with each
+# call inside the bound, held the sequential sync pass without bound.
+
+
+def _hang_execute(pool: _Pool, started: asyncio.Event | None = None) -> None:
+    async def hang(sql: str, params: Any = None) -> None:
+        if started is not None:
+            started.set()
+        await asyncio.Event().wait()
+
+    pool.conn.cur.execute = hang  # type: ignore[method-assign]
+
+
+async def test_a_hung_statement_the_driver_does_not_cut_is_bounded_by_the_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Red before the fix: the execute never returns, so the load never returns."""
+    pool = _patch_pool(monkeypatch, [("A", "1")])
+    _hang_execute(pool)
+    with pytest.raises(ReferenceStatementTimedOut, match="statement_timeout=1s") as info:
+        await asyncio.wait_for(
+            _load_database_source({**_BASE, "statement_timeout": 1}, _EGRESS, name="codes"), 10
+        )
+    assert info.value.__context__ is None
+
+
+async def test_a_trickling_result_is_bounded_by_the_timeout_as_a_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Red before the fix: every fetch call returns inside the bound, so the fetch never ends."""
+    pool = _patch_pool(monkeypatch, [("A", "1")])
+    served = 0
+
+    async def trickle(size: int) -> list[tuple[Any, ...]]:
+        nonlocal served
+        await asyncio.sleep(0.05)
+        served += 1
+        return [(f"K{served}", "v")]
+
+    pool.conn.cur.fetchmany = trickle  # type: ignore[method-assign]
+    with pytest.raises(ReferenceStatementTimedOut):
+        await asyncio.wait_for(
+            _load_database_source(
+                {**_BASE, "statement_timeout": 1, "max_rows": 1_000_000}, _EGRESS, name="codes"
+            ),
+            10,
+        )
+
+
+async def test_the_bound_is_off_at_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The control: at 0 nothing bounds the statement, so the hung execute outlives the wait."""
+    pool = _patch_pool(monkeypatch, [("A", "1")])
+    _hang_execute(pool)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(
+            _load_database_source({**_BASE, "statement_timeout": 0}, _EGRESS, name="codes"), 1.5
+        )
+
+
+async def test_a_stop_during_the_statement_is_still_a_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancel from outside is not read as the statement timing out."""
+    pool = _patch_pool(monkeypatch, [("A", "1")])
+    started = asyncio.Event()
+    _hang_execute(pool, started)
+    task = asyncio.ensure_future(
+        _load_database_source({**_BASE, "statement_timeout": 30}, _EGRESS, name="codes")
+    )
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_a_statement_inside_the_bound_still_builds_the_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_pool(monkeypatch, [("A", "1"), ("B", "2")])
+    rows = await _load_database_source(
+        {**_BASE, "statement_timeout": 1, "value_column": "value"}, _EGRESS, name="codes"
+    )
+    assert rows == {"A": "1", "B": "2"}
+
+
+# --- HYC00/HY092 from cursor() (BACKLOG #5891, added items 1 and 2) ---------------------------------
+
+
+class _NoTimeoutRaw(_Raw):
+    """A driver connection with no ``timeout`` at all, so no query timeout reaches a cursor."""
+
+    def __getattribute__(self, attr: str) -> Any:
+        if attr == "timeout":
+            raise AttributeError(attr)
+        return object.__getattribute__(self, attr)
+
+
+async def test_a_cursor_refusal_with_no_timeout_on_the_handle_is_not_the_timeout_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Red before the fix: any HYC00 from cursor() read as the driver refusing statement_timeout,
+    though this connection carries no query timeout for the driver to refuse."""
+    pool = _patch_pool(monkeypatch, [("A", "1")], raw=_NoTimeoutRaw())
+
+    async def refuse_cursor() -> _Cursor:
+        raise DriverError("HYC00", "[HYC00] optional feature not implemented")
+
+    monkeypatch.setattr(pool.conn, "cursor", refuse_cursor)
+    with pytest.raises(DeliveryError) as info:
+        await _load_database_source(dict(_BASE), _EGRESS, name="codes")
+    assert "statement_timeout" not in str(info.value)
