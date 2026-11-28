@@ -456,11 +456,11 @@ class PreparedRename:
 
 
 class RenameWriteError(WiringError):
-    """A rename write that did not finish. ``unrestored`` names the files this write changed and
-    could not restore, read back as other than the bytes the plan read or not read at all; it is
-    empty when the write restored what it wrote or wrote nothing, which says nothing of a file
-    another editor changed. ``failed`` names the file whose write failed, or is ``None`` when the
-    write stopped before writing any file (BACKLOG #5776)."""
+    """A rename write that did not finish. ``unrestored`` names each file the write wrote or tried
+    to write whose restore raised, and that a read after it did not find holding the bytes the plan
+    read, because it held other bytes or could not be read. A restore that returned is not read
+    again, and a file another editor changed is not checked. ``failed`` names the file whose write
+    failed, or is ``None`` when the write stopped before writing any file (BACKLOG #5776)."""
 
     def __init__(self, message: str, unrestored: list[str], failed: str | None = None) -> None:
         super().__init__(message)
@@ -556,7 +556,8 @@ def write_rename(prepared: PreparedRename) -> list[LiteralEdit]:
 
     A write that fails restores every file already written, and the failing one if it changed, from
     the bytes read, then raises :class:`RenameWriteError` naming the file whose write failed and
-    any file that does not read back as restored. An interrupt inside a write or between two files
+    any file whose restore raised and that was not then read back as restored. An interrupt inside
+    a write or between two files
     restores the same way before it propagates."""
     plan = prepared.plan
     with _rename_locks(file for file, _raw, _new in prepared.files):
@@ -697,11 +698,11 @@ def _accept_candidate(_candidate: Path) -> None:
 
 
 def _restore(files: list[tuple[str, bytes, bytes]]) -> list[tuple[str, bool]]:
-    """Write each file's original bytes back where they changed, returning each file that does not
-    read back as them, with whether it was read back as its new bytes. A file whose write failed
-    before it changed anything is left alone. A restore that raises is read once more rather than
-    taken at its word, so the report says what the file holds (BACKLOG #5776). Log lines name
-    files by bare name only."""
+    """Write each file's original bytes back where a read finds they changed or cannot be read,
+    returning each file whose restore raised and that a read after it did not find holding them,
+    with whether that read found its new bytes. A file read as holding its original bytes is left
+    alone, and a restore that returned is not read again. A restore that raises is read once more
+    rather than taken at its word (BACKLOG #5776). Log lines name files by bare name only."""
     left: list[tuple[str, bool]] = []
     for file, raw, new in files:
         if _still_reads(file, raw):

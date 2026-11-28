@@ -741,15 +741,27 @@ class _RenameUndo:
         # A file the write could not restore, read again: one that holds the bytes the plan read
         # names the old table after all, and one that cannot be read counts as left.
         unrestored = set(exc.unrestored)
-        still_new = [f for f in impact.rewritten_files(self._prepared) if f in unrestored]
+        rewritten = impact.rewritten_files(self._prepared)
+        still_new = [f for f in rewritten if f in unrestored]
         if still_new:
             # A reference that may be left naming the new table would lose it to a move back, so
-            # the code set stays. The error is named by its type only.
-            left, others = _reference_split(self._config_dir, self._prepared, still_new)
+            # the code set stays. The error is named by its type only. Every reference was just
+            # read: one that reads as the plan read it names the old table, and one changed
+            # otherwise, such as by another editor, is named apart (BACKLOG #5776).
+            changed = [f for f in rewritten if f not in unrestored]
+            left = _reference_split(self._config_dir, self._prepared, still_new)[0]
+            others = _reference_split(self._config_dir, self._prepared, rewritten)[1]
+            changed_text = (
+                f"; these changed otherwise and may name either table: "
+                f"{_reference_split(self._config_dir, self._prepared, changed)[0]}"
+                if changed
+                else ""
+            )
             return WiringError(
                 f"{head}, and these could not be restored and may still name "
                 f"{new!r}: {left}. The code set stays as {_pair(self._dest, self._had_sidecar)}; "
-                f"these name {old!r}: {others}. Rewrite the references to one name by hand, and "
+                f"these name {old!r}: {others}{changed_text}. Rewrite the references to one name "
+                "by hand, and "
                 f"move the code set to match: to keep {old!r}, put it back as "
                 f"{_pair(self._src, self._had_sidecar)}"
             ), ""

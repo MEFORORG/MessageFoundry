@@ -2098,6 +2098,11 @@ def test_rename_cut_again_while_reading_the_references_keeps_the_first_error(
     assert sorted(os.listdir(cs_dir)) == ["meals.csv", "meals.policy.toml"]
     assert "rewritten to name 'meals': none" not in caplog.text
     assert "mod_a.py" in caplog.text
+    # Positive controls: settle read the references, the cut fired in that read when it was in
+    # reach, and a third read was never made.
+    assert len(reads) - 1 == min(cut_from_read, 2)
+    cut_off = "reading its references again was cut off (interrupted)" in caplog.text
+    assert cut_off is (cut_from_read == 2)
 
 
 def test_rename_whose_failed_write_restored_everything_names_it_as_the_other_branches_do(
