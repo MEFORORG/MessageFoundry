@@ -4,8 +4,8 @@
 
 ``_icacls_grant_keeping_explicit_entries`` and ``_grant_read`` ran icacls with no timeout, so a
 stalled run held the caller forever. Each now passes ``store._ICACLS_TIMEOUT_S``, and running out
-is logged with the ACL's state named unknown, since the killed run may have written part of it.
-``subprocess.run`` is faked: no real child is stalled.
+is logged with what the run printed and the ACL's state named unknown, since the killed run may
+have written part of it. ``subprocess.run`` is faked: no real child is stalled.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ pytestmark = pytest.mark.skipif(os.name != "nt", reason="the icacls runs are the
 def _timing_out_run(seen: list[object]) -> Callable[..., object]:
     def _run(argv: list[str], **kw: object) -> object:
         seen.append(kw.get("timeout"))
-        raise subprocess.TimeoutExpired(argv, st._ICACLS_TIMEOUT_S)
+        raise subprocess.TimeoutExpired(argv, st._ICACLS_TIMEOUT_S, output="processed file: f")
 
     return _run
 
@@ -55,6 +55,8 @@ def test_a_store_icacls_run_is_bounded(
     assert seen == [st._ICACLS_TIMEOUT_S]
     assert isinstance(seen[0], float) and 0 < seen[0] < float("inf")
     assert any(
-        "within" in r.getMessage() and "unknown" in r.getMessage() and str(target) in r.getMessage()
+        "unknown" in r.getMessage()
+        and str(target) in r.getMessage()
+        and r.getMessage().endswith("processed file: f")  # what the killed run printed
         for r in caplog.records
     )

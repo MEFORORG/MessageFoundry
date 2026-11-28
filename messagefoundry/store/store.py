@@ -9738,12 +9738,26 @@ def _entries_the_one_list_keeps(sddl: str) -> tuple[list[str], list[str]] | None
 
 
 #: How long one icacls rewrite in this module may run (vault BACKLOG #5901, step 2). A local
-#: rewrite answers in well under a second, and with no bound a stalled icacls, for example on a
-#: stalled share or behind a stalled filter driver, held its caller forever. Running out is
-#: logged, as a non-zero exit is, but the ACL's state is then unknown: the killed run may already
-#: have written some or all of its change. ``subprocess.run`` kills the child on the timeout, then
-#: waits for it to exit with no bound, so a child that cannot be terminated still holds the caller.
+#: rewrite answers in well under a second, and with no bound a stalled icacls, for example behind
+#: a stalled filter driver, held its caller forever. Running out is logged, as a non-zero exit is,
+#: but the ACL's state is then unknown: the killed run may already have written some or all of its
+#: change.
+#:
+#: It bounds the icacls run only, and not fully. At least these stay unbounded: the in-process
+#: I/O each caller does on the same file or directory before icacls runs, so a stalled share
+#: stalls that first; and ``subprocess.run`` killing the child on the timeout, then waiting for it
+#: to exit, and on Windows for its pipes, with no bound.
 _ICACLS_TIMEOUT_S = 30.0
+
+
+def _timed_out_output(exc: subprocess.TimeoutExpired) -> str:
+    """What a killed icacls printed before it was stopped, for the warning: the evidence of how far
+    its change got. ``run`` collects it after the kill; text mode makes it ``str``, but the type
+    allows bytes, which are decoded the way the run decodes its output."""
+    out = exc.stderr or exc.stdout or ""
+    if isinstance(out, bytes):
+        out = out.decode("oem", errors="replace")
+    return out.strip()
 
 
 def _icacls_grant_keeping_explicit_entries(path: Path, sid: str) -> None:
@@ -9770,12 +9784,13 @@ def _icacls_grant_keeping_explicit_entries(path: Path, sid: str) -> None:
             errors="replace",
             timeout=_ICACLS_TIMEOUT_S,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         log.warning(
             "icacls did not finish restricting %s within %g seconds and was stopped; its access "
-            "list may be unchanged, restricted or partly rewritten, so its state is unknown",
+            "list may be unchanged, restricted or partly rewritten, so its state is unknown: %s",
             path,
             _ICACLS_TIMEOUT_S,
+            _timed_out_output(exc),
         )
         return
     if result.returncode != 0:
@@ -9813,12 +9828,13 @@ def _grant_read(path: Path, principal: str) -> None:
             errors="replace",
             timeout=_ICACLS_TIMEOUT_S,
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         log.warning(
             "icacls did not finish granting read on %s within %g seconds and was stopped; "
-            "whether the grant was written is unknown",
+            "whether the grant was written is unknown: %s",
             path,
             _ICACLS_TIMEOUT_S,
+            _timed_out_output(exc),
         )
         return
     except OSError as exc:
