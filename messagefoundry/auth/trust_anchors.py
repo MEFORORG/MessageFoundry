@@ -343,7 +343,6 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import contextvars
 import errno
 import hashlib
 import json
@@ -1423,27 +1422,13 @@ def owner_only_from_icacls(text: str, *, anchor_path: str) -> bool | None:
 #: Running out answers ``None``, the undeterminable verdict, handled as every other ``None`` is
 #: (module item 6).
 #:
-#: It bounds icacls only, and not fully. ``subprocess.run`` kills the child on the timeout, then
-#: waits for it to exit, and on Windows for its pipes, with no bound, so a child that cannot be
-#: terminated, for example one held in a non-cancellable I/O request, still holds it.
-#: :func:`evaluate_anchor` says how a caller on the event loop keeps such a stall off the loop.
+#: It bounds icacls only, and not fully. :func:`evaluate_anchor` reads the anchor's bytes and its
+#: path in-process before this runs, with no bound, so a share that stalls those reads still holds
+#: the caller. And ``subprocess.run`` kills the child on the timeout, then waits for it to exit, and
+#: on Windows for its pipes, with no bound, so a child that cannot be terminated, for example one
+#: held in a non-cancellable I/O request, still holds it. :func:`evaluate_anchor` says how a caller
+#: on the event loop keeps such a stall off the loop.
 _ICACLS_TIMEOUT_S = 30.0
-
-#: The whole of one :func:`evaluate_anchor` call's budget (vault BACKLOG #5901, step 1). The
-#: anchor's bytes and its path are read in-process first, and whatever those reads use is taken
-#: from the icacls run's bound, so one evaluation spends at most this long before it answers,
-#: where each read returns at all. A read that has used it up answers an undeterminable DACL, as
-#: an icacls timeout does. It cannot pre-empt a read that never returns: an in-process file read
-#: has no timeout to pass, so a share that stalls one still holds the caller.
-_EVALUATE_DEADLINE_S = _ICACLS_TIMEOUT_S
-
-#: The :func:`time.monotonic` deadline of the :func:`evaluate_anchor` call running in this
-#: context, which :func:`dacl_is_owner_only` reads. A context variable rather than a parameter, so
-#: the function keeps the one-argument signature its callers and test doubles use. ``None``
-#: outside such a call: the icacls run then has :data:`_ICACLS_TIMEOUT_S` to itself.
-_ACL_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar(
-    "_ACL_DEADLINE", default=None
-)
 
 
 def dacl_is_owner_only(path: str | os.PathLike[str]) -> bool | None:
@@ -1455,10 +1440,8 @@ def dacl_is_owner_only(path: str | os.PathLike[str]) -> bool | None:
     warns and loads.
 
     At least these make it undeterminable on Windows, and answer ``None``: ``icacls`` could not be
-    run, it did not finish within :data:`_ICACLS_TIMEOUT_S` or what is left of the
-    :data:`_ACL_DEADLINE` an :func:`evaluate_anchor` call set, whichever is sooner (none left
-    answers ``None`` without running it), it exited non-zero, it returned no output, or
-    (BACKLOG #1142) the parser answered ``None``. That
+    run, it did not finish within :data:`_ICACLS_TIMEOUT_S`, it exited non-zero, it returned no
+    output, or (BACKLOG #1142) the parser answered ``None``. That
     last covers three causes the warning names together: no ACE it could attribute to a principal,
     a write grant to a bare principal name it does not recognise, or a write grant on line 1 whose
     principal could not be split from the echoed path.
@@ -1468,17 +1451,6 @@ def dacl_is_owner_only(path: str | os.PathLike[str]) -> bool | None:
       that grants a write-capable right."""
     name = os.fspath(path)  # the one string icacls or stat checks, and every log line names
     if os.name == "nt":
-        deadline = _ACL_DEADLINE.get()
-        timeout = _ICACLS_TIMEOUT_S
-        if deadline is not None:
-            timeout = min(timeout, deadline - time.monotonic())
-        if timeout <= 0:
-            log.warning(
-                "no time was left to read the DACL of %r with icacls; the DACL could not be "
-                "determined",
-                name,
-            )
-            return None
         try:
             # icacls is pinned to its absolute System32 path and invoked without a shell; the path is
             # a single argv token, never a shell word (low-27/STORE-5).
@@ -1499,14 +1471,14 @@ def dacl_is_owner_only(path: str | os.PathLike[str]) -> bool | None:
                 # errors="replace" keeps a stray byte from ever making the read crash.
                 encoding="oem",
                 errors="replace",
-                timeout=timeout,
+                timeout=_ICACLS_TIMEOUT_S,
             )
         except subprocess.TimeoutExpired:
             log.warning(
                 "icacls did not read the DACL of %r within %g seconds; the DACL could not be "
                 "determined",
                 name,
-                timeout,
+                _ICACLS_TIMEOUT_S,
             )
             return None
         except OSError as exc:
@@ -1603,11 +1575,7 @@ def evaluate_anchor(spec: AnchorSpec) -> AnchorVerdict:
     what was hashed rather than open the file again (BACKLOG #1142, slice 2). It reads only a
     regular file (:func:`_read_regular_file`), so a pipe never makes the check wait. A spec with
     ``max_bytes`` set is read to at most that many bytes and one more (vault BACKLOG #3714,
-    #4203), so the content checks can judge a longer file without reading it whole.
-
-    The call spends at most :data:`_EVALUATE_DEADLINE_S` before it answers, where each read
-    returns: the icacls run gets what the reads before it left (vault BACKLOG #5901)."""
-    deadline = time.monotonic() + _EVALUATE_DEADLINE_S
+    #4203), so the content checks can judge a longer file without reading it whole."""
     if spec.max_bytes is not None:
         data = _read_regular_file(spec.path, spec.max_bytes + 1)
     else:
@@ -1629,14 +1597,9 @@ def evaluate_anchor(spec: AnchorSpec) -> AnchorVerdict:
         # one digest: `hexdigest` emits that form, and `parse_anchor_pin` produces it or raises.
         pin_ok = constant_time_equal(seen, pin.digest)
     path_check = anchor_path_verdict(spec.path)
-    token = _ACL_DEADLINE.set(deadline)
-    try:
-        acl_ok = dacl_is_owner_only(spec.path)
-    finally:
-        _ACL_DEADLINE.reset(token)
     return AnchorVerdict(
         fingerprint=fingerprint,
-        acl_ok=acl_ok,
+        acl_ok=dacl_is_owner_only(spec.path),
         pin_ok=pin_ok,
         path_ok=path_check.ok,
         path_check=path_check,

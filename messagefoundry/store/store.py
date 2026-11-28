@@ -9740,15 +9740,16 @@ def _entries_the_one_list_keeps(sddl: str) -> tuple[list[str], list[str]] | None
 #: How long one icacls rewrite in this module may run (vault BACKLOG #5901, step 2). A local
 #: rewrite answers in well under a second, and with no bound a stalled icacls, for example on a
 #: stalled share or behind a stalled filter driver, held its caller forever. Running out is
-#: logged, as a non-zero exit is. ``subprocess.run`` kills the child on the timeout, then waits for
-#: it to exit with no bound, so a child that cannot be terminated still holds the caller.
+#: logged, as a non-zero exit is, but the ACL's state is then unknown: the killed run may already
+#: have written some or all of its change. ``subprocess.run`` kills the child on the timeout, then
+#: waits for it to exit with no bound, so a child that cannot be terminated still holds the caller.
 _ICACLS_TIMEOUT_S = 30.0
 
 
 def _icacls_grant_keeping_explicit_entries(path: Path, sid: str) -> None:
     """:func:`_secure_file`'s ``keep_explicit_entries`` rewrite. Windows only; logs, never raises
     except ``OSError``, which the caller logs. A run that outlasts :data:`_ICACLS_TIMEOUT_S` is
-    logged, as a non-zero exit is."""
+    logged, as a non-zero exit is, with the ACL's state named unknown."""
     # icacls is pinned to its absolute System32 path and invoked without a shell; the principal is
     # a single argv token in icacls's ``*S-...`` form, never a shell word, so it can't inject a
     # flag (low-27/STORE-5). The pin is what makes "fixed system tool" true: CreateProcess resolves
@@ -9771,7 +9772,8 @@ def _icacls_grant_keeping_explicit_entries(path: Path, sid: str) -> None:
         )
     except subprocess.TimeoutExpired:
         log.warning(
-            "icacls could not restrict %s: it did not finish within %g seconds",
+            "icacls did not finish restricting %s within %g seconds and was stopped; its access "
+            "list may be unchanged, restricted or partly rewritten, so its state is unknown",
             path,
             _ICACLS_TIMEOUT_S,
         )
@@ -9813,7 +9815,8 @@ def _grant_read(path: Path, principal: str) -> None:
         )
     except subprocess.TimeoutExpired:
         log.warning(
-            "could not grant read on %s: icacls did not finish within %g seconds",
+            "icacls did not finish granting read on %s within %g seconds and was stopped; "
+            "whether the grant was written is unknown",
             path,
             _ICACLS_TIMEOUT_S,
         )
