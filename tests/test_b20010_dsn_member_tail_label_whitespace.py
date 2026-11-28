@@ -18,8 +18,10 @@ lines hold a control or such a whitespace:
   password ``Login Password:`` labels;
 * in a field the tee withheld where ``origin/main`` did not, or the reverse (``_TEE_FIELDS``).
 
-The comment on ``secretscrub._DSN_MEMBER_TAIL`` and the docstring of
-``secretscrub.dsn_readings_as_before_batch_20010`` say how each is read now.
+The member-tail pass is gone since (the Lander's hold on engine PR 3397 at ``d7765f8eed1``), so
+these lines read as on ``origin/main``; the docstring of
+``secretscrub.dsn_readings_as_before_batch_20010`` says why the tee still reads the widened pass
+as before the batch.
 """
 
 from __future__ import annotations

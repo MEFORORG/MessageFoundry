@@ -64,10 +64,9 @@ def safe_detail_text(text: str, *, limit: int | None = None) -> str:
     the PRIVATE KEY block mask the log filter applies (BACKLOG #5546 to #5550), so a quoted Basic
     token68, a bytes literal, a Digest parameter list and a key block body print here as they did
     before those rows. The comment at the import below says why. It also reads the DSN passes as
-    they were before batch 20010 (BACKLOG #5386), without that batch's JDBC member-tail pass and
-    its two widened readings, so the shapes those readings hide print here wherever
-    ``origin/main`` printed them, such as ``ss_Sec9`` in
-    ``jdbc:sqlserver://db:1433;user=svc;sslpassword=P@ss_Sec9;``.
+    they were before batch 20010 (BACKLOG #5386), without that batch's two widened readings, so
+    the shapes those readings hide print here wherever ``origin/main`` printed them, such as
+    ``Kv9x`` in ``x postgres://ops@srv:@Kv9x@db.invalid``.
 
     NEITHER ORDER OF THE TWO PASSES HIDES WHAT THE OTHER DOES, so both run, and a fragment either
     order hid a copy of is hidden in the result. Credentials first: the credential pass read
@@ -101,7 +100,7 @@ def safe_detail_text(text: str, *, limit: int | None = None) -> str:
 
     # Without the masked tails (BACKLOG #5546 to #5550): _printed_by_both counts word fragments, and
     # a tail's "x" run is a fragment neither result hid, so the tails printed words this hid. And
-    # without batch 20010's DSN readings (BACKLOG #5386): where one hid or masked the last copy of a
+    # without batch 20010's DSN readings (BACKLOG #5386): where one hid the last copy of a
     # fragment, the word holding it printed; scrub_credentials_without_tails says how.
     from messagefoundry.secretscrub import scrub_credentials_without_tails as scrub_credentials
 

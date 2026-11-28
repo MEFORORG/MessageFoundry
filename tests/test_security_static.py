@@ -824,22 +824,7 @@ _UNSCANNABLE_RE_PATTERNS = {
     # with. Those two readings take ``_DSN_QUALIFIED_WIDE_SEGMENT`` and ``_DSN_QUALIFIED_RUN``
     # instead, chosen by conditionals: the same shapes, with a stop lookahead that also tries
     # ``_DSN_KEY_QUALIFIER``, an optional "_" and one word or a possessive digit run, after a
-    # matched word only, so the cost per character stays bounded. ``_DSN_MEMBER_TAIL`` splices ``_DSN_RUN_CHAR`` (``_DSN_RUN_STOP`` and one class) and
-    # ``_MEMBER_KEY_RUN``. Its key lookahead is a lazy run to each ";", where ``_MEMBER_KEY_RUN``
-    # reads the key: a lazy run that tries the word alternation, and a bounded qualifier, at each
-    # offset of the key, so a key character is read about as many times as the longest word is long,
-    # then a possessive key run. That is bounded per character, not "twice at most", so lengthening
-    # the word list raises the constant and never the order. The lookahead stops at the first "/",
-    # "@" or whitespace, so a scheme start reads to the next DSN's "/" at most. The password is
-    # possessive, and the tail is a possessive run of ``_DSN_RUN_CHAR``, each behind a lookahead of
-    # at most nine characters refusing a backslash or a carriage marker (``mfb64:v1:``), then a
-    # fixed-width lookahead and a negative lookahead holding one possessive run, each item a
-    # whitespace or C0 control, or a possessive run of backslashes of any length and an escape of
-    # one or five characters, and then a separator, which may itself follow such a run, tried once
-    # per match attempt, where the possessive tail ends. The backslash runs are unbounded, so this
-    # rests on a measurement rather than a bound: 4x the input took 3.4 to 4.5x the time, and 16k
-    # units 0.7 ms. The stopwatch is ``tests/test_b532w3_redaction_5386.py``, whose member-tail
-    # shapes include a backslash run, an escape run and a run of carriage markers.
+    # matched word only, so the cost per character stays bounded.
     # BACKLOG #5546 to #5548: the four label patterns that take a masked tail, ``_BEARER``,
     # ``_MEFOR_SECRET``, ``_CREDENTIAL_KV`` and ``_KEY_MATERIAL``, splice ``_BYTES_PROBE`` and a tails
     # fragment, and ``_BEARER`` also ``_MARKED_SCHEME_WORDS``; the query filter in ``logging_setup``
@@ -863,7 +848,6 @@ _UNSCANNABLE_RE_PATTERNS = {
         "'(?i)(' + _LABEL_OR_CAMEL_START + _LABEL_PREFIX + '(?:' + _alternation(_CREDENTIAL_WORDS) + '))\\\\b[\\'\\\\\"]?\\\\s*[:=]\\\\s*' + _BYTES_PROBE + '(?:' + _ODBC_BRACED + '|' + _KV_QUOTED_VALUE + '|' + _ODBC_BRACED_OVERRUN + '|' + _PLAIN_KV_VALUE + ')' + _KV_TAILS",
         "'(?i)(' + _LABEL_OR_CAMEL_START + _LABEL_PREFIX + '(?:' + _KEY_LABEL_ALTERNATION + '))\\\\b[\\'\\\\\"]?\\\\s*[:=]\\\\s*' + _BYTES_PROBE + '(?:' + _GUARDED_BRACED_VALUE + f'(?![^{_KEY_TERMINATORS}])|' + _GUARDED_QUOTED_VALUE + '|' + _CAMEL_PLAIN_KEY_VALUE + ')' + _KV_TAILS",
         "'(?i)(?<![a-z0-9+.\\\\-])([a-z0-9+.\\\\-]+://[^\\\\s:/@]*+(?:(@)[a-z0-9.\\\\-]++(?:(?P<more_at>@)[a-z0-9.\\\\-]++)*+)?):(?(2)(?:(?P<host_lead>@++)(?!mfb64:)|(?![0-9]++(?![a-z0-9_])|@)(?(more_at)(?!mfb64:)))' + '(?(more_at)' + _DSN_QUALIFIED_WIDE_SEGMENT + '|(?(host_lead)' + _DSN_QUALIFIED_WIDE_SEGMENT + '|' + _DSN_WIDE_SEGMENT + '))' + '|(?:(?<=//:)' + _DSN_WIDE_SEGMENT + '|(?<!//:)(?:(?P<lead>@++)' + _DSN_WIDE_SEGMENT + '|' + _DSN_USER_FIRST_SEGMENT + ')))' + '(?(more_at)' + _DSN_QUALIFIED_RUN + '|(?(host_lead)' + _DSN_QUALIFIED_RUN + '|' + _DSN_RUN + '))' + _DSN_TAIL + '@'",
-        "'(?i)(?<![a-z0-9+.\\\\-])([a-z0-9+.\\\\-]++://[^\\\\s:/@]++):(?=[^\\\\s/@]*?;' + _MEMBER_KEY_RUN + '=)[^\\\\s/@]++@(?P<dsn_member_tail>(?:(?!\\\\\\\\|mfb64:v1:)' + _DSN_RUN_CHAR + ')++)(?=[;\\\\s\\\\\\\\]|\\\\Z)' + '(?!(?:[\\\\s\\\\x00-\\\\x1f]|\\\\\\\\++(?:[bfnrt]|u00[01][0-9a-f]))*+(?:[:=#]|\\\\\\\\++u00(?:3[ad]|23)))'",
         "_camel_start('\\\\b[\\'\\\\\"]?\\\\s*+[:=]')",
         "source",
         "source",

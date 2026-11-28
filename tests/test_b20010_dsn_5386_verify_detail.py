@@ -4,11 +4,11 @@
 the entry points that call it, which read the DSN passes as they were before that batch.
 
 Synthetic values only. ``safe_detail_text`` hides a word holding a copy of a fragment a pass hid.
-Where one of the batch's three DSN readings, the JDBC member-tail pass and the widened pass's
-``more_at`` and ``host_lead`` readings, hid or masked the last such copy, the word printed where
-``origin/main`` printed one placeholder: the member-tail pass at ``4384e10afcb`` (the Lander's
-hold on engine PR 3397), and the two widened readings once a first draft of the repair left that
-pass alone out (code review). Each of the ``_DETAIL_SHAPES`` fails on ``4384e10afcb`` at least on
+Where one of the DSN readings the batch added, a JDBC member-tail pass at ``4384e10afcb``, since
+dropped, and the widened pass's ``more_at`` and ``host_lead`` readings, hid or masked the last
+such copy, the word printed where ``origin/main`` printed one placeholder: the member-tail pass
+at ``4384e10afcb`` (the Lander's hold on engine PR 3397), and the two widened readings once a
+first draft of the repair left that pass alone out (code review). Each of the ``_DETAIL_SHAPES`` fails on ``4384e10afcb`` at least on
 its exact output. In its own file because ``tests/test_b20010_dsn_5386_remainder.py`` is meant to
 collect on commits that hold no ``verify_leaf``.
 """
@@ -74,7 +74,6 @@ _DETAIL_RESIDUALS = (
     ("connect postgres://ops@corp.example@srv:Kv9Sec@srv.example.invalid/x failed", "Kv9Sec"),
     ("postgres://a@b@srv:Kv9_Az@srv.example.invalid/x", "Kv9_Az"),
     ("x postgres://ops@srv:@Kv9x@db.invalid", "Kv9x"),
-    ("jdbc:sqlserver://db.invalid:1433;user=svc;sslpassword=P@ss_Sec9;", "ss_Sec9"),
 )
 
 

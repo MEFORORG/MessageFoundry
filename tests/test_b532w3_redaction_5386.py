@@ -371,38 +371,25 @@ def test_the_union_strip_finds_both_new_readings() -> None:
     assert wide.search("postgres://a@b@srv:Kv9@db") is not None
 
 
-def test_the_member_tail_head_is_the_narrow_head_and_its_key_qualifier_the_member_passs() -> None:
-    """``_DSN_MEMBER_TAIL`` hides what the narrow pass would at the same start, so its head must be
-    the narrow pattern's, possessive; and the new readings' run stop reads the qualifier the member pass reads, where the run ``origin/main`` had does not."""
-    narrow_head = scrub_mod._DSN_PASSWORD.pattern.split("):", 1)[0] + "):"
-    tail_head = scrub_mod._DSN_MEMBER_TAIL.pattern.split("):", 1)[0] + "):"
-    assert tail_head.replace("++", "+") == narrow_head
+def test_the_new_readings_run_stop_reads_the_qualifier_the_member_pass_reads() -> None:
+    """The new readings' run stop reads the qualifier the member pass reads, where the run
+    ``origin/main`` had does not."""
     assert scrub_mod._DSN_KEY_QUALIFIER in scrub_mod._MEMBER_KEY_RUN
     assert scrub_mod._DSN_KEY_QUALIFIER in scrub_mod._DSN_QUALIFIED_RUN_STOP
     assert scrub_mod._DSN_KEY_QUALIFIER not in scrub_mod._DSN_RUN_STOP
 
 
-def test_the_member_tail_declines_a_tail_whitespace_and_a_separator_follow() -> None:
-    """``_DSN_MEMBER_TAIL`` reads no tail that whitespace or a C0 control and then a separator
-    follow, so its mask cannot take a label a later pass reads there; its comment says why."""
-    tail = scrub_mod._DSN_MEMBER_TAIL
-    for gap in ("\x0b", "\x1c", "\x85", "\xa0", "\u2028", "\u3000", " \x0b", " "):
-        assert tail.search(f"jdbc:sqlserver://db:1433;sslpassword=P@accessToken{gap}=Kv9;") is None
-    assert tail.search("jdbc:sqlserver://db:1433;sslpassword=P@accessToken;") is not None
-    assert tail.search("jdbc:sqlserver://db:1433;sslpassword=P@ss_Sec9\x0bx;") is not None
-
-
 def test_the_switch_reads_the_dsn_passes_as_before_batch_20010_and_restores() -> None:
     """Inside ``dsn_readings_as_before_batch_20010`` the scrub reads a line the batch's readings
     hide as ``origin/main`` did, and outside it, again with them."""
-    line = "jdbc:sqlserver://db.invalid:1433;user=svc;sslpassword=P@ss_Sec9;"
-    assert "ss_Sec9" not in scrub_credentials(line)
+    line = "x postgres://ops@srv:@Kv9x@db.invalid"
+    assert "Kv9x" not in scrub_credentials(line)
     with scrub_mod.dsn_readings_as_before_batch_20010():
-        assert "ss_Sec9" in scrub_credentials(line)
+        assert "Kv9x" in scrub_credentials(line)
         assert scrub_credentials(line) == scrub_mod.scrub_credentials_without_tails(
             line, new_dsn_readings=False
         )
-    assert "ss_Sec9" not in scrub_credentials(line)
+    assert "Kv9x" not in scrub_credentials(line)
 
 
 @pytest.mark.parametrize("call", [redact_log_line, _chain_then_bundle], ids=_IDS[2:])
@@ -442,10 +429,12 @@ _KNOWN_RESIDUALS = (
     ("x;PWD=P'Kv9_Sec;", "Kv9_Sec"),
     ("Server=h;Password=P'Kv9_Sec;Database=d", "Kv9_Sec"),
     ('x;pwd=P"Kv9_Sec;', "Kv9_Sec"),
+    # A JDBC DSN with no user before its host: the narrow match takes the member's key.
+    ("jdbc:sqlserver://db.invalid:1433;user=svc;sslpassword=P@ss_Sec9;", "ss_Sec9"),
     # After user@host: a password opening with digits then a non-word character, and a host word
-    # holding "_". Three shapes this list held are hidden since batch 20010 and are held in
-    # ``tests/test_b20010_dsn_5386_remainder.py``: a JDBC DSN with no user before its host, a user
-    # holding two "@", and a password after user@host that opens with "@".
+    # holding "_". Two shapes this list held are hidden since batch 20010 and are held in
+    # ``tests/test_b20010_dsn_5386_remainder.py``: a user holding two "@", and a password after
+    # user@host that opens with "@".
     ("postgres://ops@srv:12-Kv9Az@srv.example.invalid/x", "12-Kv9Az"),
     ("postgres://ops@srv_1:Kv9_Az@srv.example.invalid/x", "Kv9_Az"),
     # After user@host or a lead, the segment is an empty user's, which stops at ";", "#", a quote,
@@ -528,22 +517,6 @@ _SHAPES: tuple[tuple[str, Callable[[int], str]], ...] = (
     ("host lead then letters", lambda n: "postgres://u@h:" + ("@a" * n)[:n] + " "),
 )
 
-#: The JDBC member-tail pass (batch 20010): segments with no key, a long key with no "=", a key
-#: before a tail with no terminator, and glued heads.
-_MEMBER_TAIL_SHAPES: tuple[tuple[str, Callable[[int], str]], ...] = (
-    ("semicolons with no key", lambda n: "jdbc:x://db:" + (";a" * n)[:n] + "@"),
-    ("one long key with no equals", lambda n: "jdbc:x://db:;" + "pass" * (n // 4) + "@"),
-    ("keys with no credential word", lambda n: "jdbc:x://db:" + (";a=b" * n)[:n] + "@"),
-    ("a tail with no terminator", lambda n: "jdbc:x://db:1;pwd=P@" + "a" * n + "'"),
-    ("a tail of label stops", lambda n: "jdbc:x://db:1;pwd=P@" + ("acc" * n)[:n] + "'"),
-    ("glued heads", lambda n: ("a://b:;pwd=" * n)[:n]),
-    ("a tail before a whitespace run", lambda n: "jdbc:x://db:1;pwd=P@a" + (" \x0b" * n)[:n] + "x"),
-    ("tails before whitespace runs", lambda n: ("a://b:;pwd=P@a " * n)[:n] + "="),
-    ("a tail before a backslash run", lambda n: "jdbc:x://db:1;pwd=P@a" + "\\" * n + "x"),
-    ("a tail before an escape run", lambda n: "jdbc:x://db:1;pwd=P@a" + ("\\\\t" * n)[:n] + "x"),
-    ("a tail of carriage markers", lambda n: "jdbc:x://db:1;pwd=P@" + ("aMfb64:v1" * n)[:n] + ";"),
-)
-
 _MEMBER_SHAPES: tuple[tuple[str, Callable[[int], str]], ...] = (
     ("glued quotes", lambda n: ";pwd=" + ("a'" * n)[:n]),
     ("braced then glued quotes", lambda n: ";pwd={x}" + ("a'" * n)[:n]),
@@ -571,7 +544,6 @@ def test_the_dsn_and_member_patterns_grow_linearly_and_the_control_does_not() ->
     assert ratio > _MAX_GROWTH, f"the backtracking control grew only {ratio:.1f}x"
     for pattern, shapes in (
         (scrub_mod._WIDE_DSN_PASSWORD, _SHAPES),
-        (scrub_mod._DSN_MEMBER_TAIL, _MEMBER_TAIL_SHAPES),
         (scrub_mod._CONNECTION_STRING_MEMBER, _MEMBER_SHAPES),
         (scrub_mod._CONNECTION_STRING_FIRST_MEMBER, _FIRST_MEMBER_SHAPES),
     ):

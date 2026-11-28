@@ -17,9 +17,10 @@ shape. The groups:
 * ``_ITEM4_SHAPES``, added item 4's ";" tail after a user's placeholder, fail on ``95845c9d306``,
   the parent of engine PR 3142.
 * ``_THIS_CHANGE_SHAPES`` fail on ``4ad697da713``, the ``origin/main`` this change was built on: a
-  user holding two "@", a password after ``user@host:`` that opens with "@", and the JDBC no-user
-  member tail. The comments on ``secretscrub._WIDE_DSN_PASSWORD`` and ``_DSN_MEMBER_TAIL`` say how
-  each is read, and what each leaves.
+  user holding two "@" and a password after ``user@host:`` that opens with "@". The comment on
+  ``secretscrub._WIDE_DSN_PASSWORD`` says how each is read, and what each leaves. The JDBC no-user
+  member tail, which earlier heads of this change hid, prints as on ``origin/main``;
+  ``_MEMBER_TAIL_RESIDUALS`` pins it.
 
 Each later group's shapes are hidden on every later commit, so a group fails on its own parent and
 every commit before it that the shape printed on, and passes from its merge on.
@@ -95,18 +96,6 @@ _THIS_CHANGE_SHAPES: tuple[_Shape, ...] = (
     # A password after user@host that opens with "@"; the "@" signs are kept, as after a plain user.
     ("x postgres://ops@srv:@Kv9x@db.invalid", ("Kv9x",), "://ops@srv:@"),
     ("x postgres://ops@srv:@@Kv9x_Lead@db.invalid", ("Kv9x_Lead",), "://ops@srv:@@"),
-    # The JDBC no-user member tail: the narrow match took the member's key, and the tail printed.
-    (
-        "jdbc:sqlserver://db.invalid:1433;user=svc;sslpassword=P@ss_Sec9;",
-        ("ss_Sec9",),
-        "jdbc:sqlserver://db.invalid:",
-    ),
-    ("jdbc:sqlserver://db.invalid:1433;dbpwd=Kv9@Zq7_Sec failed", ("Kv9", "Zq7_Sec"), " failed"),
-    (
-        "jdbc:sqlserver://db.invalid:1433;AccessToken=T@Zq7_Sec",
-        ("Zq7_Sec",),
-        "jdbc:sqlserver://db.invalid",
-    ),
 )
 
 _GROUPS = (
@@ -134,9 +123,9 @@ def test_the_dsn_password_is_hidden_on_every_entry_point(
     assert kept in out, out
 
 
-#: Lines the JDBC member-tail pass reads, each with what the PHI surfaces must not print: the tail
-#: is the first word of a name, which the PHI pass must still read as one with the next word. A
-#: draft that deleted the tail printed ``Doe`` and ``JANE`` here (code review).
+#: Lines whose JDBC member tail is the first word of a name, each with what the PHI surfaces must
+#: not print: the PHI pass must still read it as one with the next word. A draft of a member-tail
+#: pass that deleted the tail printed ``Doe`` and ``JANE`` here (code review).
 _NAME_AFTER_TAIL = (
     ("jdbc:sqlserver://db.invalid:1433;sslpassword=P@Jane Doe;", ("Jane", "Doe")),
     ("jdbc:sqlserver://db.invalid:1433;sslpassword=P@DOE JANE 19800102;", ("DOE", "JANE")),
@@ -173,8 +162,8 @@ def test_a_qualified_member_key_after_a_new_reading_keeps_its_value_hidden(
         assert secret not in out, out
 
 
-#: A member whose key does not END in a credential word is no key the member pass reads, so the
-#: tail pass declines it and the host after the "@" stays as the narrow pass leaves it.
+#: A member whose key does not END in a credential word is no key the member pass reads, and the
+#: host after the "@" stays as the narrow pass leaves it.
 _NOT_A_KEY = (
     "jdbc:sqlserver://db.invalid:1433;passive=true;user=ops@corp.example;",
     "jdbc:sqlserver://db.invalid:1433;passport=x;user=ops@corp.example;",
@@ -206,11 +195,15 @@ def test_a_line_with_no_password_prints_whole(line: str, call: Callable[[str], s
     assert call(line) == line
 
 
-#: KNOWN RESIDUALS of the JDBC member-tail reading, pinned as printed: a tail that ends at a
-#: quote, a separator or a "/" rather than at a ";", whitespace, a backslash or the end, and one
-#: that whitespace and then a separator follow. A red means the reading changed, and the comment
-#: on ``secretscrub._DSN_MEMBER_TAIL`` must change with it.
+#: KNOWN RESIDUALS, pinned as printed: a JDBC no-user member tail prints, as on ``origin/main``.
+#: The narrow pass takes the member's key, so no pass after it finds a key to hide the tail
+#: under; ``secretscrub._dsn_password_repl`` says why neither writing the key back nor masking the
+#: tail was kept. A red means the reading changed, and that docstring and the changelog fragment
+#: for BACKLOG #5386 must change with it.
 _MEMBER_TAIL_RESIDUALS = (
+    ("jdbc:sqlserver://db.invalid:1433;user=svc;sslpassword=P@ss_Sec9;", "ss_Sec9"),
+    ("jdbc:sqlserver://db.invalid:1433;dbpwd=Kv9@Zq7_Sec failed", "Zq7_Sec"),
+    ("jdbc:sqlserver://db.invalid:1433;sslpassword=P@ss\\Sec9;", "ss\\Sec9"),
     ("url='jdbc:sqlserver://db.invalid:1433;sslpassword=P@ss_Sec9' refused", "ss_Sec9"),
     ("jdbc:sqlserver://db.invalid:1433;sslpassword=P@ss_Sec9|x", "ss_Sec9"),
     ("jdbc:sqlserver://db.invalid:1433;sslpassword=P@ss_Sec9/x", "ss_Sec9"),
@@ -220,25 +213,24 @@ _MEMBER_TAIL_RESIDUALS = (
 
 @pytest.mark.parametrize("call", _ENTRY_POINTS, ids=_IDS)
 @pytest.mark.parametrize(("line", "printed"), _MEMBER_TAIL_RESIDUALS)
-def test_known_residual_a_member_tail_that_ends_at_a_quote_or_separator_prints(
+def test_known_residual_a_jdbc_member_tail_prints(
     line: str, printed: str, call: Callable[[str], str]
 ) -> None:
     assert printed in call(line)
 
 
-@pytest.mark.parametrize("call", _ENTRY_POINTS, ids=_IDS)
-def test_known_residual_the_text_after_a_backslash_that_ends_a_member_tail_prints(
-    call: Callable[[str], str],
-) -> None:
-    """Pinned as printed: a backslash ends the tail, which is masked up to it, and the text after
-    it prints, as on ``origin/main``."""
-    assert "@xx\\Sec9;" in call("jdbc:sqlserver://db.invalid:1433;sslpassword=P@ss\\Sec9;")
-
-
 def test_known_residual_a_key_material_member_tail_prints_on_the_bundle_reading() -> None:
-    """Pinned as printed: no word of the member pass names a key-material key, so the tail pass
-    declines it, and the bundle's own reading prints the tail, as ``origin/main`` does. The
+    """Pinned as printed: the bundle's own reading prints the tail, as ``origin/main`` does. The
     write-time reading hides it through the camelCase key-material label."""
     line = "jdbc:sqlserver://db.invalid:1433;encryptionKey=P@ss_Sec9;"
     assert "ss_Sec9" in redact_log_line(line)
     assert "ss_Sec9" not in scrub_credentials(line)
+
+
+def test_known_residual_a_camelcase_key_member_tail_prints_on_the_bundle_reading() -> None:
+    """Pinned as printed, as on ``origin/main``: the bundle's own reading prints the tail after a
+    camelCase key's "@", and the write-time reading hides it through the camelCase label."""
+    line = "jdbc:sqlserver://db.invalid:1433;AccessToken=T@Zq7_Sec"
+    assert "Zq7_Sec" in redact_log_line(line)
+    for call in (scrub_credentials, scrub_log_text, _chain_then_bundle):
+        assert "Zq7_Sec" not in call(line)

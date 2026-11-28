@@ -11,14 +11,15 @@ not JSON (the Lander's hold on engine PR 3397 at that head, and finding 4 of cod
 e96f93a2d0, which found ``\\u0007`` broken the same way, as ``\\x0000``). The reviewer's own line
 is not in the hold or the PR, so these lines are built from the escapes those name, and a newline
 and a non-ASCII letter, each inside a member tail. The parse test fails on ``cdf126d7e4e`` for
-every line and passes on ``origin/main``; the mask test fails on ``origin/main``, which has no
-member-tail pass; the carriage test fails on the hold's candidate, a tail that ends at any
+every line and passes on ``origin/main``; the carriage test fails on the hold's candidate, a
+tail that ends at any
 backslash with no refusal of an escaped separator after it, and passes on both heads. The tee
 cases put the same text, and that line, in an audit tee field; they pass on both heads, so they
 guard that the tee line still parses on every modelled sink rather than reproduce the defect.
 The mixed-case carriage tests pass on ``origin/main``, and all but the raw "/" and "+" cases, which
-are controls, fail on ``d7765f8eed1``. The comment on
-``secretscrub._DSN_MEMBER_TAIL`` says how the run reads a backslash and a carriage marker now.
+are controls, fail on ``d7765f8eed1``. The member-tail pass is gone since (the Lander's hold on
+engine PR 3397 at ``d7765f8eed1``), so a member tail reads as on ``origin/main``, and the tail
+test pins as printed the tail before the escape, which a mask hid at ``d7765f8eed1``.
 """
 
 from __future__ import annotations
@@ -85,17 +86,17 @@ def test_a_json_line_with_an_escape_in_a_member_tail_still_parses(
 
 
 @pytest.mark.parametrize(("text", "ascii_only"), _TEXTS)
-def test_the_tail_before_the_escape_is_still_masked(text: str, ascii_only: bool) -> None:
-    # Tells the fix apart from skipping the member-tail pass on a line holding a backslash: the
-    # run before the escape is masked, and only the text after the backslash prints.
+def test_known_residual_the_tail_before_the_escape_prints(text: str, ascii_only: bool) -> None:
+    # Pinned as printed, as on ``origin/main``: no pass reads a JDBC no-user member tail.
     readings = _readings(_line(text, ascii_only))
-    assert all("@xx\\" in out for out in readings.values()), readings
+    assert all("@ss\\" in out for out in readings.values()), readings
 
 
 #: A binary carriage marker after a member tail, its colons JSON-escaped with the backslash single
-#: or doubled. The carriage pass reads ``mfb64\u003Av1\u003A`` as a marker, so a tail that ended
-#: at the backslash masked ``mfb64`` and the pass found no marker, and the body printed on every
-#: handler where ``origin/main`` hid it (code review round dd16d69266, of the hold's candidate).
+#: or doubled. The carriage pass reads ``mfb64\u003Av1\u003A`` as a marker, so a member-tail
+#: pass whose tail ended at the backslash masked ``mfb64`` and the pass found no marker, and the
+#: body printed on every handler where ``origin/main`` hid it (code review round dd16d69266, of
+#: the hold's candidate).
 #: The doubled spelling in a JSON line, four backslashes, prints its body on ``origin/main`` too,
 #: so it is not here.
 _CARRIAGE_BODY = "QUJDREVGR0hJ"
@@ -124,7 +125,7 @@ def test_a_carriage_marker_after_a_member_tail_keeps_its_body_hidden(line: str) 
 
 #: A carriage marker not all in lower case, then an escaped or raw "/" or "+" inside its body. The
 #: carriage pass reads the marker in any case and the escape as part of the body, so
-#: ``origin/main`` hides the whole body. At ``d7765f8eed1`` the member-tail run ended at the
+#: ``origin/main`` hides the whole body. At ``d7765f8eed1`` the member-tail pass's run ended at the
 #: backslash and its mask, which kept only a lower case marker, wrote ``V1`` as ``x0``, so the
 #: carriage pass found no marker and the body after the escape printed on every handler (the
 #: Lander's hold on engine PR 3397 at that head). A raw "/" or "+" is a control: it printed no

@@ -3,8 +3,7 @@
   - `connect postgres://ops@corp.example@srv:Kv9Sec@srv.example.invalid/x failed`
   - `postgres://a@b@srv:Kv9_Az@srv.example.invalid/x`
   - `x postgres://ops@srv:@Kv9x@db.invalid`
-  - `jdbc:sqlserver://db.invalid:1433;user=svc;sslpassword=P@ss_Sec9;`
 
-  What still prints includes at least the residuals stated in the comments on `_WIDE_DSN_PASSWORD`
-  and `_DSN_MEMBER_TAIL` in `messagefoundry/secretscrub.py`; that list is not complete.
+  What still prints includes at least the residuals stated in the comment on `_WIDE_DSN_PASSWORD`
+  in `messagefoundry/secretscrub.py`; that list is not complete.
   (`BACKLOG #5386`)

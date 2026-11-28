@@ -1804,10 +1804,7 @@ _DSN_USER_FIRST_SEGMENT = (
 _DSN_RUN_STOPS = r"\s/;?#&,()|^~{}<>\[\]%\x27\x22"
 #: The run, less the "@" it ends at: the pattern takes that "@" once, last, after the tail
 #: (:data:`_DSN_TAIL`).
-#: One character of the run, which :data:`_DSN_MEMBER_TAIL`'s tail takes too, less a backslash and
-#: the start of a carriage marker.
-_DSN_RUN_CHAR = _DSN_RUN_STOP + r"[^" + _DSN_RUN_STOPS + r"]"
-_DSN_RUN = r"(?:" + _DSN_RUN_CHAR + r")*"
+_DSN_RUN = r"(?:" + _DSN_RUN_STOP + r"[^" + _DSN_RUN_STOPS + r"])*"
 #: The run after the two readings batch 20010 added, which stops at a qualified key too: those
 #: readings matched nothing on `origin/main`, so the member pass read every key after them, and
 #: a run crossing `Pwd2=` or `Password_old=` left it none (code review). The readings
@@ -1885,12 +1882,10 @@ _DSN_WIDE_SEGMENT = r"(?>" + _DSN_PLACEHOLDER_WORD + r"(?=@)|" + _DSN_EMPTY_USER
 _DSN_QUALIFIED_WIDE_SEGMENT = _DSN_WIDE_SEGMENT.replace(_DSN_RUN_STOP, _DSN_QUALIFIED_RUN_STOP)
 # NOT IN A VERIFY DETAIL (the Lander's hold on engine PR 3397, code review).
 # ``verify_leaf.safe_detail_text``, and so ``safe_exc_detail`` and ``safe_exc_text``, read without
-# the two readings batch 20010 added here and without :data:`_DSN_MEMBER_TAIL`
-# (:func:`scrub_credentials_without_tails` says why), so a verify detail prints the shapes those
-# three readings hide wherever ``origin/main`` printed them: at least the value of each line the
-# changelog fragment for BACKLOG #5386 lists, such as ``Kv9x`` in
-# ``x postgres://ops@srv:@Kv9x@db.invalid`` and ``ss_Sec9`` in
-# ``jdbc:sqlserver://db.invalid:1433;user=svc;sslpassword=P@ss_Sec9;``.
+# the two readings batch 20010 added here (:func:`scrub_credentials_without_tails` says why), so a
+# verify detail prints the shapes those two readings hide wherever ``origin/main`` printed them:
+# at least the value of each line the changelog fragment for BACKLOG #5386 lists, such as
+# ``Kv9x`` in ``x postgres://ops@srv:@Kv9x@db.invalid``.
 _WIDE_DSN_PASSWORD = re.compile(
     r"(?i)(?<![a-z0-9+.\-])([a-z0-9+.\-]+://[^\s:/@]*+"
     r"(?:(@)[a-z0-9.\-]++(?:(?P<more_at>@)[a-z0-9.\-]++)*+)?):"
@@ -1927,14 +1922,15 @@ def _dsn_password_repl(m: re.Match[str], placeholder: str) -> str:
     user@host), the placeholder and the "@". Both surfaces call this one function, so their
     rewrites cannot drift apart.
 
-    The JDBC no-user member tail (BACKLOG #5386) is not handled by writing anything back. On
+    The JDBC no-user member tail (BACKLOG #5386) is NOT handled here. On
     ``jdbc:sqlserver://db:1433;user=svc;sslpassword=P@ss_Sec9;`` the narrow match takes the
-    member's key. Writing the key back was built and backed out: a DSN with a real user whose
-    password opens the same way (``jdbc:mysql://svc:2024;Zq7Kpass=Kv9@db``) cannot be told apart,
-    and the write-back printed that password's ``;Zq7Kpass=`` where the placeholder hid it (code
-    review). :data:`_DSN_MEMBER_TAIL`, a pass before the narrow one, writes the tail back masked
-    word by word instead. A kept word in it, the shape of each masked word, and any text after
-    whitespace in it still print, as the comment on that pattern says."""
+    member's key and ``ss_Sec9`` prints. Writing the key back was built and backed out: a DSN with a
+    real user whose password opens the same way (``jdbc:mysql://svc:2024;Zq7Kpass=Kv9@db``) cannot
+    be told apart, and the write-back printed that password's ``;Zq7Kpass=`` where the placeholder
+    hid it (code review). A pass that masked the tail word by word was built too, and dropped:
+    passes after it that key on a label, a carriage marker or a userinfo opener read the masked
+    tail differently, and values ``origin/main`` hid printed (the Lander's holds on engine PR
+    3397, and code review)."""
     groups = m.groupdict()
     lead = groups.get("lead") or groups.get("host_lead") or ""
     return f"{m.group(1)}:{lead}{placeholder}@"
@@ -2368,96 +2364,6 @@ def _mask_member(m: re.Match[str]) -> str:
     return f"{m.group(1)}={_mask_member_value(m.string, start, end)}"
 
 
-# THE JDBC NO-USER MEMBER TAIL (BACKLOG #5386, added item 3). In
-# ``jdbc:sqlserver://db:1433;user=svc;sslpassword=P@ss_Sec9;`` the narrow pattern reads ``db`` as a
-# user and ``1433;user=svc;sslpassword=P`` as the password, so the member's key goes into the match
-# and ``ss_Sec9`` prints, since no later pass finds a key to hide it under. This pass runs just
-# before the narrow one, on both callers, and reads only that shape: a password span holding a
-# ``;`` member whose key the member pass reads (:data:`_MEMBER_KEY_RUN`, so ``;passive=`` is no
-# key), followed after its first "@" by a run that ends at a ";", whitespace, a backslash or the
-# end of the text. It rewrites the password as the narrow pass does and writes the run back
-# MASKED, word by word, by :func:`_mask_member_value`, as the member pass masks a value, for that
-# pass's reason: the same text is redacted again, and the PHI pass reads what is left. Deleted,
-# the run took the first word of a name, ``P@Jane Doe;``, and the bundle printed ``Doe`` where
-# ``origin/main`` hid both (code review). It never writes the key back (:func:`_dsn_password_repl`
-# says why that was declined). The run takes only characters the widened run takes
-# (:data:`_DSN_RUN_CHAR`) less a backslash: it stops before a credential or query key, qualified
-# or not, and before a ``MEFOR_`` name, and holds no "/" a DSN needs, no quote, no backslash and
-# no separator. A backslash is kept out of it so this pass never masks a JSON escape into an
-# invalid one: run through it, ``\t`` became ``\x`` and ``\u000b`` became ``\x000x``, and a JSON
-# line that parses on ``origin/main`` no longer did (the Lander's hold on engine PR 3397 at
-# ``cdf126d7e4e``). The member pass (:data:`_CONNECTION_STRING_MEMBER`) still can, on
-# ``origin/main`` too. Its cost is that the text after the backslash prints, as on
-# ``origin/main``: in ``P@ss\Sec9;`` the run masks ``ss`` and ``\Sec9`` prints. It may still hold
-# a word another pass reads, such as a PHI label (``name=``, ``MRN:``); what keeps that word is
-# :func:`_mask_member_value`'s kept-word rule, as in a member value, not the run's class. The run
-# also stops before a binary carriage marker in any case (``mfb64:v1:``, ``MFB64:V1:``,
-# ``Mfb64:v1:``), so a tail that holds one matches nothing and that DSN reads as on
-# ``origin/main``. The log chain's carriage pass reads the marker in any case, and the mask keeps
-# only the lower case one whole (:data:`_MEMBER_VALUE_UNIT`), so a tail that ended at the
-# backslash of an escaped "/" or "+" in the marker's body wrote ``V1`` as ``x0``, the pass found
-# no marker, and the body after the escape printed on all three handlers and the audit tee's
-# sink readings where ``origin/main`` hid it (the Lander's hold on engine PR 3397 at
-# ``d7765f8eed1``). Its cost is that such a tail prints as on ``origin/main``. Where
-# the run would end at anything but a ";", whitespace, a backslash or the end, or where
-# whitespace or a C0 control and then a ":", "=" or "#" follow it, nothing matches, and the
-# narrow pass reads the line as before. Raw, that whitespace is any the pattern reads as ``\s``.
-# Behind one or more backslashes, it refuses a C0 control's JSON escape (``\b``, ``\f``, ``\n``,
-# ``\r``, ``\t`` and ``\u0000`` to ``\u001f``) and of an escaped separator only ``\u003A``,
-# ``\u003D`` and ``\u0023``; since it reads letters in either case and any run of backslashes,
-# it also refuses some text that escapes no C0 control, such as ``\N`` or an escaped backslash
-# and then ``t``. Any other escape before the separator, at least ``\u2028``, ``\u00a0`` and an
-# escaped quote, does not stop the mask from taking the label. The second limit is the Lander's
-# second hold on engine PR 3397: in ``P@accessToken\x0b=Kv9Sec`` the run ended at the vertical
-# tab, the mask took ``accessToken``, whose separator only spaces and tabs may precede there, as a
-# password word, and the pass after this one that reads the label before ``\s*`` and a separator
-# found none, so ``Kv9Sec`` printed where ``origin/main`` hid it; a differential fuzz found that
-# class in 1,199 of 33,740 lines on the log and support-bundle surfaces, and through the audit tee.
-# Its cost is that a tail the limit refuses prints as on ``origin/main``, whether or not a label
-# ends it, as ``ss_Sec9`` does in ``jdbc:sqlserver://db:1433;sslpassword=P@ss_Sec9 = x``. The
-# audit tee's field scrub and line choice read without this pass
-# (:func:`dsn_readings_as_before_batch_20010` says why). A quote does
-# not end it: tried, a differential fuzz found a value ``origin/main`` hid printed in 56 of 600,000
-# line and surface pairs, at least on the store error path after a camelCase label, as in
-# ``cfg accessToken=jdbc:sqlserver://svc:1433;sslpassword=P@Sec'q@p%40Kv9@h;...``. The cost is that
-# the run after the first "@", up to the next ";" or whitespace, is masked word by word, which is
-# at least: the host of a DSN with a real user whose password holds such a member,
-# ``jdbc:mysql://svc:2024;Zq7Kpass=Kv9@db``, and the server of a ``user=login@server`` member after
-# a credential member, as in
-# ``jdbc:sqlserver://srv.invalid:1433;password=Kv9;user=admin@srv;encrypt=true``, so an operator no
-# longer reads which server that login named. What it leaves, at least: a run that ends at a
-# quote, a "/" or a separator prints, as it did before, and so does a tail after a key-material
-# member, such as ``;encryptionKey=P@ss_Sec9;``, on ``support.redact.redact_log_line``, whose key
-# no word here names; the text after whitespace in the run prints, as in ``P@ss Kv9 Zq7;``, where
-# ``Kv9 Zq7`` prints, and so does the text after a backslash, as the cost above says; and a kept
-# word inside the run prints, as in ``P@Passw0rd:abc;`` and ``P@Secretive=Kv9;``, where
-# ``Passw0rd`` and ``Secretive`` print; and, inside a camelCase value the reading before hid
-# whole, the ":" and "@" signs that the DSN readings ``origin/main`` had
-# write back still print between the placeholders, as on ``origin/main``, at least through
-# :func:`scrub_credentials`, the write-time chain and one log handler:
-# ``x accessToken=(Bearer Tk9~redis://ops@srv:Kv9@db`` prints
-# ``x accessToken=<redacted>:<redacted>@<redacted>``. The two readings batch 20010 added no longer
-# do (:func:`_without_new_dsn_readings`).
-#
-# A verify detail reads without this pass: the comment above :data:`_WIDE_DSN_PASSWORD` says what
-# that prints.
-_DSN_MEMBER_TAIL = re.compile(
-    r"(?i)(?<![a-z0-9+.\-])([a-z0-9+.\-]++://[^\s:/@]++):(?=[^\s/@]*?;"
-    + _MEMBER_KEY_RUN
-    + r"=)[^\s/@]++@(?P<dsn_member_tail>(?:(?!\\|mfb64:v1:)"
-    + _DSN_RUN_CHAR
-    + r")++)(?=[;\s\\]|\Z)"
-    + r"(?!(?:[\s\x00-\x1f]|\\++(?:[bfnrt]|u00[01][0-9a-f]))*+(?:[:=#]|\\++u00(?:3[ad]|23)))"
-)
-
-
-def _dsn_member_tail_repl(m: re.Match[str], placeholder: str) -> str:
-    """The replacement for a :data:`_DSN_MEMBER_TAIL` match: the narrow pass's rewrite, then the run
-    after the "@" with its words masked, one character for one. Both callers call this."""
-    start, end = m.span("dsn_member_tail")
-    return _dsn_password_repl(m, placeholder) + _mask_member_value(m.string, start, end)
-
-
 def _keep_label(m: re.Match[str], placeholder: str) -> str:
     """Replace a ``<label>=<value>`` match, keeping the label so a reader sees WHICH credential was
     there, and never the value. Group 1 is the label in every pattern that uses this."""
@@ -2768,17 +2674,14 @@ def scrub_credentials_without_tails(
     """:func:`scrub_credentials` as it read before the masked tails and the key-block pass, for a
     caller that compares the two readings itself (``support/redact.py``).
 
-    ``new_dsn_readings`` False also leaves out the three DSN readings batch 20010 added (BACKLOG
-    #5386): the JDBC member-tail pass (:data:`_DSN_MEMBER_TAIL`), and in the widened pass a user
-    holding a second "@" and the "@" signs after ``user@host:`` (:func:`_without_new_dsn_readings`).
-    So the DSN passes read as they did before that batch. For ``verify_leaf.safe_detail_text``,
-    which hides a word holding a copy of a fragment a pass hid: where one of those readings hid or
-    masked the last copy, nothing was left to mark the word, and it printed. In
-    ``jdbc:sqlserver://db:1433;sslpassword=P@Passw0rd:1433;`` the member-tail pass masked the
-    second ``1433`` and ``Passw0rd`` printed (the Lander's hold on engine PR 3397). With that pass
-    alone left out, as a first draft of the repair did, the "@"-lead reading hid the second ``P``
-    in ``jdbc:sqlserver://db:1433;sslpassword=P@ss_Sec9;x;postgres://ops@srv:@P@h`` and
-    ``ss_Sec9`` printed (code review). ``origin/main`` printed one placeholder for each."""
+    ``new_dsn_readings`` False also leaves out the two readings batch 20010 added (BACKLOG #5386)
+    to the widened DSN pass, a user holding a second "@" and the "@" signs after ``user@host:``
+    (:func:`_without_new_dsn_readings`), so the DSN passes read as they did before that batch. For
+    ``verify_leaf.safe_detail_text``, which hides a word holding a copy of a fragment a pass hid:
+    where one of those readings hid the last copy, nothing was left to mark the word, and it
+    printed. The "@"-lead reading hid the second ``P`` in
+    ``jdbc:sqlserver://db:1433;sslpassword=P@ss_Sec9;x;postgres://ops@srv:@P@h`` and ``ss_Sec9``
+    printed (code review). ``origin/main`` printed one placeholder for each."""
     folded = _gate_fold(text)
     if not _admits(folded, _ANY_HINT):
         return text
@@ -3118,14 +3021,15 @@ _BATCH_20010_DSN_READINGS: contextvars.ContextVar[bool] = contextvars.ContextVar
 @contextlib.contextmanager
 def dsn_readings_as_before_batch_20010() -> Iterator[None]:
     """Within it, every scrub here reads the DSN passes as before batch 20010 (BACKLOG #5386):
-    without :data:`_DSN_MEMBER_TAIL` and without the two readings that batch added to
-    :data:`_WIDE_DSN_PASSWORD`, as ``new_dsn_readings`` False reads them. For the audit tee's
-    field scrub and line choice (``store/audit_tee.py``), which compare readings of a value with
-    its C0 controls written, read as spaces, removed and JSON-escaped, and withhold a field, or
-    ship the line from before the field scrub, where those readings disagree. Those readings each
-    take the batch's readings differently, so with them the tee withheld or shipped where
-    ``origin/main`` did not, and a value ``origin/main`` hid printed (the Lander's second hold on
-    engine PR 3397, and code review)."""
+    without the two readings that batch added to :data:`_WIDE_DSN_PASSWORD`, as
+    ``new_dsn_readings`` False reads them. For the audit tee's field scrub and line choice
+    (``store/audit_tee.py``), which compare readings of a value with its C0 controls written, read
+    as spaces, removed and JSON-escaped, and withhold a field, or ship the line from before the
+    field scrub, where those readings disagree. It was added while the batch also had a JDBC
+    member-tail pass, which those readings each took differently, so the tee withheld or shipped
+    where ``origin/main`` did not, and a value ``origin/main`` hid printed (the Lander's second
+    hold on engine PR 3397, and code review). That pass is gone; the switch stays, so the tee's
+    comparisons read the widened pass as ``origin/main`` does."""
     token = _BATCH_20010_DSN_READINGS.set(False)
     try:
         yield
@@ -3171,8 +3075,8 @@ def _run(
     ``redis://:pw@h;userPassword=Tail@Sec`` the reading before, widened or not, differs only in
     ``pw``, which the pass hides.
 
-    ``new_dsn_readings`` False leaves out :data:`_DSN_MEMBER_TAIL`, and applies the widened pass
-    less the two readings batch 20010 added (:func:`_without_new_dsn_readings`), for
+    ``new_dsn_readings`` False applies the widened pass less the two readings batch 20010 added
+    (:func:`_without_new_dsn_readings`), for
     :func:`scrub_credentials_without_tails`, which says why. Inside
     :func:`dsn_readings_as_before_batch_20010` every run reads as with it False."""
     new_dsn_readings = new_dsn_readings and _BATCH_20010_DSN_READINGS.get()
@@ -3195,21 +3099,11 @@ def _run(
         text = apply(_CREDENTIAL_KV, lambda m: _keep_label(m, placeholder), text, _BRACED)
     if _admits(folded, _KEY_MATERIAL_HINT):
         text = apply(_KEY_MATERIAL, lambda m: _keep_label(m, placeholder), text, _BRACED)
-    member_words = _admits(folded, _CREDENTIAL_HINT) or _admits(folded, _MEMBER_EXTRA_HINT)
     if _admits(folded, _DSN_HINT):
 
         def dsn_repl(m: re.Match[str]) -> str:
             return _dsn_password_repl(m, placeholder)
 
-        # Before the narrow pass, which would take the member's key (see the pattern). Its ";",
-        # "@" and key word are required, so the gate skips only lines it cannot match.
-        if new_dsn_readings and member_words and ";" in text and "@" in text:
-            text = apply(
-                _DSN_MEMBER_TAIL,
-                lambda m: _dsn_member_tail_repl(m, placeholder),
-                text,
-                "dsn_member_tail",
-            )
         text = apply(_DSN_PASSWORD, dsn_repl, text, None)
         if wide:
             widened = _WIDE_DSN_PASSWORD
@@ -3217,7 +3111,7 @@ def _run(
                 widened = _without_new_dsn_readings(widened)
             text = apply(widened, dsn_repl, text, None)
     # LAST, over what every pass above left, masking words only (BACKLOG #5030; see the pattern).
-    if ";" in text and member_words:
+    if ";" in text and (_admits(folded, _CREDENTIAL_HINT) or _admits(folded, _MEMBER_EXTRA_HINT)):
         text = apply(_CONNECTION_STRING_MEMBER, _mask_member, text, 2)
         text = apply(_CONNECTION_STRING_FIRST_MEMBER, _mask_member, text, 2)
     return text
@@ -3263,7 +3157,7 @@ def _run(
 # union keeps from the shipped reading, so that reading runs the widened pass without the two
 # readings batch 20010 added (:func:`_without_new_dsn_readings` says why). The DSN readings
 # ``origin/main`` had still write those signs there, and they still print between placeholders
-# inside a camelCase value; the comment on :data:`_DSN_MEMBER_TAIL` states that residual.
+# inside a camelCase value; :func:`_without_new_dsn_readings` states that residual.
 
 #: The group :func:`_keep_label` and ``_AUTH_SCHEME``'s replacement write back masked at their end.
 _BRACED = "braced_tail"
@@ -3424,8 +3318,10 @@ def _without_new_dsn_readings(pattern: re.Pattern[str]) -> re.Pattern[str]:
     before hid the whole value, and the union printed ``:@`` and ``@`` between its placeholders,
     where ``origin/main``, whose readings matched nothing there, printed one placeholder. Their
     shapes are still read by the reading before, so the union still hides what that reading hid.
-    The readings ``origin/main`` had are left in, and their signs still print there, a residual
-    the comment on :data:`_DSN_MEMBER_TAIL` states."""
+    The readings ``origin/main`` had are left in, and their signs still print there, as on
+    ``origin/main``, at least through :func:`scrub_credentials`, the write-time chain and one log
+    handler: ``x accessToken=(Bearer Tk9~redis://ops@srv:Kv9@db`` prints
+    ``x accessToken=<redacted>:<redacted>@<redacted>``."""
     found = _WITHOUT_NEW_DSN_READINGS.get(id(pattern))
     if found is not None and found[0] is pattern:
         return found[1]
@@ -3598,8 +3494,8 @@ def _union(
     traced shipped reading also leaves out the two readings batch 20010 added to the widened DSN
     pass (:func:`_without_new_dsn_readings`); the shortcut, which applies ``sub``, leaves them out
     only when ``new_dsn_readings`` is False. ``new_dsn_readings`` reaches every :func:`_run`
-    here, the probes and the reading before included, and with it False no run here applies the
-    member-tail pass (:data:`_DSN_MEMBER_TAIL`) or those two readings."""
+    here, the probes and the reading before included, and with it False no run here applies those
+    two readings."""
     before = _Trace(len(text), _pre_camel)
     shipped_read = _same if read is None else read
     # Without the two widened DSN readings batch 20010 added; the function says why.
