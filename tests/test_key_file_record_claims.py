@@ -109,6 +109,20 @@ def test_the_posix_owner_rule_names_root_as_allowed() -> None:
     assert "an account other than the engine's own or root owns" in _text("docs/CONFIGURATION.md")
 
 
+def test_the_adr_index_row_for_0214_states_the_amended_link_rule() -> None:
+    # Vault BACKLOG #5656 step 1 (e): ADR 0214's 2026-11-13 amendment made "a link on Windows" read
+    # "a link", and the index row still said the old rule. RED on origin/main.
+    [row] = [
+        line
+        for line in (_REPO / "docs/adr/README.md").read_text(encoding="utf-8").splitlines()
+        if line.startswith("| [0214](")
+    ]
+    assert "a broad one, a link on Windows, a file" not in row
+    assert "a link (on every platform since its 2026-11-13 amendment" in row
+    assert "on POSIX the key-file check also judges the owner of the directory or file" in row
+    assert "`docs/CONFIGURATION.md` states the rule" in row
+
+
 # --- the refusal and remedy text, for an engine that runs as a shared service account -------------
 
 #: Spelled as ``describe_sid`` spells the accounts: two capitalised words in a row are a name run the

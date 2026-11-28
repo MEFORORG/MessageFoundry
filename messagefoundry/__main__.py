@@ -8997,12 +8997,25 @@ def _engine_account_name() -> str:
         return str(uid)
 
 
-def _generated_tls_key_remedy(state_dir: Path) -> str:
+def _generated_tls_key_remedy(state_dir: Path, *, file_backed_store: bool = True) -> str:
     """What :func:`_generated_tls_key_gate` tells the operator to do. It also covers the store
     directory the key sits in, which the check judges on every platform (vault BACKLOG #5636,
     #5657): on POSIX with the commands to fix its mode and owner, the path shell-quoted so they can
-    be pasted as printed, and on Windows in words, since a new pair would land in it again."""
+    be pasted as printed, and on Windows in words, since a new pair would land in it again.
+
+    ``file_backed_store`` is ``False`` for a PostgreSQL or SQL Server store, which keeps no data
+    in that directory: the pair is still minted beside ``[store].path``, unused for data there, so
+    the remedy says which directory that is rather than calling it the store's (vault BACKLOG
+    #5656)."""
     import shlex
+
+    holder = (
+        "that is the store's directory"
+        if file_backed_store
+        else "that is the directory the engine mints its own pair in: with a PostgreSQL or SQL "
+        "Server store, the folder of [store].path, which such a store keeps no data in and which "
+        "by default is the directory the engine was started in"
+    )
 
     remedy = (
         "Where the refusal names who owns the key itself, rather than the directory that "
@@ -9014,7 +9027,7 @@ def _generated_tls_key_remedy(state_dir: Path) -> str:
     if sys.platform != "win32":
         directory = shlex.quote(str(state_dir))
         remedy += (
-            "Where the refusal names the directory that holds it, that is the store's directory. "
+            f"Where the refusal names the directory that holds it, {holder}. "
             f"Where it names the directory's mode, remove the write bits: chmod go-w {directory}. "
             "Where it names the directory's owner, give it to the account the engine runs as: "
             f"chown {shlex.quote(_engine_account_name())} {directory}. "
@@ -9027,7 +9040,7 @@ def _generated_tls_key_remedy(state_dir: Path) -> str:
         )
     else:
         remedy += (
-            "Where the refusal names the directory that holds it, that is the store's directory: "
+            f"Where the refusal names the directory that holds it, {holder}: "
             "remove a broad group's right to delete files in it or change its access list, and "
             "give it an owner that is not such a group. Where it names a folder, junction or link "
             "on its path, keep "
@@ -9049,6 +9062,7 @@ def _generated_tls_key_gate(settings: ServiceSettings, state_dir: Path, *, enfor
     or re-granted since. Only the generated pair, as the plan names it: an operator's own
     ``[api].tls_key_file`` is judged by :func:`_operator_tls_key_gate`."""
     from messagefoundry.api.tls import plan_api_tls_material
+    from messagefoundry.config.settings import StoreBackend
 
     plan = plan_api_tls_material(settings.api, state_dir=state_dir)
     if plan.source != "generated" or plan.key_file is None:
@@ -9056,7 +9070,9 @@ def _generated_tls_key_gate(settings: ServiceSettings, state_dir: Path, *, enfor
     return _key_file_access_gate(
         plan.key_file,
         what=f"the generated TLS private key {plan.key_file}",
-        remedy=_generated_tls_key_remedy(state_dir),
+        remedy=_generated_tls_key_remedy(
+            state_dir, file_backed_store=settings.store.backend == StoreBackend.SQLITE
+        ),
         enforcing=enforcing,
         engine_owned=True,  # only the engine mints this key, so its owner is vetted
     )

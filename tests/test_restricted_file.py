@@ -3330,6 +3330,49 @@ def test_the_generated_key_remedy_names_the_store_dir_with_commands_on_posix_onl
         assert "names a link on its path" in remedy  # vault BACKLOG #5656
 
 
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+@pytest.mark.parametrize("backend", ["sqlite", "postgres", "sqlserver"])
+def test_the_generated_key_remedy_names_a_server_stores_mint_folder_for_what_it_is(
+    monkeypatch: pytest.MonkeyPatch, platform: str, backend: str
+) -> None:
+    # Vault BACKLOG #5656 step 1 (c): a PostgreSQL or SQL Server store keeps no data beside
+    # [store].path, but the engine still mints its pair there, so the remedy called that folder
+    # "the store's directory". RED on origin/main: the gate passed no backend to the remedy.
+    from types import SimpleNamespace
+
+    import messagefoundry.__main__ as cli
+    import messagefoundry.api.tls as tls_mod
+    from messagefoundry.config.settings import StoreBackend
+
+    monkeypatch.setattr(cli, "_engine_account_name", lambda: "mefor")
+    monkeypatch.setattr(sys, "platform", platform)
+    key = Path("/srv/mefor/api.key")
+    monkeypatch.setattr(
+        tls_mod,
+        "plan_api_tls_material",
+        lambda _api, *, state_dir: SimpleNamespace(source="generated", key_file=key),
+    )
+    remedies: list[str] = []
+
+    def _gate(_key: Path, *, remedy: str, **_kw: Any) -> bool:
+        remedies.append(remedy)
+        return True
+
+    monkeypatch.setattr(cli, "_key_file_access_gate", _gate)
+    settings: Any = SimpleNamespace(api=None, store=SimpleNamespace(backend=StoreBackend(backend)))
+
+    assert cli._generated_tls_key_gate(settings, key.parent, enforcing=True)
+
+    [remedy] = remedies
+    if backend == "sqlite":
+        assert "that is the store's directory" in remedy
+        assert "[store].path" not in remedy
+    else:
+        assert "the store's directory" not in remedy
+        assert "the folder of [store].path, which such a store keeps no data in" in remedy
+        assert "the directory the engine was started in" in remedy
+
+
 def _write_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml: str) -> None:
     """The settings file in ``tmp_path``, whose folder the start-path guard requires owner-only,
     and the stubs ``serve`` needs. Written before any umask a test sets, so the file is not
