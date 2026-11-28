@@ -6,6 +6,13 @@ All notable changes to MessageFoundry are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+- **A strict X12 error keeps no segment id for a segment pyx12 found no map node for.** A sender
+  value standing where a segment id goes, equal to an id some bundled map defines (for example
+  `LIN` or `PAT` in a 270), was kept in `X12SegmentError.segment_id` and `message`, as the 0.5.3
+  notes said. It is now `None`, shown as `?`, and `line` still locates it. Sender text the walk
+  accepts as a segment at that point is still kept. (`BACKLOG #5370`)
+
 ## [0.5.3] — 2026-11-27 — Early Access
 
 This engine pairs with web console 0.5.3, which is published after it under its own
