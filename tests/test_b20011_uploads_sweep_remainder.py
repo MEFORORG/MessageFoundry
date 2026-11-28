@@ -59,7 +59,9 @@ def _faulting_lstat(monkeypatch: pytest.MonkeyPatch, faulty: Path) -> None:
 def test_a_root_whose_lstat_faults_is_not_a_root_never_made(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # On origin/main os.path.lexists answered no for the EIO, so the pass returned 0 with no log.
+    # On origin/main os.path.lexists answered no for any lstat failure, so the pass returned 0
+    # with no log. On Windows that lexists is a C fast path the os.lstat patch never reaches, so
+    # there origin/main read the root as missing from the file system itself, to the same end.
     store = _store(tmp_path / "uploads")
     _absent_pin(monkeypatch, {store._root.absolute()})
     _faulting_lstat(monkeypatch, store._root)
@@ -134,12 +136,25 @@ def test_a_seen_root_a_save_makes_again_is_swept(tmp_path: Path) -> None:
     assert store._sweep_orphans_sync(now=time.time()) == 0
 
 
-def test_a_root_never_seen_is_still_a_quiet_empty_sweep(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+def test_a_save_that_makes_the_root_after_a_failed_pin_is_still_a_quiet_empty_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # The control: a fresh store whose root no save has made is still an empty pass.
+    # The control for the race: a save's _ensure_root makes a root never made, and marks it seen,
+    # between the failed pin and the sweep's next read. That root was not seen at the pin, so the
+    # root.is_dir() fallback still makes this an empty pass rather than a false ERROR.
     store = _store(tmp_path / "uploads")
+    real = Path.stat
+    made: list[int] = []
+
+    def _stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self == store._root and not made:
+            made.append(1)
+            store._ensure_root()  # the racing save lands after this stat missed
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory")
+        return real(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", _stat)
     with caplog.at_level(logging.DEBUG, logger="messagefoundry.uploads"):
         assert store._sweep_orphans_sync(now=time.time()) == 0
-        assert store._sweep_orphans_sync(now=time.time()) == 0
+    assert made == [1] and store._root.is_dir()
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]

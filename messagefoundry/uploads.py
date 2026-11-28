@@ -440,9 +440,10 @@ def _root_never_made(root: Path) -> bool:
     :meth:`UploadStore._sweep_orphans_sync` reads as a save having just made it (BACKLOG #8341
     item 4). ``False`` too when the ``lstat`` of the root, or of an ancestor whose ``stat`` read as
     absence, fails for a cause :func:`~messagefoundry.path_reach.is_absent` does not read as
-    absence, as on a flapping share (:func:`_name_absent`). At least these still read as a root never made: a root deleted,
-    or under a POSIX mount point whose share dropped, before this store saw it; and a name whose
-    ``lstat`` wrongly answers absence, as a stale client cache can."""
+    absence, as on a flapping share (:func:`_name_absent`). It reads only the file system, so at
+    least these still read as a root never made: a root deleted after a save made it; a root under
+    a POSIX mount point whose share dropped; and a name whose ``lstat`` wrongly answers absence, as
+    a stale client cache can. The sweep asks it only for a root its store has not seen."""
     if not _name_absent(root):
         return False
     for parent in root.absolute().parents:
@@ -463,8 +464,8 @@ def _name_absent(path: Path) -> bool:
     item 4); ``os.path.lexists`` answers no for every ``lstat`` failure."""
     try:
         os.lstat(path)
-    except (OSError, ValueError) as exc:
-        return isinstance(exc, OSError) and is_absent(exc)
+    except OSError as exc:
+        return is_absent(exc)
     return False
 
 
@@ -1880,7 +1881,8 @@ class UploadStore:
         self._link_logged = _OncePerInterval()
         # Whether this store has seen its root as a folder: a pin of it succeeded, or a save made
         # it. After that a pin that answers absence is a lost root, never one no save has made
-        # (BACKLOG #8341 item 4). Per process, so a restart forgets it.
+        # (BACKLOG #8341 item 4). Per store instance, so another instance over the same folder,
+        # and any instance after a restart, has not seen it.
         self._root_seen = False
 
     def wake_retention(self) -> bool:
@@ -4549,7 +4551,8 @@ class UploadStore:
         is listed once, whole, before anything is removed, and its ``stat``, the pin, is taken
         first. A pin error :func:`~messagefoundry.path_reach.is_absent` reads as absence is an
         empty pass, returning 0 with no log, only while this store has not seen the root as a
-        folder (no pin of it has succeeded as one and no save has made it in this process), and
+        folder before its pin (no pin of it has succeeded as one and no save through this store
+        instance has made it), and
         then in exactly two cases: :func:`_root_never_made` reads
         the root as one no save has made yet, under a folder that answers (BACKLOG #8341 item 4),
         or ``Path.is_dir`` then reads the root as a folder, as when a save makes it between the pin
@@ -4642,13 +4645,15 @@ class UploadStore:
         # folder. A pin error is_absent reads as no root ends the pass at 0 only when the root
         # reads as never made, or is a folder by now; any other raises, and prune_expired logs
         # that and keeps its result (BACKLOG #6575, #8341 item 4). A root this store has seen is
-        # lost, not never made, so its pin error always raises.
+        # lost, not never made, so its pin error always raises. Read before the pin, since a save
+        # racing this pass sets it when it makes a root never made: the is_dir() case below.
+        seen = self._root_seen
         try:
             pinned = root.stat()
         except OSError as exc:
             # A save may make the root between the failed pin and this check, so a root that is
             # now a folder is an empty pass too, and the next one lists it.
-            if not self._root_seen and is_absent(exc) and (_root_never_made(root) or root.is_dir()):
+            if not seen and is_absent(exc) and (_root_never_made(root) or root.is_dir()):
                 return 0  # no root answered the pin, and none was there or a save just made it
             raise
         if S_ISDIR(pinned.st_mode):
