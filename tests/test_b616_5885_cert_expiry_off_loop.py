@@ -275,7 +275,10 @@ async def test_a_slow_pass_is_logged_and_still_alerts(
     assert len(sink.cert_threads) == 1
     # Raised again while the pass still runs, so resolving the first does not silence it.
     assert len(sink.stalls) >= 2
-    assert set(sink.stalls) == {(cert_expiry.CERT_MONITOR_SUBJECT, 0.05)}
+    assert {name for name, _ in sink.stalls} == {cert_expiry.CERT_MONITOR_SUBJECT}
+    # Each repeat says how long the pass has run, not the threshold again.
+    seconds = [s for _, s in sink.stalls]
+    assert seconds == sorted(seconds) and seconds[-1] > seconds[0]
     assert runner._work is None, "a finished pass's result was kept"
     await runner.stop()
 
@@ -288,8 +291,8 @@ def test_the_stall_alert_names_the_engine_process() -> None:
         alert_sink=sink,  # type: ignore[arg-type]
         node="node:a",
     )
-    runner._alert_stalled()
-    assert sink.stalls == [("cert_monitor:scan@node:a", cert_expiry._SLOW_PASS_SECONDS)]
+    runner._alert_stalled(301.04)
+    assert sink.stalls == [("cert_monitor:scan@node:a", 301.04)]
 
 
 async def test_an_alert_queued_before_stop_raises_nothing(
@@ -353,6 +356,7 @@ async def test_the_stall_alert_pages_through_the_notifier() -> None:
     assert [(e["type"], e["connection"], e["seconds"]) for e in pages.events] == [
         ("cert_monitor_stalled", "cert_monitor:scan", 300.0)
     ]
+    assert pages.events[0]["detail"].startswith("a certificate expiry scan has run for 300s")
 
 
 def test_the_stall_alert_is_a_rule_target_with_no_control_action(

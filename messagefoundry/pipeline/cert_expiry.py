@@ -319,6 +319,12 @@ def peer_cert_expiry(peercert: Mapping[str, Any], *, now: float) -> tuple[str, i
     return (not_after_iso, int((epoch - now) // _SECONDS_PER_DAY))
 
 
+def _log_abandoned_failure(work: asyncio.Future[list[CertCheck]]) -> None:
+    """Log the error an abandoned pass's thread ended with, which nothing else reads."""
+    if not work.cancelled() and (exc := work.exception()) is not None:
+        log.error("cert expiry scan failed after it was abandoned", exc_info=exc)
+
+
 class CertExpiryRunner:
     """Periodically scans the served certs and raises ``cert_expiry`` alerts for any expired or
     within-window. Construct with a ``cert_source`` callable (recomputed each pass) + the
@@ -456,10 +462,10 @@ class CertExpiryRunner:
         pass still running after :data:`_SLOW_PASS_SECONDS` is logged, since a row blocked in a
         read would otherwise silence the monitor without a word, and a ``cert_monitor_stalled``
         alert is raised for it, again each :data:`_SLOW_PASS_SECONDS` while it runs. Each check's
-        alert is raised as soon as the thread judges it, so
-        a row blocked in a read holds back only the rows after it. The thread runs in the
-        runner's own pool. A cancel while the thread runs abandons the pass, so it raises no
-        further alert, and the thread stops at its next row."""
+        alert is raised as soon as the thread judges it, not when the pass ends. No later pass
+        starts until this one returns. The thread runs in the runner's own pool. A cancel while
+        the thread runs abandons the pass, so it raises no further alert, and the thread stops
+        at its next row."""
         rows = list(self._cert_source())
         held = self._held_snapshot()
         abandoned = threading.Event()
@@ -481,22 +487,24 @@ class CertExpiryRunner:
             self._pool(), context.run, self._collect, None, rows, held, emit, abandoned
         )
         self._work, self._abandoned = work, abandoned
+        started = loop.time()
         try:
-            while True:
-                try:
-                    await asyncio.wait_for(asyncio.shield(work), _SLOW_PASS_SECONDS)
-                    break
-                except TimeoutError:
-                    if work.done():  # the pass itself raised TimeoutError
-                        raise
+            while not work.done():
+                await asyncio.wait({work}, timeout=_SLOW_PASS_SECONDS)
+                if not work.done():
+                    elapsed = loop.time() - started
                     log.error(
                         "cert expiry scan still running after %gs: a certificate or CRL read may "
-                        "be blocked, and the rows after it raise no alert until it returns",
-                        _SLOW_PASS_SECONDS,
+                        "be blocked, and no expiry alert is raised for the rows after it, or by "
+                        "any later pass, until it returns",
+                        elapsed,
                     )
-                    self._alert_stalled()
+                    self._alert_stalled(elapsed)
+            work.result()
         except asyncio.CancelledError:
             abandoned.set()
+            # Nobody reads the abandoned thread's outcome, so it is logged here if it raised.
+            work.add_done_callback(_log_abandoned_failure)
             raise
         finally:
             # A pass that ended needs no waiting for, so its result is not kept until the next.
@@ -518,10 +526,10 @@ class CertExpiryRunner:
         if not abandoned.is_set():
             self._emit(check, said)
 
-    def _alert_stalled(self) -> None:
-        """Raise ``cert_monitor_stalled`` for a pass past :data:`_SLOW_PASS_SECONDS`."""
+    def _alert_stalled(self, elapsed: float) -> None:
+        """Raise ``cert_monitor_stalled`` for a pass that has run ``elapsed`` seconds."""
         try:
-            self._alert_sink.cert_monitor_stalled(self._stall_subject, seconds=_SLOW_PASS_SECONDS)
+            self._alert_sink.cert_monitor_stalled(self._stall_subject, seconds=elapsed)
         except Exception:
             log.warning("cert_monitor_stalled alert sink failed", exc_info=True)
 

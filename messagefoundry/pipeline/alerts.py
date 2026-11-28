@@ -37,6 +37,7 @@ __all__ = [
     "AlertSink",
     "HELD_COPY_NOTE",
     "LoggingAlertSink",
+    "cert_monitor_stalled_detail",
     "config_changed_detail",
     "crl_expiry_detail",
     "crl_reload_refused_detail",
@@ -205,6 +206,16 @@ def remote_debug_refused_detail(*, count: int, total: int) -> str:
         f"refused {count} script(s) another process injected through the interpreter's remote "
         f"debugging ({total} since this process started). None ran. WARNING lines in the engine "
         "log may name the files."
+    )
+
+
+def cert_monitor_stalled_detail(*, seconds: float) -> str:
+    """The one-line description of a ``cert_monitor_stalled`` alert both sinks show (vault BACKLOG
+    #5885). A number and fixed words: never the path of the file the scan is blocked on."""
+    return (
+        f"a certificate expiry scan has run for {seconds:.0f}s, likely on a blocked certificate or "
+        "CRL read; no expiry alert is raised for the files after it, or by any later scan, until "
+        "it returns."
     )
 
 
@@ -501,15 +512,16 @@ class AlertSink(Protocol):
         ...
 
     def cert_monitor_stalled(self, name: str, *, seconds: float) -> None:
-        """A cert-expiry scan pass has run longer than ``seconds``, most likely on a certificate or
-        CRL read that is blocked, so the rows after it raise no ``cert_expiry`` or ``crl_expiry``
-        alert until it returns (vault BACKLOG #5885). ``name`` is
+        """A cert-expiry scan pass has run for ``seconds``, most likely on a certificate or CRL
+        read that is blocked, so the rows after it, and every later pass, raise no ``cert_expiry``
+        or ``crl_expiry`` alert until it returns (vault BACKLOG #5885). ``name`` is
         :data:`~messagefoundry.pipeline.cert_expiry.CERT_MONITOR_SUBJECT`, with the engine
         process's ``@node:<id>`` or ``@shard:<id>`` suffix where the runner is given one; the
         colon keeps it outside the connection-name grammar, so no rule's ``control_action`` fires
         on it. Raised on the event loop by the
-        :class:`~messagefoundry.pipeline.cert_expiry.CertExpiryRunner` once the pass passes
-        ``seconds``, and again each ``seconds`` while it still runs. It carries no file path.
+        :class:`~messagefoundry.pipeline.cert_expiry.CertExpiryRunner` once the pass runs past
+        its stall threshold, and again each threshold while it still runs. It carries no file
+        path. Its ``detail`` is :func:`cert_monitor_stalled_detail`.
         Nothing resolves it automatically; an operator resolves the instance."""
         ...
 
@@ -1333,10 +1345,7 @@ class LoggingAlertSink:
 
     def cert_monitor_stalled(self, name: str, *, seconds: float) -> None:
         log.warning(
-            "ALERT cert_monitor_stalled: %r a cert expiry scan has run past %gs; the files after "
-            "the one it reads raise no expiry alert until it returns",
-            name,
-            seconds,
+            "ALERT cert_monitor_stalled: %r %s", name, cert_monitor_stalled_detail(seconds=seconds)
         )
 
     def crl_expiry(

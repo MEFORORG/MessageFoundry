@@ -6175,8 +6175,8 @@ _ALERT_EVENT_TYPES = frozenset(
         # edited on disk with no reload. Keyed by the inbound's name, once per refusal. Not in
         # _ALERT_CONTROL_EVENT_TYPES: a restart reloads nothing, so it cannot clear the cause.
         "sandbox_worker_refused",
-        # vault BACKLOG #5885: a cert-expiry scan pass ran past its stall threshold, so the files
-        # after a blocked read raise no expiry alert. Keyed `cert_monitor:scan`, which no
+        # vault BACKLOG #5885: a cert-expiry scan pass ran past its stall threshold, so no expiry
+        # alert is raised until a blocked read returns. Keyed `cert_monitor:scan`, which no
         # connection can be named. An event, with no inverse.
         "cert_monitor_stalled",
         # BACKLOG #2614: the first start on a store `restore` placed revoked every session. Keyed
