@@ -230,6 +230,13 @@ and the `CipherError` of the window's own success audit row (`auth.mfa_verified`
 `session_lost` and the exception is suppressed. Every other exception is re-raised after the
 revoke, at least Forged, Unverifiable, any other `CipherError`, a cancel and a code defect.
 
+*Correction, 2026-11-28 (BACKLOG #5782).* `verify_mfa`'s `record_login_success` and its
+`auth.mfa_verified` row are no longer in the window: both now follow the rotation, so the window's
+coverage of them, stated above, no longer holds for that ceremony. A refusal of either after the
+rotation is answered the same way on the ROTATED hash, which is revoked, and the
+`auth.session_rotation_failed` row carries `after_rotation`. The passkey assertion's sites are
+unchanged.
+
 **A lost step-up's `auth.reauth` row (decision d20261109T200352805-599b24, item 3).** In `reauth`
 and the federated re-auth callback, the ceremony writes its `auth.reauth` row softly, through
 `audit_write_errors()`, only when the window answered `session_lost`. The outage that ended the

@@ -4044,14 +4044,22 @@ queue. A lock answers as the leg's locked refusal, audited `reason=locked`. By t
 spent: the code leg has consumed the TOTP step or the single-use recovery code, with no refund.
 On the passkey leg the challenge is spent, and the sign count has moved, because the passkey did
 sign that challenge, except where the compare-and-set missed.
-**A window remains, and it is accepted.** It runs from the re-read through the factor stamp (and
-on the code leg the window stamp) to `record_login_success`, which clears both lockout counters
-unconditionally. A change landing there is not seen: for example, a run of wrong codes on another
-session of the same account can set the second-step lock there, and the passkey leg, which takes
-no account queue, would then clear it. The re-read does not check the session's expiry either;
-the rotation that follows refuses an expired session, but only after the counters are cleared.
-Closing the window would take store writes conditional on the state the re-read saw, which
-neither factor leg makes. The re-read narrows it from the whole proof check to those writes.
+**A window remains on the passkey leg, and it is accepted.** It runs from the re-read through the
+factor stamp to `record_login_success`, which clears both lockout counters unconditionally. A
+change landing there is not seen: for example, a run of wrong codes on another session of the same
+account can set the second-step lock there, and the passkey leg, which takes no account queue,
+would then clear it. The re-read does not check the session's expiry either; the rotation that
+follows refuses an expired session, but only after the counters are cleared. Closing the window
+would take a store write conditional on the state the re-read saw, which the passkey leg does not
+make. The re-read narrows it from the whole proof check to those writes.
+**The code leg makes that write (BACKLOG #5782).** Its clear and its `auth.mfa_verified` row come
+after the rotation, so a session revoked before the rotation, or lost at it, records no success
+and clears nothing. The clear is a compare-and-set on the row the re-read returned: a failure or
+a lock committed since, at least during the rotation's wait for the account's re-proof lock, is
+kept, and the success row is still written; an account disabled, re-bound or gone since ends the
+rotated session. A refused clear or row also ends the rotated session. Each of those ends is
+recorded as `auth.session_rotation_failed` with `after_rotation` set, and the caller signs in
+again. A revoke landing after the rotation and before the clear is not seen.
 
 **The password re-auth leg's lockout clear is a compare-and-set (BACKLOG #5900).** The re-proof
 decides whether a clear is due: the account holds lockout state, no lock is live, and the session

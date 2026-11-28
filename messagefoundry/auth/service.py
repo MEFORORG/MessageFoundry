@@ -1564,7 +1564,13 @@ class Elevation:
       was good and the session rotated, but the deferred lockout clear could not establish the
       account, so the re-auth asked the store to end the rotated session; its ``auth.reauth``
       row's ``session_ended`` says whether that revoke landed, and when it did not, the rotated
-      session may still exist, its token never handed back. Or (the TOTP and
+      session may still exist, its token never handed back. Or
+      (:meth:`AuthService.verify_mfa`, BACKLOG #5782) the code was good and the session rotated,
+      but its counter clear or ``auth.mfa_verified`` row was refused, or the account changed after
+      the proof, so it asked the store to end the rotated session; the
+      ``auth.session_rotation_failed`` row with ``after_rotation`` says in ``revokes_landed``
+      whether that revoke landed, and when it did not, the rotated session may still exist, its
+      token never handed back. Or (the TOTP and
       passkey legs, BACKLOG #3068) the session or its account went while the leg waited on the
       directory lookup, the account queue or the proof check, with the proof checked or not. Or
       (:meth:`AuthService.verify_mfa`, a directory account, BACKLOG #3780) the account's lookup keys
@@ -14131,8 +14137,9 @@ class AuthService:
             _STAMP_WINDOW.reset(reset)
 
     async def _revoke_stamped_shielded(self, token_hash: str, cause: BaseException) -> bool:
-        """:meth:`_revoke_unrotated` for a stamped hash, from a stamp window or from the rotation's
-        own Unverifiable branches, run to completion through a cancel the way
+        """:meth:`_revoke_unrotated` for a stamped hash, from a stamp window, from the rotation's
+        own Unverifiable branches, or for the ROTATED hash :meth:`verify_mfa` ends after a refused
+        success write (BACKLOG #5782), run to completion through a cancel the way
         :func:`_write_through_cancellation` runs a refused sign-in's rows; a cancel that lands
         meanwhile is re-raised after it, so that cancel then replaces the caller's exception, as it
         does for :func:`_write_through_cancellation`'s own callers. ``True`` when the revoke
@@ -19152,8 +19159,9 @@ class AuthService:
                     return elevation
                 # BACKLOG #5782: the counter clear and the auth.mfa_verified row come AFTER the
                 # rotation, as confirm_mfa_enrollment's success row does, so a session revoked
-                # concurrently or lost at the rotation leaves neither on record. Neither is a
-                # session stamp, so neither is keyed on the old hash.
+                # before the rotation, or lost at it, leaves neither on record. Neither is a
+                # session stamp, so neither is keyed on the old hash. A revoke after the rotation
+                # is not seen (_mfa_verified_after_rotation says so).
                 if not await self._mfa_verified_after_rotation(
                     elevation.token, user, now=now, client=client
                 ):
@@ -19219,25 +19227,51 @@ class AuthService:
         self, rotated: str, user: UserRecord, *, now: float, client: str | None
     ) -> bool:
         """Record :meth:`verify_mfa`'s success once the session has rotated: the failure counters
-        cleared, then the ``auth.mfa_verified`` row (BACKLOG #5782). ``True`` when both landed.
+        cleared, then the ``auth.mfa_verified`` row (BACKLOG #5782). ``True`` when the row landed.
 
-        Either write refused fails closed, as the stamp window does before the rotation
-        (:meth:`_stamp_to_rotation`): ANY exception revokes the ROTATED session, best effort and
-        shielded from a cancel, so no live session is left behind a success that is not on record.
-        A refusal :func:`_rotation_store_errors` names, at either write, and the success row's own
-        ``CipherError`` (on ``vault_transit``, the audit-chain MAC under a Transit Outage) are then
-        answered: ``auth.session_rotation_failed`` is written softly with ``after_rotation`` set,
-        and this returns ``False``, so the ceremony answers ``session_lost``. Every other exception
-        is re-raised after the revoke. Known residue: when the row is the write refused, the
-        counters stay cleared, since that clear has committed. The code was proved, so the clear is
-        not false; clearing last would instead leave a success row for an ended session."""
+        The clear is a compare-and-set against ``user``, the row read before the factor stamp
+        (:func:`~messagefoundry.store.store.full_authentication_snapshot`, as the re-auth's deferred
+        clear makes it, BACKLOG #5900). The rotation waits for the account's re-proof lock, so a
+        failure or lock another session commits in that wait must survive the clear: then
+        (``lockout_changed``) nothing is cleared, and the row is still written, since the code was
+        proved. An account gone or changed (enablement, provider, directory id or session epoch)
+        is no full authentication, so the rotated session is ended and this returns ``False``.
+
+        A refused write fails closed, as the stamp window does before the rotation
+        (:meth:`_stamp_to_rotation`): ANY exception revokes the ROTATED session, best effort,
+        shielded from a cancel and tried once more if refused, so no live session is left behind a
+        success that is not on record. A refusal :func:`_rotation_store_errors` names, at either
+        write, and the success row's own ``CipherError`` (on ``vault_transit``, the audit-chain MAC
+        under a Transit Outage) are then answered: ``auth.session_rotation_failed`` is written
+        softly with ``after_rotation`` set, and this returns ``False``, so the ceremony answers
+        ``session_lost``. Every other exception is re-raised after the revoke.
+
+        Known costs. When the row is the write refused, the counters stay cleared, since that clear
+        has committed; the code was proved, so the clear is not false, and clearing last would
+        instead leave a success row for an ended session. The rotation already ran the session cap
+        for the rotated session, so at the cap a refusal here may also have ended the account's
+        oldest full session, as ``confirm_mfa_enrollment`` records for its own refused enable. A
+        revoke that lands after the rotation and before these writes is not seen: the success is
+        recorded and the token handed back no longer authenticates."""
+        rotated_hash = hash_token(rotated)
         auditing = False
         try:
-            await self._store.record_login_success(user.id, now=now, audits=())
+            answer = await self._store.record_login_success(
+                user.id, now=now, expected=full_authentication_snapshot(user), audits=()
+            )
+            if answer not in ("written", "lockout_changed"):
+                revoked = await self._revoke_rotated_shielded(rotated_hash, None)
+                await self._audit_rotation_failed(
+                    ceremony="mfa_verify",
+                    actor=user.username,
+                    client=client,
+                    failure={"reason": answer, "revokes_landed": revoked, "after_rotation": True},
+                )
+                return False
             auditing = True
             await self._audit("auth.mfa_verified", actor=user.username, client=client)
         except (Exception, asyncio.CancelledError) as exc:
-            revoked = await self._revoke_stamped_shielded(hash_token(rotated), exc)
+            revoked = await self._revoke_rotated_shielded(rotated_hash, exc)
             audit_refused = auditing and isinstance(exc, CipherError)
             if not (audit_refused or isinstance(exc, _rotation_store_errors())):
                 raise
@@ -19253,6 +19287,17 @@ class AuthService:
             )
             return False
         return True
+
+    async def _revoke_rotated_shielded(
+        self, rotated_hash: str, cause: BaseException | None
+    ) -> bool:
+        """Revoke a session :meth:`verify_mfa` rotated and will not hand back (BACKLOG #5782),
+        through :meth:`_revoke_stamped_shielded`, once more if the first revoke did not land, as
+        ``confirm_mfa_enrollment`` retries its own (BACKLOG #3025). ``True`` when one landed."""
+        why = cause if cause is not None else RuntimeError("the account changed after the proof")
+        if await self._revoke_stamped_shielded(rotated_hash, why):
+            return True
+        return await self._revoke_stamped_shielded(rotated_hash, why)
 
     async def _code_owes_nothing_to_oidc_session(
         self, session: SessionRecord, user: UserRecord, *, client: str | None
@@ -21126,9 +21171,10 @@ class AuthService:
             # #1638 the password step no longer clears it, so without this line a passkey-only account's
             # password failures would shed only by waiting the lockout window out.
             #
-            # Sited before ``_elevated`` rotates the session for the same reason the group in
-            # ``verify_mfa`` is -- though this write targets the USER row, not the session, so it is
-            # ordering by parity rather than by necessity.
+            # Sited before ``_elevated`` rotates the session. This write targets the USER row, not
+            # the session, so the order is not forced. ``verify_mfa`` moved its own clear and row
+            # after the rotation (BACKLOG #5782); this leg has not followed, so a session lost at
+            # the rotation here still leaves a success on record.
             await self._store.record_login_success(user.id, now=now, audits=())
             await self._window_audit(
                 window, "auth.webauthn_verified", actor=user.username, client=client

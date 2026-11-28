@@ -852,7 +852,7 @@ async def test_a_lost_registration_writes_its_enrolled_row_softly(
         await store.close()
 
 
-# --- CLAUDE.md section 9: the window's revoke logs no message text or traceback at WARNING --------
+# --- BACKLOG #5782: verify_mfa records its success only after the rotation ----------------------
 
 
 async def test_a_session_revoked_before_the_rotation_records_no_mfa_success(
@@ -888,6 +888,147 @@ async def test_a_session_revoked_before_the_rotation_records_no_mfa_success(
         assert await service.identity_for_token(token) is None
     finally:
         await store.close()
+
+
+async def _wrong_code(service: AuthService, token: str, secret: str, t1: float) -> None:
+    good = totp.totp(secret, now=t1)
+    wrong = await service.verify_mfa(token, "000000" if good != "000000" else "111111")
+    assert not wrong.ok and not wrong.session_lost
+
+
+def _during_the_rotation(monkeypatch: pytest.MonkeyPatch, store: MessageStore, step: Any) -> None:
+    """Run ``step`` just before the store re-keys the session, as another session's write landing
+    while the rotation waits for the account's re-proof lock would."""
+    rotate = store.rotate_session
+
+    async def rotating(*args: Any, **kwargs: Any) -> Any:
+        await step()
+        return await rotate(*args, **kwargs)
+
+    monkeypatch.setattr(store, "rotate_session", rotating)
+
+
+async def test_a_lock_committed_during_the_rotation_survives_the_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The clear is a compare-and-set on the row read before the stamp, so a sign-in failure
+    another session commits while the rotation waits is not erased. The code was proved, so the
+    session is kept and the success row is still written."""
+    store, service = await _service()
+    try:
+        token, secret, t1 = await _pre_mfa(service, monkeypatch)
+        session = await store.get_session(hash_token(token))
+        assert session is not None
+        user_id = session.user_id
+        locked_until = time.time() + 600
+
+        async def a_failure_elsewhere() -> None:
+            await store.record_login_failure(user_id, failed_attempts=3, locked_until=locked_until)
+
+        _during_the_rotation(monkeypatch, store, a_failure_elsewhere)
+        ok = await service.verify_mfa(token, totp.totp(secret, now=t1))
+        assert ok.ok and ok.token is not None
+        after = await store.get_user(user_id)
+        assert after is not None
+        assert after.failed_attempts == 3 and after.locked_until == locked_until
+        assert len(await store.list_audit(action="auth.mfa_verified")) == 1
+        assert await store.list_audit(action="auth.session_rotation_failed") == []
+    finally:
+        await store.close()
+
+
+async def test_an_account_disabled_during_the_rotation_ends_the_rotated_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An account that changed after the proof is no full authentication: the rotated session is
+    ended, nothing is cleared, no success row is written, and the ceremony answers session_lost."""
+    store, service = await _service()
+    try:
+        token, secret, t1 = await _pre_mfa(service, monkeypatch)
+        await _wrong_code(service, token, secret, t1)
+        session = await store.get_session(hash_token(token))
+        assert session is not None
+        user_id = session.user_id
+        rotated = _capture_rotations(monkeypatch, service)
+
+        async def disabled_elsewhere() -> None:
+            await store.set_user_disabled(user_id, disabled=True)
+
+        _during_the_rotation(monkeypatch, store, disabled_elsewhere)
+        lost = await service.verify_mfa(token, totp.totp(secret, now=t1))
+        assert lost.session_lost and lost.token is None
+        await _assert_lost_after_rotation(store, service, token, rotated, reason="account_changed")
+        after = await store.get_user(user_id)
+        assert after is not None and after.second_step_failed_attempts == 1
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [KeyError("synthetic code defect"), asyncio.CancelledError()],
+    ids=["code_defect", "cancelled"],
+)
+async def test_an_unanswered_exception_at_the_success_row_revokes_then_reraises(
+    monkeypatch: pytest.MonkeyPatch, exc: BaseException
+) -> None:
+    """The second write's classification: only a CipherError or a rotation store error at the
+    ``auth.mfa_verified`` row is answered; anything else revokes the rotated session and
+    propagates."""
+    store, service = await _service()
+    try:
+        token, secret, t1 = await _pre_mfa(service, monkeypatch)
+        rotated = _capture_rotations(monkeypatch, service)
+        record_audit = store.record_audit
+
+        async def refused(action: str, **kwargs: Any) -> Any:
+            if action == "auth.mfa_verified":
+                raise exc
+            return await record_audit(action, **kwargs)
+
+        monkeypatch.setattr(store, "record_audit", refused)
+        with pytest.raises(type(exc)):
+            await service.verify_mfa(token, totp.totp(secret, now=t1))
+        monkeypatch.undo()
+        await _rotated_revoked_unanswered(store, service, token, rotated)
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize(
+    ("refusals", "landed"), [(1, True), (2, False)], ids=["retry_lands", "refused_twice"]
+)
+async def test_a_refused_revoke_of_the_rotated_session_is_tried_again_and_recorded(
+    monkeypatch: pytest.MonkeyPatch, refusals: int, landed: bool
+) -> None:
+    """The first revoke is refused, the retry lands; a revoke refused twice is recorded with
+    ``revokes_landed`` false."""
+    store, service = await _service()
+    try:
+        token, secret, t1 = await _pre_mfa(service, monkeypatch)
+        rotated = _capture_rotations(monkeypatch, service)
+        monkeypatch.setattr(store, "record_login_success", _raising(TransitSealUnavailableError()))
+        revoke = store.revoke_session
+        left = [refusals]
+
+        async def flaky(*args: Any, **kwargs: Any) -> Any:
+            if left[0]:
+                left[0] -= 1
+                raise OSError("synthetic socket loss at the revoke")
+            return await revoke(*args, **kwargs)
+
+        monkeypatch.setattr(store, "revoke_session", flaky)
+        lost = await service.verify_mfa(token, totp.totp(secret, now=t1))
+        assert lost.session_lost and lost.token is None
+        rows = await store.list_audit(action="auth.session_rotation_failed")
+        assert [json.loads(str(r["detail"]))["revokes_landed"] for r in rows] == [landed]
+        session = await store.get_session(hash_token(rotated[0]))
+        assert session is not None and (session.revoked_at is not None) is landed
+    finally:
+        await store.close()
+
+
+# --- CLAUDE.md section 9: the window's revoke logs no message text or traceback at WARNING --------
 
 
 async def test_the_window_revoke_logs_the_class_and_ref_only(
