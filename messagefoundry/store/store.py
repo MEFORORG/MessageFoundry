@@ -9783,7 +9783,7 @@ def _icacls_grant_keeping_explicit_entries(path: Path, sid: str) -> None:
         )
     except subprocess.TimeoutExpired as exc:
         log.warning(
-            "icacls did not finish restricting %s within %g seconds and was stopped; its access "
+            "icacls did not finish restricting %s within %g seconds; its access "
             "list may be unchanged, restricted or partly rewritten, so its state is unknown: %s",
             path,
             _ICACLS_TIMEOUT_S,
@@ -9827,7 +9827,7 @@ def _grant_read(path: Path, principal: str) -> None:
         )
     except subprocess.TimeoutExpired as exc:
         log.warning(
-            "icacls did not finish granting read on %s within %g seconds and was stopped; "
+            "icacls did not finish granting read on %s within %g seconds; "
             "whether the grant was written is unknown: %s",
             path,
             _ICACLS_TIMEOUT_S,
