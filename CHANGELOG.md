@@ -6,12 +6,6 @@ All notable changes to MessageFoundry are documented here. The format follows
 
 ## [Unreleased]
 
-### Fixed
-- With a leader epoch armed, the Postgres on-promotion recovery now carries the claim's
-  fail-closed epoch guard, so a node that stalled between its leader check and the write no longer
-  re-pends a successor's live rows. A recovery statement already running when the successor's
-  acquire commits is not fenced. (`BACKLOG #5759`)
-
 ## [0.5.3] — 2026-11-27 — Early Access
 
 This engine pairs with web console 0.5.3, which is published after it under its own
