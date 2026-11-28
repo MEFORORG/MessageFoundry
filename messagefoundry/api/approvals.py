@@ -486,15 +486,28 @@ def _log_orphaned_write(task: asyncio.Future[Any], approval_id: str) -> None:
     )
 
 
-async def _outlive_caller[T](task: asyncio.Future[T]) -> T:
+async def _outlive_caller[T](task: asyncio.Future[T], label: str) -> T:
     """Await ``task`` so that cancelling the CALLER does not cancel it.
 
     Not ``asyncio.shield``. When a shield's caller is cancelled and the task later raises, the shield
     reports the error itself through the loop's exception handler ("exception in shielded future").
     The gate logs that error too, so one failure was logged twice (BACKLOG #2087). ``asyncio.wait``
-    never cancels what it waits on and reports nothing, so the gate's own log line is the only one."""
+    never cancels what it waits on and reports nothing, so the gate's own log line is the only one.
+
+    A cancellation of the caller reaches it as ``CancelledError``, and so does a cancellation of
+    ``task`` while the caller is cancelling too. ``task`` cancelled while the caller is NOT
+    cancelling raises :class:`OperationInterrupted` with ``label``, chaining the task's
+    ``CancelledError``: a bare one would reach a caller nobody cancelled (BACKLOG #5903). The
+    caller's ``cancelling()`` count tells the two apart, and a missing current task reads as not
+    cancelling, as ``api.app._write_through_cancel`` reads it."""
     await asyncio.wait((task,))
-    return task.result()
+    try:
+        return task.result()
+    except asyncio.CancelledError as exc:
+        caller = asyncio.current_task()
+        if caller is None or caller.cancelling() == 0:
+            raise OperationInterrupted(label) from exc
+        raise
 
 
 @dataclass(frozen=True)
@@ -521,18 +534,51 @@ class _Operation:
 class OperationInterrupted(Exception):
     """An outliving operation was cancelled while its caller was NOT (BACKLOG #5903).
 
-    :meth:`~messagefoundry.api.outlive.OutlivingOperations.run` raises it in place of the
-    operation's ``CancelledError``, which would reach a request as a cancellation nobody asked
-    for, past every exception handler. At least the shutdown drain cancels an operation that way
+    :func:`_outlive_caller` raises it in place of the awaited task's ``CancelledError``, which would
+    reach a request as a cancellation nobody asked for, past every exception handler. Its users
+    include at least :meth:`~messagefoundry.api.outlive.OutlivingOperations.run` and the approval
+    gate's shielded writes and claim. At least the shutdown drain cancels an operation that way
     (:meth:`~messagefoundry.api.outlive.OutlivingOperations.drain`). The operation may have run
     none, some or all of its effects, so the approval gate records a release that raised it as
     ``interrupted``, never ``failed``. Deliberately not an ``HTTPException``: the ``/ui`` routes
     render an ``HTTPException`` 503 as a refusal where nothing ran, which this is not. The app's
-    own handler answers it (``_operation_interrupted`` in ``api/app.py``)."""
+    own handler answers it (``_operation_interrupted`` in ``api/app.py``), with the web console's
+    page for a ``/ui`` path when the console is mounted, and JSON otherwise. A route that catches
+    it first answers it its own way.
+
+    Only :meth:`ApprovalGate.approve` sets the two release marks, on one that leaves a release
+    after its claim landed: ``released`` while the release's executor may not have finished, and
+    ``record_cut`` once the executor had returned or raised and only a record write was cut. Only
+    the release sentence of :attr:`operator_detail` depends on them. The label itself is not
+    limited to a release: every label the gate's shielded writes use carries the approval id."""
 
     def __init__(self, label: str) -> None:
         super().__init__(f"{label} was interrupted before it answered, and its outcome is unknown")
         self.label = label
+        self.released = False
+        self.record_cut = False
+
+    @property
+    def operator_detail(self) -> str:
+        """The text an operator is answered with: the label and fixed text. A label names the
+        operation, and the gate's labels also carry an approval id. Not "retry": the operation may
+        have landed."""
+        detail = f"{self}. Check the audit log and the state it changes before running it again."
+        if self.record_cut:
+            detail += (
+                " It ran as an approval's release, and the release's operation had finished, "
+                "successfully or not, before this record write was cut. Read the audit log for "
+                "what it did before approving it or requesting it again. If the approval still "
+                "reads executing, it is stranded: restart this engine, whose start-up reconcile "
+                "moves it to interrupted with no attestation, then resolve it with what the audit "
+                "log shows. Do not interrupt it by hand while this engine runs."
+            )
+        elif self.released:
+            detail += (
+                " It ran as an approval's release: read that approval's state before approving it "
+                "or requesting the operation again, and resolve it if it reads interrupted."
+            )
+        return detail
 
 
 class ApprovalError(Exception):
@@ -639,16 +685,24 @@ class ApprovalGate:
         on its own. Once the caller is gone nothing would read the write's error, so ``orphaned``
         reads it when the write ends, and logs it once, with the approval id. :meth:`drain` waits
         for a write still running at shutdown. ``on_done`` runs when the write ends, however it
-        ends, even when the caller has gone."""
+        ends, even when the caller has gone. A write cancelled while the caller is not raises
+        :class:`OperationInterrupted`, and ``orphaned`` logs it then (BACKLOG #5903)."""
         task = asyncio.ensure_future(coro)
         self._inflight[task] = approval_id
         task.add_done_callback(self._forget)
         if on_done is not None:
             task.add_done_callback(lambda _t: on_done())
         try:
-            return await _outlive_caller(task)
+            return await _outlive_caller(task, f"a write for approval {approval_id}")
         except asyncio.CancelledError:
             task.add_done_callback(lambda t: orphaned(t, approval_id))
+            raise
+        except OperationInterrupted:
+            # The write was cancelled under a caller that was not (BACKLOG #5903). It has ended, so
+            # ``orphaned`` logs it now, as it would have for a cancelled caller. One the write
+            # raised itself is the caller's to answer, and is not a cancelled write.
+            if task.cancelled():
+                orphaned(task, approval_id)
             raise
 
     def _forget(self, task: asyncio.Future[Any]) -> None:
@@ -1756,7 +1810,7 @@ class ApprovalGate:
         self._releasing[approval_id] += 1
         claimed = handed_off = False
         try:
-            claimed = await _outlive_caller(claim)
+            claimed = await _outlive_caller(claim, f"the claim of approval {approval_id}")
         except RowSealError as exc:
             # The row changed outside the store after it was read, and the store refused the claim
             # (BACKLOG #2592). Nothing ran, and nothing was written. The cause carries the row kind
@@ -1783,6 +1837,25 @@ class ApprovalGate:
                 on_done=lambda: self._release_done(approval_id),
             )
             raise
+        except OperationInterrupted as exc:
+            # The claim itself was cancelled while this approve was not (BACKLOG #5903). Nothing
+            # in the tree is known to do that; this arm keeps such a cancel from reaching the
+            # caller bare. The executor never started. Its COMMIT may still have landed, so the
+            # row can read 'executing', and its audit row may be lost, so it is paged as a store
+            # fault is, under its own cause. Nothing settles the row here: the claim's result is
+            # gone, so whether it landed is unknown.
+            log.error(
+                "approval %s: the claim was cancelled before it answered; the operation did not "
+                "run, and if its COMMIT landed the request reads 'executing'",
+                approval_id,
+            )
+            self._alert_lost_audit(approval_id, attempted.action)
+            raise ApprovalError(
+                503,
+                "the claim of this release was interrupted before it answered. The operation did "
+                "not run. If the request still reads pending, approve it again. If it reads "
+                "executing, it is stranded with nothing run",
+            ) from exc
         except Exception as exc:  # noqa: BLE001 - every store backend raises its own type
             # Mapped here rather than inside the claim's future: a cancelled claim's settle logs
             # its own fault, and the same fault must be logged once (BACKLOG #2087).
@@ -1802,100 +1875,116 @@ class ApprovalGate:
         if not claimed:
             raise ApprovalError(409, "request was already decided")
         handed_off = False
+        # Every OperationInterrupted that leaves the release from here on is marked, so its answer
+        # carries the release sentence (BACKLOG #5903). Its label names the approval id when one of
+        # this gate's shielded writes raised it. One the executor raised carries the label of the
+        # operation it awaited, such as "released config reload", and no approval id. ``released``
+        # while the executor may not have finished,
+        # ``record_cut`` once it has returned or raised and only a record write was cut.
+        executor_finished = False
         try:
-            # Encodable once, here, so the audit row and the caller's answer carry one form, and
-            # an unencodable result cannot turn a release that ran into a 500 (vault BACKLOG #3193).
-            result = _encodable_result(await op.execute(params))
-        except (asyncio.CancelledError, OperationInterrupted):
-            # BACKLOG #1562. The approve was cancelled while the executor ran -- at least a request
-            # timeout (RequestTimeoutMiddleware) does this. The executor may have finished none, some
-            # or all of its effects, so the outcome is UNKNOWN: record 'interrupted', never 'failed'
-            # (which says the operation did not happen) and never 'approved'. Nothing retries it; a
-            # blind re-run of an operation that may already have run is worse than the stuck row.
-            # Shielded, so a cancellation re-delivered here cannot cancel the record of the first one.
-            # OperationInterrupted is the same unknown outcome: the executor's operation was
-            # cancelled under an approve that was not (#5903).
-            handed_off = True
-            await self._shielded(
-                self._record_interrupted_execution(
-                    approval_id,
-                    operation=operation,
-                    approver=approver,
-                    requester=requester,
-                    client=client,
-                ),
-                approval_id,
-                on_done=lambda: self._release_done(approval_id),
-            )
-            raise
-        except Exception as exc:
-            # ASVS 2.3.3 COMPENSATING TRANSITION. The row was claimed BEFORE the executor ran (that
-            # ordering is load-bearing -- it guards the double-approve race -- and must stay). If the
-            # executor raises, the row would otherwise be stranded in 'executing' for an operation
-            # that did not complete, with no outcome recorded. Roll it to 'failed' and audit the
-            # failure against both identities, then re-raise so the caller still sees the error.
-            #
-            # `except Exception` is deliberate and is not a swallow: ANY executor failure has to
-            # compensate, and the original is re-raised below. CancelledError is handled above,
-            # because a cancelled approve has an unknown outcome and must not be recorded as a failure,
-            # and so is OperationInterrupted.
-            # Shielded for the same reason as the interrupted record above.
-            handed_off = True
-            await self._shielded(
-                self._compensate_failed_execution(
-                    approval_id,
-                    operation=operation,
-                    approver=approver,
-                    requester=requester,
-                    error=exc,
-                    client=client,
-                ),
-                approval_id,
-                on_done=lambda: self._release_done(approval_id),
-            )
-            raise
-        else:
-            # The executor returned, so the operation ran. Settled HERE, in `else`, because `else`
-            # runs before `finally`: a cancellation landing in the provenance write below must not
-            # skip it. Shielded (BACKLOG #1562): a cancellation that lands while the outcome is being
-            # written must not leave the row in 'executing' for an operation that completed. The
-            # caller still sees the cancellation; the record completes.
-            handed_off = True
-            await self._shielded(
-                self._record_approved_execution(
-                    approval_id,
-                    operation=operation,
-                    approver=approver,
-                    requester=requester,
-                    result=result,
-                    client=client,
-                ),
-                approval_id,
-                on_done=lambda: self._release_done(approval_id),
-            )
-        finally:
-            # An outcome write untracks the release when it ends; nothing else will.
-            if not handed_off:
-                self._release_done(approval_id)
-            # After the transition, so only a release that really happened is flagged, and in a
-            # `finally`, so the flag lands whether the executor succeeded, failed or was cancelled.
-            # On success it now lands AFTER approval.approved (the settle is in `else`), so a
-            # stalled settle delays the flag; that is the price of the settle not being skipped.
-            # Shielded: a cancellation re-delivered here (a request timeout inside a middleware task
-            # group) would otherwise cancel the audit write too, on exactly the release it describes.
-            if changed:
+            try:
+                # Encodable once, here, so the audit row and the caller's answer carry one form, and
+                # an unencodable result cannot turn a release that ran into a 500 (vault BACKLOG #3193).
+                result = _encodable_result(await op.execute(params))
+            except (asyncio.CancelledError, OperationInterrupted):
+                # BACKLOG #1562. The approve was cancelled while the executor ran -- at least a request
+                # timeout (RequestTimeoutMiddleware) does this. The executor may have finished none, some
+                # or all of its effects, so the outcome is UNKNOWN: record 'interrupted', never 'failed'
+                # (which says the operation did not happen) and never 'approved'. Nothing retries it; a
+                # blind re-run of an operation that may already have run is worse than the stuck row.
+                # Shielded, so a cancellation re-delivered here cannot cancel the record of the first one.
+                # OperationInterrupted is the same unknown outcome: the executor's operation was
+                # cancelled under an approve that was not (#5903).
+                handed_off = True
                 await self._shielded(
-                    self._flag_approver_provenance(
+                    self._record_interrupted_execution(
                         approval_id,
                         operation=operation,
-                        actor=approver,
+                        approver=approver,
                         requester=requester,
-                        changed=changed,
                         client=client,
-                        act="release",
                     ),
                     approval_id,
+                    on_done=lambda: self._release_done(approval_id),
                 )
+                raise
+            except Exception as exc:
+                # ASVS 2.3.3 COMPENSATING TRANSITION. The row was claimed BEFORE the executor ran (that
+                # ordering is load-bearing -- it guards the double-approve race -- and must stay). If the
+                # executor raises, the row would otherwise be stranded in 'executing' for an operation
+                # that did not complete, with no outcome recorded. Roll it to 'failed' and audit the
+                # failure against both identities, then re-raise so the caller still sees the error.
+                #
+                # `except Exception` is deliberate and is not a swallow: ANY executor failure has to
+                # compensate, and the original is re-raised below. CancelledError is handled above,
+                # because a cancelled approve has an unknown outcome and must not be recorded as a failure,
+                # and so is OperationInterrupted.
+                # Shielded for the same reason as the interrupted record above.
+                executor_finished = True
+                handed_off = True
+                await self._shielded(
+                    self._compensate_failed_execution(
+                        approval_id,
+                        operation=operation,
+                        approver=approver,
+                        requester=requester,
+                        error=exc,
+                        client=client,
+                    ),
+                    approval_id,
+                    on_done=lambda: self._release_done(approval_id),
+                )
+                raise
+            else:
+                # The executor returned, so the operation ran. Settled HERE, in `else`, because `else`
+                # runs before `finally`: a cancellation landing in the provenance write below must not
+                # skip it. Shielded (BACKLOG #1562): a cancellation that lands while the outcome is being
+                # written must not leave the row in 'executing' for an operation that completed. The
+                # caller still sees the cancellation; the record completes.
+                executor_finished = True
+                handed_off = True
+                await self._shielded(
+                    self._record_approved_execution(
+                        approval_id,
+                        operation=operation,
+                        approver=approver,
+                        requester=requester,
+                        result=result,
+                        client=client,
+                    ),
+                    approval_id,
+                    on_done=lambda: self._release_done(approval_id),
+                )
+            finally:
+                # An outcome write untracks the release when it ends; nothing else will.
+                if not handed_off:
+                    self._release_done(approval_id)
+                # After the transition, so only a release that really happened is flagged, and in a
+                # `finally`, so the flag lands whether the executor succeeded, failed or was cancelled.
+                # On success it now lands AFTER approval.approved (the settle is in `else`), so a
+                # stalled settle delays the flag; that is the price of the settle not being skipped.
+                # Shielded: a cancellation re-delivered here (a request timeout inside a middleware task
+                # group) would otherwise cancel the audit write too, on exactly the release it describes.
+                if changed:
+                    await self._shielded(
+                        self._flag_approver_provenance(
+                            approval_id,
+                            operation=operation,
+                            actor=approver,
+                            requester=requester,
+                            changed=changed,
+                            client=client,
+                            act="release",
+                        ),
+                        approval_id,
+                    )
+        except OperationInterrupted as exc:
+            if executor_finished:
+                exc.record_cut = True
+            else:
+                exc.released = True
+            raise
         return {
             "operation": operation,
             "requested_by": requester,

@@ -69,6 +69,13 @@ _RETIRED_APP_STATE = (
     "webauthn_rp_from_request",
 )
 
+# The app.state hooks the console has added SINCE the retiring commit, each with the item that added
+# it. Kept apart from the frozen tuple above, so that tuple stays the evidence it was measured as;
+# the calibration below matches discovery against the two together, exactly.
+_APP_STATE_ADDED_SINCE = (
+    "ui_interrupted_render",  # BACKLOG #5903: the OperationInterrupted page for a /ui path
+)
+
 _RETIRED_MODELS = (
     "AlertInstanceInfo", "AlertInstanceList", "AlertsConfig", "AttachmentInfo", "ClusterNodeList",
     "ClusterStatus", "ConfigProvenance", "ConnectionEventInfo", "ConnectionFlagRequest",
@@ -103,8 +110,9 @@ _RETIRED_AUTH_SERVICE = (
 def test_app_state_discovery_reproduces_the_undrifted_curated_list(surface: Any) -> None:
     """The calibration. ``_APP_STATE_ATTRS`` was measured to have ZERO drift in either direction, so
     an exact match is the strongest available evidence that the two-sided rule (console reads
-    intersected with engine writes, plus console writes) measures the real contract."""
-    assert surface.app_state_attrs == _RETIRED_APP_STATE
+    intersected with engine writes, plus console writes) measures the real contract. The hooks
+    added since the retiring commit are matched beside it, never folded into the frozen tuple."""
+    assert surface.app_state_attrs == tuple(sorted(_RETIRED_APP_STATE + _APP_STATE_ADDED_SINCE))
 
 
 def test_nothing_curated_is_lost(surface: Any) -> None:
