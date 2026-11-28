@@ -1350,8 +1350,7 @@ def _why(exc: Exception) -> str:
 
 def _capath_entry_clear(path: str, name: str) -> bool:
     """Whether the ``sslcapath`` entry ``name``, at ``path`` in a folder whose own walk cleared it,
-    is clear. An entry the probe reads as a plain file or folder is: the walk of its full path
-    would pass the folder's own chain, then end at this probe with no cause. Anything else takes
+    is clear. An entry the probe reads as a plain file or folder is. Anything else takes
     that full walk (:func:`_path_verdict`): a link, an entry the probe cannot read, and a name the
     walk ends on (a stream, or a trailing space or dot). So one ``lstat`` judges a plain entry,
     not a walk from the volume root."""
