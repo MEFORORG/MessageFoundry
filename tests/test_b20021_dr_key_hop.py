@@ -15,10 +15,12 @@ Synthetic settings and keys only; no real key service is dialled."""
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import sqlite3
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import Any, cast
 
@@ -124,6 +126,9 @@ async def test_a_backup_pass_resolves_a_slow_key_off_the_loop(
         ({"key_provider": "auto", "encryption_key": "k", "encryption_key_file": "s.key"}, False),
         # The host resolve can convert and delete a custody handoff.
         ({"key_provider": "host"}, False),
+        # `vault` and `env` load no key file, so one set beside them does not keep them on the loop.
+        ({"key_provider": "vault", "encryption_key_file": "s.key"}, True),
+        ({"key_provider": "env", "encryption_key": "k", "encryption_key_file": "s.key"}, True),
     ],
 )
 def test_which_key_resolves_leave_the_loop(
@@ -381,3 +386,35 @@ async def test_a_refusal_after_a_failed_thread_start_carries_no_chain(
     with pytest.raises(StoreCipherConfigError) as caught:
         await dr_backup.run_restore_verify(str(tmp_path / "a.mfbak"), store_settings=settings)
     assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+class _Keys(list[bytes]):
+    """A synthetic keyring a weak reference can watch."""
+
+
+async def test_a_key_that_lands_after_the_timeout_is_not_kept(tmp_path: Path) -> None:
+    """The key a provider answers after the caller gave up is not reachable from the timeout's
+    exception chain, which keeps the waiting frame, once the resolve's thread has ended."""
+    release = threading.Event()
+    made: list[weakref.ref[_Keys]] = []
+    threads: list[threading.Thread] = []
+
+    def resolve() -> _Keys:
+        threads.append(threading.current_thread())
+        release.wait(_BLOCK)
+        keys = _Keys([b"\x01" * 32])
+        made.append(weakref.ref(keys))
+        return keys
+
+    settings = StoreSettings(path=str(tmp_path / "msg.db"), key_provider="vault")
+    try:
+        with pytest.raises(TimeoutError) as caught:
+            await asyncio.wait_for(dr_backup._resolve_off_loop(settings, resolve), _TIMEOUT)
+    finally:
+        release.set()
+    threads[0].join(_BLOCK)
+    assert not threads[0].is_alive()
+    gc.collect()
+    # The chain still holds the frame that waited; the key must not ride on it.
+    assert caught.value.__cause__ is not None
+    assert made and made[0]() is None

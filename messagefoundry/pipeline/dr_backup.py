@@ -4676,26 +4676,36 @@ async def _resolve_off_loop[T](store_settings: object, resolve: Callable[[], T])
 
     A slow key provider, a Vault that does not answer, then blocks only that thread, so the engine
     keeps serving and a caller's timeout, the DR takeover's among them, can fire. The timeout ends
-    the wait, never the thread: one left behind runs until the provider returns, and its result,
-    the key included, is dropped then. It is a daemon thread outside the shared executor, so it
-    holds no pool worker and does not hold up process exit; what such a thread can do part way is
-    why the two provider lists above are short. A thread that will not start resolves on the loop,
-    as before. Errors reach the caller as the resolve raised them, so its key-error handling is
-    unchanged."""
+    the wait, never the thread: one left behind runs until the provider returns. Its result, the
+    key included, never reaches anything the caller's exception or this frame holds: the thread
+    hands it over only while the caller still waits, under a lock the caller's give-up takes too,
+    and drops it otherwise, so once that thread ends the result is unreachable from here. The
+    futures that signal the hand-off carry no result. It is a daemon thread outside the shared
+    executor, so it holds no pool worker and does not hold up process exit; what such a thread
+    can do part way is why the two provider lists above are short. A thread that will not start
+    resolves on the loop, as before. Errors reach the caller as the resolve raised them, so its
+    key-error handling is unchanged; the key seam's errors carry no key (BACKLOG #3471, #4882)."""
     if not _key_resolves_off_loop(store_settings):
         return resolve()
-    done: concurrent.futures.Future[T] = concurrent.futures.Future()
+    signal: concurrent.futures.Future[None] = concurrent.futures.Future()
+    lock = threading.Lock()
+    handed: list[T] = []  # the result, while the caller still waits for it
+    abandoned = threading.Event()
     context = contextvars.copy_context()
 
     def work() -> None:
-        if not done.set_running_or_notify_cancel():
+        if not signal.set_running_or_notify_cancel():
             return
         try:
             result = context.run(resolve)
         except BaseException as exc:  # noqa: BLE001 -- handed to the waiting caller, unchanged
-            done.set_exception(exc)
-        else:
-            done.set_result(result)
+            signal.set_exception(exc)
+            return
+        with lock:
+            if not abandoned.is_set():
+                handed.append(result)
+        del result  # a caller that gave up gets nothing, and this frame keeps nothing
+        signal.set_result(None)
 
     try:
         threading.Thread(target=work, name="mefor-dr-key-resolve", daemon=True).start()
@@ -4704,7 +4714,15 @@ async def _resolve_off_loop[T](store_settings: object, resolve: Callable[[], T])
     else:
         started = True
     if started:
-        return await asyncio.wrap_future(done)
+        try:
+            await asyncio.wrap_future(signal)
+        except BaseException:
+            with lock:
+                abandoned.set()
+                handed.clear()  # one that landed as the wait ended
+            raise
+        with lock:
+            return handed.pop()
     # Outside the handler, so a key refusal carries no context of the failed start (BACKLOG #3471).
     log.warning(
         "DR key resolve: no thread could be started, so the store key resolves on the event "
