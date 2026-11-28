@@ -172,6 +172,13 @@ class SegmentGroup:
             path, value, occurrence=self._write_occurrence(path, occurrence), repetition=repetition
         )
 
+    def add_repetition(self, path: str, value: str, *, occurrence: int = 1) -> None:
+        """:meth:`Message.add_repetition` within this group, with ``occurrence`` scoped to the
+        group as :meth:`set` scopes it, and the same ``KeyError`` first. Use it, not
+        ``Message.add_repetition(..., occurrence=group.ordinal)``, for the reason :meth:`set`
+        gives (BACKLOG #5917)."""
+        self._m.add_repetition(path, value, occurrence=self._write_occurrence(path, occurrence))
+
     def append_segment(self, line: str) -> None:
         """Add a raw segment ``line`` (``"OBX|3|NM|K^Potassium||4.1"``) at the **end of this group**.
 

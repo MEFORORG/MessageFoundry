@@ -306,6 +306,42 @@ def test_message_set_at_a_group_ordinal_hits_another_order() -> None:
     assert m.groups()[2].field("OBR-4.1") == "CBC2"
 
 
+def test_group_add_repetition_after_a_bare_boundary_writes_its_own_order() -> None:
+    m = Message.parse(BARE_OBR_FIRST)
+    _bare, cbc, lipid = m.groups()
+    cbc.add_repetition("OBR-4", "HEME^Hematology")
+    lipid.add_repetition("OBX-6", "mmol/L")
+    out = Message.parse(m.encode()).groups()
+    assert out[1].field("OBR-4") == "CBC^Complete Blood Count~HEME^Hematology"
+    assert out[2].field("OBR-4") == "LIPID^Lipid Panel"
+    assert out[2].field("OBX-6") == "mg/dL~mmol/L"
+    assert out[1].field("OBX-6") == "10*9/L"
+
+
+def test_message_add_repetition_at_a_group_ordinal_hits_another_order() -> None:
+    # The hazard group.add_repetition exists for, as for group.set above.
+    m = Message.parse(BARE_OBR_FIRST)
+    cbc = m.groups()[1]
+    m.add_repetition("OBR-4", "HEME", occurrence=cbc.ordinal)
+    assert cbc.field("OBR-4") == "CBC^Complete Blood Count"
+    assert m.groups()[2].field("OBR-4") == "LIPID^Lipid Panel~HEME"
+
+
+def test_group_add_repetition_refuses_what_the_group_does_not_hold() -> None:
+    m = Message.parse(BARE_OBR_FIRST)
+    bare, cbc, _lipid = m.groups()
+    before = m.encode()
+    with pytest.raises(KeyError, match="group 1 holds no OBR occurrence 1"):
+        bare.add_repetition("OBR-4", "X")
+    with pytest.raises(KeyError, match="group 2 holds no OBX occurrence 2"):
+        cbc.add_repetition("OBX-6", "X", occurrence=2)
+    with pytest.raises(ValueError, match="1-based"):
+        cbc.add_repetition("OBX-6", "X", occurrence=0)
+    with pytest.raises(ValueError, match="whole-field path"):
+        cbc.add_repetition("OBX-6.1", "X")
+    assert m.encode() == before
+
+
 def test_group_set_refuses_what_the_group_does_not_hold() -> None:
     m = Message.parse(BARE_OBR_FIRST)
     bare, cbc, _lipid = m.groups()
