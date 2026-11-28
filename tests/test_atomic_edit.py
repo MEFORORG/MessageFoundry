@@ -311,19 +311,28 @@ def test_a_config_file_on_a_path_windows_cannot_reach_is_refused_not_read_as_mis
     path.write_text(CONNECTIONS_TOML, encoding="utf-8")
     before = path.read_bytes()
     unreachable = FileNotFoundError(errno.ENOENT, "The network path was not found")
-    unreachable.winerror = 53  # type: ignore[attr-defined]
+    unreachable.winerror = 53  # type: ignore[attr-defined,misc,unused-ignore]
     _fail_one_lstat(monkeypatch, path, unreachable)
 
     with pytest.raises(WiringError, match="could not be read"):
         atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=WiringError)
-    # With no refusal type the error is the one the stat raised, its winerror kept, so a caller
-    # cannot read it as a missing file.
+    # With no refusal type the error is the one the stat raised, its winerror kept. It is still a
+    # FileNotFoundError, so a caller must read the winerror (path_reach.is_absent) to tell it apart.
     with pytest.raises(FileNotFoundError) as raw:
         atomic_edit.replace_validated(path, b"x = 1\n", _noop)
     assert raw.value is unreachable
 
     monkeypatch.undo()
     assert path.read_bytes() == before
+    assert _leftovers(tmp_path) == []
+
+
+def test_a_path_holding_a_nul_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(WiringError, match="holds a NUL"):
+        atomic_edit.replace_validated(
+            tmp_path / "conn\x00.toml", b"x = 1\n", _noop, refused_error=WiringError
+        )
+    assert _leftovers(tmp_path) == []
 
 
 def test_a_name_no_file_can_have_reads_as_no_file_to_lose(tmp_path: Path) -> None:

@@ -403,8 +403,9 @@ def replace_validated(
     ``path`` and re-restricted to its owner, which stays the live file's owner (vault BACKLOG #5619,
     as the module docstring says). A ``path`` that is itself a link is refused before anything is
     written, as ``refused_error(message)``, or with no ``refused_error`` as an ``OSError``
-    (``ELOOP``). So is a ``path`` whose status cannot be read for any reason but there being no
-    file to lose (:func:`_status_or_refuse`). The private directory is removed either way, and a
+    (``ELOOP``). A ``path`` whose status cannot be read for any reason but there being no file to
+    lose is refused too, as ``refused_error(message)``, or with no ``refused_error`` as the error
+    the status read raised (:func:`_status_or_refuse`). The private directory is removed either way, and a
     stale one a killed editor of ``path`` left behind is removed first.
 
     On Windows the replace rides out a momentary hold on either file, such as a virus scanner reading
@@ -526,7 +527,9 @@ def _status_or_refuse(
     """The ``lstat`` of ``path``, or ``None`` when no file is there to lose, by the rule
     :func:`is_file` uses (:func:`_nothing_there`), so the edit creates it.
 
-    The link check and, on POSIX, the owner read both judge this one read (vault BACKLOG #5619).
+    An embedded NUL, which ``is_file`` reads as no file, is refused here instead, since no file can
+    be written by that name. The link check and, on POSIX, the owner read both judge this one read
+    (vault BACKLOG #5619).
     On Windows the owner is read again from the file's security descriptor, and an owner that
     cannot be read there still leads to the owner-only rewrite (:func:`_foreign_windows_owner`).
     Any other failure is refused, as ``refused_error(message)`` (:func:`_refusal`, which logs the
@@ -535,13 +538,19 @@ def _status_or_refuse(
     (``_UNREACHABLE_WINERRORS``), which names a file nobody examined, not a missing one."""
     try:
         return os.lstat(path)
+    except ValueError as exc:  # an embedded NUL: no file can have the name, and none is written
+        message = f"{path.name} was not changed: its path holds a NUL, which no file name can"
+        if refused_error is None:
+            raise
+        raise refused_error(message) from exc
     except OSError as exc:
         if _nothing_there(path, exc):
             return None
         if refused_error is None:
             raise
-        step = READ_STEP if exc.errno in _REFUSED else _STAT_STEP
-        raise refused_error(_refusal(path, exc, step)) from exc
+        raise refused_error(
+            f"{path.name} was not changed. {_refusal(path, exc, _STAT_STEP)}"
+        ) from exc
 
 
 def _refuse_a_link(
