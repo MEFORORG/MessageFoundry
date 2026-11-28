@@ -739,10 +739,15 @@ def test_sender_text_shaped_like_an_id_is_not_kept(
     name: str, template: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     raw = _270_with(template.format(name))
-    # Control: with the name in the map set it is kept, so pyx12 really put it where the id goes.
+    # Control: with both checks off it is kept, so pyx12 really put it where the id goes.
     with monkeypatch.context() as patched:
         patched.setattr(_X12_VALIDATE, "load_x12_map_segment_ids", lambda: frozenset({name}))
+        patched.setattr(_X12_VALIDATE, "_found_no_node", lambda seg: False)
         assert name in {e.segment_id for e in validate(raw).errors}
+    # The shape and map layer on its own still drops it.
+    with monkeypatch.context() as patched:
+        patched.setattr(_X12_VALIDATE, "_found_no_node", lambda seg: False)
+        assert name not in {e.segment_id for e in validate(raw).errors}
 
     errors = validate(raw).errors
     assert name not in {e.segment_id for e in errors}
@@ -750,10 +755,47 @@ def test_sender_text_shaped_like_an_id_is_not_kept(
     assert any(e.message.startswith("segment ?: error ") for e in errors)
 
 
-def test_a_sender_value_equal_to_a_real_id_is_still_kept() -> None:
-    # The known limit: the set is the union of every indexed map, so LIN is kept here although the
-    # 270's own map does not define it.
-    assert "LIN" in {e.segment_id for e in validate(_270_with("LIN*A~")).errors}
+@pytest.mark.parametrize("template", ["{}*A~", "NM1*IL*1*O~{}*A*B~"])
+@pytest.mark.parametrize("seg_id", ["LIN", "PAT", "LE", "DTP", "REF"])
+def test_a_sender_value_equal_to_a_real_id_is_not_kept(
+    seg_id: str, template: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # BACKLOG #5370 (#8365 item 1): the map set is the union of every indexed map, so a sender value
+    # equal to any id in it was kept. pyx12 found no node for these segments, so none is kept now.
+    raw = _270_with(template.format(seg_id))
+    assert seg_id in load_x12_map_segment_ids()  # control: the map check alone would keep it
+    with monkeypatch.context() as patched:
+        patched.setattr(_X12_VALIDATE, "_found_no_node", lambda seg: False)
+        assert seg_id in {e.segment_id for e in validate(raw).errors}
+
+    result = validate(raw)
+    assert result.valid is False
+    assert seg_id not in {e.segment_id for e in result.errors}
+    unmatched = [e for e in result.errors if e.segment_id is None and e.line is not None]
+    assert unmatched and all(e.message.startswith("segment ?: error ") for e in unmatched)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("DMG*", " DMG*"),  # SEG_1_leading_space, on the DMG the walk still matched
+        ("DMG*", "nm1*A~DMG*"),  # SEG_1_invalid_seg_id, which pyx12 files on the next segment
+    ],
+    ids=["leading-space", "after-an-invalid-id"],
+)
+def test_a_segment_the_walk_matched_keeps_its_id(before: str, after: str) -> None:
+    # Positive control for the not-found drop: pyx12's other code 1 names sit on matched segments.
+    result = validate(_conformant_270(dob="19431399").replace(before, after, 1))
+    element = [e for e in result.errors if e.element_position is not None]
+    assert [(e.segment_id, e.element_position, e.message) for e in element] == [
+        ("DMG", 2, "element DMG02: error 8")
+    ]
+
+
+def test_the_not_found_name_is_pyx12s() -> None:
+    import pyx12.error_codes
+
+    assert pyx12.error_codes.SEG_1_SEGMENT_NOT_FOUND == _X12_VALIDATE._SEGMENT_NOT_FOUND
 
 
 def test_no_id_is_kept_when_the_map_set_is_empty(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1202,12 +1244,13 @@ def test_a_finished_pass_survives_a_failed_map_read(
     monkeypatch.setattr(deps, "time", SimpleNamespace(monotonic=lambda: start))
 
     with caplog.at_level(logging.WARNING, logger=deps.__name__):
-        result = validate(_270_with("LIN*A~"))
+        # A matched segment's element error, since an unmatched one is dropped before any map read.
+        result = validate(_conformant_270(dob="19431399"))
 
     # The pass's verdict and ack are kept; the id it could not check fails closed to `?`.
     assert result.valid is False and result.ack is not None
-    assert "LIN" not in {e.segment_id for e in result.errors}
-    assert "segment ?: error 1" in [e.message for e in result.errors]
+    assert "DMG" not in {e.segment_id for e in result.errors}
+    assert "element ?02: error 8" in [e.message for e in result.errors]
     assert type(fault()).__name__ in caplog.text and "no segment id" in caplog.text
     assert _PLANT not in caplog.text
     # The retry pause still ran: inside it, a later use reads nothing.
