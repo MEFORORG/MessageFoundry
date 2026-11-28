@@ -207,9 +207,9 @@ def test_a_line_with_no_password_prints_whole(line: str, call: Callable[[str], s
 
 
 #: KNOWN RESIDUALS of the JDBC member-tail reading, pinned as printed: a tail that ends at a
-#: quote, a separator or a "/" rather than at a ";", whitespace or the end, and one that
-#: whitespace and then a separator follow. A red means the reading changed, and the comment on
-#: ``secretscrub._DSN_MEMBER_TAIL`` must change with it.
+#: quote, a separator or a "/" rather than at a ";", whitespace, a backslash or the end, and one
+#: that whitespace and then a separator follow. A red means the reading changed, and the comment
+#: on ``secretscrub._DSN_MEMBER_TAIL`` must change with it.
 _MEMBER_TAIL_RESIDUALS = (
     ("url='jdbc:sqlserver://db.invalid:1433;sslpassword=P@ss_Sec9' refused", "ss_Sec9"),
     ("jdbc:sqlserver://db.invalid:1433;sslpassword=P@ss_Sec9|x", "ss_Sec9"),
@@ -224,6 +224,15 @@ def test_known_residual_a_member_tail_that_ends_at_a_quote_or_separator_prints(
     line: str, printed: str, call: Callable[[str], str]
 ) -> None:
     assert printed in call(line)
+
+
+@pytest.mark.parametrize("call", _ENTRY_POINTS, ids=_IDS)
+def test_known_residual_the_text_after_a_backslash_that_ends_a_member_tail_prints(
+    call: Callable[[str], str],
+) -> None:
+    """Pinned as printed: a backslash ends the tail, which is masked up to it, and the text after
+    it prints, as on ``origin/main``."""
+    assert "@xx\\Sec9;" in call("jdbc:sqlserver://db.invalid:1433;sslpassword=P@ss\\Sec9;")
 
 
 def test_known_residual_a_key_material_member_tail_prints_on_the_bundle_reading() -> None:

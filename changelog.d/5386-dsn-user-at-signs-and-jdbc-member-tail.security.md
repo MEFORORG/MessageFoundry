@@ -7,8 +7,4 @@
 
   What still prints includes at least the residuals stated in the comments on `_WIDE_DSN_PASSWORD`
   and `_DSN_MEMBER_TAIL` in `messagefoundry/secretscrub.py`; that list is not complete.
-  Text that `messagefoundry.verify_leaf.safe_detail_text` scrubs, including at least the text
-  `safe_exc_detail` and `safe_exc_text` pass it, does not take this change: each value above
-  still prints there, as it did before. The docstring of
-  `scrub_credentials_without_tails` in `messagefoundry/secretscrub.py` says why.
   (`BACKLOG #5386`)

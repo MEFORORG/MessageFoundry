@@ -1804,7 +1804,7 @@ _DSN_USER_FIRST_SEGMENT = (
 _DSN_RUN_STOPS = r"\s/;?#&,()|^~{}<>\[\]%\x27\x22"
 #: The run, less the "@" it ends at: the pattern takes that "@" once, last, after the tail
 #: (:data:`_DSN_TAIL`).
-#: One character of the run, which :data:`_DSN_MEMBER_TAIL`'s tail takes too.
+#: One character of the run, which :data:`_DSN_MEMBER_TAIL`'s tail takes too, less a backslash.
 _DSN_RUN_CHAR = _DSN_RUN_STOP + r"[^" + _DSN_RUN_STOPS + r"]"
 _DSN_RUN = r"(?:" + _DSN_RUN_CHAR + r")*"
 #: The run after the two readings batch 20010 added, which stops at a qualified key too: those
@@ -2373,18 +2373,26 @@ def _mask_member(m: re.Match[str]) -> str:
 # and ``ss_Sec9`` prints, since no later pass finds a key to hide it under. This pass runs just
 # before the narrow one, on both callers, and reads only that shape: a password span holding a
 # ``;`` member whose key the member pass reads (:data:`_MEMBER_KEY_RUN`, so ``;passive=`` is no
-# key), followed after its first "@" by a run that ends at a ";", whitespace or the end of the
-# text. It rewrites the password as the narrow pass does and writes the run back MASKED, word by
-# word, by :func:`_mask_member_value`, as the member pass masks a value, for that pass's reason:
-# the same text is redacted again, and the PHI pass reads what is left. Deleted, the run took the
-# first word of a name, ``P@Jane Doe;``, and the bundle printed ``Doe`` where ``origin/main`` hid
-# both (code review). It never writes the key back (:func:`_dsn_password_repl` says why that was
-# declined). The run takes only characters the widened run takes (:data:`_DSN_RUN_CHAR`): it stops
-# before a credential or query key, qualified or not, and before a ``MEFOR_`` name, and holds no "/"
-# a DSN needs, no quote and no separator. It may still hold a word another pass reads, such as a
-# PHI label (``name=``, ``MRN:``); what keeps that word is :func:`_mask_member_value`'s kept-word
-# rule, as in a member value, not the run's class. Where the run would end at anything but a ";",
-# whitespace or the end, or where whitespace or a C0 control and then a ":", "=" or "#" follow it,
+# key), followed after its first "@" by a run that ends at a ";", whitespace, a backslash or the
+# end of the text. It rewrites the password as the narrow pass does and writes the run back
+# MASKED, word by word, by :func:`_mask_member_value`, as the member pass masks a value, for that
+# pass's reason: the same text is redacted again, and the PHI pass reads what is left. Deleted,
+# the run took the first word of a name, ``P@Jane Doe;``, and the bundle printed ``Doe`` where
+# ``origin/main`` hid both (code review). It never writes the key back (:func:`_dsn_password_repl`
+# says why that was declined). The run takes only characters the widened run takes
+# (:data:`_DSN_RUN_CHAR`) less a backslash: it stops before a credential or query key, qualified
+# or not, and before a ``MEFOR_`` name, and holds no "/" a DSN needs, no quote, no backslash and
+# no separator. A backslash is kept out of it so this pass never masks a JSON escape into an
+# invalid one: run through it, ``\t`` became ``\x`` and ``\u000b`` became ``\x000x``, and a JSON
+# line that parses on ``origin/main`` no longer did (the Lander's hold on engine PR 3397 at
+# ``cdf126d7e4e``). The member pass (:data:`_CONNECTION_STRING_MEMBER`) still can, on
+# ``origin/main`` too. Its cost is that the text after the backslash prints, as on
+# ``origin/main``: in ``P@ss\Sec9;`` the run masks ``ss`` and ``\Sec9`` prints. It may still hold
+# a word another pass reads, such as a PHI label (``name=``, ``MRN:``); what keeps that word is
+# :func:`_mask_member_value`'s kept-word rule, as in a member value, not the run's class. Where
+# the run would end at anything but a ";", whitespace, a backslash or the end, or where whitespace
+# or a C0 control and then a ":", "=" or "#" follow it, each raw or as a JSON escape behind one
+# or more backslashes (``\t``, ``\u000b``, ``\u003A``, ``\u003D``, ``\u0023``),
 # nothing matches, and the narrow pass reads the line as before. The second limit is the Lander's
 # second hold on engine PR 3397: in ``P@accessToken\x0b=Kv9Sec`` the run ended at the vertical
 # tab, the mask took ``accessToken``, whose separator only spaces and tabs may precede there, as a
@@ -2407,9 +2415,10 @@ def _mask_member(m: re.Match[str]) -> str:
 # quote, a "/" or a separator prints, as it did before, and so does a tail after a key-material
 # member, such as ``;encryptionKey=P@ss_Sec9;``, on ``support.redact.redact_log_line``, whose key
 # no word here names; the text after whitespace in the run prints, as in ``P@ss Kv9 Zq7;``, where
-# ``Kv9 Zq7`` prints; and a kept word inside the run prints, as in ``P@Passw0rd:abc;`` and
-# ``P@Secretive=Kv9;``, where ``Passw0rd`` and ``Secretive`` print; and, inside a camelCase value
-# the reading before hid whole, the ":" and "@" signs that the DSN readings ``origin/main`` had
+# ``Kv9 Zq7`` prints, and so does the text after a backslash, as the cost above says; and a kept
+# word inside the run prints, as in ``P@Passw0rd:abc;`` and ``P@Secretive=Kv9;``, where
+# ``Passw0rd`` and ``Secretive`` print; and, inside a camelCase value the reading before hid
+# whole, the ":" and "@" signs that the DSN readings ``origin/main`` had
 # write back still print between the placeholders, as on ``origin/main``, at least through
 # :func:`scrub_credentials`, the write-time chain and one log handler:
 # ``x accessToken=(Bearer Tk9~redis://ops@srv:Kv9@db`` prints
@@ -2421,9 +2430,10 @@ def _mask_member(m: re.Match[str]) -> str:
 _DSN_MEMBER_TAIL = re.compile(
     r"(?i)(?<![a-z0-9+.\-])([a-z0-9+.\-]++://[^\s:/@]++):(?=[^\s/@]*?;"
     + _MEMBER_KEY_RUN
-    + r"=)[^\s/@]++@(?P<dsn_member_tail>(?:"
+    + r"=)[^\s/@]++@(?P<dsn_member_tail>(?:(?!\\)"
     + _DSN_RUN_CHAR
-    + r")++)(?=[;\s]|\Z)(?![\s\x00-\x1f]*+[:=#])"
+    + r")++)(?=[;\s\\]|\Z)"
+    + r"(?!(?:[\s\x00-\x1f]|\\++(?:[bfnrt]|u00[01][0-9a-f]))*+(?:[:=#]|\\++u00(?:3[ad]|23)))"
 )
 
 
@@ -3101,7 +3111,7 @@ def dsn_readings_as_before_batch_20010() -> Iterator[None]:
     ship the line from before the field scrub, where those readings disagree. Those readings each
     take the batch's readings differently, so with them the tee withheld or shipped where
     ``origin/main`` did not, and a value ``origin/main`` hid printed (the Lander's second hold on
-    engine PR 3397, and code review). The handlers still read the line the tee ships with them."""
+    engine PR 3397, and code review)."""
     token = _BATCH_20010_DSN_READINGS.set(False)
     try:
         yield
