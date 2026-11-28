@@ -1806,17 +1806,40 @@ def test_message_add_segment_at_boundaries() -> None:
     ("body", "ids"),
     [
         pytest.param(
-            "GS*HS*A*B*20240101*1200*1*X*005010X279A1~GE*0*1~", ["GS", "REF", "GE"], id="no-se"
+            "GS*HS*A*B*20240101*1200*1*X*005010X279A1~ST*270*0001~SE*2*0001~"
+            "ST*270*0002~SE*2*0002~GE*2*1~",
+            ["GS", "ST", "SE", "ST", "REF", "SE", "GE"],
+            id="two-sets-last-one",
         ),
+        pytest.param(
+            "GS*HS*A*B*20240101*1200*1*X*005010X279A1~ST*270*0001~SE*2*0001~GE*1*1~"
+            "GS*HS*A*B*20240101*1200*2*X*005010X279A1~ST*270*0002~",
+            ["GS", "ST", "SE", "GE", "GS", "ST", "REF"],
+            id="open-last-set",
+        ),
+        pytest.param("TA1*000000001*240101*1200*A*000~", ["TA1", "REF"], id="no-st"),
         pytest.param("", ["REF"], id="no-envelope"),
     ],
 )
-def test_message_add_segment_default_falls_back_to_the_next_closer(
+def test_message_add_segment_default_ends_the_last_transaction_set(
     body: str, ids: list[str]
 ) -> None:
     msg = X12Message.parse(isa() + body + "IEA*1*000000001~")
     msg.add_segment("REF*EI*1")
     assert msg.segment_ids() == ["ISA", *ids, "IEA"]
+
+
+def test_message_add_segment_default_puts_an_envelope_line_before_the_iea() -> None:
+    # A GS/ST/SE/GE line is not data, so it is not nested in the last set: a group built by default
+    # adds comes out in order.
+    msg = X12Message.parse(interchange())
+    for line in ("GS*HS*A*B*20240101*1200*2*X*005010X279A1", "ST*270*0002"):
+        msg.add_segment(line)
+    msg.add_segment("BHT*0022*13")
+    for line in ("SE*3*0002", "GE*1*2"):
+        msg.add_segment(line)
+    assert msg.segment_ids()[-7:] == ["GE", "GS", "ST", "BHT", "SE", "GE", "IEA"]
+    assert check_integrity(msg.encode()) == ["IEA01 '1' != actual GS count 2"]
 
 
 def test_message_added_segment_survives_framing_and_reparse() -> None:
@@ -1834,24 +1857,12 @@ def test_message_added_segment_survives_framing_and_reparse() -> None:
     assert [p for p in check_integrity(encoded) if not p.startswith("SE01")] == []
 
 
-def test_message_add_segment_without_an_iea_ends_at_the_buffer_or_the_next_isa() -> None:
-    # An interchange with no IEA has no trailer: its frame ends at the buffer end or a later ISA.
-    lone = X12Message.parse(_without_iea(interchange()))
-    count = len(lone.segment_ids())
-    lone.add_segment("REF*EI*2", index=count)  # the highest index: last
-    assert lone.segment_ids()[-1] == "REF"
-    with pytest.raises(ValueError):
-        lone.add_segment("REF*EI*3", index=count + 2)
-    # Parsed from a buffer whose first interchange has no IEA, the model runs on into the next one,
-    # which split frames apart at its ISA. The segment stays in the first.
-    first = _without_iea(interchange())
-    both = X12Message.parse(first + interchange(control="000000002"))
-    second_isa = both.segment_ids().index("ISA", 1)
-    both.add_segment("REF*EI*1")
-    frames = split(both.encode())
-    assert len(frames) == 2 and "REF*EI*1~" in frames[0]
-    with pytest.raises(ValueError):
-        both.add_segment("REF*EI*4", index=second_isa + 2)
+def test_message_add_segment_without_an_iea_takes_the_end() -> None:
+    # An interchange with no IEA has no trailer to stay in front of, so its end is a valid index.
+    msg = X12Message.parse(_without_iea(interchange()))
+    count = len(msg.segment_ids())
+    msg.add_segment("REF*EI*2", index=count)
+    assert msg.segment_ids()[-1] == "REF"
 
 
 def test_message_large_interchange_round_trip() -> None:

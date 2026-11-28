@@ -41,6 +41,8 @@ __all__ = ["X12Message"]
 _X12_PATH = re.compile(r"^(?P<seg>[A-Z][A-Z0-9]{1,2})-(?P<elem>\d+)(?:\.(?P<comp>\d+))?$")
 # Segment ids whose addition/removal would corrupt the interchange envelope.
 _ENVELOPE_SEGMENTS = {"ISA", "IEA"}
+#: The group and set envelope segments, which add_segment does not place inside a set by default.
+_GROUP_AND_SET_SEGMENTS = {"GS", "GE", "ST", "SE"}
 
 # The ISA is fixed-width: X12Peek, the frame reader and every partner read it at fixed BYTE offsets,
 # so a write there has to keep each element at its width, in ASCII (vault BACKLOG #2785). ISA-11 (the
@@ -224,19 +226,19 @@ class X12Message:
         interchange's own element separator). It must be a single segment (no terminator/CR/LF) with a
         valid 2–3 char id, and may not be an envelope segment (``ISA``/``IEA``).
 
-        By default it goes inside the interchange's last transaction set, just before its ``SE``;
-        with no ``SE``, just before the last ``GE``; with neither, just before the ``IEA``, or last
-        where there is no ``IEA``. Pass a 1-based ``index`` to insert it after that many segments
-        (``1`` = just after the ISA). The interchange ends at its ``IEA``, or at a later ``ISA``
-        where it has none (a model parsed from a buffer whose first interchange has no ``IEA``). An
-        ``index`` past that end is refused (BACKLOG #5809): the transport's frame reader would
-        discard a segment there as noise, :func:`~messagefoundry.parsing.x12.interchange.split`
-        would return it as an element of its own, and a parse of the interchange would leave it
-        out. Within the interchange, ``index`` is not checked against the envelopes, so a
-        position outside every ``ST``/``SE`` is accepted. No count is updated: ``SE-01`` (and,
-        for an envelope segment added by index, ``GE-01``/``IEA-01``) still hold their old values,
-        so set them, or the interchange fails its trailer check. Raises ``ValueError`` on a
-        malformed line/index."""
+        By default a data segment goes at the end of the last transaction set: just before the
+        first ``SE`` or ``GE`` after the last ``ST``, or, while that set is still open, just before
+        the ``IEA``. With no ``ST`` (a ``TA1`` interchange, say), and for a ``GS``, ``GE``, ``ST``
+        or ``SE`` line, it goes just before the ``IEA``, or last where there is no ``IEA``. Pass a
+        1-based ``index`` to insert it after that many segments (``1`` = just after the ISA). An
+        ``index`` that would place it after the ``IEA`` is refused (BACKLOG #5809): the
+        transport's frame reader would discard a segment there as noise,
+        :func:`~messagefoundry.parsing.x12.interchange.split` would return it as an element of its
+        own, and a parse of the interchange would leave it out. Before the ``IEA``, ``index`` is
+        not checked against the envelopes, so a position outside every ``ST``/``SE`` is accepted.
+        No count is updated: ``SE-01``, ``GE-01`` and ``IEA-01`` keep their values, so set them,
+        or the interchange fails its trailer check. Raises ``ValueError`` on a malformed
+        line/index."""
         for ch in self._delims.segment + "\r\n":
             if ch in line:
                 raise ValueError("add_segment takes one segment line (no terminator/CR/LF)")
@@ -247,23 +249,17 @@ class X12Message:
         if seg_id in _ENVELOPE_SEGMENTS:
             raise ValueError(f"refusing to add an envelope segment {seg_id!r}")
         segments = self._segments
-        # The interchange ends at its first IEA, or at a later ISA where it has none: a segment past
-        # that is outside its frame.
-        last = next(
-            (i for i, seg in enumerate(segments) if seg[0] == "IEA" or (i and seg[0] == "ISA")),
-            len(segments),
-        )
+        # The first IEA closes the interchange: a segment after it is outside the frame.
+        last = next((i for i, seg in enumerate(segments) if seg[0] == "IEA"), len(segments))
         if index is None:
-            # Inside the last transaction set where there is one, as an X12 data segment must be.
-            index = next(
-                (
-                    i
-                    for closer in ("SE", "GE")
-                    for i in range(last - 1, 0, -1)
-                    if segments[i][0] == closer
-                ),
-                last,
-            )
+            index = last
+            if seg_id not in _GROUP_AND_SET_SEGMENTS:
+                # A data segment belongs inside a transaction set: the end of the last one.
+                st = next((i for i in range(last - 1, 0, -1) if segments[i][0] == "ST"), None)
+                if st is not None:
+                    index = next(
+                        (i for i in range(st + 1, last) if segments[i][0] in ("SE", "GE")), last
+                    )
         elif index < 1 or index > last:
             raise ValueError(f"index {index} out of range (1..{last})")
         self._segments.insert(index, fields)
