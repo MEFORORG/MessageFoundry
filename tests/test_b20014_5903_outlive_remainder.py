@@ -227,13 +227,17 @@ async def test_a_record_write_cut_off_after_the_executor_finished_says_the_relea
         "cut" in detail
     )
     assert (
-        "If the approval still reads executing, it is stranded: restart this engine. On a single "
-        "node, or a cluster node whose node_id is pinned, its start-up reconcile moves it to "
-        "interrupted with no attestation." in detail
+        "If the approval still reads executing, it is stranded: GET /approvals/executing on the "
+        "engine API lists it with its claim owner and says whether it can be interrupted." in detail
     )
-    assert "Do not interrupt it by hand while the engine that claimed it runs." in detail
-    # Not the interrupt route: for this engine's own claim it needs an owner-stopped attestation.
+    assert (
+        "A restart of the engine that claimed it moves it to interrupted, with no attestation, "
+        "when that engine comes back under the same claim owner" in detail
+    )
+    # Not the interrupt route while this engine's own claim stands: an interrupt waits on the
+    # listing, and never while the claim owner still runs.
     assert "/approvals/{id}/interrupt" not in detail
+    assert "Do not interrupt it while its claim owner still runs." in detail
     assert "resolve it if it reads interrupted" not in detail
 
 
@@ -366,6 +370,49 @@ async def test_an_executor_cancelled_under_an_approve_that_is_not_is_an_interrup
     assert "resolve it if it reads interrupted" in detail
 
 
+async def test_an_earlier_absorbed_cancel_does_not_hide_the_executors_own_cancel() -> None:
+    """Review round-9fa80a248f: a request task that absorbed a cancel without ``uncancel()`` keeps
+    ``cancelling()`` at 1. The gate compares against the count taken before the executor ran, so
+    the executor's own cancel is still an interruption there, not a bare ``CancelledError``."""
+    from messagefoundry.store.store import MessageStore
+    from tests._pending_approval_store_contract import _APPROVER, _APPROVER_ID, _gate, _request
+
+    started = asyncio.Event()
+    inner: list[asyncio.Future[None]] = []
+    seen: list[BaseException] = []
+
+    async def _execute(_p: Mapping[str, Any]) -> dict[str, Any]:
+        task = asyncio.ensure_future(_hangs(started))
+        inner.append(task)
+        await task
+        return {"ran": True}
+
+    store = await MessageStore.open(":memory:")
+    try:
+        gate = _gate(store, _execute)
+        approval_id = await _request(gate)
+
+        async def _request_task() -> None:
+            me = asyncio.current_task()
+            assert me is not None
+            me.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.sleep(1)
+            assert me.cancelling() == 1
+            try:
+                await gate.approve(approval_id, approver=_APPROVER, approver_user_id=_APPROVER_ID)
+            except BaseException as exc:  # noqa: BLE001 - the test records which one arrives
+                seen.append(exc)
+
+        caller = asyncio.create_task(_request_task())
+        await asyncio.wait_for(started.wait(), _WAIT_S)
+        inner[0].cancel()
+        await asyncio.wait_for(caller, _WAIT_S)
+    finally:
+        await store.close()
+    assert [type(exc) for exc in seen] == [OperationInterrupted]
+
+
 async def test_an_approve_cancelled_while_its_executor_runs_still_gets_its_cancel() -> None:
     """The other direction of the same arm: a cancel of the approve itself stays a
     ``CancelledError``, and the release is still recorded interrupted."""
@@ -432,13 +479,14 @@ async def test_a_cut_interrupted_record_tells_the_operator_how_to_recover_a_stra
     detail = info.value.operator_detail
     assert "resolve it if it reads interrupted" in detail
     assert (
-        "If it still reads executing, it is stranded: restart this engine. On a single node, or a "
-        "cluster node whose node_id is pinned, its start-up reconcile moves it to interrupted with "
-        "no attestation." in detail
+        "If the approval still reads executing, it is stranded: GET /approvals/executing on the "
+        "engine API lists it with its claim owner and says whether it can be interrupted." in detail
     )
-    # Review round-0623723f2b: an unpinned cluster node never reclaims the row, so it is told so.
-    assert "An unpinned cluster node comes back under a new claim owner" in detail
-    assert "Do not interrupt it by hand while the engine that claimed it runs." in detail
+    # Review rounds 0623723f2b and 9fa80a248f: a restart recovers it only under the same claim
+    # owner, so the text says so rather than listing owner kinds.
+    assert "when that engine comes back under the same claim owner" in detail
+    assert "Do not interrupt it while its claim owner still runs." in detail
+    assert "Then resolve it with what the audit log shows." in detail
 
 
 async def test_a_cut_claim_names_the_recovery_step_for_a_stranded_row(
@@ -467,10 +515,10 @@ async def test_a_cut_claim_names_the_recovery_step_for_a_stranded_row(
         await store.close()
     assert info.value.status == 503
     assert (
-        "If it reads executing, it is stranded with nothing run: restart this engine. On a single "
-        "node, or a cluster node whose node_id is pinned, its start-up reconcile moves it to "
-        "interrupted with no attestation." in info.value.detail
+        "If it reads executing, it is stranded with nothing run: GET /approvals/executing on the "
+        "engine API lists it with its claim owner" in info.value.detail
     )
-    assert "Do not interrupt it by hand while the engine that claimed it runs." in info.value.detail
+    assert "when that engine comes back under the same claim owner" in info.value.detail
+    assert "Do not interrupt it while its claim owner still runs." in info.value.detail
     # Review round-0623723f2b: nothing ran, and the answer says how to resolve it.
     assert "Then resolve it as effects not applied" in info.value.detail

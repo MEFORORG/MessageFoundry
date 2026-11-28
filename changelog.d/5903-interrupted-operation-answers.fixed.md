@@ -11,8 +11,8 @@
   through them. Only the release sentence is limited to a release. When the release's operation may not have finished, it tells
   the operator to read the approval's state, and to resolve it if it reads interrupted. When the
   operation had finished and only its record write was cut, it says so, and says that a row left
-  executing is moved to interrupted by an engine restart, with no attestation, on a single node or a
-  cluster node whose node_id is pinned, and is then resolved. The approval gate's own shielded writes and its
+  executing is moved to interrupted, with no attestation, by a restart of the engine that claimed it
+  when that engine comes back under the same claim owner, and is then resolved. The approval gate's own shielded writes and its
   claim now answer such a cancellation as a handled error too, rather than a bare cancellation
   that escaped the API's exception handling: a cut-off write is still logged at ERROR by the gate,
   and a cut-off claim answers 503 naming the claim, not a store failure. A request that is itself

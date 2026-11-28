@@ -509,22 +509,28 @@ async def _outlive_caller[T](task: asyncio.Future[T], label: str) -> T:
         raise
 
 
-def _caller_cancelling() -> bool:
-    """Whether the current task is being cancelled. A missing current task reads as not."""
+def _cancel_count() -> int:
+    """The current task's ``cancelling()`` count; 0 with no current task."""
     caller = asyncio.current_task()
-    return caller is not None and caller.cancelling() > 0
+    return 0 if caller is None else caller.cancelling()
+
+
+def _caller_cancelling(baseline: int = 0) -> bool:
+    """Whether the current task's cancel count rose above ``baseline``. A missing current task reads
+    as not cancelling. A baseline taken before an await tells a cancel during it from one a caller
+    absorbed earlier without ``uncancel()``."""
+    return _cancel_count() > baseline
 
 
 #: How an operator recovers a release row left 'executing' by a cut write (BACKLOG #5903). At least
-#: the gate's interrupted answers that name a stranded row use it. The restart recovers it only
-#: where the claim owner survives a restart; an unpinned cluster node takes a new one, and
-#: :meth:`ApprovalGate.reconcile_after_restart` leaves another owner's row alone.
+#: the gate's interrupted answers that name a stranded row use it. It names no owner kinds: the
+#: executing listing says, per row, whether its claim owner has lapsed and an interrupt is allowed.
 _STRANDED_RECOVERY = (
-    "restart this engine. On a single node, or a cluster node whose node_id is pinned, its start-up "
-    "reconcile moves it to interrupted with no attestation. An unpinned cluster node comes back "
-    "under a new claim owner and leaves the row alone: GET /approvals/executing lists it with its "
-    "owner, and it can be interrupted by hand once that owner reads as stopped. Do not interrupt "
-    "it by hand while the engine that claimed it runs"
+    "GET /approvals/executing on the engine API lists it with its claim owner and says whether it "
+    "can be interrupted. A restart of the engine that claimed it moves it to interrupted, with no "
+    "attestation, when that engine comes back under the same claim owner; otherwise interrupt it "
+    "through the engine API once that listing allows it. Do not interrupt it while its claim owner "
+    "still runs"
 )
 
 
@@ -588,16 +594,17 @@ class OperationInterrupted(Exception):
             detail += (
                 " It ran as an approval's release, and the release's operation had finished, "
                 "successfully or not, before this record write was cut. Read the audit log for "
-                "what it did before approving it or requesting it again. If the approval still "
-                f"reads executing, it is stranded: {_STRANDED_RECOVERY}. Then resolve it with "
-                "what the audit log shows."
+                "what it did before approving it or requesting it again."
             )
         elif self.released:
             detail += (
                 " It ran as an approval's release: read that approval's state before approving it "
-                "or requesting the operation again, and resolve it if it reads interrupted. If it "
-                f"still reads executing, it is stranded: {_STRANDED_RECOVERY}. Then resolve it "
-                "with what the audit log shows."
+                "or requesting the operation again, and resolve it if it reads interrupted."
+            )
+        if self.record_cut or self.released:
+            detail += (
+                f" If the approval still reads executing, it is stranded: {_STRANDED_RECOVERY}. "
+                "Then resolve it with what the audit log shows."
             )
         return detail
 
@@ -1902,10 +1909,13 @@ class ApprovalGate:
         # carries the release sentence (BACKLOG #5903). Its label names the approval id when one of
         # this gate's shielded writes raised it, or when the gate turned the executor's own bare
         # cancel into one ("the release of approval ..."). One the executor raised carries the label
-        # of the operation it awaited, such as "released config reload", and no approval id. ``released``
-        # while the executor may not have finished,
-        # ``record_cut`` once it has returned or raised and only a record write was cut.
+        # of the operation it awaited, such as "released config reload", and no approval id.
+        # ``released`` while the executor may not have finished, ``record_cut`` once it has
+        # returned or raised and only a record write was cut.
         executor_finished = False
+        # Taken before the executor runs, so a cancel this task absorbed earlier without uncancel()
+        # does not read as a cancel of the approve (BACKLOG #5903).
+        cancels_before = _cancel_count()
         try:
             try:
                 # Encodable once, here, so the audit row and the caller's answer carry one form, and
@@ -1932,7 +1942,9 @@ class ApprovalGate:
                     approval_id,
                     on_done=lambda: self._release_done(approval_id),
                 )
-                if isinstance(exc, asyncio.CancelledError) and not _caller_cancelling():
+                if isinstance(exc, asyncio.CancelledError) and not _caller_cancelling(
+                    cancels_before
+                ):
                     # The executor's own cancel, under an approve nobody cancelled: a bare one
                     # would pass every handler, so it is an interruption, as _outlive_caller
                     # makes one (BACKLOG #5903). Marked as a release below.
