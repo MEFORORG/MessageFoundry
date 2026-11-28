@@ -1628,7 +1628,9 @@ async def _await_step(work: asyncio.Future[object], bound: float | None, label: 
     A cancel of the caller is noted once and does not reach the step: the step finishes, or is cut
     at its bound, as it would have been with no cancel. At the bound the step is cancelled and gets
     :data:`_CUT_GRACE_SECONDS` to unwind; one still running then is left to end on its own. Returns
-    whether the step ended on its own, so its outcome is the caller's to read.
+    whether the step ended on its own, so its outcome is the caller's to read. A step cut at its
+    bound is added to :data:`_cut_at_bound` before it is cancelled, so a reader can tell that cut
+    from a cancel of the step's task from elsewhere (BACKLOG #5907).
 
     The wait is asyncio.wait, never asyncio.shield: once the caller is cancelled, shield reports a
     later failure of the step to the loop's exception handler as well, so it would be logged twice
@@ -1964,25 +1966,26 @@ async def _unwind_failed_start(
     The delivery drain is bounded, so a blackholed webhook or SMTP host cannot hold the store open
     past NSSM's stop window (#1257). With a store, its bound is the unwind's budget less the
     alert-state drain's floor; with none, the state drain is left out and its bound is the whole
-    budget. Either way it is not the shutdown teardown's notifier floor. A crash loop pages on every attempt (#2597),
-    and a tight cut would drop the page that explains this refusal. The test that pins #2597,
-    test_the_alert_fires_even_when_the_start_then_fails, fails at or after engine.start(), so it
-    runs the managed teardown, not this. The drain's own wait ends at _INNER_SHARE of its bound,
-    before the teardown would cut it. Once _run_teardown returns or raises, and after the lease
-    release below, it logs one ERROR with the count not confirmed delivered when that count is not
-    zero, or when a drain cancel reached a send still running (NotifierAlertSink.sends_cut), even
-    at a zero count, which a send cut beside a sibling that took the alert leaves. The ERROR names
-    what ended the close: the drain's own wait, with that wait, the teardown's cut, with the
-    step's bound, or a cancel of the drain from elsewhere, which it does not call a cut. A failure
-    to read the counts or to log is itself logged, and never replaces an exception the unwind is
-    raising. Logged there rather than
-    in the step, so a loop stall that lets the teardown cut the step before its own wait ends
-    cannot lose it. A step the teardown left running past its cut grace may still change the count
-    after it is read. A cut that reached no running send and left nothing counted logs nothing, as
-    a drain that ends in time with nothing counted does. NotifierAlertSink._handle says what that
-    count holds, the same rule on a cut as on a drain that ends in time.
-    A blackholed webhook does not hold the alert being sent from a healthy email relay, though an
-    alert queued behind it is still lost to the cut (NotifierAlertSink's docstring). A send still
+    budget. Either way it is not the shutdown teardown's notifier floor. A crash loop pages on
+    every attempt (#2597), and a tight cut would drop the page that explains this refusal. The test
+    that pins #2597, test_the_alert_fires_even_when_the_start_then_fails, fails at or after
+    engine.start(), so it runs the managed teardown, not this. The drain's own wait ends at
+    _INNER_SHARE of its bound, before the teardown would cut it. Once _run_teardown returns or
+    raises, and after the lease release below, it logs the ERROR :func:`_log_unwind_undelivered`
+    describes, for the alerts not confirmed delivered. Where it can tell, that ERROR names what
+    ended the close, at least: the drain's own wait, with that wait; the teardown's cut, with the
+    step's bound; or a cancel of the drain, or of the step's task, from elsewhere, which it does
+    not call a cut. A close that ended without any of those names no reason. A failure to read the
+    counts or to log is itself logged, and never replaces an exception the unwind is raising.
+    Logged there rather than in the step, so a loop stall that lets the teardown cut the step
+    before its own wait ends cannot lose it. A step the teardown left running past its cut grace
+    may still change the count after it is read. NotifierAlertSink._handle says what that count
+    holds, the same rule on a cut as on a drain that ends in time.
+    A send slower than the drain's own wait, from a relay that is slow rather than blackholed, is
+    cut the same way, so the alert that explains the refusal can be lost to that cut, under the
+    same counting rule. A blackholed webhook does not hold the alert being sent from a healthy email
+    relay, though an alert queued behind it is still lost to the cut (NotifierAlertSink's
+    docstring). A send still
     running at the cut is named by transport in NotifierAlertSink._cut_sends's WARNING. The cut
     does not end every send: NotifierAlertSink._cut_sends and the _BackgroundDispatcher docstring
     say which run on.
@@ -2052,7 +2055,9 @@ async def _unwind_failed_start(
                 try:
                     _log_unwind_undelivered(notifier, close)
                 except Exception:
-                    _log.exception("startup unwind: the undelivered alert count could not be read")
+                    _log.exception(
+                        "startup unwind: the undelivered alert count could not be read or logged"
+                    )
 
 
 @dataclass
@@ -2071,28 +2076,31 @@ class _UnwindNotifierClose:
 def _log_unwind_undelivered(notifier: NotifierAlertSink, close: _UnwindNotifierClose) -> None:
     """The startup unwind's one ERROR for alerts not confirmed delivered (BACKLOG #5907 item 6).
 
-    A drain cancel that reached a running send is logged at a zero count too, since a send cut
-    beside one that took the alert leaves no count. Only a drain cancel adds to ``sends_cut``, so
+    Logged when that count is not zero, or when a drain cancel reached a running send
+    (NotifierAlertSink.sends_cut) at a zero count, since a send cut beside one that took the alert
+    leaves no count; otherwise nothing is logged. Only a drain cancel adds to ``sends_cut``, so
     its rise is read whether or not the step saw its cut: a step the teardown cut and left running
     past its grace has not seen it yet. The teardown's cut is read from where
     :func:`_await_step` records it, so a cancel of the step's task or of the drain from elsewhere
-    is not called a cut.
+    is not called a cut. When the step could not read ``sends_cut``, the cut sends are named as an
+    unknown number, never as zero.
     Counts only: an alert's content can carry a partner's text (docs/PHI.md)."""
     before = close.sends_cut_before
     sends_cut = 0 if before is None else notifier.sends_cut - before
     if not (sends_cut or notifier.undelivered):
         return
     teardown_cut = close.step is not None and close.step in _cut_at_bound
+    cut_sends = "an unknown number of" if before is None else str(sends_cut)
     reason = ""
     if teardown_cut:
         reason = (
             f"the teardown cut the alert notifier's close at its {close.bound:.2f}s bound, "
-            f"cutting {sends_cut} running send(s); "
+            f"cutting {cut_sends} running send(s); "
         )
     elif close.own_cut:
         reason = (
             f"the alert notifier did not drain within {close.wait:.2f}s, "
-            f"cutting {sends_cut} running send(s); "
+            f"cutting {cut_sends} running send(s); "
         )
     elif sends_cut:
         reason = f"the alert notifier's drain was cancelled, ending {sends_cut} running send(s); "
@@ -14589,8 +14597,10 @@ def create_managed_app(
             yield
         finally:
             # This lifespan's own seal page registration, and no other (ADR 0217, decision
-            # d20261109T200352805-599b24 item 5). A raise here is logged, as a step's is, so it
-            # cannot skip the steps below that stop the engine and close the store (BACKLOG #5907).
+            # d20261109T200352805-599b24 item 5). An Exception raised here is logged, as a step's
+            # is, so it cannot skip the steps below that stop the engine and close the store
+            # (BACKLOG #5907). Unlike a step's, a BaseException is not caught, so one would still
+            # skip them.
             if disarm_seal_page is not None:
                 try:
                     disarm_seal_page()

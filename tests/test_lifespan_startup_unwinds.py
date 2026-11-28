@@ -350,9 +350,10 @@ class _BlackholedTransport:
 #: step at the bound, as a backstop. Both are wall-clock deadlines, so a loop stall longer than the
 #: gap between them lets the backstop win: it cancels the step while it unwinds. Before BACKLOG
 #: #5907 item 6 that lost the step's ERROR with its count; the count is now logged after the
-#: teardown, but these tests still pin the wait's own path and its message. A 0.10 s gap lost that race on a loaded windows-2022
-#: runner (merge queue run 45460183201). The bound is therefore kept far above the wait, so a run
-#: takes the wait's path unless the loop stalls for longer than the 6.5 s gap left between them.
+#: teardown, but these tests still pin the wait's own path and its message. A 0.10 s gap lost
+#: that race on a loaded windows-2022 runner (merge queue run 45460183201). The bound is therefore
+#: kept far above the wait, so a run takes the wait's path unless the loop stalls for longer than
+#: the 6.5 s gap left between them.
 _UNWIND_BUDGET_SECONDS = 8.0
 #: How long the notifier's own drain wait runs before it cuts the drain. A healthy or fast-failing
 #: send must end inside it, so it is not cut finer than a loaded runner can schedule.
@@ -864,6 +865,33 @@ async def test_a_close_cancelled_on_a_full_queue_still_stops_the_drain() -> None
 # --- BACKLOG #5907: the spans the startup guard still left uncovered ------------------------------
 
 
+def _track_drains(
+    sink: NotifierAlertSink, into: list[asyncio.Task[None]] | None = None
+) -> list[asyncio.Task[None]]:
+    """Record each delivery task ``sink.start()`` makes, in ``into`` when given. The sink's close
+    drops its own reference to the task before the task ends, so ``sink._task is None`` cannot
+    see a drain left running; these can."""
+    drains: list[asyncio.Task[None]] = [] if into is None else into
+    real_start = sink.start
+
+    def _start() -> None:
+        real_start()
+        if sink._task is not None and sink._task not in drains:
+            drains.append(sink._task)
+
+    sink_any: Any = sink
+    sink_any.start = _start
+    return drains
+
+
+async def _end_drains(drains: list[asyncio.Task[None]]) -> None:
+    # Red, a drain may still be running; end it so no later test on the loop meets it.
+    for drain in drains:
+        if not drain.done():
+            drain.cancel()
+    await asyncio.gather(*drains, return_exceptions=True)
+
+
 async def test_a_loop_stall_that_lets_the_teardown_cut_the_notifier_step_still_logs_the_count(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -875,6 +903,7 @@ async def test_a_loop_stall_that_lets_the_teardown_cut_the_notifier_step_still_l
     bound = _pin_the_drain_wait(monkeypatch, budget=2.0, wait=1.0)
     transport = _BlackholedTransport()
     sink = NotifierAlertSink([transport])
+    drains = _track_drains(sink)
     sink.connection_stopped("IB_TEST_ADT", detail="probe")
     store = _ClosingStore()
     store_any: Any = store
@@ -892,6 +921,7 @@ async def test_a_loop_stall_that_lets_the_teardown_cut_the_notifier_step_still_l
         if not transport.entered.is_set():
             staller.cancel()
         await asyncio.gather(staller, return_exceptions=True)
+        await _end_drains(drains)
     assert transport.entered.is_set()  # the control: the drain reached the hung send
     # The control on the stall: the teardown's own cut of the step is what ended it.
     assert "the alert notifier's close did not finish within" in caplog.text
@@ -934,17 +964,52 @@ async def test_a_sink_whose_count_read_raises_still_closes_the_store_and_release
     replace the startup error."""
     _pin_the_drain_wait(monkeypatch)
     sink = _UnreadableCountSink([_HealthyEmail()])
+    drains = _track_drains(sink)
     sink.connection_stopped("IB_TEST_ADT", detail="probe")
     store = _ClosingStore()
     store_any: Any = store
     engine = _ReleaseRecorder()
     engine_any: Any = engine
     caplog.set_level(logging.ERROR)
-    await asyncio.wait_for(appmod._unwind_failed_start(store_any, sink, engine_any), 30.0)
+    try:
+        await asyncio.wait_for(appmod._unwind_failed_start(store_any, sink, engine_any), 30.0)
+        # Read before the finally ends any drain left running, so a leftover is seen here.
+        assert drains and all(d.done() for d in drains), "the notifier was never drained"
+    finally:
+        await _end_drains(drains)
     assert store.closed, "the store was never closed"
     assert engine.released, "the Transit pool lease was never released"
-    assert sink._task is None, "the notifier was never drained"
     assert "cut-send count could not be read" in caplog.text  # the failed read, logged
+
+
+async def test_a_cut_whose_send_count_could_not_be_read_does_not_name_zero_sends(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """BACKLOG #5907 (PR 3416 hold, F2): when the step could not read ``sends_cut``, the ERROR
+    named the cut as "cutting 0 running send(s)", though the drain's own wait had cut a send that
+    was still running. The number is unknown, so it is named as unknown."""
+    _pin_the_drain_wait(monkeypatch)
+    transport = _BlackholedTransport()
+    sink = _UnreadableCountSink([transport])
+    drains = _track_drains(sink)
+    sink.connection_stopped("IB_TEST_ADT", detail="probe")
+    store = _ClosingStore()
+    store_any: Any = store
+    caplog.set_level(logging.ERROR)
+    try:
+        await asyncio.wait_for(appmod._unwind_failed_start(store_any, sink), 30.0)
+    finally:
+        await _end_drains(drains)
+    assert transport.entered.is_set()  # the control: the drain reached the hung send
+    assert store.closed, "the store was never closed"
+    errors = [r.getMessage() for r in caplog.records if "not confirmed delivered" in r.getMessage()]
+    assert len(errors) == 1, caplog.text
+    # The control: the drain's own wait is what cut the send.
+    assert errors[0].startswith(
+        f"startup unwind: the alert notifier did not drain within {_DRAIN_WAIT_SECONDS:.2f}s, "
+    ), errors[0]
+    assert "cutting 0 running send(s)" not in errors[0], errors[0]
+    assert "cutting an unknown number of running send(s)" in errors[0], errors[0]
 
 
 async def test_a_failing_count_log_does_not_replace_a_propagating_cancel(
@@ -955,6 +1020,7 @@ async def test_a_failing_count_log_does_not_replace_a_propagating_cancel(
     _pin_the_drain_wait(monkeypatch)
     transport = _BlackholedTransport()
     sink = NotifierAlertSink([transport])
+    drains = _track_drains(sink)
     sink.connection_stopped("IB_TEST_ADT", detail="probe")
     store = _ClosingStore()
     store_any: Any = store
@@ -974,80 +1040,71 @@ async def test_a_failing_count_log_does_not_replace_a_propagating_cancel(
             await asyncio.wait_for(task, 30.0)
         assert task.cancelled(), "the cancel did not propagate"
         assert store.closed and engine.released
-        assert "the undelivered alert count could not be read" in caplog.text
+        # The guard covers the log as well as the read, and says so (PR 3416 hold, F6).
+        assert "the undelivered alert count could not be read or logged" in caplog.text
     finally:
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        await _end_drains(drains)
 
 
-async def test_a_drain_cancelled_elsewhere_is_not_reported_as_a_cut(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("target", ["the drain task", "the step task"])
+async def test_a_cancel_from_elsewhere_is_not_reported_as_a_cut(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, target: str
 ) -> None:
     """BACKLOG #5907: the unwind called any cancel of the close a cut and quoted the drain's own
-    wait, so a drain cancelled from elsewhere read as a timed-out drain."""
+    wait, so a drain cancelled from elsewhere read as a timed-out drain; and it then read the
+    teardown's cut from the step task's count of cancel requests, so a cancel of the step task
+    from elsewhere, with no bound fired, was reported as the teardown cutting the close at its
+    bound. Neither cancel is named as a cut."""
     _pin_the_drain_wait(monkeypatch)
     transport = _BlackholedTransport()
     sink = NotifierAlertSink([transport])
+    drains = _track_drains(sink)
     sink.connection_stopped("IB_TEST_ADT", detail="probe")
-    store: Any = _ClosingStore()
+    store = _ClosingStore()
+    store_any: Any = store
+    # Snapshotted before the unwind, so the step task is looked for only among the tasks made
+    # after it, and no task an earlier test left on a shared loop is mistaken for it.
+    earlier = asyncio.all_tasks()
 
-    async def _cancel_the_drain() -> None:
+    async def _cancel_elsewhere() -> None:
         await transport.entered.wait()
-        assert sink._task is not None
-        sink._task.cancel()
-
-    canceller = asyncio.create_task(_cancel_the_drain())
-    caplog.set_level(logging.ERROR)
-    try:
-        await asyncio.wait_for(appmod._unwind_failed_start(store, sink), 30.0)
-    finally:
-        if not transport.entered.is_set():
-            canceller.cancel()
-        await asyncio.gather(canceller, return_exceptions=True)
-    assert transport.entered.is_set()  # the control: the drain reached the hung send
-    errors = [r.getMessage() for r in caplog.records if "not confirmed delivered" in r.getMessage()]
-    assert len(errors) == 1, caplog.text
-    assert "cut" not in errors[0], errors[0]
-    assert "did not drain" not in errors[0], errors[0]
-    assert errors[0].endswith("1 alert(s) not confirmed delivered"), errors[0]
-
-
-async def test_a_cancel_of_the_notifier_step_from_elsewhere_is_not_reported_as_the_teardown_cut(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    """BACKLOG #5907: the unwind read the teardown's cut from the step task's count of cancel
-    requests, so a cancel of the step task from elsewhere, with no bound fired, was reported as
-    the teardown cutting the close at its bound."""
-    _pin_the_drain_wait(monkeypatch)
-    transport = _BlackholedTransport()
-    sink = NotifierAlertSink([transport])
-    sink.connection_stopped("IB_TEST_ADT", detail="probe")
-    store: Any = _ClosingStore()
-
-    async def _cancel_the_step() -> None:
-        await transport.entered.wait()
+        if target == "the drain task":
+            assert sink._task is not None
+            sink._task.cancel()
+            return
         steps = [
             t
-            for t in asyncio.all_tasks()
+            for t in asyncio.all_tasks() - earlier
             if getattr(t.get_coro(), "__qualname__", "") == appmod._invoke.__qualname__
         ]
         assert len(steps) == 1, steps
         steps[0].cancel()
 
-    canceller = asyncio.create_task(_cancel_the_step())
+    canceller = asyncio.create_task(_cancel_elsewhere())
     caplog.set_level(logging.ERROR)
     try:
-        await asyncio.wait_for(appmod._unwind_failed_start(store, sink), 30.0)
+        await asyncio.wait_for(appmod._unwind_failed_start(store_any, sink), 30.0)
     finally:
         if not transport.entered.is_set():
             canceller.cancel()
         await asyncio.gather(canceller, return_exceptions=True)
-    assert canceller.exception() is None  # the control: the step task was found and cancelled
-    # The control: the outside cancel is what ended the step, not the teardown's bound.
-    assert "the alert notifier's close ended cancelled" in caplog.text
-    assert "did not finish within" not in caplog.text
-    assert "the teardown cut the alert notifier's close" not in caplog.text, caplog.text
+        await _end_drains(drains)
+    assert transport.entered.is_set()  # the control: the drain reached the hung send
+    # The control, which the gather above would otherwise swallow: the canceller found its target.
+    assert not canceller.cancelled() and canceller.exception() is None
+    assert store.closed, "the store was never closed"
+    assert "did not finish within" not in caplog.text  # no bound fired
+    if target == "the step task":
+        # The control: the outside cancel is what ended the step.
+        assert "the alert notifier's close ended cancelled" in caplog.text
+    errors = [r.getMessage() for r in caplog.records if "not confirmed delivered" in r.getMessage()]
+    assert len(errors) == 1, caplog.text
+    assert "cut" not in errors[0], errors[0]
+    assert "did not drain" not in errors[0], errors[0]
+    assert errors[0].endswith("1 alert(s) not confirmed delivered"), errors[0]
 
 
 class _HeldOpen:
@@ -1056,8 +1113,14 @@ class _HeldOpen:
     def __init__(self, *, raises: bool) -> None:
         self.raises = raises
         self.reached = asyncio.Event()
+        self.built: list[NotifierAlertSink] = []
 
     async def __call__(self, *_args: Any, **_kwargs: Any) -> Any:
+        # Queued on the loop during the open, as the cipher refusal hook's alert is. The fake
+        # notifier factory runs in a worker thread (asyncio.to_thread), where the sink's queue
+        # must not be touched.
+        for sink in self.built:
+            sink.connection_stopped("IB_TEST_ADT", detail="probe")
         self.reached.set()
         if self.raises:
             raise RuntimeError("PROBE: deliberate failure in the store's open")
@@ -1066,16 +1129,17 @@ class _HeldOpen:
 
 def _open_failing_app(
     monkeypatch: pytest.MonkeyPatch, opener: _HeldOpen, transport: _BlackholedTransport
-) -> tuple[Any, list[NotifierAlertSink]]:
+) -> tuple[Any, list[asyncio.Task[None]]]:
     """A managed app whose store open fails or hangs, with a notifier that holds one alert behind
-    a blackholed transport, the shape in which an unbounded drain held the failed start open."""
+    a blackholed transport, the shape in which an unbounded drain held the failed start open.
+    Returns the app and the delivery tasks its sinks' starts made; the sinks are opener.built."""
     _pin_the_drain_wait(monkeypatch)
-    built: list[NotifierAlertSink] = []
+    built = opener.built
+    drains: list[asyncio.Task[None]] = []
 
     def _notifier(*_args: Any, **_kwargs: Any) -> NotifierAlertSink:
         sink = NotifierAlertSink([transport])
-        # Queued before the open, as the cipher refusal hook's alert is during it.
-        sink.connection_stopped("IB_TEST_ADT", detail="probe")
+        _track_drains(sink, drains)
         built.append(sink)
         return sink
 
@@ -1086,7 +1150,7 @@ def _open_failing_app(
         alerts_settings=AlertsSettings(),
         egress_settings=EgressSettings(deny_by_default=False),
     )
-    return app, built
+    return app, drains
 
 
 async def _start_lifespan(app: Any) -> None:
@@ -1094,16 +1158,13 @@ async def _start_lifespan(app: Any) -> None:
         pytest.fail("startup should not have finished")
 
 
-async def _end_leftovers(task: asyncio.Task[None], built: list[NotifierAlertSink]) -> None:
+async def _end_leftovers(task: asyncio.Task[None], drains: list[asyncio.Task[None]]) -> None:
     # Red, the lifespan or a notifier drain may still be running; end both so no later test meets
-    # them.
+    # them. The drains are the tracked tasks, since a close drops the sink's own reference first.
     if not task.done():
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-    for sink in built:
-        if sink._task is not None:
-            sink._task.cancel()
-            await asyncio.gather(sink._task, return_exceptions=True)
+    await _end_drains(drains)
 
 
 async def test_a_failed_store_open_does_not_hang_on_a_blackholed_alert_host(
@@ -1115,17 +1176,18 @@ async def test_a_failed_store_open_does_not_hang_on_a_blackholed_alert_host(
     the bounded wait running out."""
     transport = _BlackholedTransport()
     opener = _HeldOpen(raises=True)
-    app, built = _open_failing_app(monkeypatch, opener, transport)
+    app, drains = _open_failing_app(monkeypatch, opener, transport)
     caplog.set_level(logging.WARNING)
     task = asyncio.create_task(_start_lifespan(app))
     try:
         with pytest.raises(RuntimeError, match="PROBE: deliberate failure in the store's open"):
             await asyncio.wait_for(task, 20.0)
         assert opener.reached.is_set() and transport.entered.is_set()  # the controls
-        assert len(built) == 1 and built[0]._task is None, "the notifier's drain was left running"
+        assert len(opener.built) == 1 and len(drains) == 1
+        assert drains[0].done(), "the notifier's drain was left running"
         assert "1 alert(s) not confirmed delivered" in caplog.text
     finally:
-        await _end_leftovers(task, built)
+        await _end_leftovers(task, drains)
 
 
 async def test_a_cancel_during_the_store_open_drains_the_notifier_and_still_propagates(
@@ -1136,7 +1198,7 @@ async def test_a_cancel_during_the_store_open_drains_the_notifier_and_still_prop
     once the drain is cut."""
     transport = _BlackholedTransport()
     opener = _HeldOpen(raises=False)
-    app, built = _open_failing_app(monkeypatch, opener, transport)
+    app, drains = _open_failing_app(monkeypatch, opener, transport)
     task = asyncio.create_task(_start_lifespan(app))
     try:
         await asyncio.wait_for(opener.reached.wait(), 10.0)
@@ -1145,13 +1207,14 @@ async def test_a_cancel_during_the_store_open_drains_the_notifier_and_still_prop
             await asyncio.wait_for(task, 20.0)
         assert task.cancelled(), "the cancel did not propagate out of the lifespan"
         assert transport.entered.is_set()  # the control: the drain did reach the hung send
-        assert len(built) == 1 and built[0]._task is None, "the notifier's drain was left running"
+        assert len(opener.built) == 1 and len(drains) == 1
+        assert drains[0].done(), "the notifier's drain was left running"
     finally:
-        await _end_leftovers(task, built)
+        await _end_leftovers(task, drains)
 
 
 async def test_a_raising_seal_page_disarm_does_not_skip_the_teardown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """BACKLOG #5907, hardening: the teardown's finally called the seal page disarm before its
     guarded steps, so a raise there would skip engine.stop() and leave the store open after a
@@ -1177,10 +1240,12 @@ async def test_a_raising_seal_page_disarm_does_not_skip_the_teardown(
     monkeypatch.setattr(row_seal.SealPager, "arm", _arm)
     # A failure inside the teardown's span, after the seal page is armed.
     monkeypatch.setattr(appmod, "probe_row_sealer_at_start", _aboom)
+    caplog.set_level(logging.ERROR)
     try:
         with pytest.raises(RuntimeError, match="PROBE: deliberate failure"):
             await asyncio.wait_for(_start_lifespan(app), 30.0)
         assert disarmed, "the control: the disarm never ran"
+        assert "the seal page disarm failed; continuing the teardown" in caplog.text
         assert opened.store_closed, "the store was left open"
         assert opened.engine_stops == 1
         assert opened.notifier is not None and opened.notifier._task is None

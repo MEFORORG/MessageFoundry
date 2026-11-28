@@ -457,12 +457,10 @@ class _LifecycleSink:
     async def prime_suspensions(self) -> None:
         pass
 
-    # The counts and the state drain a failed start's unwind reads (BACKLOG #5907).
+    # The counts a failed start's unwind reads (BACKLOG #5907). With no store open it runs no
+    # alert-state drain, so this stand-in needs none.
     sends_cut = 0
     undelivered = 0
-
-    async def drain_state(self, timeout: float) -> None:
-        pass
 
 
 def test_serve_alerts_when_a_planted_state_value_blocks_the_open(
