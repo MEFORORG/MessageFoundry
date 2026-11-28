@@ -509,9 +509,11 @@ def build_reference_index(registry: Registry, sources: SourceCache | None = None
     # Helpers shared by many referrers are read once: targets are cached per reached object.
     targets_of: dict[int, list[tuple[str, str]]] = {}
     seen: set[Reference] = set(edges)
-    # A setting the wiring graph has no edge for still names its target: one written as an env()
-    # whose default names it, and a reingress_to naming an inbound that is no Loopback (dangling in
-    # the graph). Delete impact and rename must see both (BACKLOG #5966).
+    # A setting the wiring graph has no edge for still names its target: a reingress_to naming an
+    # inbound that is no Loopback (dangling in the graph), and an env() whose default names it. The
+    # connection build refuses an env() on reingress_to and reply_from, so that second shape is
+    # reachable only from a .py module that sets one after the declaration returns; the graph marks
+    # such a connection dynamic. Delete impact and rename must see both (BACKLOG #5966).
     settings_of = {
         "inbound": {n: c.spec.settings for n, c in registry.inbound.items()},
         "outbound": {n: c.spec.settings for n, c in registry.outbound.items()},

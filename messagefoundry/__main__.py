@@ -6448,6 +6448,8 @@ def _graph(args: argparse.Namespace) -> int:
                 "receives_from": in_names("inbound", name, "handler"),
                 # Non-empty only for a Loopback inbound — the outbounds whose reingress_to names it.
                 "reingressed_from": in_names("inbound", name, "outbound", "reingress_to"),
+                # True when a reply_from set to a non-string leaves this inbound's edges incomplete.
+                "dynamic": graph.is_dynamic("inbound", name),
             }
             for name, c in reg.inbound.items()
         ],
@@ -6465,6 +6467,8 @@ def _graph(args: argparse.Namespace) -> int:
                 "edges": edges_out("outbound", name),
                 # The Http inbounds whose reply_from names this outbound (ADR 0154 D4).
                 "replies_to": in_names("outbound", name, "inbound", "reply_from"),
+                # True when a reingress_to set to a non-string leaves this outbound's edges incomplete.
+                "dynamic": graph.is_dynamic("outbound", name),
             }
             for name, c in reg.outbound.items()
         ],

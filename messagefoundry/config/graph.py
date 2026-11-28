@@ -119,8 +119,9 @@ class WiringGraph:
     """The whole estate's static wiring: edges + the elements whose targets are not fully static."""
 
     edges: tuple[WiringEdge, ...]
-    # Elements ("router"/"handler", name) with at least one statically-unresolvable target — their
-    # edge list may be incomplete and MUST be rendered with an explicit dynamic marker (AC-3).
+    # Elements ("router"/"handler", name) with at least one statically-unresolvable target, and
+    # connections ("outbound"/"inbound", name) whose reingress_to / reply_from is set to a non-string
+    # — their edge list may be incomplete and MUST be rendered with an explicit dynamic marker (AC-3).
     dynamic: frozenset[tuple[str, str]]
     dangling: tuple[DanglingRef, ...]
     _fwd: dict[tuple[str, str], list[WiringEdge]] = field(
@@ -1239,7 +1240,13 @@ def build_wiring_graph(registry: Registry) -> WiringGraph:
     loopback_names = registry.loopback_inbound_names()
     for oname, oconn in sorted(registry.outbound.items()):
         target = oconn.spec.settings.get("reingress_to")
+        if target is None:
+            continue
         if not isinstance(target, str):
+            # The outbound build refuses an env() here, but the settings dict stays mutable after
+            # outbound() returns, so a .py module can still set one. Its target is unknowable
+            # statically, so the edge list is marked incomplete rather than silently short.
+            dynamic.add(("outbound", oname))
             continue
         if target not in loopback_names:
             dangling.append(DanglingRef("outbound", oname, target, "loopback inbound"))
@@ -1254,7 +1261,11 @@ def build_wiring_graph(registry: Registry) -> WiringGraph:
     # outbound map, so a name missing from it is a typo; build-check skips a not-deployed inbound.
     for iname, iconn in sorted(registry.inbound.items()):
         target = iconn.spec.settings.get("reply_from")
-        if not isinstance(target, str) or not target:
+        if target is None or target == "":
+            continue
+        if not isinstance(target, str):
+            # As for reingress_to above: refused at load, reachable only by a later mutation.
+            dynamic.add(("inbound", iname))
             continue
         if target in outbound_names:
             edges.append(WiringEdge("inbound", iname, "outbound", target, "declared", "reply_from"))

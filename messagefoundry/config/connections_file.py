@@ -557,9 +557,11 @@ def _check_setting_types(
         checked = value
         is_default = isinstance(value, EnvRef)
         if is_default:
-            # An env() reference is legal on ANY setting, whether or not EnvRef is in the annotation:
-            # resolve_env_settings resolves every ref in the table regardless, so the annotation is not
-            # the authority on where a ref may be WRITTEN. NOTE the schema side answers that question
+            # An env() reference passes THIS check on any setting, whether or not EnvRef is in the
+            # annotation: resolve_env_settings resolves every ref in the table regardless, so the
+            # annotation is not the authority on where a ref may be WRITTEN. Other checks still refuse
+            # one on at least reingress_to and reply_from, in build_outbound_connection and
+            # build_inbound_connection, because those settings must name a connection statically. NOTE the schema side answers that question
             # NARROWLY -- connection_schema._accepts_env reports env False for a plain `str` setting --
             # so a GUI offers no env() control where this accepts one. Closing that gap means changing
             # the annotations or resolve_env_settings, both in wiring.py.

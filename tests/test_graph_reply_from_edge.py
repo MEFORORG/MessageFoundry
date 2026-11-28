@@ -176,11 +176,17 @@ def test_delete_impact_names_the_reply_from_referrer(
 
 
 def test_delete_impact_names_a_reply_from_written_as_an_env_default(tmp_path: Path) -> None:
-    # The wiring graph reads only a literal setting, so the index adds this referrer itself; delete
-    # impact and rename both read the index.
-    body = PY_CONNECTIONS.replace(
-        'reply_from="OB_PARTNER"', 'reply_from=env("REPLY_OB", default="OB_OTHER")'
-    ).replace("import Http,", "import Http, env,")
+    # The inbound build refuses an env() reply_from, but the settings dict stays mutable after
+    # inbound() returns, so a .py module can still set one. The wiring graph reads only a literal
+    # setting, so the index adds this referrer itself; delete impact and rename both read the index.
+    body = """from messagefoundry import Http, Rest, env, inbound, outbound
+
+spec = Http(port=18765, reply_from="OB_PARTNER")
+inbound("IB_REQ", spec, router="route_req")
+spec.settings["reply_from"] = env("REPLY_OB", default="OB_OTHER")
+outbound("OB_PARTNER", Rest(url="https://partner.example/ingest", capture_response=True))
+outbound("OB_OTHER", Rest(url="https://other.example/ingest"))
+"""
     config_dir = _config(tmp_path, "connections.py", body)
     referrers = delete_impact(
         build_reference_index(load_config(config_dir)), "outbound", "OB_OTHER"

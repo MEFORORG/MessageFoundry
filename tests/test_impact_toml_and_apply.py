@@ -637,10 +637,19 @@ def test_codeset_rename_moves_the_table_back_when_the_rename_lock_is_busy(
 
 
 def test_a_reply_from_env_default_naming_the_outbound_is_reported(tmp_path: Path) -> None:
-    """An env() default is no keyword literal the plan rewrites, so it is reported, not passed."""
-    body = PY_REPLY.replace(
-        'reply_from="OB_PARTNER"', 'reply_from=env("REPLY_OB", default="OB_PARTNER")'
-    ).replace("import Http,", "import Http, env,")
+    """An env() default is no keyword literal the plan rewrites, so it is reported, not passed.
+    The inbound build refuses an env() reply_from, so the module sets one after inbound() returns."""
+    declaration = (
+        'inbound("IB_HTTP", Http(port=18080, reply_from="OB_PARTNER"), router="r", '
+        "content_type=ContentType.JSON)"
+    )
+    assert declaration in PY_REPLY
+    body = PY_REPLY.replace("import Http,", "import Http, env,").replace(
+        declaration,
+        'spec = Http(port=18080, reply_from="OB_LITERAL")\n'
+        'inbound("IB_HTTP", spec, router="r", content_type=ContentType.JSON)\n'
+        'spec.settings["reply_from"] = env("REPLY_OB", default="OB_PARTNER")',
+    )
     config_dir = _config(tmp_path, {"conn.py": body})
     plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_PARTNER", "OB_UPSTREAM")
     assert plan.unresolved == (Reference("inbound", "IB_HTTP", "outbound", "OB_PARTNER"),)
@@ -649,9 +658,9 @@ def test_a_reply_from_env_default_naming_the_outbound_is_reported(tmp_path: Path
 # --- review round 1 (round-97e5c019) -------------------------------------------------------------
 
 
-def test_a_toml_reply_from_env_table_beside_a_literal_is_reported(tmp_path: Path) -> None:
-    """An env() table naming the outbound is reported per entry: a sibling entry's literal edit no
-    longer hides it (BACKLOG #5966)."""
+def test_a_toml_reply_from_env_table_beside_a_literal_is_refused_at_load(tmp_path: Path) -> None:
+    """An env() table naming the outbound was once loaded and reported per entry; the inbound build
+    now refuses it at load, whatever a sibling entry holds (BACKLOG #5966)."""
     toml = """\
 [[inbound]]
 name = "IB_HTTP"
@@ -675,8 +684,8 @@ reply_from = { env = "REPLY_OB", default = "OB_PARTNER" }
     head = "from messagefoundry import Rest, Send, handler, outbound, router\n\n"
     ob = 'outbound("OB_PARTNER", Rest(url="https://partner.example/ingest", capture_response=True))\n'
     config_dir = _config(tmp_path, {"connections.toml": toml, "logic.py": head + ob + logic})
-    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_PARTNER", "OB_UPSTREAM")
-    assert Reference("inbound", "IB_HTTP2", "outbound", "OB_PARTNER") in plan.unresolved
+    with pytest.raises(WiringError, match="'IB_HTTP2': reply_from must name an outbound"):
+        load_config(config_dir)
 
 
 def test_a_multi_line_literal_in_a_crlf_file_applies(tmp_path: Path) -> None:

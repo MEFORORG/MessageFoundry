@@ -9482,6 +9482,16 @@ def build_inbound_connection(
                 "ack_mode must be NONE"
             )
     _check_metadata(name, metadata)
+    # ADR 0154 D4: reply_from names an outbound, and build-check, the graph and rename all read it as
+    # a name, so an env() here would load and then always fail build-check. Refused here rather than
+    # only in Http(), because the settings dict stays mutable after the factory returns. The message
+    # withholds the value: an env() reference's repr carries its key and default (BACKLOG #5966).
+    reply_from = spec.settings.get("reply_from")
+    if reply_from is not None and (not isinstance(reply_from, str) or not reply_from.strip()):
+        raise WiringError(
+            f"inbound connection {name!r}: reply_from must name an outbound connection as a "
+            "literal string (value withheld); env() is not accepted here (ADR 0154)"
+        )
     # Listen sources bind an interface and can carry a per-connection bind_address + peer-IP allowlist.
     # DIMSE (the C-STORE SCP) and X12 are listeners like MLLP/TCP — all bind an interface.
     listens = spec.type in (

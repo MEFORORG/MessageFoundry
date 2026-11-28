@@ -2,10 +2,11 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """An outbound's ``reingress_to`` cannot be an ``env()``: ``build_outbound_connection`` in
 ``config/wiring.py``, which both the ``.py`` and the ``connections.toml`` paths reach, refuses a set
-value that is not a non-blank string, so the static wiring graph never meets an ``env()``
-``reingress_to`` it would have to draw or mark (BACKLOG #5966). These tests pin that refusal, from a
-``.py`` module and from ``connections.toml``, with and without a default, each with a literal
-control."""
+value that is not a non-blank string (BACKLOG #5966). These tests pin that refusal, from a ``.py``
+module and from ``connections.toml``, with and without a default, each with a literal control. The
+settings dict stays mutable after ``outbound()`` returns, so a ``.py`` module can still set an
+``env()`` there; the static wiring graph then marks the outbound dynamic rather than drop the edge
+silently, and a test pins that too."""
 
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from messagefoundry.config.graph import build_wiring_graph
 from messagefoundry.config.wiring import WiringError, load_config
 
 LOGIC = """\
@@ -115,3 +117,28 @@ def test_toml_literal_reingress_to_loads(tmp_path: Path) -> None:
     (config_dir / "loopback.py").write_text(TOML_LOOPBACK, encoding="utf-8")
     reg = load_config(config_dir)
     assert reg.outbound["OB_PARTNER"].spec.settings["reingress_to"] == "IB_LOOP"
+
+
+def test_env_reingress_to_set_after_outbound_marks_the_graph_dynamic(tmp_path: Path) -> None:
+    body = """from messagefoundry import MLLP, File, Loopback, env, inbound, outbound
+
+inbound("IB_REQ", File(directory="in_req"), router="route_req")
+inbound("IB_LOOP", Loopback(), router="route_loop")
+spec = MLLP(host="127.0.0.1", port=2575, reingress_to="IB_LOOP")
+outbound("OB_PARTNER", spec)
+spec.settings["reingress_to"] = env("LOOP_TARGET", default="IB_LOOP")
+outbound("OB_RESULT", File(directory="out_result"))
+"""
+    graph = build_wiring_graph(load_config(_config(tmp_path, "connections.py", body)))
+    assert graph.is_dynamic("outbound", "OB_PARTNER")
+    assert not graph.is_dynamic("outbound", "OB_RESULT")
+    assert graph.referrers("inbound", "IB_LOOP") == []
+    assert not graph.dangling
+
+
+def test_literal_reingress_to_is_not_dynamic(tmp_path: Path) -> None:
+    graph = build_wiring_graph(
+        load_config(_config(tmp_path, "connections.py", REINGRESS_PY.format(value='"IB_LOOP"')))
+    )
+    assert not graph.is_dynamic("outbound", "OB_PARTNER")
+    assert [e.relation for e in graph.referrers("inbound", "IB_LOOP")] == ["reingress_to"]
