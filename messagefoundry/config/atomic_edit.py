@@ -410,8 +410,10 @@ def replace_validated(
     (``ELOOP``). A ``path`` whose status cannot be read for any reason but there being no file to
     lose is refused too, as ``refused_error(message)``, or with no ``refused_error`` as the error
     the status read raised (:func:`_status_or_refuse`). On Windows a regular file whose owner
-    the edit cannot read or judge is refused as well, as :func:`_live_security` says. The private directory is removed either way, and a
-    stale one a killed editor of ``path`` left behind is removed first.
+    the edit cannot read or judge is refused as well, as :func:`_live_security` says. The private directory is removed either way. A
+    stale one a killed editor of ``path`` left behind is removed before this edit's candidate is
+    made, so an edit refused before that point, such as for a link, a status that cannot be read
+    or an owner that cannot be read or judged, leaves a stale one where it is.
 
     On Windows the replace rides out a momentary hold on either file, such as a virus scanner reading
     the new candidate. With ``refused_error`` set, a refusal building the candidate or making the
@@ -612,22 +614,33 @@ def _live_security(
     if status is None or not stat.S_ISREG(status.st_mode):
         return _LiveSecurity()
     if sys.platform == "win32":
-        owner = _owner_of(path)
+        from messagefoundry.store.store import _SDDL_OWNER, _read_dacl_sddl
+
+        sddl = _read_dacl_sddl(path, owner=True)
+        match = _SDDL_OWNER.search(sddl) if sddl is not None else None
+        owner = _canonical_sid(match.group(1)) if match is not None else None
         if owner is None:
             _log.warning(
                 "refused an edit of %s: its owner could not be read from its security descriptor",
                 scrub_log_argument(str(path)),
             )
-            message = (
-                f"{path.name} was not changed: this account could not read which account owns "
-                "it, so the edit could not keep that account's access to it. Give this account "
-                "the right to read the file's permissions, or edit it as the account that owns it. "
-                "Where it can read them, the file's security descriptor names no owner this account "
-                "can convert, or the file went away during the edit"
-            )
-            _refuse(path, errno.EACCES, message, refused_error)
+            if sddl is not None and match is None:
+                # Read, but with no owner in it: a volume that keeps no owner, such as FAT or
+                # exFAT, or a share that reports none. Fail-closed: no edit can keep one there.
+                cause = (
+                    "the volume or share that holds it keeps no owner for its files, so the edit "
+                    "could not tell whether another account owns it. Keep the config on a volume "
+                    "that keeps owners and access lists, such as NTFS"
+                )
+            else:
+                cause = (
+                    "this account could not read which account owns it, so the edit could not keep "
+                    "that account's access to it. Give this account the right to read the file's "
+                    "permissions, or edit it as the account that owns it"
+                )
+            _refuse(path, errno.EACCES, f"{path.name} was not changed: {cause}", refused_error)
         try:
-            foreign = _foreign_windows_owner(path, owner)
+            foreign = _foreign_windows_owner(owner)
         except _OwnerUndecided as exc:
             _log.warning(
                 "refused an edit of %s: %s (%s)",
@@ -677,8 +690,8 @@ class _OwnerUndecided(Exception):
     says what could not be read and what to do."""
 
 
-def _foreign_windows_owner(path: Path, owner: str) -> str | None:
-    """``owner``, the SID that owns ``path`` as :func:`_owner_of` read it, when that is not this
+def _foreign_windows_owner(owner: str) -> str | None:
+    """``owner``, the SID that owns the edited file, when that is not this
     process's account, else ``None``. ``None`` too for an owner many accounts hold, such as Users;
     the edit then makes the owner-only rewrite, which grants the editing account alone. Raises
     :class:`_OwnerUndecided` when this process's token cannot be read, whatever the owner, or, for
@@ -702,9 +715,12 @@ def _foreign_windows_owner(path: Path, owner: str) -> str | None:
         # Before the broad-owner check: with no token the edit could not restrict the file to
         # this account either, so even a broad owner's file would keep the staging list.
         raise _OwnerUndecided(
-            "this process's account could not be read from its token, so the edit could neither "
-            "restrict the file to it nor tell whether another account owns the file and must keep "
-            "its access to it. Edit it once this process's token can be read"
+            "this process's account could not be read from its own access token, so the edit "
+            "could neither restrict the file to it nor tell whether another account owns the file "
+            "and must keep its access to it. The cause is this process's own token, not the file: "
+            "check that the process runs as an ordinary signed-in or service account rather than "
+            "a restricted or impersonated one, and the warning this edit logged; run the edit "
+            "again in a new session of that account"
         )
     # An owner many accounts hold is never granted the file: the owner-only rewrite drops it.
     if _is_broad_group(owner) or _is_package_sid(owner):
@@ -718,10 +734,12 @@ def _foreign_windows_owner(path: Path, owner: str) -> str | None:
         except RestrictedFileError as exc:
             # The caller logs the refusal, with this cause.
             raise _OwnerUndecided(
-                "this process's groups could not be read, so the edit could not tell whether "
-                "the Administrators group that owns the file is this account's own and must "
-                "keep its access to it. Edit it from an elevated session, or as the account "
-                "the engine runs as"
+                "this process's groups could not be read from its own access token, so the "
+                "edit could not tell whether the Administrators group that owns the file is this "
+                "account's own and must keep its access to it. The cause is this process's own "
+                "token, not the file: check the warning this edit logged, and run the edit again "
+                "in a new session; or, as an administrator, take ownership of the file for the "
+                "account the engine runs as, so no group's membership has to be read"
             ) from exc
     return owner
 

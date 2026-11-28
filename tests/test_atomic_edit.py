@@ -639,9 +639,7 @@ def test_a_foreign_owners_file_can_be_edited_again_on_windows(
         monkeypatch.setattr(store_mod, "_current_user_sid", lambda: _EDITOR_SID)
     else:
         engine = _SERVICE_SID
-        monkeypatch.setattr(
-            atomic_edit, "_foreign_windows_owner", lambda _path, _owner: _SERVICE_SID
-        )
+        monkeypatch.setattr(atomic_edit, "_foreign_windows_owner", lambda _owner: _SERVICE_SID)
 
     for text in (b"x = 1\n", b"x = 2\n"):
         atomic_edit.replace_validated(path, text, _noop)
@@ -928,7 +926,7 @@ def test_who_counts_as_another_owner(
     path = tmp_path / "x.toml"
     read = atomic_edit._owner_of(path)
     assert read is not None
-    assert atomic_edit._foreign_windows_owner(path, read) == foreign
+    assert atomic_edit._foreign_windows_owner(read) == foreign
 
 
 @windows_only
@@ -1013,7 +1011,14 @@ def test_an_owner_that_cannot_be_read_is_refused_on_windows(
     monkeypatch.setattr(atomic_edit, "_secure_file", lambda target, **_kw: secured.append(target))
 
     expected: type[Exception] = refusal if refusal is not None else OSError
-    with pytest.raises(expected, match="could not read which account owns it") as caught:
+    # A descriptor read with no owner in it is a volume that keeps none: its remedy is the volume.
+    match = (
+        "could not read which account owns it"
+        if descriptor is None
+        else "keeps no owner for its files.*on a volume that keeps owners and access lists, "
+        "such as NTFS"
+    )
+    with pytest.raises(expected, match=match) as caught:
         atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=refusal)
 
     if refusal is None:
