@@ -16868,7 +16868,8 @@ class AuthService:
                     # anything was granted. A correct password on a session lost at its stamp or
                     # rotation keeps ok true, so its row does not read as a session already gone,
                     # which judges no password (BACKLOG #5900). ok is false on at least a wrong
-                    # password and on a proof that could not establish the account.
+                    # password, a session already gone, a demoted directory account, and a
+                    # proof whose re-read of the account found no row.
                     "ok": ok,
                     "provider": identity.auth_provider.value,
                     "purpose": purpose,
@@ -16929,20 +16930,26 @@ class AuthService:
                     # retires that token -- asking after would refuse every such grant on a session
                     # that is perfectly fine. It covers every action in _PENDING_REFUSED_ACTIONS,
                     # session_terminate too (#1951).
-                    if purpose is None:
-                        grant_refused = False
-                        grant_checked = True
-                    elif (
-                        not stamp.refused
-                        and await self._load_session(hash_token(token)) is not None
+                    # The check reads the session only for an action in that set, and fails
+                    # closed on one it cannot load, so its true there would name a factor refusal
+                    # that never ran (BACKLOG #5900). So a session already gone, at least revoked
+                    # under the ceremony or ended by its stamp's failed seal, is not checked:
+                    # refused, so nothing is minted, and the row's grant_refused reads null. A
+                    # revoke landing between this read and the check's own is not seen.
+                    if (
+                        purpose is None
+                        or purpose not in self._PENDING_REFUSED_ACTIONS
+                        or (
+                            not stamp.refused
+                            and await self._load_session(hash_token(token)) is not None
+                        )
                     ):
-                        grant_refused = await self._factor_binding_is_blocked(token, purpose)
+                        grant_refused = (
+                            purpose is not None
+                            and await self._factor_binding_is_blocked(token, purpose)
+                        )
                         grant_checked = True
                     else:
-                        # The session is gone, at least revoked under the ceremony or ended by
-                        # its stamp's failed seal, so the check would fail closed on it and its
-                        # true would name a factor refusal that never ran (BACKLOG #5900). Refused,
-                        # so nothing is minted, but the row's grant_refused reads null.
                         grant_refused = True
                     # (2) Rotate. Past this line `token` no longer authenticates.
                     elevation = await self._elevated(

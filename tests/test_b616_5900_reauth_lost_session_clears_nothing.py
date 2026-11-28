@@ -1286,7 +1286,7 @@ async def test_a_lost_reauth_row_names_the_proof_and_the_loss_apart(
 ) -> None:
     """BACKLOG #5900, the row's remainder. A correct password on a session lost at its stamp or
     rotation writes ``ok`` true beside ``session_lost`` true, reviewed as not a bug: ``ok`` is the
-    credential verdict, and ``session_lost`` says nothing was granted. Writing the elevation's
+    re-proof's verdict, and ``session_lost`` says nothing was granted. Writing the elevation's
     outcome into ``ok`` instead would make this row read exactly as the control's below, so the
     audit trail would lose that someone holding the session proved the account's password.
 
