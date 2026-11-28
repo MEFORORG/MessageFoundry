@@ -1055,3 +1055,43 @@ def test_a_router_filtering_with_an_empty_constructor_keeps_the_rename_resolved(
     )
     plan = plan_rename(load_config(config_dir), config_dir, "handler", "h_p", "h_new")
     assert plan.unresolved == ()
+
+
+def test_a_router_returning_an_empty_dict_on_one_branch_keeps_the_rename_resolved(
+    tmp_path: Path,
+) -> None:
+    """``return dict()`` is iterated for its elements like ``return {}``: it names no handler, so
+    a router returning ``["h_p"]`` on its other branch renames cleanly, as on main."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _HEAD + 'inbound("IB_P", MLLP(port=2949), router="r_d")\n'
+            'outbound("OB_A", MLLP(host="127.0.0.1", port=6949))\n\n\n'
+            '@router("r_d")\ndef r_d(msg):\n    if msg is None:\n        return dict()\n'
+            '    return ["h_p"]\n\n\n'
+            '@handler("h_p")\ndef h_p(msg):\n    return Send("OB_A", msg)\n'
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "handler", "h_p", "h_new")
+    assert plan.unresolved == ()
+    apply_rename(plan)
+    assert 'return ["h_new"]' in _text(config_dir)
+
+
+def test_an_empty_collector_filled_by_update_is_a_known_false_success(tmp_path: Path) -> None:
+    """KNOWN GAP, pinned so it is named (BACKLOG #5980): a zero-argument ``set()`` is never held,
+    and the scan does not track ``out.update(TARGETS)``, so the plan reports clean and ``--apply``
+    leaves ``TARGETS`` naming the old outbound. When this test starts failing, the gap is closed:
+    replace it with one asserting the referrer is reported or rewritten."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _HEAD + 'TARGETS = ["OB_OLD"]\n\n' + _WIRE + '@handler("h_p")\n'
+            "def h_p(msg):\n    out = set()\n    out.update(TARGETS)\n"
+            "    return [Send(d, msg) for d in out]\n"
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == ()
+    apply_rename(plan)
+    assert 'TARGETS = ["OB_OLD"]' in _text(config_dir)

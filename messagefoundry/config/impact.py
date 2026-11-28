@@ -799,7 +799,9 @@ def _referrer_sites(
     (recorded in ``toml_targets`` instead). ``held``, when given, gets ``True`` appended when a
     module container a role reads holds ``old``, located or not, a value passed where it is
     never rewritten may hold it, or a role takes the return of a call no scanned function answers
-    by name (at least a builtin, or a function from outside the config); ``opaque`` gets ``True``
+    by name (at least a builtin other than a zero-argument ``set()``, ``list()``, ``tuple()``,
+    ``frozenset()`` or ``dict()``, which is never held, or a function from outside the config);
+    ``opaque`` gets ``True``
     when a role reads a value the scan cannot follow.
 
     A router/handler's sites are its own body and, for a handler, its ``accepts=`` predicate's; for a
@@ -872,7 +874,7 @@ def _referrer_sites(
         # A role that takes the return of a call no scanned function answers by name -- at least a
         # builtin such as ``str(TARGET)``, or a module-level lambda -- carries a value the scan never
         # sees, so the referrer is unresolved rather than reported clean (BACKLOG #5980).
-        unfollowable = {name for scan in scans for name in scan.unfollowable | scan.iter_calls}
+        unfollowable = {name for scan in scans for name in scan.unfollowable}
         unfollowed_call = not unfollowable <= {func.__name__ for _depth, func, *_rest in funcs}
         complete = complete and not unfollowed_call
         if held is not None and unfollowed_call:
@@ -1935,14 +1937,9 @@ def _carried_call(
             _carried(call.args[1], values, seen, flow)
     elif (helper := _helper_name(call.func, flow.modules)) is not None:
         flow.calls.add(helper)
-        # The builtin set(), list() or dict() builds an empty collector, which carries no name; a
-        # config function of that name is still followed through ``calls`` (BACKLOG #5980).
-        if not (
-            helper in _EMPTY_CONSTRUCTORS
-            and isinstance(call.func, ast.Name)
-            and not call.args
-            and not call.keywords
-        ):
+        # The builtin set(), list() or dict() builds an empty collector; a config function of that
+        # name is still followed through ``calls`` (BACKLOG #5980).
+        if not _is_empty_constructor(call):
             flow.unfollowable.add(helper)
         # The helper's name is read here for its return value, which is in a role.
         flow.read.add(_key(call.func))
@@ -1951,6 +1948,17 @@ def _carried_call(
             _carried(root, values, seen, flow)
         for root in _slot_arguments(call, flow.iter_passes.get(helper, ())):
             _carried_elements(root, values, seen, flow)
+
+
+def _is_empty_constructor(call: ast.Call) -> bool:
+    """Whether ``call`` is a zero-argument ``set()``, ``list()``, ``tuple()``, ``frozenset()`` or
+    ``dict()`` by its bare name."""
+    return (
+        _call_name(call.func) in _EMPTY_CONSTRUCTORS
+        and isinstance(call.func, ast.Name)
+        and not call.args
+        and not call.keywords
+    )
 
 
 def _carried_elements(
@@ -1995,6 +2003,8 @@ def _carried_elements(
         # A helper's return taken for its elements: the helper is scanned for its returned
         # elements, and a pass-through argument is iterated with it.
         flow.iter_calls.add(helper)
+        if not _is_empty_constructor(expr):
+            flow.unfollowable.add(helper)
         flow.read.add(_key(expr.func))
         for root in _slot_arguments(
             expr, [*flow.passes.get(helper, ()), *flow.iter_passes.get(helper, ())]
