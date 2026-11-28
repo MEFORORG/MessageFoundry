@@ -1881,8 +1881,8 @@ def _local_values(scope: _FunctionNode) -> dict[str, list[ast.expr]]:
     comprehension iterable, or collected through a list or set method. Flow-insensitive: every
     value a name is ever given counts."""
     values: dict[str, list[ast.expr]] = {}
-    # Only a name the function binds is its own collector: a module global filled in place
-    # (``TARGETS.append(...)``, ``ROUTES.setdefault(...)``) is untracked.
+    # A name the function does not bind is a module global: filled in place
+    # (``TARGETS.append(...)``), it is read both as the global and for what it is filled with.
     args = scope.args
     own = {a.arg for a in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
     own |= {a.arg for a in (args.vararg, args.kwarg) if a is not None} | {
@@ -1925,8 +1925,12 @@ def _local_values(scope: _FunctionNode) -> dict[str, list[ast.expr]]:
                 isinstance(node.op, ast.Add) and not extends
             ):
                 untracked(node.target)
-            elif extends or isinstance(node.op, (ast.BitOr, ast.BitXor)):
+            elif extends or (
+                isinstance(node.op, (ast.BitOr, ast.BitXor)) and _keys_visible(node.value)
+            ):
                 _bind(node.target, node.value, values, element=False)
+            elif isinstance(node.op, (ast.BitOr, ast.BitXor)):
+                untracked(node.target)
         elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
             stores(node.target)
             _bind(node.target, node.iter, values, element=True)
@@ -1937,13 +1941,18 @@ def _local_values(scope: _FunctionNode) -> dict[str, list[ast.expr]]:
             and node.func.attr in (*_COLLECTOR_METHODS, "setdefault", "__setitem__")
         ):
             name = node.func.value.id
+            if name not in own and name not in values:
+                # A module global filled in place is read as the global too (the marker), as well
+                # as for what it is filled with.
+                values[name] = [ast.Name(id=name, ctx=ast.Store())]
             if (
-                # A module global filled in place: its own binding and what it is filled with
-                # would both have to be read, so it is not tracked.
-                name not in own
-                or node.keywords
+                node.keywords
                 or node.func.attr == "__setitem__"
                 or any(isinstance(arg, ast.Starred) for arg in node.args)
+                # dict.update(pairs) keys the dict by each pair's first item, which the scan does
+                # not pair, so only a fill whose keys it can see is followed.
+                or node.func.attr == "update"
+                and not all(_keys_visible(arg) for arg in node.args)
             ):
                 # out.update(OB_X=1) keys a dict by an identifier, which no literal rewrite reaches.
                 untracked(node.func.value)
@@ -1953,11 +1962,23 @@ def _local_values(scope: _FunctionNode) -> dict[str, list[ast.expr]]:
                 entry = ast.Dict(keys=[node.args[0]], values=[default])
                 values.setdefault(name, []).append(entry)
             elif node.func.attr == "update":
-                # set.update takes any number of iterables.
+                # set.update takes any number of iterables, each checked above.
                 values.setdefault(name, []).extend(node.args)
             elif node.args:
                 values.setdefault(name, []).append(node.args[-1])
     return values
+
+
+def _keys_visible(expr: ast.expr) -> bool:
+    """Whether the scan sees the keys ``expr`` fills a set or dict with: a dict or set display or
+    comprehension, or a ``set(...)``/``frozenset(...)`` copy, none of which yields pairs."""
+    return isinstance(expr, (ast.Dict, ast.DictComp, ast.Set, ast.SetComp)) or (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id in ("set", "frozenset")
+        and len(expr.args) == 1
+        and not expr.keywords
+    )
 
 
 def _bind(
@@ -2042,6 +2063,9 @@ def _carried(
         _carried(expr.value, values, seen, flow)
     elif isinstance(expr, ast.Call):
         _carried_call(expr, values, seen, flow)
+    elif isinstance(expr, ast.Name) and isinstance(expr.ctx, ast.Store):
+        # The marker for a module global filled in place: its own binding is read too.
+        flow.unbound.add(expr.id)
     elif isinstance(expr, ast.Name):
         flow.read.add(_key(expr))
         if expr.id not in values or expr.id in flow.params:
@@ -2070,7 +2094,12 @@ def _carried_call(
     elif (
         isinstance(call.func, ast.Attribute)
         and called in ("get", "copy")
-        and _helper_name(call.func, flow.modules) is None
+        and (
+            _helper_name(call.func, flow.modules) is None
+            # A local or parameter named like a module imported elsewhere in the file is no module.
+            or isinstance(call.func.value, ast.Name)
+            and (call.func.value.id in values or call.func.value.id in flow.params)
+        )
     ):
         _carried(call.func.value, values, seen, flow)
         if called == "get" and len(call.args) > 1:
@@ -2171,6 +2200,8 @@ def _carried_elements(
     elif isinstance(expr, ast.BoolOp):
         for value in expr.values:
             _carried_elements(value, values, seen, flow)
+    elif isinstance(expr, ast.Name) and isinstance(expr.ctx, ast.Store):
+        flow.iterated.add(expr.id)
     elif isinstance(expr, ast.Name):
         flow.read.add(_key(expr))
         if expr.id not in values or expr.id in flow.params:

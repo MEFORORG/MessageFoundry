@@ -187,6 +187,11 @@ def test_a_starred_or_splatted_target_reports_the_referrer(
         "    out = dict()\n    out.update(dict(OB_OLD=1))\n",
         "    out = dict()\n    out.update(OB_OLD=1)\n",
         "    out = dict(OB_OLD=1)\n",
+        # An update or |= from a name may be a dict over pairs, keyed by each pair's first item.
+        "    out = set()\n    out.update(TARGETS)\n",
+        "    out = dict()\n    out.update(TARGETS)\n",
+        "    out = {}\n    out.update(TARGETS)\n",
+        "    out = set()\n    out |= TARGETS\n",
     ],
 )
 def test_a_collector_filled_in_a_form_the_scan_does_not_pair_reports_the_referrer(
@@ -207,18 +212,17 @@ def test_a_collector_filled_in_a_form_the_scan_does_not_pair_reports_the_referre
 @pytest.mark.parametrize(
     "fill",
     [
-        "    out = set()\n    out.update(TARGETS)\n",
-        "    out = dict()\n    out.update(TARGETS)\n",
-        "    out = {}\n    out.update(TARGETS)\n",
+        "    out = set()\n    out.update(set(TARGETS))\n",
+        "    out = {}\n    out.update({TARGETS[0]: 1})\n",
         "    out = set()\n    out |= set(TARGETS)\n",
         "    out = {}\n    out.setdefault(TARGETS[0], 1)\n",
     ],
 )
 def test_a_collector_filled_by_update_is_renamed(tmp_path: Path, fill: str) -> None:
-    """``out.update(TARGETS)`` and ``out |= ...`` give ``out`` the elements of ``TARGETS``, and
-    ``out.setdefault(k, v)`` keys it by ``k``, so the module binding is rewritten. Before, a
-    ``set()`` or ``dict()`` collector planned clean and kept the old name, and a ``{}`` one or a
-    ``setdefault`` was reported unresolved."""
+    """An update or ``|=`` whose keys the scan can see (a ``set(...)`` copy, a dict display) gives
+    ``out`` those keys, and ``out.setdefault(k, v)`` keys it by ``k``, so the module binding is
+    rewritten. Before, a ``set()`` collector planned clean and kept the old name, and a ``{}`` one
+    or a ``setdefault`` was reported unresolved."""
     config_dir = _write(
         tmp_path,
         {
@@ -309,7 +313,7 @@ def test_an_update_with_several_iterables_renames_each(tmp_path: Path) -> None:
         {
             "mod.py": _handler(
                 'TARGETS = ["OB_OLD"]\nOTHER = ["OB_A"]\n',
-                "    out = set()\n    out.update(TARGETS, OTHER)\n"
+                "    out = set()\n    out.update(set(TARGETS), set(OTHER))\n"
                 "    return [Send(d, msg) for d in out]\n",
             )
         },
@@ -339,24 +343,62 @@ def test_a_nested_parameter_named_like_a_helper_does_not_hide_it(tmp_path: Path)
 
 
 @pytest.mark.parametrize(
-    ("module", "fill"),
+    ("module", "fill", "renamed"),
     [
         # The module binding holds the name: main read TARGETS as a local and left it.
-        ('TARGETS = ["OB_OLD"]\n', '    TARGETS.append("OB_A")\n'),
-        # What the module list is filled with holds it.
-        ('TARGETS = []\nOTHER = "OB_OLD"\n', "    TARGETS.append(OTHER)\n"),
-        ('TARGETS = []\nOTHER = ["OB_OLD"]\n', "    TARGETS.extend(OTHER)\n"),
+        ('TARGETS = ["OB_OLD"]\n', '    TARGETS.append("OB_A")\n', 'TARGETS = ["OB_NEW"]'),
+        # What the module list is filled with holds it, as main renamed.
+        ('TARGETS = []\nOTHER = "OB_OLD"\n', "    TARGETS.append(OTHER)\n", 'OTHER = "OB_NEW"'),
+        ('TARGETS = []\nOTHER = ["OB_OLD"]\n', "    TARGETS.extend(OTHER)\n", 'OTHER = ["OB_NEW"]'),
     ],
 )
-def test_a_module_list_filled_in_place_reports_the_referrer(
-    tmp_path: Path, module: str, fill: str
+def test_a_module_list_filled_in_place_reads_the_global_and_the_fill(
+    tmp_path: Path, module: str, fill: str, renamed: str
 ) -> None:
+    """A module list filled in place is read both as the global and for what it is filled with,
+    so either binding is rewritten."""
     config_dir = _write(
         tmp_path,
         {"mod.py": _handler(module, fill + "    return [Send(d, msg) for d in TARGETS]\n")},
     )
     plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == ()
+    apply_rename(plan)
+    assert renamed in _text(config_dir)
+
+
+def test_a_dict_updated_from_pairs_reports_the_referrer(tmp_path: Path) -> None:
+    """``dict.update(PAIRS)`` keys the dict by each pair's first item: the plan rewrote the
+    pair's second item, a data value the handler never sends to."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _handler(
+                'PAIRS = [("OB_A", "OB_OLD")]\n',
+                "    out = {}\n    out.update(PAIRS)\n    return [Send(d, msg) for d in out]\n",
+            )
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
     assert plan.unresolved == (_H_P,)
+
+
+def test_a_local_dict_named_like_a_module_imported_elsewhere_is_the_local(tmp_path: Path) -> None:
+    """``cfg.get(...)`` on a local dict is a dict read even when another function imports a module
+    as ``cfg``, so the literal is rewritten, as on main."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _handler(
+                "def _other():\n    import json as cfg\n    return cfg\n",
+                '    cfg = {"adt": "OB_OLD"}\n    return Send(cfg.get("adt"), msg)\n',
+            )
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == ()
+    apply_rename(plan)
+    assert 'cfg = {"adt": "OB_NEW"}' in _text(config_dir)
 
 
 @pytest.mark.parametrize(
