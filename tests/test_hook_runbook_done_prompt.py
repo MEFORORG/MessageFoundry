@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""The runbook done prompt: a PostToolUse hook that hands a session the read_batch.py --done command
-when a command it ran opened a pull request naming a runbook batch (owner instruction 2026-11-28).
+"""The runbook done prompt: a Stop hook that blocks a turn once when it opened a pull request naming
+a runbook batch and ran no read_batch.py --done for it (owner instruction and owner decision "Stop,
+block once", 2026-11-28).
 
-The hook runs end to end through pwsh, as the installed shim runs it, with the hook input on stdin.
-The helper's claim reading is tested directly, since a real claims registry is shared state."""
+The hook runs end to end through pwsh, as the installed shim runs it, with a Stop input on stdin and
+a transcript written here. The helper's matching is also tested directly, on every platform."""
 
 from __future__ import annotations
 
@@ -26,19 +27,20 @@ HOOK = ROOT / "scripts" / "hooks" / "runbook-done-prompt.ps1"
 HELPER = ROOT / "scripts" / "hooks" / "runbook_done_prompt.py"
 INSTALLER = ROOT / "scripts" / "coord" / "install-coordination.ps1"
 HOOK_REL = "scripts/hooks/runbook-done-prompt.ps1"
+SESSION = "sess-1234abcd"
+PR_URL = "https://github.com/MEFORORG/MessageFoundry/pull/3410"
 TIMEOUT = 60
+
+_SRC = INSTALLER.read_text(encoding="utf-8")
+_m = re.search(r"\$BATCH_DONE_MARKER\s*=\s*\"([^\"]+)\"", _SRC)
+assert _m, "the installer lost $BATCH_DONE_MARKER"
+MARKER = _m.group(1)
 
 
 def _need_pwsh() -> None:
     # Per test, not per module: the helper tests below run on every platform.
     if shutil.which("pwsh") is None or os.name != "nt":
         pytest.skip("the hook and the installer need pwsh on Windows")
-
-
-_SRC = INSTALLER.read_text(encoding="utf-8")
-_m = re.search(r"\$BATCH_DONE_MARKER\s*=\s*\"([^\"]+)\"", _SRC)
-assert _m, "the installer lost $BATCH_DONE_MARKER"
-MARKER = _m.group(1)
 
 
 def _helper() -> ModuleType:
@@ -63,37 +65,78 @@ def repo(tmp_path: Path) -> Path:
         subprocess.run(["git", "-C", str(r), *args], check=True, capture_output=True)
     (r / "f.txt").write_text("x", encoding="utf-8")
     subprocess.run(["git", "-C", str(r), "add", "f.txt"], check=True, capture_output=True)
-    subprocess.run(
-        ["git", "-C", str(r), "commit", "-qm", "init"],
-        check=True,
-        capture_output=True,
-    )
+    subprocess.run(["git", "-C", str(r), "commit", "-qm", "init"], check=True, capture_output=True)
     return r
 
 
+# ------------------------------------------------------------------------- transcript builders
+
+
+def prompt(text: str = "open the PR") -> dict[str, Any]:
+    return {"type": "user", "message": {"role": "user", "content": text}}
+
+
+def call(tid: str, command: str, cwd: Path, tool: str = "Bash") -> dict[str, Any]:
+    return {
+        "type": "assistant",
+        "cwd": str(cwd),
+        "message": {
+            "content": [
+                {"type": "tool_use", "id": tid, "name": tool, "input": {"command": command}}
+            ]
+        },
+    }
+
+
+def result(tid: str, stdout: str, is_error: bool = False) -> dict[str, Any]:
+    return {
+        "type": "user",
+        "message": {
+            "content": [
+                {"type": "tool_result", "tool_use_id": tid, "content": stdout, "is_error": is_error}
+            ]
+        },
+        "toolUseResult": {"stdout": stdout, "stderr": "", "interrupted": False},
+    }
+
+
+def created(repo: Path, cmd: str, tid: str = "t1", tool: str = "Bash") -> list[dict[str, Any]]:
+    return [call(tid, cmd, repo, tool), result(tid, PR_URL + "\n")]
+
+
+def write_transcript(tmp_path: Path, entries: list[dict[str, Any]]) -> Path:
+    t = tmp_path / "transcript.jsonl"
+    t.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+    return t
+
+
+def stop_input(repo: Path, transcript: Path, active: bool = False) -> str:
+    return json.dumps(
+        {
+            "session_id": SESSION,
+            "hook_event_name": "Stop",
+            "stop_hook_active": active,
+            "transcript_path": str(transcript),
+            "cwd": str(repo),
+        }
+    )
+
+
 def _env(tmp_path: Path) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_REMOTE",)}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("CLAUDE_CODE_REMOTE", "CLAUDE_CODE_HOST_SCHEDULED_RUN")
+    }
+    env["CLAUDE_CODE_SESSION_ATTENDED"] = "1"
     env["MEFOR_RUNBOOK_PROMPT"] = "on"
     env["MEFOR_RUNBOOK_PYTHON"] = sys.executable
     env["MEFOR_RUNBOOK_READ_BATCH"] = r"C:\skills\batch\read_batch.py"
+    env["MEFOR_RUNBOOK_DONE_STATE_DIR"] = str(tmp_path / "state")
     temp = tmp_path / "temp"
     temp.mkdir(exist_ok=True)
     env["TMP"] = env["TEMP"] = str(temp)
     return env
-
-
-def payload(repo: Path, command: str, response: object, tool: str = "Bash", **extra: Any) -> str:
-    return json.dumps(
-        {
-            "session_id": "sess-1234abcd",
-            "hook_event_name": "PostToolUse",
-            "cwd": str(repo),
-            "tool_name": tool,
-            "tool_input": {"command": command},
-            "tool_response": response,
-            **extra,
-        }
-    )
 
 
 def run_hook(
@@ -113,129 +156,128 @@ def run_hook(
     )
 
 
-def context(proc: subprocess.CompletedProcess[str]) -> str:
+def stop(repo: Path, tmp_path: Path, entries: list[dict[str, Any]], **kw: Any) -> str:
+    """Run one Stop over these entries; the block reason, or '' for no block."""
+    env = kw.pop("env", None)
+    proc = run_hook(
+        repo, tmp_path, stop_input(repo, write_transcript(tmp_path, entries), **kw), env
+    )
     assert proc.returncode == 0, proc.stderr
+    if not proc.stdout:
+        return ""
     out = json.loads(proc.stdout)
-    assert set(out) == {"hookSpecificOutput"}, "a decision key or anything else would be a block"
-    spec = out["hookSpecificOutput"]
-    assert spec["hookEventName"] == "PostToolUse"
-    text: str = spec["additionalContext"]
-    return text
+    assert set(out) == {"decision", "reason"} and out["decision"] == "block", out
+    reason: str = out["reason"]
+    return reason
 
 
-def ok(url: str = "https://github.com/MEFORORG/MessageFoundry/pull/3410") -> dict[str, Any]:
-    return {"stdout": url + "\n", "stderr": "", "interrupted": False}
+# ------------------------------------------------------------------------------- the hook
 
 
-def test_gh_pr_create_naming_batch_20014_prints_the_done_reminder(
-    repo: Path, tmp_path: Path
-) -> None:
-    cmd = 'gh pr create --title "Batch 20014: runbook done hook (BACKLOG #5850, #5851)" --body x'
-    text = context(run_hook(repo, tmp_path, payload(repo, cmd, ok())))
-    print(text)
+def test_a_turn_that_opened_a_batch_pr_without_done_blocks_once(repo: Path, tmp_path: Path) -> None:
+    entries = [
+        prompt(),
+        *created(repo, 'gh pr create --title "Batch 20014: hooks (BACKLOG #5850)" --body x'),
+    ]
+    reason = stop(repo, tmp_path, entries)
+    print(reason)
     sha = subprocess.run(
         ["git", "-C", str(repo), "rev-parse", "--short=11", "HEAD"],
         capture_output=True,
         text=True,
         check=True,
     ).stdout.strip()
-    assert "--done 20014 " in text
-    assert '--state "PR OPEN"' in text
-    assert f'--note "engine PR 3410 ({sha}) open"' in text
-    assert '--row 5850="In engine PR 3410 (batch 20014)"' in text
-    assert '--holder "<the text you gave --take>"' in text
-    # A Bash tool call: paths single-quoted, since bash eats an unquoted backslash.
-    assert r" 'C:\skills\batch\read_batch.py' --done 20014 " in text
-    assert "--state MERGED" in text and "PARTIAL" in text
+    assert "--done 20014 " in reason
+    assert '--state "PR OPEN"' in reason
+    assert f'--note "engine PR 3410 ({sha}) open"' in reason
+    assert '--row 5850="In engine PR 3410 (batch 20014)"' in reason
+    assert " 'C:\\skills\\batch\\read_batch.py' --done 20014 " in reason, "bash single quotes"
+    assert "--state MERGED" in reason and "PARTIAL" in reason
+    # The second Stop of the same session, over the same turn, does not block again.
+    assert stop(repo, tmp_path, entries) == ""
 
 
-def test_a_rest_create_is_recognised(repo: Path, tmp_path: Path) -> None:
-    cmd = (
-        "gh api -X POST repos/MEFORORG/MessageFoundry/pulls -f title='batch 20014 hooks' "
-        "-f head=nosuchbranch -f base=main"
+def test_the_same_turn_with_done_run_does_not_block(repo: Path, tmp_path: Path) -> None:
+    done = (
+        r"C:\py\python.exe C:\skills\batch\read_batch.py --done 20014 --holder h "
+        '--state "PR OPEN" --note n'
     )
-    body = json.dumps(
-        {"number": 3411, "html_url": "https://github.com/MEFORORG/MessageFoundry/pull/3411"}
-    )
-    text = context(run_hook(repo, tmp_path, payload(repo, cmd, {"stdout": body, "stderr": ""})))
-    assert "--done 20014 " in text
-    assert "engine PR 3411 (<head sha>) open" in text
+    entries = [
+        prompt(),
+        *created(repo, 'gh pr create --title "Batch 20014: hooks" --body x'),
+        call("t2", done, repo),
+        result("t2", "recorded"),
+    ]
+    assert stop(repo, tmp_path, entries) == ""
 
 
-def test_a_rest_create_with_fields_and_no_method_is_a_post(repo: Path, tmp_path: Path) -> None:
-    cmd = "gh api repos/{owner}/{repo}/pulls -f title='Batch 77 work' -f head=x -f base=main"
-    body = json.dumps({"number": 12, "html_url": "https://github.com/MEFORORG/korus/pull/12"})
-    text = context(run_hook(repo, tmp_path, payload(repo, cmd, {"stdout": body})))
-    assert "--done 77 " in text and "korus PR 12" in text
+def test_a_done_that_failed_still_blocks(repo: Path, tmp_path: Path) -> None:
+    entries = [
+        prompt(),
+        *created(repo, 'gh pr create --title "Batch 20014: hooks" --body x'),
+        call("t2", "read_batch.py --done 20014 --state MERGED", repo),
+        result("t2", "R6 refused", is_error=True),
+    ]
+    assert "--done 20014 " in stop(repo, tmp_path, entries)
 
 
 @pytest.mark.parametrize(
-    "cmd",
+    "entries_of",
     [
-        "git status",
-        "gh pr view 3410 --json title",
-        "gh api repos/MEFORORG/MessageFoundry/pulls --jq '.[].number'",
-        "gh api -X GET repos/MEFORORG/MessageFoundry/pulls -f state=open",
-        "echo 'batch 20014'",
+        lambda r: [prompt(), call("t1", "git status", r), result("t1", "clean")],
+        # The PR was opened in an earlier turn: a prompt typed since starts a new one.
+        lambda r: [prompt(), *created(r, 'gh pr create -t "Batch 20014"'), prompt("thanks")],
+        # A create that failed.
+        lambda r: [
+            prompt(),
+            call("t1", 'gh pr create -t "Batch 20014"', r),
+            result("t1", "pull request create failed", is_error=True),
+        ],
+        # A PR with no batch and no claimed row.
+        lambda r: [prompt(), *created(r, 'gh pr create -t "Fix a typo"')],
     ],
 )
-def test_a_non_pr_command_prints_nothing(repo: Path, tmp_path: Path, cmd: str) -> None:
-    proc = run_hook(repo, tmp_path, payload(repo, cmd, ok()))
-    assert proc.returncode == 0
-    assert proc.stdout == ""
-
-
-@pytest.mark.parametrize(
-    "response",
-    [
-        {"stdout": "", "stderr": "pull request create failed: GraphQL error", "interrupted": False},
-        {
-            "stdout": "",
-            "stderr": "a pull request for branch x into branch main already exists:\n"
-            "https://github.com/MEFORORG/MessageFoundry/pull/3300",
-        },
-        {"stdout": "https://github.com/MEFORORG/MessageFoundry/pull/3410", "interrupted": True},
-        {"stdout": "https://github.com/MEFORORG/MessageFoundry/pull/3410", "exitCode": 1},
-    ],
-)
-def test_a_failed_create_prints_nothing(repo: Path, tmp_path: Path, response: object) -> None:
-    cmd = 'gh pr create --title "Batch 20014" --body x'
-    proc = run_hook(repo, tmp_path, payload(repo, cmd, response))
-    assert proc.returncode == 0, proc.stderr
-    assert proc.stdout == ""
-
-
-def test_a_body_file_in_the_worktree_is_read(repo: Path, tmp_path: Path) -> None:
-    (repo / "body.md").write_text("Closes rows for batch 20014.\n", encoding="utf-8")
-    cmd = 'gh pr create --title "hooks" --body-file body.md'
-    text = context(run_hook(repo, tmp_path, payload(repo, cmd, ok())))
-    assert "--done 20014 " in text
-
-
-def test_a_body_file_in_the_sessions_scratchpad_is_read(repo: Path, tmp_path: Path) -> None:
-    pad = tmp_path / "temp" / "claude" / "h4sh" / "sess-1234abcd" / "scratchpad"
-    pad.mkdir(parents=True)
-    body = pad / "body.md"
-    body.write_text("batch 20014\n", encoding="utf-8")
-    cmd = f'gh pr create --title "hooks" -F "{body}"'
-    text = context(run_hook(repo, tmp_path, payload(repo, cmd, ok())))
-    assert "--done 20014 " in text
-
-
-@pytest.mark.parametrize("where", ["outside", "other-session-pad"])
-def test_a_body_file_outside_the_worktree_is_not_read(
-    repo: Path, tmp_path: Path, where: str
+def test_a_turn_with_no_unrecorded_batch_pr_does_not_block(
+    repo: Path, tmp_path: Path, entries_of: Any
 ) -> None:
-    if where == "outside":
-        body = tmp_path / "elsewhere" / "body.md"
-    else:
-        body = tmp_path / "temp" / "claude" / "h4sh" / "someone-else" / "scratchpad" / "body.md"
+    assert stop(repo, tmp_path, entries_of(repo)) == ""
+
+
+def test_stop_hook_active_does_not_block(repo: Path, tmp_path: Path) -> None:
+    entries = [prompt(), *created(repo, 'gh pr create -t "Batch 20014"')]
+    assert stop(repo, tmp_path, entries, active=True) == ""
+
+
+def test_an_unattended_session_is_not_blocked(repo: Path, tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    env["CLAUDE_CODE_SESSION_ATTENDED"] = "0"
+    entries = [prompt(), *created(repo, 'gh pr create -t "Batch 20014"')]
+    assert stop(repo, tmp_path, entries, env=env) == ""
+
+
+def test_the_off_switch_silences_it(repo: Path, tmp_path: Path) -> None:
+    env = _env(tmp_path)
+    env["MEFOR_RUNBOOK_PROMPT"] = " OFF "
+    entries = [prompt(), *created(repo, 'gh pr create -t "Batch 20014"')]
+    assert stop(repo, tmp_path, entries, env=env) == ""
+
+
+def test_a_powershell_create_gets_a_powershell_command(repo: Path, tmp_path: Path) -> None:
+    cmd = '# Open the batch\'s PR now\ngh pr new `\n  --title "Batch 7: y" `\n  --body x'
+    reason = stop(repo, tmp_path, [prompt(), *created(repo, cmd, tool="PowerShell")])
+    assert f"& '{sys.executable}' 'C:\\skills\\batch\\read_batch.py' --done 7 " in reason
+
+
+def test_a_body_file_outside_the_worktree_is_not_read(repo: Path, tmp_path: Path) -> None:
+    body = tmp_path / "elsewhere" / "body.md"
     body.parent.mkdir(parents=True)
     body.write_text("batch 20014\n", encoding="utf-8")
-    cmd = f'gh pr create --title "hooks" --body-file "{body}"'
-    proc = run_hook(repo, tmp_path, payload(repo, cmd, ok()))
-    assert proc.returncode == 0, proc.stderr
-    assert proc.stdout == "", "a file outside the worktree and the session's scratchpad was read"
+    entries = [prompt(), *created(repo, f'gh pr create --title "hooks" --body-file "{body}"')]
+    assert stop(repo, tmp_path, entries) == ""
+    inside = repo / "body.md"
+    inside.write_text("batch 20014\n", encoding="utf-8")
+    entries = [prompt(), *created(repo, 'gh pr create --title "hooks" --body-file body.md')]
+    assert "--done 20014 " in stop(repo, tmp_path, entries)
 
 
 @pytest.mark.parametrize(
@@ -244,15 +286,8 @@ def test_a_body_file_outside_the_worktree_is_not_read(
         "",
         "not json at all, pr create",
         '[1, 2, 3, "/pulls"]',
-        json.dumps({"hook_event_name": "PostToolUse", "tool_input": "gh pr create"}),
-        json.dumps(
-            {
-                "hook_event_name": "PostToolUse",
-                "tool_name": "Bash",
-                "tool_input": {"command": "gh pr create --title 'batch 20014'"},
-                "tool_response": ["https://github.com/a/b/pull/1"],
-            }
-        ),
+        json.dumps({"hook_event_name": "Stop", "transcript_path": 5}),
+        json.dumps({"hook_event_name": "Stop", "transcript_path": "C:/no/such/file.jsonl"}),
     ],
 )
 def test_the_hook_always_exits_0(repo: Path, tmp_path: Path, stdin: str) -> None:
@@ -265,28 +300,28 @@ def test_a_missing_interpreter_still_exits_0(repo: Path, tmp_path: Path) -> None
     env = _env(tmp_path)
     env["MEFOR_RUNBOOK_PYTHON"] = str(tmp_path / "no" / "python.exe")
     env["PATH"] = str(tmp_path / "empty")
-    proc = run_hook(repo, tmp_path, payload(repo, 'gh pr create -t "batch 20014"', ok()), env)
+    t = write_transcript(tmp_path, [prompt(), *created(repo, 'gh pr create -t "batch 20014"')])
+    proc = run_hook(repo, tmp_path, stop_input(repo, t), env)
     assert proc.returncode == 0
     assert proc.stdout == ""
     assert "no interpreter at" in proc.stderr, "the missing-interpreter branch did not run"
 
 
-def test_a_multi_line_create_and_a_powershell_call_are_read(repo: Path, tmp_path: Path) -> None:
-    cmd = 'gh pr create \\\n  --title "Batch 52: x (BACKLOG #5850)" \\\n  --body x'
-    text = context(run_hook(repo, tmp_path, payload(repo, cmd, ok())))
-    assert "--done 52 " in text and "--row 5850=" in text
-    ps = 'gh pr create `\n  --title "Batch 7: y" `\n  --body x'
-    text = context(run_hook(repo, tmp_path, payload(repo, ps, ok(), tool="PowerShell")))
-    assert "--done 7 " in text
-    assert r" C:\skills\batch\read_batch.py --done 7 " in text, "PowerShell paths stay bare"
+# ----------------------------------------------------------------------------- the helper
 
 
-def test_the_off_switch_silences_it(repo: Path, tmp_path: Path) -> None:
-    env = _env(tmp_path)
-    env["MEFOR_RUNBOOK_PROMPT"] = " OFF "
-    proc = run_hook(repo, tmp_path, payload(repo, 'gh pr create -t "batch 20014"', ok()), env)
-    assert proc.returncode == 0
-    assert proc.stdout == ""
+def _args(mod: ModuleType, repo: Path, tmp_path: Path, **kw: str) -> Any:
+    base = {
+        "worktree": str(repo),
+        "python": "py.exe",
+        "read_batch": "rb.py",
+        "temp_dir": str(tmp_path),
+        "claims_dir": "",
+        "state_dir": str(tmp_path / "state"),
+        "git": "",
+    }
+    base.update(kw)
+    return mod.argparse.Namespace(**base)
 
 
 def test_held_backlog_rows_with_no_batch_print_the_lookup_hint(repo: Path, tmp_path: Path) -> None:
@@ -295,131 +330,101 @@ def test_held_backlog_rows_with_no_batch_print_the_lookup_hint(repo: Path, tmp_p
     claims.mkdir()
     (claims / "5850.json").write_text(json.dumps({"worktree": str(repo)}), encoding="utf-8")
     (claims / "5851.json").write_text(json.dumps({"worktree": "D:/other"}), encoding="utf-8")
-    raw = payload(repo, 'gh pr create -t "Hooks (BACKLOG #5850, #5851)"', ok())
-    args = mod.argparse.Namespace(
-        worktree=str(repo),
-        session="sess-1234abcd",
-        python="py.exe",
-        read_batch="rb.py",
-        temp_dir=str(tmp_path),
-        claims_dir=str(claims),
+    t = write_transcript(
+        tmp_path, [prompt(), *created(repo, 'gh pr create -t "Hooks (BACKLOG #5850, #5851)"')]
     )
-    text = mod.run(args, raw)
+    args = _args(mod, repo, tmp_path, claims_dir=str(claims))
+    text = mod.run(args, stop_input(repo, t))
     print(text)
     assert text is not None
     assert "names no runbook batch" in text and "BACKLOG #5850," in text
     assert "#5851" not in text, "a row held by another worktree was named"
     assert "Rows tab" in text and "--done <NN>" in text
-    (claims / "5850.json").unlink()
-    assert mod.run(args, raw) is None, "no batch and no held row must print nothing"
+    assert mod.run(args, stop_input(repo, t)) is None, "the same PR blocked twice"
 
 
-def test_the_helper_names_several_batches_and_ignores_pr_numbers() -> None:
+def test_the_helper_reads_batches_and_ignores_rows_after_a_colon() -> None:
     mod = _helper()
     assert mod.batches_in("Batches 20014 and 20015; batch #52, batch-mode") == [20014, 20015, 52]
+    assert mod.batches_in("Batch 20014: x\nRows in this batch: #5850, #5851") == [20014]
+    assert mod.batches_in("this batch\n\n1. #5850") == []
+    assert mod.batches_in("Batches 118-120") == [118, 119, 120]
+    assert mod.batches_in("batch 20014, 5850 and 5851") == [20014]
     assert mod.backlog_rows_in("BACKLOG #5973, #5936 and PR #3383") == [5973, 5936]
 
 
 def test_flags_are_read_from_the_create_segment_only() -> None:
     mod = _helper()
-    # rm's -f is no gh api field, so a GET listing followed by it is no create.
     listing = "gh api repos/MEFORORG/MessageFoundry/pulls --jq 'length' ; rm -f tmp.txt"
     assert mod.find_create(listing) is None
-    # A GET on another call does not hide the create after it.
     found = mod.find_create(
         "gh api -X GET repos/o/r/pulls/5 && gh api repos/o/r/pulls -f title='batch 20014' -f head=x"
     )
     assert found is not None and found[0] == "rest" and "pulls/5" not in found[1]
-    # A curl -H before the create is not the PR head.
-    assert (
-        mod.CLI_HEAD.search(mod.find_create('curl -H "Accept: x" u && gh pr create -t t')[1])
-        is None
-    )
-    # head= inside a title is not the head field.
-    seg = "gh api -X POST repos/o/r/pulls -f title='move head=main' -f head=builder/x"
-    m = mod.API_HEAD.search(seg)
-    assert m is not None and m.group(1) == "builder/x"
-
-
-def test_a_mention_in_another_programs_argument_is_not_the_create() -> None:
-    mod = _helper()
+    seg = mod.find_create('curl -H "Accept: x" u && gh pr create -t t')
+    assert seg is not None and mod.CLI_HEAD.search(seg[1]) is None
     found = mod.find_create(
         'git commit -m "docs: explain gh pr create" && git push && gh pr create -t "Batch 52"'
     )
     assert found is not None and "Batch 52" in found[1] and "commit" not in found[1]
 
 
-def test_batches_take_ranges_and_several_batches_fill_in_no_rows() -> None:
+def test_comments_aliases_and_paths() -> None:
     mod = _helper()
-    assert mod.batches_in("Batches 118-120") == [118, 119, 120]
-    assert mod.batches_in("Batch 7: x") == [7]
+    assert mod.find_create("# Open the batch's PR now\ngh pr create -t 'Batch 52'") is not None
+    assert mod.find_create("gh pr new -t 'Batch 52'") is not None
+    assert mod.find_create('& "C:\\Program Files\\GitHub CLI\\gh.exe" pr create -t x') is not None
+    assert mod.find_create("/usr/bin/gh pr create -t x") is not None
+    assert mod.find_create("gh pr create \\\n  --title x", "bash") == (
+        "cli",
+        "gh pr create    --title x",
+    )
+
+
+def test_paths_are_single_quoted_in_both_shells() -> None:
+    mod = _helper()
+    pr = mod.Created("MEFORORG", "MessageFoundry", 1)
+    py = r"C:\Tools\O'Neil\py\python.exe"
+    ps = mod.done_command(py, r"C:\rb.py", "52", pr, None, [], "pwsh")
+    assert ps.startswith(r"& 'C:\Tools\O''Neil\py\python.exe' 'C:\rb.py' --done 52 ")
+    sh = mod.done_command(py, r"C:\rb.py", "52", pr, None, [], "bash")
+    assert sh.startswith("'C:\\Tools\\O'\\''Neil\\py\\python.exe' 'C:\\rb.py' --done 52 ")
+
+
+def test_several_batches_fill_in_no_rows_and_rest_creates_are_read() -> None:
+    mod = _helper()
     pr = mod.Created("MEFORORG", "MessageFoundry", 1)
     text = mod.message(pr, [20014, 20015], [], [5850, 5851], None, "py", "rb.py")
     assert text is not None and "--row 5850" not in text and "--row <ROW>=" in text
-
-
-def test_a_rest_head_sha_comes_from_the_response() -> None:
-    mod = _helper()
-    body = json.dumps({"number": 1, "head": {"sha": "0123456789abcdef0123456789abcdef01234567"}})
-    assert mod.head_sha("rest", "gh api -X POST repos/o/r/pulls", None, body) == "0123456789a"
-    assert mod.head_sha("rest", "gh api -X POST repos/o/r/pulls", None, "{}") is None
-
-
-def test_gh_called_by_path_is_recognised() -> None:
-    mod = _helper()
-    assert mod.find_create('& "C:\\Program Files\\GitHub CLI\\gh.exe" pr create -t x') is not None
-    assert mod.find_create("/usr/bin/gh pr create -t x") is not None
-
-
-def test_a_rest_create_whose_body_says_already_exists_is_still_a_create() -> None:
-    mod = _helper()
     body = json.dumps(
         {
             "number": 9,
             "html_url": "https://github.com/MEFORORG/MessageFoundry/pull/9",
             "body": "Refuses when the claim file already exists.",
+            "head": {"sha": "0123456789abcdef0123456789abcdef01234567"},
         }
     )
-    pr = mod.created_pr("rest", "gh api -X POST repos/o/r/pulls", body)
-    assert pr is not None and pr.number == 9
+    created_pr = mod.created_pr("rest", "gh api -X POST repos/o/r/pulls", body)
+    assert created_pr is not None and created_pr.number == 9
+    assert mod.head_sha("rest", "gh api -X POST repos/o/r/pulls", None, body) == "0123456789a"
 
 
-def test_a_quoted_rest_body_file_with_a_space_is_read_whole() -> None:
+def test_body_files_and_the_primary_checkout(tmp_path: Path) -> None:
     mod = _helper()
     m = mod.API_BODY_FILE.search('gh api -X POST repos/o/r/pulls -F "body=@C:\\My Files\\b.md"')
-    assert m is not None
-    assert next(g for g in m.groups() if g) == "C:\\My Files\\b.md"
-
-
-def test_a_body_file_is_not_read_without_a_worktree_or_from_a_unc_path(tmp_path: Path) -> None:
-    mod = _helper()
+    assert m is not None and next(g for g in m.groups() if g) == "C:\\My Files\\b.md"
     pad = tmp_path / "claude" / "h" / "sess-1" / "scratchpad"
     pad.mkdir(parents=True)
     (pad / "b.md").write_text("batch 20014", encoding="utf-8")
     body = str(pad / "b.md")
     assert mod.allowed_body_file(body, None, str(tmp_path), "sess-1", str(tmp_path)) is not None
     assert mod.allowed_body_file(body, None, None, "sess-1", str(tmp_path)) is None
-    assert (
-        mod.allowed_body_file(r"\\host\share\b.md", None, str(tmp_path), "s", str(tmp_path)) is None
-    )
-
-
-def test_the_primary_checkout_holds_no_session_claims(tmp_path: Path) -> None:
-    mod = _helper()
-    primary = tmp_path / "repo"
-    linked = tmp_path / "repo-wt"
-    own = primary / ".git" / "mefor-coord"
-    assert mod.is_primary(own, str(primary)) is True
-    assert mod.is_primary(own, str(linked)) is False
-    assert mod.is_primary(None, str(linked)) is True
-
-
-def test_a_singular_batch_takes_one_number_and_a_spaced_python_gets_the_call_operator() -> None:
-    mod = _helper()
-    assert mod.batches_in("batch 20014, 5850 and 5851") == [20014]
-    pr = mod.Created("MEFORORG", "MessageFoundry", 1)
-    cmd = mod.done_command(r"C:\Program Files\py\python.exe", r"C:\rb.py", "52", pr, None, [])
-    assert cmd.startswith(r'& "C:\Program Files\py\python.exe" C:\rb.py --done 52 ')
+    unc = r"\\host\share\b.md"
+    assert mod.allowed_body_file(unc, None, str(tmp_path), "s", str(tmp_path)) is None
+    own = tmp_path / "repo" / ".git" / "mefor-coord"
+    assert mod.is_primary(own, str(tmp_path / "repo")) is True
+    assert mod.is_primary(own, str(tmp_path / "repo-wt")) is False
+    assert mod.is_primary(None, str(tmp_path / "repo-wt")) is True
 
 
 # ---------------------------------------------------------------------------- the installer row
@@ -438,28 +443,33 @@ def _install(settings: Path, *args: str) -> None:
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
 
-def _post(settings: Path) -> list[dict[str, Any]]:
+def _stop_rows(settings: Path) -> list[dict[str, Any]]:
     data = json.loads(settings.read_text(encoding="utf-8-sig"))
-    groups: list[dict[str, Any]] = data["hooks"].get("PostToolUse", [])
+    groups: list[dict[str, Any]] = data["hooks"].get("Stop", [])
     return groups
 
 
 def test_the_installer_row_exists_and_installs_idempotently(tmp_path: Path) -> None:
     settings = tmp_path / "settings.json"
-    foreign = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo foreign-post"}]}
-    settings.write_text(json.dumps({"hooks": {"PostToolUse": [foreign]}}), encoding="utf-8")
+    foreign = {"hooks": [{"type": "command", "command": "echo foreign-stop"}]}
+    settings.write_text(json.dumps({"hooks": {"Stop": [foreign]}}), encoding="utf-8")
     _install(settings)
     first = settings.read_text(encoding="utf-8-sig")
-    ours = [g for g in _post(settings) if MARKER in g["hooks"][0]["command"]]
+    ours = [g for g in _stop_rows(settings) if MARKER in g["hooks"][0]["command"]]
     assert len(ours) == 1
-    assert ours[0]["matcher"] == "Bash|PowerShell"
+    assert "matcher" not in ours[0]
     assert f"'{HOOK_REL}'" in ours[0]["hooks"][0]["command"]
+    assert "systemMessage" in ours[0]["hooks"][0]["command"], "the notice shim, as Stop rows use"
     assert "async" not in ours[0]["hooks"][0]
+    assert "PostToolUse" not in json.loads(first)["hooks"]
     _install(settings)
     assert settings.read_text(encoding="utf-8-sig") == first
+    before = _stop_rows(settings)
     _install(settings, "-Script", "runbook-done-prompt", "-Uninstall")
-    assert _post(settings) == [foreign]
+    assert _stop_rows(settings) == [g for g in before if MARKER not in g["hooks"][0]["command"]]
+    assert foreign in _stop_rows(settings)
 
 
 def test_the_row_is_listed_in_the_header_table() -> None:
-    assert "PostToolUse Bash|PowerShell" in _SRC and HOOK_REL in _SRC
+    line = next(x for x in _SRC.splitlines() if "-> scripts/hooks/runbook-done-prompt.ps1" in x)
+    assert line.strip().startswith("Stop ")

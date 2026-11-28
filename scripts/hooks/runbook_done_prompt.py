@@ -1,45 +1,53 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""Remind a session that just opened a batch pull request to record it on the runbook workbook.
+"""Block a turn once when it opened a batch pull request and did not record it on the runbook.
 
-Run by ``scripts/hooks/runbook-done-prompt.ps1``, a PostToolUse hook on the Bash and PowerShell
-tools, with the hook input on stdin. Owner instruction 2026-11-28, in a Manager's chat: nothing
-reminded a Manager to run ``read_batch.py --done NN --state "PR OPEN"`` when it opened a batch's
-pull request, so the owner's runbook dashboard kept reading TAKEN or FREE for a batch with a PR.
+Run by ``scripts/hooks/runbook-done-prompt.ps1``, a Stop hook, with the hook input on stdin. Owner
+instruction 2026-11-28, in a Manager's chat: nothing reminded a Manager to run ``read_batch.py
+--done NN --state "PR OPEN"`` when it opened a batch's pull request, so the owner's runbook
+dashboard kept reading TAKEN or FREE for a batch with a PR. Owner decision 2026-11-28, same chat:
+"Stop, block once": one check per turn, which blocks once if the turn opened a batch PR and did
+not run --done, and never blocks a turn that ran --done or opened no PR.
 
-WHAT IT MATCHES. One segment of the command (split at ``;``, ``&``, ``|`` and line breaks outside
-quotes) that creates a pull request: ``gh pr create``, or ``gh api`` on a ``.../pulls`` path with
-``-X POST``/``--method POST``, or with a field flag and no GET, which gh sends as a POST. Every flag
-it reads afterwards (body file, head, method) is read from that segment only. The tool response
-must show that it succeeded: no failure flag, no "already exists" from gh pr create, and one pull
-request named in the output (a ``.../pull/N`` URL, a REST JSON object with ``number``, or a bare
-number printed by ``--jq .number``). Output sent to a file, or anything else it cannot read, means
-no reminder.
+WHAT IT READS. The newest ``TRANSCRIPT_CAP_BYTES`` of the session's transcript, and in it this turn:
+the entries after the last prompt a person typed. Of those, the Bash and PowerShell tool calls and
+their results. Subagent (sidechain) entries are not this turn's.
 
-WHAT IT PRINTS. One JSON object, ``{"additionalContext": ...}``, which the wrapper puts in the
-event's hookSpecificOutput. It names every runbook batch that segment or its body file mentions
-("batch NN", "Batch NN", "batches NN and MM") and gives the exact ``--done`` command. A number after
-"batch" in prose ("batch 100 messages") reads as a batch too, so the text tells the session to check
-the batch with read_batch.py. With no batch named, it says so only when the PR cites ``BACKLOG #N``
-rows this session's worktree holds claims on, since those rows may belong to a batch. Otherwise it
-prints nothing.
+WHAT COUNTS AS OPENING A PR. One segment of a call's command (split at ``;``, ``&``, ``|`` and line
+breaks outside quotes and comments) whose program is gh: ``gh pr create`` or its alias ``gh pr
+new``, or ``gh api`` on a ``.../pulls`` path with ``-X POST``/``--method POST``, or with a field
+flag and no GET, which gh sends as a POST. Body file and head are read from that segment only. The
+call's result must show it succeeded: no error or interrupted flag, no "already exists" from gh pr
+create, and one pull request named in the output (a ``.../pull/N`` URL, a REST JSON object with
+``number``, or a bare number printed by ``--jq .number``). Output sent to a file means it is unseen.
 
-WHAT IT NEVER DOES. It never blocks, and every path exits 0. It never reads the workbook, makes no
-gh call and sends nothing to GitHub. The children it starts are a local ``git rev-parse`` for the
-head SHA and, on the claims path only, the ``git config`` and ``git rev-parse`` calls the claims
-registry hop needs. That path resolves the claims directory through coord_root.py, which may probe
-the shared root's server and write coord_root.py's own down-cache, as every claims reader does; this
-file writes nothing itself. A body file is read only when the session's worktree is known and the
-file sits inside it or the session's own scratchpad, only from a local (not UNC) path, and only its
-first ``BODY_CAP_BYTES``.
+WHEN IT BLOCKS. For each batch such a PR names ("batch NN", "Batch #NN", "batches NN and MM",
+"batches A-B" in the create call or its body file), unless a later call in the turn ran
+``read_batch.py --done NN`` without an error. With no batch named but cited ``BACKLOG #N`` rows this
+session's worktree holds claims on, unless a later call ran any ``read_batch.py --done``. Each batch,
+and each such PR, blocks at most once per session: what it has said is kept in
+``<git common dir>/mefor-coord/runbook-done/<session>.json``, written before the block is printed.
+A number after "batch" in prose ("batch 100 messages") reads as a batch too, so the reason tells the
+session to check it with read_batch.py.
 
-Command and file content are DATA. Nothing read from them reaches the printed text except integers
-(batch, row and PR numbers), a repository name and a hex SHA, each held to a fixed pattern.
+WHAT IT PRINTS. Nothing, or one JSON object, ``{"reason": ...}``, which the wrapper turns into the
+Stop block. It exits 0 on every path. It never reads the workbook, makes no gh call and sends
+nothing to GitHub. The children it starts are local git calls (``rev-parse`` for the head SHA and
+the common dir; on the claims path, the ``git config`` and ``rev-parse`` calls the claims registry
+hop needs). The claims path resolves the claims directory through coord_root.py, which may probe the
+shared root's server and write its own down-cache, as every claims reader does. Its only own write
+is the state file above. A body file is read only when the session's worktree is known and the file
+sits inside it or the session's own scratchpad, only from a local (not UNC) path, and only its first
+``BODY_CAP_BYTES``.
+
+Command, output and file content are DATA. Nothing read from them reaches the printed text except
+integers (batch, row and PR numbers), a repository name and a hex SHA, each held to a fixed pattern.
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import importlib.util
 import json
 import os
@@ -47,6 +55,7 @@ import re
 import subprocess  # nosec B404 - fixed argv, no shell
 import sys
 import tempfile
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,18 +63,22 @@ from types import ModuleType
 
 BODY_CAP_BYTES = 64 * 1024
 COMMAND_CAP_CHARS = 256 * 1024
+TRANSCRIPT_CAP_BYTES = 8 * 1024 * 1024
+STATE_KEEP = 200
+STATE_RETENTION_DAYS = 14
 MAX_ROWS = 12
 MAX_BATCHES = 6
 GIT_TIMEOUT_SECONDS = 3
 
-# gh as the segment's own program: first word, after any PowerShell call operator and VAR=value
-# prefixes, called by bare name or by path (C:\\...\\gh.exe, /usr/bin/gh), quoted or not. A "gh pr
-# create" inside another program's argument (a commit message) is not a call.
+# gh as the segment's own program: first word, after any VAR=value prefixes, called by bare name or
+# by path (C:\\...\\gh.exe, /usr/bin/gh), quoted or not. A "gh pr create" inside another program's
+# argument (a commit message) is not a call. PowerShell's call operator needs no case here, since
+# segments() splits at "&".
 _GH = (
-    r"\A\s*(?:&\s*)?(?:\w+=\S*\s+)*"
+    r"\A\s*(?:\w+=\S*\s+)*"
     r"(?:\"[^\"]*[\\/]|'[^']*[\\/]|[^\s'\"]*[\\/])?gh(?:\.exe)?['\"]?"
 )
-PR_CREATE = re.compile(_GH + r"\s+pr\s+create(?![\w-])", re.IGNORECASE)
+PR_CREATE = re.compile(_GH + r"\s+pr\s+(?:create|new)(?![\w-])", re.IGNORECASE)
 API_CALL = re.compile(_GH + r"\s+api(?![\w-])", re.IGNORECASE)
 # The pulls collection itself, never one PR under it (/pulls/12/comments).
 # {owner}/{repo} placeholders count too; gh fills them from the current clone.
@@ -83,9 +96,12 @@ ALREADY_EXISTS = re.compile(r"already exists", re.IGNORECASE)
 
 # "batch 7", "Batch #52", "batch-20014"; a list or range only after the plural, "batches 20014 and
 # 20015", "batches 118-120", so "batch 20014, 5850 and 5851" names one batch and two other numbers.
-BATCH = re.compile(r"(?<![\w])batch[\s#:_-]*(\d{1,6})(?![\w])", re.IGNORECASE)
+# The separator stays on the line, and "#" only straight after the word, so "this batch: #5850" (a
+# row) and "batch\n1." (a list) are not batches.
+_SEP = r"(?:[ \t]*#|[ \t]*[:_-]?[ \t]*)"
+BATCH = re.compile(r"(?<![\w])batch" + _SEP + r"(\d{1,6})(?![\w])", re.IGNORECASE)
 BATCHES = re.compile(
-    r"(?<![\w])batches[\s#:_-]*(\d{1,6}(?:\s*(?:,|&|-|\band\b|\bto\b)\s*#?\d{1,6})*)(?![\w])",
+    r"(?<![\w])batches" + _SEP + r"(\d{1,6}(?:\s*(?:,|&|-|\band\b|\bto\b)\s*#?\d{1,6})*)(?![\w])",
     re.IGNORECASE,
 )
 _RANGE = re.compile(r"(\d{1,6})\s*(?:-|\bto\b)\s*#?(\d{1,6})")
@@ -106,8 +122,10 @@ API_BODY_FILE = re.compile(
     r"|--input(?:\s+|=)" + _PATH + ")"
 )
 CLI_HEAD = re.compile(r"(?<![\w-])(?:--head|-H)(?:\s+|=)['\"]?([\w./:-]+)")
-# Only a head field, never "head=" inside another field's value.
-API_HEAD = re.compile(r"(?<![\w-])(?:-f|-F|--field|--raw-field)(?:\s+|=)['\"]?head=([\w./:-]+)")
+# read_batch.py --done NN, run as a command (by path or bare), with the number.
+DONE_RUN = re.compile(
+    r"read_batch(?:\.py)?['\"]?\s(?:[^\n]*?\s)?--done(?:\s+|=)(\d{1,6})(?!\d)", re.IGNORECASE
+)
 _SAFE_REF = re.compile(r"\A[\w./-]{1,200}\Z")
 _SHA = re.compile(r"\A[0-9a-f]{7,40}\Z")
 _SESSION_ID = re.compile(r"\A[A-Za-z0-9_-]{1,100}\Z")
@@ -158,6 +176,11 @@ def segments(command: str, shell: str = "bash") -> list[str]:
                 continue
             cur.append(c + nxt)
             i += 2
+            continue
+        if not quote and c == "#" and (not cur or cur[-1] in " \t"):
+            # A comment, in both shells, runs to the line's end; an apostrophe in it opens nothing.
+            while i < n and command[i] not in "\r\n":
+                i += 1
             continue
         if quote:
             cur.append(c)
@@ -252,12 +275,7 @@ def created_pr(kind: str, command: str, text: str) -> Created | None:
 
 
 def _numbers(groups: Iterable[str]) -> list[int]:
-    out: list[int] = []
-    for g in groups:
-        for n in _NUM.findall(g):
-            if int(n) not in out:
-                out.append(int(n))
-    return out
+    return list(dict.fromkeys(int(n) for g in groups for n in _NUM.findall(g)))
 
 
 def _expand(group: str) -> str:
@@ -282,14 +300,6 @@ def batches_in(text: str) -> list[int]:
 
 def backlog_rows_in(text: str) -> list[int]:
     return _numbers(m.group(1) for m in BACKLOG.finditer(text))
-
-
-def _inside(path: Path, root: Path) -> bool:
-    try:
-        path.relative_to(root)
-    except ValueError:
-        return False
-    return True
 
 
 def _real(path: Path) -> Path:
@@ -319,10 +329,10 @@ def allowed_body_file(
         real = _real(p)
     except (OSError, ValueError):
         return None
-    if _inside(real, _real(Path(worktree))):
+    if real.is_relative_to(_real(Path(worktree))):
         return real
     scratch = _real(Path(temp_dir) / "claude")
-    if _SESSION_ID.match(session) and _inside(real, scratch):
+    if _SESSION_ID.match(session) and real.is_relative_to(scratch):
         parts = [x.lower() for x in real.relative_to(scratch).parts[:-1]]
         if session.lower() in parts:
             return real
@@ -406,6 +416,7 @@ def head_sha(kind: str, command: str, cwd: str | None, response: str) -> str | N
     return None
 
 
+@functools.cache
 def _load_coord_root() -> ModuleType:
     path = Path(__file__).resolve().parents[1] / "coord" / "coord_root.py"
     spec = importlib.util.spec_from_file_location("mefor_coord_root_runbook_done", path)
@@ -419,7 +430,10 @@ def _load_coord_root() -> ModuleType:
 
 
 def claimed_rows(
-    claims: Path, worktree: str, is_here: Callable[[object], bool] | None = None
+    claims: Path,
+    worktree: str,
+    is_here: Callable[[object], bool] | None = None,
+    read: Callable[[Path], str] = lambda p: p.read_text(encoding="utf-8-sig"),
 ) -> set[int]:
     """Rows this worktree holds claims on: a claim file whose key leads with a row number and whose
     record names this worktree (and this machine, when ``is_here`` is given)."""
@@ -433,7 +447,7 @@ def claimed_rows(
         if not m:
             continue
         try:
-            rec = json.loads(Path(entry.path).read_text(encoding="utf-8-sig"))
+            rec = json.loads(read(Path(entry.path)))
         except (OSError, ValueError, RecursionError) as exc:
             _note(f"claim {entry.name} not read: {type(exc).__name__}")
             continue
@@ -484,16 +498,23 @@ def session_claimed_rows(worktree: str) -> set[int]:
     resolved = cr.resolve("claims", registry, local=local)
     if resolved.path is None:
         raise OSError(resolved.error or "no claims directory")
-    return claimed_rows(Path(resolved.path), worktree, cr.record_is_here)
+    # coord_root's reader retries a sharing violation, as a claim being rewritten on the share
+    # raises.
+    return claimed_rows(
+        Path(resolved.path),
+        worktree,
+        cr.record_is_here,
+        lambda p: str(cr.read_text(p, encoding="utf-8-sig")),
+    )
 
 
 def _q(path: str, shell: str) -> str:
-    # Bash eats an unquoted backslash, so a path is always single-quoted there. PowerShell keeps it
-    # bare unless it has a space; a quoted first word is a string there, so done_command then adds
-    # the call operator.
+    # Single-quoted in both shells, so no character in a path (backslash, space, $, comma, an
+    # apostrophe) is read as syntax. Bash closes and reopens the quote around an apostrophe;
+    # PowerShell doubles it.
     if shell == "bash":
         return "'" + path.replace("'", "'\\''") + "'"
-    return f'"{path}"' if " " in path else path
+    return "'" + path.replace("'", "''") + "'"
 
 
 def done_command(
@@ -512,10 +533,11 @@ def done_command(
         if rows
         else '--row <ROW>="<where it stands>"'
     )
-    lead = "& " if shell == "pwsh" and " " in python else ""
+    # A quoted first word is a string in PowerShell, not a command, so it takes the call operator.
+    lead = "& " if shell == "pwsh" else ""
     return (
-        f'{lead}{_q(python, shell)} {_q(read_batch, shell)} --done {batch} --holder "<the text you gave --take>" '
-        f'--state "PR OPEN" --note "{note}" {row_args}'
+        f"{lead}{_q(python, shell)} {_q(read_batch, shell)} --done {batch} "
+        f'--holder "<the text you gave --take>" --state "PR OPEN" --note "{note}" {row_args}'
     )
 
 
@@ -526,8 +548,9 @@ AFTER = (
     "arguments to match; the rows above are the ones the PR cites. Run --done again when "
     "the PR merges, with --state MERGED. A row recorded PARTIAL (in its --row text or its Rows "
     "tab Status) makes --state MERGED refuse, so a batch with a PARTIAL row is never recorded "
-    "MERGED: leave it at PR OPEN so --next still offers the remainder. This reminder read only "
-    "the command and its body file, never the workbook. Off switch: MEFOR_RUNBOOK_PROMPT=off."
+    "MERGED: leave it at PR OPEN so --next still offers the remainder. This hook read only this "
+    "turn's commands, their output and body files, never the workbook, and it blocks once per "
+    "batch: it will not ask again. Off switch: MEFOR_RUNBOOK_PROMPT=off."
 )
 
 
@@ -551,16 +574,17 @@ def message(
             for b in batches
         )
         return (
-            f"[runbook] This command opened {pr.label} PR {pr.number} ({pr.url}), and its title "
-            f"or body names runbook batch {names}. If that is a runbook batch (read_batch.py with "
-            "the number shows it), record the PR on the owner's runbook workbook now, as the "
-            f"/batch skill's Step 7 requires:\n{cmds}\n{AFTER}"
+            f"[runbook] This turn opened {pr.label} PR {pr.number} ({pr.url}), and its title or "
+            f"body names runbook batch {names}, but no read_batch.py --done for it ran after. If "
+            "that is a runbook batch (read_batch.py with the number shows it), record the PR on "
+            "the owner's runbook workbook now, as the /batch skill's Step 7 requires:\n"
+            f"{cmds}\n{AFTER}"
         )
     if held:
         cited = ", ".join(f"#{r}" for r in held[:MAX_ROWS])
         cmd = done_command(python, read_batch, "<NN>", pr, sha, held[:MAX_ROWS], shell)
         return (
-            f"[runbook] This command opened {pr.label} PR {pr.number} ({pr.url}). It names no "
+            f"[runbook] This turn opened {pr.label} PR {pr.number} ({pr.url}). It names no "
             f"runbook batch, but it cites BACKLOG {cited}, which this session holds claims on, so "
             "those rows may belong to a runbook batch. To look it up, find each row in the Row "
             "column of the workbook's Rows tab, or ask the Manager that briefed you, and confirm "
@@ -570,75 +594,275 @@ def message(
     return None
 
 
+# ---------------------------------------------------------------------------------- the turn
+
+
+@dataclass(frozen=True)
+class Call:
+    """One shell tool call of this turn, with its result as response_text reads it."""
+
+    command: str
+    shell: str
+    cwd: str | None
+    response: object
+
+
+def _content_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            str(x.get("text", ""))
+            for x in content
+            if isinstance(x, dict) and x.get("type") == "text"
+        )
+    return ""
+
+
+def _is_prompt(entry: dict[str, object]) -> bool:
+    """A prompt a person typed: a user entry that is no tool result and no harness meta entry."""
+    if entry.get("type") != "user" or entry.get("isMeta") or entry.get("isSidechain"):
+        return False
+    msg = entry.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        kinds = {x.get("type") for x in content if isinstance(x, dict)}
+        return "tool_result" not in kinds and "text" in kinds
+    return False
+
+
+def read_turn(path: Path, cap: int = TRANSCRIPT_CAP_BYTES) -> list[dict[str, object]]:
+    """This turn's entries, oldest first: those after the last typed prompt in the transcript's
+    newest ``cap`` bytes. Lines are parsed from the end back to that prompt only; a cut first line
+    is dropped."""
+    size = path.stat().st_size
+    start = max(0, size - cap)
+    with path.open("rb") as fh:
+        fh.seek(start)
+        data = fh.read(size - start)
+    lines = data.split(b"\n")
+    if start > 0:
+        lines = lines[1:]
+    out: list[dict[str, object]] = []
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if _is_prompt(entry):
+            break
+        out.append(entry)
+    out.reverse()
+    return out
+
+
+def turn_calls(entries: list[dict[str, object]]) -> list[Call]:
+    """The Bash and PowerShell calls in this turn's entries, oldest first, each with its result."""
+    order: list[tuple[str, str, str, str | None]] = []
+    results: dict[str, object] = {}
+    for entry in entries:
+        if entry.get("isSidechain"):
+            continue
+        msg = entry.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else None
+        if not isinstance(content, list):
+            continue
+        raw_cwd = entry.get("cwd")
+        cwd = raw_cwd if isinstance(raw_cwd, str) else None
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if entry.get("type") == "assistant" and item.get("type") == "tool_use":
+                inp = item.get("input")
+                name = item.get("name")
+                if name in ("Bash", "PowerShell") and isinstance(inp, dict):
+                    command = inp.get("command")
+                    if isinstance(command, str) and isinstance(item.get("id"), str):
+                        shell = "pwsh" if name == "PowerShell" else "bash"
+                        order.append((str(item["id"]), command[:COMMAND_CAP_CHARS], shell, cwd))
+            elif entry.get("type") == "user" and item.get("type") == "tool_result":
+                tid = item.get("tool_use_id")
+                if not isinstance(tid, str):
+                    continue
+                full = entry.get("toolUseResult")
+                resp: dict[str, object] = (
+                    dict(full)
+                    if isinstance(full, dict)
+                    else {"stdout": _content_text(item.get("content"))}
+                )
+                if item.get("is_error") is True:
+                    resp["is_error"] = True
+                results[tid] = resp
+    return [Call(c, sh, cwd, results.get(tid)) for tid, c, sh, cwd in order]
+
+
+def _succeeded(call: Call) -> tuple[str, bool]:
+    """The call's output, and whether its result shows it ran without an error."""
+    text, failed = response_text(call.response)
+    return text, call.response is not None and not failed
+
+
+def _done_after(calls: list[Call]) -> list[set[int]]:
+    """For each call, the batches a read_batch.py --done ran for, without an error, after it."""
+    after: list[set[int]] = [set() for _ in calls]
+    seen: set[int] = set()
+    for i in range(len(calls) - 1, -1, -1):
+        after[i] = set(seen)
+        if _succeeded(calls[i])[1]:
+            seen |= {int(m.group(1)) for m in DONE_RUN.finditer(calls[i].command)}
+    return after
+
+
+# --------------------------------------------------------------------------------- the state
+
+
+def _state_path(args: argparse.Namespace, root: str | None, session: str) -> Path | None:
+    if args.state_dir:
+        return Path(args.state_dir) / f"{session}.json"
+    if not root:
+        return None
+    local = _load_coord_root().local_root(root)
+    return None if local is None else Path(local) / "runbook-done" / f"{session}.json"
+
+
+def _load_told(path: Path) -> list[str]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        _prune(path.parent)
+        return []
+    except (OSError, ValueError) as exc:
+        _note(f"state not read, starting afresh: {type(exc).__name__}")
+        return []
+    told = data.get("told") if isinstance(data, dict) else None
+    return [x for x in told if isinstance(x, str)] if isinstance(told, list) else []
+
+
+def _prune(directory: Path) -> None:
+    """Drop state no session has touched for STATE_RETENTION_DAYS, once per new session."""
+
+    cutoff = time.time() - STATE_RETENTION_DAYS * 86400
+    try:
+        for entry in os.scandir(directory):
+            if entry.name.endswith(".json") and entry.stat().st_mtime < cutoff:
+                os.unlink(entry.path)
+    except OSError as exc:
+        if not isinstance(exc, FileNotFoundError):
+            _note(f"state prune skipped: {type(exc).__name__}")
+
+
+def _save_told(path: Path, told: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"told": told[-STATE_KEEP:]}), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+# ----------------------------------------------------------------------------------- the run
+
+
 def run(args: argparse.Namespace, raw: str) -> str | None:
-    """The context text to print, or None. Raises on what it cannot read."""
+    """The block reason to print, or None. Raises on what it cannot read."""
     payload = json.loads(raw)
-    if not isinstance(payload, dict) or payload.get("tool_name") not in ("Bash", "PowerShell"):
+    if not isinstance(payload, dict) or payload.get("stop_hook_active") is True:
         return None
-    tool_input = payload.get("tool_input")
-    if not isinstance(tool_input, dict) or not isinstance(tool_input.get("command"), str):
+    session = str(payload.get("session_id") or "")
+    transcript = payload.get("transcript_path")
+    if not _SESSION_ID.match(session) or not isinstance(transcript, str) or not transcript:
         return None
-    shell = "pwsh" if payload.get("tool_name") == "PowerShell" else "bash"
-    found = find_create(tool_input["command"][:COMMAND_CAP_CHARS], shell)
-    if found is None:
-        return None
-    kind, command = found
-    text, failed = response_text(payload.get("tool_response"))
-    if failed:
-        return None
-    pr = created_pr(kind, command, text)
-    if pr is None:
-        return None
-    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     worktree = args.worktree or None
-    session = str(payload.get("session_id") or args.session or "")
-    corpus = "\n".join(
-        [
-            command,
-            *body_texts(
-                kind, command, cwd, worktree, session, args.temp_dir or tempfile.gettempdir()
-            ),
-        ]
-    )
-    batches = batches_in(corpus)
-    rows = backlog_rows_in(corpus)
-    held: list[int] = []
-    if not batches and rows and worktree:
-        if args.claims_dir:
-            mine = claimed_rows(Path(args.claims_dir), worktree)
+    calls = turn_calls(read_turn(Path(transcript)))
+    done_after = _done_after(calls)
+    temp_dir = args.temp_dir or tempfile.gettempdir()
+    pending: list[tuple[str, list[str]]] = []
+    held_rows: set[int] | None = None
+    for i, call in enumerate(calls):
+        found = find_create(call.command, call.shell)
+        if found is None:
+            continue
+        kind, command = found
+        text, ok = _succeeded(call)
+        if not ok:
+            continue
+        pr = created_pr(kind, command, text)
+        if pr is None:
+            continue
+        corpus = "\n".join(
+            [command, *body_texts(kind, command, call.cwd, worktree, session, temp_dir)]
+        )
+        done = done_after[i]
+        all_batches = batches_in(corpus)
+        batches = [b for b in all_batches if b not in done]
+        rows = backlog_rows_in(corpus)
+        held: list[int] = []
+        if not all_batches and rows and worktree and not done:
+            if held_rows is None:
+                held_rows = (
+                    claimed_rows(Path(args.claims_dir), worktree)
+                    if args.claims_dir
+                    else session_claimed_rows(worktree)
+                )
+            held = [r for r in rows if r in held_rows]
+        if batches:
+            keys = [f"batch:{b}" for b in batches]
+        elif held:
+            keys = [f"pr:{pr.label}:{pr.number}"]
         else:
-            mine = session_claimed_rows(worktree)
-        held = [r for r in rows if r in mine]
-    if not batches and not held:
+            continue
+        sha = head_sha(kind, command, call.cwd, text)
+        reason = message(pr, batches, held, rows, sha, args.python, args.read_batch, call.shell)
+        if reason:
+            pending.append((reason, keys))
+    if not pending:
         return None
-    sha = head_sha(kind, command, cwd, text)
-    return message(pr, batches, held, rows, sha, args.python, args.read_batch, shell)
+    path = _state_path(
+        args,
+        worktree or (payload.get("cwd") if isinstance(payload.get("cwd"), str) else None),
+        session,
+    )
+    if path is None:
+        _note("no state file to record the block in, so no block")
+        return None
+    told = _load_told(path)
+    fresh = [(text, keys) for text, keys in pending if not set(keys) <= set(told)]
+    if not fresh:
+        return None
+    for _text, keys in fresh:
+        told.extend(k for k in keys if k not in told)
+    # Saved before the block is printed, so a second Stop never blocks for the same batch.
+    _save_told(path, told)
+    return "\n\n".join(text for text, _keys in fresh)
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--worktree", default="")
-    ap.add_argument("--session", default="")
     ap.add_argument("--python", default="python")
     ap.add_argument("--read-batch", default="read_batch.py")
     ap.add_argument("--temp-dir", default="")
     ap.add_argument("--claims-dir", default="")
+    ap.add_argument("--state-dir", default="")
     ap.add_argument("--git", default="")
     try:
         args = ap.parse_args(argv)
         global GIT
         if args.git:
             GIT = args.git
-        # Read whole: the input carries the tool's output too, and a cut one is not JSON.
         raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
         text = run(args, raw)
     except SystemExit:
         return 0
-    except Exception as exc:  # noqa: BLE001 - a hook helper must never fail the tool call
+    except Exception as exc:  # noqa: BLE001 - a hook helper must never fail the turn
         print(f"runbook-done-prompt: nothing printed: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 0
     if text:
-        sys.stdout.write(json.dumps({"additionalContext": text}, ensure_ascii=True))
+        sys.stdout.write(json.dumps({"reason": text}, ensure_ascii=True))
     return 0
 
 
