@@ -535,13 +535,17 @@ def _run_one(
                 # The same for a generator Router: iterate it here, inside the run context and the
                 # arms below, so a raise or a sys.exit() in its body is this Router's error rather
                 # than an escape from the codec's list() in `_respond` that ends the worker (vault
-                # BACKLOG #3134). A non-iterable is left for the codec to refuse with its own text.
-                try:
-                    names = iter(result)
-                except TypeError:
-                    pass
-                else:
-                    result = list(names)
+                # BACKLOG #3134). A non-iterable raises here as ``list()`` raises it at mode=off,
+                # and a name that is not a handler is refused in route_only's words, so the error
+                # text does not depend on ``[sandbox].mode`` (BACKLOG #5780 item B). A list of names
+                # that are all ``str`` goes back as it is: the parent's route_only refuses an unknown
+                # one unwrapped, as it always has, and the codec could describe every one of them.
+                result = list(result)
+                for hname in result:
+                    if hname not in registry.handlers:
+                        if all(isinstance(h, str) for h in result):
+                            break
+                        raise ValueError(f"router {name!r} returned unknown handler {hname!r}")
     except (DbLookupError, FhirLookupError) as exc:
         if broker is not None:
             # mode=isolated: the lookup ran, or was refused, through the parent, so its error is the

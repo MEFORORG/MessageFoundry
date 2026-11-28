@@ -59,8 +59,8 @@ __all__ = [
 # The two points a router/transform runs. Routers see code sets / references / environment; transforms
 # additionally see committed transform state (state is transform-only — see the built-in phases below).
 # ``RunPhase`` lets strict mypy refuse a bad phase at a ``run_contexts`` call site (BACKLOG #5780), and
-# it is the one source of ``_PHASES``. run_contexts still checks at run time, for a caller that reaches
-# it with a plain ``str``; register_run_context checks its ``phases`` at import.
+# it is the one source of ``_PHASES``. register_run_context's ``phases`` is typed with it too. Both still
+# check at run time, for a caller that reaches them with a plain ``str``.
 RunPhase = Literal["router", "transform"]
 ROUTER: Final = "router"
 TRANSFORM: Final = "transform"
@@ -102,7 +102,7 @@ _providers: list[tuple[str, RunContextProvider, frozenset[str]]] = []
 
 
 def register_run_context(
-    name: str, provider: RunContextProvider, *, phases: frozenset[str] | set[str]
+    name: str, provider: RunContextProvider, *, phases: frozenset[RunPhase] | set[RunPhase]
 ) -> None:
     """Register a run-scoped context ``provider`` under ``name``, applied in the given ``phases``.
 
@@ -110,7 +110,7 @@ def register_run_context(
     ``name``: a second registration with the same name replaces the first **in place** (preserving
     order), so a re-imported engine module can't double-register. ``phases`` ⊆ {``"router"``,
     ``"transform"``}. Registration order is the runtime nesting order (see module docstring)."""
-    ph = frozenset(phases)
+    ph: frozenset[str] = frozenset(phases)
     unknown = ph - _PHASES
     if unknown:
         raise ValueError(f"register_run_context({name!r}): unknown phase(s) {sorted(unknown)}")
