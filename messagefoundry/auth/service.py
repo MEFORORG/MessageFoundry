@@ -19028,10 +19028,11 @@ class AuthService:
                 # The cell did not open (logged by _opened_totp_enrolment). Owner ruling
                 # 2026-11-28 (BACKLOG #5783): a valid recovery code still signs in, so the check
                 # runs with no secret and only the recovery codes can match. A TOTP-shaped code
-                # (digits alone, which no dashed recovery code is) cannot be judged, so it is
-                # refused as before the ruling, before the check and uncharged.
-                stripped = code.strip()
-                if stripped.isascii() and stripped.isdigit():
+                # (digits and spaces alone, which no dashed recovery code is) cannot be judged, so
+                # it is refused as before the ruling, before the check and uncharged on this leg.
+                # The combined sign-in still charges it as a wrong code.
+                digits = "".join(code.split())  # an app may show the code as two groups
+                if digits.isascii() and digits.isdigit():
                     await self._audit(
                         "auth.mfa_failed",
                         actor=user.username,
@@ -19765,8 +19766,8 @@ class AuthService:
         """True iff ``code`` is the user's current TOTP **or** an unused recovery code (consumed on
         match). An ``opened`` with no secret checks the recovery codes alone. ``before_spend``,
         when given, is asked once a recovery code matched and before it is spent; a reason it
-        returns refuses the code unspent, recorded on ``match.unspent`` (BACKLOG #5783). TOTP is checked first, and a TOTP success does no argon2 work; a refused TOTP
-        replay still pays the recovery-code walk (ADR 0170). Recovery codes are argon2id-hashed and
+        returns refuses the code unspent, recorded on ``match.unspent`` (BACKLOG #5783). TOTP is
+        checked first, and a TOTP success does no argon2 work; a refused TOTP replay still pays the recovery-code walk (ADR 0170). Recovery codes are argon2id-hashed and
         single-use. Codes never collide (TOTP is 6 digits; recovery codes are dashed alphanumerics).
 
         ``opened`` is the caller's one open of ``user``'s TOTP cell, the one its seal covered

@@ -4016,12 +4016,15 @@ also logged, and a passkey set that fails its seal. A re-read that finds the sto
 unmoved opens nothing (BACKLOG #5781): the request opens the secret once, before the check, and
 checks the code against that open. Where the TOTP secret does not open there, only the recovery
 codes are checked (BACKLOG #5783, owner ruling 2026-11-28), and a valid recovery code still signs
-in. A TOTP code cannot be judged then, so it is refused `reason=factor_unverified` before the check
-and charged nothing. A matched recovery code is asked about the session, the account, its lock and
-its stored enrolment again right before its spend: a TOTP factor turned off, enrolled again or
-otherwise moved from the one read before the check is refused with `reason=factor_removed`,
-`reason=factor_replaced` or `reason=factor_unverified`, and the code is neither spent nor charged.
-A change landing after that read can still leave the code spent and then refused. **A correct code whose TOTP factor is
+in. A TOTP code cannot be judged then, so a code of digits alone is refused
+`reason=factor_unverified` before the check and charged nothing on this leg; the combined sign-in
+still reads it as a wrong code and charges it. On this path only, a matched recovery code is asked
+about the session, the account, its lock and its stored enrolment again right before its spend.
+At least a lost session or a lock answers as itself, and a TOTP factor turned off, enrolled again
+or otherwise moved from the one read before the check is refused with `reason=factor_removed`,
+`reason=factor_replaced` or `reason=factor_unverified`; in each the code is neither spent nor
+charged. A change landing after that read can still leave the code spent and then refused. On a
+cell that opened, no such read runs before the spend. **A correct code whose TOTP factor is
 turned off or enrolled again during the check charges no lockout** (BACKLOG #3780 item 1). Either
 change can leave the check nothing to spend, so the code fails its spend. Only a code that
 MATCHED the factor is asked further: the session, the account and its lock are read again, as
@@ -4029,8 +4032,8 @@ before a factor write. A session revoked or an account disabled or gone meanwhil
 `reason=session_lost`, and a lock answers locked, both charged nothing. Otherwise a factor turned
 off or replaced since the check began is refused with `reason=factor_removed` or
 `reason=factor_replaced` and charged nothing. A code that matched nothing is a wrong code and is
-charged unread, whatever lands meanwhile. A matched code is still charged when the secret does not
-open, when the re-read raises, or when the factor is unchanged, as for a replayed code: none proves a
+charged unread, whatever lands meanwhile. A matched code whose spend failed is still charged when
+the secret does not open, when the re-read raises, or when the factor is unchanged, as for a replayed code: none proves a
 change. When the re-read answers, the charge and its `auth.mfa_failed` row name the account as it
 found it, so a rename during the check is charged under the new name; when the re-read raises, they
 name the account as the check began. The
