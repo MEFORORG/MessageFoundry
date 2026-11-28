@@ -830,19 +830,16 @@ def _encodable(line: str, encoding: object) -> str:
         return line.encode("ascii", _ESCAPE_HANDLER).decode("ascii")
 
 
-def _encodes(line: str, encoding: object) -> bool:
-    """Whether a stream whose ``encoding`` is this takes ``line``: ``None`` is no encoding, so the
-    line goes as it came; a str encodes it strictly; anything else, or a name codecs refuses,
-    reads as False."""
-    if encoding is None:
-        return True
-    if type(encoding) is not str:
-        return False
+def _shown_refused(line: str, codec: str) -> bool:
+    """Whether ``codec`` is shown to refuse ``line``: its strict encode raises
+    ``UnicodeEncodeError``. Anything else it raises reads as not shown. Never raises."""
     try:
-        line.encode(encoding)
-    except (LookupError, ValueError, TypeError):
+        line.encode(codec)
+    except UnicodeEncodeError:
+        return True
+    except Exception:
         return False
-    return True
+    return False
 
 
 _ALL_ASCII = "".join(map(chr, range(128)))
@@ -1035,14 +1032,14 @@ class _GuardedSinkMixin(_SinkBase):
                 isinstance(failure, UnicodeEncodeError)
                 and formatted is not None
                 and not getattr(self._reentry, "escape_tried", False)
-                and not self._stream_encodes(formatted + self.terminator)
+                and self._line_refused(formatted + self.terminator)
             ):
                 # The record formats, and the stream has no byte for a character in the line (a
                 # strict UTF-8 file and a lone surrogate, say). That is the line's fault, not the
                 # sink's, so the line already formatted is written again escaped, and neither
                 # stage runs. A roll would only re-resolve to the same stream and fail the same way
                 # (BACKLOG #5813). Not when the failed write was already _write_line's (the
-                # stdout sink's emit marks it): its escape and ASCII fallback both failed, and a
+                # stdout sink's emit marks it): its escape failed, and a
                 # retry would only repeat them.
                 try:
                     self._write_line(formatted + self.terminator)
@@ -1133,14 +1130,75 @@ class _GuardedSinkMixin(_SinkBase):
             )
             return _RECORD_LABEL_DROPPED
 
-    def _stream_encodes(self, line: str) -> bool:
-        """Whether the sink's stream, by its own ``encoding``, takes ``line`` (:func:`_encodes`).
-        An ``encoding`` that cannot be read reads as False. Never raises."""
+    def _stream_codec(self) -> tuple[str | None, str | None, tuple[str, ...]]:
+        """Classify the sink's stream ``encoding``, for :meth:`_write_line` and
+        :meth:`_line_refused` alike: ``(codec, unreadable, faults)``. ``codec`` is the codec to
+        escape for, ``None`` for no encoding; ``unreadable`` names the cause when the encoding
+        could not be read as a str or ``None``, so the codec is ASCII; ``faults`` are the entries
+        to count for the stderr format-fault line. Raises nothing it can catch."""
+        unreadable: str | None = None
+        faults: list[str] = []
+        encoding: object
         try:
             encoding = self.stream.encoding
+        except Exception as exc:
+            # A stream that has no ``encoding`` is written as the line came, a forwarding proxy
+            # whose class inherits no ``encoding`` definition included
+            # (:func:`_encoding_read_can_fail`). Any other failure is a stream whose class defines
+            # ``encoding`` but cannot read it: not a failed write, and not "no encoding" either,
+            # since on a replacing stream that would write ``?`` unseen. So the line is escaped for
+            # ASCII, which almost every text stream takes, and the cause is counted before the
+            # write, so a write that then fails does not hide it. A stream that refuses even that
+            # line (cp864 has no byte for ``%``) fails the write; the stages decide.
+            read_failed = True
+            if isinstance(exc, AttributeError):
+                try:
+                    read_failed = _encoding_read_can_fail(type(self.stream))
+                except Exception as classify_exc:
+                    # An exotic class: read as "no encoding", never a failed write, but said.
+                    read_failed = False
+                    faults.append(
+                        f"{_CLASSIFY_FAULT} ({self._type_name(classify_exc)}); its lines are read as "
+                        "having no encoding"
+                    )
+            if not read_failed:
+                encoding = None
+            else:
+                encoding = "ascii"
+                unreadable = self._type_name(exc)
+                faults.append(
+                    f"{_ENCODING_UNREADABLE_FAULT} ({unreadable}); lines to it are escaped for "
+                    "ASCII"
+                )
+        # A plain str, read with type() rather than isinstance(), which an object faking
+        # __class__ would pass; a str subclass is copied, since it may be unhashable and the
+        # shortcut's cache hashes it. None is no encoding. Anything else read back (bytes, a mock
+        # standing in for a stream) is unreadable: escaped for ASCII and counted, as a read that
+        # raised is, since on a replacing stream a raw line would carry ``?`` unseen.
+        codec: str | None
+        if type(encoding) is str:
+            codec = encoding
+        elif issubclass(type(encoding), str):
+            codec = str.__str__(encoding)
+        elif encoding is None:
+            codec = None
+        else:
+            codec = "ascii"
+            unreadable = self._type_name(encoding)
+            faults.append(
+                f"{_ENCODING_NOT_STR_FAULT} ({unreadable}); lines to it are escaped for ASCII"
+            )
+        return codec, unreadable, tuple(faults)
+
+    def _line_refused(self, line: str) -> bool:
+        """Whether the sink's stream, by :meth:`_stream_codec`, is shown to refuse ``line``: its
+        encoding reads as a codec and that codec refuses the line (:func:`_shown_refused`). No
+        encoding, an unreadable one, or a failure reads as not shown. Never raises."""
+        try:
+            codec, unreadable, _faults = self._stream_codec()
         except Exception:
             return False
-        return _encodes(line, encoding)
+        return codec is not None and unreadable is None and _shown_refused(line, codec)
 
     def _type_name(self, obj: object) -> str:
         """The type name of ``obj``, an exception or any other value, through ``ascii()``, or a
@@ -1282,11 +1340,7 @@ class _GuardedSinkMixin(_SinkBase):
         ``console_streams.harden_console_streams``), and a stream that writes in chunks does not
         take a prefix twice unless its ``encoding`` names a codec wider than the one it uses. The
         line is escaped only when that codec refuses it, so a codec whose round trip maps one
-        character to another is never rewritten. When the write still raises
-        ``UnicodeEncodeError``, as a stream with no
-        ``encoding`` or one that does not name the encoder it uses can, the line is written again
-        with everything outside ASCII escaped; if that changes nothing, or raises, that error
-        propagates. An ``encoding`` that is missing or ``None`` is "no encoding": the line goes as
+        character to another is never rewritten. An ``encoding`` that is missing or ``None`` is "no encoding": the line goes as
         it came, so on a replacing stream it can carry ``?``. That includes a forwarding proxy
         whose class inherits no ``encoding`` definition, when its target has none or is gone, and
         an ``io.TextIOBase`` subclass whose ``encoding`` is ``None``, a ``__getattr__`` proxy among
@@ -1296,70 +1350,25 @@ class _GuardedSinkMixin(_SinkBase):
         that cause instead of as an escape, whether or not it lands. A write whose line was escaped
         is counted for the stderr format-fault line. Called under the handler's lock, which that
         count needs."""
-        unreadable: str | None = None  # the cause that made an ASCII escape, which counts it
-        encoding: object
-        try:
-            encoding = self.stream.encoding
-        except Exception as exc:
-            # A stream that has no ``encoding`` is written as the line came, a forwarding proxy
-            # whose class inherits no ``encoding`` definition included
-            # (:func:`_encoding_read_can_fail`). Any other failure is a stream whose class defines
-            # ``encoding`` but cannot read it: not a failed write, and not "no encoding" either,
-            # since on a replacing stream that would write ``?`` unseen. So the line is escaped for
-            # ASCII, which almost every text stream takes, and the cause is counted before the
-            # write, so a write that then fails does not hide it. A stream that refuses even that
-            # line (cp864 has no byte for ``%``) fails the write; the stages decide.
-            read_failed = True
-            if isinstance(exc, AttributeError):
-                try:
-                    read_failed = _encoding_read_can_fail(type(self.stream))
-                except Exception as classify_exc:
-                    # An exotic class: read as "no encoding", never a failed write, but said.
-                    read_failed = False
-                    self._note_format_fault(
-                        f"{_CLASSIFY_FAULT} ({self._type_name(classify_exc)}); its lines are read as "
-                        "having no encoding"
-                    )
-            if not read_failed:
-                encoding = None
-            else:
-                encoding = "ascii"
-                unreadable = self._type_name(exc)
-                self._note_format_fault(
-                    f"{_ENCODING_UNREADABLE_FAULT} ({unreadable}); lines to it are escaped for "
-                    "ASCII"
-                )
-        # A plain str, read with type() rather than isinstance(), which an object faking
-        # __class__ would pass; a str subclass is copied, since it may be unhashable and the
-        # shortcut's cache hashes it. None is no encoding. Anything else read back (bytes, a mock
-        # standing in for a stream) is unreadable: escaped for ASCII and counted, as a read that
-        # raised is, since on a replacing stream a raw line would carry ``?`` unseen.
-        codec: str | None
-        if type(encoding) is str:
-            codec = encoding
-        elif issubclass(type(encoding), str):
-            codec = str.__str__(encoding)
-        elif encoding is None:
-            codec = None
-        else:
-            codec = "ascii"
-            unreadable = self._type_name(encoding)
-            self._note_format_fault(
-                f"{_ENCODING_NOT_STR_FAULT} ({unreadable}); lines to it are escaped for ASCII"
-            )
+        codec, unreadable, faults = self._stream_codec()
+        for fault in faults:
+            self._note_format_fault(fault)
         written = line
+        refused = False
         if codec is not None and not (line.isascii() and _encodes_ascii(codec)):
             try:
                 line.encode(codec)
+            except UnicodeEncodeError:
+                refused = True
+                written = _encodable(line, codec)
             except (LookupError, ValueError, TypeError):
-                # ValueError covers UnicodeEncodeError; the rest are a name codecs refuses. Any
-                # other exception a codec raises propagates.
+                # A name codecs refuses. Any other exception a codec raises propagates.
                 written = _encodable(line, codec)
         try:
             self._write_raw(written)
         except UnicodeEncodeError:
             ascii_only = _encodable(line, None)
-            if ascii_only == written:
+            if not (refused and unreadable is None) or ascii_only == written:
                 raise
             self._write_raw(ascii_only)
             written = ascii_only

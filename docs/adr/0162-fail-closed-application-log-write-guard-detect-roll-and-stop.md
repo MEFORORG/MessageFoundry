@@ -511,11 +511,7 @@ flap bound included. A stream that refuses even the ASCII line, as cp864 refuses
 write, and the two stages decide. A stream whose `encoding` names
 a codec other than the one it uses is written escaped for the named codec, so it escapes more
 than it needs to where the named codec is the narrower, and too little where it is the
-wider, leaving the rest to the ASCII fallback below. For a stream
-with no `encoding` or a misnamed one, only when the write raises `UnicodeEncodeError` is the line
-written again with everything
-outside ASCII escaped, and such a stream that writes in chunks can then hold the line's prefix
-twice. An `encoding` that is unknown or not a text encoding escapes
+wider. An `encoding` that is unknown or not a text encoding escapes
 everything outside ASCII. The stream's own `errors` is never read, so a `surrogateescape` stream
 gets the log's spelling of a lone surrogate, not the byte it stood for. Where a line was escaped
 and landed, neither stage runs: the escape is counted on the rate-limited stderr format-fault

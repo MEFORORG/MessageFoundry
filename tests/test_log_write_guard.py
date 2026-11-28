@@ -1208,9 +1208,8 @@ def test_an_unencodable_line_on_a_broken_stream_still_reaches_stage_2(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # CONTROL: the escape is for the line, not a way round a broken sink. A stream that refuses
-    # every write raises UnicodeEncodeError for this line, as cp1252 would, and then refuses the
-    # escaped line, which cp1252 can encode, for the sink's own reason. So the two stages decide
-    # as for any write failure, and the stop is asked for.
+    # every write raises UnicodeEncodeError for this line, as cp1252 would. So the two stages
+    # decide as for any write failure, and the stop is asked for.
     class _Refuses(io.StringIO):  # no encoding, so the line reaches write() unescaped
         def write(self, text: str) -> int:
             text.encode("cp1252")  # UnicodeEncodeError for what cp1252 has no byte for
@@ -1228,11 +1227,6 @@ def test_an_unencodable_line_on_a_broken_stream_still_reaches_stage_2(
 
     assert [e.stage for e in events] == ["unwritable"]
     assert events[0].stop_requested is True
-    # The ASCII-escaped write's own refusal is the stage-1 reason, so the escape reached the
-    # stream. NEGATIVE CONTROL: with the ASCII fallback removed from _write_line, the reason was
-    # the UnicodeEncodeError and the OSError appeared only after it, from the roll notice.
-    assert events[0].reason.startswith("OSError")
-    assert "No space left on device" in events[0].reason
     assert [s.state for s in guard.status()] == ["unwritable"]
 
 
@@ -1316,11 +1310,9 @@ def test_a_format_time_encode_error_on_an_encodable_line_rolls_the_stdout_sink(
 
 
 def test_a_failed_write_is_not_retried_by_handle_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The stdout sink's emit already tried the line raw and ASCII-escaped, so handleError makes no
+    # The stdout sink's emit already tried the line, so handleError makes no
     # escaped retry and goes straight to the roll, which lands on a healthy stdout.
-    # NEGATIVE CONTROL: with emit never setting escape_tried, the refusing stream took four writes,
-    # not two.
-    class _Refuses(io.StringIO):  # no encoding: written raw, then ASCII-escaped
+    class _Refuses(io.StringIO):  # no encoding: written raw
         writes = 0
 
         def write(self, text: str) -> int:
@@ -1337,7 +1329,7 @@ def test_a_failed_write_is_not_retried_by_handle_error(monkeypatch: pytest.Monke
 
     handler.emit(_record("caf%s", chr(0xE9)))
 
-    assert _Refuses.writes == 2
+    assert _Refuses.writes == 1
     assert [e.stage for e in events] == ["rolled"]
     assert "caf" in healthy.getvalue()
 
@@ -1695,13 +1687,11 @@ def test_an_encoding_that_reads_back_as_no_str_is_escaped_and_counted(
     assert logging_guard._ENCODING_NOT_STR_FAULT in capsys.readouterr().err
 
 
-def test_a_classify_failure_still_counts_an_ascii_escape(
+def test_a_classify_failure_reads_as_no_encoding_and_rolls(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A classify failure does not make the escape, so a line the strict stream refuses, and the
-    # ASCII fallback lands, is counted as an escape too.
-    # NEGATIVE CONTROL: with the classify failure suppressing the escape count, stderr named only
-    # the classify failure.
+    # A classify failure reads as no encoding, so a line the strict stream refuses is not shown
+    # to be refused by a codec: it is a roll, as on origin/main, and the classify fault is said.
     class _BadMro(type):
         @property
         def __mro__(cls) -> tuple[type, ...]:
@@ -1713,16 +1703,19 @@ def test_a_classify_failure_still_counts_an_ascii_escape(
         return inner.write(text)
 
     stream = _BadMro("Writer", (), {"write": write})()
-    handler = GuardedStreamHandler(stream, guard=LogWriteGuard())
+    events: list[LogSinkEvent] = []
+    guard = LogWriteGuard()
+    guard.set_escalation(events.append)
+    handler = GuardedStreamHandler(stream, guard=guard)
     handler.setFormatter(logging.Formatter("%(message)s"))
     capsys.readouterr()
 
     handler.emit(_record("a %s b", chr(0x4E2D)))
 
-    assert raw.getvalue().decode("cp1252").splitlines() == ["a " + "\\" + "u4e2d b"]
+    assert raw.getvalue() == b""
+    assert [e.stage for e in events] == ["rolled"]
     err = capsys.readouterr().err
     assert logging_guard._CLASSIFY_FAULT in err
-    assert logging_guard._ESCAPED_FAULT in err
 
 
 class _Unnameable(type):
@@ -2020,13 +2013,12 @@ def test_a_roll_notice_whose_reason_the_stream_cannot_encode_is_escaped(
     assert "plain ascii" in written
 
 
-def test_a_stream_whose_encoding_misnames_its_encoder_gets_ascii_escapes(
+def test_a_stream_whose_encoding_misnames_its_encoder_fails_as_on_main(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A wrapper that says utf-8 but writes through a strict cp1252 stream: the escape for utf-8
-    # changes nothing, so the line is written again with everything outside ASCII escaped.
-    # NEGATIVE CONTROL: with the ASCII fallback removed from _write_line, the write failed again
-    # and the sink reached stage 2.
+    # A wrapper that says utf-8 but writes through a strict cp1252 stream: utf-8 takes the line,
+    # so no codec is shown to refuse it, and the write failure goes to the two stages, as on
+    # origin/main.
     raw, inner = _strict_cp1252()
 
     class _Misnamed(io.StringIO):
@@ -2045,8 +2037,7 @@ def test_a_stream_whose_encoding_misnames_its_encoder_gets_ascii_escapes(
 
     handler.emit(_record("order %s", _UNENCODABLE))
 
-    assert events == []
-    assert "order caf\\u00e9 \\u4e2d \\ud83d\\ude00" in raw.getvalue().decode("cp1252")
+    assert [e.stage for e in events] == ["unwritable"]
 
 
 def test_the_probe_escapes_a_line_the_stream_cannot_encode(
@@ -2159,6 +2150,111 @@ def test_a_transient_encode_error_naming_another_codec_rolls_the_file_sink(
 
     assert [e.stage for e in events] == ["rolled"]
     assert _own_state(guard, "file") == "rolled"
+
+
+def _fails_once_formatter() -> logging.Formatter:
+    """A formatter that raises UnicodeEncodeError once, then formats."""
+
+    class _FailsOnce(logging.Formatter):
+        failed = False
+
+        def format(self, record: logging.LogRecord) -> str:
+            if not self.failed:
+                self.failed = True
+                raise UnicodeEncodeError("ascii", "x", 0, 1, "transient")
+            return super().format(record)
+
+    return _FailsOnce("%(message)s")
+
+
+def _boom_codec(name: str) -> codecs.CodecInfo | None:
+    if name != "mfboomcodec":
+        return None
+
+    def boom(*args: object) -> tuple[bytes, int]:
+        raise RuntimeError("boom")
+
+    return codecs.CodecInfo(boom, boom, name="mfboomcodec")  # type: ignore[arg-type]
+
+
+class _StrSubclass(str):
+    pass
+
+
+class _StrSubclassEncoding(io.StringIO):
+    encoding = _StrSubclass("utf-8")
+
+
+class _BoomEncoding(io.StringIO):
+    encoding = "mfboomcodec"
+
+
+@pytest.mark.parametrize(
+    "make_stream",
+    [
+        lambda: codecs.getwriter("utf-8")(io.BytesIO()),
+        _StrSubclassEncoding,
+        _BoomEncoding,
+    ],
+    ids=["no-encoding-attribute", "str-subclass-encoding", "codec-that-raises"],
+)
+def test_a_transient_encode_error_rolls_whatever_the_streams_encoding(
+    monkeypatch: pytest.MonkeyPatch, make_stream: Callable[[], object]
+) -> None:
+    # A transient UnicodeEncodeError on a line no codec is shown to refuse is a recorded roll, as
+    # on origin/main, and the check that decides it never raises into the logging call.
+    # NEGATIVE CONTROL: on 56af766113c the first two left no event and the third raised
+    # RuntimeError out of handle().
+    codecs.register(_boom_codec)
+    try:
+        stream = make_stream()
+        monkeypatch.setattr(sys, "stdout", stream)
+        events: list[LogSinkEvent] = []
+        guard = LogWriteGuard()
+        guard.set_escalation(events.append)
+        handler = GuardedStreamHandler(stream, guard=guard)  # type: ignore[arg-type]
+        handler.setFormatter(_fails_once_formatter())
+
+        handler.handle(_record("hello"))
+
+        # A trace either way; the raising codec also fails the roll notice, so it is stage 2.
+        assert events
+        if not isinstance(stream, _BoomEncoding):
+            assert events[0].stage == "rolled"
+    finally:
+        codecs.unregister(_boom_codec)
+
+
+def test_a_transient_write_encode_error_on_a_utf8_stdout_rolls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A UTF-8 stream takes the line, so a write that raises UnicodeEncodeError once is the sink's
+    # fault: a recorded roll, as on origin/main, and the line lands as it came.
+    # NEGATIVE CONTROL: on 56af766113c the ASCII fallback wrote the line escaped and no event
+    # fired.
+    raw = io.BytesIO()
+
+    class _FailsOnce(io.TextIOWrapper):
+        failed = False
+
+        def write(self, text: str) -> int:
+            if not type(self).failed:
+                type(self).failed = True
+                raise UnicodeEncodeError("utf-8", text, 0, 1, "transient")
+            return super().write(text)
+
+    stream = _FailsOnce(raw, encoding="utf-8", newline="\n", write_through=True)
+    monkeypatch.setattr(sys, "stdout", stream)
+    events: list[LogSinkEvent] = []
+    guard = LogWriteGuard()
+    guard.set_escalation(events.append)
+    handler = GuardedStreamHandler(stream, guard=guard)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+
+    handler.emit(_record("caf%s", chr(0xE9)))
+
+    assert [e.stage for e in events] == ["rolled"]
+    assert "caf\u00e9\n".encode("utf-8") in raw.getvalue()
 
 
 def test_serves_hardened_stdout_writes_the_escape_not_a_question_mark(
