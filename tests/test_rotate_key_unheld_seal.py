@@ -380,10 +380,35 @@ def test_a_seal_no_pass_reaches_does_not_hold_every_run_open(
     _env(monkeypatch, key_b, key_a, uploads)
     assert main(["rotate-key", "--db", str(db)]) == 0, capsys.readouterr()
     assert "OK:" in capsys.readouterr().out
-    query = dict(unrotated_seal_queries("?"))["authority_set_seal"]
+    query = dict(unrotated_seal_queries("?", recheck=True))["authority_set_seal"]
     assert query.endswith(" AND name IN (" + ", ".join(f"'{n}'" for n in AD_MAPS) + ")")
     # Every table the read-back reads is held to a re-seal pass's refusals, so none raises.
     assert set(_RESEAL_PASS_OF) == {table for table, _column, _where in RESEALED_SEAL_COLUMNS}
+
+
+def test_a_stray_map_row_under_a_key_not_supplied_still_stops_the_pre_flight(
+    rig: tuple[Path, Path, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The unheld checks read every directory-map row, not only the names the role pass re-seals:
+    a stray row sealed under a key the run does not hold stops the run before any write, as on
+    main. Only the recheck read is narrowed to those names."""
+    db, uploads, key_a, key_b = rig
+    asyncio.run(
+        _raw_for(db)(
+            "INSERT INTO authority_set_seal (name, seal) VALUES (?, ?)", ("stray_map", UNHELD_SEAL)
+        )
+    )
+    before = _snapshot(db)
+    _env(monkeypatch, key_b, key_a, uploads)
+    assert main(["rotate-key", "--db", str(db)]) == 1
+    captured = capsys.readouterr()
+    assert _snapshot(db) == before
+    assert "OK:" not in captured.out
+    assert "Nothing was written by this pass" in captured.err
+    assert "in authority_set_seal" in captured.err
+    assert UNHELD_KEY_ID in captured.err
 
 
 def test_an_unheld_seal_written_during_the_cell_passes_stops_the_run_and_names_its_key(

@@ -16379,7 +16379,9 @@ class SqlServerStore(ServerCipherWalk):
         BACKLOG #5635)."""
         if self._refused_by_pass is not None:
             self._reseal_outcome = classify_unrotated(
-                self._row_sealer, await self._unrotated_seals(), pass_refused=self._refused_by_pass
+                self._row_sealer,
+                await self._unrotated_seals(recheck=True),
+                pass_refused=self._refused_by_pass,
             )
         return self._reseal_outcome
 
@@ -16387,14 +16389,16 @@ class SqlServerStore(ServerCipherWalk):
         """store.py's ``MessageStore.reseal_outcome`` states the contract (vault BACKLOG #5635)."""
         return self._reseal_outcome
 
-    async def _unrotated_seals(self) -> list[tuple[str, object]]:
+    async def _unrotated_seals(self, *, recheck: bool = False) -> list[tuple[str, object]]:
         """store.py's ``MessageStore._unrotated_seals`` states the contract (vault BACKLOG #5635)."""
         sealer = self._row_sealer
         if sealer is None:
             return []
         active = f"{SEAL_PREFIX}{sealer.key_id}:%"
         seals: list[tuple[str, object]] = []
-        for table, sql in unrotated_seal_queries("?", collate=" COLLATE Latin1_General_100_BIN2"):
+        for table, sql in unrotated_seal_queries(
+            "?", collate=" COLLATE Latin1_General_100_BIN2", recheck=recheck
+        ):
             rows = await self._fetchall(sql, (active,))
             seals.extend((table, r["seal"]) for r in rows)
         return seals
