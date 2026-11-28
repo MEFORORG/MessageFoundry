@@ -1370,9 +1370,16 @@ class _GuardedSinkMixin(_SinkBase):
             except Exception as codec_exc:
                 # A codec that raises anything else: the line is written as it came, and counted.
                 written = line
+                # Named inline, as _type_name() does, since the scan refuses handing codec_exc to a
+                # call; a name that raises must not stop the write.
+                fault_type: str | None = None
+                with contextlib.suppress(Exception):
+                    fault_type = ascii(type(codec_exc).__name__)
+                if fault_type is None:
+                    self._note_format_fault(_TYPE_UNNAMEABLE_FAULT)
+                    fault_type = _RECORD_LABEL_DROPPED
                 self._note_format_fault(
-                    f"{_CODEC_FAULT} ({ascii(type(codec_exc).__name__)}); its lines are written as "
-                    "they came"
+                    f"{_CODEC_FAULT} ({fault_type}); its lines are written as they came"
                 )
         self._write_raw(written)
         # An unreadable encoding is what made the escape, so it is not also counted as one.

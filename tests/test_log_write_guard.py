@@ -2312,6 +2312,49 @@ def test_a_codec_that_raises_writes_the_line_as_it_came(
         codecs.unregister(_boom_codec)
 
 
+def _unnameable_codec(name: str) -> codecs.CodecInfo | None:
+    if name != "mfunnameablecodec":
+        return None
+
+    def boom(*args: object) -> tuple[bytes, int]:
+        raise _UnnameableError
+
+    return codecs.CodecInfo(boom, boom, name="mfunnameablecodec")  # type: ignore[arg-type]
+
+
+class _UnnameableCodecEncoding(io.StringIO):
+    encoding = "mfunnameablecodec"
+
+
+def test_a_codec_error_whose_type_name_raises_still_writes_the_line(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A codec exception whose metaclass makes __name__ raise is named by the placeholder and
+    # counted as an unnameable type, and the line is still written as it came.
+    # NEGATIVE CONTROL: on e234581c88c the name escaped _write_line and the sink went to stage 2.
+    codecs.register(_unnameable_codec)
+    try:
+        stream = _UnnameableCodecEncoding()
+        monkeypatch.setattr(sys, "stdout", stream)
+        events: list[LogSinkEvent] = []
+        guard = LogWriteGuard()
+        guard.set_escalation(events.append)
+        handler = GuardedStreamHandler(stream, guard=guard)
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        capsys.readouterr()
+
+        handler.emit(_record("hello"))
+        handler.close()
+
+        assert events == []
+        assert stream.getvalue() == "hello\n"
+        err = capsys.readouterr().err
+        assert logging_guard._CODEC_FAULT in err
+        assert logging_guard._TYPE_UNNAMEABLE_FAULT in err
+    finally:
+        codecs.unregister(_unnameable_codec)
+
+
 def test_serves_hardened_stdout_writes_the_escape_not_a_question_mark(
     capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
