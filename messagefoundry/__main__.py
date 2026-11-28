@@ -13946,14 +13946,7 @@ def _restore_verify(args: argparse.Namespace) -> int:
     # OSError or sqlite3.Error from either is reported as a FAIL too (BACKLOG #1719).
     try:
         result = run_guarded(
-            run_restore_verify(
-                args.archive,
-                store_settings=settings.store,
-                full=args.full,
-                # BACKLOG #5818: without it a keyed site that set [backup].allow_unencrypted would
-                # see its plaintext archive refused, with a remedy naming the setting it had set.
-                allow_unencrypted=settings.backup.allow_unencrypted,
-            )
+            run_restore_verify(args.archive, store_settings=settings.store, full=args.full)
         )
     except _key_unresolved() as exc:
         # The keyring is resolved before the archive is read, so this is "could not start", not a
@@ -14637,10 +14630,10 @@ def _restore(args: argparse.Namespace) -> int:
     anchor_settings_store_path(settings, cwd=Path.cwd())
 
     try:
-        # `run_restore` carries no `allow_unencrypted` knob at all (unlike `run_restore_verify`): the
-        # downgrade guard (a plaintext archive on a box that has a store key) stays at its strictest on
-        # the one path that writes bytes to disk. It used to carry one this call withheld, and the
-        # refusal then prescribed a setting this path never read.
+        # `run_restore` carries no `allow_unencrypted` knob at all, nor since #5818 does
+        # `run_restore_verify`: the downgrade guard (a plaintext archive on a box that has a store
+        # key) has no opt-out. It used to carry one this call withheld, and the refusal then
+        # prescribed a setting this path never read.
         result = run_guarded(
             run_restore(
                 args.archive,

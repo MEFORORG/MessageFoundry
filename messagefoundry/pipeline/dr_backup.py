@@ -1037,7 +1037,6 @@ class BackupRunner:
                     archive_path=str(staging_path),
                     keys=[key] if key is not None else [],
                     full=s.full_restore_verify,
-                    allow_unencrypted=s.allow_unencrypted,
                     # The LIVE store settings, so a full verify opens the snapshot under this
                     # instance's real cipher/keyring/provider rather than a bare default (see
                     # _full_open_check).
@@ -1842,7 +1841,6 @@ def _verify_archive_blocking(
     full: bool,
     staging_root: Path | None,
     secure: bool = False,
-    allow_unencrypted: bool = False,
     store_settings: object | None = None,
     posture: HopPosture | None = None,
 ) -> VerifyResult:
@@ -1860,11 +1858,15 @@ def _verify_archive_blocking(
     archive is matched against the whole set so one taken under a now-retired key still verifies after a
     rotation; an empty list means "no key configured" (only valid for a plaintext archive).
 
-    ASVS 5.2.3 (symmetric ``allow_unencrypted``): the write path refuses to *write* a plaintext archive
-    when no key is configured unless ``[backup].allow_unencrypted`` is set; symmetrically, when a store key
-    IS configured a **plaintext** archive is a downgrade signal (an attacker swapping the AEAD-sealed
-    archive for an unauthenticated one) and is refused here as ``KEY_MISMATCH`` — unless ``allow_unencrypted``
-    is set. That flag reads no synthetic or non-PHI condition (BACKLOG #1279, ADR 0186).
+    ASVS 5.2.3 downgrade guard: when a store key IS configured a **plaintext** archive is a downgrade
+    signal (an attacker swapping the AEAD-sealed archive for an unauthenticated one) and is refused here
+    as ``KEY_MISMATCH``. **There is deliberately no ``allow_unencrypted`` here** (BACKLOG #5818), as on
+    :func:`run_restore`: it carried one, and no ``restore-verify`` or DR-activation caller set it, so
+    the refusal's remedy (*"set [backup].allow_unencrypted"*) named a setting those paths do not read.
+    ``[backup].allow_unencrypted`` governs only the write side, with no key; a keyed box always seals
+    its own archive, so its post-write verify never meets a plaintext one. The guard runs only where
+    ``keys`` is non-empty: a process that resolves no store key verifies a plaintext archive as
+    any other, and its ``PASS`` does not say the archive was unauthenticated.
 
     ``store_settings`` is this instance's live :class:`StoreSettings`. It is what a ``full`` verify opens
     the snapshot with, so the snapshot is read under the real cipher, keyring and key provider; without
@@ -1897,15 +1899,17 @@ def _verify_archive_blocking(
         # archive (no codec header) there is no key to mismatch.
         match_key: bytes | None = None
         encrypted = _looks_encrypted(archive_path)
-        if not encrypted and keys and not allow_unencrypted and Path(archive_path).is_file():
+        if not encrypted and keys and Path(archive_path).is_file():
             # A store key is configured but the archive is plaintext — refuse (possible downgrade/tamper),
-            # symmetric to the write-side fail-closed. allow_unencrypted opts any box back in.
+            # symmetric to the write-side fail-closed. No setting opts a keyed box back in (#5818).
             # is_file() gates this to a real plaintext archive (a MISSING file also has no MAGIC, but that
             # is a plain FAIL, not a downgrade).
             return VerifyResult(
                 "KEY_MISMATCH",
                 reason="archive is plaintext but a store key is configured; refusing to verify a "
-                "plaintext archive (possible downgrade). Set [backup].allow_unencrypted to accept it.",
+                "plaintext archive (possible downgrade). No setting lifts this refusal. The check "
+                "runs only where the verifying process resolves a store key, so verify from a "
+                "process that resolves it.",
             )
         if encrypted:
             with open(archive_path, "rb") as fh:
@@ -4579,7 +4583,6 @@ async def run_restore_verify(
     *,
     store_settings: object,
     full: bool = False,
-    allow_unencrypted: bool = False,
     posture: HopPosture | None = None,
 ) -> VerifyResult:
     """Verify an existing ``.mfbak`` archive WITHOUT activating it (ADR 0049 — 0049's owned primitive,
@@ -4588,9 +4591,8 @@ async def run_restore_verify(
     → row-count compare, and returns a structured ``PASS``/``FAIL``/``KEY_MISMATCH``
     :class:`VerifyResult`. All heavy work runs off the event loop.
 
-    ``allow_unencrypted`` (``[backup].allow_unencrypted``, default off) mirrors the write-side fail-closed:
-    with it off, a plaintext archive is refused (``KEY_MISMATCH``) when a store key is configured (ASVS
-    5.2.3 downgrade guard)."""
+    A plaintext archive is refused (``KEY_MISMATCH``) whenever a store key resolves (ASVS 5.2.3
+    downgrade guard); :func:`_verify_archive_blocking` states the guard (BACKLOG #5818)."""
     # The decrypt-capable keyring, NOT just the active key: a backup taken under a key that has since
     # been retired (a routine WP-5 rotation) must still verify, or ADR 0048's cold-seed activation would
     # falsely refuse a perfectly recoverable archive (AC-5: compare to the resolved key, incl. retired).
@@ -4613,7 +4615,6 @@ async def run_restore_verify(
         full=full,
         staging_root=None,
         secure=True,
-        allow_unencrypted=allow_unencrypted,
         # Threaded through so a full verify opens the snapshot under the SAME cipher/keyring/provider
         # the keyring above was resolved from, instead of a bare default (see _full_open_check).
         store_settings=store_settings,
@@ -4626,7 +4627,8 @@ async def run_restore_verify(
 
 def _looks_encrypted(archive_path: str) -> bool:
     """Whether the file begins with the ``.mfbak`` magic (an encrypted/codec archive) vs a plaintext tar
-    (the ``allow_unencrypted`` path). Cheap header sniff."""
+    or an unreadable file (both ``False``). It reads the header only and cannot tell who wrote the
+    file, which is why a keyed verify refuses any file without the magic. Cheap header sniff."""
     from messagefoundry.store.backup_codec import MAGIC
 
     try:
@@ -5539,8 +5541,8 @@ async def run_restore(
     archive, which carries no store (vault BACKLOG #5233); an archive that carries one is refused
     there. See :func:`_restore_blocking`.
 
-    **There is deliberately no ``allow_unencrypted`` here**, unlike :func:`run_restore_verify`. The
-    downgrade guard stays at its strictest on the one path that writes bytes to disk. It carried such a
+    **There is deliberately no ``allow_unencrypted`` here**, as on :func:`run_restore_verify`
+    (BACKLOG #5818 removed it there for the same reason). It carried such a
     parameter and nothing ever set it: the CLI documented in a comment that it withheld it on purpose,
     so the refusal's own remedy (*"set [backup].allow_unencrypted"*) named a setting this path does not
     read — a prescription an operator would have followed to no effect. The parameter is gone and the
