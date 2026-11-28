@@ -742,6 +742,72 @@ async def test_a_rewriting_outbound_refuses_a_colliding_member_wherever_it_sits(
     ]
 
 
+#: A member whose escapes could expand past the parser's budget (ASVS 1.3.3).
+_OVER_BUDGET = (
+    "MSH|^~\\&|A|B|C|D|20260101000002||ADT^A02|MSG2|P|2.5.1\rOBX|1|TX|||"
+    + "\\.in9999999\\" * 20
+    + "\r"
+)
+
+
+def _raw_separators_dest(sent: list[str], monkeypatch: pytest.MonkeyPatch) -> MLLPDestination:
+    """A real hl7_raw_separators MLLP destination whose send rewrites the envelope as live and
+    records the decoded frame instead of writing it to a socket."""
+
+    async def record(wire: bytes, sent_control_id: str | None) -> None:
+        (frame,) = list(MLLP_CODEC.decoder().feed(wire))
+        sent.append(frame.decode("utf-8"))
+
+    dest = MLLPDestination(
+        Destination(
+            name=DEST,
+            type=ConnectorType.MLLP,
+            settings={"host": "127.0.0.1", "port": 1},
+            hl7_raw_separators=True,
+        )
+    )
+    monkeypatch.setattr(dest, "_send_once", record)
+    return dest
+
+
+@pytest.mark.parametrize("at", [0, 1], ids=["head", "middle"])
+@pytest.mark.parametrize("simulate", [False, True], ids=["live", "shadow"])
+async def test_a_member_over_the_escape_budget_is_dead_lettered_alone_on_a_raw_separators_outbound(
+    store: Any, monkeypatch: pytest.MonkeyPatch, simulate: bool, at: int
+) -> None:
+    # hl7_raw_separators parses the whole envelope, and the parse refuses it for one member's
+    # escapes, so the send refused every member with it and shadow refused none (BACKLOG #5919
+    # step 2). The member is refused alone now, as ADR 0205 rule 1 refuses one, and the rest batch.
+    bodies = [_msg(1), _msg(3)]
+    bodies.insert(at, _OVER_BUDGET)
+    mids = await _enqueue_bodies(store, bodies)
+    sent: list[str] = []
+    await _run_one_batch(store, simulate=simulate, dest=_raw_separators_dest(sent, monkeypatch))
+    if simulate:
+        assert sent == []
+    else:
+        (envelope,) = sent
+        assert [m.split("|")[9] for m in split_batch(envelope)] == ["MSG1", "MSG3"]
+        assert envelope.split("\r")[0].split("|")[10] == "MSG1"  # BHS-11, the first kept member
+        assert envelope.endswith("BTS|2\r")
+    expected = [DELIVERED, DELIVERED]
+    expected.insert(at, DEAD_LETTERED)
+    assert await _states(store, mids) == expected
+    (row,) = await store.outbox_for(mids[at])
+    error = str(row["last_error"])
+    assert "budget" in error and "MSG2" not in error and "OBX" not in error  # content-free
+
+
+async def test_a_verbatim_outbound_carries_a_member_over_the_escape_budget(store: Any) -> None:
+    # Control: an outbound that sends the envelope as joined never parses a member, so nothing
+    # expands its escapes and the member goes as queued, as a single send of it would.
+    mids = await _enqueue_bodies(store, [_msg(1), _OVER_BUDGET, _msg(3)])
+    rec = await _run_one_batch(store, simulate=False)
+    (envelope,) = rec.sent
+    assert _OVER_BUDGET in envelope and envelope.endswith("BTS|3\r")
+    assert await _states(store, mids) == [DELIVERED, DELIVERED, DELIVERED]
+
+
 async def test_a_batch_of_colliding_members_only_sends_nothing(store: Any) -> None:
     mids = await _enqueue_bodies(store, [_COLLIDING, _COLLIDING])
     rec = await _run_one_batch(store, simulate=False)

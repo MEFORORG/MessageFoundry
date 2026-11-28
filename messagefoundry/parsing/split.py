@@ -41,6 +41,7 @@ from messagefoundry.parsing._builtin_hl7 import (
 )
 from messagefoundry.parsing.message import COLLIDING_DELIMITERS_WRITE, Message
 from messagefoundry.parsing.peek import (
+    HL7PeekError,
     enforce_expansion_budget,
     normalize,
     parse_or_refuse,
@@ -50,6 +51,7 @@ from messagefoundry.parsing.sniff import _LEADING_WS_STR
 
 __all__ = [
     "batch_member_collides",
+    "batch_member_over_budget",
     "encode_batch",
     "head_control_id",
     "split_batch",
@@ -473,6 +475,27 @@ def batch_member_collides(member: Message | str) -> bool:
     return (
         line[:3] in HEADER_IDS and len(line) >= _SEPARATORS_WIDTH and filled_default_collides(line)
     )
+
+
+def batch_member_over_budget(member: Message | str) -> bool:
+    """Whether a parse of ``member`` alone refuses it for escapes that could expand past the
+    parser's budget (:func:`~messagefoundry.parsing.peek.enforce_expansion_budget`, ASVS 1.3.3),
+    measured on the text :func:`encode_batch` frames for it (BACKLOG #5919). That is the verdict
+    a single send of it through MLLP's ``hl7_raw_separators``, which parses what it sends, reaches.
+
+    The delivery stage asks this of each member on such an outbound and refuses each such one
+    alone, where the parse of the whole envelope refused every member with it. A member that
+    shares the head's escape character, as a real feed's members do, counts the same inside the
+    envelope. The envelope's own parse still judges the members together, so at least members
+    each under the budget, or one whose escape character differs from the head's, can still
+    refuse the whole batch there. It reads the whole member, so its caller runs it off the event
+    loop."""
+    text = member.encode() if isinstance(member, Message) else member
+    try:
+        enforce_expansion_budget(normalize(text))
+    except HL7PeekError:
+        return True
+    return False
 
 
 #: The shortest MSH line the parser reads separators from: the id, MSH-1 and one more

@@ -17,7 +17,11 @@ import pytest
 from messagefoundry.parsing import HL7PeekError, encode_batch, split_batch
 from messagefoundry.parsing.message import COLLIDING_DELIMITERS_WRITE, Message
 from messagefoundry.parsing.peek import normalize
-from messagefoundry.parsing.split import batch_member_collides, head_control_id
+from messagefoundry.parsing.split import (
+    batch_member_collides,
+    batch_member_over_budget,
+    head_control_id,
+)
 
 M1 = "MSH|^~\\&|A|B|C|D|20260101010101||ADT^A01|MSG1|P|2.5.1\rPID|1||100||DOE^JOHN\r"
 M2 = "MSH|^~\\&|A|B|C|D|20260101010102||ADT^A02|MSG2|P|2.5.1\rPID|1||200||ROE^JANE\r"
@@ -240,6 +244,20 @@ def test_a_head_over_the_escape_budget_is_refused_as_a_parse_refuses_it(head: st
     refusal = _parser_reading(head)
     assert refusal[0] == "HL7PeekError"  # positive control: a parse refuses it
     assert _batch_reading(head) == refusal
+
+
+def test_a_member_over_the_escape_budget_is_named_as_a_parse_refuses_it() -> None:
+    # BACKLOG #5919: the delivery stage asks this of each member where the send parses the
+    # envelope, so it must refuse what that parse refuses and pass what it accepts.
+    assert _parser_reading(_OVER_BUDGET)[0] == "HL7PeekError"  # positive control
+    assert batch_member_over_budget(_OVER_BUDGET)
+    assert batch_member_over_budget(" \n" + _OVER_BUDGET.replace("\r", "\n"))
+    assert not batch_member_over_budget(M1) and not batch_member_over_budget(Message.parse(M1))
+    under = "MSH|^~\\&|A\rOBX|1|TX|||\\.in5\\\r"  # a counted escape under the budget
+    assert not batch_member_over_budget(under)
+    # Additive: an envelope holding the member is over the budget too.
+    with pytest.raises(HL7PeekError):
+        Message.parse(encode_batch([M1, _OVER_BUDGET], control_id="1", timestamp=_TS))
 
 
 def test_a_later_header_line_too_short_to_read_is_not_checked() -> None:
