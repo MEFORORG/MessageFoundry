@@ -1128,8 +1128,6 @@ def test_rename_interrupted_while_rereading_an_unrestored_reference_logs_and_kee
         raise KeyboardInterrupt
 
     monkeypatch.setattr(impact, "rewritten_files", interrupt)
-    # The settle's own read once more, cut off too, so it still cannot tell.
-    monkeypatch.setattr(codeset_edit._RenameUndo, "_naming_new", interrupt)
     with (
         caplog.at_level("ERROR", logger="messagefoundry.config.codeset_edit"),
         pytest.raises(KeyboardInterrupt),
@@ -1249,14 +1247,16 @@ def test_rename_cut_twice_after_a_fully_restored_write_still_moves_back(
 ) -> None:
     """A write that restored every file and said so leaves the references naming the old table,
     so a cut while its error is built, then another in the re-read, still moves the pair back."""
+    from messagefoundry.config import impact
+
     cs_dir = _with_policy(tmp_path, "diets").parent
     _fail_referent_write(monkeypatch)
     seen = _cut_once(monkeypatch, codeset_edit._RenameUndo, "_relative", cs_dir)
 
-    def reread(_self: object) -> list[str]:
+    def reread(_prepared: object) -> list[str]:
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(codeset_edit._RenameUndo, "_naming_new", reread)
+    monkeypatch.setattr(impact, "rewritten_files", reread)
     with (
         caplog.at_level("ERROR", logger="messagefoundry.config.codeset_edit"),
         pytest.raises(KeyboardInterrupt),
@@ -1264,28 +1264,8 @@ def test_rename_cut_twice_after_a_fully_restored_write_still_moves_back(
         codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
     assert seen == [["meals.csv", "meals.policy.toml"]]
     assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml"]
-    assert "cut off (interrupted); the write had restored every file" in caplog.text
-
-
-def test_rename_interrupt_keeps_no_table_for_a_reference_another_editor_changed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A reference that changed since the plan, but not to the bytes the rename writes, was not
-    written by it, so it does not keep the table under the new name after an interrupt."""
-    from messagefoundry.config import impact
-
-    cs_dir = _with_referrers(tmp_path)
-
-    def other_editor(prepared: impact.PreparedRename) -> list[object]:
-        (file,) = [f for f, _raw, _new in prepared.files if f.endswith("mod_a.py")]
-        with Path(file).open("ab") as fh:
-            fh.write(b"# another editor's change\n")
-        raise KeyboardInterrupt
-
-    monkeypatch.setattr(impact, "write_rename", other_editor)
-    with pytest.raises(KeyboardInterrupt):
-        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
-    assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml"]
+    assert "the failed write reported no file left rewritten" in caplog.text
+    assert "the write had restored every file" not in caplog.text
 
 
 def test_rename_restored_write_error_drops_a_repr_rendered_config_dir(

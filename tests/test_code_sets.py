@@ -335,3 +335,35 @@ def test_is_policy_sidecar_finds_an_upper_case_companion(tmp_path: Path) -> None
     assert is_policy_sidecar(sidecar)
     (tmp_path / "diets.CSV").unlink()
     assert not is_policy_sidecar(sidecar), "control: with no table it is a code set of its own"
+
+
+def test_a_policy_named_for_a_sidecar_is_not_silently_dropped(tmp_path: Path) -> None:
+    """``x.policy.policy.toml`` beside ``x.csv`` and its sidecar ``x.policy.toml`` names no
+    table, since ``x.policy.toml`` is a policy, not a table. It used to be skipped as a sidecar of
+    that sidecar, and so loaded as nothing. It loads as a code set of its own."""
+    from messagefoundry.config.code_sets import code_sets_from_files, is_policy_sidecar
+
+    files = {
+        "x.csv": b"code,value\nA,Apple\n",
+        "x.policy.toml": b'kind = "passthrough"\n',
+        "x.policy.policy.toml": b'B = "Banana"\n',
+    }
+    loaded = code_sets_from_files(files, "codesets")
+    assert sorted(loaded) == ["x", "x.policy.policy"]
+    assert loaded["x"].translate("Z") == "Z", "control: x.policy.toml is still x's policy"
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(data)
+    assert sorted(load_code_sets(tmp_path)) == ["x", "x.policy.policy"]
+    assert not is_policy_sidecar(tmp_path / "x.policy.policy.toml")
+    assert is_policy_sidecar(tmp_path / "x.policy.toml")
+
+
+def test_a_legacy_policy_table_keeps_its_own_sidecar(tmp_path: Path) -> None:
+    """Control: a lone ``x.policy.toml`` is the table ``x.policy``, so ``x.policy.policy.toml``
+    beside it is that table's policy, as before."""
+    from messagefoundry.config.code_sets import code_sets_from_files
+
+    files = {"x.policy.toml": b'A = "Apple"\n', "x.policy.policy.toml": b'kind = "passthrough"\n'}
+    loaded = code_sets_from_files(files, "codesets")
+    assert sorted(loaded) == ["x.policy"]
+    assert loaded["x.policy"].translate("Z") == "Z"

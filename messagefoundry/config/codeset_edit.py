@@ -89,6 +89,14 @@ def list_code_sets(config_dir: str | Path) -> list[dict[str, Any]]:
     registry = _load_all(codesets_dir)
     summaries: list[dict[str, Any]] = []
     for path in _iter_code_set_files(codesets_dir):
+        if path.stem not in registry:
+            # The listing and the loader disagree on this file, as when the folder changed
+            # between the two reads: refuse rather than raise a bare KeyError the CLI cannot
+            # report.
+            raise WiringError(
+                f"code set file {_rel(path)} is listed but the loader did not load it as a code "
+                "set; list again, and check the folder if it persists"
+            )
         summaries.append(_summary(path, registry[path.stem].name, registry))
     summaries.sort(key=lambda s: s["name"])
     return summaries
@@ -747,21 +755,23 @@ class _RenameUndo:
     def settle(self, cut: BaseException, *, maybe_left: list[str] | None) -> None:
         """After ``cut``, an interrupt or an unexpected error once the table moved: read the
         references, and move the table back only when none is left rewritten, so table and
-        references agree. A file left rewritten is one that holds the bytes the rename wrote, or
-        cannot be read; one another editor changed since the plan names whatever it now names,
-        which the rename did not write. ``maybe_left`` is what a failed write that finished its own restore
-        reported unrestored, if it got that far: when the read itself is cut off, an empty one
-        still moves the table back, and otherwise it is what the log names."""
+        references agree. A file left rewritten is one that no longer holds the bytes the plan
+        read, or cannot be read, by :func:`~messagefoundry.config.impact.rewritten_files`, the
+        rule the failed-write path uses too. ``maybe_left`` is what a failed write reported
+        unrestored, if it got that far: when the read itself is cut off, an empty one still moves
+        the table back, and otherwise it is what the log names."""
+        from messagefoundry.config import impact
 
         try:
-            rewritten_left = self._naming_new()
+            rewritten_left = impact.rewritten_files(self._prepared)
         except BaseException as reread:
             if maybe_left == []:
-                # The write restored every file it wrote and said so, so the references name
-                # the old table: the move back below needs no read.
+                # The failed write reported no file left rewritten: it restored what it wrote, or
+                # wrote nothing. The references name the old table, so the move back needs no read.
                 _log.error(
                     "code set rename %s, and reading its references again was cut off (%s); the "
-                    "write had restored every file, so the code set moves back to %s",
+                    "failed write reported no file left rewritten (it restored what it wrote, or "
+                    "wrote nothing), so the code set moves back to %s",
                     _stopped(cut),
                     _stopped(reread),
                     _pair(self._src, self._had_sidecar),
@@ -820,19 +830,6 @@ class _RenameUndo:
                 self._new,
                 _pair(self._src, self._had_sidecar),
             )
-
-    def _naming_new(self) -> list[str]:
-        """The referencing files that hold the bytes the rename wrote, or cannot be read, read
-        from disk now."""
-        left: list[str] = []
-        for file, _raw, new in self._prepared.files:
-            try:
-                if Path(file).read_bytes() != new:
-                    continue
-            except OSError as exc:
-                _log.debug("rename could not re-read a reference: %s", type(exc).__name__)
-            left.append(file)
-        return left
 
     def _relative(self, text: str) -> str:
         """``text`` with each referencing file's path, as the write names it, made

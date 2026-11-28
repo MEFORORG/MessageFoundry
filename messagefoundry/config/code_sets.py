@@ -47,7 +47,7 @@ import io
 import logging
 import os
 import tomllib
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -522,27 +522,37 @@ def is_policy_sidecar(path: Path) -> bool:
     name = path.name
     if not name.endswith(POLICY_SIDECAR_SUFFIX):
         return False
-    base = name[: -len(POLICY_SIDECAR_SUFFIX)]
-    parent = path.parent
-    if (parent / f"{base}.csv").is_file() or (parent / f"{base}.toml").is_file():
-        return True
-    # A companion spelled ``<base>.CSV``, which the loader reads as table ``<base>`` and a
-    # case-sensitive file system does not open under the lower-case name (BACKLOG #5776).
-    # Stems compared as code_sets_from_files compares them, so the two rules agree.
-    try:
-        return any(
-            os.path.normcase(p.stem) == os.path.normcase(base)
-            and is_code_set_name(p.name)
-            and p.is_file()
-            for p in parent.iterdir()
-        )
-    except OSError as exc:
-        _log.warning(
-            "policy %s: its folder could not be listed (%s), so it is read as a code set of its own",
-            name,
-            type(exc).__name__,
-        )
-        return False
+    # Decided by the rule code_sets_from_files applies, over the folder's listing, so the two
+    # agree, a companion spelled ``<base>.CSV`` included (BACKLOG #5776). A folder that cannot be
+    # listed is not decided here: the error propagates, as the loader's own listing raises.
+    names = [p.name for p in path.parent.iterdir() if p.is_file()]
+    return name in _policy_sidecars(names)
+
+
+def _policy_sidecars(names: Iterable[str]) -> set[str]:
+    """Which of ``names``, the files of one ``codesets/`` folder, are policy sidecars (#162).
+
+    A ``<base>.policy.toml`` is a sidecar when a TABLE of stem ``<base>`` sits beside it, an
+    extension in another case included, and stems compare as the file system would compare them
+    (``normcase``). Only tables count: a sidecar's own stem names no table, so a
+    ``x.policy.policy.toml`` beside ``x.csv`` and its sidecar ``x.policy.toml`` is a table of its
+    own, not a sidecar of a sidecar that nothing would read. A ``<base>.policy.toml`` with no table
+    of stem ``<base>`` is itself a table (a legacy code set named ``<base>.policy``), so its own
+    ``.policy.toml`` is its sidecar. Decided shortest name first: a name's base is shorter than the
+    name, so whether the base is a table is settled before the name is."""
+    candidates = [n for n in names if is_code_set_name(n)]
+    table_stems = {
+        os.path.normcase(Path(n).stem) for n in candidates if not n.endswith(POLICY_SIDECAR_SUFFIX)
+    }
+    sidecars: set[str] = set()
+    for name in sorted(
+        (n for n in candidates if n.endswith(POLICY_SIDECAR_SUFFIX)), key=lambda n: (len(n), n)
+    ):
+        if os.path.normcase(name[: -len(POLICY_SIDECAR_SUFFIX)]) in table_stems:
+            sidecars.add(name)
+        else:
+            table_stems.add(os.path.normcase(Path(name).stem))
+    return sidecars
 
 
 def load_policy(codeset_path: str | Path) -> UnmappedPolicy:
@@ -619,14 +629,13 @@ def code_sets_from_files(
     def sibling(name: str) -> str | None:
         return by_key.get(os.path.normcase(name))
 
-    # The stems of every table, an extension in another case included (``diets.CSV``), so its
-    # sidecar is a sidecar on a case-sensitive file system too (BACKLOG #5776).
-    table_stems = {os.path.normcase(Path(name).stem) for name in files if is_code_set_name(name)}
+    # Tables only count as a sidecar's companion, an extension in another case included
+    # (``diets.CSV``), so its sidecar is a sidecar on a case-sensitive file system too (BACKLOG
+    # #5776), and a sidecar's own stem never makes another policy file a sidecar.
+    sidecars = _policy_sidecars(files)
 
     def is_sidecar(name: str) -> bool:
-        if not name.endswith(POLICY_SIDECAR_SUFFIX):
-            return False
-        return os.path.normcase(name[: -len(POLICY_SIDECAR_SUFFIX)]) in table_stems
+        return name in sidecars
 
     out: dict[str, CodeSet] = {}
     # Sorted for a deterministic load order, so a clash error names a stable "first" file. In path
