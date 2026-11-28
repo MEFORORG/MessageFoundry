@@ -1020,14 +1020,16 @@ def _policy(  # noqa: UP047
     """Build one policy sub-table (BACKLOG #5899).
 
     An unknown key at the table's top level is refused here, by name, before the model sees the
-    table, as every other table in the file does. Any other refusal is the model's
-    ``ValidationError``, rendered by :func:`~messagefoundry.config.settings.settings_error_detail`
-    as field path and message, without pydantic's ``input_value``, and capped at that function's
-    row limit (BACKLOG #5778). It is rendered and raised after the handler ends, so the pydantic
-    error, whose text quotes the value, is on neither chain of the refusal. A validator's own
-    message is shown as written, so a policy-model validator must name its rule, never the value.
-    Only a ``ValidationError`` is caught here; any other exception from the model propagates with
-    its own text and traceback, since it is not a refusal of the operator's table.
+    table, as every other table in the file does. A model's ``ValidationError`` is rendered by
+    :func:`~messagefoundry.config.settings.settings_error_detail` as field path and message,
+    without pydantic's ``input_value``, and capped at that function's row limit (BACKLOG #5778). A
+    ``ValueError`` or ``TypeError`` that is not a ``ValidationError``, such as a ``TypeError`` a
+    validator raises, which pydantic does not convert, is refused naming only its type. Either
+    refusal is raised after the handler ends, so the caught error is on neither chain. This
+    withholds at least pydantic's ``input_value`` and the text of those other errors. It does not
+    withhold what a validator writes into its own message, which is shown as written, so a
+    policy-model validator must name its rule, never the value. Any other exception type
+    propagates unchanged.
 
     ``strict``, the default, refuses a value of the wrong TOML type instead of coercing it, so
     ``max_attempts = "3"``, ``max_depth = true`` or ``max_count = 10.0`` is a load error rather than
@@ -1043,11 +1045,17 @@ def _policy(  # noqa: UP047
     if not isinstance(raw, dict):
         raise WiringError(f"{where}: [{key}] must be a table")
     _reject_unknown(raw, frozenset(model_cls.model_fields), f"{where} [{key}]")
-    refused: ValidationError
+    refused: ValidationError | None = None
+    other = ""
     try:
         return model_cls.model_validate(raw, strict=strict)
     except ValidationError as exc:
         refused = exc
+    except (ValueError, TypeError) as exc:
+        # Not a pydantic refusal, so no renderer withholds its text: name its type only.
+        other = type(exc).__name__
+    if refused is None:
+        raise WiringError(f"{where}: invalid {key} — {other} while validating the table")
     # Lazy: config.settings is large, and the loader needs it only to render a refusal.
     from messagefoundry.config.settings import settings_error_detail
 

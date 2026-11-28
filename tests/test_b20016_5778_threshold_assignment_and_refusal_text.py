@@ -21,9 +21,9 @@ from datetime import time
 from pathlib import Path
 
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, field_validator
 
-from messagefoundry.config.connections_file import load_connections_data
+from messagefoundry.config.connections_file import _policy, load_connections_data
 from messagefoundry.config.models import (
     ActiveWindow,
     BatchConfig,
@@ -234,3 +234,51 @@ def test_a_collapsed_span_is_refused_from_either_end(field: str) -> None:
     assert (window.start, window.end) == (time(8, 0), time(17, 0))
     with pytest.raises(ValidationError, match="start and end must differ"):
         ActiveWindow(days=[0], start="08:00", end="08:00")  # type: ignore[arg-type]
+
+
+def test_an_overlong_timezone_is_refused_without_the_value() -> None:
+    """ZoneInfo hands an over-long name to the filesystem, which raises OSError, not the
+    ValueError the validator caught, so the load error quoted the value and an install path."""
+    value = "SYNTH" + "x" * 300
+    with pytest.raises(WiringError) as caught:
+        _load("[outbound.schedule]\n" + _window_table("outbound", timezone=f'"{value}"'))
+    text = str(caught.value)
+    assert "invalid schedule" in text
+    assert "IANA zone" in text
+    assert "SYNTH" not in text
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+class _TypeErrorInValidator(BuildupThreshold):
+    """pydantic does not convert a TypeError a validator raises into a ValidationError."""
+
+    @field_validator("max_depth", mode="before")
+    @classmethod
+    def _explode(cls, value: object) -> object:
+        raise TypeError("SYNTH-SECRET-57793")
+
+
+class _ValueErrorOutsidePydantic(BuildupThreshold):
+    """A ValueError that is not a ValidationError, from the model's own validate entry point."""
+
+    @classmethod
+    def model_validate(cls, obj: object, **kwargs: object) -> _ValueErrorOutsidePydantic:
+        raise ValueError("SYNTH-SECRET-57794")
+
+
+@pytest.mark.parametrize(
+    ("model", "error"),
+    [(_TypeErrorInValidator, "TypeError"), (_ValueErrorOutsidePydantic, "ValueError")],
+)
+def test_a_non_pydantic_error_is_a_wiring_error_naming_only_its_type(
+    model: type[BuildupThreshold], error: str
+) -> None:
+    with pytest.raises(WiringError) as caught:
+        _policy(model, {"max_depth": 5}, "buildup", "outbound connection 'OB'")
+    text = str(caught.value)
+    assert "invalid buildup" in text
+    assert error in text
+    assert "SYNTH" not in text
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None

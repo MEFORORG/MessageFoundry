@@ -693,7 +693,8 @@ class ActiveWindow(NumbersRefuseBool):
         known = True
         try:
             ZoneInfo(tz)
-        except (ZoneInfoNotFoundError, ValueError):
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            # OSError: at least an over-long name, which ZoneInfo hands to the filesystem.
             known = False
         if not known:
             raise ValueError("active-window timezone is not a known IANA zone name, such as UTC")
