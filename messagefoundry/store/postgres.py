@@ -221,6 +221,7 @@ from messagefoundry.store.row_seal import (
     cipher_bulk_call,
     cipher_call,
     classify_unrotated,
+    reseal_pass_refusals,
     row_sealer_for_cipher,
     seal_chunks,
 )
@@ -2188,6 +2189,8 @@ class PostgresStore(ServerCipherWalk):
     backend = StoreBackend.POSTGRES
     # Vault BACKLOG #5635: reencrypt_to_active's side result; frozen, so the shared default is safe.
     _reseal_outcome: ResealOutcome = ResealOutcome()
+    # What each re-seal pass of the last reencrypt_to_active refused (vault BACKLOG #5635).
+    _refused_by_pass: Mapping[str, int] | None = None
 
     #: Every (table, column) the store cipher covers — raw bodies plus the PHI-bearing nullable text
     #: columns (error/last_error/detail), and summary/metadata (MRN + patient name) added in EF-3.
@@ -4257,6 +4260,7 @@ class PostgresStore(ServerCipherWalk):
         ones. A value no configured key can decrypt raises before any UPDATE (PHI is never dropped).
         Returns the number of values rewritten. Ported, not stubbed — Postgres supports rotation."""
         self._reseal_outcome = ResealOutcome()  # this run's alone (vault BACKLOG #5635)
+        self._refused_by_pass = None
         cipher = self._cipher
         if not isinstance(cipher, AesGcmCipher):
             # BACKLOG #1165 (ASVS 11.2.2). Two very different cases used to share this return,
@@ -4291,10 +4295,15 @@ class PostgresStore(ServerCipherWalk):
         if preflight.unheld:
             self._reseal_outcome = preflight
             raise unheld_seal_refusal(preflight, before_writes=True)
-        report_user_reseal(*await self.reseal_user_records())
-        report_role_reseal(*await self.reseal_role_records())
-        report_approval_reseal(*await self.reseal_approval_records())
-        # Vault BACKLOG #5635: what the passes left under another key; store.py's twin says why.
+        users = await self.reseal_user_records()
+        report_user_reseal(*users)
+        roles = await self.reseal_role_records()
+        report_role_reseal(*roles)
+        approvals = await self.reseal_approval_records()
+        report_approval_reseal(*approvals)
+        self._refused_by_pass = reseal_pass_refusals(users=users, roles=roles, approvals=approvals)
+        # Vault BACKLOG #5635: what the passes left under another key, read again at the end;
+        # store.py's twin says why.
         self._reseal_outcome = classify_unrotated(self._row_sealer, await self._unrotated_seals())
         if self._reseal_outcome.unheld:  # only a writer running alongside can make one now
             raise unheld_seal_refusal(self._reseal_outcome, before_writes=False)
@@ -4412,6 +4421,7 @@ class PostgresStore(ServerCipherWalk):
         ended = await self._execute("DELETE FROM sessions")
         if ended:
             log.info("ended %d session(s): a store key rotation signs every operator out", ended)
+        await self.recheck_reseal_outcome()
         return total
 
     async def _reencrypt_composite(
@@ -10928,9 +10938,26 @@ class PostgresStore(ServerCipherWalk):
         2)."""
         await conn.fetchval("SELECT 1 FROM users WHERE id=$1 FOR UPDATE", user_id)
 
+    async def recheck_reseal_outcome(self) -> ResealOutcome:
+        """store.py's ``MessageStore.recheck_reseal_outcome`` states the contract (vault
+        BACKLOG #5635)."""
+        if self._refused_by_pass is not None:
+            self._reseal_outcome = classify_unrotated(
+                self._row_sealer,
+                await self._unrotated_seals(),
+                pass_refused=self._refused_by_pass,
+            )
+        return self._reseal_outcome
+
     def reseal_outcome(self) -> ResealOutcome:
         """store.py's ``MessageStore.reseal_outcome`` states the contract (vault BACKLOG #5635)."""
         return self._reseal_outcome
+
+    async def stray_directory_map_seals(self) -> list[tuple[object, str]]:
+        """store.py's ``MessageStore.stray_directory_map_seals`` states the contract (vault
+        BACKLOG #5635)."""
+        rows = await self._fetchall("SELECT name, seal FROM authority_set_seal WHERE seal <> ''")
+        return [(r["name"], str(r["seal"])) for r in rows if r["name"] not in AD_MAPS]
 
     async def _unrotated_seals(self) -> list[tuple[str, object]]:
         """store.py's ``MessageStore._unrotated_seals`` states the contract (vault BACKLOG #5635)."""

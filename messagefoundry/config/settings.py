@@ -11732,8 +11732,9 @@ def security_loosenings(
             )
         )
     # Vault BACKLOG #2302: the cleartext-archive escape. Named whenever it is set, with or without
-    # a store key, because it relaxes a refusal in both cases: the write-side one with no key, and
-    # the restore-verify downgrade one with a key. No instance is refused for setting it (a Manager
+    # a store key. It relaxes the write-side refusal with no key; with a key it relaxes nothing,
+    # since no verify or restore reads it (BACKLOG #5818), and it is named there too so the flag is
+    # on record before the key is ever removed. No instance is refused for setting it (a Manager
     # decision recorded on engine PR 2183), so this entry and the `dr_backup` audit row are its
     # records. The name carries its section because [security] has an `allow_unencrypted_phi`.
     if backup.allow_unencrypted:
@@ -11743,8 +11744,7 @@ def security_loosenings(
                 "with no store key the backup runner writes its archive in CLEARTEXT "
                 "(.mfbak.plain) instead of refusing -- on a SQLite store that archive holds a "
                 "full snapshot, message bodies included, so it can hold PHI. With a store key the "
-                "archive is still sealed, but the restore-verify accepts a plaintext archive it "
-                "would otherwise refuse as a possible downgrade. Nothing refuses this flag, under "
+                "archive is still sealed. Nothing refuses this flag, under "
                 "enforcement = enforce or otherwise",
             )
         )

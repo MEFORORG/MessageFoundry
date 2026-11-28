@@ -110,6 +110,7 @@ if TYPE_CHECKING:
     from messagefoundry.pipeline.security_notify import NoticeAuditSink, SecurityEventNotifier
     from messagefoundry.store.base import AdminStore, Store
     from messagefoundry.store.custody_host import MintedCustody
+    from messagefoundry.store.row_seal import ResealOutcome
     from messagefoundry.store.store import UserRecord
 
 
@@ -13139,6 +13140,27 @@ class _UploadsRootLost(Exception):
     (BACKLOG #4940). Raised before the audit roll, so the run stops short of it."""
 
 
+class _StrayDirectoryMapSeals(Exception):
+    """``rotate-key``'s open found ``authority_set_seal`` rows under names no re-seal pass reaches,
+    with a seal that is not under the active key (vault BACKLOG #5635, owner ruling 2026-11-28).
+    Raised from the open's ``before_first_write`` hook, so before the rotation record opens."""
+
+    def __init__(self, names: list[object]) -> None:
+        super().__init__(len(names))
+        self.names = names
+
+
+class _SealsAppeared(Exception):
+    """``rotate-key`` read more user, role, open approval or directory-map seals under another key
+    than its re-seal passes refused (vault BACKLOG #5635, :attr:`ResealOutcome.appeared`), after
+    the store pass or right before the audit roll. Raised before the roll, so the run stops short
+    of it, as for :class:`_UploadsRootLost`."""
+
+    def __init__(self, outcome: ResealOutcome) -> None:
+        super().__init__(outcome.appeared)
+        self.outcome = outcome
+
+
 def _uploads_root_refusal(uploads_dir: str) -> str | None:
     """Why ``rotate-key`` refuses the configured uploads directory, or ``None`` (BACKLOG #4940).
     Checked before anything is written, so a refusal costs nothing, the audit roll included. Why a
@@ -13259,7 +13281,7 @@ def _rotate_key(args: argparse.Namespace) -> int:
     from messagefoundry.last_resort import run_guarded
     from messagefoundry.store.base import StoreNotFoundError, open_store, resolve_active_key
     from messagefoundry.store.crypto import CipherError
-    from messagefoundry.store.row_seal import ResealOutcome
+    from messagefoundry.store.row_seal import RowSealer
     from messagefoundry.store.store import audit_roll_refused_for_good
     from messagefoundry.uploads import ResealResult, UploadStore
 
@@ -13409,6 +13431,16 @@ def _rotate_key(args: argparse.Namespace) -> int:
             # so a kill after it, the open's own writes and either data pass
             # included, leaves any record it opened open until a run closes it.
             nonlocal record_named
+            # Vault BACKLOG #5635, owner ruling 2026-11-28 ("Refuse at pre-flight"): a directory-map
+            # row no re-seal pass reaches, with a seal not under the active key, stops the run
+            # here, before the rotation record opens.
+            sealer_of = getattr(opening, "row_sealer", None)
+            strays_of = getattr(opening, "stray_directory_map_seals", None)
+            sealer = sealer_of() if callable(sealer_of) else None
+            if isinstance(sealer, RowSealer) and callable(strays_of):
+                stray = [name for name, seal in await strays_of() if not sealer.is_active(seal)]
+                if stray:
+                    raise _StrayDirectoryMapSeals(stray)
             # Every backend's store has cipher_info(); the hook is typed for any of them.
             info = getattr(opening, "cipher_info", None)
             key = info().active_key_id if callable(info) else None
@@ -13424,6 +13456,10 @@ def _rotate_key(args: argparse.Namespace) -> int:
             # Vault BACKLOG #5635: what the store pass left under a key it holds and could not
             # re-seal, for the note below. A record under a key it does not hold aborted the pass.
             seals = store.reseal_outcome()
+            if seals.appeared:
+                # One written during the run may be sound and under the prior key: stop before
+                # the one-way audit roll, so nothing is rolled, stamped or closed.
+                raise _SealsAppeared(seals)
             # BACKLOG #1169: the uploaded-file store is the OTHER surface this cipher covers, and it
             # had no rotation of any kind — a rotation re-sealed every database cell and left every
             # uploaded file under the retired key, so the operator's next step (dropping that key)
@@ -13443,8 +13479,14 @@ def _rotate_key(args: argparse.Namespace) -> int:
                 # BACKLOG #4940: stop before the one-way audit roll, as a listing error the pass let
                 # escape did before the pass caught it. The owner ruling of 2026-10-30 rolls on a
                 # skip, and this is not one: the pass reached no upload at all. Nothing below runs,
-                # so the chain stays on the prior key, nothing is stamped and the record stays open.
+                # so the chain stays on the prior key, nothing is stamped and a record this run
+                # opened stays open.
                 raise _UploadsRootLost
+            # Vault BACKLOG #5635: read the seals again, so one written during the uploads pass
+            # also stops the run before the roll.
+            seals = await store.recheck_reseal_outcome()
+            if seals.appeared:
+                raise _SealsAppeared(seals)
             # BACKLOG #1904: the audit chain is the third surface the key covers. Its rows are never
             # re-MAC'd (the off-box tee and every recorded anchor hold those values); instead the chain
             # gets a range under the NEW key, whose first row commits to a digest of the old range, so
@@ -13544,7 +13586,8 @@ def _rotate_key(args: argparse.Namespace) -> int:
         return 2
     except _UploadsRootLost:
         # BACKLOG #4940. Exit 1, not 2: the store pass has already re-encrypted under the active key
-        # and the rotation record is open, so this run changed things. See ResealResult.root_missing.
+        # and any rotation record it opened stays open, so this run changed things. See
+        # ResealResult.root_missing.
         print(
             f"error: rotation aborted -- the uploads directory {uploads_shown} "
             "([store].uploads_dir) could be listed when this run started and could not be by its "
@@ -13553,9 +13596,54 @@ def _rotate_key(args: argparse.Namespace) -> int:
             "an empty one. The causes include at least a volume that went offline or was "
             "unmounted, a directory that was moved and a right to list it that was taken away. "
             "The run stopped before its audit chain step, so the audit chain did not roll, the "
-            "key's rotation date was not stamped, and the rotation stays open. Fix the cause and "
+            "key's rotation date was not stamped, and a rotation record this run opened stays open. "
+            "Fix the cause and "
             "re-run rotate-key BEFORE retiring any prior key "
             "(MEFOR_STORE_ENCRYPTION_KEYS_RETIRED).",
+            file=sys.stderr,
+        )
+        return 1
+    except _SealsAppeared as exc:
+        # Vault BACKLOG #5635. Exit 1, as above: the store pass has re-encrypted under the active
+        # key. A seal its re-seal passes refused is not counted, so a re-run with nothing else
+        # writing does not meet this again on its account.
+        found = exc.outcome
+        unheld = (
+            f" {found.unheld} of them name a seal key this run does not hold (seal key id(s) "
+            f"{', '.join(found.unheld_key_ids)} in {', '.join(found.unheld_tables)}): supply "
+            "that key in MEFOR_STORE_ENCRYPTION_KEYS_RETIRED for the re-run, or, where no key you "
+            "hold opens the record, recreate or remove it."
+            if found.unheld
+            else ""
+        )
+        print(
+            f"error: rotation aborted -- {found.appeared} user, role, open approval or "
+            "directory-map record(s) were found sealed under a key other than the active one, "
+            "more than the store pass's re-seal passes refused; each may still be sealed "
+            "under a prior key." + unheld + " The run stopped before its audit chain step, so "
+            "the audit chain did not roll and the key's rotation date was not stamped; uploaded "
+            "files may not have been re-sealed, and a rotation record this run opened stays "
+            "open. Stop every engine using this store and re-run rotate-key BEFORE retiring any "
+            "prior key (MEFOR_STORE_ENCRYPTION_KEYS_RETIRED).",
+            file=sys.stderr,
+        )
+        return 1
+    except _StrayDirectoryMapSeals as exc:
+        # Vault BACKLOG #5635, owner ruling 2026-11-28. Names are stored values, so each is shown
+        # through repr, which escapes any control character.
+        texts = [name for name in exc.names if isinstance(name, str)]
+        others = [
+            "NULL" if name is None else type(name).__name__
+            for name in exc.names
+            if not isinstance(name, str)
+        ]
+        shown = ", ".join([repr(name) for name in texts] + [f"a {kind} name" for kind in others])
+        print(
+            f"error: rotation refused -- the authority_set_seal table holds {len(exc.names)} "
+            f"directory-map row(s) under a name no re-seal pass reaches (name {shown}), with a "
+            "seal that is malformed or under a key other than the active one. rotate-key cannot "
+            "re-seal such a row. Remove each such row from the authority_set_seal table with "
+            "every engine stopped. Then re-run rotate-key.",
             file=sys.stderr,
         )
         return 1
@@ -13664,8 +13752,8 @@ def _rotate_key(args: argparse.Namespace) -> int:
             "as they are: their seal names a key this run holds other than the active one, or is "
             "malformed. The causes include at least a change made outside the store and, if an "
             "engine was still running, a write it made during this run. A record changed outside "
-            "the store is refused on every read and no key re-seals it, so it does not hold this "
-            "rotation open; recreate or remove it. A write an engine made during this run may be "
+            "the store is refused on every read and no key re-seals it; recreate or remove it. "
+            "A write an engine made during this run may be "
             "sound and still under the prior key: stop every engine using this store and re-run "
             "before dropping that key. A re-run may count such a record again; do not remove an "
             "account on this count alone."
@@ -14675,10 +14763,10 @@ def _restore(args: argparse.Namespace) -> int:
     anchor_settings_store_path(settings, cwd=Path.cwd())
 
     try:
-        # `run_restore` carries no `allow_unencrypted` knob at all (unlike `run_restore_verify`): the
-        # downgrade guard (a plaintext archive on a box that has a store key) stays at its strictest on
-        # the one path that writes bytes to disk. It used to carry one this call withheld, and the
-        # refusal then prescribed a setting this path never read.
+        # `run_restore` carries no `allow_unencrypted` knob at all, nor since #5818 does
+        # `run_restore_verify`: the downgrade guard (a plaintext archive on a box that has a store
+        # key) has no opt-out. It used to carry one this call withheld, and the refusal then
+        # prescribed a setting this path never read.
         result = run_guarded(
             run_restore(
                 args.archive,
