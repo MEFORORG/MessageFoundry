@@ -675,7 +675,7 @@ def _reference_split(
 def _stopped(exc: BaseException) -> str:
     """How a rename was cut off, for a log line: an interrupt (Ctrl-C, ``SystemExit``) is one, and
     any other error is named by its type only, since its text may carry a host path."""
-    return "interrupted" if not isinstance(exc, Exception) else f"failed ({_cause_name(exc)})"
+    return f"failed ({_cause_name(exc)})" if isinstance(exc, Exception) else "interrupted"
 
 
 class _RenameUndo:
