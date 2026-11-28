@@ -130,6 +130,7 @@ from messagefoundry.config.wiring import (
     refuse_capture_conflicts,
     refuse_raw_declarations,
     refuse_resolved_verify_off,
+    refuse_unnamed_connection_refs,
     refuse_unresolved_hop_flags,
     resolve_env_settings,
     resolve_listener_binding,
@@ -15601,13 +15602,16 @@ def check_intake_budgets(source: Source, name: str, written: Mapping[str, Any]) 
         _intake_budget(source.settings, knob, name, written)
 
 
-def _refuse_declared_settings(settings: Mapping[str, Any], where: str) -> None:
+def _refuse_declared_settings(
+    settings: Mapping[str, Any], where: str, *, direction: Literal["inbound", "outbound"]
+) -> None:
     """What a connection's declaration refuses in its transport settings, run again at its build on
     the settings as declared (vault BACKLOG #8253 item 2; :func:`refuse_bool_literals` says why).
     The raw declaration keys first, as at declaration, so such a key is named as misplaced rather
     than as a bad value."""
     refuse_raw_declarations(settings, where)
     refuse_bool_literals(settings, where)
+    refuse_unnamed_connection_refs(settings, where, direction=direction)
 
 
 def _source_config(
@@ -15616,7 +15620,9 @@ def _source_config(
     env_values: Mapping[str, Any],
     trust_anchor_policy: TrustAnchorPolicy | None = None,
 ) -> Source:
-    _refuse_declared_settings(ic.spec.settings, f"inbound connection {ic.name!r}")
+    _refuse_declared_settings(
+        ic.spec.settings, f"inbound connection {ic.name!r}", direction="inbound"
+    )
     # Then resolve any env() references (a missing value raises WiringError here, before bind).
     settings = resolve_env_settings(
         ic.spec.settings, env_values, connection=inbound_record_name(ic.name)
@@ -15774,7 +15780,9 @@ def _dest_config(
     # all three. `messagefoundry dryrun` builds no connector, so it never reaches here.
     # A raw declaration key is refused, not stripped by the mirror below, which would drop the
     # author's declaration with no word (vault BACKLOG #8253 item 2).
-    _refuse_declared_settings(oc.spec.settings, f"outbound connection {oc.name!r}")
+    _refuse_declared_settings(
+        oc.spec.settings, f"outbound connection {oc.name!r}", direction="outbound"
+    )
     settings = resolve_env_settings(oc.spec.settings, env_values, connection=oc.name)
     # Owner ruling 2026-09-24: the hop attestation is the outbound's typed field, never a transport
     # setting. Refuse a raw attestation pair, then mirror a declared one for the settings-driven
@@ -16940,6 +16948,9 @@ def check_http_sync_reply(
     a ref with no default as missing.
     """
     settings = ic.spec.settings
+    # Before the lookup, whose refusal quotes the target: an env() set after the declaration would
+    # otherwise reach it as its repr, key and default included (BACKLOG #5966).
+    refuse_unnamed_connection_refs(settings, f"inbound connection {ic.name!r}", direction="inbound")
     reply_from = settings.get("reply_from")
     if not reply_from:
         return

@@ -1029,7 +1029,7 @@ def _all_referrers(
     target in, or ``None`` for a referrer read from its code or its router binding.
 
     The index tags a connection naming another in a setting (an outbound's ``reingress_to``, an
-    ``Http`` inbound's ``reply_from``, either an ``env()`` whose default names the target) with
+    ``Http`` inbound's ``reply_from``, either an ``env()`` set after the load naming it) with
     that setting as its relation, so it is never read as a router binding (BACKLOG #5966)."""
     return [
         (ref, ref.relation if ref.relation in _SETTING_NAMES else None)

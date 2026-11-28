@@ -2000,6 +2000,47 @@ def _bool_literal_problems_in(settings: Mapping[str, Any]) -> Iterator[str]:
             yield bad
 
 
+#: The setting each connection direction names another connection in: (setting, kind it names,
+#: ADR). Build-check, the static graph and rename all read it as a name, so it must be a literal.
+#: Keyed by direction because a factory shared by both directions carries both keys, and the other
+#: direction's key is inert there (an MLLP inbound's reingress_to is never read).
+_CONNECTION_NAME_SETTINGS: dict[str, tuple[str, str, str]] = {
+    "outbound": ("reingress_to", "inbound", "ADR 0013"),
+    "inbound": ("reply_from", "outbound", "ADR 0154"),
+}
+
+
+def _unnamed_connection_ref_problem(
+    settings: Mapping[str, Any], direction: Literal["inbound", "outbound"]
+) -> str | None:
+    """The refusal :func:`refuse_unnamed_connection_refs` raises, without its location, or None."""
+    setting, kind, adr = _CONNECTION_NAME_SETTINGS[direction]
+    value = settings.get(setting)
+    # A blank string is off to every build-time reader, as on origin/main, so only a non-string
+    # (an env() reference) is refused here.
+    if value is not None and not isinstance(value, str):
+        return (
+            f"{setting} must be a non-empty {kind} name, written as a literal string "
+            f"(value withheld); env() is not accepted here ({adr})"
+        )
+    return None
+
+
+def refuse_unnamed_connection_refs(
+    settings: Mapping[str, Any], where: str, *, direction: Literal["inbound", "outbound"]
+) -> None:
+    """Refuse an outbound's ``reingress_to``, or an inbound's ``reply_from``, set to a non-string,
+    such as an ``env()`` reference. A blank string is not refused here.
+
+    Run at declaration, again by :meth:`Registry.graph_problems` on the loaded graph (which sees a
+    ``deployed=False`` connection, as build-check does not), and again at build, because the
+    settings dict stays mutable after the declaration returns. The message withholds the value: an
+    ``env()`` reference's repr carries its key and default (BACKLOG #5966)."""
+    problem = _unnamed_connection_ref_problem(settings, direction)
+    if problem is not None:
+        raise WiringError(f"{where}: {problem}")
+
+
 def refuse_bool_literals(settings: Mapping[str, Any], where: str) -> None:
     """Refuse every non-bool literal on a boolean setting, in one error, before a connection's own
     checks or desugars read one (vault BACKLOG #3234). Those read flags by truthiness, so a quoted
@@ -7480,6 +7521,17 @@ class Registry:
         # Before the other rules: some read the same literals laxly, and validate raises only the
         # first problem, so a symptom would hide the bad literal (vault BACKLOG #3234).
         yield from self.bool_literal_problems()
+        # A module can set an env() on reingress_to / reply_from after the declaration refused one;
+        # build-check skips a deployed=False connection, so this is what refuses it there (#5966).
+        directions: tuple[tuple[Literal["inbound", "outbound"], Mapping[str, Any]], ...] = (
+            ("inbound", self.inbound),
+            ("outbound", self.outbound),
+        )
+        for direction, table in directions:
+            for cname, conn in table.items():
+                problem = _unnamed_connection_ref_problem(conn.spec.settings, direction)
+                if problem is not None:
+                    yield f"{direction} connection {cname!r}: {problem}"
         for _rename_kind, attribute, kind in CASE_TWIN_TABLES:
             for first, second in case_twins(getattr(self, attribute)):
                 yield (
@@ -9519,6 +9571,10 @@ def build_inbound_connection(
                 "ack_mode must be NONE"
             )
     _check_metadata(name, metadata)
+    # ADR 0154 D4: an env() reply_from would load and then always fail build-check (BACKLOG #5966).
+    refuse_unnamed_connection_refs(
+        spec.settings, f"inbound connection {name!r}", direction="inbound"
+    )
     # Listen sources bind an interface and can carry a per-connection bind_address + peer-IP allowlist.
     # DIMSE (the C-STORE SCP) and X12 are listeners like MLLP/TCP — all bind an interface.
     listens = spec.type in (
@@ -9948,9 +10004,12 @@ def build_outbound_connection(
     # capture-validity guards below also gate a re-ingress declaration; the cross-registry check that
     # reingress_to names an existing Loopback() inbound runs in build_check_registry (it sees the whole
     # registry). A re-ingress on FILE/REMOTEFILE therefore fails with the "no synchronous response" error.
+    refuse_unnamed_connection_refs(
+        spec.settings, f"outbound connection {name!r}", direction="outbound"
+    )
     reingress_to = spec.settings.get("reingress_to")
     if reingress_to is not None:
-        if not isinstance(reingress_to, str) or not reingress_to.strip():
+        if not reingress_to.strip():  # a str here; refused at declaration as on origin/main
             raise WiringError(
                 f"outbound connection {name!r}: reingress_to must be a non-empty inbound name (ADR 0013)"
             )
