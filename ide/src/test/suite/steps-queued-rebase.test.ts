@@ -12,6 +12,7 @@ import {
   physicalLines,
   rowAfterRewrite,
   type AppliedRewrite,
+  type ApplyEdit,
   type EditMessage,
 } from "../../stepsModel";
 
@@ -55,8 +56,15 @@ class FakeEditor {
     return { rebaser: this.rebaser, readSource: () => this.text };
   }
 
-  /** The value change, applied in place on the row's line; `extraLine` simulates a line-count change. */
-  apply = async (msg: EditMessage, extraLine = false): Promise<AppliedRewrite | void> => {
+  /**
+   * The value change, applied in place on the row's line; `extraLine` simulates a line-count change.
+   * Like applyOne, it registers the write through `pend` before the document changes.
+   */
+  apply = async (
+    msg: EditMessage,
+    pend?: (write: AppliedRewrite) => void,
+    extraLine = false,
+  ): Promise<AppliedRewrite | void> => {
     // The rewrite reads the buffer sent when the edit started, as `lens rewrite` reads its stdin.
     const before = this.text;
     const gate = this.gate;
@@ -75,6 +83,7 @@ class FakeEditor {
       sent.splice(msg.lineStart, 0, "    # wrapped");
     }
     const after = sent.join("\n");
+    pend?.({ before, after });
     this.text = after;
     this.applied.push(String(msg.value));
     return { before, after };
@@ -138,7 +147,7 @@ suite("Steps edit -- an edit on a rewritten row carries its expectSrc over (BACK
     const ed = new FakeEditor(source());
     const guard = new EditLoopGuard();
     ed.hold();
-    const apply = (m: EditMessage): Promise<AppliedRewrite | void> => ed.apply(m, m.value === "A");
+    const apply: ApplyEdit = (m, pend) => ed.apply(m, pend, m.value === "A");
     const run1 = drainEdits(guard, edit("A"), apply, undefined, undefined, ed.rebase);
     const run2 = drainEdits(guard, edit("B"), apply, undefined, undefined, ed.rebase);
     ed.release();
@@ -150,8 +159,8 @@ suite("Steps edit -- an edit on a rewritten row carries its expectSrc over (BACK
     const ed = new FakeEditor(source());
     const guard = new EditLoopGuard();
     ed.hold();
-    const apply = async (m: EditMessage): Promise<AppliedRewrite | void> => {
-      const wrote = await ed.apply(m);
+    const apply: ApplyEdit = async (m, pend) => {
+      const wrote = await ed.apply(m, pend);
       if (m.value === "A") {
         ed.text = `${ed.text}\n# typed in a split view`;
       }
@@ -167,12 +176,12 @@ suite("Steps edit -- an edit on a rewritten row carries its expectSrc over (BACK
   test("an unexpected rejection after a recorded write latches rebasing off", async () => {
     const ed = new FakeEditor(source());
     const guard = new EditLoopGuard();
-    const apply = async (m: EditMessage): Promise<AppliedRewrite | void> => {
+    const apply: ApplyEdit = async (m, pend) => {
       if (m.value === "X") {
         guard.queue(edit("C"));
         throw new Error("applyEdit rejected");
       }
-      return ed.apply(m);
+      return ed.apply(m, pend);
     };
     ed.hold();
     const run1 = drainEdits(guard, edit("A"), apply, () => undefined, undefined, ed.rebase);

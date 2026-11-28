@@ -479,7 +479,10 @@ export class StepsEditorProvider implements vscode.CustomTextEditorProvider {
     // send as stdin — that compares the buffer against itself and the guard always passes (the defect).
     // Returns what it wrote only when the write landed, so drainEdits can carry a queued edit on the same
     // row over it (BACKLOG #5943); a refusal, a no-op or a disposed panel returns nothing.
-    const applyOne = async (msg: EditMessage): Promise<AppliedRewrite | undefined> => {
+    const applyOne = async (
+      msg: EditMessage,
+      pend?: (write: AppliedRewrite) => void,
+    ): Promise<AppliedRewrite | undefined> => {
       const spec = buildEditRequest(msg);
       const before = document.getText();
       // At the SAME contract the rows were projected with — the engine re-locates the row through that
@@ -514,7 +517,7 @@ export class StepsEditorProvider implements vscode.CustomTextEditorProvider {
       const write = { before, after: outcome.source };
       // Registered before the document changes, so a render that reads the output before the drain
       // records the write is placed at it; the drain's record() confirms or discards it (#5943).
-      rebaser.pend(write);
+      pend?.(write);
       if (!(await vscode.workspace.applyEdit(edit))) {
         return undefined;
       }

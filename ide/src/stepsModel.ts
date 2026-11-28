@@ -3050,9 +3050,7 @@ export type EditKind = "typed" | "pick";
 /**
  * What a drain is given to carry an edit's `expectSrc` over the writes since its page was projected
  * (BACKLOG #5943). `onAck` posts a {@link RowSourceAck} to the page; a throw from it, from `readSource`
- * or from the rebaser is logged and latches the rebase off. The drain's `apply` registers each write
- * with {@link QueuedEditRebaser.pend} before it changes the document; the drain records every edit it
- * applies, written or not, which settles that write.
+ * or from the rebaser is logged and latches the rebase off.
  */
 export interface EditRebase {
   rebaser: QueuedEditRebaser;
@@ -3060,6 +3058,14 @@ export interface EditRebase {
   log?: (text: string) => void;
   onAck?: (ack: RowSourceAck) => void;
 }
+
+/**
+ * A drain's `apply`. When the drain is given a rebase, it passes `pend`, and `apply` calls it with the
+ * write it is about to make, after the write is computed and before the document changes; the drain
+ * then records the edit, which settles that write ({@link QueuedEditRebaser.pend}). Returns what it
+ * wrote only when the write landed.
+ */
+export type ApplyEdit = (msg: EditMessage, pend?: (write: AppliedRewrite) => void) => Promise<AppliedRewrite | void>;
 
 /**
  * Drain one edit + any queued follow-ups through `apply`, one at a time, under the loop guard (ADR 0076
@@ -3078,7 +3084,7 @@ export interface EditRebase {
 export async function drainEdits(
   guard: EditLoopGuard,
   first: EditMessage,
-  apply: (msg: EditMessage) => Promise<AppliedRewrite | void>,
+  apply: ApplyEdit,
   onError?: (err: unknown, msg: EditMessage) => void,
   onRefreshOwed?: () => void,
   rebase?: EditRebase,
@@ -3101,7 +3107,7 @@ export async function drainHeldEdits(
   guard: EditLoopGuard,
   first: EditMessage,
   firstKind: EditKind,
-  apply: (msg: EditMessage) => Promise<AppliedRewrite | void>,
+  apply: ApplyEdit,
   onError?: (err: unknown, msg: EditMessage) => void,
   onRefreshOwed?: () => void,
   rebase?: EditRebase,
@@ -3131,6 +3137,17 @@ export async function drainHeldEdits(
       return msg;
     }
   };
+  // Given to `apply` only with a rebase, because only this drain's record() settles what it registers.
+  const pendFor = (msg: EditMessage): ((write: AppliedRewrite) => void) | undefined =>
+    rebase === undefined
+      ? undefined
+      : (write) => {
+          try {
+            rebase.rebaser.pend(write, msg.projection);
+          } catch (err) {
+            failed("pend", err);
+          }
+        };
   const record = (msg: EditMessage, kind: EditKind, wrote: AppliedRewrite | void): void => {
     if (rebase === undefined) {
       return;
@@ -3156,7 +3173,7 @@ export async function drainHeldEdits(
     while (current) {
       let wrote: AppliedRewrite | void = undefined;
       try {
-        wrote = await apply(current);
+        wrote = await apply(current, pendFor(current));
       } catch (err) {
         rebase?.rebaser.latch(); // the buffer's state is unknown after an unexpected rejection
         try {
@@ -3258,15 +3275,15 @@ interface ChainWrite {
 
 /**
  * A write registered with {@link QueuedEditRebaser.pend} before it is applied to the document, so a
- * render that reads its output before {@link QueuedEditRebaser.record} runs can name it. `record`
- * settles it: `seq` is the chain position it was recorded at, or stays `undefined` when it was
- * discarded.
+ * render that reads its output before {@link QueuedEditRebaser.record} runs can name it, with the
+ * projection of the page that posted it. It is pending while it is the rebaser's `pending`; once
+ * settled, `seq` is the chain position it was recorded at, or stays `undefined` when it was discarded.
  */
 interface PendingWrite {
   readonly before: string;
   readonly after: string;
+  readonly projection: number | undefined;
   seq: number | undefined;
-  settled: boolean;
 }
 
 /**
@@ -3277,18 +3294,18 @@ interface PendingWrite {
 interface KeptProjection {
   readonly source: string;
   base: number | undefined;
-  awaiting: PendingWrite | undefined;
+  awaiting: Readonly<PendingWrite> | undefined;
 }
 
 /**
  * What a render read ({@link QueuedEditRebaser.mark}): the chain's end position when the buffer read was
- * exactly the chain's end, or the pending write when it was that write's output. Neither means the
- * buffer has no position. Positions are never reused, so a mark from an earlier chain names no buffer.
+ * exactly the chain's end, or the pending write when it was that write's output. A `seq` mark with no
+ * position means the buffer has none. Positions are never reused, so a mark from an earlier chain
+ * names no buffer.
  */
-export interface ChainMark {
-  readonly seq: number | undefined;
-  readonly write: PendingWrite | undefined;
-}
+export type ChainMark =
+  | { readonly kind: "seq"; readonly seq: number | undefined }
+  | { readonly kind: "pending"; readonly write: Readonly<PendingWrite> };
 
 /**
  * Carries an edit's `expectSrc` forward over the param writes applied since the page it was made on
@@ -3311,8 +3328,10 @@ export interface ChainMark {
  * it read, which takes the position {@link record} gives that write, or none when the write is
  * discarded. A render of any other buffer starts a new chain at it. Buffer text only confirms a
  * position, never picks one.
- * The rebaser keeps the newest projection and the one before it, and drops every write before the
- * older of their bases. An edit from any other projection, or from one with no base, is sent as posted.
+ * The rebaser keeps the newest projection, the one before it unless the newest started a new chain,
+ * and the projection of the page that posted a write still pending, so {@link record} can place that
+ * write. It drops every write before the oldest of their bases. An edit from any other projection, or
+ * from one with no base, is sent as posted.
  *
  * What the page shows is decided by evidence, not inferred from buffers. A page shows its own base, and
  * the value of each param it typed itself, in the field it typed into. It does not show a pick until it
@@ -3407,30 +3426,30 @@ export class QueuedEditRebaser {
 
   /**
    * Settle `pending`: at chain position `seq`, or discarded when `seq` is `undefined`. A projection
-   * awaiting it takes that position as its base, or none.
+   * awaiting it takes that position as its base when the chain holds its buffer there, or none.
    */
   private settle(pending: PendingWrite, seq: number | undefined): void {
-    pending.settled = true;
     pending.seq = seq;
     for (const p of this.projections.values()) {
       if (p.awaiting === pending) {
-        p.base = seq;
+        p.base = seq !== undefined && this.bufferAt(seq) === p.source ? seq : undefined;
         p.awaiting = undefined;
       }
     }
   }
 
   /**
-   * Register `write`, about to be applied to the document, before it is applied. The next
-   * {@link record} settles it: it takes the position `record` gives it when `record` records exactly
-   * this write, and is discarded otherwise. A write still pending when another is registered is
-   * discarded. Registering changes no position in the chain.
+   * Register `write`, which the page of projection `projection` posted, before it is applied to the
+   * document. The next {@link record} settles it: it takes the position `record` gives it when `record`
+   * records exactly this write, and is discarded otherwise. A write still pending when another is
+   * registered is discarded. Registering changes no position in the chain.
    */
-  pend(write: AppliedRewrite): void {
-    if (this.pending !== undefined) {
-      this.settle(this.pending, undefined);
+  pend(write: AppliedRewrite, projection: number | undefined): void {
+    const previous = this.pending;
+    this.pending = { before: write.before, after: write.after, projection, seq: undefined };
+    if (previous !== undefined) {
+      this.settle(previous, undefined);
     }
-    this.pending = { before: write.before, after: write.after, seq: undefined, settled: false };
   }
 
   /**
@@ -3440,9 +3459,9 @@ export class QueuedEditRebaser {
    */
   mark(source: string): ChainMark {
     if (this.pending !== undefined && source === this.pending.after) {
-      return { seq: undefined, write: this.pending };
+      return { kind: "pending", write: this.pending };
     }
-    return { seq: source === this.bufferAt(this.endSeq) ? this.endSeq : undefined, write: undefined };
+    return { kind: "seq", seq: source === this.bufferAt(this.endSeq) ? this.endSeq : undefined };
   }
 
   /**
@@ -3453,33 +3472,38 @@ export class QueuedEditRebaser {
    * no pending write starts a new chain at its buffer.
    */
   project(id: number, source: string, at?: ChainMark): void {
-    let base: number | undefined;
-    let awaiting: PendingWrite | undefined;
-    const seq = at === undefined ? this.endSeq : (at.write?.seq ?? at.seq);
-    if (seq !== undefined && this.bufferAt(seq) === source) {
-      base = seq;
-    } else if (at?.write !== undefined && !at.write.settled) {
-      awaiting = at.write;
+    let seq: number | undefined;
+    let awaiting: Readonly<PendingWrite> | undefined;
+    if (at === undefined) {
+      seq = this.endSeq;
+    } else if (at.kind === "seq") {
+      seq = at.seq;
+    } else if (at.write === this.pending) {
+      awaiting = source === at.write.after ? at.write : undefined;
+    } else {
+      seq = at.write.seq;
     }
+    const base = seq !== undefined && this.bufferAt(seq) === source ? seq : undefined;
     const prevId = this.latest;
     const prev = prevId === undefined ? undefined : this.projections.get(prevId);
+    // The page that posted the write still pending: record() needs its projection to place that write.
+    const writerId = this.pending?.projection;
+    const writer = writerId === undefined ? undefined : this.projections.get(writerId);
     this.projections = new Map();
     this.latest = id;
+    if (writerId !== undefined && writer !== undefined) {
+      this.projections.set(writerId, writer);
+    }
     if (base === undefined && awaiting === undefined) {
-      this.restart(source);
+      this.restart(source); // the writer's projection keeps a base only when projected from `source`
       this.projections.set(id, { source, base: this.startSeq, awaiting: undefined });
       return;
     }
-    // The previous projection is kept even with no base: a write from its page may be the one this
-    // projection awaits, and record() needs its buffer to place that write.
-    const bases: number[] = base === undefined ? [] : [base];
-    if (prevId !== undefined && prev !== undefined) {
+    if (prevId !== undefined && prev !== undefined && (prev.base !== undefined || prev.awaiting !== undefined)) {
       this.projections.set(prevId, prev);
-      if (prev.base !== undefined) {
-        bases.push(prev.base);
-      }
     }
     this.projections.set(id, { source, base, awaiting });
+    const bases = [...this.projections.values()].flatMap((p) => (p.base === undefined ? [] : [p.base]));
     for (const kept of [...this.acked.keys()]) {
       if (!this.projections.has(kept)) {
         this.acked.delete(kept);
@@ -3512,8 +3536,8 @@ export class QueuedEditRebaser {
     try {
       return this.append(msg, write, kind, pending);
     } finally {
-      if (pending !== undefined && !pending.settled) {
-        this.settle(pending, undefined);
+      if (pending !== undefined && pending.seq === undefined) {
+        this.settle(pending, undefined); // discarded: not recorded, or not exactly the write recorded
       }
     }
   }
