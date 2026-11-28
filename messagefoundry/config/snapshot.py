@@ -126,8 +126,9 @@ def config_py_files(directory: Path) -> list[Path]:
 
 def _covered_name(folder: str, name: str) -> bool:
     """Whether a snapshot reads ``name`` from ``folder``. For the directory itself (``.``) that is
-    :func:`config_py_files`'s rule for one name: the suffix in the case the platform matches it
-    (without case on Windows), and not dot-named."""
+    :func:`config_py_files`'s rule for one name: the ``.py`` suffix as ``os.path.normcase`` gives
+    it, which folds case on Windows only (not on macOS, though its filesystem matches names without
+    case by default), and not dot-named."""
     if folder == ".":
         return os.path.normcase(name).endswith(".py") and not name.startswith(".")
     if folder == CODESETS_DIR_NAME:
@@ -147,17 +148,23 @@ def _covered_only(rel: str) -> bool:
 
 def _is_module_rel(rel: str) -> bool:
     """Whether ``rel`` names a top-level config module, by the rule the listing selects one by
-    (:func:`_covered_name`). It folded the suffix's case on every platform, so on POSIX a received
-    frame naming ``X.PY``, which no listing there returns, was held and run (vault BACKLOG #5323)."""
+    (:func:`_covered_name`), so a received frame names no module a listing would not return
+    (vault BACKLOG #5323)."""
     return "/" not in rel and _covered_name(".", rel)
 
 
 def _plain_name(part: str) -> bool:
     """Whether ``part`` names one entry of a folder on this platform, and nothing else: joined to
     a directory it stays in that directory, and its ``name`` is itself. On Windows that refuses a
-    backslash and a drive (``C:x.py``); on POSIX both are ordinary characters, and a file so named
-    is one the listing can return, so it is accepted there."""
-    return part not in ("", ".", "..") and PurePath(part).name == part and not PurePath(part).anchor
+    backslash, a drive (``C:x.py``) and any other colon, which names a file's alternate data stream
+    (``x.txt:y.py``) and is in no name a listing there returns; on POSIX all three are ordinary
+    characters, and a file so named is one the listing can return, so it is accepted there."""
+    return (
+        part not in ("", ".", "..")
+        and PurePath(part).name == part
+        and not PurePath(part).anchor
+        and not (os.name == "nt" and ":" in part)
+    )
 
 
 def _check_rel(rel: object) -> str:

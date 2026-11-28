@@ -324,14 +324,24 @@ def test_a_snapshot_holds_a_module_by_the_listing_s_case_rule(
     """A received frame names a module by the rule the listing reads one by: ``X.PY`` is a module
     on Windows, which matches the suffix without case, and on POSIX no listing returns it, so a
     frame naming it is refused there (vault BACKLOG #5323 item B). It was accepted on both."""
-    # The control: on the platform's own rule, a name the listing returns is held.
-    names = [p for p in ("x.py", "X.PY") if snapshot_module._covered_name(".", p)]
-    assert ConfigSnapshot(directory=Path("cfg"), files=dict.fromkeys(names, b"")).modules
+    # The control: on the platform's own rule, a name the listing returns is held and run.
+    names = ["x.py", "X.PY"] if os.name == "nt" else ["x.py"]
+    held = ConfigSnapshot(directory=Path("cfg"), files=dict.fromkeys(names, b""))
+    assert sorted(held.modules) == sorted(names)
     monkeypatch.setattr(os.path, "normcase", posixpath.normcase)
     assert ConfigSnapshot(directory=Path("cfg"), files={"x.py": b""}).modules == ("x.py",)
     for rel in ("X.PY", "x.Py"):
-        with pytest.raises(ValueError, match="config snapshot path"):
+        with pytest.raises(ValueError, match="is not a file a config load reads"):
             ConfigSnapshot(directory=Path("cfg"), files={rel: b""})
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a colon is an ordinary character on POSIX")
+@pytest.mark.parametrize("rel", ["x.txt:y.py", "graph.py:$DATA.py", "codesets/x:y.csv"])
+def test_a_snapshot_refuses_a_windows_stream_name(rel: str) -> None:
+    """``x.txt:y.py`` names a stream of ``x.txt``, which no Windows listing returns, so a frame
+    naming it is refused as a backslash or a drive is (vault BACKLOG #5323 item B)."""
+    with pytest.raises(ValueError, match="is not a plain relative path"):
+        ConfigSnapshot(directory=Path("cfg"), files={rel: b""})
 
 
 def test_modules_run_in_the_order_the_directory_listing_gave(tmp_path: Path) -> None:
