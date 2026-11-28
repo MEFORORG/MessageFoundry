@@ -6396,6 +6396,24 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
 _ALWAYS_TRUE_VERDICT_TYPES: Final = (Awaitable, Iterator, AsyncIterator)
 
 
+def check_router_names(
+    handlers: Mapping[str, object], router: str, names: Sequence[object]
+) -> None:
+    """Refuse the first of ``names``, in iteration order, that is not a handler (BACKLOG #5780).
+
+    ``route_only`` applies it engine-side to every Router return, and the sandbox child applies it to
+    a return holding a non-``str`` name, which the codec cannot describe, so that refusal carries
+    the same text under every ``[sandbox].mode``. A ``str`` name is quoted; any other item is named
+    by its type only, never its ``repr()``, which could carry message content."""
+    for hname in names:
+        if hname not in handlers:
+            if issubclass(type(hname), str):
+                label = repr(hname)
+            else:
+                label = f"of type {scrub_log_argument(type(hname).__name__)}"
+            raise ValueError(f"router {router!r} returned unknown handler {label}")
+
+
 def accepts_verdict(hname: str, verdict: object) -> bool:
     """The truth value of ``verdict``, the value an ``accepts=`` predicate returned, or
     :class:`TypeError` when it is an awaitable, an iterator or an async iterator (BACKLOG #5514).

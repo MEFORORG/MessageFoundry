@@ -37,7 +37,7 @@ from messagefoundry.config.code_sets import CodeSet
 from messagefoundry.config.response import CapturedResponse
 from messagefoundry.config.run_context import RunContext, run_contexts
 from messagefoundry.config.settings import EgressSettings
-from messagefoundry.config.wiring import Registry, load_config
+from messagefoundry.config.wiring import Registry, WiringError, load_config
 from messagefoundry.pipeline import _sandbox_codec as codec
 from messagefoundry.pipeline import sandbox as sandbox_mod
 from messagefoundry.pipeline._sandbox_codec import (
@@ -1801,16 +1801,136 @@ def test_a_generator_routers_body_runs_inside_the_childs_run_context(tmp_path: P
         assert route_only(registry, gen_ic, RAW, sandbox=gen_session, run_context=rc) == off
     finally:
         gen_session.close()
+    assert type(off_err.value) is WiringError  # BACKLOG #5780 item D: the exact mode=off error
     miss_session = _session(str(tmp_path), inbound="IB_C_MISS", code_sets=registry.code_sets)
     try:
+        procs: list[object] = []
         for _ in range(2):
             with pytest.raises(SandboxError) as sub_err:
                 route_only(registry, miss_ic, RAW, sandbox=miss_session, run_context=rc)
             assert str(sub_err.value) == f"sandbox failed router 'r_gen_missing': {off_text}"
             proc = miss_session._proc
             assert proc is not None and proc.poll() is None
+            procs.append(proc)
+        # The SAME worker answered both (item D): a respawn after a crash would also read as alive,
+        # and could even reuse the PID, so the Popen object itself is compared.
+        assert procs[0] is procs[1]
     finally:
         miss_session.close()
+
+
+def _router_shape_graph(tmp_path: Path) -> Registry:
+    """Routers whose return ``route_only`` refuses, and an ``accepts=`` verdict whose truth value
+    reads a code set (BACKLOG #5780 items A and B)."""
+    (tmp_path / "codesets").mkdir(exist_ok=True)
+    (tmp_path / "codesets" / "cs.csv").write_text("key,value\nA,MAPPED\n", encoding="utf-8")
+    (tmp_path / "graph.py").write_text(
+        "from messagefoundry import inbound, outbound, router, handler, MLLP, Send, code_set\n"
+        'inbound("IB_R_INT", MLLP(port=19461), router="r_int")\n'
+        'inbound("IB_R_NONSTR", MLLP(port=19462), router="r_nonstr")\n'
+        'inbound("IB_R_UNKNOWN_FIRST", MLLP(port=19463), router="r_unknown_first")\n'
+        'inbound("IB_R_ACC", MLLP(port=19464), router="r_acc")\n'
+        'inbound("IB_R_UNKNOWN_ONLY", MLLP(port=19466), router="r_unknown_only")\n'
+        'inbound("IB_R_SPOOF", MLLP(port=19467), router="r_spoof")\n'
+        'outbound("OB_R", MLLP(host="127.0.0.1", port=19465))\n'
+        '@router("r_int")\n'
+        "def r_int(msg):\n"
+        "    return 5\n"
+        '@router("r_nonstr")\n'
+        "def r_nonstr(msg):\n"
+        '    yield "h"\n'
+        "    yield 7\n"
+        '@router("r_unknown_first")\n'
+        "def r_unknown_first(msg):\n"
+        '    return ["nope", 7]\n'
+        "class _LooksLikeStr:\n"
+        "    @property\n"
+        "    def __class__(self):\n"
+        "        return str\n"
+        '@router("r_spoof")\n'
+        "def r_spoof(msg):\n"
+        '    return ["h", _LooksLikeStr()]\n'
+        '@router("r_unknown_only")\n'
+        "def r_unknown_only(msg):\n"
+        '    return ["nope"]\n'
+        '@router("r_acc")\n'
+        "def r_acc(msg):\n"
+        '    return "h_acc"\n'
+        "class _Verdict:\n"
+        "    def __bool__(self):\n"
+        '        return code_set("cs")["A"] == "MAPPED"\n'
+        "def _accepts(msg):\n"
+        "    return _Verdict()\n"
+        '@handler("h")\n'
+        "def h(msg):\n"
+        '    return Send("OB_R", str(msg))\n'
+        '@handler("h_acc", accepts=_accepts)\n'
+        "def h_acc(msg):\n"
+        '    return Send("OB_R", str(msg))\n',
+        encoding="utf-8",
+    )
+    return load_config(tmp_path)
+
+
+@pytest.mark.parametrize("inbound", ["IB_R_INT", "IB_R_NONSTR", "IB_R_UNKNOWN_FIRST", "IB_R_SPOOF"])
+def test_a_routers_refused_return_reads_the_same_in_the_child(tmp_path: Path, inbound: str) -> None:
+    """BACKLOG #5780 item B: a Router returning a non-iterable, or a name that is not a str, is
+    refused at ``mode=subprocess`` with the text ``route_only`` gives it at ``mode=off``, rather than
+    the codec's own "unmarshallable result" text. The first unknown name is the one named, in order.
+    ``r_spoof`` holds an object whose ``__class__`` claims ``str``: the child reads ``type()``, so it
+    is still refused in mode=off's words, named by its type, not its ``repr()``."""
+    registry = _router_shape_graph(tmp_path)
+    ic = registry.inbound[inbound]
+    rc = RunContext(code_sets=registry.code_sets)
+    with run_contexts(rc, phase="router"), pytest.raises(Exception) as off_err:
+        route_only(registry, ic, RAW, run_context=rc)
+    off_text = f"{type(off_err.value).__name__}: {off_err.value}"
+    session = _session(str(tmp_path), inbound=inbound, code_sets=registry.code_sets)
+    try:
+        with pytest.raises(SandboxError) as sub_err:
+            route_only(registry, ic, RAW, sandbox=session, run_context=rc)
+        assert str(sub_err.value) == f"sandbox failed router {ic.router!r}: {off_text}"
+    finally:
+        session.close()
+
+
+def test_an_unknown_str_router_name_is_refused_unwrapped_in_both_modes(tmp_path: Path) -> None:
+    """BACKLOG #5780 item B, the other side: an all-``str`` return goes back from the child as it
+    is, so the parent's route_only refuses an unknown name with the bare ``ValueError`` it raises at
+    ``mode=off``, not a ``SandboxError`` wrapping it."""
+    registry = _router_shape_graph(tmp_path)
+    ic = registry.inbound["IB_R_UNKNOWN_ONLY"]
+    rc = RunContext(code_sets=registry.code_sets)
+    with run_contexts(rc, phase="router"), pytest.raises(ValueError) as off_err:
+        route_only(registry, ic, RAW, run_context=rc)
+    session = _session(str(tmp_path), inbound="IB_R_UNKNOWN_ONLY", code_sets=registry.code_sets)
+    try:
+        with pytest.raises(ValueError) as sub_err:
+            route_only(registry, ic, RAW, sandbox=session, run_context=rc)
+    finally:
+        session.close()
+    assert type(sub_err.value) is ValueError and type(off_err.value) is ValueError
+    assert str(sub_err.value) == str(off_err.value)
+
+
+def test_an_accepts_verdicts_truth_value_is_read_inside_the_childs_run_context(
+    tmp_path: Path,
+) -> None:
+    """BACKLOG #5780 item A: the child reads an ``accepts=`` verdict's truth value inside the run
+    context (fixed by c783a70d232, BACKLOG #5514). Read after the context exits, a ``__bool__`` that
+    reads a code set raises "no active code sets" at ``mode=subprocess`` while it accepts at
+    ``mode=off``."""
+    registry = _router_shape_graph(tmp_path)
+    ic = registry.inbound["IB_R_ACC"]
+    rc = RunContext(code_sets=registry.code_sets)
+    with run_contexts(rc, phase="router"):
+        off = route_only(registry, ic, RAW, run_context=rc)
+    assert off == ["h_acc"]
+    session = _session(str(tmp_path), inbound="IB_R_ACC", code_sets=registry.code_sets)
+    try:
+        assert route_only(registry, ic, RAW, sandbox=session, run_context=rc) == off
+    finally:
+        session.close()
 
 
 def test_an_unreloaded_codeset_edit_does_not_brick_the_inbound(tmp_path: Path) -> None:
