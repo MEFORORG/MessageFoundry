@@ -11,7 +11,8 @@ module is that second half.
 
 **Two stages, and the split is the whole safety story:**
 
-* **Stage 1 — RECOVER.** On a write failure the sink is rolled: the broken file is renamed aside
+* **Stage 1 — RECOVER.** On a write failure the sink is rolled, except a line the stream's
+  codec refuses, which is written escaped instead (ADR 0162 Amendment C): the broken file is renamed aside
   (``<name>.broken-<UTC>-<n>``), a fresh file is opened at the live path, the **rollover event is
   recorded** into it, and the record whose write failed, or the notice standing in for it, is
   re-written. A transient condition — a
@@ -898,6 +899,10 @@ _ENCODING_NOT_STR_FAULT = "the sink's stream encoding is not a str"
 #: placeholder instead of a type (BACKLOG #5813).
 _TYPE_UNNAMEABLE_FAULT = "a type name could not be rendered; a placeholder was substituted"
 
+#: The stderr format-fault line's entry for a stream whose codec raised something other than a
+#: refusal when the guard checked a line against it (BACKLOG #5813). The entry names its type.
+_CODEC_FAULT = "the sink's stream codec raised"
+
 #: The stderr format-fault line's entry for a line the sink's stream could not encode, written
 #: escaped (BACKLOG #5813). The record formatted; it is counted on that line all the same.
 _ESCAPED_FAULT = (
@@ -1354,24 +1359,22 @@ class _GuardedSinkMixin(_SinkBase):
         for fault in faults:
             self._note_format_fault(fault)
         written = line
-        refused = False
-        if codec is not None and not (line.isascii() and _encodes_ascii(codec)):
+        if codec is not None:
             try:
-                line.encode(codec)
-            except UnicodeEncodeError:
-                refused = True
-                written = _encodable(line, codec)
-            except (LookupError, ValueError, TypeError):
-                # A name codecs refuses. Any other exception a codec raises propagates.
-                written = _encodable(line, codec)
-        try:
-            self._write_raw(written)
-        except UnicodeEncodeError:
-            ascii_only = _encodable(line, None)
-            if not (refused and unreadable is None) or ascii_only == written:
-                raise
-            self._write_raw(ascii_only)
-            written = ascii_only
+                if not (line.isascii() and _encodes_ascii(codec)):
+                    try:
+                        line.encode(codec)
+                    except (LookupError, ValueError, TypeError):
+                        # ValueError covers UnicodeEncodeError; the rest are a name codecs refuses.
+                        written = _encodable(line, codec)
+            except Exception as codec_exc:
+                # A codec that raises anything else: the line is written as it came, and counted.
+                written = line
+                self._note_format_fault(
+                    f"{_CODEC_FAULT} ({self._type_name(codec_exc)}); its lines are written as "
+                    "they came"
+                )
+        self._write_raw(written)
         # An unreadable encoding is what made the escape, so it is not also counted as one.
         if unreadable is None and written != line:
             self._note_format_fault(_ESCAPED_FAULT)

@@ -2217,10 +2217,7 @@ def test_a_transient_encode_error_rolls_whatever_the_streams_encoding(
 
         handler.handle(_record("hello"))
 
-        # A trace either way; the raising codec also fails the roll notice, so it is stage 2.
-        assert events
-        if not isinstance(stream, _BoomEncoding):
-            assert events[0].stage == "rolled"
+        assert [e.stage for e in events] == ["rolled"]
     finally:
         codecs.unregister(_boom_codec)
 
@@ -2255,6 +2252,64 @@ def test_a_transient_write_encode_error_on_a_utf8_stdout_rolls(
 
     assert [e.stage for e in events] == ["rolled"]
     assert "caf\u00e9\n".encode("utf-8") in raw.getvalue()
+
+
+def test_a_transient_encode_error_on_an_escaped_write_rolls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # cp1252 refuses one character, so the line is escaped; the escaped write then raises
+    # UnicodeEncodeError once. That is the sink's fault: a recorded roll, as on origin/main.
+    # NEGATIVE CONTROL: on 1d508d782af the ASCII fallback re-wrote the line and no event fired.
+    raw = io.BytesIO()
+
+    class _FailsOnce(io.TextIOWrapper):
+        failed = False
+
+        def write(self, text: str) -> int:
+            if not type(self).failed:
+                type(self).failed = True
+                raise UnicodeEncodeError("cp1252", text, 0, 1, "transient")
+            return super().write(text)
+
+    stream = _FailsOnce(raw, encoding="cp1252", newline="\n", write_through=True)
+    monkeypatch.setattr(sys, "stdout", stream)
+    events: list[LogSinkEvent] = []
+    guard = LogWriteGuard()
+    guard.set_escalation(events.append)
+    handler = GuardedStreamHandler(stream, guard=guard)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+
+    handler.emit(_record("caf%s %s", chr(0xE9), chr(0x4E2D)))
+
+    assert [e.stage for e in events] == ["rolled"]
+    assert "caf\u00e9 \\u4e2d\n".encode("cp1252") in raw.getvalue()
+
+
+def test_a_codec_that_raises_writes_the_line_as_it_came(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A stream whose codec raises something other than a refusal is written as the line came,
+    # and the codec's fault is counted, so a stream origin/main writes to is not stopped.
+    # NEGATIVE CONTROL: on 1d508d782af even "hello" failed the write and the sink went to stage 2.
+    codecs.register(_boom_codec)
+    try:
+        stream = _BoomEncoding()
+        monkeypatch.setattr(sys, "stdout", stream)
+        events: list[LogSinkEvent] = []
+        guard = LogWriteGuard()
+        guard.set_escalation(events.append)
+        handler = GuardedStreamHandler(stream, guard=guard)
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        capsys.readouterr()
+
+        handler.emit(_record("hello"))
+        handler.close()
+
+        assert events == []
+        assert stream.getvalue() == "hello\n"
+        assert logging_guard._CODEC_FAULT in capsys.readouterr().err
+    finally:
+        codecs.unregister(_boom_codec)
 
 
 def test_serves_hardened_stdout_writes_the_escape_not_a_question_mark(
