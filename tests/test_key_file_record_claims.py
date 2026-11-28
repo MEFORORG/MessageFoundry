@@ -123,6 +123,7 @@ def test_the_adr_index_row_for_0214_states_the_amended_link_rule() -> None:
     assert "a link (on every platform since its 2026-11-13 amendment" in row
     assert "on POSIX the key-file check also judges the owner of the directory or file" in row
     assert "`docs/CONFIGURATION.md` states the rule" in row
+    assert "Open: the rest of slice B" not in row  # built in part, 2026-11-24
 
 
 # --- the refusal and remedy text, for an engine that runs as a shared service account -------------
@@ -244,8 +245,9 @@ def test_the_generated_key_remedy_names_a_server_stores_mint_folder_for_what_it_
         assert "[store].path" not in remedy
     else:
         assert "the store's directory" not in remedy
-        assert "the folder of [store].path, which such a store keeps no data in" in remedy
-        assert "the directory the engine was started in" in remedy
+        assert "the folder its store path resolves to (--db, or [store].path)" in remedy
+        assert "keep the store" not in remedy and "keep that store path" in remedy
+        assert "resolves to (--db, or [store].path), which a PostgreSQL or SQL Server" in remedy
 
 
 @pytest.mark.parametrize("refused", [False, True], ids=["passes", "refused"])

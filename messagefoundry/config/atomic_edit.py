@@ -614,6 +614,10 @@ def _live_security(
     if sys.platform == "win32":
         owner = _owner_of(path)
         if owner is None:
+            _log.warning(
+                "refused an edit of %s: its owner could not be read from its security descriptor",
+                scrub_log_argument(str(path)),
+            )
             message = (
                 f"{path.name} was not changed: this account could not read which account owns "
                 "it, so the edit could not keep that account's access to it. Give this account "
@@ -623,14 +627,8 @@ def _live_security(
         try:
             foreign = _foreign_windows_owner(path, owner)
         except _OwnerUndecided as exc:
-            _refuse(
-                path,
-                errno.EACCES,
-                f"{path.name} was not changed: this account could not read {exc}, so the edit "
-                "could not tell whether another account owns the file and must keep its access to "
-                "it. Edit it as the account that owns it",
-                refused_error,
-            )
+            _log.warning("refused an edit of %s: %s", scrub_log_argument(str(path)), exc)
+            _refuse(path, errno.EACCES, f"{path.name} was not changed: {exc}", refused_error)
         return _LiveSecurity(windows_owner=foreign)
     euid = os.geteuid()
     if euid == 0 and (status.st_uid, status.st_gid) != (euid, os.getegid()):
@@ -669,16 +667,16 @@ def _owner_of(path: Path) -> str | None:
 
 class _OwnerUndecided(Exception):
     """:func:`_foreign_windows_owner` could not tell whether the owner is this account; its text
-    names what could not be read."""
+    says what could not be read and what to do."""
 
 
 def _foreign_windows_owner(path: Path, owner: str) -> str | None:
     """``owner``, the SID that owns ``path`` as :func:`_owner_of` read it, when that is not this
     process's account, else ``None``. ``None`` too for an owner many accounts hold, such as Users;
-    the edit then makes the owner-only rewrite, which grants the editing account alone. Raises
-    :class:`_OwnerUndecided` when this process's token cannot be read, or, for an Administrators
-    owner, its groups, since the answer then rests on what could not be read (vault BACKLOG
-    #5619).
+    the edit then makes the owner-only rewrite, which grants the editing account alone. Otherwise
+    raises :class:`_OwnerUndecided` when this process's token cannot be read, or, for an
+    Administrators owner, its groups, since the answer then rests on what could not be read
+    (vault BACKLOG #5619).
 
     Administrators as the owner is this account's own when its token holds Administrators enabled:
     that is the default owner of an elevated administrator's files on Windows Server, and such a
@@ -692,13 +690,17 @@ def _foreign_windows_owner(path: Path, owner: str) -> str | None:
     )
     from messagefoundry.store.store import _current_user_sid
 
-    editor = _current_user_sid()
-    if editor is None:
-        raise _OwnerUndecided("this process's own account from its token")
-    if owner == editor:
-        return None
     # An owner many accounts hold is never granted the file: the owner-only rewrite drops it.
     if _is_broad_group(owner) or _is_package_sid(owner):
+        return None
+    editor = _current_user_sid()
+    if editor is None:
+        raise _OwnerUndecided(
+            "this process's account could not be read from its token, so the edit could not tell "
+            "whether another account owns the file and must keep its access to it. Edit it as the "
+            "account that owns it"
+        )
+    if owner == editor:
         return None
     if owner == ADMINISTRATORS_SID:
         try:
@@ -710,7 +712,12 @@ def _foreign_windows_owner(path: Path, owner: str) -> str | None:
                 scrub_log_argument(str(path)),
                 exc,
             )
-            raise _OwnerUndecided("this process's groups") from exc
+            raise _OwnerUndecided(
+                "this process's groups could not be read, so the edit could not tell whether "
+                "the Administrators group that owns the file is this account's own and must "
+                "keep its access to it. Edit it from an elevated session, or as the account "
+                "the engine runs as"
+            ) from exc
     return owner
 
 

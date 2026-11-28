@@ -968,7 +968,9 @@ def test_an_owner_the_edit_cannot_judge_is_refused_on_windows(
     monkeypatch.setattr(atomic_edit, "_secure_file", lambda target, **_kw: secured.append(target))
 
     expected: type[Exception] = refusal if refusal is not None else OSError
-    with pytest.raises(expected, match="could not tell whether another account owns") as caught:
+    with pytest.raises(
+        expected, match="was not changed: this process.s .* could not be read"
+    ) as caught:
         atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=refusal)
 
     if refusal is None:
@@ -1010,7 +1012,10 @@ def test_an_owner_that_cannot_be_read_is_refused_on_windows(
 
     if refusal is None:
         assert isinstance(caught.value, OSError) and caught.value.errno == errno.EACCES
-    assert str(path.parent) not in str(caught.value.args[0])
+        text = caught.value.strerror or ""
+    else:
+        text = str(caught.value)
+    assert path.name in text and str(path.parent) not in text
     assert path.read_bytes() == before
     assert secured == []
     assert _leftovers(path.parent) == []

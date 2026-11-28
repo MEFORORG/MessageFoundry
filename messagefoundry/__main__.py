@@ -8936,7 +8936,8 @@ def _key_file_access_gate(
     preflight for connection key files applies too (BACKLOG #3402). Under
     ``[security].enforcement = enforce`` a problem is an error and the answer is ``False``; under
     ``warn`` it is a warning and the start goes on. ``what`` names the file for the operator and
-    ``remedy`` says what to do about it. With ``absent_ok`` a missing file passes, for the loader
+    ``remedy`` says what to do about it, or is called for that text only when a problem is
+    reported, under ``warn`` as under ``enforce``. With ``absent_ok`` a missing file passes, for the loader
     to fail on. ``engine_owned`` is :func:`key_file_problem`'s, for a file only the engine writes."""
     from messagefoundry.config.key_file_access import key_file_problem
 
@@ -9009,13 +9010,17 @@ def _generated_tls_key_remedy(state_dir: Path, *, file_backed_store: bool = True
     #5656)."""
     import shlex
 
-    holder = (
-        "that is the store's directory"
-        if file_backed_store
-        else "that is the directory the engine mints its own pair in: with a PostgreSQL or SQL "
-        "Server store, the folder of [store].path, which such a store keeps no data in and which "
-        "by default is the directory the engine was started in"
-    )
+    if file_backed_store:
+        holder, place = "that is the store's directory", "the store"
+    else:
+        # The folder the store path resolves to, as --db or [store].path names it, though such a
+        # store keeps no data there.
+        holder = (
+            "that is the directory the engine mints its own pair in, the folder its store path "
+            "resolves to (--db, or [store].path), which a PostgreSQL or SQL Server store keeps no "
+            "data in"
+        )
+        place = "that store path"
 
     remedy = (
         "Where the refusal names who owns the key itself, rather than the directory that "
@@ -9031,7 +9036,7 @@ def _generated_tls_key_remedy(state_dir: Path, *, file_backed_store: bool = True
             f"Where it names the directory's mode, remove the write bits: chmod go-w {directory}. "
             "Where it names the directory's owner, give it to the account the engine runs as: "
             f"chown {shlex.quote(_engine_account_name())} {directory}. "
-            "Where it names a link on its path, keep the store where no link above it, or folder "
+            f"Where it names a link on its path, keep {place} where no link above it, or folder "
             "holding or above one, is owned by an account other than root or the engine's own "
             "or may be written by a group or other without the sticky bit, since a new pair would be "
             "minted in the same place. Where it names a mount type, a part of the key's path is on that "
@@ -9040,11 +9045,11 @@ def _generated_tls_key_remedy(state_dir: Path, *, file_backed_store: bool = True
         )
     else:
         remedy += (
-            f"Where the refusal names the directory that holds it, {holder}: "
-            "remove a broad group's right to delete files in it or change its access list, and "
+            f"Where the refusal names the directory that holds it, {holder}. In that "
+            "directory, remove a broad group's right to delete files in it or change its access list, and "
             "give it an owner that is not such a group. Where it names a folder, junction or link "
-            "on its path, keep "
-            "the store where no junction or link above it, or folder holding or above one, can be "
+            f"on its path, keep {place} "
+            "where no junction or link above it, or folder holding or above one, can be "
             "changed by an account the check does not trust (it trusts at least SYSTEM and "
             "Administrators, and the engine's own account unless it is Local service or Network "
             "service, or cannot be read). A new pair would be minted in the same place again. "

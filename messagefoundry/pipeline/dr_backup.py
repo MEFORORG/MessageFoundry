@@ -3758,8 +3758,8 @@ def _make_staging_root(root: Path) -> None:
     directory the engine then mints its TLS key into, which the key-file check refuses in a
     directory a group or other may write (vault BACKLOG #5636, #5656). It is the rule
     ``api.tls._make_state_dir`` applies. A missing parent above it gets the umask's mode. On
-    Windows no mode is passed, so the directory inherits its parent's access list, which a mode
-    would replace with a protected one. An existing directory is left as it is."""
+    Windows no mode is passed, as there, so the directory inherits its parent's access list. An
+    existing directory is left as it is."""
     if sys.platform == "win32":
         root.mkdir(parents=True, exist_ok=True)
     else:
