@@ -16,6 +16,7 @@ import inspect
 import re
 import stat
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -224,12 +225,12 @@ def test_the_generated_key_remedy_names_a_server_stores_mint_folder_for_what_it_
     monkeypatch.setattr(
         tls_mod,
         "plan_api_tls_material",
-        lambda _api, *, state_dir: SimpleNamespace(source="generated", key_file=key),
+        lambda _api, *, state_dir: SimpleNamespace(source="generated", key_file=str(key)),
     )
     remedies: list[str] = []
 
-    def _gate(_key: Path, *, remedy: str, **_kw: Any) -> bool:
-        remedies.append(remedy)
+    def _gate(_key: Path, *, remedy: str | Callable[[], str], **_kw: Any) -> bool:
+        remedies.append(remedy if isinstance(remedy, str) else remedy())
         return True
 
     monkeypatch.setattr(cli, "_key_file_access_gate", _gate)
@@ -245,3 +246,44 @@ def test_the_generated_key_remedy_names_a_server_stores_mint_folder_for_what_it_
         assert "the store's directory" not in remedy
         assert "the folder of [store].path, which such a store keeps no data in" in remedy
         assert "the directory the engine was started in" in remedy
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["passes", "refused"])
+def test_the_generated_key_remedy_reads_the_account_name_only_for_a_refusal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], refused: bool
+) -> None:
+    # Vault BACKLOG #5656 step 1 (f): the POSIX remedy looked the engine's account name up on every
+    # start, a passing one included. RED on origin/main: the lookup ran for the passing key too.
+    from types import SimpleNamespace
+
+    import messagefoundry.__main__ as cli
+    import messagefoundry.api.tls as tls_mod
+    import messagefoundry.restricted_file as restricted_mod
+    from messagefoundry.config.settings import StoreBackend
+
+    looked_up: list[None] = []
+
+    def _account() -> str:
+        looked_up.append(None)
+        return "mefor"
+
+    monkeypatch.setattr(cli, "_engine_account_name", _account)
+    monkeypatch.setattr(sys, "platform", "linux")
+    key = Path("/srv/mefor/api.key")
+    monkeypatch.setattr(
+        tls_mod,
+        "plan_api_tls_material",
+        lambda _api, *, state_dir: SimpleNamespace(source="generated", key_file=str(key)),
+    )
+    monkeypatch.setattr(
+        restricted_mod,
+        "broad_access_problem",
+        lambda _path, **_kw: "a group may write it" if refused else None,
+    )
+    settings: Any = SimpleNamespace(api=None, store=SimpleNamespace(backend=StoreBackend.SQLITE))
+
+    assert cli._generated_tls_key_gate(settings, key.parent, enforcing=True) is not refused
+
+    assert looked_up == ([None] if refused else [])
+    if refused:
+        assert "chown mefor" in capsys.readouterr().err

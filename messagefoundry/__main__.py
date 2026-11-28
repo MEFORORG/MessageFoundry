@@ -8925,7 +8925,7 @@ def _key_file_access_gate(
     path: str,
     *,
     what: str,
-    remedy: str,
+    remedy: str | Callable[[], str],
     enforcing: bool,
     absent_ok: bool = False,
     engine_owned: bool = False,
@@ -9070,7 +9070,9 @@ def _generated_tls_key_gate(settings: ServiceSettings, state_dir: Path, *, enfor
     return _key_file_access_gate(
         plan.key_file,
         what=f"the generated TLS private key {plan.key_file}",
-        remedy=_generated_tls_key_remedy(
+        # Built only for a refusal: the POSIX remedy reads the engine's account name, which a
+        # passing start need not look up (vault BACKLOG #5656).
+        remedy=lambda: _generated_tls_key_remedy(
             state_dir, file_backed_store=settings.store.backend == StoreBackend.SQLITE
         ),
         enforcing=enforcing,
