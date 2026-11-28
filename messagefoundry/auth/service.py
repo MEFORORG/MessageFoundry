@@ -16862,19 +16862,28 @@ class AuthService:
         finished = False
 
         def reauth_detail(*, interrupted: bool = False, clear_id: str | None = None) -> str:
+            session_lost = elevation.session_lost or interrupted
             return _json(
                 {
+                    # The credential's verdict, not the elevation's: session_lost says whether
+                    # anything was granted. A correct password on a session lost under the
+                    # ceremony keeps ok true, so its row never reads as a session already gone,
+                    # which judges no password (BACKLOG #5900).
                     "ok": ok,
                     "provider": identity.auth_provider.value,
                     "purpose": purpose,
                     # The session is gone: a good password on a session that vanished
                     # mid-ceremony, or (with session_revoked) one revoked by its re-proof budget.
                     # An interrupted ceremony handed back no token, so it reads as lost.
-                    "session_lost": elevation.session_lost or interrupted,
+                    "session_lost": session_lost,
                     # A good password whose purpose grant was refused (a pending session on an
                     # account with a factor). Without it the row reads as a granted re-proof.
-                    # Null when the session was lost before the check ran, or it never ran.
-                    "grant_refused": grant_refused if grant_checked or not ok else None,
+                    # Null when it never ran, and on any good password whose session was lost:
+                    # the check fails closed on a session it cannot load, so its true there
+                    # need not mean a factor refused the grant (BACKLOG #5900).
+                    "grant_refused": (
+                        grant_refused if (grant_checked and not session_lost) or not ok else None
+                    ),
                     # This failure spent the session's re-proof budget, so it is revoked
                     # (BACKLOG #1138). A session already gone reads session_lost alone.
                     "session_revoked": proof.session_revoked,
