@@ -569,9 +569,9 @@ class OperationInterrupted(Exception):
                 " It ran as an approval's release, and the release's operation had finished, "
                 "successfully or not, before this record write was cut. Read the audit log for "
                 "what it did before approving it or requesting it again. If the approval still "
-                "reads executing, it is stranded: move it to interrupted through POST "
-                "/approvals/{id}/interrupt once this engine has stopped writing it, then resolve it "
-                "with what the audit log shows."
+                "reads executing, it is stranded: restart this engine, whose start-up reconcile "
+                "moves it to interrupted with no attestation, then resolve it with what the audit "
+                "log shows. Do not interrupt it by hand while this engine runs."
             )
         elif self.released:
             detail += (
@@ -1876,7 +1876,10 @@ class ApprovalGate:
             raise ApprovalError(409, "request was already decided")
         handed_off = False
         # Every OperationInterrupted that leaves the release from here on is marked, so its answer
-        # names the approval (BACKLOG #5903): ``released`` while the executor may not have finished,
+        # carries the release sentence (BACKLOG #5903). Its label names the approval id when one of
+        # this gate's shielded writes raised it. One the executor raised carries the label of the
+        # operation it awaited, such as "released config reload", and no approval id. ``released``
+        # while the executor may not have finished,
         # ``record_cut`` once it has returned or raised and only a record write was cut.
         executor_finished = False
         try:

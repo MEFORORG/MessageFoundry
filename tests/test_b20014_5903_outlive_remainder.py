@@ -226,8 +226,13 @@ async def test_a_record_write_cut_off_after_the_executor_finished_says_the_relea
         "the release's operation had finished, successfully or not, before this record write was "
         "cut" in detail
     )
-    assert "If the approval still reads executing, it is stranded" in detail
-    assert "POST /approvals/{id}/interrupt" in detail
+    assert (
+        "If the approval still reads executing, it is stranded: restart this engine, whose "
+        "start-up reconcile moves it to interrupted with no attestation" in detail
+    )
+    assert "Do not interrupt it by hand while this engine runs." in detail
+    # Not the interrupt route: for this engine's own claim it needs an owner-stopped attestation.
+    assert "/approvals/{id}/interrupt" not in detail
     assert "resolve it if it reads interrupted" not in detail
 
 
