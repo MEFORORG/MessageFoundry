@@ -5767,22 +5767,15 @@ def unheld_seal_refusal(outcome: ResealOutcome, *, before_writes: bool) -> Ciphe
     )
 
 
-def unrotated_seal_queries(
-    placeholder: str, *, collate: str = "", recheck: bool = False
-) -> tuple[tuple[str, str], ...]:
+def unrotated_seal_queries(placeholder: str, *, collate: str = "") -> tuple[tuple[str, str], ...]:
     """``(table, SELECT)`` for each of :data:`RESEALED_SEAL_COLUMNS`: its seals that are not blank
     and do not name the active key, whose ``LIKE`` pattern the one ``placeholder`` takes.
     ``collate`` is SQL Server's binary collation."""
-    # On the recheck read only, the maps the role pass re-seals, so a stray row it never reaches
-    # is not read as a seal written during the run (vault BACKLOG #5635). The unheld checks read
-    # every row. The names are code constants.
-    maps = " AND name IN (" + ", ".join(f"'{name}'" for name in AD_MAPS) + ")"
     return tuple(
         (
             table,
             f"SELECT {column} AS seal FROM {table} WHERE {column} <> ''"
-            f" AND {column}{collate} NOT LIKE {placeholder}{where}"
-            + (maps if recheck and table == "authority_set_seal" else ""),
+            f" AND {column}{collate} NOT LIKE {placeholder}{where}",
         )
         for table, column, where in RESEALED_SEAL_COLUMNS
     )
@@ -21232,20 +21225,14 @@ class MessageStore:
         #5635). ``reencrypt_to_active`` runs it last, and ``rotate-key`` again right before its
         audit roll."""
         if self._refused_by_pass is not None:
-            # Every count from the full read, so the refused note still names a stray map row;
-            # only ``appeared`` from the read narrowed to the maps the role pass re-seals.
-            narrowed = classify_unrotated(
+            self._reseal_outcome = classify_unrotated(
                 self._row_sealer,
-                await self._unrotated_seals(recheck=True),
+                await self._unrotated_seals(),
                 pass_refused=self._refused_by_pass,
-            )
-            self._reseal_outcome = replace(
-                classify_unrotated(self._row_sealer, await self._unrotated_seals()),
-                appeared=narrowed.appeared,
             )
         return self._reseal_outcome
 
-    async def _unrotated_seals(self, *, recheck: bool = False) -> list[tuple[str, object]]:
+    async def _unrotated_seals(self) -> list[tuple[str, object]]:
         """``(table, seal)`` for every seal :func:`unrotated_seal_queries` selects, read after the
         re-seal passes (vault BACKLOG #5635)."""
         sealer = self._row_sealer
@@ -21254,7 +21241,7 @@ class MessageStore:
         active = f"{SEAL_PREFIX}{sealer.key_id}:%"
         seals: list[tuple[str, object]] = []
         async with self._read() as db:
-            for table, sql in unrotated_seal_queries("?", recheck=recheck):
+            for table, sql in unrotated_seal_queries("?"):
                 cur = await db.execute(sql, (active,))
                 seals.extend((table, r[0]) for r in await cur.fetchall())
         return seals

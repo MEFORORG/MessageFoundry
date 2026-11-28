@@ -33,11 +33,9 @@ from messagefoundry.pipeline.secret_rotation import ROTATION_RECORD_ID, dek_fing
 from messagefoundry.store.crypto import generate_key, make_cipher
 from messagefoundry.store.row_seal import _RESEAL_PASS_OF, RowSealer, RowSealError
 from messagefoundry.store.store import (
-    AD_MAPS,
     RESEALED_SEAL_COLUMNS,
     MessageStore,
     require_user_seal_for_write,
-    unrotated_seal_queries,
 )
 from messagefoundry.uploads import UploadStore
 from tests._reseal_outcome_contract import (
@@ -362,14 +360,14 @@ def test_a_seal_written_under_the_prior_key_during_the_run_holds_it_open(
     assert rows[ROTATION_RECORD_ID].fingerprint == ""
 
 
-def test_a_seal_no_pass_reaches_does_not_hold_every_run_open(
+def test_a_stray_map_row_under_the_prior_key_stops_before_the_roll(
     rig: tuple[Path, Path, str, str],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """The control for the count: a directory-map row under a name the role pass never re-seals,
-    with a seal under the prior key, is not read as written during the run, so no run wedges on
-    it. The read-back's names are the role pass's own."""
+    """A directory-map row under a name the role pass never re-seals, sealed under the prior key,
+    is read by every check, so the run stops before its roll rather than completing with the row
+    still under that key: the fail-closed direction."""
     db, uploads, key_a, key_b = rig
     _, prior_seal = asyncio.run(_role_sealed_by_the_store(db, key_a))
     asyncio.run(
@@ -378,10 +376,13 @@ def test_a_seal_no_pass_reaches_does_not_hold_every_run_open(
         )
     )
     _env(monkeypatch, key_b, key_a, uploads)
-    assert main(["rotate-key", "--db", str(db)]) == 0, capsys.readouterr()
-    assert "OK:" in capsys.readouterr().out
-    query = dict(unrotated_seal_queries("?", recheck=True))["authority_set_seal"]
-    assert query.endswith(" AND name IN (" + ", ".join(f"'{n}'" for n in AD_MAPS) + ")")
+    assert main(["rotate-key", "--db", str(db)]) == 1
+    captured = capsys.readouterr()
+    assert "OK:" not in captured.out
+    assert "rotation aborted -- 1 user, role, open approval or directory-map" in captured.err
+    rows = asyncio.run(_rows(db, key_b, key_a))
+    assert rows[_DEK].fingerprint == dek_fingerprint(_key_id(key_a))  # no stamp
+    assert rows[ROTATION_RECORD_ID].fingerprint == dek_fingerprint(_key_id(key_b))  # still open
     # Every table the read-back reads is held to a re-seal pass's refusals, so none raises.
     assert set(_RESEAL_PASS_OF) == {table for table, _column, _where in RESEALED_SEAL_COLUMNS}
 
@@ -393,7 +394,7 @@ def test_a_stray_map_row_under_a_key_not_supplied_still_stops_the_pre_flight(
 ) -> None:
     """The unheld checks read every directory-map row, not only the names the role pass re-seals:
     a stray row sealed under a key the run does not hold stops the run before any write, as on
-    main. Only the recheck read is narrowed to those names."""
+    main."""
     db, uploads, key_a, key_b = rig
     asyncio.run(
         _raw_for(db)(
@@ -411,20 +412,31 @@ def test_a_stray_map_row_under_a_key_not_supplied_still_stops_the_pre_flight(
     assert UNHELD_KEY_ID in captured.err
 
 
+@pytest.mark.parametrize(
+    ("write", "table"),
+    [
+        ("UPDATE roles SET seal=? WHERE id=?", "roles"),
+        # A directory-map name no pass re-seals: read by the last check all the same.
+        ("INSERT INTO authority_set_seal (seal, name) VALUES (?, ?)", "authority_set_seal"),
+    ],
+)
 def test_an_unheld_seal_written_during_the_cell_passes_stops_the_run_and_names_its_key(
     rig: tuple[Path, Path, str, str],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    write: str,
+    table: str,
 ) -> None:
     """A seal under a key the run does not hold, written after the check that raises for one, is
     caught by the last read instead: the run stops before its roll and names the seal key id."""
     db, uploads, key_a, key_b = rig
     role_id, _ = asyncio.run(_role_sealed_by_the_store(db, key_a))
+    target = role_id if table == "roles" else "stray_map"
     original = MessageStore._reencrypt_state_to_active
 
     async def then_a_writer(self: Any, *args: Any) -> Any:
         result = await original(self, *args)
-        await _raw_for(db)("UPDATE roles SET seal=? WHERE id=?", (UNHELD_SEAL, role_id))
+        await _raw_for(db)(write, (UNHELD_SEAL, target))
         return result
 
     monkeypatch.setattr(MessageStore, "_reencrypt_state_to_active", then_a_writer)
@@ -433,27 +445,6 @@ def test_an_unheld_seal_written_during_the_cell_passes_stops_the_run_and_names_i
     captured = capsys.readouterr()
     assert "OK:" not in captured.out
     assert "rotation aborted -- 1 user, role" in captured.err
-    assert f"seal key id(s) {UNHELD_KEY_ID} in roles" in captured.err
+    assert f"seal key id(s) {UNHELD_KEY_ID} in {table}" in captured.err
     rows = asyncio.run(_rows(db, key_b, key_a))
     assert rows[_DEK].fingerprint == dek_fingerprint(_key_id(key_a))  # no stamp
-
-
-def test_a_malformed_stray_map_row_is_still_named_in_the_refused_note(
-    rig: tuple[Path, Path, str, str],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """The refused note counts a directory-map row under a name no pass re-seals, as on main: the
-    recheck before the roll narrows only what counts as written during the run."""
-    db, uploads, key_a, key_b = rig
-    asyncio.run(
-        _raw_for(db)(
-            "INSERT INTO authority_set_seal (name, seal) VALUES (?, ?)",
-            ("stray_map", MALFORMED_SEAL),
-        )
-    )
-    _env(monkeypatch, key_b, key_a, uploads)
-    assert main(["rotate-key", "--db", str(db)]) == 0, capsys.readouterr()
-    captured = capsys.readouterr()
-    assert "OK:" in captured.out
-    assert "note: 1 user, role, open approval or directory-map record(s) were left" in captured.out

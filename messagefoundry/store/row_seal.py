@@ -1279,8 +1279,8 @@ class ResealOutcome:
     15). Those the passes refused never hold a rotation open: failing on a seal no key re-seals
     would fail every later run too. ``appeared`` counts, at a read after the re-seal passes, the
     ``refused`` ones beyond what the passes themselves refused, pass by pass, plus any ``unheld``
-    one, which a write made during the run leaves: such a seal may be sound and still under a
-    prior key, so the command stops before its audit roll (vault BACKLOG #5635). It is no check
+    one: such a seal may be sound and still under a prior key, so the command stops before its
+    audit roll (vault BACKLOG #5635). It is no check
     that nothing else wrote to the store: it covers these four seal tables only, never a message
     cell or an uploaded file, it compares counts rather than rows, and it misses at least a write
     made after its last read and the cases ``classify_unrotated`` names."""
@@ -1328,9 +1328,7 @@ def classify_unrotated(
     ``pass_refused`` is :func:`reseal_pass_refusals`. Given it, every ``unheld`` seal, and the
     refused seals of a pass's tables beyond that pass's own count, are counted ``appeared``. A
     pass checks every non-active seal it selects, re-seals each that holds and counts each that
-    fails, and the read-back selects no seal its pass does not (``unrotated_seal_queries``), so a
-    non-active seal over its count was written after the pass reached it. The count never counts
-    a seal a re-run with nothing else writing would meet again, but it can miss such a write: at
+    fails. The count can miss a write: at
     least a refused row that is then removed or repaired, and one a pass refused that the read
     does not select, such as a closed request or a user seal under the active key, cancel one
     out each."""
