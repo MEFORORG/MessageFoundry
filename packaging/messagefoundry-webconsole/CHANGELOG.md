@@ -26,7 +26,7 @@ this line.**
 ### Added
 
 - **An operation cut off before it answered is a page, not raw JSON.** The console installs
-  `app.state.ui_interrupted_render`, an "Outcome unknown" page, and the engine's
+  `app.state.ui_interrupted_render`, an "Operation interrupted" page that shows the engine's own explanation, and the engine's
   `OperationInterrupted` handler renders it for a `/ui` path, at least after the shutdown drain
   cancels an outliving operation while its request still waits. A seam change: the hook moves the
   engine UI seam. (`BACKLOG #5903`)

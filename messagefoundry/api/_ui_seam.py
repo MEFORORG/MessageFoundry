@@ -998,8 +998,9 @@ from typing import Any
 #: ``7802871bd39526f1`` to ``2fdef0ec34ace13d``.
 #:
 #: BACKLOG #5903: the console installs ``app.state.ui_interrupted_render``, the page the app's
-#: ``OperationInterrupted`` handler renders for a ``/ui`` path. An engine built against the old seam
-#: never reads it, and answers that path with JSON. Re-derived with ``--write``, from
+#: ``OperationInterrupted`` handler renders for a ``/ui`` path. The hook is new console surface, so
+#: the seam moves and the handshake refuses a console and an engine on different sides of it.
+#: Re-derived with ``--write``, from
 #: ``2fdef0ec34ace13d`` to ``605d329d7e840bb8``.
 #:
 #: The digest below covers the surface DISCOVERED from the console's own imports and uses, which is

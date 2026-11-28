@@ -1,7 +1,7 @@
 - **An operation cut off before it answered is answered as a page on the web console, and only a
   release's 503 carries the release sentence.** When an outliving operation is cancelled while its
   request still waits, at least by the shutdown drain, a `/ui` request now gets the console's
-  "Outcome unknown" page rather than the engine's raw JSON. That covers at least the approve,
+  "Operation interrupted" page, which shows the engine's own explanation, rather than the engine's raw JSON. That covers at least the approve,
   upload and upload delete routes, and any other `/ui` route that lets the error reach the app's
   handler. A `/ui` bulk control or bulk purge reports such a target as "outcome unknown" in its
   results, not as "error". A path outside `/ui` still gets the JSON 503. The 503 names the

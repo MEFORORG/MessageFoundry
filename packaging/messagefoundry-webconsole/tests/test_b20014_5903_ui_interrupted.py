@@ -33,9 +33,35 @@ _RELEASE_SENTENCE = "resolve it if it reads interrupted"
 def _assert_page(r: httpx.Response, label: str) -> str:
     assert r.status_code == 503, r.text
     assert "text/html" in r.headers.get("content-type", ""), r.headers.get("content-type")
-    assert "Outcome unknown" in r.text
+    assert "Operation interrupted" in r.text
     assert f"{label} was interrupted before it answered, and its outcome is unknown." in r.text
     return r.text
+
+
+async def test_a_record_cut_release_page_shows_the_engine_text_and_claims_nothing_unknown(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Final repair: the page asserted on its own that what the action changed is unknown, which
+    contradicted a record_cut detail saying the release's operation had finished."""
+
+    async def _interrupted(self: Any, *_a: Any, **_k: Any) -> Any:
+        exc = OperationInterrupted("a write for approval " + "c" * 32)
+        exc.record_cut = True
+        raise exc
+
+    service, _maker, _checker = await _two_approvers(engine)
+    async with _client(engine, service, _ON) as maker, _client(engine, service, _ON) as checker:
+        await cookie_login(maker, "maker")
+        await cookie_login(checker, "checker")
+        approval_id = await _hold(maker)
+        monkeypatch.setattr(ApprovalGate, "approve", _interrupted)
+        r = await checker.post(f"/ui/approvals/{approval_id}/approve", headers=SAME_ORIGIN)
+    text = _assert_page(r, "a write for approval " + "c" * 32)
+    assert "the release&#x27;s operation had finished" in text or (
+        "the release's operation had finished" in text
+    )
+    assert "what this action changed is unknown" not in text
+    assert "Outcome unknown" not in text
 
 
 def _interrupt_outliving(monkeypatch: pytest.MonkeyPatch) -> None:
