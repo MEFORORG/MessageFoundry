@@ -72,7 +72,15 @@ from messagefoundry.pipeline.sandbox import (
     SandboxPolicy,
     SandboxSession,
 )
-from tests._crafted_dacl import SYSTEM_SID_BYTES, allow_entry, crafted_acl
+from tests._crafted_dacl import (
+    DACL_OFFSET,
+    OWNER_OFFSET,
+    SYSTEM_SID_BYTES,
+    allow_entry,
+    crafted_acl,
+    forged_size,
+    local_descriptor,
+)
 
 pytestmark = pytest.mark.usefixtures("real_config_source_readers")
 
@@ -988,26 +996,25 @@ def test_reader_records_the_mask_of_a_callback_ace_windows(tmp_path: Path) -> No
 def _read_crafted_dacl(
     monkeypatch: pytest.MonkeyPatch, dacl: bytes, slack: bytes
 ) -> _WinPathSecurity:
-    """What the real config-source reader returns for an owner of SYSTEM and the DACL ``dacl``, laid
-    in memory with ``slack`` straight after it. Only ``GetNamedSecurityInfoW`` is replaced; every
-    other call is the real advapi32's, so the walk under test is the shipped one."""
-    import ctypes
+    """What the real config-source reader returns for an owner of SYSTEM and the DACL ``dacl``, in
+    a descriptor from ``LocalAlloc`` with ``slack`` straight after the DACL and nothing after that
+    (:func:`tests._crafted_dacl.local_descriptor`). Only ``GetNamedSecurityInfoW`` is replaced;
+    every other call is the real advapi32's, so the walk under test is the shipped one, and the
+    reader frees the descriptor as it frees Windows' own."""
 
     from messagefoundry import win32_sid
     from messagefoundry.config.wiring import _win32_config_source_probes
-
-    owner = ctypes.create_string_buffer(SYSTEM_SID_BYTES, len(SYSTEM_SID_BYTES))
-    memory = ctypes.create_string_buffer(dacl + slack, len(dacl) + len(slack))
 
     class _Named:
         restype: object = None
         argtypes: object = None
 
         def __call__(self, *args: Any) -> int:
-            # ppsidOwner and ppDacl are the 4th and 6th arguments; ppSecurityDescriptor stays NULL,
-            # so the reader frees nothing it did not get from Windows.
-            args[3]._obj.value = ctypes.addressof(owner)
-            args[5]._obj.value = ctypes.addressof(memory)
+            descriptor = local_descriptor(dacl, slack)
+            # ppsidOwner, ppDacl and ppSecurityDescriptor are the 4th, 6th and 8th arguments.
+            args[3]._obj.value = descriptor + OWNER_OFFSET
+            args[5]._obj.value = descriptor + DACL_OFFSET
+            args[7]._obj.value = descriptor
             return 0
 
     class _Advapi32:
@@ -1039,6 +1046,21 @@ def test_reader_reads_no_rights_past_a_granting_entry_too_short_to_hold_them_win
     sec = _read_crafted_dacl(monkeypatch, crafted_acl(bytes([0x05, 0, 4, 0])), bytes(4))
     assert sec.owner_sid == "S-1-5-18"
     assert sec.aces is None
+    assert "too short to hold its rights" in sec.aces_reason
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the real config-source reader needs Windows")
+def test_reader_refuses_a_dacl_whose_size_runs_past_its_descriptor_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A DACL whose header claims more bytes than its descriptor's allocation holds is refused
+    as unreadable, not copied from past the allocation (BACKLOG #5622). Its one entry is a
+    well-formed allow for SYSTEM, so a reader that trusted AclSize would read it and pass."""
+    dacl = crafted_acl(allow_entry(0x1F01FF, SYSTEM_SID_BYTES))
+    sec = _read_crafted_dacl(monkeypatch, forged_size(dacl, len(dacl) + 64), b"")
+    assert sec.owner_sid == "S-1-5-18"
+    assert sec.aces is None
+    assert "runs past the end of its security descriptor" in sec.aces_reason
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="the real config-source reader needs Windows")

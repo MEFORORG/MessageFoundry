@@ -47,7 +47,15 @@ from messagefoundry.restricted_file import (
     write_restricted_file,
 )
 from messagefoundry.store.crypto import generate_key
-from tests._crafted_dacl import SYSTEM_SID_BYTES, allow_entry, crafted_acl
+from tests._crafted_dacl import (
+    DACL_OFFSET,
+    OWNER_OFFSET,
+    SYSTEM_SID_BYTES,
+    allow_entry,
+    crafted_acl,
+    forged_size,
+    local_descriptor,
+)
 from tests._phi_gate_provisions import PHI_GATE_PROVISIONS_TOML
 
 # The two serve gates every enforcing start meets (tests/_phi_gate_provisions.py says why a module
@@ -3730,17 +3738,15 @@ def test_supervise_exits_cleanly_when_the_tls_key_cannot_be_created_restricted(
 
 
 def _read_crafted_handle_dacl(monkeypatch: pytest.MonkeyPatch, dacl: bytes, slack: bytes) -> Any:
-    """What the real handle reader returns for an owner of SYSTEM and the DACL ``dacl``, laid in
-    memory with ``slack`` straight after it (BACKLOG #5622 added item 1). Only ``GetSecurityInfo``
-    is replaced; every other call is the real advapi32's. Its descriptor is a real one Windows
-    allocated, so the reader's control read and its LocalFree act on what Windows gave."""
+    """What the real handle reader returns for an owner of SYSTEM and the DACL ``dacl``, in a
+    descriptor from ``LocalAlloc`` with ``slack`` straight after the DACL and nothing after that
+    (BACKLOG #5622 added item 1). Only ``GetSecurityInfo`` is replaced; every other call is the
+    real advapi32's, so the reader's control read and its LocalFree act on that descriptor."""
     import ctypes
 
     if sys.platform != "win32":  # also what narrows the ctypes names below for mypy
         raise RuntimeError("the handle reader runs only on Windows")
     real_windll = ctypes.WinDLL
-    owner = ctypes.create_string_buffer(SYSTEM_SID_BYTES, len(SYSTEM_SID_BYTES))
-    memory = ctypes.create_string_buffer(dacl + slack, len(dacl) + len(slack))
 
     class _GetSecurityInfo:
         restype: object = None
@@ -3750,15 +3756,11 @@ def _read_crafted_handle_dacl(monkeypatch: pytest.MonkeyPatch, dacl: bytes, slac
             self._real = real
 
         def __call__(self, *args: Any) -> int:
-            descriptor = ctypes.c_void_p()
-            if not self._real.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                ctypes.c_wchar_p("O:SYD:P"), 1, ctypes.byref(descriptor), None
-            ):
-                raise ctypes.WinError(ctypes.get_last_error())
+            descriptor = local_descriptor(dacl, slack)
             # ppsidOwner, ppDacl and ppSecurityDescriptor are the 4th, 6th and 8th arguments.
-            args[3]._obj.value = ctypes.addressof(owner)
-            args[5]._obj.value = ctypes.addressof(memory)
-            args[7]._obj.value = descriptor.value
+            args[3]._obj.value = descriptor + OWNER_OFFSET
+            args[5]._obj.value = descriptor + DACL_OFFSET
+            args[7]._obj.value = descriptor
             return 0
 
     class _Advapi32:
@@ -3799,3 +3801,16 @@ def test_windows_handle_reader_takes_no_mask_from_past_an_undefined_entry(
     security = _read_crafted_handle_dacl(monkeypatch, dacl, bytes([0xFF] * 4))
     assert security.error is None and security.owner_sid == "S-1-5-18"
     assert security.aces == ((0x00, 0, 0x1F01FF, "S-1-5-18"), (0x20, 0, 0, ""))
+
+
+@windows_only
+def test_windows_handle_reader_refuses_a_dacl_whose_size_runs_past_its_descriptor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A DACL whose header claims more bytes than its descriptor's allocation holds is refused,
+    not copied from past the allocation (BACKLOG #5622). Its one entry is a well-formed allow for
+    SYSTEM, so a reader that trusted AclSize would read it and report no error."""
+    dacl = crafted_acl(allow_entry(0x1F01FF, SYSTEM_SID_BYTES))
+    security = _read_crafted_handle_dacl(monkeypatch, forged_size(dacl, len(dacl) + 64), b"")
+    assert security.error is not None
+    assert "runs past the end of its security descriptor" in security.error

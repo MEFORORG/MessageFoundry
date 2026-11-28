@@ -105,6 +105,44 @@ def sid_text(advapi32: Library, kernel32: Library, sid_ptr: int | None) -> str |
             kernel32.LocalFree(ctypes.cast(out, ctypes.c_void_p))
 
 
+def dacl_extent_problem(descriptor_size: int, dacl_offset: int, length: int) -> str | None:
+    """Why ``length`` bytes of a DACL at ``dacl_offset`` in a security descriptor of
+    ``descriptor_size`` bytes cannot be read from it, or ``None`` when they all lie inside it.
+    Kept free of ctypes so every platform tests it (BACKLOG #5622)."""
+    if dacl_offset < 0 or dacl_offset + 8 > descriptor_size:
+        return "its DACL lies outside its security descriptor"
+    if dacl_offset + length > descriptor_size:
+        return "its DACL's size runs past the end of its security descriptor"
+    return None
+
+
+def copy_dacl(kernel32: Library, descriptor: int | None, dacl: int | None) -> bytes | str:
+    """The bytes of the DACL at ``dacl`` inside the security descriptor at ``descriptor``, which
+    ``GetNamedSecurityInfoW`` or ``GetSecurityInfo`` allocated with ``LocalAlloc``, or why they
+    cannot be read. The copy is bounded by the descriptor's own allocation, read with
+    ``LocalSize``, as well as by the DACL's AclSize, so a forged AclSize is refused rather than
+    read past the allocation (BACKLOG #5622). A ``LocalSize`` that fails reads as 0, so it refuses."""
+    if sys.platform != "win32":
+        raise OSError("the Windows DACL reader runs only on Windows")
+    import ctypes
+
+    if not descriptor:
+        return "its security descriptor was not returned"
+    if not dacl:
+        return "its DACL was not returned"
+    kernel32.LocalSize.argtypes = [ctypes.c_void_p]
+    kernel32.LocalSize.restype = ctypes.c_size_t
+    size = int(kernel32.LocalSize(ctypes.c_void_p(descriptor)))
+    offset = dacl - descriptor
+    problem = dacl_extent_problem(size, offset, 8)
+    if problem is None:
+        acl_size = int.from_bytes(ctypes.string_at(dacl + 2, 2), "little")
+        problem = dacl_extent_problem(size, offset, acl_size)
+        if problem is None:
+            return ctypes.string_at(dacl, acl_size)
+    return problem
+
+
 def process_user_sid(advapi32: Library, kernel32: Library) -> str | None:
     """The SID of the account this process runs as, from its token's ``TokenUser``, or ``None``
     when the token could not be read. ``advapi32`` and ``kernel32`` are a pair from

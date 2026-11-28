@@ -91,7 +91,7 @@ from messagefoundry.auth.anchor_path import (
     windows_chain,
     windows_host_readers,
 )
-from messagefoundry.win32_sid import dacl_aces, dacl_entries
+from messagefoundry.win32_sid import copy_dacl, dacl_aces, dacl_entries
 
 if TYPE_CHECKING:
     from messagefoundry.config.wiring import _WinPathSecurity
@@ -1834,12 +1834,15 @@ def _read_handle_security(handle: int) -> _HandleSecurity:
         owner_sid = sid_text(owner.value)
         if not dacl.value:
             return _HandleSecurity(owner_sid=owner_sid, dacl_present=False)
-        # Copy exactly the DACL's own AclSize bytes, at offset 2, and walk the copy with the shared
-        # walk, so each entry is read from its own bytes: an entry too short to hold the rights or
-        # SID its type carries never takes them from the next entry or from past the DACL (BACKLOG
-        # #5622 added item 1). An incomplete walk is an unreadable list, which every caller refuses.
-        acl_size = ctypes.cast(dacl.value + 2, ctypes.POINTER(wintypes.WORD))[0]
-        acl = ctypes.create_string_buffer(ctypes.string_at(dacl.value, acl_size), acl_size)
+        # Copy exactly the DACL's own AclSize bytes, bounded by the descriptor's allocation, and
+        # walk the copy with the shared walk, so each entry is read from its own bytes: an entry
+        # too short to hold the rights or SID its type carries never takes them from the next
+        # entry or from past the DACL (BACKLOG #5622 added item 1). A DACL that does not fit its
+        # descriptor, or an incomplete walk, is an unreadable list, which every caller refuses.
+        copied = copy_dacl(kernel32, descriptor.value, dacl.value)
+        if isinstance(copied, str):
+            return _HandleSecurity(error=copied)
+        acl = ctypes.create_string_buffer(copied, len(copied))
         aces, reason = dacl_aces(
             dacl_entries(acl.raw), lambda offset: sid_text(ctypes.addressof(acl) + offset)
         )

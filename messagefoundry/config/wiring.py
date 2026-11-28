@@ -11635,15 +11635,6 @@ def _win32_config_source_probes() -> _WinConfigSourceProbes:
     _OWNER_SECURITY_INFORMATION = 0x00000001
     _DACL_SECURITY_INFORMATION = 0x00000004
 
-    class _ACL(ctypes.Structure):
-        _fields_ = (
-            ("AclRevision", wintypes.BYTE),
-            ("Sbz1", wintypes.BYTE),
-            ("AclSize", wintypes.WORD),
-            ("AceCount", wintypes.WORD),
-            ("Sbz2", wintypes.WORD),
-        )
-
     def _sid_to_str(sid_ptr: int) -> str | None:
         return win32_sid.sid_text(advapi32, kernel32, sid_ptr)
 
@@ -11839,13 +11830,16 @@ def _win32_config_source_probes() -> _WinConfigSourceProbes:
             owner_sid = _sid_to_str(owner_addr) if owner_addr else None
             if owner_sid is None:
                 return _WinPathSecurity(owner_sid=None)
-            # Copy exactly the DACL's own AclSize bytes and walk the copy with the shared walk, so
-            # each entry is read from its own bytes: an entry too short to hold the rights or SID
-            # its type carries never takes them from the next entry or from past the DACL
-            # (BACKLOG #5622 added item 1). An incomplete walk is an unreadable DACL, which the
-            # enforcer refuses.
-            acl_size = ctypes.cast(dacl_ptr, ctypes.POINTER(_ACL)).contents.AclSize
-            acl = ctypes.create_string_buffer(ctypes.string_at(dacl_ptr, acl_size), acl_size)
+            # Copy exactly the DACL's own AclSize bytes, bounded by the descriptor's allocation, and
+            # walk the copy with the shared walk, so each entry is read from its own bytes: an
+            # entry too short to hold the rights or SID its type carries never takes them from the
+            # next entry or from past the DACL (BACKLOG #5622 added item 1). A DACL that does not
+            # fit its descriptor, or an incomplete walk, is an unreadable DACL, which the enforcer
+            # refuses.
+            copied = win32_sid.copy_dacl(kernel32, sd_ptr.value, dacl_ptr.value)
+            if isinstance(copied, str):
+                return _WinPathSecurity(owner_sid=owner_sid, aces=None, aces_reason=copied)
+            acl = ctypes.create_string_buffer(copied, len(copied))
             walk = win32_sid.dacl_entries(acl.raw)
             entries, reason = win32_sid.dacl_aces(
                 walk, lambda offset: _sid_to_str(ctypes.addressof(acl) + offset)
