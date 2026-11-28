@@ -9,7 +9,9 @@ that fails for a cause other than absence, as on a flapping share, which ``os.pa
 as no name there; and a root this store has already seen as a folder, which is lost rather than
 never made, as after its share dropped under a POSIX mount point or it was deleted. Each now
 raises, and ``prune_expired`` logs it. A save through such a store refuses to make that root
-again, so an upload never lands on the local disk under a dropped mount point."""
+again while the root is no longer a folder. At least a root that is itself a dropped POSIX
+mount point, or one an unseen sibling or a restarted instance already made again locally, is
+still written to."""
 
 from __future__ import annotations
 
@@ -150,7 +152,7 @@ def test_a_seen_root_a_save_makes_again_is_swept(tmp_path: Path) -> None:
     store._root.rmdir()
     with pytest.raises(FileNotFoundError):
         store._sweep_orphans_sync(now=time.time())
-    store._root.mkdir()  # an operator makes the folder again; a save no longer does (finding 1)
+    store._root.mkdir()  # an operator makes the folder again; a save through this store does not
     assert store._sweep_orphans_sync(now=time.time()) == 0
 
 
@@ -161,8 +163,8 @@ def test_a_seen_root_a_save_makes_again_is_swept(tmp_path: Path) -> None:
 async def test_a_save_refuses_to_re_make_a_root_this_store_has_seen(
     tmp_path: Path, lost: str
 ) -> None:
-    # On 96971632 the next save's mkdir(parents=True) silently made the lost root again, as on the
-    # local disk under a dropped POSIX mount point, and stored the upload there.
+    # Before this fix the next save's mkdir(parents=True) silently made the lost root again, as
+    # on the local disk under a dropped POSIX mount point, and stored the upload there.
     share = tmp_path / "share"
     store = _store(share / "uploads")
     await store.save(data=b"synthetic line\n", filename="a.txt", uploader="op", uploader_id="u1")

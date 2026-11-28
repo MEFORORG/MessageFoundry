@@ -1948,11 +1948,13 @@ class UploadStore:
         """Create the uploads dir best-effort (owner-only where the OS honours it) and return its
         canonical path. Directory ACL hardening is operator-owned (docs/PHI.md §10).
 
-        A root this store instance has seen as a folder is never made again: when it no longer
-        answers as one, this raises :class:`UploadStorageUnreachableError` and makes nothing, so a
-        save is refused rather than written to whatever disk answers under that name, as the local
-        disk under a POSIX mount point whose share dropped does (BACKLOG #6575). An operator, or a
-        new store instance, makes it again."""
+        A root this store instance has seen as a folder is not made again: while its name no
+        longer answers as a folder, this raises :class:`UploadStorageUnreachableError` and makes
+        nothing, so a save is refused rather than making the root again, as on the local disk
+        under a POSIX mount point whose share dropped (BACKLOG #6575). The refusal holds only while
+        the root is not a folder. At least a root that is itself a POSIX mount point whose share
+        dropped, and a root an unseen sibling or a restarted instance has already made again on
+        the local disk, still answer as a folder and are still written to."""
         if self._root_seen:
             try:
                 info = self._root.stat()
