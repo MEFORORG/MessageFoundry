@@ -9738,10 +9738,9 @@ def _entries_the_one_list_keeps(sddl: str) -> tuple[list[str], list[str]] | None
 
 
 #: How long one icacls rewrite in this module may run (vault BACKLOG #5901, step 2). A local
-#: rewrite answers in well under a second, and with no bound a stalled icacls, for example behind
-#: a stalled filter driver, held its caller forever. Running out is logged, as a non-zero exit is,
-#: but the ACL's state is then unknown: the killed run may already have written some or all of its
-#: change.
+#: rewrite answers in well under a second, and with no bound a stalled icacls held its caller
+#: forever. Running out is logged, as a non-zero exit is, but the ACL's state is then unknown: the
+#: killed run may already have written some or all of its change.
 #:
 #: It bounds the icacls run only, and not fully. At least these stay unbounded: the in-process
 #: I/O each caller does on the same file or directory before icacls runs, so a stalled share
@@ -9767,9 +9766,7 @@ def _icacls_grant_keeping_explicit_entries(path: Path, sid: str) -> None:
     # icacls is pinned to its absolute System32 path and invoked without a shell; the principal is
     # a single argv token in icacls's ``*S-...`` form, never a shell word, so it can't inject a
     # flag (low-27/STORE-5). The pin is what makes "fixed system tool" true: CreateProcess resolves
-    # an unqualified name through a search path that reaches the caller's working directory, and
-    # because this call only logs on a non-zero exit, a planted icacls.exe that exits 0 would leave
-    # this PHI-adjacent file its inherited (possibly broad) ACL while reporting nothing (#1769).
+    # an unqualified name through a search path that reaches the caller's working directory.
     try:
         result = subprocess.run(  # nosec B603 B607
             [_system_exe("icacls.exe"), str(path), "/inheritance:r", "/grant:r", f"*{sid}:F"],
