@@ -1951,7 +1951,7 @@ async def _unwind_failed_start(
     there is one, still closes; the cancel is raised once the steps have run, so it waits for the
     bounded drains below rather than cutting them. The notifier is started before it is drained,
     so an alert raised before it would normally have started (the reason the start failed) is
-    sent. Its alert-state writes are then given a bounded drain, as engine.stop() gives them, so the
+    sent. With a store, its alert-state writes are then given a bounded drain, as engine.stop() gives them, so the
     alert that explains the refusal is recorded before the store closes.
 
     The delivery drain is bounded, so a blackholed webhook or SMTP host cannot hold the store open
@@ -1983,7 +1983,7 @@ async def _unwind_failed_start(
     sends_cut_before = notifier.sends_cut if notifier is not None else 0
     # The drain wait, once the step has worked it out, and whether a cut ended the close: its own
     # wait's, or the teardown's, the only cancel that reaches a step (_await_step).
-    wait: float | None = None
+    wait = 0.0
     cut = False
     if notifier is not None:
 
@@ -2009,6 +2009,9 @@ async def _unwind_failed_start(
                 _close_notifier,
             )
         )
+    if notifier is not None and store is not None:
+        # Left out with no store: the sink was never given one, so it has no state write to drain,
+        # and the delivery drain keeps the floor.
         steps.append(
             _TeardownStep(
                 "the alert-state drain",
@@ -2024,27 +2027,34 @@ async def _unwind_failed_start(
     try:
         await _run_teardown(steps, budget)
     finally:
-        if notifier is not None:
-            _log_unwind_undelivered(notifier, sends_cut_before, wait, cut=cut)
-        if engine is not None:
-            await engine.release_transit_pools(0.0)
+        try:
+            if engine is not None:
+                await engine.release_transit_pools(0.0)
+        finally:
+            # After the release, so a reporting failure cannot cost the lease.
+            if notifier is not None:
+                _log_unwind_undelivered(notifier, sends_cut_before, wait, cut=cut)
 
 
 def _log_unwind_undelivered(
-    notifier: NotifierAlertSink, sends_cut_before: int, wait: float | None, *, cut: bool
+    notifier: NotifierAlertSink, sends_cut_before: int, wait: float, *, cut: bool
 ) -> None:
     """The startup unwind's one ERROR for alerts not confirmed delivered (BACKLOG #5907 item 6).
 
     A cut that reached a running send is logged at a zero count too, since a send cut beside one
-    that took the alert leaves no count. Counts only: an alert's content can carry a partner's text
+    that took the alert leaves no count. Only a drain cancel adds to ``sends_cut``, so its rise is
+    read whether or not the step saw its cut: a step the teardown cut and left running past its
+    grace has not seen it yet. Counts only: an alert's content can carry a partner's text
     (docs/PHI.md)."""
-    sends_cut = notifier.sends_cut - sends_cut_before if cut else 0
+    sends_cut = notifier.sends_cut - sends_cut_before
     if not (sends_cut or notifier.undelivered):
         return
     reason = ""
-    if cut:
-        within = f" within {wait:.2f}s" if wait is not None else ""
-        reason = f"the alert notifier did not drain{within}, cutting {sends_cut} running send(s); "
+    if cut or sends_cut:
+        reason = (
+            f"the alert notifier did not drain within {wait:.2f}s, "
+            f"cutting {sends_cut} running send(s); "
+        )
     _log.error(
         "startup unwind: %s%d alert(s) not confirmed delivered", reason, notifier.undelivered
     )

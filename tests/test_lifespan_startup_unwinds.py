@@ -348,8 +348,9 @@ class _BlackholedTransport:
 #: The startup unwind's budget in the tests that pin what the notifier's own drain wait logs when
 #: it ends. That wait ends at ``_INNER_SHARE`` of the notifier step's bound; the teardown cuts the
 #: step at the bound, as a backstop. Both are wall-clock deadlines, so a loop stall longer than the
-#: gap between them lets the backstop win: it cancels the step while it unwinds, and the step's own
-#: ERROR, with its count, is never logged. A 0.10 s gap lost that race on a loaded windows-2022
+#: gap between them lets the backstop win: it cancels the step while it unwinds. Before BACKLOG
+#: #5907 item 6 that lost the step's ERROR with its count; the count is now logged after the
+#: teardown, but these tests still pin the wait's own path and its message. A 0.10 s gap lost that race on a loaded windows-2022
 #: runner (merge queue run 45460183201). The bound is therefore kept far above the wait, so a run
 #: takes the wait's path unless the loop stalls for longer than the 6.5 s gap left between them.
 _UNWIND_BUDGET_SECONDS = 8.0
@@ -364,8 +365,10 @@ def _pin_the_drain_wait(
     budget: float = _UNWIND_BUDGET_SECONDS,
     wait: float = _DRAIN_WAIT_SECONDS,
 ) -> float:
-    """Give the unwind :data:`_UNWIND_BUDGET_SECONDS`, which is above the shipped one, and the
-    notifier's own drain wait :data:`_DRAIN_WAIT_SECONDS`, so the teardown's cut stays out of reach.
+    """Give the unwind ``budget``, by default :data:`_UNWIND_BUDGET_SECONDS`, which is above the
+    shipped one, and the notifier's own drain wait ``wait``, by default :data:`_DRAIN_WAIT_SECONDS`,
+    so with the defaults the teardown's cut stays out of reach. The loop-stall test passes a tight
+    budget to bring it within reach.
 
     The unwind reads only the budget less the reserve, so the reserve is zeroed. ``_INNER_SHARE``
     is module-wide, so the alert-state drain's wait changes with it, to that share of what the
@@ -885,7 +888,10 @@ async def test_a_loop_stall_that_lets_the_teardown_cut_the_notifier_step_still_l
     try:
         await asyncio.wait_for(appmod._unwind_failed_start(store_any, sink), 30.0)
     finally:
-        await asyncio.wait_for(staller, 10.0)
+        # A red run whose drain never reached the send leaves the staller waiting; end it.
+        if not transport.entered.is_set():
+            staller.cancel()
+        await asyncio.gather(staller, return_exceptions=True)
     assert transport.entered.is_set()  # the control: the drain reached the hung send
     # The control on the stall: the teardown's own cut of the step is what ended it.
     assert "the alert notifier's close did not finish within" in caplog.text
@@ -997,9 +1003,10 @@ async def test_a_cancel_during_the_store_open_drains_the_notifier_and_still_prop
 async def test_a_raising_seal_page_disarm_does_not_skip_the_teardown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """BACKLOG #5907: the teardown's finally called the seal page disarm before its guarded
-    steps, so a raise there skipped engine.stop(), and the store stayed open after a failed
-    start, holding the process at exit (#1257)."""
+    """BACKLOG #5907, hardening: the teardown's finally called the seal page disarm before its
+    guarded steps, so a raise there would skip engine.stop() and leave the store open after a
+    failed start, holding the process at exit (#1257). The shipped disarm does not raise; this
+    plants one that does."""
     from messagefoundry.store import row_seal
 
     opened = _Opened()
