@@ -10279,9 +10279,8 @@ def config_source_trust_paths(
 
     **Not on the list:** the value file and the settings file, which sit outside the config
     directory and are checked at ``serve`` start (:func:`assert_trusted_start_paths`), and the
-    folders above ``directory`` where nothing on the list is a link. Where something is, every
-    folder above each path listed for it is listed, last, the folders above ``directory`` among
-    them when a link sits in it (:func:`_with_link_targets`). A link at ``connections.toml``,
+    folders above ``directory``. Where a path on the list is a link, every folder above each path
+    listed for it, other than those, is listed, last (:func:`_with_link_targets`). A link at ``connections.toml``,
     ``codesets`` or a code-set table is listed even when it leads to nothing, so that it is
     refused, as a dangling module link is: a writer of the folder it points into could create the
     missing name before the read. So is a ``__pycache__`` link.
@@ -10317,34 +10316,48 @@ def config_source_trust_paths(
     # The directory raises rather than being handed to refuse: see _with_link_targets.
     own, own_above = _with_link_targets(paths[:1])
     members, members_above = _with_link_targets(paths[1:], refuse=refuse)
-    return list(dict.fromkeys(own + members + own_above + members_above))
+    above_directory = _folders_above_directory(directory)
+    above = [p for p in own_above + members_above if p not in above_directory]
+    return list(dict.fromkeys(own + members + above))
+
+
+def _folders_above_directory(directory: Path) -> frozenset[Path]:
+    """The folders above ``directory`` as given, and, where it is not itself a link, above the
+    real folder it names: they are not on the trust list, link or no link (docs/SERVICE.md, vault
+    BACKLOG #3106). A config directory that is a link has the folders above its real folder
+    listed, as the folders above any other link's target are."""
+    given = directory.absolute()
+    folders = set(given.parents)
+    if not _is_link(given):
+        try:
+            folders.update(given.resolve().parents)
+        except (OSError, ValueError, RuntimeError) as exc:
+            # Nothing more is left off the list, the stricter answer, so the load goes on.
+            _logger.warning(
+                "config directory %s could not be resolved (%s); only the folders above it as "
+                "given are left off its trust list",
+                scrub_log_argument(str(directory)),
+                type(exc).__name__,
+            )
+    return frozenset(folders)
 
 
 def _is_link(path: Path) -> bool:
-    """Whether ``path`` is a symbolic link or, on Windows, a junction or any other name-surrogate
-    reparse point, whether or not it leads anywhere.
+    """Whether ``path`` is a symbolic link or, on Windows, any name-surrogate reparse point, a
+    junction among them, whether or not it leads anywhere (``atomic_edit._names_a_link``).
 
-    A name surrogate names another object, as a link does, so it is followed and walked like one:
-    :func:`_link_chain` refuses one that is neither a symbolic link nor a junction, and a resolve
-    that reaches nothing is refused as a dangling link is (vault BACKLOG #2596 step 4). Read as a
-    plain file, such a member was judged by its own access list alone."""
-    return path.is_symlink() or path.is_junction() or _is_name_surrogate(path)
+    A name surrogate that is neither a symbolic link nor a junction names another object too, so
+    it is walked as a link is, and :func:`_link_chain` refuses it (vault BACKLOG #2596 step 4).
+    A path whose ``lstat`` fails is not a link, as ``Path.is_symlink`` answered when this used it:
+    the policy's own read of that path then judges it."""
+    # Lazy: atomic_edit imports the config layer's leaf modules, and only this test is needed.
+    from messagefoundry.config.atomic_edit import _names_a_link
 
-
-def _reparse_tag(path: Path) -> int:
-    """The reparse tag of the object at ``path`` itself, not following it: 0 off Windows, for a
-    plain object, and where ``lstat`` fails (the read that follows reports that)."""
     try:
-        return int(getattr(os.lstat(path), "st_reparse_tag", 0))
+        info = os.lstat(path)
     except (OSError, ValueError):  # ValueError: a name holding a NUL
-        return 0
-
-
-def _is_name_surrogate(path: Path) -> bool:
-    """Whether ``path`` is a Windows reparse point whose tag carries the name-surrogate bit."""
-    from messagefoundry.auth.anchor_path import _NAME_SURROGATE_BIT
-
-    return bool(_reparse_tag(path) & _NAME_SURROGATE_BIT)
+        return False
+    return _names_a_link(info)
 
 
 def _with_link_targets(
@@ -10375,20 +10388,13 @@ def _with_link_targets(
     reaches nothing, or that reaches another object than an open of the link, is refused the same way.
 
     **The folders above** each path listed for such a link are the second list, which the caller
-    puts after every other path: each folder above the target, above the folder holding it, and
-    above each folder and link the walk names, up to the root of its volume (vault BACKLOG #2596
-    step 4). Whoever can rename one of them can put another folder, holding other code or another
-    link, in its place after the check. Each is judged by the config-source policy, as the config
-    directory itself is. That policy has no rule of its own for a folder above, and this is the
-    stricter choice: the trust-anchor walk's rule for one (``anchor_path.WIN_DIR_MASK``, and its
-    POSIX sticky-folder allowance) passes some folders this refuses. So at least a folder above
-    that lets a broad group add a file or a folder refuses the load, as the config directory does,
-    and on POSIX so does a sticky folder others can write, such as ``/tmp``. A stock Windows volume
-    root lets Authenticated Users add a folder, so there a trust-list link refuses the load unless
-    the dev/test escape is honoured, which downgrades these refusals as it does the policy's
-    others. ``-LockConfigDir`` refuses a config directory that is a link or sits under one, and
-    docs/SERVICE.md says to remove a link inside it. With no link on the list, the folders above
-    the config directory are still not listed (docs/SERVICE.md says why).
+    puts after every other path, less the folders above the config directory: each folder above
+    the target, above the folder holding it, and above each folder and link the walk names
+    (vault BACKLOG #2596 step 4). Whoever can rename one can put another folder, holding other
+    code or another link, in its place after the check. Each is judged by the config-source policy
+    as the config directory is, which has no rule of its own for a folder above; the trust-anchor
+    walk's rule for one (``anchor_path.WIN_DIR_MASK``, and its POSIX sticky allowance) passes some
+    folders this refuses, and the stricter rule was chosen. docs/SERVICE.md says what that refuses.
 
     A path is not repeated within either list."""
     out: list[Path] = []
@@ -11490,10 +11496,9 @@ def _enforce_windows_paths(
     """Hand ``refuse`` a reason for each path in ``paths`` that does not read clean and pass the
     policy. Each message starts with ``lead``.
 
-    For a config load ``paths`` is :func:`config_source_trust_paths`: the directory, every ``*.py``
-    with ``_*.py`` helpers included, and the cache, connections and code-set files, the same set the
-    POSIX arm reads. With ``first_is_required``, a not-found read of the first path refuses outright: that is the
-    config directory itself. That refusal, and one of a read of it that could not reach its share,
+    For a config load ``paths`` is :func:`config_source_trust_paths`, the same list the POSIX arm
+    reads; that function says what it holds. With ``first_is_required``, a not-found read of the
+    first path refuses outright: that is the config directory itself. That refusal, and one of a read of it that could not reach its share,
     is a :class:`_ConfigDirUnreached`, which the load may answer from a listing of the directory.
     Any other path that is gone by the time it is read is skipped, as below.
 
@@ -11952,11 +11957,9 @@ def _assert_safe_config_source(directory: Path) -> None:
     uid; when the engine runs as root, only a root owner is trusted** -- the owner rule
     :func:`messagefoundry.auth.anchor_path.posix_path_verdict` applies to a trust anchor. A
     root-owned, read-only config is therefore accepted under a service-account engine. This check
-    reads the paths :func:`config_source_trust_paths` lists (following links): the directory, its
-    ``*.py``, its ``__pycache__``, ``connections.toml`` and code-set tables, and for a link what it
-    resolves to. It does not read the directories above it, except where that function lists a
-    link's target or the folder holding it there; docs/SERVICE.md states what the layout then still
-    depends on. On Windows the equivalent NTFS-DACL check now runs in-process
+    reads the paths :func:`config_source_trust_paths` lists (following links), which says what it
+    holds and leaves out; docs/SERVICE.md states what the layout then still depends on. On
+    Windows the equivalent NTFS-DACL check now runs in-process
     (:func:`_assert_safe_config_source_windows`, SEC-003): the owner and DACL of each of those
     paths is parsed via ctypes and a source is refused when its DACL grants a broad/low-privilege
     principal a write-class right, **or when its owner is neither the engine's own account nor an

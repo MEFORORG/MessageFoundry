@@ -20,6 +20,7 @@ import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -272,7 +273,8 @@ def test_a_member_link_the_walk_cannot_follow_refuses_the_load(
 
 def test_a_linked_config_directory_lists_the_real_directory(tmp_path: Path) -> None:
     """The real directory, and the folder holding the link to it, whose writer could re-point the
-    link (vault BACKLOG #2596 step 4: the full link walk), and every folder above both."""
+    link (vault BACKLOG #2596 step 4: the full link walk), and the folders above the real
+    directory that are not above the link."""
     real = tmp_path / "elsewhere" / "real"
     real.mkdir(parents=True)
     (real / "cfg.py").write_text("", encoding="utf-8")
@@ -287,11 +289,14 @@ def test_a_linked_config_directory_lists_the_real_directory(tmp_path: Path) -> N
     assert listed[0] == link
     assert real.resolve() in listed
     assert home.resolve() in listed
-    # Each folder above the real directory, whose writer could rename it, is listed too, last
-    # (vault BACKLOG #2596 step 4). On origin/main the folder holding it was left off.
+    # The folder above the real directory, whose writer could rename it, is listed too, last
+    # (vault BACKLOG #2596 step 4). On origin/main it was left off.
     assert real.resolve().parent != home.resolve()
-    assert all(folder in listed for folder in real.resolve().parents)
+    assert real.resolve().parent in listed
     assert listed.index(real.resolve().parent) > listed.index(real.resolve())
+    # The folders above the config directory as given are not, link or no link (#3106), apart
+    # from the one holding its link, which the walk names.
+    assert not any(folder in listed for folder in home.absolute().parents)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="NTFS junctions")
@@ -490,9 +495,8 @@ def test_a_linked_module_lists_every_folder_above_its_target_last(tmp_path: Path
     cfg, top, target = _link_module_under(tmp_path)
     listed = config_source_trust_paths(cfg)
     assert top in listed
-    assert all(folder in listed for folder in target.parents)
-    # The folders above the folder holding the link: the config directory's own, here.
-    assert all(folder in listed for folder in cfg.resolve().parents)
+    # The folders above the config directory are left off, as with no link (#3106).
+    assert not any(folder in listed for folder in cfg.resolve().parents)
     # Listed after every path the link itself names, so a refusal of those is reported first.
     assert listed.index(top) > listed.index(target.parent)
     assert len(listed) == len(set(listed))
@@ -503,6 +507,19 @@ def test_a_directory_with_no_link_lists_no_folder_above_it(tmp_path: Path) -> No
     _write_tree(tmp_path)
     listed = config_source_trust_paths(tmp_path)
     assert not any(folder in listed for folder in tmp_path.parents)
+
+
+def test_a_link_leaves_the_folders_above_the_config_directory_to_the_layout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_windows_readers: FakeReaders
+) -> None:
+    """Control: a folder above the config directory is not vetted because a link sits in it. Its
+    writer could rename the config directory itself, link or no link (docs/SERVICE.md, #3106)."""
+    monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+    cfg, _top, _target = _link_module_under(tmp_path)
+    above = tmp_path.resolve()
+    seen = fake_windows_readers(lambda path: path == above)
+    assert "o" in load_config(cfg).outbound
+    assert above not in seen
 
 
 def test_windows_refuses_a_module_whose_target_sits_under_a_writable_folder(
@@ -602,6 +619,20 @@ def test_posix_refuses_a_module_whose_target_sits_under_a_group_writable_folder(
     assert str(top) in str(excinfo.value)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits")
+def test_posix_refuses_a_module_whose_target_sits_under_a_sticky_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The config directory's own rule, which allows no sticky folder, judges a folder above: the
+    stricter of the two rules there are (see _with_link_targets)."""
+    monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+    cfg, top, _target = _link_module_under(tmp_path)
+    top.chmod(0o1777)
+    with pytest.raises(WiringError, match="group/world-writable path") as excinfo:
+        load_config(cfg)
+    assert str(top) in str(excinfo.value)
+
+
 # --- a name-surrogate reparse point that is neither a symbolic link nor a junction ---------------
 
 
@@ -634,15 +665,20 @@ def test_a_member_that_is_another_name_surrogate_refuses_the_load(
 
         st_reparse_tag = _LX_SYMLINK_TAG
 
+        @property
+        def st_file_attributes(self) -> int:
+            return int(getattr(self._st, "st_file_attributes", 0)) | 0x400  # REPARSE_POINT
+
         def __init__(self, st: os.stat_result) -> None:
             self._st = st
 
         def __getattr__(self, name: str) -> object:
             return getattr(self._st, name)
 
-    def lstat(path: str | os.PathLike[str], *args: object, **kwargs: object) -> object:
-        st = real_lstat(path)
-        return _Tagged(st) if os.fspath(path) == os.fspath(member) else st
+    def lstat(path: Any, *args: Any, **kwargs: Any) -> object:
+        st = real_lstat(path, *args, **kwargs)
+        named = isinstance(path, (str, os.PathLike)) and os.fspath(path) == os.fspath(member)
+        return _Tagged(st) if named and not args and "dir_fd" not in kwargs else st
 
     monkeypatch.setattr(os, "lstat", lstat)
     with (
