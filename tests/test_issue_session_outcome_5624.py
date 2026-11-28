@@ -26,7 +26,7 @@ import pytest
 from messagefoundry.auth import service as service_module
 from messagefoundry.auth.identity import SessionMechanism
 from messagefoundry.auth.ldap import AdPrincipal
-from messagefoundry.auth.service import ACCOUNT_DELETED, FEDERATED_SIGN_IN_REQUIRED, AuthService
+from messagefoundry.auth.service import AuthService
 from messagefoundry.auth.tokens import hash_token
 from messagefoundry.config.settings import AuthSettings, EgressSettings
 from messagefoundry.pipeline import Engine
@@ -205,12 +205,13 @@ def _race_the_insert(monkeypatch: pytest.MonkeyPatch, store: Any, landing: str) 
 
 async def _refusal_reasons(store: Any) -> list[str]:
     rows = await store.list_audit(action="auth.login_failed")
-    return [json.loads(r["detail"])["reason"] for r in rows]
+    return [json.loads(r["detail"] or "{}").get("reason") for r in rows]
 
 
+# The stored reasons as literals, not the code's constants: they are persisted audit values.
 @pytest.mark.parametrize(
     ("landing", "reason"),
-    [("delete", ACCOUNT_DELETED), ("bind", FEDERATED_SIGN_IN_REQUIRED)],
+    [("delete", "account_deleted"), ("bind", "federated_sign_in_required")],
 )
 async def test_a_kerberos_sign_in_refused_at_the_insert_names_its_cause(
     engine: Engine, monkeypatch: pytest.MonkeyPatch, landing: str, reason: str
