@@ -13454,7 +13454,8 @@ def _rotate_key(args: argparse.Namespace) -> int:
                 # BACKLOG #4940: stop before the one-way audit roll, as a listing error the pass let
                 # escape did before the pass caught it. The owner ruling of 2026-10-30 rolls on a
                 # skip, and this is not one: the pass reached no upload at all. Nothing below runs,
-                # so the chain stays on the prior key, nothing is stamped and the record stays open.
+                # so the chain stays on the prior key, nothing is stamped and a record this run
+                # opened stays open.
                 raise _UploadsRootLost
             # Vault BACKLOG #5635: read the seals again, so one written during the uploads pass
             # also stops the run before the roll.
@@ -13560,7 +13561,8 @@ def _rotate_key(args: argparse.Namespace) -> int:
         return 2
     except _UploadsRootLost:
         # BACKLOG #4940. Exit 1, not 2: the store pass has already re-encrypted under the active key
-        # and the rotation record is open, so this run changed things. See ResealResult.root_missing.
+        # and any rotation record it opened stays open, so this run changed things. See
+        # ResealResult.root_missing.
         print(
             f"error: rotation aborted -- the uploads directory {uploads_shown} "
             "([store].uploads_dir) could be listed when this run started and could not be by its "
