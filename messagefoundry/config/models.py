@@ -14,6 +14,7 @@ Adding a new transport still touches this file, for at least its :class:`Connect
 
 from __future__ import annotations
 
+import errno
 from collections.abc import Mapping
 from datetime import datetime, time
 from enum import Enum
@@ -691,11 +692,21 @@ class ActiveWindow(NumbersRefuseBool):
         # Names the rule, never the value (connections_file._policy, BACKLOG #5778), and is raised
         # after the handler, so ZoneInfo's own text, which repeats the name, is not chained.
         known = True
+        unreadable: str | None = None
         try:
             ZoneInfo(tz)
-        except (ZoneInfoNotFoundError, ValueError, OSError):
-            # OSError: at least an over-long name, which ZoneInfo hands to the filesystem.
+        except (ZoneInfoNotFoundError, ValueError):
             known = False
+        except OSError as exc:
+            # ENAMETOOLONG or EINVAL: an over-long or malformed name, handed to the filesystem.
+            # Any other errno is the database failing to read, not a bad name. strerror only: the
+            # filename repeats the name.
+            if exc.errno in (errno.ENAMETOOLONG, errno.EINVAL):
+                known = False
+            else:
+                unreadable = exc.strerror or type(exc).__name__
+        if unreadable is not None:
+            raise ValueError(f"active-window timezone database could not be read: {unreadable}")
         if not known:
             raise ValueError("active-window timezone is not a known IANA zone name, such as UTC")
         return tz

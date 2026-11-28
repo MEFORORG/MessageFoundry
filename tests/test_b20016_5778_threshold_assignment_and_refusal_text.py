@@ -14,6 +14,7 @@ Synthetic config only."""
 
 from __future__ import annotations
 
+import errno
 import math
 import textwrap
 from collections.abc import Callable
@@ -23,6 +24,7 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel, ValidationError, field_validator
 
+from messagefoundry.config import models
 from messagefoundry.config.connections_file import _policy, load_connections_data
 from messagefoundry.config.models import (
     ActiveWindow,
@@ -282,3 +284,22 @@ def test_a_non_pydantic_error_is_a_wiring_error_naming_only_its_type(
     assert "SYNTH" not in text
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
+
+
+def test_an_unreadable_timezone_database_is_not_called_an_unknown_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An OSError other than an over-long or malformed name (EMFILE here) is the database failing
+    to read: the refusal says so, with the error's strerror, and does not call a valid zone
+    unknown or repeat the filename."""
+
+    def unreadable(name: str) -> object:
+        raise OSError(errno.EMFILE, "Too many open files", f"/usr/share/zoneinfo/{name}")
+
+    monkeypatch.setattr(models, "ZoneInfo", unreadable)
+    with pytest.raises(ValidationError) as caught:
+        ActiveWindow(days=[0], start="08:00", end="17:00", timezone="America/Chicago")  # type: ignore[arg-type]
+    text = str(caught.value.errors(include_input=False))
+    assert "timezone database could not be read: Too many open files" in text
+    assert "not a known IANA zone" not in text
+    assert "zoneinfo/" not in text
