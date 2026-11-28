@@ -1421,3 +1421,39 @@ def test_cli_refuses_an_unknown_reset_the_file_lost_before_the_lock(
     assert rc != 0
     assert "require_mfx" in err and "did you mean 'require_mfa'" in err
     assert toml.read_bytes() == before
+
+
+def test_set_security_does_not_ask_check_resets_without_a_reset_to_judge(tmp_path: Path) -> None:
+    """A value edit, or a reset of a key the file holds, has nothing to judge, so a callback that
+    refuses every call it gets does not block it."""
+    from messagefoundry.config import security_edit
+
+    def refuse(keys: list[str]) -> None:
+        raise security_edit.SecurityEditError(f"refused: {keys}")
+
+    toml = tmp_path / "mf.toml"
+    toml.write_text("[security]\nrequire_mfa = false\n", encoding="utf-8")
+    result = security_edit.set_security(
+        toml, {"require_mfa": True}, validate=lambda _c: None, check_resets=refuse
+    )
+    assert result["op"] == "set"
+    result = security_edit.set_security(
+        toml, {"require_mfa": None}, validate=lambda _c: None, check_resets=refuse
+    )
+    assert result["op"] == "set" and result["keys"] == ["require_mfa"]
+
+
+def test_set_security_lets_a_fault_in_check_resets_propagate(tmp_path: Path) -> None:
+    """Only a SecurityEditError is a refusal. Any other error is a fault in the callback, and
+    wrapping it would report a defect as a refusal of the edit."""
+    from messagefoundry.config import security_edit
+
+    def broken(keys: list[str]) -> None:
+        raise KeyError("a fault in the callback")
+
+    toml = tmp_path / "mf.toml"
+    with pytest.raises(KeyError):
+        security_edit.set_security(
+            toml, {"require_mfx": None}, validate=lambda _c: None, check_resets=broken
+        )
+    assert list(tmp_path.iterdir()) == []

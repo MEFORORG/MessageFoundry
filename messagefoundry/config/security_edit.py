@@ -82,8 +82,8 @@ def set_security(
     drive, is refused, so a mistyped path does not read as a successful reset.
 
     ``check_resets`` is called with the ``None``-reset keys the file does not carry, in the order
-    asked, and refuses by raising :class:`SecurityEditError`; anything else it raises is wrapped in
-    one (BACKLOG #5327). Such a reset changes nothing, so a misspelled key would otherwise report
+    asked, only when there is at least one, and refuses by raising :class:`SecurityEditError`;
+    anything else it raises propagates unwrapped (BACKLOG #5327). Such a reset changes nothing, so a misspelled key would otherwise report
     success and leave the loosening the operator meant to reset in place. It is called twice,
     before anything is written: first on the file as read before the edit lock, so a refusal takes
     no lock and leaves no lock file; then, for an edit that goes on, on the file read under the
@@ -192,14 +192,11 @@ def _nothing_at(path: Path) -> bool:
 
 
 def _check(check_resets: CheckResets, keys: list[str]) -> None:
-    """Run ``check_resets`` on ``keys``, wrapping anything but a :class:`SecurityEditError` it
-    raises in one, as :func:`_write_validated` does for ``validate``."""
-    try:
+    """Run ``check_resets`` on ``keys``, only when there are any to judge. Only its
+    :class:`SecurityEditError` is a refusal; anything else it raises is a fault in the callback
+    and propagates unwrapped, so it is not reported as a refusal of the edit."""
+    if keys:
         check_resets(keys)
-    except SecurityEditError:
-        raise
-    except Exception as exc:
-        raise SecurityEditError(str(exc)) from exc
 
 
 def _absent_result(path: Path, unchanged: list[str]) -> dict[str, Any]:
