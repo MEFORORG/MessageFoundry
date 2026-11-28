@@ -24,6 +24,7 @@ from messagefoundry.config.wiring import DatabaseRef, ReferenceSpec, Registry, W
 from messagefoundry.pipeline.reference_sync import (
     ReferenceColumnMismatch,
     ReferenceKeyRefused,
+    ReferenceRowCeilingExceeded,
     ReferenceStatementTimedOut,
     ReferenceStatementTimeoutRefused,
     ReferenceSyncRunner,
@@ -426,6 +427,43 @@ async def test_a_statement_inside_the_bound_still_builds_the_set(
         {**_BASE, "statement_timeout": 1, "value_column": "value"}, _EGRESS, name="codes"
     )
     assert rows == {"A": "1", "B": "2"}
+
+
+def _hang_close(pool: _Pool) -> None:
+    async def hang() -> None:
+        await asyncio.Event().wait()
+
+    pool.conn.cur.close = hang  # type: ignore[method-assign]
+
+
+async def test_a_close_that_hangs_after_a_refusal_keeps_the_refusal_and_the_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ceiling refusal leaves unread rows for the close to discard; the deadline still bounds
+    that close, and the sync fails as the refusal, not as a timeout."""
+    pool = _patch_pool(monkeypatch, [("A", "1"), ("B", "2"), ("C", "3")])
+    _hang_close(pool)
+    with pytest.raises(ReferenceRowCeilingExceeded):
+        await asyncio.wait_for(
+            _load_database_source(
+                {**_BASE, "statement_timeout": 1, "max_rows": 1}, _EGRESS, name="codes"
+            ),
+            10,
+        )
+
+
+async def test_a_close_that_hangs_after_a_full_fetch_keeps_the_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool = _patch_pool(monkeypatch, [("A", "1")])
+    _hang_close(pool)
+    rows = await asyncio.wait_for(
+        _load_database_source(
+            {**_BASE, "statement_timeout": 1, "value_column": "value"}, _EGRESS, name="codes"
+        ),
+        10,
+    )
+    assert rows == {"A": "1"}
 
 
 # --- HYC00/HY092 from cursor() (BACKLOG #5891, added items 1 and 2) ---------------------------------

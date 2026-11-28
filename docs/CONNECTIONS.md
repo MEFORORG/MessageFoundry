@@ -2728,7 +2728,8 @@ A `DatabaseRef(...)` reference sync reads a partner database too, so it gets the
   its build leg when the config has a `messagefoundry.toml`, and at each sync.
 - **The statement timeout.** `DatabaseRef(statement_timeout=…)`, whole seconds, bounds each
   statement call of the sync, the execute and each fetch, as the ODBC query timeout, and also the
-  statement as a whole, from the cursor to the last fetch, on the wall clock. It is read by the
+  statement as a whole, from the cursor to its close, on the wall clock, one second past the
+  value so a call the driver cuts itself stays the ordinary path. It is read by the
   DATABASE connector's rule: unset is 30 s, `0` is no limit, and at least a
   negative, fractional or boolean value, or one above `2**31 - 1`, the largest value pyodbc takes on every platform, is refused
   when declared, an `env()` value by the build check and at each sync. A call that runs past it
@@ -2738,8 +2739,12 @@ A `DatabaseRef(...)` reference sync reads a partner database too, so it gets the
   the `[store].command_timeout` default, not read from it, and a large set's statement can need
   more. The driver does not cut a call in at least these cases: at `0`, on a pool the engine could
   not track, or on a driver connection that carries no timeout; the last two are logged at
-  WARNING. In the last two the wall-clock bound still ends that set's sync at the timeout: the
-  pass moves on, and the abandoned call keeps its connection until it returns. At `0` nothing
+  WARNING. On a driver connection with no timeout, the wall-clock bound still ends that set's
+  sync: the pass moves on, and the abandoned call keeps its connection until it returns. Each
+  later pass can abandon another such call, so a source that never returns can leave one held
+  connection, with its server session, per pass. On a pool the engine could not track, the pool
+  close can still wait for the abandoned call. A statement that fails, or fetches its rows, and
+  then overruns the bound in its cursor close keeps that outcome. At `0` nothing
   bounds the statement, so an uncancelled one holds the sequential sync pass, and every other
   set's sync behind it, until it returns. A cursor the driver refuses with `HYC00` or `HY092`
   fails as `ReferenceStatementTimeoutRefused` only where the connection holds a non-zero query
