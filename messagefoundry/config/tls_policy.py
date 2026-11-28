@@ -395,13 +395,13 @@ def harden_crl_check(
     The last refusals are :func:`_check_crl_signatures`'s, once OpenSSL is known to hold exactly
     the CRLs judged, so they hide none of the refusals above. In order: a CRL proven badly signed
     (vault BACKLOG #2905, owner ruling 2026-10-05; :class:`~messagefoundry.pki.CrlSignature` says
-    what counts as proof); with ``chain`` only, a CRL whose signature verifies where each judged
-    CA whose key verifies it carries a key usage without ``cRLSign`` (vault BACKLOG #5896,
-    :attr:`~messagefoundry.pki.CrlSignature.without_crl_sign`); and with ``chain`` only, a loaded
-    CA with no CRL of its own in the file (vault BACKLOG #5627, #5511,
-    :func:`messagefoundry.pki.own_crl_reason`). The running-hop reload applies the first and the
-    third in that order, and **does not apply the cRLSign rule**. Where the signature judgment
-    itself raises, a start still refuses on the own-CRL rule, and the reload retries.
+    what counts as proof); with ``chain`` only, a CRL from a CA without ``cRLSign``, as
+    :attr:`~messagefoundry.pki.CrlSignature.without_crl_sign` says (vault BACKLOG #5896); and with
+    ``chain`` only, a loaded CA with no CRL of its own in the file (vault BACKLOG #5627, #5511,
+    :func:`messagefoundry.pki.own_crl_reason`). The running-hop reload applies all three in that
+    order, the second through :func:`~messagefoundry.pki.no_crl_sign_finding`. Where the
+    signature judgment itself raises, a start still refuses on the own-CRL rule, and the reload
+    retries.
 
     **What the signature check found short of a refusal is logged last**, once this context holds
     the file and checks revocation with it, and each line says so: a judgment that failed part way
@@ -652,7 +652,7 @@ _CRL_JUDGMENT_FAILED = (
 
 #: What :func:`harden_crl_check` logs at WARNING, at the same point, of a leaf hop's CRL from a CA
 #: whose key usage lacks cRLSign (vault BACKLOG #5896). A whole-chain hop refuses that CRL instead.
-#: Arguments: the label, the CRL block, :data:`~messagefoundry.pki.NO_CRL_SIGN`, the remedy.
+#: Arguments: the label, the CRL block, :func:`~messagefoundry.pki.no_crl_sign`, the remedy.
 _CRL_SIGN_MISSING_ON_LEAF = (
     "%s: this TLS context loaded the file and checks revocation with it, but %s %s. This hop "
     "judges only the peer's own certificate by a CRL, so only peers that CA issued directly "
@@ -720,8 +720,8 @@ def _check_crl_signatures(
 
     **It refuses in this order, and the first that applies wins.** First, a CRL proven badly
     signed, :class:`~messagefoundry.pki.CrlSignature` state ``bad``; that class says what counts
-    as proof. Second, with ``chain`` only, a ``verified`` CRL whose
-    :attr:`~messagefoundry.pki.CrlSignature.without_crl_sign` is set: OpenSSL refuses to take a
+    as proof. Second, with ``chain`` only, a ``verified`` or ``uncheckable`` CRL
+    whose :attr:`~messagefoundry.pki.CrlSignature.without_crl_sign` is set: OpenSSL refuses to take a
     CRL from a CA whose key usage lacks ``cRLSign``, and a whole-chain check judges each listed CA
     by its own CRL, so every handshake through that CA would fail. Third, ``refusal``, the caller's
     own reason, where given (vault BACKLOG #5511). Where the judgment failed part way, each refusal
@@ -754,7 +754,7 @@ def _check_crl_signatures(
     There is no setting that turns this off and none that widens it, as for the expired-CRL
     refusal in :func:`judge_crl_bytes`."""
     from messagefoundry.config.loaded_crls import crl_fingerprint
-    from messagefoundry.pki import NO_CRL_SIGN, PROVEN_BAD_SIGNATURE, judge_crl_signatures
+    from messagefoundry.pki import PROVEN_BAD_SIGNATURE, judge_crl_signatures, no_crl_sign
 
     judged: list[CrlSignature] = []
     failure: Exception | None = None
@@ -774,7 +774,7 @@ def _check_crl_signatures(
             "remove this CRL if a good one from that issuer is already in the file"
         )
     elif chain and (unable := next((s for s in judged if s.without_crl_sign), None)) is not None:
-        refused = f"{unable.where} {NO_CRL_SIGN}. {_CRL_SIGN_REMEDY_CHAIN}"
+        refused = f"{unable.where} {no_crl_sign(unable)}. {_CRL_SIGN_REMEDY_CHAIN}"
     elif refusal is not None:
         refused = refusal
     try:
@@ -810,7 +810,7 @@ def _log_crl_signature_findings(
     logged: once per version of the file, since the Postgres store builds a context per connection
     and an AD bind one per bind."""
     from messagefoundry.config.loaded_crls import first_unconfirmed_signature
-    from messagefoundry.pki import NO_CRL_SIGN, UNCONFIRMED_SIGNATURE, UNLISTED_SIGNATURE
+    from messagefoundry.pki import UNCONFIRMED_SIGNATURE, UNLISTED_SIGNATURE, no_crl_sign
 
     def first(finding: tuple[str, ...]) -> bool:
         return first_unconfirmed_signature(crl_file, findings.fingerprint, finding)
@@ -827,7 +827,7 @@ def _log_crl_signature_findings(
     unable = next((s for s in judged if s.without_crl_sign), None)
     if unable is not None and first(("no-crl-sign", unable.where)):
         logger.warning(
-            _CRL_SIGN_MISSING_ON_LEAF, label, unable.where, NO_CRL_SIGN, _CRL_SIGN_REMEDY
+            _CRL_SIGN_MISSING_ON_LEAF, label, unable.where, no_crl_sign(unable), _CRL_SIGN_REMEDY
         )
     unconfirmed = [signature for signature in judged if signature.state != "verified"]
     if not unconfirmed or not first(tuple(signature.state for signature in judged)):

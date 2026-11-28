@@ -2545,7 +2545,9 @@ such a file was measured to pass its handshakes. Remove the bad copy.
 
 On a hop that checks the whole client chain, the build also refuses a CRL whose signature
 verifies, when each listed CA the engine judges it by, as above, whose key verifies it carries a
-key usage extension without `cRLSign` (vault BACKLOG #5896, RFC 5280 section 6.3.3).
+key usage extension without `cRLSign` (vault BACKLOG #5896, RFC 5280 section 6.3.3). It also
+refuses a CRL whose signature the engine cannot check, when each listed CA it judges the CRL by and
+could not check it with lacks `cRLSign`: OpenSSL checks that key usage before the signature.
 OpenSSL refuses to take a CRL from such a CA, so every handshake judged by that CRL would fail
 with `key usage does not include CRL signing`. A CA with no key usage extension is not refused.
 A hop that checks only the peer's own certificate does not refuse that CRL. There, a root that
@@ -2554,13 +2556,14 @@ build succeeds, it logs a WARNING that names the first such CRL in the file. Ano
 fixes nothing, since OpenSSL judges a peer by a CRL from its own issuer. Reissue that CA with
 `cRLSign` and give the setting a CRL it signs. Otherwise, on a whole-chain hop, remove the CA from
 the hop's CA setting where no peer's chain runs through it, and on a leaf hop remove the CRL where
-no peer the hop meets was issued by that CA. The running-hop reload and the expiry scan do not make
-this check.
+no peer the hop meets was issued by that CA. The running-hop reload makes this check on a hop that
+checks the whole chain, as a start does, and holds the file back as one to fix. A running hop reads
+its CA setting only at a restart, so restart once the CA is fixed. The expiry scan does not make it.
 
 A CRL whose signature the engine can neither confirm nor prove bad is not refused for its
 signature. Where the build succeeds, the engine logs one WARNING for the file, which names the
 first three such CRLs and counts the rest. On a hop that checks the whole chain, the own-CRL
-rule refuses some of these cases, and the build then logs no WARNING (the paragraph after this
+rule and the cRLSign rule above refuse some of these cases, and the build then logs no WARNING (the paragraph after this
 list says which). At least these three cases read that way:
 
 - The engine matches the CRL to no CA the hop lists. It compares the issuer name exactly but for
@@ -2600,7 +2603,8 @@ list says which). At least these three cases read that way:
   copy back gains nothing there. The engine checks with the
   `cryptography` library's OpenSSL and the handshake runs on Python's, so it cannot tell which
   kind of host it is on. A forged SHA-1 signature that names a listed CA's key is still proved
-  bad, and refuses the file.
+  bad, and refuses the file. A SHA-1 CRL from a CA without `cRLSign` on a whole-chain hop is not this
+  case: the cRLSign rule above refuses it at a start and at a reload, as a file to fix.
 
 **`[api].tls_client_crl_file` refuses more at start (vault BACKLOG #5627).** That hop checks the
 whole client chain, so each CA loaded from `[api].tls_client_ca_file` needs a CRL of its own in
