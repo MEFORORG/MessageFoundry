@@ -1504,6 +1504,68 @@ def test_a_harmless_read_through_self_or_cls_still_validates(tmp_path: Path, pre
     reg.validate()
 
 
+def _countdown(holder: Any, n: int, msg: Any) -> bool:
+    return holder.step(n - 1, msg) if n else msg is not None
+
+
+def _ping(holder: Any, msg: Any) -> bool:
+    return bool(holder.pong(msg))
+
+
+def _pong(holder: Any, msg: Any) -> bool:
+    return bool(holder.ping(msg))
+
+
+class _RecursivePartialMethods:
+    """A partialmethod that reads itself off ``self``, and two that read each other."""
+
+    step = functools.partialmethod(_countdown)
+    ping = functools.partialmethod(_ping)
+    pong = functools.partialmethod(_pong)
+
+
+_RECURSIVE = _RecursivePartialMethods()
+
+
+def _calls_recursive_partialmethods(msg: Any) -> bool:
+    return _RECURSIVE.step(3, msg) and _RECURSIVE.ping(msg)
+
+
+def _reads_state_through_a_recursive_partialmethod(holder: Any, n: int, msg: Any) -> bool:
+    if n:
+        return holder.again(n - 1, msg)
+    return state_get("ns", "k", default=None) is not None
+
+
+class _RecursiveStateReader:
+    again = functools.partialmethod(_reads_state_through_a_recursive_partialmethod)
+
+
+_RECURSIVE_STATE = _RecursiveStateReader()
+
+
+def _calls_a_recursive_state_reader(msg: Any) -> bool:
+    return _RECURSIVE_STATE.again(2, msg)
+
+
+def test_a_self_or_sibling_referencing_partialmethod_validates(tmp_path: Path) -> None:
+    """The walk visits each partialmethod once, so one that reads itself or a sibling off
+    ``self`` validates as origin/main did, rather than refusing on a RecursionError."""
+    reg = _reg(tmp_path)
+    reg.handler_accepts["h"] = _calls_recursive_partialmethods
+    reg.validate()
+
+
+def test_a_recursive_partialmethod_that_reads_state_still_fails_validate(tmp_path: Path) -> None:
+    """The control for the test above: the same recursive shape that names ``state_get`` is
+    still refused, for what it reads and not for the walk failing."""
+    reg = _reg(tmp_path)
+    reg.handler_accepts["h"] = _calls_a_recursive_state_reader
+    with pytest.raises(WiringError, match="run-scoped state") as exc:
+        reg.validate()
+    assert "state_get" in str(exc.value)
+
+
 def test_an_unset_slot_still_validates(tmp_path: Path) -> None:
     """A slot that was never set has no value to follow, and reading it must not crash validate."""
     unset = _Slotted.__new__(_Slotted)

@@ -6413,7 +6413,12 @@ def _accepts_run_scoped_reads(pred: object) -> set[str]:
             return [bind_to(value, holder)]
         if issubclass(type(value), functools.partialmethod):
             pm = cast("functools.partialmethod[object]", value)
-            return [pm.func, *pm.args, *pm.keywords.values(), *self_reads(pm.func, holder)]
+            # A lazy bound edge rather than an eager self_reads, so the walk's seen-by-id set
+            # ends a partialmethod that reads itself or a sibling off ``self``.
+            func = pm.func
+            if issubclass(type(func), (FunctionType, functools.partial)):
+                func = bind_to(func, holder)
+            return [func, *pm.args, *pm.keywords.values()]
         return [value]
 
     def self_reads(func: object, owner: object) -> list[object]:
