@@ -410,15 +410,19 @@ async def test_an_unwritable_header_skip_is_logged_once_per_strip_call(
 async def test_an_unparsed_body_skip_is_logged_once_per_strip_call(
     store: MessageStore, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A row that looks like HL7 but does not parse, and one whose MSH follows six leading line
-    breaks, are left as stored and their documents outlive the window; the pass logs that at
-    WARNING, once, naming the count and such a row's message id and no byte of a body (BACKLOG
-    #5916 added item 1). Red on the code before it: both were skipped with no record at all. A
-    readable row stripped in the same pass adds nothing to the record."""
+    """Rows taken for HL7 that do not parse are left as stored and their documents outlive the
+    window; the pass logs that at WARNING, once, naming the count and such a row's message id and
+    no byte of a body (BACKLOG #5916 added item 1). Red on the code before it: the skip had no
+    record at all, and a row whose MSH follows six leading line breaks was not stripped. That row
+    is now stripped like a readable one, and adds nothing to the record."""
     unparsable = "xxx" + HL7_ED_BODY
+    also_unparsable = "yyy" + HL7_ED_BODY
     spaced = "\r\n" * 3 + HL7_ED_BODY
     first = await _delivered(store, channel_id="IB", raw=unparsable, now=0.0, control="C-UNP1")
-    second = await _delivered(store, channel_id="IB", raw=spaced, now=0.0, control="C-UNP2")
+    second = await _delivered(
+        store, channel_id="IB", raw=also_unparsable, now=0.0, control="C-UNP2"
+    )
+    lead = await _delivered(store, channel_id="IB", raw=spaced, now=0.0, control="C-LEAD")
     readable = await _delivered(store, channel_id="IB", raw=HL7_ED_BODY, now=0.0, control="C-READ")
 
     now = 5 * DAY
@@ -429,16 +433,17 @@ async def test_an_unparsed_body_skip_is_logged_once_per_strip_call(
             connection_cutoffs={"IB": now - 1 * DAY},
         )
 
-    assert (result.messages_stripped, result.documents_stripped) == (1, 1)
+    assert (result.messages_stripped, result.documents_stripped) == (2, 2)
     assert (await _get(store, first))["raw"] == unparsable
-    assert (await _get(store, second))["raw"] == spaced
+    assert (await _get(store, second))["raw"] == also_unparsable
+    assert (await _get(store, lead))["raw"] != spaced
     records = [r for r in caplog.records if r.name == "messagefoundry.store.document_strip"]
     assert len(records) == 1
     assert records[0].levelno == logging.WARNING and records[0].exc_info is None
     text = records[0].getMessage()
-    assert "skipped 2 stored bodies that look like HL7" in text
+    assert "skipped 2 stored bodies taken for HL7 that did not parse" in text
     assert f"message {first}" in text or f"message {second}" in text
-    assert str(readable) not in text
+    assert str(readable) not in text and str(lead) not in text
     for piece in ("SEND", "RECV", "MSG0001", "ORU", "^~", DOC.decode()[:20], "C-UNP"):
         assert piece not in text, piece
 

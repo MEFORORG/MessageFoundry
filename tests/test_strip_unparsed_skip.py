@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""``strip_documents`` reports, through ``on_unparsed``, a body holding ``OBX`` that it leaves
-unexamined, so the retention pass can log the skip (BACKLOG #5916 added item 1). The bodies here
-are synthetic, never real content."""
+"""``strip_documents`` reports, through ``on_unparsed``, a body holding ``OBX`` that it takes for
+HL7 but cannot parse, and strips a body whose ``MSH`` follows a long run of leading white space,
+so the retention pass no longer skips either silently (BACKLOG #5916 added item 1). The bodies
+here are synthetic, never real content."""
 
 from __future__ import annotations
 
@@ -39,16 +40,27 @@ def _strip(raw: str) -> tuple[tuple[str, int, int], int, int]:
     "raw",
     [
         pytest.param("xxx" + BODY, id="msh-in-first-eight-but-no-parse"),
-        pytest.param("\r\n" * 3 + BODY, id="six-leading-line-breaks"),
-        pytest.param(" " * 5000 + BODY, id="long-leading-space"),
+        pytest.param("MSH\rOBX|", id="msh-led-no-parse"),
     ],
 )
-def test_an_unexamined_hl7_body_is_reported(raw: str) -> None:
+def test_an_hl7_body_that_does_not_parse_is_reported(raw: str) -> None:
     """Red on the code before BACKLOG #5916 added item 1: ``strip_documents`` had no such
-    callback, and both skips returned the body with no report."""
+    callback, and the skip returned the body with no report."""
     result, unparsed, unwritable = _strip(raw)
     assert result == (raw, 0, 0)
     assert (unparsed, unwritable) == (1, 0)
+
+
+@pytest.mark.parametrize(
+    "lead", [pytest.param("\r\n" * 3, id="six-line-breaks"), pytest.param(" " * 5000, id="long")]
+)
+def test_a_body_led_by_long_white_space_is_stripped(lead: str) -> None:
+    """Red on the code before BACKLOG #5916 added item 1: a body whose MSH follows more than five
+    leading white-space characters, which the parser reads, was returned unstripped and
+    unreported. It is now stripped as the same body with no lead is."""
+    (new_raw, docs, _), unparsed, unwritable = _strip(lead + BODY)
+    assert (docs, unparsed, unwritable) == (1, 0, 0)
+    assert binary.is_document_tombstone(Message.parse(new_raw).field("OBX-5.5") or "")
 
 
 @pytest.mark.parametrize(
@@ -58,6 +70,10 @@ def test_an_unexamined_hl7_body_is_reported(raw: str) -> None:
         pytest.param("  " + BODY, id="leading-space-the-eight-characters-reach"),
         pytest.param(
             "MSH|^~\\&|A|B|C|D|20240101||ORU^R01|1|P|2.5\rOBX|1|TX|||text\r", id="no-document"
+        ),
+        pytest.param(
+            "\r\n" * 3 + "MSH|^~\\&|A|B|C|D|20240101||ORU^R01|1|P|2.5\rOBX|1|NM|GLU||98\r",
+            id="long-lead-no-document",
         ),
         pytest.param('{"note": "OBX and MSH are only words here"}', id="not-hl7"),
         pytest.param("\r\n" * 3 + '{"OBX": 1}', id="leading-space-then-not-hl7"),

@@ -176,11 +176,11 @@ def log_unwritable_skips(message_ids: Sequence[object]) -> None:
 
 def log_unparsed_skips(message_ids: Sequence[object]) -> None:
     """Log, once per ``strip_embedded_documents`` call and at WARNING, the rows holding ``OBX`` it
-    left as stored without examining them (``strip_documents``' ``on_unparsed``, BACKLOG #5916):
-    the cases that callback's paragraph names. A document such a row holds stays past its strip
+    took for HL7 and left as stored because they did not parse (``strip_documents``'
+    ``on_unparsed``, BACKLOG #5916, whose paragraph says which bodies it does not reach). A document such a row holds stays past its strip
     window, so the skip must not be silent. It is logged as :func:`log_unwritable_skips` is, for the same reasons: the count and the
     first message id, never a byte of a body. Nothing is logged when none was skipped."""
-    _log_skips(message_ids, "bodies that look like HL7 but could not be read as segments")
+    _log_skips(message_ids, "bodies taken for HL7 that did not parse")
 
 
 def _log_skips(message_ids: Sequence[object], bodies: str) -> None:
@@ -450,7 +450,7 @@ def _log_early_end(
 class StripBatch:
     """What :func:`transform_strip_batch` made of one batch: the guarded write-backs it needs, the
     refused cells, the ids of rows whose HL7 header cannot be written, the ids of rows left
-    unexamined because they could not be read as segments (``unparsed``), and whether at least
+    as stored because they were taken for HL7 and did not parse (``unparsed``), and whether at least
     :data:`OUTAGE_MIN_ROWS` rows reached the key service and none got a verdict (``outage``)."""
 
     updates: list[StripUpdate]
@@ -485,7 +485,7 @@ def transform_strip_batch(
     :class:`CipherError` from ``encrypt`` is store-wide and is raised. A row whose HL7 header
     cannot be written and that holds an OBX whose ``OBX-2`` is ``ED`` is returned for
     :func:`log_unwritable_skips`; one with no such OBX holds no document to report. A row holding
-    ``OBX`` that the strip left unexamined is returned for :func:`log_unparsed_skips`. A body holding no embedded document needs no write.
+    ``OBX`` taken for HL7 that did not parse is returned for :func:`log_unparsed_skips`. A body holding no embedded document needs no write.
 
     ``refused_into``, when given, is the list the refused cells are appended to as they are found,
     and is returned as ``refused``, so a caller still holds them when a later row raises."""

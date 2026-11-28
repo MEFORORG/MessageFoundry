@@ -655,11 +655,12 @@ def _binary_carriage(data: bytes) -> None:
             parse_doc_ref(text)
     # strip_documents' contract is that a body it does not strip comes back unchanged, so no
     # raise is allowed (the retention pass would only skip the row and log its error type). The
-    # pass passes on_unwritable, which opens a branch of its own (BACKLOG #5972), so the body is
-    # stripped both with it and with the default every other caller gets.
+    # pass passes on_unwritable and on_unparsed, each of which opens a branch of its own (BACKLOG
+    # #5972, #5916), so the body is stripped both with them and with the default every other
+    # caller gets.
     strip_documents(CARRIAGE_MARKER + text, pruned_at=0.0)
     strip_documents(text, pruned_at=0.0)
-    strip_documents(text, pruned_at=0.0, on_unwritable=_ignore)
+    strip_documents(text, pruned_at=0.0, on_unwritable=_ignore, on_unparsed=_ignore)
     _strip_and_scan_hl7(text)
 
 
@@ -708,7 +709,8 @@ def _strip_and_scan_hl7(text: str) -> None:
 
 
 def _ignore() -> None:
-    """An ``on_unwritable`` that records nothing: the target needs the branch run, not the call."""
+    """An ``on_unwritable`` or ``on_unparsed`` that records nothing: the target needs the branch
+    run, not the call."""
 
 
 def _require_colliding(colliding: bool, refuser: str) -> None:

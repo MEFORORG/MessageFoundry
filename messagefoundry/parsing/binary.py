@@ -955,7 +955,8 @@ def strip_documents(
 
     Anything else is returned unchanged with ``(raw, 0, 0)``, so the caller can skip a no-op
     write and the pass is idempotent. At least: plain HL7 with no ED; a body whose first eight
-    characters do not hold ``MSH``, such as an FHS- or BHS-led batch, whatever segments follow;
+    characters do not hold ``MSH`` and which the parser does not read as opening with ``MSH``
+    past leading white space, such as an FHS- or BHS-led batch, whatever segments follow;
     JSON/XML/text; an already-stripped tombstone.
 
     ``min_bytes`` skips a document whose decoded size is below the threshold (small embeds aren't worth
@@ -971,25 +972,23 @@ def strip_documents(
     component reads as written, so it is called too for an ED value the strip would not strip
     under a readable header, such as one under ``min_bytes``, not Base64, or empty.
 
-    ``on_unparsed`` is called, with nothing, once for a body holding ``OBX`` that is returned
-    unchanged without being examined, so a document it may hold outlives its strip window
-    (BACKLOG #5916): one whose first eight characters hold ``MSH`` but which does not parse, and
-    one that the parser reads as opening with ``MSH`` past leading white space longer than those
-    eight characters allow for. It judges no ED claim, since neither body is read as segments."""
+    ``on_unparsed`` is called, with nothing, once for a body holding ``OBX`` that is taken for
+    HL7, by the tests above, and returned unchanged because it does not parse, so a document it
+    may hold outlives its strip window (BACKLOG #5916). It judges no ED claim, since such a body
+    is not read as segments, and a non-HL7 body that passes the eight-character test is reported
+    too. It is not called for a body the HL7 path is never tried on, at least the FHS- and
+    BHS-led batches and other bodies listed above, which are returned unchanged unreported."""
     pruned_at = time.time() if pruned_at is None else pruned_at
     if is_document_tombstone(raw):
         return raw, 0, 0  # already stripped — idempotent
     if is_marked(raw):
         return _strip_whole_body_mfb64(raw, pruned_at, min_bytes, content_type)
-    if "OBX" not in raw:
-        return raw, 0, 0
-    if "MSH" in raw[:8]:
+    if "OBX" in raw and ("MSH" in raw[:8] or starts_with_msh(raw)):
         # Only attempt the HL7/OBX path on something that looks like an HL7 message (starts with
-        # MSH). A non-HL7 body that merely contains the substring "OBX" is left untouched by the
-        # parse guard below (a parse failure / no OBX-5 ED → returned unchanged).
+        # MSH, past any leading white space the parser drops). A non-HL7 body that passes the
+        # eight-character test is left untouched by the parse guard below (a parse failure / no
+        # OBX-5 ED → returned unchanged, a parse failure reported through on_unparsed).
         return _strip_obx_ed(raw, pruned_at, min_bytes, on_unwritable, on_unparsed)
-    if on_unparsed is not None and starts_with_msh(raw):
-        on_unparsed()  # an HL7 body the eight-character test above does not reach
     return raw, 0, 0
 
 
