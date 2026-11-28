@@ -30,7 +30,22 @@ _PINNED: Counter[tuple[str, str, str]] = Counter(
     {
         # The first load's start: Engine._first_load runs build_check_off_loop on this graph
         # first, whose build_check logs the line (engine PR 2815 moved it out of reload_detail).
-        ("messagefoundry/pipeline/engine.py", "Engine._first_load", "False"): 1,
+        # Two calls: a single node starts the runner itself, and a cluster node hands the keyword
+        # to _supervise_graph, which forwards it through _reconcile_graph and _start_graph to the
+        # runner's start, on the leader only (BACKLOG #5743). The three forwarders default to True,
+        # so a promotion's start, with no build_check before it, logs the line.
+        ("messagefoundry/pipeline/engine.py", "Engine._first_load", "False"): 2,
+        (
+            "messagefoundry/pipeline/engine.py",
+            "Engine._supervise_graph",
+            "warn_query_credentials",
+        ): 1,
+        (
+            "messagefoundry/pipeline/engine.py",
+            "Engine._reconcile_graph",
+            "warn_query_credentials",
+        ): 1,
+        ("messagefoundry/pipeline/engine.py", "Engine._start_graph", "warn_query_credentials"): 1,
         (
             "messagefoundry/pipeline/wiring_runner.py",
             "RegistryRunner._build_fhir_lookup_executor.build",
