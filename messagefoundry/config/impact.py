@@ -860,7 +860,8 @@ def _referrer_sites(
         scans = _scan_referrer(sources, funcs, old, ref.referrer_kind, table_kind)
         # Only a shared name the scan resolves through matters: one whose return a role reads,
         # or one with role parameters. Two unrelated formatters of one name do not.
-        used = {name for scan in scans for name in scan.calls | scan.iter_calls} | {
+        called = {name for scan in scans for name in scan.calls | scan.iter_calls}
+        used = called | {
             func.__name__
             for (_depth, func, *_rest), scan in zip(funcs, scans, strict=True)
             if scan.slots or scan.passes or scan.iter_slots or scan.iter_passes or scan.taints
@@ -872,8 +873,7 @@ def _referrer_sites(
         # (``str(TARGET)``), a local lambda or nested def, a module-level lambda -- carries a value
         # the scan never sees, so the referrer is unresolved rather than reported clean (BACKLOG
         # #5980).
-        followed = {func.__name__ for _depth, func, _file, _span in funcs}
-        unfollowed_call = any((scan.calls | scan.iter_calls) - followed for scan in scans)
+        unfollowed_call = not called <= {func.__name__ for _depth, func, *_rest in funcs}
         complete = complete and not unfollowed_call
         if held is not None and unfollowed_call:
             held.append(True)

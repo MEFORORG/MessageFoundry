@@ -947,7 +947,7 @@ def test_a_name_read_through_a_call_the_scan_does_not_follow_reports_the_referre
         {"mod.py": _HEAD + module + "\n" + _WIRE + '@handler("h_p")\ndef h_p(msg):\n' + body},
     )
     plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
-    assert _H_P in plan.unresolved
+    assert plan.unresolved == (_H_P,)
 
 
 def test_a_router_returning_a_name_through_a_builtin_reports_the_router(tmp_path: Path) -> None:
