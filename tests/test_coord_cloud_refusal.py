@@ -489,6 +489,9 @@ NOT_GUARDED = {
     # settings.json and which a cloud session never loads.
     "hooks/announce-session.ps1": "user-scope hook",
     "hooks/collision_gate.ps1": "user-scope hook",
+    # Run only by runbook-done-prompt.ps1, a user-scope Stop hook that also exits under
+    # CLAUDE_CODE_REMOTE; it writes only a clone-local record of what this session was told.
+    "hooks/runbook_done_prompt.py": "user-scope hook helper; clone-local state",
     "hooks/mail-drain.ps1": "user-scope hook",
     "hooks/mail-watch.ps1": "user-scope hook, retired from the wiring",
     "hooks/wiki-write-prompt.ps1": "user-scope hook",
