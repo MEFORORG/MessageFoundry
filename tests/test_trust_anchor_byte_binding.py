@@ -590,6 +590,22 @@ def _trusted(pem: bytes) -> bytes:
             _Refused(["evil-ca", "good-ca"], "trusted-certificate"),
             id="line start, TRUSTED block",
         ),
+        # vault BACKLOG #5518, the lone-CR limb on a short line, one row per harm.
+        pytest.param(
+            lambda a, b: a + b"x\r" + _trusted(b),
+            _Refused(["good-ca"], "trusted-certificate"),
+            id="short, lone CR, TRUSTED block",
+        ),
+        pytest.param(
+            lambda a, b: a + _trusted(b).replace(b"\n", b"\r"),
+            _Refused(["good-ca"], "trusted-certificate"),
+            id="TRUSTED block, every line ended by a lone CR",
+        ),
+        pytest.param(
+            lambda a, b: a + b.replace(b"\n", b"\r"),
+            ["good-ca"],
+            id="block, every line ended by a lone CR",
+        ),
         pytest.param(lambda a, b: a + _LONG + b, ["evil-ca", "good-ca"], id="long, ASCII"),
         pytest.param(
             lambda a, b: a + _LONG + b + _E_ACUTE + b"\n",
