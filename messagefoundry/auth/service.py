@@ -16864,6 +16864,11 @@ class AuthService:
         def reauth_detail(*, interrupted: bool = False, clear_id: str | None = None) -> str:
             return _json(
                 {
+                    # The re-proof's verdict, not the elevation's. A correct password on a session
+                    # lost at its stamp or rotation keeps ok true, so its row does not read as a session already gone,
+                    # which judges no password (BACKLOG #5900). ok is false on at least a wrong
+                    # password, a session already gone, a demoted directory account, and a
+                    # proof whose re-read of the account found no row.
                     "ok": ok,
                     "provider": identity.auth_provider.value,
                     "purpose": purpose,
@@ -16873,7 +16878,8 @@ class AuthService:
                     "session_lost": elevation.session_lost or interrupted,
                     # A good password whose purpose grant was refused (a pending session on an
                     # account with a factor). Without it the row reads as a granted re-proof.
-                    # Null when the session was lost before the check ran, or it never ran.
+                    # On a good password, null when the check never ran, at least because the
+                    # session was gone before it (BACKLOG #5900). A failed proof writes false.
                     "grant_refused": grant_refused if grant_checked or not ok else None,
                     # This failure spent the session's re-proof budget, so it is revoked
                     # (BACKLOG #1138). A session already gone reads session_lost alone.
@@ -16915,7 +16921,7 @@ class AuthService:
                 async with self._stamp_to_rotation(
                     ceremony="reauth", actor=identity.username, client=client
                 ) as window:
-                    async with self._sealed_stamp(hash_token(token)):
+                    async with self._sealed_stamp(hash_token(token)) as stamp:
                         await self._store.mark_session_reauthed(hash_token(token), client=client)
                     self._restart_new_ip_dedupe(hash_token(token))
                     # `_factor_binding_is_blocked` resolves the session BY THE OLD TOKEN and fails
@@ -16923,10 +16929,27 @@ class AuthService:
                     # retires that token -- asking after would refuse every such grant on a session
                     # that is perfectly fine. It covers every action in _PENDING_REFUSED_ACTIONS,
                     # session_terminate too (#1951).
-                    grant_refused = purpose is not None and await self._factor_binding_is_blocked(
-                        token, purpose
-                    )
-                    grant_checked = True
+                    # The check reads the session only for an action in that set, and fails
+                    # closed on one it cannot load, so its true there would name a factor refusal
+                    # that never ran (BACKLOG #5900). So a session already gone, at least revoked
+                    # under the ceremony or ended by its stamp's failed seal, is not checked:
+                    # refused, so nothing is minted, and the row's grant_refused reads null. A
+                    # revoke landing between this read and the check's own is not seen.
+                    if (
+                        purpose is None
+                        or purpose not in self._PENDING_REFUSED_ACTIONS
+                        or (
+                            not stamp.refused
+                            and await self._load_session(hash_token(token)) is not None
+                        )
+                    ):
+                        grant_refused = (
+                            purpose is not None
+                            and await self._factor_binding_is_blocked(token, purpose)
+                        )
+                        grant_checked = True
+                    else:
+                        grant_refused = True
                     # (2) Rotate. Past this line `token` no longer authenticates.
                     elevation = await self._elevated(
                         token, ceremony="reauth", actor=identity.username, client=client
