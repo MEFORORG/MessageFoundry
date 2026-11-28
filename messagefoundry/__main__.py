@@ -13642,10 +13642,8 @@ def _rotate_key(args: argparse.Namespace) -> int:
             f"error: rotation refused -- the authority_set_seal table holds {len(exc.names)} "
             f"directory-map row(s) under a name no re-seal pass reaches (name {shown}), with a "
             "seal that is malformed or under a key other than the active one. rotate-key cannot "
-            "re-seal such a row, so retiring that key would leave it under none. Nothing was "
-            "rotated: the check ran in the store open, before the rotation record opened. Remove "
-            "each such row from the authority_set_seal table with every engine stopped. Then "
-            "re-run rotate-key.",
+            "re-seal such a row. Remove each such row from the authority_set_seal table with "
+            "every engine stopped. Then re-run rotate-key.",
             file=sys.stderr,
         )
         return 1
