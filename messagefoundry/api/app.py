@@ -43,6 +43,7 @@ import os
 import re
 import shutil
 import time
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -1587,6 +1588,10 @@ _UPLOAD_CREATE_OPERATION: Final = "upload.create audit"
 #: this keeps one alive until it ends.
 _left_running: set[asyncio.Future[object]] = set()
 
+#: Steps :func:`_await_step` cut at their bound, so a reader can tell that cut from a cancel of the
+#: step's task from elsewhere. Weak, so a step that ended is not kept alive by it.
+_cut_at_bound: weakref.WeakSet[asyncio.Future[object]] = weakref.WeakSet()
+
 
 @dataclass(frozen=True)
 class _TeardownStep:
@@ -1645,6 +1650,7 @@ async def _await_step(work: asyncio.Future[object], bound: float | None, label: 
                 return False
             _log.error("shutdown: %s did not finish within %.2fs; cutting it", label, bound)
             cut = True
+            _cut_at_bound.add(work)
             work.cancel()
             give_up = loop.time() + _CUT_GRACE_SECONDS
             continue
@@ -2052,7 +2058,7 @@ async def _unwind_failed_start(
 class _UnwindNotifierClose:
     """What the startup unwind's notifier step saw, read after the teardown (BACKLOG #5907)."""
 
-    #: The step's task, once it runs: a cancel the teardown's cut sent it stays counted on it.
+    #: The step's task, once it runs, read against the steps the teardown cut at their bound.
     step: asyncio.Task[Any] | None = None
     bound: float = 0.0
     wait: float = 0.0
@@ -2067,15 +2073,15 @@ def _log_unwind_undelivered(notifier: NotifierAlertSink, close: _UnwindNotifierC
     A drain cancel that reached a running send is logged at a zero count too, since a send cut
     beside one that took the alert leaves no count. Only a drain cancel adds to ``sends_cut``, so
     its rise is read whether or not the step saw its cut: a step the teardown cut and left running
-    past its grace has not seen it yet. The teardown's cut is read from the step's task, whose
-    count of cancel requests the cut leaves raised; the drain's own wait takes its cancel back when
-    it ends the close, and a cancel of the drain from elsewhere never reaches the step's task.
+    past its grace has not seen it yet. The teardown's cut is read from where
+    :func:`_await_step` records it, so a cancel of the step's task or of the drain from elsewhere
+    is not called a cut.
     Counts only: an alert's content can carry a partner's text (docs/PHI.md)."""
     before = close.sends_cut_before
     sends_cut = 0 if before is None else notifier.sends_cut - before
     if not (sends_cut or notifier.undelivered):
         return
-    teardown_cut = close.step is not None and close.step.cancelling() > 0
+    teardown_cut = close.step is not None and close.step in _cut_at_bound
     reason = ""
     if teardown_cut:
         reason = (

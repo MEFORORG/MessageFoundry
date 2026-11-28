@@ -1013,6 +1013,43 @@ async def test_a_drain_cancelled_elsewhere_is_not_reported_as_a_cut(
     assert errors[0].endswith("1 alert(s) not confirmed delivered"), errors[0]
 
 
+async def test_a_cancel_of_the_notifier_step_from_elsewhere_is_not_reported_as_the_teardown_cut(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """BACKLOG #5907: the unwind read the teardown's cut from the step task's count of cancel
+    requests, so a cancel of the step task from elsewhere, with no bound fired, was reported as
+    the teardown cutting the close at its bound."""
+    _pin_the_drain_wait(monkeypatch)
+    transport = _BlackholedTransport()
+    sink = NotifierAlertSink([transport])
+    sink.connection_stopped("IB_TEST_ADT", detail="probe")
+    store: Any = _ClosingStore()
+
+    async def _cancel_the_step() -> None:
+        await transport.entered.wait()
+        steps = [
+            t
+            for t in asyncio.all_tasks()
+            if getattr(t.get_coro(), "__qualname__", "") == appmod._invoke.__qualname__
+        ]
+        assert len(steps) == 1, steps
+        steps[0].cancel()
+
+    canceller = asyncio.create_task(_cancel_the_step())
+    caplog.set_level(logging.ERROR)
+    try:
+        await asyncio.wait_for(appmod._unwind_failed_start(store, sink), 30.0)
+    finally:
+        if not transport.entered.is_set():
+            canceller.cancel()
+        await asyncio.gather(canceller, return_exceptions=True)
+    assert canceller.exception() is None  # the control: the step task was found and cancelled
+    # The control: the outside cancel is what ended the step, not the teardown's bound.
+    assert "the alert notifier's close ended cancelled" in caplog.text
+    assert "did not finish within" not in caplog.text
+    assert "the teardown cut the alert notifier's close" not in caplog.text, caplog.text
+
+
 class _HeldOpen:
     """A store open that the test controls: it raises, or it waits until cancelled."""
 
