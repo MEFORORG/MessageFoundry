@@ -13569,7 +13569,8 @@ def _rotate_key(args: argparse.Namespace) -> int:
             "an empty one. The causes include at least a volume that went offline or was "
             "unmounted, a directory that was moved and a right to list it that was taken away. "
             "The run stopped before its audit chain step, so the audit chain did not roll, the "
-            "key's rotation date was not stamped, and the rotation stays open. Fix the cause and "
+            "key's rotation date was not stamped, and a rotation record this run opened stays open. "
+            "Fix the cause and "
             "re-run rotate-key BEFORE retiring any prior key "
             "(MEFOR_STORE_ENCRYPTION_KEYS_RETIRED).",
             file=sys.stderr,

@@ -794,9 +794,9 @@ for defense-in-depth without swapping the `aiosqlite` connector.
    before it writes anything (BACKLOG #4940),** with exit 2, because a volume that is not mounted
    reads the same as one with no uploads, and its uploads may still be under the prior key. One that
    its uploads pass cannot list, after that check passed, aborts the run with exit 1 before the
-   audit chain step: that is not a skip, so the chain does not roll, nothing is stamped and the
-   rotation record stays open. The directory is created on the first upload, so a site that has
-   never stored one creates it, empty, and re-runs. **Create it readable only by the account the
+   audit chain step: that is not a skip, so the chain does not roll and nothing is stamped. The
+   directory is created on the first upload, so a site that has never stored one creates it,
+   empty, and re-runs. **Create it readable only by the account the
    engine runs as:** the engine creates the directory with mode 0700 where the OS honours that, and
    never tightens one that is already there. **It refuses only a path it cannot list: it cannot
    tell a directory it can list from the one that holds the uploads.** When `uploads_dir` names a listable directory other than that
