@@ -763,14 +763,18 @@ class _RenameUndo:
         """After ``cut``, an interrupt or an unexpected error once the table moved: read the
         references, and move the table back only when none is left rewritten, so table and
         references agree. A file left rewritten is one that no longer holds the bytes the plan
-        read, or cannot be read, by :func:`~messagefoundry.config.impact.rewritten_files`, the
+        read, or cannot be read, by :func:`~messagefoundry.config.impact.file_states`, the
         rule the failed-write path uses too. ``maybe_left`` is what a failed write reported
         unrestored, if it got that far: when the read itself is cut off, an empty one still moves
         the table back, and otherwise it is what the log names."""
         from messagefoundry.config import impact
 
+        # One read classifies each reference, so the decision and the log describe the same state,
+        # and a second cut can land in no further read (BACKLOG #5776).
+        states: dict[str, str] = {}
         try:
-            rewritten_left = impact.rewritten_files(self._prepared)
+            states = impact.file_states(self._prepared)
+            rewritten_left = [f for f, state in states.items() if state != "old"]
         except BaseException as reread:
             if maybe_left == []:
                 # The failed write reported no file left rewritten: it restored what it wrote, or
@@ -804,13 +808,8 @@ class _RenameUndo:
         if rewritten_left:
             # A file another editor changed since the plan counts as left too, though nothing in
             # the rename wrote it: the log names the files the rename wrote apart from those, which
-            # may name either table (BACKLOG #5776). A cut during that second read still logs,
-            # with every file left unsplit.
-            try:
-                written = set(impact.renamed_files(self._prepared))
-            except BaseException:
-                self._log_left(cut, rewritten_left, set())
-                raise
+            # may name either table (BACKLOG #5776).
+            written = {f for f, state in states.items() if state == "new"}
             self._log_left(cut, rewritten_left, written)
             return
         try:
@@ -847,7 +846,7 @@ class _RenameUndo:
 
         _log.error(
             "code set rename %s, so the code set stays as %s; rewritten to name %r: %s; changed "
-            "otherwise, unreadable or not read again, and may name either table: %s; these still "
+            "otherwise or unreadable, and may name either table: %s; these still "
             "name %r: %s",
             _stopped(cut),
             _pair(self._dest, self._had_sidecar),

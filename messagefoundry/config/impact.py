@@ -589,17 +589,29 @@ def write_rename(prepared: PreparedRename) -> list[LiteralEdit]:
             # An interrupt (Ctrl-C, SystemExit) or an unexpected error inside a write or between
             # two files must not leave the rename half applied: the files written go back before it
             # propagates, and any that could not be is logged, since it carries no such report.
-            left = _restore(written)
-            if left:
-                _log.error(
-                    "rename of %s %r %s, and not every file written could be restored%s",
-                    plan.target_kind,
-                    plan.old,
-                    f"failed ({type(cut).__name__})"
-                    if isinstance(cut, Exception)
-                    else "interrupted",
-                    _unrestored_text(left, names=True),
-                )
+            how = f"failed ({type(cut).__name__})" if isinstance(cut, Exception) else "interrupted"
+            still_left: list[tuple[str, bool]] | None = None
+            try:
+                still_left = _restore(written)
+            finally:
+                # In a finally, so a second cut inside the restore still leaves the log line.
+                if still_left is None:
+                    _log.error(
+                        "rename of %s %r %s, and its restore was cut off too; these may still hold "
+                        "the new name: %s",
+                        plan.target_kind,
+                        plan.old,
+                        how,
+                        ", ".join(Path(f).name for f, _raw, _new in written),
+                    )
+                elif still_left:
+                    _log.error(
+                        "rename of %s %r %s, and not every file written could be restored%s",
+                        plan.target_kind,
+                        plan.old,
+                        how,
+                        _unrestored_text(still_left, names=True),
+                    )
             raise
     return list(prepared.applied)
 
@@ -624,14 +636,19 @@ def rewritten_files(prepared: PreparedRename) -> list[str]:
     from disk now. A caller that must undo its own step after :func:`write_rename` raised, at any
     point, reads here which references are left rewritten rather than trusting the write's own
     bookkeeping, which an interrupt can cut short. A file that cannot be read counts as rewritten."""
-    return [file for file, raw, _new in prepared.files if not _still_reads(file, raw)]
+    return [file for file, state in file_states(prepared).items() if state != "old"]
 
 
-def renamed_files(prepared: PreparedRename) -> list[str]:
-    """The files of ``prepared`` that hold exactly the bytes the rename writes, read from disk now.
-    A report uses it to tell a file the rename wrote from one another editor changed; which files
-    count as left rewritten is :func:`rewritten_files`'s rule alone."""
-    return [file for file, _raw, new in prepared.files if _still_reads(file, new)]
+def file_states(prepared: PreparedRename) -> dict[str, str]:
+    """Each file of ``prepared``, read from disk once now, as ``"old"`` (the bytes the plan read),
+    ``"new"`` (the bytes the rename writes) or ``"other"`` (anything else, or unreadable). Left
+    rewritten, by :func:`rewritten_files`'s rule, is any state but ``"old"``; a report tells
+    ``"new"`` from ``"other"``, such as another editor's change, from the same read."""
+    states: dict[str, str] = {}
+    for file, raw, new in prepared.files:
+        held = _read_or_none(file)
+        states[file] = "old" if held == raw else "new" if held == new else "other"
+    return states
 
 
 def _still_reads(file: str, raw: bytes) -> bool:

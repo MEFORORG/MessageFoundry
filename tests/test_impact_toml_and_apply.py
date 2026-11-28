@@ -998,6 +998,32 @@ def test_an_interrupt_whose_restore_fails_logs_the_files_left(
     assert str(tmp_path) not in caplog.text
 
 
+def test_a_second_interrupt_inside_the_restore_still_logs_the_files_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Ctrl-C at the second write, then a second Ctrl-C inside the first file's restore: the
+    ERROR line naming the files written is still logged before the interrupt propagates."""
+    _config_dir, prepared, _before = _prepared_split(tmp_path)
+    real_replace = atomic_edit.replace_validated
+    writes: list[str] = []
+
+    def interrupted_twice(path: Path, data: bytes, *args: Any, **kwargs: Any) -> None:
+        writes.append(path.name)
+        if len(writes) in (2, 3):
+            raise KeyboardInterrupt
+        real_replace(path, data, *args, **kwargs)
+
+    monkeypatch.setattr(atomic_edit, "replace_validated", interrupted_twice)
+    with caplog.at_level("ERROR", logger=impact.__name__), pytest.raises(KeyboardInterrupt):
+        impact.write_rename(prepared)
+    monkeypatch.undo()
+    assert len(writes) == 3, "control: the second interrupt came inside the restore"
+    first = Path(prepared.files[0][0]).name
+    assert "its restore was cut off too" in caplog.text
+    assert f"may still hold the new name: {first}" in caplog.text
+    assert str(tmp_path) not in caplog.text
+
+
 def test_a_rename_write_error_keeps_its_failed_file_through_pickling() -> None:
     import pickle
 

@@ -1156,6 +1156,7 @@ def test_rename_interrupted_while_rereading_an_unrestored_reference_logs_and_kee
         raise KeyboardInterrupt
 
     monkeypatch.setattr(impact, "rewritten_files", interrupt)
+    monkeypatch.setattr(impact, "file_states", interrupt)
     with (
         caplog.at_level("ERROR", logger="messagefoundry.config.codeset_edit"),
         pytest.raises(KeyboardInterrupt),
@@ -1286,6 +1287,7 @@ def test_rename_cut_twice_after_a_fully_restored_write_still_moves_back(
         raise KeyboardInterrupt
 
     monkeypatch.setattr(impact, "rewritten_files", reread)
+    monkeypatch.setattr(impact, "file_states", reread)
     with (
         caplog.at_level("ERROR", logger="messagefoundry.config.codeset_edit"),
         pytest.raises(KeyboardInterrupt),
@@ -2050,38 +2052,52 @@ def test_rename_interrupted_after_another_editor_changed_a_reference_does_not_sa
     assert sorted(os.listdir(cs_dir)) == ["meals.csv", "meals.policy.toml"]
     assert "left naming" not in caplog.text
     assert "rewritten to name 'meals': none;" in caplog.text
-    assert "not read again, and may name either table: mod_a.py;" in caplog.text
+    assert "changed otherwise or unreadable, and may name either table: mod_a.py;" in caplog.text
     assert "these still name 'diets': mod_b.py" in caplog.text
     assert str(tmp_path) not in caplog.text
 
 
-def test_rename_cut_again_while_splitting_the_left_references_still_logs_them(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("cut_from_read", [2, 3])
+def test_rename_cut_again_while_reading_the_references_keeps_the_first_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    cut_from_read: int,
 ) -> None:
-    """A second cut during the read that splits the left references from those changed otherwise
-    still logs every left file, unsplit, before it propagates."""
+    """A second cut while settle reads the references, from the ``cut_from_read``-th file read on,
+    neither replaces the error that cut the rename nor logs a "rewritten ... none" group the read
+    never made. Settle reads each reference once (two reads here), so a third read, where a
+    separate split read used to land, is never reached."""
     from messagefoundry.config import impact
 
     cs_dir = _with_referrers(tmp_path)
+    real_read = impact._read_or_none
+    reads: list[str] = []
 
     def fail(prepared: impact.PreparedRename) -> list[object]:
         (file,) = [f for f, _raw, _new in prepared.files if f.endswith("mod_a.py")]
         Path(file).write_bytes(next(new for f, _raw, new in prepared.files if f == file))
+        reads.clear()
+        reads.append("armed")
         raise RuntimeError("synthetic failure")
 
-    def interrupt(_prepared: object) -> list[str]:
-        raise KeyboardInterrupt
+    def read(file: str) -> bytes | None:
+        if reads:
+            reads.append(file)
+            if len(reads) - 1 >= cut_from_read:
+                raise KeyboardInterrupt
+        return real_read(file)
 
     monkeypatch.setattr(impact, "write_rename", fail)
-    monkeypatch.setattr(impact, "renamed_files", interrupt)
+    monkeypatch.setattr(impact, "_read_or_none", read)
     with (
         caplog.at_level("ERROR", logger="messagefoundry.config.codeset_edit"),
-        pytest.raises(KeyboardInterrupt),
+        pytest.raises(RuntimeError, match="synthetic failure"),
     ):
         codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
     assert sorted(os.listdir(cs_dir)) == ["meals.csv", "meals.policy.toml"]
-    assert "rewritten to name 'meals': none;" in caplog.text
-    assert "may name either table: mod_a.py;" in caplog.text
+    assert "rewritten to name 'meals': none" not in caplog.text
+    assert "mod_a.py" in caplog.text
 
 
 def test_rename_whose_failed_write_restored_everything_names_it_as_the_other_branches_do(
