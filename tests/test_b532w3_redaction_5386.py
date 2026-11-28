@@ -539,6 +539,9 @@ _MEMBER_TAIL_SHAPES: tuple[tuple[str, Callable[[int], str]], ...] = (
     ("glued heads", lambda n: ("a://b:;pwd=" * n)[:n]),
     ("a tail before a whitespace run", lambda n: "jdbc:x://db:1;pwd=P@a" + (" \x0b" * n)[:n] + "x"),
     ("tails before whitespace runs", lambda n: ("a://b:;pwd=P@a " * n)[:n] + "="),
+    ("a tail before a backslash run", lambda n: "jdbc:x://db:1;pwd=P@a" + "\\" * n + "x"),
+    ("a tail before an escape run", lambda n: "jdbc:x://db:1;pwd=P@a" + ("\\\\t" * n)[:n] + "x"),
+    ("a tail of carriage markers", lambda n: "jdbc:x://db:1;pwd=P@" + ("aMfb64:v1" * n)[:n] + ";"),
 )
 
 _MEMBER_SHAPES: tuple[tuple[str, Callable[[int], str]], ...] = (

@@ -16,7 +16,8 @@ member-tail pass; the carriage test fails on the hold's candidate, a tail that e
 backslash with no refusal of an escaped separator after it, and passes on both heads. The tee
 cases put the same text, and that line, in an audit tee field; they pass on both heads, so they
 guard that the tee line still parses on every modelled sink rather than reproduce the defect.
-The mixed-case carriage tests fail on ``d7765f8eed1`` and pass on ``origin/main``. The comment on
+The mixed-case carriage tests pass on ``origin/main``, and all but the raw "/" and "+" cases, which
+are controls, fail on ``d7765f8eed1``. The comment on
 ``secretscrub._DSN_MEMBER_TAIL`` says how the run reads a backslash and a carriage marker now.
 """
 
@@ -126,7 +127,8 @@ def test_a_carriage_marker_after_a_member_tail_keeps_its_body_hidden(line: str) 
 #: ``origin/main`` hides the whole body. At ``d7765f8eed1`` the member-tail run ended at the
 #: backslash and its mask, which kept only a lower case marker, wrote ``V1`` as ``x0``, so the
 #: carriage pass found no marker and the body after the escape printed on every handler (the
-#: Lander's hold on engine PR 3397 at that head). The doubled ``\\/`` in a JSON line, four
+#: Lander's hold on engine PR 3397 at that head). A raw "/" or "+" is a control: it printed no
+#: body there either. The doubled ``\\/`` in a JSON line, four
 #: backslashes, prints its body on ``origin/main`` too, so only its plain form is here.
 _MIXED_CASE_MARKERS = ("MFB64:V1:", "Mfb64:v1:", "mfb64:V1:", "mFb64:V1:")
 _BODY_AFTER_ESCAPE = "R0hJSktMTU5PUFFSU1RVVldYWVo"

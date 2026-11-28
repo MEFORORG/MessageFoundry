@@ -1804,7 +1804,8 @@ _DSN_USER_FIRST_SEGMENT = (
 _DSN_RUN_STOPS = r"\s/;?#&,()|^~{}<>\[\]%\x27\x22"
 #: The run, less the "@" it ends at: the pattern takes that "@" once, last, after the tail
 #: (:data:`_DSN_TAIL`).
-#: One character of the run, which :data:`_DSN_MEMBER_TAIL`'s tail takes too, less a backslash.
+#: One character of the run, which :data:`_DSN_MEMBER_TAIL`'s tail takes too, less a backslash and
+#: the start of a carriage marker.
 _DSN_RUN_CHAR = _DSN_RUN_STOP + r"[^" + _DSN_RUN_STOPS + r"]"
 _DSN_RUN = r"(?:" + _DSN_RUN_CHAR + r")*"
 #: The run after the two readings batch 20010 added, which stops at a qualified key too: those
@@ -2401,11 +2402,12 @@ def _mask_member(m: re.Match[str]) -> str:
 # the run would end at anything but a ";", whitespace, a backslash or the end, or where
 # whitespace or a C0 control and then a ":", "=" or "#" follow it, nothing matches, and the
 # narrow pass reads the line as before. Raw, that whitespace is any the pattern reads as ``\s``.
-# As a JSON escape behind one or more backslashes, only a C0 control's escape is refused
-# (``\b``, ``\f``, ``\n``, ``\r``, ``\t`` and ``\u0000`` to ``\u001f``), and of an escaped
-# separator only ``\u003A``, ``\u003D`` and ``\u0023``. Any other escape before the separator,
-# at least ``\u2028``, ``\u00a0`` and an escaped quote, does not stop the mask from taking the
-# label. The second limit is the Lander's
+# Behind one or more backslashes, it refuses a C0 control's JSON escape (``\b``, ``\f``, ``\n``,
+# ``\r``, ``\t`` and ``\u0000`` to ``\u001f``) and of an escaped separator only ``\u003A``,
+# ``\u003D`` and ``\u0023``; since it reads letters in either case and any run of backslashes,
+# it also refuses some text that escapes no C0 control, such as ``\N`` or an escaped backslash
+# and then ``t``. Any other escape before the separator, at least ``\u2028``, ``\u00a0`` and an
+# escaped quote, does not stop the mask from taking the label. The second limit is the Lander's
 # second hold on engine PR 3397: in ``P@accessToken\x0b=Kv9Sec`` the run ended at the vertical
 # tab, the mask took ``accessToken``, whose separator only spaces and tabs may precede there, as a
 # password word, and the pass after this one that reads the label before ``\s*`` and a separator

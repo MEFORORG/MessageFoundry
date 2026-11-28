@@ -831,14 +831,15 @@ _UNSCANNABLE_RE_PATTERNS = {
     # then a possessive key run. That is bounded per character, not "twice at most", so lengthening
     # the word list raises the constant and never the order. The lookahead stops at the first "/",
     # "@" or whitespace, so a scheme start reads to the next DSN's "/" at most. The password is
-    # possessive, and the tail is a possessive run of ``_DSN_RUN_CHAR``, each behind a fixed-width
-    # lookahead refusing a backslash or a carriage marker (``mfb64:v1:``), then a fixed-width
-    # lookahead and a negative lookahead holding one possessive run, each item a whitespace or C0
-    # control, or a possessive run of backslashes of any length and a fixed-width escape, and then
-    # a separator, which may itself follow such a run, tried once per match attempt, where the
-    # possessive tail ends. The backslash runs are unbounded, so this is a measurement rather than
-    # a bound: 4x the input took 3.4 to 4.5x the time, and 16k units 0.7 ms. The stopwatch is
-    # ``tests/test_b532w3_redaction_5386.py``.
+    # possessive, and the tail is a possessive run of ``_DSN_RUN_CHAR``, each behind a lookahead of
+    # at most nine characters refusing a backslash or a carriage marker (``mfb64:v1:``), then a
+    # fixed-width lookahead and a negative lookahead holding one possessive run, each item a
+    # whitespace or C0 control, or a possessive run of backslashes of any length and an escape of
+    # one or five characters, and then a separator, which may itself follow such a run, tried once
+    # per match attempt, where the possessive tail ends. The backslash runs are unbounded, so this
+    # rests on a measurement rather than a bound: 4x the input took 3.4 to 4.5x the time, and 16k
+    # units 0.7 ms. The stopwatch is ``tests/test_b532w3_redaction_5386.py``, whose member-tail
+    # shapes include a backslash run, an escape run and a run of carriage markers.
     # BACKLOG #5546 to #5548: the four label patterns that take a masked tail, ``_BEARER``,
     # ``_MEFOR_SECRET``, ``_CREDENTIAL_KV`` and ``_KEY_MATERIAL``, splice ``_BYTES_PROBE`` and a tails
     # fragment, and ``_BEARER`` also ``_MARKED_SCHEME_WORDS``; the query filter in ``logging_setup``
