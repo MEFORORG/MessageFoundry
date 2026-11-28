@@ -500,6 +500,19 @@ class AlertSink(Protocol):
         Emitted by the :class:`~messagefoundry.pipeline.cert_expiry.CertExpiryRunner`."""
         ...
 
+    def cert_monitor_stalled(self, name: str, *, seconds: float) -> None:
+        """A cert-expiry scan pass has run longer than ``seconds``, most likely on a certificate or
+        CRL read that is blocked, so the rows after it raise no ``cert_expiry`` or ``crl_expiry``
+        alert until it returns (vault BACKLOG #5885). ``name`` is
+        :data:`~messagefoundry.pipeline.cert_expiry.CERT_MONITOR_SUBJECT`, with the engine
+        process's ``@node:<id>`` or ``@shard:<id>`` suffix where the runner is given one; the
+        colon keeps it outside the connection-name grammar, so no rule's ``control_action`` fires
+        on it. Raised on the event loop by the
+        :class:`~messagefoundry.pipeline.cert_expiry.CertExpiryRunner` once the pass passes
+        ``seconds``, and again each ``seconds`` while it still runs. It carries no file path.
+        Nothing resolves it automatically; an operator resolves the instance."""
+        ...
+
     def crl_expiry(
         self,
         name: str,
@@ -1317,6 +1330,14 @@ class LoggingAlertSink:
                 days_remaining,
                 log_timestamp(not_after),
             )
+
+    def cert_monitor_stalled(self, name: str, *, seconds: float) -> None:
+        log.warning(
+            "ALERT cert_monitor_stalled: %r a cert expiry scan has run past %gs; the files after "
+            "the one it reads raise no expiry alert until it returns",
+            name,
+            seconds,
+        )
 
     def crl_expiry(
         self,

@@ -1603,6 +1603,12 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
             }
         )
 
+    def cert_monitor_stalled(self, name: str, *, seconds: float) -> None:
+        # Vault BACKLOG #5885: a cert-expiry scan pass ran past `seconds`. `cert_monitor:scan`,
+        # with any process suffix, stands in for "connection". The blocked file's path is not
+        # passed in.
+        self._emit({"type": "cert_monitor_stalled", "connection": name, "seconds": seconds})
+
     def crl_expiry(
         self,
         name: str,

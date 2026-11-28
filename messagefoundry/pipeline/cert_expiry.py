@@ -24,6 +24,8 @@ never pulls the API or console into the engine.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextvars
 import datetime
 import gc
 import logging
@@ -53,6 +55,7 @@ from messagefoundry.config.tls_policy import (
 )
 from messagefoundry.pipeline.alerts import AlertSink, LoggingAlertSink, crl_expiry_detail
 from messagefoundry.pipeline.crl_reload import NO_ISSUER, RELOAD_INTERVAL_SECONDS, RESTART, RETRY
+from messagefoundry.pipeline.intake_bound import process_alert_subject
 from messagefoundry.pki import (
     CertFacts,
     CrlFacts,
@@ -69,6 +72,7 @@ if TYPE_CHECKING:
     from messagefoundry.config.wiring import Registry
 
 __all__ = [
+    "CERT_MONITOR_SUBJECT",
     "MonitoredCert",
     "CertCheck",
     "CertExpiryRunner",
@@ -86,8 +90,15 @@ log = logging.getLogger(__name__)
 #: asserts the parity) so a cert observed at the mTLS handshake and the same cert read from a PEM file
 #: report the SAME days-remaining — otherwise the two 6.4.5 monitor arms could disagree by a day.
 _SECONDS_PER_DAY = 86_400
-#: How long a supervised pass may run before it is logged as stalled (vault BACKLOG #5885).
+#: How long a supervised pass may run before it is logged and alerted as stalled (vault BACKLOG
+#: #5885).
 _SLOW_PASS_SECONDS = 300.0
+#: How long :meth:`CertExpiryRunner.stop` waits for a cancelled pass's thread to end at its next
+#: row. A row blocked in a read can outlast it; stop then logs that and returns.
+_STOP_WAIT_SECONDS = 1.0
+#: The ``cert_monitor_stalled`` alert's subject. The colon keeps it outside the connection-name
+#: grammar, so no rule's control action fires on it.
+CERT_MONITOR_SUBJECT = "cert_monitor:scan"
 
 
 @dataclass(frozen=True)
@@ -322,8 +333,12 @@ class CertExpiryRunner:
         alert_sink: AlertSink | None = None,
         clock: Callable[[], float] = time.time,
         watch_unlisted_held_crls: bool = False,
+        node: str | None = None,
     ) -> None:
         self._cert_source = cert_source
+        # Every engine process runs its own monitor, so ``node`` (``Engine.instance_identity``)
+        # names this one in the stall alert's subject, as the intake monitor does.
+        self._stall_subject = process_alert_subject(CERT_MONITOR_SUBJECT, node)
         self._settings = settings
         # BACKLOG #299: also judge CRL files that live hops hold and no row names. The registry is
         # process-wide, so this is for the engine's own monitor; a runner handed a literal list (a
@@ -334,6 +349,13 @@ class CertExpiryRunner:
         self._clock = clock
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        # Vault BACKLOG #5885: the pass's own one-thread pool, so a row blocked in a read holds
+        # none of the default executor's workers, which the rest of the engine shares. Made on
+        # first use and shut down by stop().
+        self._executor: concurrent.futures.ThreadPoolExecutor | None = None
+        # The running pass's thread and its abandon flag, so stop() can end it and wait for it.
+        self._work: asyncio.Future[list[CertCheck]] | None = None
+        self._abandoned: threading.Event | None = None
 
     @property
     def enabled(self) -> bool:
@@ -358,16 +380,40 @@ class CertExpiryRunner:
         )
 
     async def stop(self) -> None:
-        """Signal the loop and await its exit (idempotent)."""
+        """Signal the loop, await its exit, then wait for the pass's thread to end (idempotent).
+
+        A cancelled pass's thread ends at its next row, which is milliseconds unless a read is
+        blocked, so stop waits up to :data:`_STOP_WAIT_SECONDS` for it (vault BACKLOG #5885). A
+        row blocked in a read outlasts that wait: stop logs it and returns, and the thread ends
+        with its read, raising no alert. That thread is a pool worker, which the interpreter
+        joins at exit, so a read that never returns holds the process's exit, not this stop."""
         self._stop.set()
-        task = self._task
-        self._task = None
-        if task is not None:
-            task.cancel()
-            try:  # noqa: SIM105
-                await task
-            except asyncio.CancelledError:
-                pass
+        # Before the cancel, so an alert the thread already handed to the loop raises nothing.
+        if self._abandoned is not None:
+            self._abandoned.set()
+        task, self._task = self._task, None
+        work, self._work = self._work, None
+        # Taken now, so a start() during the wait below makes a fresh pool rather than queue
+        # behind this one, and a cancelled stop still shuts it down.
+        executor, self._executor = self._executor, None
+        try:
+            if task is not None:
+                task.cancel()
+                try:  # noqa: SIM105
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            if work is not None and not work.done():
+                await asyncio.wait({work}, timeout=_STOP_WAIT_SECONDS)
+                if not work.done():
+                    log.warning(
+                        "cert expiry scan still reading a file %gs after stop; it ends with that "
+                        "read and raises no alert",
+                        _STOP_WAIT_SECONDS,
+                    )
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
 
     async def _run(self) -> None:
         # One isolated scan per interval; an error in a pass is logged and the loop continues (a cert
@@ -396,9 +442,7 @@ class CertExpiryRunner:
         unreadable or missing file is logged, and skipped unless it is a CRL a live TLS context
         still holds a copy of, which is then judged by that copy (BACKLOG #299). A typo'd path
         must not silence the others."""
-        checks, said = self._collect(now, list(self._cert_source()), self._held_snapshot())
-        self._emit(checks, said)
-        return checks
+        return self._collect(now, list(self._cert_source()), self._held_snapshot(), self._emit)
 
     async def _pass(self) -> None:
         """One supervised pass: the file work in a worker thread, the rest on the loop.
@@ -410,42 +454,93 @@ class CertExpiryRunner:
         such as a discarded connector's transport, run on the loop. The alert sinks are loop-bound
         (a notifier enqueues onto an ``asyncio.Queue``), so they are called back here as well. A
         pass still running after :data:`_SLOW_PASS_SECONDS` is logged, since a row blocked in a
-        read would otherwise silence the monitor without a word. A cancel while the thread runs
-        abandons its result, so a cancelled pass raises no alert, and the thread stops at its
-        next row."""
+        read would otherwise silence the monitor without a word, and a ``cert_monitor_stalled``
+        alert is raised for it, again each :data:`_SLOW_PASS_SECONDS` while it runs. Each check's
+        alert is raised as soon as the thread judges it, so
+        a row blocked in a read holds back only the rows after it. The thread runs in the
+        runner's own pool. A cancel while the thread runs abandons the pass, so it raises no
+        further alert, and the thread stops at its next row."""
         rows = list(self._cert_source())
         held = self._held_snapshot()
         abandoned = threading.Event()
-        work = asyncio.ensure_future(asyncio.to_thread(self._collect, None, rows, held, abandoned))
-        try:
+        loop = asyncio.get_running_loop()
+
+        def emit(check: CertCheck, said: _HeldCopyLog) -> None:
+            # On the worker thread. The alert is raised on the loop, which reads `abandoned`
+            # there, so a check judged as the pass was cancelled raises nothing.
             try:
-                checks, said = await asyncio.wait_for(asyncio.shield(work), _SLOW_PASS_SECONDS)
-            except TimeoutError:
-                log.error(
-                    "cert expiry scan still running after %gs: a certificate or CRL read may be "
-                    "blocked, and no alert is raised until it returns",
-                    _SLOW_PASS_SECONDS,
+                loop.call_soon_threadsafe(self._emit_unless_abandoned, check, said, abandoned)
+            except RuntimeError:  # the loop closed under an abandoned thread
+                log.warning(
+                    "cert_expiry: the event loop closed, so %r raises no alert", check.label
                 )
-                checks, said = await asyncio.shield(work)
+
+        # As asyncio.to_thread does, so the thread logs under the pass's context.
+        context = contextvars.copy_context()
+        work = loop.run_in_executor(
+            self._pool(), context.run, self._collect, None, rows, held, emit, abandoned
+        )
+        self._work, self._abandoned = work, abandoned
+        try:
+            while True:
+                try:
+                    await asyncio.wait_for(asyncio.shield(work), _SLOW_PASS_SECONDS)
+                    break
+                except TimeoutError:
+                    if work.done():  # the pass itself raised TimeoutError
+                        raise
+                    log.error(
+                        "cert expiry scan still running after %gs: a certificate or CRL read may "
+                        "be blocked, and the rows after it raise no alert until it returns",
+                        _SLOW_PASS_SECONDS,
+                    )
+                    self._alert_stalled()
         except asyncio.CancelledError:
             abandoned.set()
             raise
-        self._emit(checks, said)
+        finally:
+            # A pass that ended needs no waiting for, so its result is not kept until the next.
+            if work.done() and self._work is work:
+                self._work = self._abandoned = None
+
+    def _pool(self) -> concurrent.futures.ThreadPoolExecutor:
+        """The runner's one-thread pool, made on first use (vault BACKLOG #5885)."""
+        if self._executor is None:
+            self._executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="cert-expiry"
+            )
+        return self._executor
+
+    def _emit_unless_abandoned(
+        self, check: CertCheck, said: _HeldCopyLog, abandoned: threading.Event
+    ) -> None:
+        """Raise ``check``'s alert on the loop thread, unless its pass was cancelled."""
+        if not abandoned.is_set():
+            self._emit(check, said)
+
+    def _alert_stalled(self) -> None:
+        """Raise ``cert_monitor_stalled`` for a pass past :data:`_SLOW_PASS_SECONDS`."""
+        try:
+            self._alert_sink.cert_monitor_stalled(self._stall_subject, seconds=_SLOW_PASS_SECONDS)
+        except Exception:
+            log.warning("cert_monitor_stalled alert sink failed", exc_info=True)
 
     def _collect(
         self,
         now: float | None,
         rows: list[MonitoredCert],
         held: HeldCrlSnapshot,
+        emit: Callable[[CertCheck, _HeldCopyLog], None],
         abandoned: threading.Event | None = None,
-    ) -> tuple[list[CertCheck], _HeldCopyLog]:
-        """The file half of a pass: judge ``rows`` and the unlisted held CRLs, alerting nothing.
+    ) -> list[CertCheck]:
+        """The file half of a pass: judge ``rows`` and the unlisted held CRLs.
 
         It reads the files, the clock, per-pass state and the ``held`` snapshot, never the loop,
         so it can run in a worker thread. ``now`` defaults to the clock read here, so a pass that
-        queued behind a busy executor judges by the time it runs. A row that raises is logged and
-        skipped, so the rows judged before it still alert. Once ``abandoned`` is set the pass ends
-        at the next row, since nobody reads its result."""
+        queued behind a busy executor judges by the time it runs. ``emit`` is called with each
+        check expired or within the window as it is judged, so its alert need not wait for the
+        rows after it. A row that raises is logged and skipped, so the rows judged before it
+        still alert. Once ``abandoned`` is set the pass ends at the next row."""
         now = self._clock() if now is None else now
         rows = self._rows(held, rows)
         said = _HeldCopyLog.for_rows(rows)
@@ -462,41 +557,43 @@ class CertExpiryRunner:
                 continue
             if check is not None:
                 checks.append(check)
-        return checks, said
-
-    def _emit(self, checks: Sequence[CertCheck], said: _HeldCopyLog) -> None:
-        """Raise an alert for each check expired or within the window, on the loop thread."""
-        for check in checks:
-            if check.days_remaining <= self._settings.warn_days:
-                if check.kind == "crl":
+                if check.days_remaining <= self._settings.warn_days:
+                    # Its own guard, so a failed alert costs the rows after it nothing.
                     try:
-                        self._alert_sink.crl_expiry(
-                            check.label,
-                            path=check.path,
-                            not_after=check.not_after_iso,
-                            days_remaining=check.days_remaining,
-                            held_copy=check.held_copy,
-                            detail=check.detail,
-                            # Vault BACKLOG #2319: the other rows naming this file. A held copy is
-                            # matched by its file, not its hop, so it is reported under each.
-                            shared_with=said.others(check),
-                        )
+                        emit(check, said)
                     except Exception:
-                        log.warning(
-                            "crl_expiry alert sink failed for %r", check.label, exc_info=True
-                        )
-                    continue
-                # The sink never raises (contract), but be defensive — one bad sink call must not
-                # abort the scan of the remaining certs.
-                try:
-                    self._alert_sink.cert_expiry(
-                        check.label,
-                        path=check.path,
-                        not_after=check.not_after_iso,
-                        days_remaining=check.days_remaining,
-                    )
-                except Exception:
-                    log.warning("cert_expiry alert sink failed for %r", check.label, exc_info=True)
+                        log.exception("cert_expiry: could not alert for %r", check.label)
+        return checks
+
+    def _emit(self, check: CertCheck, said: _HeldCopyLog) -> None:
+        """Raise the alert for a check expired or within the window, on the loop thread."""
+        if check.kind == "crl":
+            try:
+                self._alert_sink.crl_expiry(
+                    check.label,
+                    path=check.path,
+                    not_after=check.not_after_iso,
+                    days_remaining=check.days_remaining,
+                    held_copy=check.held_copy,
+                    detail=check.detail,
+                    # Vault BACKLOG #2319: the other rows naming this file. A held copy is
+                    # matched by its file, not its hop, so it is reported under each.
+                    shared_with=said.others(check),
+                )
+            except Exception:
+                log.warning("crl_expiry alert sink failed for %r", check.label, exc_info=True)
+            return
+        # The sink never raises (contract), but be defensive — one bad sink call must not
+        # abort the scan of the remaining certs.
+        try:
+            self._alert_sink.cert_expiry(
+                check.label,
+                path=check.path,
+                not_after=check.not_after_iso,
+                days_remaining=check.days_remaining,
+            )
+        except Exception:
+            log.warning("cert_expiry alert sink failed for %r", check.label, exc_info=True)
 
     def _held_snapshot(self) -> HeldCrlSnapshot:
         """One snapshot of the CRL copies live contexts hold, taken once per pass (BACKLOG #299).
