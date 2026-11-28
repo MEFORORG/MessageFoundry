@@ -486,7 +486,7 @@ def _log_orphaned_write(task: asyncio.Future[Any], approval_id: str) -> None:
     )
 
 
-async def _outlive_caller[T](task: asyncio.Future[T], label: str) -> T:
+async def _outlive_caller[T](task: asyncio.Future[T], label: str, *, entry: int | None = None) -> T:
     """Await ``task`` so that cancelling the CALLER does not cancel it.
 
     Not ``asyncio.shield``. When a shield's caller is cancelled and the task later raises, the shield
@@ -497,14 +497,17 @@ async def _outlive_caller[T](task: asyncio.Future[T], label: str) -> T:
     A cancellation of the caller reaches it as ``CancelledError``, and so does a cancellation of
     ``task`` while the caller is cancelling too. ``task`` cancelled while the caller is NOT
     cancelling raises :class:`OperationInterrupted` with ``label``, chaining the task's
-    ``CancelledError``: a bare one would reach a caller nobody cancelled (BACKLOG #5903). The
-    caller's ``cancelling()`` count tells the two apart, and a missing current task reads as not
-    cancelling, as ``api.app._write_through_cancel`` reads it."""
+    ``CancelledError``: a bare one would reach a caller nobody cancelled (BACKLOG #5903). The rule
+    is :func:`_caller_cancelling`'s, against ``entry``: the caller's ``cancelling()`` count when it
+    entered the operation, which a caller such as :meth:`ApprovalGate.approve` takes once and
+    passes to every read, and which defaults to the count on entry here."""
+    if entry is None:
+        entry = _cancel_count()
     await asyncio.wait((task,))
     try:
         return task.result()
     except asyncio.CancelledError as exc:
-        if not _caller_cancelling():
+        if not _caller_cancelling(entry):
             raise OperationInterrupted(label) from exc
         raise
 
@@ -515,22 +518,27 @@ def _cancel_count() -> int:
     return 0 if caller is None else caller.cancelling()
 
 
-def _caller_cancelling(baseline: int = 0) -> bool:
-    """Whether the current task's cancel count rose above ``baseline``. A missing current task reads
-    as not cancelling. A baseline taken before an await tells a cancel during it from one a caller
-    absorbed earlier without ``uncancel()``."""
-    return _cancel_count() > baseline
+def _caller_cancelling(entry: int) -> bool:
+    """Whether the caller counts as cancelling, given ``entry``, its ``cancelling()`` count when it
+    entered the operation (BACKLOG #5903). A caller already cancelling on entry keeps its
+    ``CancelledError`` everywhere, and so does one cancelled since. Only a cancel that arose after
+    entry and that the caller did not send reads as not cancelling, and becomes
+    :class:`OperationInterrupted`. A missing current task counts 0."""
+    return entry > 0 or _cancel_count() > entry
 
 
 #: How an operator recovers a release row left 'executing' by a cut write (BACKLOG #5903). At least
 #: the gate's interrupted answers that name a stranded row use it. It names no owner kinds: the
 #: executing listing says, per row, whether its claim owner has lapsed and an interrupt is allowed.
 _STRANDED_RECOVERY = (
-    "GET /approvals/executing on the engine API lists it with its claim owner and says whether it "
-    "can be interrupted. A restart of the engine that claimed it moves it to interrupted, with no "
-    "attestation, when that engine comes back under the same claim owner; otherwise interrupt it "
-    "through the engine API once that listing allows it. Do not interrupt it while its claim owner "
-    "still runs"
+    "GET /approvals/executing on the engine API lists it with its claim owner and an interrupt "
+    "verdict. A restart of the engine that claimed it moves it to interrupted, with no "
+    "attestation, when that engine comes back under the same claim owner. Otherwise interrupt it "
+    "through the engine API's interrupt route. The route refuses a release this process is still "
+    "running. A cluster node's claim (node:<id>) is allowed once that node's heartbeat has "
+    "lapsed, as an unpinned node's old id has after it restarts. Any other owner, an engine shard "
+    "or a plain engine among them, needs attest_owner_stopped, which you give only once you have "
+    "checked that no engine process under that owner's name is running"
 )
 
 
@@ -562,7 +570,10 @@ class OperationInterrupted(Exception):
     reach a request as a cancellation nobody asked for, past every exception handler. Its users
     include at least :meth:`~messagefoundry.api.outlive.OutlivingOperations.run` and the approval
     gate's shielded writes and claim. :meth:`ApprovalGate.approve` also raises it itself when the
-    release's executor raises ``CancelledError`` while the approve is not cancelling. At least the
+    release's executor raises ``CancelledError`` while the approve is not cancelling. In the gate,
+    "not cancelling" is :func:`_caller_cancelling`'s rule, read against the cancel count the
+    approve took on entry: a caller already cancelling on entry keeps its ``CancelledError``
+    everywhere, and only a cancel it did not send becomes this. At least the
     shutdown drain cancels an operation that way
     (:meth:`~messagefoundry.api.outlive.OutlivingOperations.drain`). The operation may have run
     none, some or all of its effects, so the approval gate records a release that raised it as
@@ -574,8 +585,9 @@ class OperationInterrupted(Exception):
 
     Only :meth:`ApprovalGate.approve` sets the two release marks, on one that leaves a release
     after its claim landed: ``released`` while the release's executor may not have finished, and
-    ``record_cut`` once the executor had returned or raised and only a record write was cut. Only
-    the release sentence of :attr:`operator_detail` depends on them. The label itself is not
+    ``record_cut`` once the executor had returned or raised and only a record write was cut. In
+    :attr:`operator_detail`, at least the release sentence and the stranded-row recovery that
+    follows it depend on them. The label itself is not
     limited to a release: every label the gate's shielded writes use carries the approval id."""
 
     def __init__(self, label: str) -> None:
@@ -706,6 +718,7 @@ class ApprovalGate:
         *,
         orphaned: Callable[[asyncio.Future[Any], str], None] = _log_orphaned_write,
         on_done: Callable[[], None] | None = None,
+        entry: int | None = None,
     ) -> T:
         """Await ``coro`` so that cancelling the CALLER does not cancel it (BACKLOG #1562).
 
@@ -714,14 +727,15 @@ class ApprovalGate:
         reads it when the write ends, and logs it once, with the approval id. :meth:`drain` waits
         for a write still running at shutdown. ``on_done`` runs when the write ends, however it
         ends, even when the caller has gone. A write cancelled while the caller is not raises
-        :class:`OperationInterrupted`, and ``orphaned`` logs it then (BACKLOG #5903)."""
+        :class:`OperationInterrupted`, and ``orphaned`` logs it then (BACKLOG #5903). ``entry`` is
+        the caller's cancel count on entry to its operation (:func:`_outlive_caller`)."""
         task = asyncio.ensure_future(coro)
         self._inflight[task] = approval_id
         task.add_done_callback(self._forget)
         if on_done is not None:
             task.add_done_callback(lambda _t: on_done())
         try:
-            return await _outlive_caller(task, f"a write for approval {approval_id}")
+            return await _outlive_caller(task, f"a write for approval {approval_id}", entry=entry)
         except asyncio.CancelledError:
             task.add_done_callback(lambda t: orphaned(t, approval_id))
             raise
@@ -1638,6 +1652,9 @@ class ApprovalGate:
         least ``config_reload``, and that executor must not raise once its effects have happened,
         since a raise reads as "did not complete" and is compensated to ``failed``.
         :data:`Executor` states the rule and the case it misses."""
+        # One cancel baseline for every read below (BACKLOG #5903): a caller already cancelling on
+        # entry keeps its CancelledError, and only a cancel it did not send becomes an interruption.
+        entry = _cancel_count()
         row = await self._require_pending(approval_id)
         operation = row.operation
         params = _stored_params(approval_id, row.params)
@@ -1838,7 +1855,9 @@ class ApprovalGate:
         self._releasing[approval_id] += 1
         claimed = handed_off = False
         try:
-            claimed = await _outlive_caller(claim, f"the claim of approval {approval_id}")
+            claimed = await _outlive_caller(
+                claim, f"the claim of approval {approval_id}", entry=entry
+            )
         except RowSealError as exc:
             # The row changed outside the store after it was read, and the store refused the claim
             # (BACKLOG #2592). Nothing ran, and nothing was written. The cause carries the row kind
@@ -1862,6 +1881,7 @@ class ApprovalGate:
                     client=client,
                 ),
                 approval_id,
+                entry=entry,
                 on_done=lambda: self._release_done(approval_id),
             )
             raise
@@ -1880,11 +1900,11 @@ class ApprovalGate:
             self._alert_lost_audit(approval_id, attempted.action)
             raise ApprovalError(
                 503,
-                "the claim of this release was interrupted before it answered. The operation did "
-                "not run. If the request still reads pending, approve it again. If it reads "
-                f"executing, it is stranded with nothing run: {_STRANDED_RECOVERY}. Then resolve "
-                "it as effects not applied: its audit trail reads like a release that started, "
-                "but the operation never ran.",
+                "the claim of this release was interrupted before it answered. This approve did "
+                "not run the operation. If the request still reads pending, approve it again. If "
+                "it reads executing, it is stranded and its outcome is unknown: a concurrent "
+                "approve of the same request may hold that claim and may have run the operation. "
+                f"{_STRANDED_RECOVERY}. Then check the operation's effects before you resolve it.",
             ) from exc
         except Exception as exc:  # noqa: BLE001 - every store backend raises its own type
             # Mapped here rather than inside the claim's future: a cancelled claim's settle logs
@@ -1913,9 +1933,6 @@ class ApprovalGate:
         # ``released`` while the executor may not have finished, ``record_cut`` once it has
         # returned or raised and only a record write was cut.
         executor_finished = False
-        # Taken before the executor runs, so a cancel this task absorbed earlier without uncancel()
-        # does not read as a cancel of the approve (BACKLOG #5903).
-        cancels_before = _cancel_count()
         try:
             try:
                 # Encodable once, here, so the audit row and the caller's answer carry one form, and
@@ -1940,11 +1957,10 @@ class ApprovalGate:
                         client=client,
                     ),
                     approval_id,
+                    entry=entry,
                     on_done=lambda: self._release_done(approval_id),
                 )
-                if isinstance(exc, asyncio.CancelledError) and not _caller_cancelling(
-                    cancels_before
-                ):
+                if isinstance(exc, asyncio.CancelledError) and not _caller_cancelling(entry):
                     # The executor's own cancel, under an approve nobody cancelled: a bare one
                     # would pass every handler, so it is an interruption, as _outlive_caller
                     # makes one (BACKLOG #5903). Marked as a release below.
@@ -1974,6 +1990,7 @@ class ApprovalGate:
                         client=client,
                     ),
                     approval_id,
+                    entry=entry,
                     on_done=lambda: self._release_done(approval_id),
                 )
                 raise
@@ -1995,6 +2012,7 @@ class ApprovalGate:
                         client=client,
                     ),
                     approval_id,
+                    entry=entry,
                     on_done=lambda: self._release_done(approval_id),
                 )
             finally:
@@ -2019,6 +2037,7 @@ class ApprovalGate:
                             act="release",
                         ),
                         approval_id,
+                        entry=entry,
                     )
         except OperationInterrupted as exc:
             if executor_finished:

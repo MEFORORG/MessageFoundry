@@ -228,16 +228,17 @@ async def test_a_record_write_cut_off_after_the_executor_finished_says_the_relea
     )
     assert (
         "If the approval still reads executing, it is stranded: GET /approvals/executing on the "
-        "engine API lists it with its claim owner and says whether it can be interrupted." in detail
+        "engine API lists it with its claim owner and an interrupt verdict." in detail
     )
     assert (
         "A restart of the engine that claimed it moves it to interrupted, with no attestation, "
         "when that engine comes back under the same claim owner" in detail
     )
-    # Not the interrupt route while this engine's own claim stands: an interrupt waits on the
-    # listing, and never while the claim owner still runs.
+    # Not the interrupt route by path: the text names when the route allows it, and that it
+    # refuses a release this process is still running.
     assert "/approvals/{id}/interrupt" not in detail
-    assert "Do not interrupt it while its claim owner still runs." in detail
+    assert "The route refuses a release this process is still running." in detail
+    assert "needs attest_owner_stopped" in detail
     assert "resolve it if it reads interrupted" not in detail
 
 
@@ -370,16 +371,16 @@ async def test_an_executor_cancelled_under_an_approve_that_is_not_is_an_interrup
     assert "resolve it if it reads interrupted" in detail
 
 
-async def test_an_earlier_absorbed_cancel_does_not_hide_the_executors_own_cancel() -> None:
-    """Review round-9fa80a248f: a request task that absorbed a cancel without ``uncancel()`` keeps
-    ``cancelling()`` at 1. The gate compares against the count taken before the executor ran, so
-    the executor's own cancel is still an interruption there, not a bare ``CancelledError``."""
+async def _approve_from_a_caller_cancelling_on_entry(*, cut_record: bool) -> list[type]:
+    """Run an approve from a request task that absorbed a cancel without ``uncancel()``, so its
+    ``cancelling()`` is 1 on entry, then cancel the executor's own awaited task. ``cut_record``
+    also cuts the interrupted-record write. Returns the type of what reached the caller."""
     from messagefoundry.store.store import MessageStore
     from tests._pending_approval_store_contract import _APPROVER, _APPROVER_ID, _gate, _request
 
     started = asyncio.Event()
     inner: list[asyncio.Future[None]] = []
-    seen: list[BaseException] = []
+    seen: list[type] = []
 
     async def _execute(_p: Mapping[str, Any]) -> dict[str, Any]:
         task = asyncio.ensure_future(_hangs(started))
@@ -390,6 +391,8 @@ async def test_an_earlier_absorbed_cancel_does_not_hide_the_executors_own_cancel
     store = await MessageStore.open(":memory:")
     try:
         gate = _gate(store, _execute)
+        if cut_record:
+            gate._record_interrupted_execution = _cut_short
         approval_id = await _request(gate)
 
         async def _request_task() -> None:
@@ -402,7 +405,7 @@ async def test_an_earlier_absorbed_cancel_does_not_hide_the_executors_own_cancel
             try:
                 await gate.approve(approval_id, approver=_APPROVER, approver_user_id=_APPROVER_ID)
             except BaseException as exc:  # noqa: BLE001 - the test records which one arrives
-                seen.append(exc)
+                seen.append(type(exc))
 
         caller = asyncio.create_task(_request_task())
         await asyncio.wait_for(started.wait(), _WAIT_S)
@@ -410,7 +413,29 @@ async def test_an_earlier_absorbed_cancel_does_not_hide_the_executors_own_cancel
         await asyncio.wait_for(caller, _WAIT_S)
     finally:
         await store.close()
-    assert [type(exc) for exc in seen] == [OperationInterrupted]
+    return seen
+
+
+async def test_a_caller_already_cancelling_on_entry_keeps_its_cancel_from_the_executor_arm() -> (
+    None
+):
+    """Manager decision on review round-a7e42fe079 finding 1: a caller already cancelling on entry
+    keeps its ``CancelledError`` everywhere, as ``_outlive_caller`` and
+    ``OutlivingOperations.run`` keep it. The executor arm used a baseline taken before the
+    executor, and handed that caller an ``OperationInterrupted`` in place of its cancel."""
+    assert await _approve_from_a_caller_cancelling_on_entry(cut_record=False) == [
+        asyncio.CancelledError
+    ]
+
+
+async def test_one_entry_baseline_gives_the_executor_arm_and_a_cut_write_one_answer() -> None:
+    """Review round-a7e42fe079 finding 2: the executor arm and the shielded write read the cancel
+    count against different baselines, so one caller state got an ``OperationInterrupted`` from
+    one and a bare ``CancelledError`` from the other. Every read now takes the approve's entry
+    count, so both answer alike."""
+    plain = await _approve_from_a_caller_cancelling_on_entry(cut_record=False)
+    cut = await _approve_from_a_caller_cancelling_on_entry(cut_record=True)
+    assert plain == cut == [asyncio.CancelledError]
 
 
 async def test_an_approve_cancelled_while_its_executor_runs_still_gets_its_cancel() -> None:
@@ -480,12 +505,17 @@ async def test_a_cut_interrupted_record_tells_the_operator_how_to_recover_a_stra
     assert "resolve it if it reads interrupted" in detail
     assert (
         "If the approval still reads executing, it is stranded: GET /approvals/executing on the "
-        "engine API lists it with its claim owner and says whether it can be interrupted." in detail
+        "engine API lists it with its claim owner and an interrupt verdict." in detail
     )
-    # Review rounds 0623723f2b and 9fa80a248f: a restart recovers it only under the same claim
-    # owner, so the text says so rather than listing owner kinds.
+    # Review rounds 0623723f2b, 9fa80a248f and a7e42fe079: a restart recovers it only under the
+    # same claim owner, and the text says when the interrupt route allows it.
     assert "when that engine comes back under the same claim owner" in detail
-    assert "Do not interrupt it while its claim owner still runs." in detail
+    assert (
+        "A cluster node's claim (node:<id>) is allowed once that node's heartbeat has lapsed"
+        in detail
+    )
+    assert "needs attest_owner_stopped" in detail
+    assert "claim owner still runs" not in detail
     assert "Then resolve it with what the audit log shows." in detail
 
 
@@ -514,11 +544,14 @@ async def test_a_cut_claim_names_the_recovery_step_for_a_stranded_row(
     finally:
         await store.close()
     assert info.value.status == 503
+    detail = info.value.detail
     assert (
-        "If it reads executing, it is stranded with nothing run: GET /approvals/executing on the "
-        "engine API lists it with its claim owner" in info.value.detail
+        "If it reads executing, it is stranded and its outcome is unknown: a concurrent approve of "
+        "the same request may hold that claim and may have run the operation." in detail
     )
-    assert "when that engine comes back under the same claim owner" in info.value.detail
-    assert "Do not interrupt it while its claim owner still runs." in info.value.detail
-    # Review round-0623723f2b: nothing ran, and the answer says how to resolve it.
-    assert "Then resolve it as effects not applied" in info.value.detail
+    assert "GET /approvals/executing on the engine API lists it with its claim owner" in detail
+    assert "when that engine comes back under the same claim owner" in detail
+    # Manager decision on review round-a7e42fe079 finding 3: never "resolve it as effects not
+    # applied", since a concurrent approve may have run it.
+    assert "effects not applied" not in detail
+    assert "Then check the operation's effects before you resolve it." in detail
