@@ -263,38 +263,135 @@ async def test_the_service_paths_that_open_the_totp_cell_open_it_off_the_loop(
     assert on_loop == [], f"a TOTP cell was opened on the event loop by: {on_loop}"
 
 
-async def test_a_cell_that_did_not_open_before_the_check_spends_no_code(
+def _cell_never_opens(store: MessageStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stand a cipher that refuses every open of the TOTP cell, as a Transit service whose key is
+    gone does."""
+    from messagefoundry.store.crypto import CipherError
+
+    def never_opens(_user_id: str, _cell: str | None) -> str | None:
+        raise CipherError("synthetic: the cipher service refused this request")
+
+    monkeypatch.setattr(store, "open_totp_secret", never_opens)
+
+
+async def _second_step_failures(store: MessageStore, user_id: str) -> int:
+    user = await store.get_user(user_id)
+    assert user is not None
+    return user.second_step_failed_attempts
+
+
+async def test_a_cell_that_does_not_open_still_takes_a_recovery_code(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The two-step verify reads the enrolment before the check and compares it after. Where that
-    first open fails and a later one would succeed, as a Transit service that drops one request
-    can do, the verify is refused ``factor_unverified`` BEFORE the check, so a recovery code sent
-    with it is not spent: it still verifies once the cell opens. RED when the code is checked and
-    spent against an enrolment the request can no longer compare, and then refused anyway."""
-    from messagefoundry.store.crypto import CipherError
+    """Owner ruling 2026-11-28 (BACKLOG #5783): where the TOTP cell will not open, the two-step
+    verify still accepts a valid recovery code, and spends it. RED when the verify refuses
+    ``factor_unverified`` before the check, as it did before the ruling."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, identity, password, _steps, codes = await _totp_admin(
+            store, monkeypatch, before_confirm=lambda: None
+        )
+        _cell_never_opens(store, monkeypatch)
+        held = len(await store.get_recovery_code_hashes(identity.user_id))
+        pending = await service.login(ADMIN_USERNAME, password)
+        assert pending.ok and pending.token is not None
+        assert (await service.verify_mfa(pending.token, codes[0])).ok
+        assert len(await store.get_recovery_code_hashes(identity.user_id)) == held - 1
+    finally:
+        await store.close()
+
+
+async def test_a_cell_that_does_not_open_refuses_a_totp_code_as_a_wrong_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BACKLOG #5783: with the cell unopened no secret is read, so a TOTP code, even the right one,
+    matches nothing and is charged as a wrong code; no recovery code is spent. RED when a TOTP code
+    passes, or when it is refused uncharged before the check, as before the ruling."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, identity, password, steps, _codes = await _totp_admin(
+            store, monkeypatch, before_confirm=lambda: None
+        )
+        _cell_never_opens(store, monkeypatch)
+        held = len(await store.get_recovery_code_hashes(identity.user_id))
+        pending = await service.login(ADMIN_USERNAME, password)
+        assert pending.ok and pending.token is not None
+        assert not (await service.verify_mfa(pending.token, steps.next_code())).ok
+        assert not await service.mfa_satisfied(pending.token)
+        assert await _second_step_failures(store, identity.user_id) == 1
+        assert len(await store.get_recovery_code_hashes(identity.user_id)) == held
+    finally:
+        await store.close()
+
+
+async def test_a_cell_that_does_not_open_refuses_and_counts_a_wrong_recovery_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BACKLOG #5783: a wrong recovery code beside an unopened cell is refused and charged to the
+    second-step lockout, as any wrong code is. RED when it is refused uncharged before the check,
+    as before the ruling."""
+    store = await MessageStore.open(":memory:")
+    try:
+        service, identity, password, _steps, codes = await _totp_admin(
+            store, monkeypatch, before_confirm=lambda: None
+        )
+        _cell_never_opens(store, monkeypatch)
+        held = len(await store.get_recovery_code_hashes(identity.user_id))
+        wrong = codes[0][:-1] + ("B" if codes[0][-1] == "A" else "A")
+        assert wrong not in codes
+        pending = await service.login(ADMIN_USERNAME, password)
+        assert pending.ok and pending.token is not None
+        assert not (await service.verify_mfa(pending.token, wrong)).ok
+        assert await _second_step_failures(store, identity.user_id) == 1
+        assert len(await store.get_recovery_code_hashes(identity.user_id)) == held
+    finally:
+        await store.close()
+
+
+async def test_a_moved_cell_that_does_not_open_spends_no_recovery_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BACKLOG #5783: with the cell unopened there is no secret to compare a moved row against, so
+    a row whose TOTP columns moved during the check is refused ``factor_unverified``. That is asked
+    right before the spend, so the recovery code is neither spent nor charged. The move is stood in
+    for on the row read during the recovery-code walk. RED when the code is spent and then
+    refused."""
+    from dataclasses import replace
 
     store = await MessageStore.open(":memory:")
     try:
-        service, _identity, password, _steps, codes = await _totp_admin(
+        service, identity, password, _steps, codes = await _totp_admin(
             store, monkeypatch, before_confirm=lambda: None
         )
-        real_open = store.open_totp_secret
-        fails = [1]
+        _cell_never_opens(store, monkeypatch)
+        real_argon2 = service._argon2
+        walking: list[bool] = []
 
-        def drops_one(user_id: str, cell: str | None) -> str | None:
-            if fails[0]:
-                fails[0] -= 1
-                raise CipherError("synthetic: the cipher service dropped this request")
-            return real_open(user_id, cell)
+        async def note_the_walk(*args: Any, **kwargs: Any) -> Any:
+            walking.append(True)
+            return await real_argon2(*args, **kwargs)
 
-        monkeypatch.setattr(store, "open_totp_secret", drops_one)
+        real_load = service._load_user
+        moved: list[bool] = []
+
+        async def cell_moved_meanwhile(user_id: str) -> VerifiedUser | None:
+            held = await real_load(user_id)
+            if not walking or held is None or held.row is None or held.row.totp_secret is None:
+                return held
+            moved.append(True)
+            return replace(held, row=replace(held.row, totp_secret="moved:" + held.row.totp_secret))
+
         pending = await service.login(ADMIN_USERNAME, password)
         assert pending.ok and pending.token is not None
+        held = len(await store.get_recovery_code_hashes(identity.user_id))
+        monkeypatch.setattr(service, "_argon2", note_the_walk)
+        monkeypatch.setattr(service, "_load_user", cell_moved_meanwhile)
         assert not (await service.verify_mfa(pending.token, codes[0])).ok
+        assert moved, "no row read ran after the walk, so nothing moved"
         rows = await store.list_audit(action="auth.mfa_failed")
         assert any((r["detail"] or "").find("factor_unverified") >= 0 for r in rows), rows
-        # The control: the same recovery code was not spent, so it verifies now.
-        assert (await service.verify_mfa(pending.token, codes[0])).ok
+        assert len(await store.get_recovery_code_hashes(identity.user_id)) == held
+        assert await _second_step_failures(store, identity.user_id) == 0
     finally:
         await store.close()
 

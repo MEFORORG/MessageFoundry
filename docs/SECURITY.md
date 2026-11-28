@@ -4014,8 +4014,12 @@ at the re-read is refused `reason=factor_unverified`. That covers a TOTP secret 
 enrolment, its stamp or its cell, moved during the check and that then does not open, which is
 also logged, and a passkey set that fails its seal. A re-read that finds the stored TOTP enrolment
 unmoved opens nothing (BACKLOG #5781): the request opens the secret once, before the check, and
-checks the code against that open. A TOTP secret that does not open there is refused the same way,
-before any code is read, so no recovery code is spent and nothing is charged. **A correct code whose TOTP factor is
+checks the code against that open. Where the TOTP secret does not open there, only the recovery
+codes are checked (BACKLOG #5783, owner ruling 2026-11-28): a TOTP code is then a wrong code and is
+charged, and a valid recovery code still signs in. A row whose stored enrolment moved from the one
+read before that check is refused `reason=factor_unverified`, asked again right before the spend,
+so such a recovery code is neither spent nor charged unless the move lands between that read and
+the spend. **A correct code whose TOTP factor is
 turned off or enrolled again during the check charges no lockout** (BACKLOG #3780 item 1). Either
 change can leave the check nothing to spend, so the code fails its spend. Only a code that
 MATCHED the factor is asked further: the session, the account and its lock are read again, as

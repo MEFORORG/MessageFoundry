@@ -3304,9 +3304,12 @@ _TotpMoved = Literal["factor_removed", "factor_replaced", "factor_unverified"]
 class _CodeMatch:
     """Set by :meth:`AuthService._verify_second_factor` when the code MATCHED a factor, whether or
     not its spend then succeeded. A ``False`` with ``matched`` set failed its spend, a replay or a
-    factor changed under the check; one without it is a wrong code (BACKLOG #3780 item 1)."""
+    factor changed under the check; one without it is a wrong code (BACKLOG #3780 item 1).
+    ``unspent`` is the reason a matching recovery code was refused before its spend by the
+    ``before_spend`` check (BACKLOG #5783), so it is neither spent nor charged."""
 
     matched: bool = False
+    unspent: _TotpMoved | None = None
 
 
 @dataclass(frozen=True)
@@ -14504,15 +14507,16 @@ class AuthService:
         return None if opened is None else opened.enrolment
 
     async def _totp_enrolment_moved(
-        self, verified: _TotpEnrolment, current: VerifiedUser, *, checked: VerifiedUser
+        self, verified: _TotpEnrolment | None, current: VerifiedUser, *, checked: VerifiedUser
     ) -> _TotpMoved | None:
         """Why the TOTP factor :meth:`verify_mfa` checked a code against is no longer the one row
         ``current`` holds, or ``None`` when it still is: ``"factor_removed"`` (turned off),
         ``"factor_unverified"`` (``current``'s cell does not open, checked first, so an
         unopenable cell is never read as a change) or ``"factor_replaced"`` (enrolled again, told
         apart by the stamp or the opened secret). ``verified`` is the reading taken before the
-        check, from ``checked``'s cell, which :meth:`verify_mfa` requires to have opened.
-        BACKLOG #3068, #3780.
+        check, from ``checked``'s cell, or ``None`` when that cell did not open (BACKLOG #5783):
+        then no secret was read to compare, so any ``current`` whose TOTP columns moved is
+        ``"factor_unverified"``, unopened. BACKLOG #3068, #3780.
 
         A ``current`` that stores the very columns ``checked`` stored, on, the same stamp and the
         same cell, holds the enrolment ``verified`` read, so its cell is not opened again (BACKLOG
@@ -14522,6 +14526,8 @@ class AuthService:
             return "factor_removed"
         if _same_totp_columns(checked, current):
             return None
+        if verified is None:
+            return "factor_unverified"
         enrolment_now = await self._totp_enrolment(current)
         if enrolment_now is None:
             return "factor_unverified"
@@ -19008,23 +19014,36 @@ class AuthService:
             # the row's TOTP columns moved from ``checked``'s.
             checked = user
             opened = await self._opened_totp_enrolment(checked)
+            verified_enrolment: _TotpEnrolment | None
+            before_spend: Callable[[], Awaitable[_TotpMoved | None]] | None = None
             if opened is None:
-                # The cell did not open (logged by _opened_totp_enrolment), so nothing after the
-                # check could tell whether the code proved the factor the row holds then. Refused
-                # before the check, so no code is spent and nothing is charged, even where a later
-                # open would succeed (BACKLOG #3929 review): a recovery code spent here was lost.
-                await self._audit(
-                    "auth.mfa_failed",
-                    actor=user.username,
-                    detail=_json({"reason": "factor_unverified"}),
-                    client=client,
-                )
-                return Elevation()
-            verified_enrolment = opened.enrolment
+                # The cell did not open (logged by _opened_totp_enrolment). Owner ruling
+                # 2026-11-28 (BACKLOG #5783): a valid recovery code still signs in, so the check
+                # runs with no secret and only the recovery codes can match; a TOTP code is a wrong
+                # code. No secret was read to compare after the check, so a row whose TOTP columns
+                # moved from ``checked``'s is refused ``factor_unverified``, and that is asked again
+                # right before the spend, so such a row spends no code.
+                opened = _OpenedTotp(checked, (checked.totp_enrolled_at, None), None)
+                verified_enrolment = None
+
+                async def before_spend() -> _TotpMoved | None:
+                    current = await self._load_user(checked.id)
+                    if current is None:
+                        return "factor_unverified"
+                    return await self._totp_enrolment_moved(None, current, checked=checked)
+
+            else:
+                verified_enrolment = opened.enrolment
             match = _CodeMatch()
             try:
                 proved = await self._verify_second_factor(
-                    user, code, opened=opened, client=client, arrived=arrived, match=match
+                    user,
+                    code,
+                    opened=opened,
+                    client=client,
+                    arrived=arrived,
+                    match=match,
+                    before_spend=before_spend,
                 )
             except CipherError:
                 # The check opens no cell: it is handed the secret opened above. A CipherError from
@@ -19038,6 +19057,16 @@ class AuthService:
                 )
                 return Elevation()
             del opened  # the plaintext is not held past the check it was opened for
+            if match.unspent is not None:
+                # A matching recovery code refused before its spend (BACKLOG #5783): it proved a
+                # code, so nothing is charged, and it is not spent, so it still signs in later.
+                await self._audit(
+                    "auth.mfa_failed",
+                    actor=user.username,
+                    detail=_json({"reason": match.unspent}),
+                    client=client,
+                )
+                return Elevation()
             if proved:
                 # BACKLOG #3068: the verify awaited (a recovery-code walk is argon2 work off the
                 # loop), and a revocation or a disable needs no queue to land. So the session, the
@@ -19696,9 +19725,12 @@ class AuthService:
         client: str | None = None,
         arrived: float | None = None,
         match: _CodeMatch | None = None,
+        before_spend: Callable[[], Awaitable[_TotpMoved | None]] | None = None,
     ) -> bool:
         """True iff ``code`` is the user's current TOTP **or** an unused recovery code (consumed on
-        match). TOTP is checked first, and a TOTP success does no argon2 work; a refused TOTP
+        match). An ``opened`` with no secret checks the recovery codes alone. ``before_spend``,
+        when given, is asked once a recovery code matched and before it is spent; a reason it
+        returns refuses the code unspent, recorded on ``match.unspent`` (BACKLOG #5783). TOTP is checked first, and a TOTP success does no argon2 work; a refused TOTP
         replay still pays the recovery-code walk (ADR 0170). Recovery codes are argon2id-hashed and
         single-use. Codes never collide (TOTP is 6 digits; recovery codes are dashed alphanumerics).
 
@@ -19788,6 +19820,12 @@ class AuthService:
         if matched < 0 or totp_refused:
             # A refused TOTP code never spends a recovery code, even one it somehow matched.
             return False
+        if before_spend is not None:
+            refusal = await before_spend()
+            if refusal is not None:
+                if match is not None:
+                    match.unspent = refusal
+                return False
         if match is not None:
             match.matched = True
         # Atomic compare-and-delete: only the caller that actually removes the hash wins, so a
