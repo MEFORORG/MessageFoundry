@@ -10,6 +10,7 @@ fake process, so no real subprocess is launched."""
 from __future__ import annotations
 
 import asyncio
+import logging
 import signal
 import sys
 from collections.abc import Awaitable, Callable
@@ -20,7 +21,9 @@ from messagefoundry.pipeline.supervisor import (
     ShardDrainError,
     ShardSpec,
     Supervisor,
+    _restore_signal,
     _run_supervisor,
+    _stop_crl_reload,
 )
 from tests.test_supervisor import _spec
 
@@ -185,8 +188,8 @@ async def test_a_refused_stop_request_falls_through_to_the_kill() -> None:
 
 @pytest.mark.asyncio
 async def test_a_cancel_during_the_drain_after_a_watcher_failed_raises_cancelled() -> None:
-    # restart=False: engine shard "b"'s launch raises, so run() drains "a". A shutdown signal during
-    # that drain is still owed to the caller, which treats CancelledError as a shutdown.
+    # restart=False: engine shard "b"'s launch raises, so run() drains "a". A cancellation from
+    # outside during that drain (a signal only calls stop()) is still owed to the caller.
     proc = _Proc()
 
     async def spawn(spec: ShardSpec) -> _Proc:
@@ -743,7 +746,10 @@ def test_the_windows_stop_handler_is_removed_once_the_supervisor_returns() -> No
 @pytest.mark.skipif(sys.platform == "win32", reason="the loop takes signal handlers on POSIX only")
 @pytest.mark.timeout(30)
 @pytest.mark.asyncio
-async def test_a_second_sigterm_during_the_drain_still_forces_the_child() -> None:
+async def test_a_second_sigterm_during_the_drain_still_forces_the_child(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="messagefoundry.pipeline.supervisor")
     proc = _Proc()
 
     async def spawn(spec: ShardSpec) -> _Proc:
@@ -760,6 +766,9 @@ async def test_a_second_sigterm_during_the_drain_still_forces_the_child() -> Non
         signal.raise_signal(signal.SIGTERM)
         assert await asyncio.wait_for(code, 5) == 0
         assert proc.killed
+        # The signal asked for a stop; it did not cancel the supervisor.
+        assert "shutdown signal while draining" in caplog.text
+        assert "supervise: shutting down" not in caplog.text
     finally:
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.remove_signal_handler(sig)
@@ -794,3 +803,57 @@ async def test_a_stop_made_before_run_starts_ends_that_run() -> None:
     sup.stop()
     await asyncio.wait_for(runner, 5)
     assert proc.terminated.is_set()
+
+
+class _HungCrlReload:
+    """A CRL reload runner whose stop waits until it is cancelled."""
+
+    def __init__(self) -> None:
+        self.stopping = asyncio.Event()
+
+    async def stop(self) -> None:
+        self.stopping.set()
+        await asyncio.Event().wait()
+
+
+@pytest.mark.timeout(30)
+def test_a_ctrl_c_on_windows_during_the_crl_stop_keeps_the_exit_code() -> None:
+    # supervise returns 3 from inside a try whose finally stops the CRL reload. A Ctrl-C there must
+    # cut that wait, not cancel the main task, which would lose the 3.
+    previous = signal.getsignal(signal.SIGINT)
+
+    async def main() -> int:
+        crl = _HungCrlReload()
+
+        async def operator() -> None:
+            await crl.stopping.wait()
+            signal.raise_signal(signal.SIGINT)
+
+        ctrl_c = asyncio.create_task(operator())
+        try:
+            return 3
+        finally:
+            await _stop_crl_reload(crl, install_signal_handlers=True)  # type: ignore[arg-type]
+            ctrl_c.cancel()
+
+    try:
+        outcome: int | BaseException = asyncio.run(main(), loop_factory=_windows_like_loop)
+    except BaseException as exc:  # noqa: BLE001 - the escape is the defect under test
+        outcome = exc
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    assert outcome == 3
+
+
+def test_a_handler_not_installed_from_python_is_restored_as_the_default() -> None:
+    previous = signal.getsignal(signal.SIGINT)
+
+    def ours(signum: int, frame: object) -> None:
+        pass
+
+    try:
+        signal.signal(signal.SIGINT, ours)
+        _restore_signal(signal.SIGINT, ours, None)
+        assert signal.getsignal(signal.SIGINT) is signal.SIG_DFL
+    finally:
+        signal.signal(signal.SIGINT, previous)

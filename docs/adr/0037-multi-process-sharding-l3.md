@@ -167,7 +167,8 @@ that ignores every cancellation, which only an injected spawn can make, is repor
 **Note (2026-11-28, BACKLOG #5894):** a shutdown signal now only calls `Supervisor.stop()`, and
 never cancels a task. On Windows, `supervise` replaces `asyncio.run`'s own SIGINT handler while
 the supervisor runs, so a second Ctrl-C during the drain repeats the stop request instead of
-raising `KeyboardInterrupt` out of the loop; the drain finishes and exit 3 is kept. That case
-leaves the 2026-11-18 note's known-limit list. A `SystemExit` or `KeyboardInterrupt` raised inside
-a task stays on it, as does a Ctrl-C that arrives before or after the supervisor runs, which
-`asyncio.run`'s own handler still takes.
+raising `KeyboardInterrupt` out of the loop; the drain finishes and exit 3 is kept. The CRL
+reload's stop, which follows, takes a Ctrl-C the same way. That case leaves the 2026-11-18 note's
+known-limit list. A `SystemExit` or `KeyboardInterrupt` raised inside a task stays on it, as does
+at least a Ctrl-C that arrives before the supervisor starts or after the CRL reload has stopped,
+which `asyncio.run`'s own handler still takes.
