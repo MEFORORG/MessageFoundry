@@ -201,6 +201,19 @@ _REFUSALS: dict[int, tuple[str, str]] = {
 }
 _UNKNOWN_REFUSAL = ("Not done", "The engine refused this action.")
 
+#: How the engine's 503 for a claim cut off before it answered begins (BACKLOG #5903,
+#: ``ApprovalGate.approve`` in ``messagefoundry/api/approvals.py``). That 503 is not "nothing ran":
+#: a concurrent approve of the same request may hold the claim and may have run the operation, so
+#: it gets its own guidance. A test pins this against the engine's text.
+_CLAIM_INTERRUPTED = "the claim of this release was interrupted before it answered."
+_CLAIM_INTERRUPTED_REFUSAL = (
+    "Outcome unknown",
+    "The engine's claim of this release was cut off before it answered. This approve did not run "
+    "the operation, but a concurrent approve of the same request may have, so what ran is "
+    "unknown. The engine's message below says how to read the request's state. If it reads "
+    "executing, check the operation's effects before you resolve it.",
+)
+
 # The resolve's own guidance (BACKLOG #2460). Its refusals mean other things than a release's, and
 # the approve wording would send an operator to request again an operation that may already have run.
 _RESOLVE_REFUSALS: dict[int, tuple[str, str]] = {
@@ -441,6 +454,8 @@ def approval_refused(status: int, detail: str, *, resolving: bool = False) -> Ma
     engine's own message verbatim. ``resolving`` selects the resolve's own guidance."""
     table = _RESOLVE_REFUSALS if resolving else _REFUSALS
     headline, guidance = table.get(status, _UNKNOWN_REFUSAL)
+    if not resolving and status == 503 and detail.startswith(_CLAIM_INTERRUPTED):
+        headline, guidance = _CLAIM_INTERRUPTED_REFUSAL
     body = el(
         "div",
         el("h1", headline),

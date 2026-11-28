@@ -499,8 +499,11 @@ async def _outlive_caller[T](task: asyncio.Future[T], label: str, *, entry: int 
     cancelling raises :class:`OperationInterrupted` with ``label``, chaining the task's
     ``CancelledError``: a bare one would reach a caller nobody cancelled (BACKLOG #5903). The rule
     is :func:`_caller_cancelling`'s, against ``entry``: the caller's ``cancelling()`` count when it
-    entered the operation, which a caller such as :meth:`ApprovalGate.approve` takes once and
-    passes to every read, and which defaults to the count on entry here."""
+    entered the operation, which :meth:`ApprovalGate.approve` takes once and passes to its own
+    reads, the claim and its shielded writes, and which defaults to the count on entry here. A
+    helper that calls this without ``entry``, such as
+    :meth:`~messagefoundry.api.outlive.OutlivingOperations.run` inside an executor, reads its own
+    count when it starts."""
     if entry is None:
         entry = _cancel_count()
     await asyncio.wait((task,))
@@ -528,14 +531,16 @@ def _caller_cancelling(entry: int) -> bool:
 
 
 #: How an operator recovers a release row left 'executing' by a cut write (BACKLOG #5903). At least
-#: the gate's interrupted answers that name a stranded row use it. It names no owner kinds: the
-#: executing listing says, per row, whether its claim owner has lapsed and an interrupt is allowed.
+#: the gate's interrupted answers that name a stranded row use it. It names the owner kinds the
+#: interrupt route judges, as :meth:`ApprovalGate.interrupt_stranded` states them; the executing
+#: listing gives the verdict for each row.
 _STRANDED_RECOVERY = (
     "GET /approvals/executing on the engine API lists it with its claim owner and an interrupt "
     "verdict. A restart of the engine that claimed it moves it to interrupted, with no "
     "attestation, when that engine comes back under the same claim owner. Otherwise interrupt it "
-    "through the engine API's interrupt route. The route refuses a release this process is still "
-    "running. A cluster node's claim (node:<id>) is allowed once that node's heartbeat has "
+    "through the engine API's interrupt route. The route refuses a release only while the process "
+    "that serves the interrupt is running it; another engine shard, or another node, may still be "
+    "running it, so call the route on the engine that claimed it. A cluster node's claim (node:<id>) is allowed once that node's heartbeat has "
     "lapsed, as an unpinned node's old id has after it restarts. Any other owner, an engine shard "
     "or a plain engine among them, needs attest_owner_stopped, which you give only once you have "
     "checked that no engine process under that owner's name is running"
@@ -572,8 +577,10 @@ class OperationInterrupted(Exception):
     gate's shielded writes and claim. :meth:`ApprovalGate.approve` also raises it itself when the
     release's executor raises ``CancelledError`` while the approve is not cancelling. In the gate,
     "not cancelling" is :func:`_caller_cancelling`'s rule, read against the cancel count the
-    approve took on entry: a caller already cancelling on entry keeps its ``CancelledError``
-    everywhere, and only a cancel it did not send becomes this. At least the
+    approve took on entry and passed to its own reads: a caller already cancelling on entry keeps
+    its ``CancelledError`` there, and only a cancel it did not send becomes this. A helper that
+    takes no ``entry``, such as ``OutlivingOperations.run``, reads its own count when it starts.
+    At least the
     shutdown drain cancels an operation that way
     (:meth:`~messagefoundry.api.outlive.OutlivingOperations.drain`). The operation may have run
     none, some or all of its effects, so the approval gate records a release that raised it as
@@ -1652,8 +1659,10 @@ class ApprovalGate:
         least ``config_reload``, and that executor must not raise once its effects have happened,
         since a raise reads as "did not complete" and is compensated to ``failed``.
         :data:`Executor` states the rule and the case it misses."""
-        # One cancel baseline for every read below (BACKLOG #5903): a caller already cancelling on
-        # entry keeps its CancelledError, and only a cancel it did not send becomes an interruption.
+        # One cancel baseline for the gate's own reads below, the claim, the shielded writes and the
+        # executor arm (BACKLOG #5903): a caller already cancelling on entry keeps its
+        # CancelledError, and only a cancel it did not send becomes an interruption. A helper the
+        # executor awaits, OutlivingOperations.run say, reads its own count when it starts.
         entry = _cancel_count()
         row = await self._require_pending(approval_id)
         operation = row.operation
@@ -1893,8 +1902,9 @@ class ApprovalGate:
             # fault is, under its own cause. Nothing settles the row here: the claim's result is
             # gone, so whether it landed is unknown.
             log.error(
-                "approval %s: the claim was cancelled before it answered; the operation did not "
-                "run, and if its COMMIT landed the request reads 'executing'",
+                "approval %s: the claim was cancelled before it answered; this approve did not "
+                "run the operation, and if the request reads 'executing' its outcome is unknown: "
+                "a concurrent approve may hold that claim and may have run it",
                 approval_id,
             )
             self._alert_lost_audit(approval_id, attempted.action)
