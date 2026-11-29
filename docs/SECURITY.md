@@ -3161,8 +3161,9 @@ neither refusal. A
 folder holding a link is judged by the rule the file's own folder is, so a link that sits directly
 in `C:\` or `C:\ProgramData`, as Windows ships them, is refused. The file or folder vetted, or a
 name along the links it follows, that cannot be stat'ed, for any reason but nothing being there,
-is refused rather than skipped; on POSIX the policy's own read of each path still skips one that
-stops answering after that stat. On Windows a name in the path or in a link's target that holds a
+is refused rather than skipped, and on POSIX so is one whose `stat` by the policy's own read
+fails after that, past the dev/test escape too ([SERVICE.md](SERVICE.md), *A path the check
+cannot read*). On Windows a name in the path or in a link's target that holds a
 colon, or ends in a dot or a space, is refused, as `anchor_path.windows_chain` refuses it: there
 the open can reach another object than the walk would vet. The walk stats each name from the
 root, so on Windows a value or settings file is refused where the engine's account may traverse a folder above it but not read
@@ -4054,14 +4055,26 @@ queue. A lock answers as the leg's locked refusal, audited `reason=locked`. By t
 spent: the code leg has consumed the TOTP step or the single-use recovery code, with no refund.
 On the passkey leg the challenge is spent, and the sign count has moved, because the passkey did
 sign that challenge, except where the compare-and-set missed.
-**A window remains, and it is accepted.** It runs from the re-read through the factor stamp (and
-on the code leg the window stamp) to `record_login_success`, which clears both lockout counters
-unconditionally. A change landing there is not seen: for example, a run of wrong codes on another
-session of the same account can set the second-step lock there, and the passkey leg, which takes
-no account queue, would then clear it. The re-read does not check the session's expiry either;
-the rotation that follows refuses an expired session, but only after the counters are cleared.
-Closing the window would take store writes conditional on the state the re-read saw, which
-neither factor leg makes. The re-read narrows it from the whole proof check to those writes.
+**A window remains on the passkey leg, and it is accepted.** It runs from the re-read through the
+factor stamp to `record_login_success`, which clears both lockout counters unconditionally. A
+change landing there is not seen: for example, a run of wrong codes on another session of the same
+account can set the second-step lock there, and the passkey leg, which takes no account queue,
+would then clear it. The re-read does not check the session's expiry either; the rotation that
+follows refuses an expired session, but only after the counters are cleared. Closing the window
+would take a store write conditional on the state the re-read saw, which the passkey leg does not
+make. The re-read narrows it from the whole proof check to those writes.
+**The code leg makes that write (BACKLOG #5782).** Its clear and its `auth.mfa_verified` row come
+after the rotation, so a session revoked before the rotation, or lost at it, records no success
+and clears nothing. The clear is a compare-and-set on the row the re-read returned: a failure or
+a lock committed since, at least during the rotation's wait for the account's re-proof lock, is
+kept, and the success row is still written; an account disabled, re-bound or gone since, or an
+account whose session epoch moved, revokes the rotated session, best effort, and never hands back
+its token; the row's `revokes_landed` says whether the revoke landed. Any exception at the clear
+or the row also revokes the rotated session, best effort. At least an account change, a store
+refusal, a Transit Outage, a refused success row and an account record failing its seal are then
+recorded as `auth.session_rotation_failed` with `after_rotation` set, and the caller signs in
+again; at least a cancel and a code defect are re-raised after the revoke, with no such row. A
+revoke landing after the rotation and before the clear is not seen.
 
 **The password re-auth leg's lockout clear is a compare-and-set (BACKLOG #5900).** The re-proof
 decides whether a clear is due: the account holds lockout state, no lock is live, and the session
@@ -7803,7 +7816,9 @@ lock, and only once that lock has lapsed. Control 1 refuses a password-only sign
 credential is verified, so a sign-in reaches the successful-login write under a live sign-in lock
 only as a combined sign-in with both factors right. A session holder reaches it too, with a good
 TOTP or recovery code (`verify_mfa`) or a good passkey assertion (`finish_webauthn_assertion`),
-because the sign-in lock refuses neither leg and each success makes that write. Nothing reaches the
+because the sign-in lock refuses neither leg. Each success makes that write, the code leg's
+(BACKLOG #5782, from `_mfa_verified_after_rotation`) only while the row still holds what its
+re-read saw before the stamp, so a lock or failure committed since is kept. Nothing reaches the
 successful-login write under a live second-step lock, which refuses every sign-in and both of those
 legs. A good password re-proof or IdP step-up clears neither lock: the re-auth leg's clear is
 decided only with neither lock live and written only while the row still holds what the proof

@@ -299,6 +299,9 @@ untrusted data whose only authority is that it exists.** In clauses:
 8. **Wire it now and fix the findings after.** Rejected: findings 1, 2 and 4 are each sufficient on
    their own to make delivery unsound, and wiring places the drain on `SessionStart` and `Stop` in
    every session in the repo at once.
+   **NOTE 2026-11-29.** The installer now also wires the drain on `UserPromptSubmit`, a
+   non-consuming event, so mail that lands while a session sits idle is shown before its next turn.
+   `docs/SESSION-MAIL.md`, *When mail is shown*, is the record. The text above is left as written.
 
 ## Consequences
 
@@ -326,6 +329,10 @@ The queue cannot enter a commit or a `push --mirror` by construction rather than
   the drain is deliberately not on `PreToolUse` (measured on this repo's recent transcripts at 19.0
   tool calls per turn at the mean, a `PreToolUse` matcher would pay that spawn about 19 times per
   turn for the same practical latency).
+  **NOTE 2026-11-29.** Mail is now also shown at `UserPromptSubmit`, without consuming it, so mail
+  that arrived while a session was idle reaches the next turn at its start rather than its end. That
+  adds one drain per prompt; the retention sweeps are skipped there. `docs/SESSION-MAIL.md`, *When
+  mail is shown*, is the record. The bullet above is left as written.
 
 **Out of scope** — Any use as a PHI or secrets carrier (D10 forbids it). Cross-machine mail: the
 queue is one repo's `.git` directory on one filesystem. Authenticated senders. Ordering guarantees

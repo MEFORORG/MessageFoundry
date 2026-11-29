@@ -35,7 +35,7 @@
       PreToolUse Edit|Write|MultiEdit|Notebook -> scripts/hooks/collision_gate.ps1   (refuse a file a live session is changing)
       Stop                                  -> scripts/hooks/runbook-done-prompt.ps1 (this turn opened a batch PR and ran no --done: block once with the command)
       UserPromptSubmit                      -> scripts/hooks/announce-session.ps1    (tell the peers you exist, and what you intend)
-      SessionStart, Stop                    -> scripts/hooks/mail-drain.ps1          (deliver session mail)
+      SessionStart, UserPromptSubmit, Stop  -> scripts/hooks/mail-drain.ps1          (deliver session mail)
       Stop                                  -> scripts/hooks/seat-record.ps1         (record this seat's episode)
       Stop                                  -> scripts/hooks/wiki-write-prompt.ps1   (after real work, ask for one fleet wiki note)
       SessionStart, UserPromptSubmit        -> scripts/hooks/runbook-take-prompt.ps1 (a held batch the runbook reads FREE: give the session the --take command)
@@ -49,7 +49,7 @@
     pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Status
     pwsh -NoProfile -File scripts\coord\install-coordination.ps1
     pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Uninstall
-    pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Only UserPromptSubmit -Uninstall
+    pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Script announce-session -Uninstall
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -75,9 +75,10 @@ param(
     # scripts/worktree/install-gate.ps1 already loops the roots this way; this is that precedent applied
     # to the coordination hooks.
     [string[]]$SettingsPath,
-    # Limit the operation to these events (install, uninstall and -Status alike). Announce lives on its
-    # own event, so `-Only UserPromptSubmit -Uninstall` removes it WITHOUT disarming the collision gate
-    # or the SessionStart banner. Without this the only 2am remedy is a hand-edit of the user settings.
+    # Limit the operation to these events (install, uninstall and -Status alike). `-Only
+    # UserPromptSubmit -Uninstall` removes every UserPromptSubmit row (at least announce, the runbook
+    # take prompt and the mail drain) WITHOUT disarming the collision gate or the SessionStart banner. To
+    # remove the announce row ALONE, the 2am remedy, use `-Script announce-session -Uninstall`.
     [string[]]$Only,
     [string[]]$Except,
     # Limit to the rows whose Script matches. -Only filters by EVENT, and an event can carry more than
@@ -129,7 +130,8 @@ $MARKER = "mefor-coord"
 #    contains neither string, in either direction.
 #  - The blast radii differ. A SessionStart/PreToolUse failure degrades coordination; a
 #    UserPromptSubmit failure can block the user's prompt outright. Being able to remove announce
-#    (-Only UserPromptSubmit -Uninstall) without disarming the collision gate is worth one literal.
+#    (-Script announce-session -Uninstall) without disarming the collision gate or the other
+#    UserPromptSubmit rows is worth one literal.
 # It is also NOT "mefor-web-announce": the messagefoundry-website repo's live entry sits in this same
 # user settings file (verified), and neither string contains the other, so neither installer can
 # delete the other's hook.
@@ -154,7 +156,9 @@ $WAKE_MARKER = "mefor-wake"
 # No one of the five contains another in either direction, so no installer can strip a sibling's row.
 # Its own blast radius is small by design -- a Stop hook that fails records nothing that turn and
 # costs the session nothing -- but it is separate so the recorder can be removed
-# (-Only Stop -Uninstall) without disarming the mail drain, which shares the Stop event.
+# (-Script seat-record -Uninstall) without disarming the mail drain, which shares the Stop event.
+# NOT -Only Stop -Uninstall: that filters by event, so it strips EVERY Stop row, the mail drain's
+# consuming Stop row included.
 $SEAT_MARKER = "mefor-seat"
 
 # A marker for the runbook done prompt (scripts/hooks/runbook-done-prompt.ps1), deliberately not
@@ -316,14 +320,19 @@ $WIRING = @(
     @{ Event = "Stop"; Matcher = $null; Script = "scripts/hooks/runbook-done-prompt.ps1"; Timeout = 25; Msg = "Checking for an unrecorded runbook batch PR"; Marker = $BATCH_DONE_MARKER; Shim = "notice"
         Notice = "[runbook] scripts/hooks/runbook-done-prompt.ps1 is missing from this checkout -- the runbook done prompt is wired but resolving nothing." }
     @{ Event = "UserPromptSubmit"; Matcher = $null; Script = "scripts/hooks/announce-session.ps1"; Timeout = 15; Msg = "Announcing to sessions in this repo"; Marker = $ANNOUNCE_MARKER; Shim = "announce" }
-    # The async mail drain, on TWO events and deliberately not on PreToolUse.
-    #   SessionStart -- mail that was waiting before you arrived.
-    #   Stop         -- mail that landed during the turn. The docs are explicit that injecting at Stop
-    #                   resumes rather than ends the conversation, so the session can act on it.
+    # The async mail drain, on THREE events and deliberately not on PreToolUse.
+    #   SessionStart     -- mail that was waiting before you arrived.
+    #   UserPromptSubmit -- mail that landed while the session sat idle at a prompt; without this row it
+    #                       was shown only at the end of the next turn. The event is NON-CONSUMING in
+    #                       mail-drain.ps1, so the next Stop shows the mail again and consumes it.
+    #                       docs/SESSION-MAIL.md, "When mail is shown", holds the measurement and cost.
+    #   Stop             -- mail that landed during the turn. The docs are explicit that injecting at
+    #                       Stop resumes rather than ends the conversation, so the session can act on it.
     # Measured on this repo's recent transcripts: 19.0 tool calls per turn at the mean. A PreToolUse
-    # matcher would pay the ~366ms spawn ~19 times per turn for the same practical latency, which is
-    # exactly the standing tax that keeps steer-inject opt-in. Stop pays it once.
+    # matcher would pay the ~366ms spawn ~19 times per turn, which is exactly the standing tax that
+    # keeps steer-inject opt-in. Stop and UserPromptSubmit each pay one drain per turn.
     @{ Event = "SessionStart"; Matcher = $null; Script = "scripts/hooks/mail-drain.ps1"; Timeout = 20; Msg = "Checking session mail"; Marker = $MAIL_MARKER; Shim = "std" }
+    @{ Event = "UserPromptSubmit"; Matcher = $null; Script = "scripts/hooks/mail-drain.ps1"; Timeout = 20; Msg = "Checking session mail"; Marker = $MAIL_MARKER; Shim = "std" }
     @{ Event = "Stop"; Matcher = $null; Script = "scripts/hooks/mail-drain.ps1"; Timeout = 20; Msg = "Checking session mail"; Marker = $MAIL_MARKER; Shim = "std" }
     # Stop, not UserPromptSubmit: the recorder is exercised at ACCOUNT-SWITCH frequency (days), so a
     # per-prompt spawn would be a standing tax for a rare path. Timeout 25 covers seat.ps1's git calls

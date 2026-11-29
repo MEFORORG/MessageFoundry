@@ -2312,12 +2312,14 @@ another host.
 When the check cannot finish, or finds that the path leads to another host, a WARNING names the
 kind of cause, never the path; the path is logged at DEBUG only. At least where the build or the
 lane check judges the value, the WARNING also names the connection and the keyword. The value is judged as the text
-the build sends, so `0` is checked as the path `0`. On Windows each entry of an `SSLCAPATH` folder
-takes the same check, since the driver opens a `<hash>.0` entry there by name: an entry that leads
-to another host, or one the check cannot finish, refuses the value, and so does a folder the engine
-cannot list or one holding more entries than the cap `transports.database._MAX_CAPATH_ENTRIES`
-names. A missing folder, or a value that names a file, is left to the driver. The build runs
-these checks itself, so every build judges the entries and a refusal fails it. A running engine
+the build sends, so `0` is checked as the path `0`. On Windows an entry check judges
+each entry of an `SSLCAPATH` folder too, since the driver opens a `<hash>.0` entry there by name: a
+folder the engine cannot list, or one holding more entries than the cap
+`transports.database._MAX_CAPATH_ENTRIES` names, refuses the value, and so does an entry the entry
+check finds leads to another host or cannot finish. A plain entry takes one `lstat` there, not the
+path check, so it is not refused for what only that check reads. A missing folder, or a value
+that names a file, is left to the driver. The build runs these checks itself, so every build
+judges the entries and a refusal fails it. A running engine
 builds a connector in a worker thread, off its event loop, at least at a lane start (at boot, at
 an operator start and when a reload or a DR activation binds a lane), in a reload's build check,
 a dry-run reload's included, and its rebuilds, and in a connection test. What happens to a build
@@ -2326,17 +2328,19 @@ at any of these points when the executor cannot run it is stated once, in
 `reason`*. `messagefoundry check` runs no event loop, so it
 builds in place.
 The lane check runs this check again on all four
-keywords, and on Windows on the folder entries too, at least when the lane is built or an operator starts it and before a reload that builds it or keeps it
-running, so a path that leads to another host after the build is refused there as a setting.
+keywords, and on Windows the entry check above on the folder entries too, at least when the lane is built or an operator starts it and before a reload that builds it or keeps it
+running, so what the build's checks would refuse of a path that leads to another host after the
+build is refused there as a setting.
 The check is defence in depth, not a guarantee. It misses at least: links to some object paths;
 paths that change after a check, an entry added to an `SSLCAPATH` folder included; who can write
-an `SSLCAPATH` folder; and, on POSIX, anything beyond the spelling. The owner, 2026-11-03,
+an `SSLCAPATH` folder; a DOS device name in an `SSLCAPATH` entry or its folder;
+and, on POSIX, anything beyond the spelling. The owner, 2026-11-03,
 accepted two of these as recorded limits: a path that changes after a check, which also leaves
 the anchor check below a swap window, and the contents of an `SSLCAPATH` folder, which that
-anchor check does not read either. Where each entry leads is now checked as above (vault BACKLOG
-#5197). The rest of the second limit stands, at least: who can write the folder or its entries,
-and what an entry holds, since no entry takes the content checks or the audit an `SSLCA` file
-takes below. The check does not change the value sent to the driver.
+anchor check does not read either. Where each entry leads is now checked by the entry check above,
+with the misses listed above (vault BACKLOG #5197). The rest of the second limit stands, at
+least: who can write the folder or its entries, and what an entry holds, since no entry takes the
+content checks or the audit an `SSLCA` file takes below. The check does not change the value sent to the driver.
 
 This is a rule about keywords. It assumes `odbc_driver` names a network database driver that
 reads `SERVER` as its target.
@@ -2369,7 +2373,7 @@ too, and a pipe or device is refused unread. **What it does not
 cover**, at least: a running lane's pool goes on reading the file at each new connect until the
 lane is rebuilt, even after a later check refuses it; any check-then-load leaves a swap window, as
 for `SSLKEY`; and an `SSLCAPATH` directory is not checked this way at all, though its entries
-take the file-keyword check above. The swap window and the rest of the `SSLCAPATH` limit are the
+take the entry check above. The swap window and the rest of the `SSLCAPATH` limit are the
 recorded limits that paragraph names. A padded or boolean value of any file keyword is refused here too, as the build refuses it, before
 any spelling is read.
 
@@ -2727,18 +2731,35 @@ A `DatabaseRef(...)` reference sync reads a partner database too, so it gets the
   is declared. An `env()` value is refused by the build check, which `messagefoundry check` runs in
   its build leg when the config has a `messagefoundry.toml`, and at each sync.
 - **The statement timeout.** `DatabaseRef(statement_timeout=…)`, whole seconds, bounds each
-  statement call of the sync, the execute and each fetch, not the statement or the pass as a whole,
-  by the DATABASE connector's rule: unset is 30 s, `0` is no limit, and at least a
+  statement call of the sync, the execute and each fetch, as the ODBC query timeout, and also the
+  statement as a whole, from the cursor to its close, on the wall clock, at the value plus one
+  second. The extra second makes it likelier, not certain, that a call the driver cuts itself ends
+  before the engine abandons it. It is read by the
+  DATABASE connector's rule: unset is 30 s, `0` is no limit, and at least a
   negative, fractional or boolean value, or one above `2**31 - 1`, the largest value pyodbc takes on every platform, is refused
   when declared, an `env()` value by the build check and at each sync. A call that runs past it
   fails that sync as `ReferenceStatementTimedOut` at least on `HYT00`, the one state read as this
   timeout, and the last-good snapshot keeps serving; a driver that refuses the
   value fails it as `ReferenceStatementTimeoutRefused`. The 30 s default is the same value as
   the `[store].command_timeout` default, not read from it, and a large set's statement can need
-  more. Nothing bounds a call in at least these cases: at `0`, on a pool the engine could not
-  track, or on a driver connection that carries no timeout; the last two are logged at WARNING. In
-  those cases an uncancelled
-  statement holds the sequential sync pass, and every other set's sync behind it, until it returns.
+  more. The driver does not cut a call in at least these cases: at `0`, on a pool the engine could
+  not track, or on a driver connection that carries no timeout; the last two are logged at
+  WARNING. On a driver connection with no timeout, the wall-clock bound still ends that set's
+  statement: the pass moves on, and the abandoned call keeps its connection, and a worker thread,
+  until it returns. Each later pass can abandon another such call, so a source that never returns
+  can leave at least one held connection, server session and thread per pass. The login role
+  probe that runs before the statement is not under the wall-clock bound; it runs at least on a
+  set's first sync, after its login, server or database changes, and on each pass after a probe
+  that did not run. On a pool the engine could not track, the pool
+  close can still wait for the abandoned call. A statement that fails, or fetches its rows, and
+  then overruns the bound in its cursor close keeps that outcome. At `0` nothing
+  bounds the statement, so an uncancelled one holds the sequential sync pass, and every other
+  set's sync behind it, until it returns. A cursor the driver refuses with `HYC00` or `HY092`
+  fails as `ReferenceStatementTimeoutRefused` only where the pool set a non-zero
+  `statement_timeout` and the connection holds a non-zero query timeout. On such a pool with no
+  timeout on the handle, it fails as a permanent configuration fault that does not name
+  `statement_timeout`, since none reached the cursor; at `statement_timeout = 0` it is classified
+  as any other driver refusal of a cursor. A DATABASE connection reads it by the same rule.
 - **The result must fit the declared columns.** At least these refusals apply. A `key_column` or
   `value_column` the result lacks, or holds twice, as a join can, fails the sync as
   `ReferenceColumnMismatch`, and so does a result with no `value_column` set that holds any column
@@ -4936,8 +4957,13 @@ Facts that are easy to get wrong, stated plainly first:
   SQLSTATE class `08`, class `40`, `HYT00` and `HYT01`. A driver that takes it on the
   connection but refuses the ODBC query timeout on a cursor refuses every cursor; a send and the
   connection test read `HYC00` or `HY092` there as the same configuration fault, while a poll,
-  mark or lookup reports it as an ordinary failure whose error names `statement_timeout`. Such a
-  connection needs `0`. Both
+  mark or lookup reports it as an ordinary failure whose error names `statement_timeout`. It is
+  read so only where the connection's driver handle holds a non-zero query timeout. Such a
+  connection needs `0`. With none on
+  the handle, on a pool that set a non-zero value, no query timeout reached the cursor: a send and
+  the connection test read the refusal as a distinct permanent configuration fault that does not
+  name `statement_timeout`, and a send stops the lane; a poll, mark or lookup reports an ordinary
+  failure. At `0` it is classified as any other. Both
   refusals are readings of pyodbc's documentation and source, not measurements. A `DatabaseRef` reference sync
   takes `statement_timeout` too, 30 s unset, by the SQL Server preset's rule (*A `DatabaseRef`
   statement passes the same gate, and a row ceiling*). The connector also exposes `connect_timeout` (default 15 s, a
@@ -5318,7 +5344,7 @@ reading this page already applies to a file the scan never opened.
 | EMAIL (SMTP) destination | `timeout_seconds` 30 s passed to the `smtplib` constructor (covers connect and each command) | the SMTP session is closed per send | SMTP errors classified transient vs permanent | `RetryPolicy` |
 | DIRECT (S/MIME over SMTP) | `timeout_seconds` 30 s on the `smtplib` constructor | as EMAIL; key/cert material is loaded once at construction | as EMAIL, plus the send-time certificate check before anything is built or dialled: expired or not yet valid → configuration fault (`direct-cert-validity:<setting>:<bound>`), the lane stops and the queue stays under the default `credential_fault_policy` | `RetryPolicy`, except that certificate class, which stops the lane (or dead-letters under `credential_fault_policy = "dead_letter"`) |
 | DATABASE destination / poll source / `db_lookup` | `connect_timeout` 15 s (**login** timeout only, both dialects), `acquire_timeout` 30 s on the pool borrow and `statement_timeout` on each statement, 30 s on the SQL Server preset and on a generic Microsoft driver, and `0` on any other generic driver, unless set (`0` = no limit; BACKLOG #5756). For `db_lookup` there is additionally a 30 s Handler-side **result bridge** (`pipeline/wiring_runner.py::_LOOKUP_RESULT_TIMEOUT_SECONDS`) that releases the transform worker; it does **not** cancel the statement, which completes on the loop and only then releases its connection | every acquire is paired with a `pool.release()` in `finally`; the pool is closed on connection stop | an acquire expiry raises a **transient** PHI-free `DeliveryError`; SQLSTATE drives transient vs permanent | `RetryPolicy`. `db_lookup` itself is **single-shot** — it raises into the Handler |
-| Reference-set sync (`DatabaseRef`) | `connect_timeout` 15 s (**login** timeout), `acquire_timeout` 30 s on the pool borrow and `statement_timeout` 30 s on each statement call (execute, each fetch) unless set (`0` = no limit; at least the unbounded cases are listed under *The statement timeout*, in *A `DatabaseRef` statement passes the same gate, and a row ceiling*) | the connection is released and the throwaway pool closed in nested `finally` blocks | a sync error (including an acquire expiry) is logged, the AlertSink fires and the previous snapshot keeps serving | one attempt per `refresh_seconds` (default 3600) — **no inner retry** |
+| Reference-set sync (`DatabaseRef`) | `connect_timeout` 15 s (**login** timeout), `acquire_timeout` 30 s on the pool borrow and `statement_timeout` 30 s on each statement call (execute, each fetch) and on the statement as a whole, at the bound *The statement timeout* states, unless set (`0` = no limit; at least the unbounded cases are listed under *The statement timeout*, in *A `DatabaseRef` statement passes the same gate, and a row ceiling*) | the connection is released and the throwaway pool closed in nested `finally` blocks | a sync error (including an acquire expiry) is logged, the AlertSink fires and the previous snapshot keeps serving | one attempt per `refresh_seconds` (default 3600) — **no inner retry** |
 | Internal sources — Timer / Loopback / PassThrough | n/a — no socket, no timeout | the worker task is cooperatively cancelled on stop | n/a | n/a |
 | Engine API + `/ui` + `/ws/stats` (`[api].port`) | uvicorn defaults (the engine passes no `timeout_keep_alive`) | the ASGI lifespan calls `engine.stop()`, cancelling every worker | throttled requests get `429` + an audit row | n/a — the caller retries |
 | Reverse proxy → engine segment (`[api].trusted_proxies`) | **none the engine owns** — the proxy's timeouts govern | connection lifetime is the proxy's | operator-owned | n/a |
@@ -5335,7 +5361,7 @@ reading this page already applies to a file the scan never opened.
 | AI broker (`[ai].endpoint`) | 60 s — a **hard-coded module constant, not operator-configurable** (`[ai]` has no timeout field) | the response is context-managed; the call runs off the event loop via `to_thread` | a mis-configuration, an un-allowlisted host, or an HTTP error raises to the API route | **single-shot** — one POST per assist, no retry |
 | DR backup destination (`[backup].destination`, ADR 0049) | **no engine-owned timeout** — filesystem / SMB-redirector I/O, the same posture as the File connector | handles are context-managed; the archive is fsync'd, then verified, and only then renamed onto its canonical name | a failed or verify-failed run is logged + audited and keeps a `.failed` name, so it is never a keep-N candidate — in that prune or any later one (ADR 0049) | **single-shot per scheduled pass** — retried only by the next daily pass |
 | Vault Transit — store DEK unwrap (`MEFOR_STORE_VAULT_ADDR`, `[store].key_provider = vault`, ADR 0019) | **30 s, inherited — not MEFOR-owned.** The client is built as `hvac.Client(url=…, token=…)` with **no timeout argument**, so the bound is `hvac.adapters.Adapter.__init__`'s own `timeout=30` default (`requests` itself has **no** default timeout — without hvac's, this hop would block forever). `hvac>=2.3.0` is the pinned floor; **no MEFOR setting exists** | the `hvac` client is short-lived per unwrap | **fail-closed** — the store refuses to open | **single-shot** — one request per unwrap |
-| Vault Transit — bulk at-rest cipher (`MEFOR_STORE_TRANSIT_KEY`, `[store].cipher_provider = vault_transit`, ADR 0138) | **5 s connect, 30 s per socket read, MEFOR-owned** (`TRANSIT_REQUEST_TIMEOUT_S` in `store/crypto_transit.py`, BACKLOG #5983), not operator-configurable, on **every round trip**, one cell or a batch of up to `BATCH_MAX_ITEMS` cells (`store/crypto.py`, vault BACKLOG #6706). It does not bound a whole call: at least name resolution is untimed, the read figure applies per socket read, and one call can send several requests. Some calls still run on the event loop | one `hvac.Client` **per thread** that calls the cipher: the thread that builds the cipher uses the client built with it, and any other thread builds its own when it first needs one. The cipher never closes a thread's client from another thread. A store close closes the closing thread's client and marks the others stale; each other thread releases its own at least on its next Transit request, which builds a new client, or when it ends before interpreter shutdown (`TransitCipher._client`, `close_connections`, BACKLOG #5963) | Table A's row for this hop says what a failure raises and which failures refuse the open | a single value is **single-shot**, and a refused, 400 or unechoed batch is resent value by value; the stage's own re-claim is what retries |
+| Vault Transit — bulk at-rest cipher (`MEFOR_STORE_TRANSIT_KEY`, `[store].cipher_provider = vault_transit`, ADR 0138) | **5 s connect, 30 s per socket read, MEFOR-owned** (`TRANSIT_REQUEST_TIMEOUT_S` in `store/crypto_transit.py`, BACKLOG #5983), not operator-configurable, on **every round trip**, one cell or a batch of up to `BATCH_MAX_ITEMS` cells (`store/crypto.py`, vault BACKLOG #6706). It does not bound a whole call: at least name resolution is untimed, the read figure applies per socket read, and one call can send several requests. Some calls still run on the event loop | one `hvac.Client` **per thread** that calls the cipher: the thread that builds the cipher uses the client built with it, and any other thread builds its own when it first needs one. The cipher never closes a thread's client from another thread. A store close closes the closing thread's client, closes, best effort, the connections idle at that moment in every other thread's pools (`_close_idle_connections` says what it can miss), leaving any connection a request has checked out, and marks the others stale; each other thread releases its own client at least on its next Transit request, which builds a new client, or when it ends before interpreter shutdown (`TransitCipher._client`, `close_connections`, BACKLOG #5963) | Table A's row for this hop says what a failure raises and which failures refuse the open | a single value is **single-shot**, and a refused, 400 or unechoed batch is resent value by value; the stage's own re-claim is what retries |
 | Vault KV v2 (`MEFOR_SECRETS_VAULT_ADDR`) | **30 s, inherited — not MEFOR-owned**: the same `hvac.Client(url=…, token=…)` construction with no timeout argument, so the same `hvac.adapters.Adapter` `timeout=30` default applies | a new `hvac.Client` is built on **every** secret resolution (`VaultSecretProvider.resolve`), used for that one read and never cached; nothing in the engine closes it, so its connection is left to garbage collection | **fail-closed** — the connector refuses to build | **single-shot** — one request per read |
 | Alerts — SMTP sink (`[alerts].email_smtp_host`) | `[alerts].email_timeout` 30 s on the `smtplib` constructor | one connection per send, closed after the send | the failure is **swallowed and logged**, never propagated onto the message path | **single-shot** — no retry |
 | Alerts — per-user security-event email (`[auth].notify_security_events`) | the same `[alerts].email_timeout` 30 s on the `smtplib` constructor (it reuses the operator transport) | the session is closed per send; the send runs off the event loop via `to_thread` | swallowed and logged, never propagated onto the login/admin path | **single-shot** — no retry |

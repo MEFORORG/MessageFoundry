@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import hashlib
 import json
 import logging
@@ -1879,10 +1878,10 @@ async def test_a_directory_unlistable_only_at_the_trust_walk_is_audited_unreadab
     from messagefoundry.config import wiring
 
     cfg = (tmp_path / "cfg").resolve()
-    walked = wiring.config_source_trust_paths
+    walked = wiring._config_source_trust_lists
     lost = False
 
-    def _walk(directory: Path, **kwargs: Any) -> list[Path]:
+    def _walk(directory: Path, **kwargs: Any) -> tuple[list[Path], list[Path]]:
         nonlocal lost
         lost = True  # the share drops as the walk starts, after the load's own check listed it
         return walked(directory, **kwargs)
@@ -1896,7 +1895,7 @@ async def test_a_directory_unlistable_only_at_the_trust_walk_is_audited_unreadab
             Engine, "_reload_snapshot_blocking", staticmethod(lambda path, value_file=None: None)
         )
         _lose_after_one_listing(monkeypatch, cfg, lambda _listing: lost, answers_is_dir=True)
-        monkeypatch.setattr(wiring, "config_source_trust_paths", _walk)
+        monkeypatch.setattr(wiring, "_config_source_trust_lists", _walk)
         r = await c.post("/config/reload", json={}, headers=op)
         monkeypatch.undo()
     assert lost, "the trust walk never ran, so this measured the first check"
@@ -1913,9 +1912,9 @@ async def test_a_directory_moved_away_during_the_trust_walk_listing_is_not_found
     from messagefoundry.config import wiring
 
     cfg = tmp_path / "cfg"
-    walked = wiring.config_source_trust_paths
+    walked = wiring._config_source_trust_lists
 
-    def _moved_then_walked(directory: Path, **kwargs: Any) -> list[Path]:
+    def _moved_then_walked(directory: Path, **kwargs: Any) -> tuple[list[Path], list[Path]]:
         if cfg.exists():
             cfg.rename(tmp_path / "moved")
         return walked(directory, **kwargs)
@@ -1924,7 +1923,7 @@ async def test_a_directory_moved_away_during_the_trust_walk_listing_is_not_found
     await _add(service, "op", Role.ADMINISTRATOR)
     async with _client(engine, service, NOT_GATED, raise_app_exceptions=False) as c:
         op = await _token(c, "op")
-        monkeypatch.setattr(wiring, "config_source_trust_paths", _moved_then_walked)
+        monkeypatch.setattr(wiring, "_config_source_trust_lists", _moved_then_walked)
         r = await c.post("/config/reload", json={}, headers=op)
         monkeypatch.undo()
     assert (tmp_path / "moved").is_dir(), "the directory was never moved, so nothing was measured"
@@ -1957,6 +1956,19 @@ async def test_a_directory_moved_away_before_its_windows_access_read_is_not_foun
     assert [d["reason"] for d in await _failed_reload_rows(engine)] == ["not_found"]
 
 
+def _windows_enforcer(probes: Any) -> Any:
+    """The Windows enforcer over ``probes``, in place of ``_check_trusted_paths``. It drops the
+    POSIX arm's ``unvetted`` option, which the Windows arm does not take: there a failed read goes
+    to ``refuse``."""
+    from messagefoundry.config import wiring
+
+    def check(paths: Any, **options: Any) -> None:
+        options.pop("unvetted", None)
+        wiring._enforce_windows_paths(paths, probes, **options)
+
+    return check
+
+
 def _windows_check_moving_away(tmp_path: Path, answer: Any) -> Any:
     """The pure Windows enforcer over a fake reader that answers ``cfg``'s own read with
     ``answer`` and moves ``cfg`` away as it reads it; every other path reads clean."""
@@ -1973,7 +1985,7 @@ def _windows_check_moving_away(tmp_path: Path, answer: Any) -> Any:
     probes = wiring._WinConfigSourceProbes(
         self_sid=_SELF, read_path=_read_path, owner_in_admins=_never_admin
     )
-    return functools.partial(wiring._enforce_windows_paths, probes=probes)
+    return _windows_enforcer(probes)
 
 
 async def test_a_policy_refusal_then_a_directory_moved_away_is_invalid_config_inline(
@@ -2054,7 +2066,7 @@ def _lose_the_share_at_the_access_read(monkeypatch: pytest.MonkeyPatch, cfg: Pat
     monkeypatch.setattr(
         wiring,
         "_check_trusted_paths",
-        functools.partial(wiring._enforce_windows_paths, probes=probes),
+        _windows_enforcer(probes),
     )
     _lose_after_one_listing(monkeypatch, cfg, lambda _listing: lost[0], answers_is_dir=True)
     return lost

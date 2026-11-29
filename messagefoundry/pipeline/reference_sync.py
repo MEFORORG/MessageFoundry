@@ -97,7 +97,8 @@ class ReferenceRowCeilingExceeded(ReferenceSyncError):
 
 
 class ReferenceStatementTimedOut(ReferenceSyncError):
-    """A ``DatabaseRef`` statement ran past its ``statement_timeout`` (``HYT00``)."""
+    """A ``DatabaseRef`` statement ran past its ``statement_timeout``: a call the driver cut with
+    ``HYT00``, or the engine's wall-clock bound (docs/CONNECTIONS.md, *The statement timeout*)."""
 
 
 class ReferenceStatementTimeoutRefused(ReferenceSyncError):
@@ -123,6 +124,12 @@ class ReferenceKeyRefused(ReferenceSyncError):
 
 #: The SQLSTATE a statement that ran past its ODBC query timeout fails with.
 _STATEMENT_TIMEOUT_STATE = "HYT00"
+
+#: How far past ``statement_timeout`` the wall-clock bound of a whole statement fires. It makes it
+#: likelier that a call the driver cuts itself (``HYT00``, a clean close) ends before the bound,
+#: and guarantees nothing: cursor allocation and earlier calls spend from the same budget, and the
+#: driver's timer restarts on each call.
+_DEADLINE_GRACE_S = 1.0
 
 
 @dataclass(frozen=True)
@@ -335,7 +342,6 @@ async def _load_database_source(
     open is not probed, and a probe that did not run is not remembered, so the next pass probes
     either again."""
     from messagefoundry.transports.database import (
-        _QUERY_TIMEOUT_REFUSED_STATES,
         LoginRoleVerdict,
         _apply_statement_timeout,
         _bound_statements,
@@ -343,6 +349,7 @@ async def _load_database_source(
         _close_pool_bounded,
         _cursor_refusal_discards,
         _cursor_refused,
+        _cursor_refused_the_timeout,
         _log_sqlstate,
         _login_timeout,
         _make_pool,
@@ -394,10 +401,8 @@ async def _load_database_source(
         login_timeout=_login_timeout(settings, "DATABASE reference source"),
     )
     # Every borrow from this pool carries the statement timeout, as a DATABASE connector's does
-    # (BACKLOG #5756). A non-zero value bounds each statement call (execute, each fetch) as the ODBC
-    # query timeout, not the pass as a whole. Nothing bounds it at least at 0, on a pool that could
-    # not be tracked, or on a driver connection with no timeout (both logged at WARNING; see
-    # _bound_statements and _apply_statement_timeout).
+    # (BACKLOG #5756). What it bounds, and where it does not, is stated once, in docs/CONNECTIONS.md,
+    # *The statement timeout*; the wall-clock half is the deadline below (BACKLOG #5891).
     _bound_statements(pool, statement_timeout)
     try:
         # What names the login, never the password, so the remembered key holds no credential.
@@ -424,40 +429,70 @@ async def _load_database_source(
         timed_out = False
         discard = False
         cur: Any = None
+        fetched = False
+        outcome: Exception | None = None  # the statement's own failure, kept past a slow close
+        # The wall-clock bound of the statement as a whole, cursor to cursor close (BACKLOG #5891),
+        # since the ODBC query timeout bounds each call only, and only where the driver honours it.
+        # It sits outside the finally below, so the finally sees its cancellation as a cancel and
+        # hands the connection back once the abandoned call returns (_close_and_release), rather
+        # than waiting for that call here. The close stays inside it: after a refusal it may still
+        # discard unread rows. 0 sets none. Only its own expiry is a timeout: the handler below
+        # re-raises any TimeoutError the deadline did not cause, and an outside cancel stays one.
+        bound = statement_timeout + _DEADLINE_GRACE_S if statement_timeout else None
         try:
-            try:
-                cur = await conn.cursor()
-            except Exception as exc:
-                # A driver that takes the connection timeout but refuses it on a cursor refuses
-                # every cursor (docs/CONNECTIONS.md, the statement_timeout facts). The states are
-                # the connector's own, read as _cursor_refused reads them, so the two cannot drift.
-                state = _log_sqlstate(exc)
-                if not statement_timeout or state not in _QUERY_TIMEOUT_REFUSED_STATES:
-                    # Any other driver refusal is the connection's failure, classified as a
-                    # DATABASE connector's is, and the handle is not lent again (BACKLOG #5749).
-                    refused = _cursor_refused(exc, pool)
-                    if refused is None:
-                        raise
-                    discard = _cursor_refusal_discards(refused)
-                    raise refused from exc
-                timeout_refused = True  # raised below, outside the handler
-            if cur is not None:
+            async with asyncio.timeout(bound) as deadline:
                 try:
-                    await cur.execute(statement)
-                    columns = [d[0] for d in cur.description]
-                    rows = await _fetch_reference_rows(cur, limit, name)
-                except Exception as exc:
-                    # Read as this setting firing only where one was set.
-                    if not statement_timeout or _sqlstate(exc) != _STATEMENT_TIMEOUT_STATE:
+                    try:
+                        try:
+                            cur = await conn.cursor()
+                        except Exception as exc:
+                            # The connector's own reading of a refused cursor, so the two agree,
+                            # read once and handed on.
+                            state = _log_sqlstate(exc)
+                            if state is not None and _cursor_refused_the_timeout(state, pool, conn):
+                                timeout_refused = True  # raised below, outside the handler
+                            else:
+                                # Any other driver refusal is the connection's failure, classified
+                                # as a DATABASE connector's is, and the handle is not lent again
+                                # (BACKLOG #5749).
+                                refused = _cursor_refused(exc, pool, conn, refused_timeout=False)
+                                if refused is None:
+                                    raise
+                                discard = _cursor_refusal_discards(refused)
+                                raise refused from exc
+                        if cur is not None:
+                            try:
+                                await cur.execute(statement)
+                                columns = [d[0] for d in cur.description]
+                                rows = await _fetch_reference_rows(cur, limit, name)
+                                fetched = True
+                            except Exception as exc:
+                                # Read as this setting firing only where one was set.
+                                if (
+                                    not statement_timeout
+                                    or _sqlstate(exc) != _STATEMENT_TIMEOUT_STATE
+                                ):
+                                    raise
+                                timed_out = True  # raised below, outside the handler
+                    except Exception as exc:
+                        outcome = exc  # kept if the close below then overruns the deadline
                         raise
-                    timed_out = True  # raised below, outside the handler: driver text is withheld
-        finally:
-            # A cancellation returns the connection only once its statement and cursor close have
-            # ended (BACKLOG #2394). The pool close below stops waiting for such a held connection
-            # at a bound, so once a stop cancels this sync, a statement with no time limit does not
-            # hold that stop. An uncancelled statement's calls are bounded by statement_timeout
-            # except in the cases the comment at the _bound_statements call above lists.
-            await _close_and_release(pool, conn, cur, discard=discard)
+                finally:
+                    # A cancellation, the deadline's included, returns the connection only once
+                    # its statement and cursor close have ended (BACKLOG #2394), and does not wait
+                    # for them. The pool close below stops waiting for such a held connection at a
+                    # bound where the pool is tracked (docs/CONNECTIONS.md, *The statement
+                    # timeout*, names where it is not).
+                    await _close_and_release(pool, conn, cur, discard=discard)
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            # A deadline that fired in the close keeps the outcome the statement already had:
+            # the rows it fetched, or the failure it raised.
+            if outcome is None and not fetched:
+                timed_out = True
+        if outcome is not None:
+            raise outcome  # its own traceback; outside the handler, so no timeout is chained
     finally:
         await _close_pool_bounded(pool, "DATABASE reference source")
     if timeout_refused:

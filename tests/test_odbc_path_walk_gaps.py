@@ -696,8 +696,9 @@ def test_closing_step_4_a_local_sslcapath_folder_passes(
 def test_closing_step_4_an_entry_the_walk_ends_on_takes_the_full_walk(
     monkeypatch: pytest.MonkeyPatch, name: str
 ) -> None:
-    """A name the walk ends on is never cleared by its probe alone. The probe would read it as a
-    plain file; the full walk answers a cause. Synthetic names, so no folder is listed."""
+    """A stream name, or a name ending in a space or a dot, is never cleared by its probe alone.
+    The probe would read it as a plain file; the full walk answers a cause. Synthetic names, so no
+    folder is listed."""
     walked: list[str] = []
     monkeypatch.setattr(database, "_win_probe", lambda _p: (FILE, None))
 

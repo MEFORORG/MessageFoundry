@@ -474,12 +474,16 @@ def _strip_win_prefix(path: str) -> str | None:
             if prefix != "\\\\.\\" and not _verbatim_rest_is_plain(rest):
                 return None
             if rest[:4].upper() == "UNC\\":
-                return "\\\\" + rest[4:]
-            if len(rest) >= 2 and rest[1] == ":" and rest[0].isascii() and rest[0].isalpha():
-                return rest
-            if rest[:7].lower() == "volume{":
-                return "\\\\?\\" + rest
-            return None
+                stripped = "\\\\" + rest[4:]
+            elif len(rest) >= 2 and rest[1] == ":" and rest[0].isascii() and rest[0].isalpha():
+                stripped = rest
+            elif rest[:7].lower() == "volume{":
+                stripped = "\\\\?\\" + rest
+            else:
+                return None
+            # Stripped, a reserved name after the drive, share or volume (``NUL``, ``ca.pem.``)
+            # would be read by Win32's rules, and by abspath's, not as the name the open reads.
+            return None if ntpath.isreserved(stripped) else stripped
     return path
 
 
@@ -503,6 +507,26 @@ def _strip_nt_target(target: str) -> str | None:
     ):
         return None
     return _strip_win_prefix(target)
+
+
+#: The DOS device names, as ``ntpath.isreserved`` reads them. Win32 opens one as the device where
+#: it is the last name of the text it is given: every one of them, with or without an extension,
+#: on releases before Windows 11, and at least ``NUL`` on Windows 11 (measured on 10.0.26300). The
+#: walk probes each folder by its own text, so a folder of that name is probed as the device too.
+#: ``tests/test_anchor_path.py`` pins this to CPython's own list, so the two cannot drift.
+_DOS_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"{port}{n}" for port in ("COM", "LPT") for n in "123456789¹²³"}
+)
+
+
+def _is_dos_device_name(name: str) -> bool:
+    """Whether ``name`` is a DOS device name: its part before the first dot, trailing spaces
+    dropped, in any case (``NUL``, ``com1.pem``, ``Aux .txt``)."""
+    return name.partition(".")[0].rstrip(" ").upper() in _DOS_DEVICE_NAMES
+
+
+_DEVICE_NAME = "a name in the path is a DOS device name, which Windows may open as the device"
 
 
 #: A probe answers ``(kind, link target or None)`` for one path, without following a final link.
@@ -550,8 +574,8 @@ _ERROR_FILE_NOT_FOUND = 2
 @functools.cache
 def _query_dos_device() -> Callable[[str, Any, int], int]:
     """``QueryDosDeviceW`` from a private ``kernel32`` handle, typed once, since a walk asks it for
-    every drive it meets and an ``sslcapath`` folder walks each entry. Private, so the argument
-    types set here never reach another module's ``ctypes.windll``. Windows only."""
+    every drive it meets and an ``sslcapath`` folder can walk many entries. Private, so the
+    argument types set here never reach another module's ``ctypes.windll``. Windows only."""
     if sys.platform != "win32":  # pragma: no cover - guard for the type checker on POSIX
         raise OSError("QueryDosDeviceW exists only on Windows")
     import ctypes
@@ -667,12 +691,28 @@ def windows_chain(
       after the GUID.
     - A link or ``subst`` target with a device prefix other than an all-backslash ``\\\\?\\`` or
       ``\\??\\``, or a verbatim one the first rule refuses.
+    - A device-prefixed path, link target or ``subst`` target holding, after its drive, share or
+      volume, a name ``ntpath.isreserved`` reports: at least a DOS device name, a name ending in
+      a space or a dot, and one holding a ``:`` or a wildcard. A verbatim prefix skips Win32's
+      rules for those names, and a ``\\\\.\\`` prefix its device-name rule, so the open reads a
+      file named ``NUL`` where the stripped text reads the device.
+    - Any path, prefixed or not, that reaches a DOS device name (:data:`_DOS_DEVICE_NAMES`) as a
+      folder, or as its last name once a link or ``subst`` target is spliced in. The walk probes
+      and reads each object by its own Win32 text, which opens the device, where the open passes
+      through a folder of that name, and reads a file of it after a link. The caller's own last
+      name is walked, since the open reads the device there too, so a caller that walks a file's
+      folder must refuse that folder's device name itself, as ``restricted_file.py``, which walks
+      a key's folder, does.
     - A relative path under a working directory whose first four characters are a device prefix,
       in any slashes: a rooted one (``\\x``); one under a working directory that strips to a bare
       drive, or keeps a ``\\\\?\\`` prefix with nothing after its drive or volume part; and one
       whose ``..`` or last name, read after the working directory's text, trips the second rule.
       Which object Win32 resolves there is not emulated, and any other such path is walked as
       normpath reads it.
+
+    These over-refuse: at least a device name a ``..`` after it removes under ``\\\\.\\``, a
+    last name the open reads as the device too once a link or ``subst`` drive is passed, and, on
+    Windows 11, the names it no longer reserves.
 
     A path that reaches a share ends with :data:`SHARE_CAUSE`."""
     full = _strip_win_prefix(path)
@@ -768,6 +808,12 @@ def windows_chain(
                     f"{child!r} ends in a space or a dot",
                     "a name in the path ends in a space or a dot",
                 )
+            if _is_dos_device_name(name) and (hops or i != len(parts) - 1):
+                # The probe and the security read would open the device, where the open passes
+                # through a folder of that name, or reads a file of it after a link or a subst
+                # splice. The caller's own last name is the device for the open too, so it is
+                # walked; a caller that walks a file's folder must judge that folder's name itself.
+                return chain, WalkCause(f"{child!r}: {_DEVICE_NAME}", _DEVICE_NAME)
             try:
                 kind, target = probe(child)
             except OSError as exc:
@@ -858,6 +904,45 @@ class PosixStat:
 POSIX_TRUSTED_FS = frozenset({"ext2", "ext3", "ext4", "xfs", "btrfs", "tmpfs"})
 
 
+def _posix_owner_finding(
+    obj: str, st: PosixStat, kind: str, owner_uids: frozenset[int]
+) -> ChainFinding | None:
+    """The chain rule's owner finding for one object: it must be owned by root or the engine."""
+    # Not named "trusted": CodeQL's clear-text-logging query read that word as a secret and
+    # followed it into a refusal's log line (alert 265; ADR 0034's 2026-10-03 amendment, rule 1).
+    if st.uid in owner_uids:
+        return None
+    return ChainFinding(
+        obj, kind, True, f"it is owned by uid {st.uid}, not root or the engine", owner=True
+    )
+
+
+def _posix_folder_write_finding(obj: str, st: PosixStat) -> ChainFinding | None:
+    """The chain rule's write finding for one folder: no group or other write bit, unless it is
+    sticky. In a sticky folder only an entry's owner can replace it, so the rule then judges the
+    entry below by its own owner instead (:func:`posix_path_verdict`)."""
+    if st.mode & 0o022 and not st.mode & stat.S_ISVTX:
+        return ChainFinding(obj, DIRECTORY, True, "group or others can write to it", writable=True)
+    return None
+
+
+def posix_folder_findings(path: str, st: PosixStat, *, euid: int) -> list[ChainFinding]:
+    """The chain rule's findings for ``path`` judged as one folder in a chain, from its own
+    ``lstat`` result ``st``: it must be a directory, not a link, owned by root or the engine (only
+    root when the engine runs as root), and carry no group or other write bit unless it is sticky.
+    The rule's other parts are left to the caller: the file system type check, and the owner of the
+    entry below a sticky folder, which the caller vets as an object in its own right. An empty list
+    means the folder passes. :func:`posix_path_verdict` applies the same owner and write tests."""
+    if not stat.S_ISDIR(st.mode):
+        return [ChainFinding(path, DIRECTORY, True, "it is not a directory")]
+    owner_uids = frozenset({0} if euid == 0 else {0, euid})
+    found = (
+        _posix_owner_finding(path, st, DIRECTORY, owner_uids),
+        _posix_folder_write_finding(path, st),
+    )
+    return [finding for finding in found if finding is not None]
+
+
 def posix_path_verdict(
     path: str,
     *,
@@ -880,7 +965,7 @@ def posix_path_verdict(
     ``..`` is the parent of the directory already reached, which holds no link, as the kernel does.
     POSIX ACLs need no extra read: with an ACL present, the group bits show the ACL mask. ``cwd``
     is called only for a relative path."""
-    trusted = {0} if euid == 0 else {0, euid}
+    trusted = frozenset({0} if euid == 0 else {0, euid})
     engine = f"uid {euid}"
     if not path.startswith("/"):
         path = posixpath.join(cwd() if callable(cwd) else cwd, path)
@@ -888,16 +973,9 @@ def posix_path_verdict(
     fs_seen: set[str] = set()
 
     def visit(obj: str, st: PosixStat, kind: str) -> None:
-        if st.uid not in trusted:
-            findings.append(
-                ChainFinding(
-                    obj,
-                    kind,
-                    True,
-                    f"it is owned by uid {st.uid}, not root or the engine",
-                    owner=True,
-                )
-            )
+        owned = _posix_owner_finding(obj, st, kind, trusted)
+        if owned is not None:
+            findings.append(owned)
         mounted = fstype_fn(obj)
         if mounted is None:
             if "?" not in fs_seen:
@@ -954,11 +1032,9 @@ def posix_path_verdict(
             child_st = lstat_fn(child)
         except OSError as exc:
             missing = exc
-        sticky = bool(cur_st.mode & stat.S_ISVTX)
-        if cur_st.mode & 0o022 and not sticky:
-            findings.append(
-                ChainFinding(cur, DIRECTORY, True, "group or others can write to it", writable=True)
-            )
+        writable = _posix_folder_write_finding(cur, cur_st)
+        if writable is not None:
+            findings.append(writable)
         elif (
             cur_st.mode & 0o022
             and child_st is not None

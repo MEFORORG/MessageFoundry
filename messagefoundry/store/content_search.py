@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from messagefoundry.parsing._builtin_hl7 import escape_outside_headers, field_values
 from messagefoundry.parsing.peek import HL7PeekError, Peek, parse_path
 
 # Hard caps (ADR 0046 D1 §3 — the non-negotiable cost ceiling). ``DEFAULT_SCAN_LIMIT`` bounds how many
@@ -29,6 +30,15 @@ from messagefoundry.parsing.peek import HL7PeekError, Peek, parse_path
 # to "narrow your filters", never a full-store decrypt.
 DEFAULT_SCAN_LIMIT = 2_000
 MAX_SCAN_LIMIT = 10_000
+
+#: How many segment occurrences and field repetitions a field-path match reads in one row before it
+#: stops (BACKLOG #5883). A row's walk makes at most this many value reads, besides the parse. A
+#: component read is over one repetition's text, but a whole-field read such as ``OBX-5`` is over
+#: the whole field, every repetition included. It bounds the count of reads per row, not their
+#: size, and nothing bounds the reads across a whole search. It covers one value per
+#: segment of a message at ``Peek``'s default segment cap. A match past it is not seen, so such a
+#: row can still under-report; the first value is always read.
+MAX_FIELD_VALUES_PER_ROW = 10_000
 
 
 class SearchTarget(str, Enum):  # noqa: UP042
@@ -47,9 +57,13 @@ class SearchSpec:
     Exactly one of ``substring`` / ``field_path`` is set (validated in ``__post_init__``):
 
     * ``substring`` — a literal case-insensitive substring tested against the decrypted target column(s).
-    * ``field_path`` + ``field_value`` — an HL7 field path (``PID-3``) resolved via ``Peek.field`` against
-      the decrypted ``raw``; matches when the field's value contains ``field_value`` (case-insensitive),
-      or — when ``field_value`` is ``None`` — when the field is merely **present/non-empty**.
+    * ``field_path`` + ``field_value`` — an HL7 field path (``PID-3``) resolved against the decrypted
+      ``raw`` across **every occurrence of the segment and every repetition of the field** (BACKLOG
+      #5883); matches when any value contains ``field_value`` (case-insensitive), or — when
+      ``field_value`` is ``None`` — when any value is **present/non-empty**. A whole-field path reads
+      each occurrence's structural text, repetition delimiters included. Shapes the parse would
+      misread are not widened, so a no-match there is not proof of absence; ``field_values`` in
+      ``parsing/_builtin_hl7.py`` names them.
     """
 
     substring: str | None
@@ -208,9 +222,12 @@ def make_spec(
 def row_matches(spec: SearchSpec, *, raw: str | None, summary: str | None) -> bool:
     """Whether one candidate row matches ``spec``, given its **already-decrypted** ``raw``/``summary``.
 
-    Pure (no I/O, no cipher). Parsing a non-HL7 / unparseable ``raw`` for a field-path query is treated
-    as **no match** (tolerant — a malformed body simply doesn't satisfy ``PID-3``), never an error that
-    aborts the scan."""
+    Pure (no I/O, no cipher). A field-path query on a body ``Peek.parse`` refuses (``HL7PeekError``)
+    is **no match** (tolerant — a malformed body simply doesn't satisfy ``PID-3``). A fault in the
+    parser itself reaches here as that ``HL7PeekError``, so that row also reads as no match and the
+    search goes on. A fault raised while walking the parsed body is not caught here, so it aborts the
+    whole search rather than skipping the row: fail-closed. A field-path query tests each segment occurrence and field repetition that
+    ``field_values`` can read reliably, up to :data:`MAX_FIELD_VALUES_PER_ROW` of them."""
     if spec.substring is not None:
         needle = spec.substring.casefold()
         if spec.target in (SearchTarget.RAW, SearchTarget.BOTH) and raw is not None:  # noqa: SIM102
@@ -224,11 +241,23 @@ def row_matches(spec: SearchSpec, *, raw: str | None, summary: str | None) -> bo
     if raw is None:
         return False
     try:
-        value = Peek.parse(raw).field(spec.field_path)  # type: ignore[arg-type]
+        message = Peek.parse(raw).message
+        seg, fld, comp, sub = parse_path(spec.field_path)  # type: ignore[arg-type]
     except HL7PeekError:
         return False  # unparseable body can't satisfy a field-path predicate
-    if value is None:
+    wanted = None if spec.field_value is None else spec.field_value.casefold()
+    body = message["raw"]
+    # With no escape character to unescape, every value is a slice of the parsed body, and casefold
+    # maps character by character, so a needle absent from the body matches no value.
+    if (
+        wanted is not None
+        and body is not None
+        and not escape_outside_headers(message)
+        and wanted not in body.casefold()
+    ):
         return False
-    if spec.field_value is None:
-        return True  # presence test — the field exists and is non-empty
-    return spec.field_value.casefold() in value.casefold()
+    # No wanted value is a presence test: any non-empty value satisfies it.
+    return any(
+        wanted is None or wanted in value.casefold()
+        for value in field_values(message, seg, fld, comp, sub, limit=MAX_FIELD_VALUES_PER_ROW)
+    )
