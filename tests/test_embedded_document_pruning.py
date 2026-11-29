@@ -1273,9 +1273,9 @@ async def test_the_postgres_scan_reads_no_keep_forever_connection() -> None:
     assert args[5] == ["IB_DOCS", "IB_MORE"]
 
 
-async def test_the_postgres_write_splits_a_batch_by_bytes_in_one_transaction() -> None:
+async def test_the_postgres_write_splits_a_batch_by_size_in_one_transaction() -> None:
     """BACKLOG #5651: a batch of large bodies is written by several guarded UPDATEs, each under
-    the byte cap, all in the batch's one transaction, so no statement nears PostgreSQL's 1 GiB
+    the size cap, all in the batch's one transaction, so no statement nears PostgreSQL's 1 GiB
     limit on an array or a message. A single row over the cap still goes alone."""
     from messagefoundry.store.postgres import PostgresStore
 
@@ -1314,7 +1314,7 @@ async def test_the_postgres_write_splits_a_batch_by_bytes_in_one_transaction() -
     store._fetchall = fetchall
     # Room for two rows' stored and new cells per statement, not three: a stripped cell is a short
     # tombstone, so a row costs a little more than its stored body.
-    store._STRIP_WRITE_BYTES = int(2.5 * len(MFB64_BODY))
+    store._STRIP_WRITE_CHARS = int(2.5 * len(MFB64_BODY))
 
     result = await store.strip_embedded_documents(
         older_than=float("-inf"), now=PRUNED_AT, connection_cutoffs={"IB": 4 * DAY}
@@ -1323,6 +1323,16 @@ async def test_the_postgres_write_splits_a_batch_by_bytes_in_one_transaction() -
     assert result.messages_stripped == 5
     assert [ids for ids, _ in statements] == [["M-0", "M-1"], ["M-2", "M-3"], ["M-4"]]
     assert all(in_txn == 1 for _, in_txn in statements) and depth["opened"] == 1
+
+    # A cap smaller than one row: each row is still written, alone, and none is dropped.
+    statements.clear()
+    pages[:] = [rows]  # a short batch ends the scan, so the first call left its [] unread
+    store._STRIP_WRITE_CHARS = 1
+    result = await store.strip_embedded_documents(
+        older_than=float("-inf"), now=PRUNED_AT, connection_cutoffs={"IB": 4 * DAY}
+    )
+    assert result.messages_stripped == 5
+    assert [ids for ids, _ in statements] == [[f"M-{i}"] for i in range(5)]
 
 
 async def test_the_sqlserver_write_rolls_back_the_whole_batch_on_a_failure() -> None:

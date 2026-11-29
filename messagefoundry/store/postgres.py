@@ -12889,9 +12889,11 @@ class PostgresStore(ServerCipherWalk):
                 )
         return purged
 
-    #: The most characters of stored and new cells one strip write-back UPDATE carries (BACKLOG
-    #: #5651), far under PostgreSQL's 1 GiB limit on an array datum and on a Bind message.
-    _STRIP_WRITE_BYTES = 64 * 2**20
+    #: The most characters, not encoded bytes, of stored and new cells one strip write-back UPDATE
+    #: carries (BACKLOG #5651). Even at 4 UTF-8 bytes a character that is far under PostgreSQL's
+    #: 1 GiB limit on an array datum and on a Bind message, and it keeps one statement small
+    #: against the pool's command timeout.
+    _STRIP_WRITE_CHARS = 16 * 2**20
 
     async def strip_embedded_documents(
         self,
@@ -12944,11 +12946,11 @@ class PostgresStore(ServerCipherWalk):
             )
 
         def chunks(updates: Sequence[StripUpdate]) -> Iterator[Sequence[StripUpdate]]:
-            # Consecutive runs of at most _STRIP_WRITE_BYTES of cells, at least one row each.
+            # Consecutive runs of at most _STRIP_WRITE_CHARS of cells, at least one row each.
             start = size = 0
             for i, u in enumerate(updates):
                 cost = len(u.stored) + len(u.new_cell)
-                if i > start and size + cost > self._STRIP_WRITE_BYTES:
+                if i > start and size + cost > self._STRIP_WRITE_CHARS:
                     yield updates[start:i]
                     start, size = i, 0
                 size += cost
@@ -12959,9 +12961,11 @@ class PostgresStore(ServerCipherWalk):
             # The compare-and-swap guard, and its limit, are document_strip's: its module docstring
             # states both. One guarded UPDATE for the whole batch (BACKLOG #5651 step 12); under
             # READ COMMITTED a row another writer changed first is re-checked against the guard
-            # and left alone, as each per-row UPDATE left it. The UPDATE is split by bytes, so no
-            # one statement's arrays near PostgreSQL's 1 GiB limit on a datum and on a message,
-            # however large the bodies. A failure rolls back the whole batch.
+            # and left alone, as each per-row UPDATE left it. The in-flight check of every row in a
+            # chunk sees the queue as committed when that chunk's statement began, where a per-row
+            # UPDATE saw it at its own start, so the replay window document_strip names spans the
+            # chunk. The UPDATE is split by size, so no one statement's arrays near PostgreSQL's
+            # 1 GiB limit on a datum and on a message. A failure rolls back the whole batch.
             ids: set[str] = set()
             async with self._timed_acquire() as conn, conn.transaction():
                 for chunk in chunks(updates):

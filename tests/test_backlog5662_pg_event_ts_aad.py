@@ -17,6 +17,8 @@ cipher writes the cell-bound form, the production default. The values are synthe
 
 from __future__ import annotations
 
+import copy
+import pickle
 from typing import Any
 
 import pytest
@@ -142,3 +144,11 @@ def test_only_an_integral_float_key_carries_an_old_spelling() -> None:
     assert isinstance(neg, LegacySpelledAAD) and neg.legacy == _old_spelling(
         "m-1", -0.0, "received"
     )
+
+
+def test_an_old_spelling_survives_copy_and_pickle() -> None:
+    aad = cell_aad("message_events", "detail", "m-1", 1000.0, "received")
+    assert isinstance(aad, LegacySpelledAAD)
+    for twin in (copy.copy(aad), copy.deepcopy(aad), pickle.loads(pickle.dumps(aad))):
+        assert isinstance(twin, LegacySpelledAAD)
+        assert twin == aad and twin.legacy == aad.legacy
