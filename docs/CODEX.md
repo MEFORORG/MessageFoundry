@@ -21,9 +21,36 @@ Matching command hooks run from their current source paths, with their arguments
 and timeouts. Removing or changing a source handler affects the next call.
 The bridge combines context. Among the hooks of one event that complete, it keeps
 a `hookSpecificOutput.permissionDecision` of deny over ask or allow, and a
-top-level `decision: block` or `continue: false` over later hooks.
-PermissionRequest's `hookSpecificOutput.decision` is not ranked: the last hook
-that sets it wins, so a later allow replaces an earlier deny. For how the other
+top-level `decision: block` or `continue: false` over later hooks. An
+unrecognised or malformed `permissionDecision` is emitted as deny, so it fails
+closed and a later allow does not replace it; between two of the same rank the
+earlier one is kept, and its reason as below. An explicit `permissionDecision: null`
+ranks as absent: it is no decision, and a weaker one beside it stands. A merged
+`ask` is passed on as it is. Codex's hook documentation says PreToolUse parses
+`ask` but does not support it yet: the hook run fails and the tool call
+continues. So an `ask` that wins does not stop the tool on PreToolUse; only a
+deny or a block does. On PreToolUse a top-level `decision: block` is also
+emitted as a `permissionDecision` deny. A PreToolUse output whose final
+decision is deny keeps only `hookEventName`, set to `PreToolUse`,
+`permissionDecision`, `permissionDecisionReason` and `additionalContext` in
+`hookSpecificOutput`, and only `systemMessage`, `decision` and `reason` beside
+it. Its `permissionDecisionReason` is always non-blank text. On every event a
+null or blank reason is no reason, and so is a non-text one except on
+PreToolUse, where it is a malformed output. No reason never replaces one,
+and a recognised decision that outranks an earlier one carries its own reason or
+none, never the earlier one's. An unrecognised one that outranks an earlier one
+carries a fixed reason, never its own, since it may have meant allow; on a tie
+an unrecognised one's reason is never carried. On a tie a later recognised
+deny's reason replaces an earlier deny's only when that one had none or the
+bridge's own, so it can replace that fixed reason. A final PreToolUse deny left with no
+reason gets a fixed one. Codex's hook documentation accepts `updatedInput` only with allow, and
+reports `continue`, `stopReason` and `suppressOutput` on PreToolUse as a failed
+run that lets the tool run, so a losing hook's field does not undo the deny.
+A `continue: false` with no deny is passed on, and so fails open there.
+PermissionRequest's `hookSpecificOutput.decision` is ranked by its
+`behavior`: deny over a malformed or unknown decision, which is passed on as it
+is, and either over allow, so a later allow never replaces an earlier deny.
+Between two of the same rank the later decision is kept whole. For how the other
 `hookSpecificOutput` keys merge, see `merge_output` in `scripts/codex/bridge.py`.
 The known gap below covers a fault.
 
@@ -35,28 +62,56 @@ adapter; alias matching alone cannot translate an edit payload.
 New event types appear as unmapped at startup. Unsupported handler types and
 failed commands report errors. The bridge does not silently claim they ran.
 A failed SessionStart hook, exit 2 included, is reported in `systemMessage` and
-the other hooks' context is kept, as in Claude Code.
+the other hooks' context is kept, as in Claude Code. So is a malformed
+SessionStart hook list, matcher group or hook entry, a hook timeout that is not
+a positive finite number, and hook output the bridge cannot merge, at least a
+message or context that is not text and a `hookSpecificOutput` that is not an
+object. A wrongly typed field the bridge can merge is passed on, but for a non-text
+`permissionDecisionReason`, which is dropped. On PreToolUse
+these deny the tool call, as below; on other events they still fail the event.
 
-The bridge does not fail closed on a fault; this is a known gap. At least these
-end the bridge or its launcher with a non-zero exit, and no deny or block
-output, which the registered line delivers to Codex as 1: a hook that exits
-non-zero other than 2, or times out, on any event but SessionStart, and, on any
-event, unreadable settings, a bad payload or a missing `.venv`. The bridge then
-prints none of the event's output, so what earlier hooks returned, a deny
-included, is lost, and later hooks of the event do not run. How Codex handles
-that 1 is not measured here. The assumed behaviour is that Codex treats an exit
-other than 0 or 2 as a non-blocking error, so the event is not blocked: a
-PreToolUse fault lets the tool run, a PostToolUse fault loses the event's
-feedback, and an event with no tool, such as Stop or UserPromptSubmit, proceeds.
-A hook's deliberate exit 2 leaves the registered line as 2 when it is run
-directly, because `invoke.ps1` ends its process with 2 for it.
+On PreToolUse, a fault the bridge catches fails closed. At least malformed or
+unreadable settings, a missing session id, a malformed hook entry, a hook that
+exits non-zero other than 2, cannot start or times out, JSON hook output the
+bridge cannot use or re-serialise, a non-finite number included, and an
+internal error in dispatch end in a deny on exit 0. Stdout that is not JSON is
+not a fault there: the bridge writes it to stderr and ignores it, as Codex
+ignores plain text on PreToolUse, so a deny printed after a stray line is lost. Codex's hook documentation names exit 0 with a `hookSpecificOutput`
+`permissionDecision` of `deny` as a way to deny a tool call. The deny carries
+only `hookEventName`, `permissionDecision` and a fixed
+`permissionDecisionReason` naming the fault's class, never a raw value; the
+detail goes to stderr. What earlier hooks returned is dropped, and later hooks
+of the event do not run. The bridge tells a fault's class from the step it was
+in and the exception it raised, so the class is a best reading, not a proof.
+
+Elsewhere the bridge does not fail closed on a fault; this is a known gap. At
+least these end the bridge or its launcher with a non-zero exit, and no deny or
+block output, which the registered line delivers to Codex as 1: a hook that
+exits non-zero other than 2, or times out, on any event but SessionStart and
+PreToolUse, and, on any event, PreToolUse included, a payload the bridge cannot
+parse, one that parses but is not an object with a `hook_event_name`, or a
+missing `.venv`. The bridge then prints none of the event's output,
+so what earlier hooks returned, a deny included, is lost, and later hooks of
+the event do not run. How Codex handles that 1 is not measured here. The
+assumed behaviour is that Codex treats an exit other than 0 or 2 as a
+non-blocking error, so the event is not blocked: such a PreToolUse fault lets
+the tool run, a PostToolUse fault loses the event's feedback, and an event with
+no tool, such as Stop or UserPromptSubmit, proceeds.
+On PreToolUse, a hook's deliberate exit 2 is a deny on exit 0, whose
+`permissionDecisionReason` is what the hook wrote to stderr, stripped, or a
+fixed reason when it wrote nothing; what earlier hooks returned is dropped. On
+any other event but SessionStart, it leaves the registered
+line as 2 when it is run directly, because `invoke.ps1` ends its process with 2 for it.
 Whether Codex's own launcher keeps that 2 is unverified; an outer
 `pwsh -Command` shell would report it as 1.
 
 On Windows a timeout kills the hook's process tree; a descendant that escaped
 it gets a short drain and is then left behind.
 A command-only hook runs in the shell its `shell` key names: `bash` (Git Bash on
-Windows, never the WSL launcher) or `powershell`. With no `shell`, it uses
+Windows, never the WSL launcher) or `powershell`. The search from `git.exe`'s
+directory never looks in a drive root, so a Git installed at one, such as a
+portable Git unpacked to `E:\`, is found only through
+`CLAUDE_CODE_GIT_BASH_PATH` or a `bash` on `PATH`. With no `shell`, it uses
 PowerShell on Windows and `sh` elsewhere. Structured `command` and `args` avoid
 shell parsing. Codex's documentation does not say which shell runs a hook command.
 Codex stops the bridge at the event's timeout in `.codex/config.toml`, so every
