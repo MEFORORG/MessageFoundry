@@ -11959,9 +11959,10 @@ class SqlServerStore(ServerCipherWalk):
     async def _set_aside_claimed(self, tail: Sequence[dict[str, Any]], now: float | None) -> None:
         """Re-pend claimed rows :data:`TRANSIENT_OPEN_BACKOFF_SECONDS` past the fault
         (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim. If this write fails
-        too, its error propagates out of the claim, and on
-        this backend only ``reset_stale_inflight`` at the next start re-pends the rows: a claim
-        here sets no lease."""
+        too, its error propagates out of the claim. ``claim_ready`` first tries once more to set
+        aside every claimed row still ``inflight`` (BACKLOG #5723); in the other per-lane claims,
+        and in ``claim_ready`` when that write fails as well, only ``reset_stale_inflight`` at the
+        next start re-pends the rows: a claim here sets no lease."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
             " dead-lettered, for a reason the claim could not settle",
@@ -14981,9 +14982,17 @@ class SqlServerStore(ServerCipherWalk):
                             if not dead:
                                 raise
                             continue
-                        r["last_error"] = await self._adec(
-                            r["last_error"], aad=cell_aad("queue", "last_error", r["id"])
-                        )  # H4: null/legacy-plaintext-safe decrypt
+                        try:
+                            r["last_error"] = await self._adec(
+                                r["last_error"], aad=cell_aad("queue", "last_error", r["id"])
+                            )  # H4: null/legacy-plaintext-safe decrypt
+                        except BaseException:
+                            # The opened bodies leave the frame before the error does, so its
+                            # traceback holds none of them (BACKLOG #5884).
+                            r["payload"] = ""
+                            rows.clear()
+                            out.clear()
+                            raise
                         out.append(r)
                 await self._commit_read(conn)
             except Exception:

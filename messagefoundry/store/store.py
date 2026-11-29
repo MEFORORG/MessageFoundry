@@ -16232,8 +16232,10 @@ class MessageStore:
         mode: under ``"pooled"`` at least an unordered lane and a batch window's extra members
         are claimed through them. None of their callers binds ``infra_fault_policy``, so such a
         row is retried for as long as the fault lasts, with no cap or alert; only
-        ``claim_fifo_heads`` hands a fault to T17. If this write fails too,
-        its error propagates out of the claim and the rows stay ``inflight`` until
+        ``claim_fifo_heads`` hands a fault to T17. If this write fails too, its error propagates
+        out of the claim. ``claim_ready`` first tries once more to set aside every claimed row
+        still ``inflight`` (BACKLOG #5723); in ``claim_next_fifo`` and ``claim_next_fifo_batch``,
+        and in ``claim_ready`` when that write fails as well, the rows stay ``inflight`` until
         ``reset_stale_inflight`` at the next start."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
@@ -19492,9 +19494,16 @@ class MessageStore:
                     if not dead:
                         raise
                     continue
-                d = await cipher_call(
-                    self._cipher, self._decode_row, r, "queue", (r["id"],), "last_error"
-                )
+                try:
+                    d = await cipher_call(
+                        self._cipher, self._decode_row, r, "queue", (r["id"],), "last_error"
+                    )
+                except BaseException:
+                    # The opened bodies leave the frame before the error does, so its traceback
+                    # holds none of them (BACKLOG #5884).
+                    payload, d = "", {}
+                    out.clear()
+                    raise
                 d["payload"] = payload
                 out.append(d)
             return out

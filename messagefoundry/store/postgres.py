@@ -6230,8 +6230,10 @@ class PostgresStore(ServerCipherWalk):
     async def _set_aside_claimed(self, tail: Sequence[Any], now: float | None) -> None:
         """Re-pend claimed rows :data:`TRANSIENT_OPEN_BACKOFF_SECONDS` past the fault
         (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim. If this write fails
-        too, its error propagates out of the claim; the rows'
-        lease and startup recovery re-pend them."""
+        too, its error propagates out of the claim. ``claim_ready`` first tries once more to set
+        aside the claimed rows this node still owns ``inflight`` (BACKLOG #5723); in the other
+        per-lane claims, and in ``claim_ready`` when that write fails as well, an expired-lease
+        reclaim, which runs in clustered mode only, or the next start re-pends them."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
             " dead-lettered, for a reason the claim could not settle",
@@ -9872,9 +9874,16 @@ class PostgresStore(ServerCipherWalk):
                 if not dead:
                     raise
                 continue
-            d = await cipher_call(
-                self._cipher, self._decode_record, r, "queue", (r["id"],), "last_error"
-            )
+            try:
+                d = await cipher_call(
+                    self._cipher, self._decode_record, r, "queue", (r["id"],), "last_error"
+                )
+            except BaseException:
+                # The opened bodies leave the frame before the error does, so its traceback
+                # holds none of them (BACKLOG #5884).
+                payload, d = "", {}
+                out.clear()
+                raise
             d["payload"] = payload
             out.append(d)
         return out
