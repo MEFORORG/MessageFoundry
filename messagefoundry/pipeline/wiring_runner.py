@@ -950,6 +950,15 @@ _NOT_DEAD_LETTERED_TAIL: Final = (
 _NOT_DEAD_LETTERED: Final = f"not written by this call: {_NOT_DEAD_LETTERED_TAIL}"
 
 
+def _dead_letter_write_raised(exc: BaseException) -> str:
+    """How an internal-error line ends when the dead-letter write raised ``exc`` (BACKLOG #5724).
+    An ``Exception`` failed the write. A cancellation, or any other ``BaseException``, can arrive
+    after the write committed, so the row may already be DEAD and the line cannot say it failed."""
+    if isinstance(exc, Exception):
+        return "the dead-letter write failed"
+    return "the dead-letter write was interrupted, so its outcome is unknown"
+
+
 def _batch_dead_letter_tail(written: int, members: int) -> str:
     """How a batch refusal line ends, by how many of its ``members`` the store wrote. None written
     takes the not-written wording (BACKLOG #5724). The fence rolls a batch back whole, so when some
@@ -12256,15 +12265,15 @@ class RegistryRunner:
                 wrote = await self.store.dead_letter_now(
                     item.id, f"internal error: {safe_exc(exc)}"
                 )
-            except BaseException:
+            except BaseException as write_exc:
                 # The internal error is still named when the dead-letter write itself fails or is
                 # cancelled.
                 log.warning(
-                    "delivery worker %r: internal error delivering %s (%s); the dead-letter write"
-                    " failed",
+                    "delivery worker %r: internal error delivering %s (%s); %s",
                     name,
                     item.id,
                     type(exc).__name__,
+                    _dead_letter_write_raised(write_exc),
                 )
                 raise
             # BACKLOG #5724: the line says what the store wrote, so it follows the write.
@@ -12787,14 +12796,14 @@ class RegistryRunner:
                 written = await self.store.dead_letter_batch(
                     ids, _member_error(f"internal error: {safe_exc(exc)}", current)
                 )
-            except BaseException:
+            except BaseException as write_exc:
                 log.warning(  # as the single row: the internal error is still named
-                    "delivery worker %r: framing/internal error delivering a batch of %d (%s%s);"
-                    " the dead-letter write failed",
+                    "delivery worker %r: framing/internal error delivering a batch of %d (%s%s); %s",
                     name,
                     len(ids),
                     type(exc).__name__,
                     member,
+                    _dead_letter_write_raised(write_exc),
                 )
                 raise
             # BACKLOG #5724: as the single row, the line counts what the store wrote.

@@ -2401,18 +2401,27 @@ def _append_channel_scope_exact(
 ) -> None:
     """:func:`_append_channel_scope` for a channel column on the database default collation
     (BACKLOG #5659). That compares case-insensitively on a default install, so a scope naming
-    ``IB_A`` would also match a channel ``ib_a`` and return its rows. The scope's ``IN`` list is
-    kept, so a seek on the column still serves it, and the same list is matched again under
-    ``Latin1_General_100_BIN2``, which compares case- and accent-exactly. SQL Server still pads
-    trailing spaces for ``IN`` under every collation, so ``IB_A `` passes a scope naming ``IB_A``
-    here and not on SQLite or Postgres. ``column`` is a code-controlled literal; the names are
-    bound twice, never formatted, which halves the scope size the 2100-parameter request limit
-    allows."""
-    _append_channel_scope(clauses, params, column, allowed_channels)
-    if allowed_channels:
-        placeholders = ",".join("?" * len(allowed_channels))  # count-bound, not user text
-        clauses.append(f"{column} COLLATE Latin1_General_100_BIN2 IN ({placeholders})")
-        params.extend(allowed_channels)
+    ``IB_A`` would also match a channel ``ib_a`` and return its rows. The scope stays an ``IN``
+    on the column, so a seek on the column can still serve it, and each name is matched again
+    under ``Latin1_General_100_BIN2``, which compares case- and accent-exactly. SQL Server still
+    pads trailing spaces for ``=`` under every collation, so ``IB_A `` passes a scope naming
+    ``IB_A`` here and not on SQLite or Postgres. ``column`` is a code-controlled literal.
+
+    Each name is bound once, never formatted: the ``IN`` reads a ``VALUES`` list whose rows are
+    the bound names, and the binary match correlates on that same row, so a scope of n names costs
+    n parameters, as :func:`_append_channel_scope` does, and the 2100-parameter request limit
+    allows the scope size it allows there. The names were bound twice before, which halved it.
+    ``VALUES`` is used rather than ``OPENJSON``, which would cost one parameter but fails below
+    database compatibility level 130, a level the store still opens."""
+    if not allowed_channels:
+        _append_channel_scope(clauses, params, column, allowed_channels)
+        return
+    rows = ",".join(["(?)"] * len(allowed_channels))  # count-bound, not user text
+    clauses.append(
+        f"{column} IN (SELECT mf_scope.name FROM (VALUES {rows}) AS mf_scope(name)"
+        f" WHERE mf_scope.name COLLATE Latin1_General_100_BIN2 = {column} COLLATE Latin1_General_100_BIN2)"
+    )
+    params.extend(allowed_channels)
 
 
 _AccountRowHints = Literal["UPDLOCK, ROWLOCK", "HOLDLOCK, ROWLOCK", "XLOCK, ROWLOCK"]
