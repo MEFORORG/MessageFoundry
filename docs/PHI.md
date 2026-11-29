@@ -1231,8 +1231,8 @@ per tier which of those its code provides, and an operator carries the rest
   `GET /messages/{message_id}/attachments/{attachment_id}` rides the *same* `messages:view_raw` gate and
   channel scope, **plus a `message_attachment` linkage check** — a guessed content address that is not
   linked to an in-scope message is a 404 — and writes a `record_view` **and** an `attachment_download`
-  audit row **before** any byte leaves. A 422 refusal (stored chunks that do not make up the
-  document, an SVG it cannot sanitize, or a stored value that will not decode) serves nothing and writes an `attachment_download_refused` row naming the
+  audit row **before** any byte leaves. A 422 refusal (at least stored chunks that do not make up
+  the document, an SVG it cannot sanitize, or a stored value that will not decode) serves nothing and writes an `attachment_download_refused` row naming the
   reason (BACKLOG #2387). `response.body` is exposed by `GET /messages/{id}/responses`
   only when the caller *also* holds `messages:view_raw` and `messages:view_summary` (vault BACKLOG
   #1187). `shared_body.body` has **no direct read API**

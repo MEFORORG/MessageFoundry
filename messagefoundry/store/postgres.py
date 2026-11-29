@@ -9003,9 +9003,11 @@ class PostgresStore(ServerCipherWalk):
         and waiting on the finalize lock would deadlock it.
 
         :meth:`purge_message_bodies` takes no finalize lock, and writes the message row before its
-        ``done`` and ``cancelled`` outbound rows and its ``dead`` RESPONSE rows. Recover mode locks
-        no ``done`` or ``cancelled`` row, so a replay whose stuck rows are outbound, routed or
-        ingress rows takes no row lock the purge wants (PR 3461 hold, item A). It does lock a
+        ``done`` and ``cancelled`` outbound rows and its ``dead`` RESPONSE rows. When the first read
+        finds a stuck row, no ``done`` or ``cancelled`` row is locked, so a replay whose stuck rows
+        are outbound, routed or ingress rows takes no row lock the purge wants (PR 3461 hold, item
+        A). When it finds none, the fallback read locks the ``done`` rows, and a row that became
+        stuck before it then sends the replay into recover mode with them locked. It does lock a
         ``dead`` RESPONSE row, as main's recover UPDATE does, and re-send locks ``done`` rows, as
         main's re-send UPDATE does, each before the message row, the reverse of the purge's order.
         Either can deadlock a purge, and Postgres then rolls one of the two back. An ``inflight``

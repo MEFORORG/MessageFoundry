@@ -275,11 +275,9 @@ and (B) a Handler that picks up a PDF, base64-encodes it, and builds a large MDM
   `OBX-5.5` (`EscapedDocumentError`) and a raw LF ends the segment,
   so no payload can leave one, and one there points at the store or the engine. The re-attach raises
   it as a plain `ValueError`. A read whose stored chunks do not make up their document raises
-  `AttachmentIntegrityError` (BACKLOG #5728), which is store corruption too. A read a collection
-  overtook, its header gone or put again since the read began, raises the plain `KeyError` instead,
-  and takes the retry path above. The outbound's
+  `AttachmentIntegrityError` (BACKLOG #5728), which is store corruption too. The outbound's
   [`internal_error`](../CONFIGURATION.md#delivery) policy judges both, as it judges a parser fault: `continue` dead-letters, and `stop` stops the
-  connection with a `connection_stopped` alert. On a batched outbound that policy applies to the
+  connection with a `connection_stopped` alert. A read a collection overtook, its header gone or put again since the read began, raises the plain `KeyError` instead, and takes the retry path above. On a batched outbound that policy applies to the
   whole batch, so under `continue` every member of the batch still open is dead-lettered with it
   (decided again 2026-11-09, vault BACKLOG #5100: a corrupt store is not a fault one member can be
   trusted to own; since ADR 0157 Amendment D a member already delivered, dead-lettered or
@@ -834,12 +832,13 @@ them.
 - *Closed 2026-10-07 (BACKLOG #2387).* This bullet read: a refused download writes a WARNING log
   line and no audit row, as the route's other 422 does for an undecodable stored value, and whether
   a refusal belongs in the tamper-evident chain is open. That bullet was wrong in one respect: the
-  undecodable 422 wrote no log line either. Every 422 the handler raises now logs a content-free
-  WARNING and writes one `attachment_download_refused` row. It names the acting user, the channel,
-  the id pair and a `reason` of `svg_unsanitizable`, `undecodable` or `damaged`, and never a byte
-  of the document. `damaged` is stored chunks that do not make up the document: a missing chunk,
-  or a length or content hash that does not match (`AttachmentIntegrityError`, BACKLOG #5728). An
-  attachment gone since the linkage read is still a 404 and writes neither. It is its own
+  undecodable 422 wrote no log line either. Both 422s now log a content-free WARNING and write one
+  `attachment_download_refused` row. It names the acting user, the channel, the id pair and a
+  `reason` of `svg_unsanitizable` or `undecodable`, and never a byte of the document.
+  *Amended 2026-11-29 (BACKLOG #5728):* stored chunks that do not make up the document, a missing
+  chunk or a length or content hash that does not match (`AttachmentIntegrityError`), are refused
+  the same way, with a `reason` of `damaged`. An attachment gone since the linkage read is still a
+  404 and writes neither. It is its own
   action, so a reader filtering on `attachment_download` never counts a refusal as a document that
   left. A refusal writes no `record_view`, since nothing was viewed.
 - No real browser has been run against the download.

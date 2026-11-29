@@ -362,6 +362,42 @@ async def test_sqlserver_retry_after_a_recover_decision_never_resends() -> None:
     assert calls[-1] == "commit"
 
 
+class _LosesTheResendWrite(_SqlServerCursor):
+    """Attempt 1 finds nothing stuck and loses a deadlock on its re-send UPDATE; by attempt 2 a
+    resend has committed a new pending row for the message."""
+
+    def __init__(self, calls: list[str]) -> None:
+        super().__init__(calls, stuck=0, output=[("q1",)])
+        self.updates = 0
+
+    async def execute(self, sql: str, _params: Any = ()) -> None:
+        await super().execute(sql, _params)
+        if sql.startswith("UPDATE queue"):
+            self.updates += 1
+            if self.updates == 1:
+                self.stuck = 1
+                raise _Deadlock()
+
+
+@pytest.mark.usefixtures("no_backoff")
+async def test_sqlserver_retry_after_a_resend_decision_never_recovers() -> None:
+    """The reverse of the test above: a re-run of a re-send that finds a stuck row does not
+    recover it in place of the re-send the operator asked for; it changes nothing."""
+    ms, calls = _sqlserver_retry_fake(deadlocks=0)
+    cur = _LosesTheResendWrite(calls)
+
+    @asynccontextmanager
+    async def cursor(_conn: Any) -> AsyncIterator[Any]:
+        yield cur
+
+    ms._cursor = cursor  # type: ignore[method-assign,assignment]
+    assert await ms.replay("m1", now=5.0, audit=no_operator_audit) == 0
+    second = calls[calls.index("acquire", 1) :]
+    assert not any(c.startswith(("DELETE FROM delivered_keys", "UPDATE queue")) for c in second)
+    ms._event.assert_not_awaited()  # type: ignore[attr-defined]
+    assert ms._append_operator_audit.await_args.args[3] == 0  # type: ignore[attr-defined]
+
+
 def test_an_applock_deadlock_victim_reads_as_a_lost_deadlock() -> None:
     with pytest.raises(RuntimeError) as lost:
         sqlserver_mod._applock_result((-3,), "mefor:finalize:m1")
