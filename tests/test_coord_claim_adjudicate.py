@@ -1592,6 +1592,220 @@ def test_the_namespace_is_indexed_once_not_scanned_per_key(repo: Path, tmp_path:
     assert many - one < 2 * one, f"24 more keys cost {many - one:.1f}s against {one:.1f}s for one"
 
 
+# ===================================================================================================
+# BACKLOG #5480: THE LANDER'S HOLD ON 64695101cd3. Each test below that says MUST TRIP fails on the
+# script at 64695101cd3 and passes after the repair.
+# ===================================================================================================
+
+
+def _commit_blobs(repo: Path, files: dict[str, str]) -> None:
+    """Commit ``files`` through the index alone and publish. Two paths that differ only in case
+    cannot both stand in a Windows working tree, but git's tree holds them apart."""
+    for rel, text in files.items():
+        blob = (
+            subprocess.run(
+                ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+                input=text.encode("utf-8"),
+                capture_output=True,
+                check=True,
+                timeout=TIMEOUT,
+            )
+            .stdout.decode("ascii")
+            .strip()
+        )
+        git(
+            repo,
+            "-c",
+            "core.ignorecase=false",
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            f"100644,{blob},{rel}",
+        )
+    git(repo, "commit", "-qm", "files by the index")
+    git(repo, "push", "-q", "origin", "main")
+
+
+def test_backlog_files_differing_only_in_case_are_each_read(repo: Path, tmp_path: Path) -> None:
+    """MUST TRIP (hold item 1). PowerShell's tables fold case, so `BACKLOG-old.md`, holding no item,
+    overwrote `BACKLOG-OLD.md`, whose copy of item 7 reads OPEN, and the live CLOSED copy released
+    the claim. origin/main admitted only files holding an item heading and printed BLOCKING."""
+    backlog(repo, f"## 7. Thing\n\n> {SHIPPED} SHIPPED\n\nbody\n")
+    unmerged_branch(repo, "seat")
+    _commit_blobs(
+        repo,
+        {
+            "docs/archive/backlog/BACKLOG-OLD.md": (
+                f"# Old\n\n## 7. Thing\n\n> {PRIORITIZED} reopened\n\nbody\n"
+            ),
+            "docs/archive/backlog/BACKLOG-old.md": "# Notes\n\nNo item here.\n",
+        },
+    )
+    names = git(repo, "ls-tree", "-r", "--name-only", "origin/main", "--", "docs/archive/backlog/")
+    assert len(names.split()) == 2, names
+    write_claim(repo, "7", tmp_path / "gone", "seat")
+    r = rows(repo)["7"]
+    assert r["verdict"] == "BLOCKING", r
+    assert r["banner"] == "OPEN/prioritized", r
+    assert r["item"] == "docs/archive/backlog/BACKLOG-OLD.md", r
+
+
+_FAKE_SSH = (
+    "import os, subprocess, sys\n"
+    "sys.exit(subprocess.call(['git', 'upload-pack', os.environ['FAKE_SSH_REPO']]))\n"
+)
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        # MUST TRIP: git's FETCH_HEAD drops the `user@` of an scp-style URL.
+        "scp-user",
+        # MUST TRIP: git drops a `.git` suffix case-sensitively, so a `.GIT` suffix stays.
+        "upper-git",
+        # Controls the old normalisation already matched.
+        "scp-no-user",
+        "ssh-scheme-user",
+        "local-trailing-slash",
+    ],
+)
+def test_fetch_head_counts_for_each_origin_form(
+    repo: Path, vault: Path, tmp_path: Path, form: str
+) -> None:
+    """Hold item 2. The stale-ledger refusal tells the reader to fetch, and a real fetch must then
+    count however origin is spelled; for these forms the refusal came back after its own remedy.
+    Each fetch is real: the ssh forms run through a stand-in for ssh serving the vault's origin."""
+    backlog(repo, STUB)
+    write_claim(repo, "60", tmp_path / "gone", "seat")
+    _dated_commit(
+        vault,
+        "docs/BACKLOG.md",
+        f"# Backlog\n\n## 60. Shipped thing\n\n> {SHIPPED} SHIPPED\n\nbody\n",
+        "2026-01-01T00:00:00Z",
+    )
+    origin = tmp_path / "vault-origin.git"
+    url = {
+        "scp-user": "git@fakehost.invalid:org/ledger.git",
+        "upper-git": str(tmp_path / "vault-origin.GIT"),
+        "scp-no-user": "fakehost.invalid:org/ledger.git",
+        "ssh-scheme-user": "ssh://git@fakehost.invalid/org/ledger.git",
+        "local-trailing-slash": str(origin) + "/",
+    }[form]
+    proc = adjudicate(repo, "-Json", "-LedgerRepo", str(vault))
+    assert proc.returncode != 0, proc.stdout
+    assert "fetch origin" in _flat(proc.stderr), proc.stderr
+
+    git(vault, "remote", "set-url", "origin", url)
+    fake = tmp_path / "fake_ssh.py"
+    fake.write_text(_FAKE_SSH, encoding="utf-8")
+    env = dict(
+        os.environ,
+        GIT_SSH_COMMAND=f'"{Path(sys.executable).as_posix()}" "{fake.as_posix()}"',
+        GIT_SSH_VARIANT="simple",
+        FAKE_SSH_REPO=str(origin),
+    )
+    subprocess.run(
+        ["git", "-C", str(vault), "fetch", "-q", "origin"],
+        check=True,
+        capture_output=True,
+        timeout=TIMEOUT,
+        env=env,
+    )
+    fetch_head = (vault / ".git" / "FETCH_HEAD").read_text(encoding="utf-8")
+    assert "branch 'main' of" in fetch_head, fetch_head
+    proc = adjudicate(repo, "-Json", "-LedgerRepo", str(vault))
+    assert proc.returncode == 0, (fetch_head, proc.stderr)
+    assert {c["key"]: c["verdict"] for c in json.loads(proc.stdout)["claims"]}["60"] == "SUPERSEDED"
+
+
+def test_the_package_refusal_names_both_causes_and_a_remedy_for_each(
+    repo: Path, vault: Path, tmp_path: Path
+) -> None:
+    """MUST TRIP (hold item 3). The vault carried this repository's package until 2026-09-26, so a
+    vault checkout last fetched before then carries it too, and fetching is its remedy. The refusal
+    called every such checkout an engine checkout."""
+    backlog(repo, STUB)
+    write_claim(repo, "60", tmp_path / "gone", "seat")
+    _publish(vault, "messagefoundry/__init__.py", "")
+    proc = adjudicate(repo, "-Json", "-LedgerRepo", str(vault))
+    combined = _flat(proc.stderr + proc.stdout)
+    assert proc.returncode != 0, combined
+    assert "carries this repository's package" in combined, combined
+    assert "an engine checkout" in combined, combined
+    assert "before 2026-09-26" in combined, combined
+    assert "fetch origin" in combined, combined
+    assert '"claims"' not in proc.stdout, combined
+
+
+def test_a_stale_stub_without_ledger_repo_points_to_the_vault_first(
+    repo: Path, tmp_path: Path
+) -> None:
+    """MUST TRIP (hold item 4). Without -LedgerRepo and with this repository's main older than the
+    bound, origin/main's first answer is the stub refusal, which names the vault. The age check ran
+    first and asked for a fetch, which would only reach the stub refusal."""
+    write_claim(repo, "60", tmp_path / "gone", "seat")
+    _dated_commit(repo, "docs/BACKLOG.md", "# Backlog\n\n" + STUB, "2026-01-01T00:00:00Z")
+    proc = adjudicate(repo, "-Json")
+    combined = _flat(proc.stderr + proc.stdout)
+    assert proc.returncode != 0, combined
+    assert "no backlog item heading found" in combined, combined
+    assert "pass -LedgerRepo" in combined, combined
+    assert "-LedgerMaxAgeHours" not in combined, combined
+
+
+def _key_line(stdout: str, key: str) -> str:
+    lines = [ln for ln in stdout.splitlines() if re.match(rf"^\s+{key}\s+(?:.*; item )?reads ", ln)]
+    assert len(lines) == 1, (key, stdout)
+    return lines[0]
+
+
+def test_each_blocking_key_prints_its_own_state_and_copies(repo: Path, tmp_path: Path) -> None:
+    """MUST TRIP (hold item 5). Keys 5 and 6 share a branch and only 5 stands twice; the roll-up
+    printed the first key's sentence for the branch, so it said the item stood twice for both."""
+    _publish(
+        repo,
+        "docs/archive/backlog/BACKLOG-CLOSED.md",
+        f"# Closed\n\n## 5. Five\n\n> {PRIORITIZED} open\n\nbody\n",
+    )
+    backlog(
+        repo,
+        f"## 5. Five\n\n> {PRIORITIZED} open\n\nbody\n\n## 6. Six\n\n> {IN_PROGRESS} open\n\nbody\n",
+    )
+    unmerged_branch(repo, "seat")
+    write_claim(repo, "5", tmp_path / "gone", "seat")
+    write_claim(repo, "6", tmp_path / "gone", "seat")
+    proc = adjudicate(repo)
+    assert proc.returncode == 0, proc.stderr
+    five, six = _key_line(proc.stdout, "5"), _key_line(proc.stdout, "6")
+    assert "OPEN/prioritized" in five and "stands 2 times" in five, five
+    assert "OPEN/in progress" in six and "stands" not in six, six
+    assert proc.stdout.count("stands 2 times") == 1, proc.stdout
+    assert "release all 2" in proc.stdout, proc.stdout
+
+
+@pytest.mark.parametrize("branch", ["seat", ""])
+def test_a_hold_that_is_not_a_plain_open_names_the_ledger_remedy(
+    repo: Path, tmp_path: Path, branch: str
+) -> None:
+    """MUST TRIP (hold item 5). A SHIPPED item beside an unknown symbol is held, and the report said
+    nothing protected it, that it was unbuilt, and to land or abandon the branch. The cause is the
+    ledger row, and so is the remedy."""
+    backlog(repo, f"## 73. Unknown\n\n> {UNKNOWN} a status added later\n> {SHIPPED} SHIPPED\n\nb\n")
+    if branch:
+        unmerged_branch(repo, branch)
+    write_claim(repo, "73", tmp_path / "gone", branch)
+    r = rows(repo)["73"]
+    assert r["verdict"] == "BLOCKING", r
+    assert "U+1F7E5" in r["why"] and "Correct the ledger row" in r["why"], r
+    assert "nothing on" not in r["why"], r
+    proc = adjudicate(repo)
+    assert proc.returncode == 0, proc.stderr
+    assert "U+1F7E5" in _key_line(proc.stdout, "73"), proc.stdout
+    assert "Correct the ledger row" in proc.stdout, proc.stdout
+    for false_text in ("nothing on", "unbuilt", "abandon"):
+        assert false_text not in proc.stdout, (false_text, proc.stdout)
+
+
 def _ps_codepoints(line_marker: str) -> set[str]:
     """The code points written on the one script line holding ``line_marker``."""
     text = ADJUDICATE.read_text(encoding="utf-8")

@@ -1102,8 +1102,11 @@ claims, branches and citations stay this repository's.
 **Fetch the vault checkout first. A stale one errs both ways.** A banner it has not fetched reads as
 absent, which holds a claim that is safe to release. An item reopened since its last fetch still
 reads CLOSED there, which prints a release line for open work. So the run refuses a ledger it
-cannot show is recent, and a `-LedgerRepo` that is a clone of this repository; the conditions are
-in the script's header, *A STALE LEDGER*, and are not copied here (BACKLOG #5480, items 5 and 10).
+cannot show is recent, a `-LedgerRepo` that shares a root commit with this repository, and one that
+carries this repository's package, which is an engine checkout or a vault checkout last fetched
+before 2026-09-26. The recency bound is a floor, not proof of a recent read: at least
+`git fetch --append` can make an old fetch look recent. The conditions are in the script's header,
+*A STALE LEDGER*, and are not copied here (BACKLOG #5480, items 5 and 10).
 
 ### The criterion is the project's own, and it is not "is the work done"
 
@@ -1115,9 +1118,14 @@ question is not whether the work finished but whether something durable has repl
 > **SUPERSEDED** = the item exists in the backlog namespace on `origin/main` **and** its banner there
 > already protects it — a CLOSED status glyph, or a do-not-rebuild banner naming the landing.
 
-A do-not-rebuild banner does not count inside an open item's banner, and an item whose number
-stands more than once supersedes only when every copy protects it. The script's `Get-BannerState`
-and its item index state the exact rules (BACKLOG #5480, items 1 to 3).
+A do-not-rebuild banner does not count where any line of the banner carries an OPEN status symbol,
+or a banner line opens with a symbol the script does not know. It still counts where neither
+stands, so at least an item marked open only in words, such as `**PARTIAL**` with no status symbol,
+supersedes on it. An item whose number stands more than once supersedes only when every copy
+protects it. A banner line opening with an unknown symbol holds the item; the report names the
+symbol and says to correct the ledger row, or to add the symbol to the script's lists where the
+vault has adopted it as a status. The script's `Get-BannerState` and its item index state the
+exact rules (BACKLOG #5480, items 1 to 3).
 
 Nothing else is ever proposed for release. Not age, not quiet, not a note saying the work is done.
 The tool has **no `-Apply`** and will not grow one: `claim.ps1` owns the `.history` ledger and writes
