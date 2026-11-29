@@ -511,17 +511,12 @@ class Supervisor:
                 "a launch stranded by an earlier run is still pending; not starting another run"
             )
         self._launches.clear()
+        # Cleared at the start, as on main: a stop made while no run was active does not end
+        # this one. A shutdown signal that lands before this run's first step is
+        # :func:`_run_supervisor`'s to honour, which it does by cancelling the unstarted task.
+        self._stopping.clear()
         self.crash_looped.clear()
         self.drain_failure = None
-        try:
-            await self._run()
-        finally:
-            # Cleared here, at the end, not at the start: a :meth:`stop` that lands before this
-            # run's first step, as a shutdown signal can, still ends this run.
-            self._stopping.clear()
-
-    async def _run(self) -> None:
-        """:meth:`run`'s body, once its state is reset."""
         watchers = [
             asyncio.create_task(self._watch(spec), name=f"shard:{spec.shard}")
             for spec in self.specs
@@ -729,9 +724,8 @@ class Supervisor:
         """Signal a cooperative shutdown (idempotent). The watchers stop relaunching and return, so
         the running :meth:`run` drains the children itself — no cancellation needed. A launch in
         flight does not hold its watcher up; the drain bounds it (:meth:`_settle_launches`). A stop
-        made before :meth:`run` starts ends that run as soon as it starts; a run that started
-        clears the request when it ends, and one that refuses to start leaves it set. Safe to call
-        from a loop signal handler (``add_signal_handler``), not from a raw ``signal.signal`` one,
+        made while no run is active does not carry into the next one: :meth:`run` clears it when
+        it starts. Safe to call from a loop signal handler (``add_signal_handler``), not from a raw ``signal.signal`` one,
         which must hand it to the loop with ``call_soon_threadsafe``. :func:`supervise`'s
         shutdown-signal handlers call it and cancel nothing, so a second signal during the drain
         only repeats the request (BACKLOG #5894)."""
@@ -1162,6 +1156,15 @@ async def _stop_crl_reload(
         except asyncio.CancelledError:
             stop.cancel()
             raise
+        # The install's error is the one that goes on, so the stop's own is retrieved and
+        # logged here, by type, rather than left for the loop to report as never retrieved.
+        failure = None if stop.cancelled() else stop.exception()
+        if failure is not None:
+            logger.warning(
+                "supervise: the CRL reload's stop failed after a shutdown-handler install "
+                "failed: %s",
+                type(failure).__name__,
+            )
         raise
     except BaseException:
         stop.cancel()
@@ -1200,6 +1203,18 @@ async def _run_supervisor(
     runner: asyncio.Task[None] | None = None
     first_signal: float | None = None
     caller_cancel: asyncio.CancelledError | None = None
+    started = False
+    # The cancel requests already pending on entry are not this call's: at least an outer scope's
+    # that is still unwinding, or one a task swallowed earlier without withdrawing it (as BACKLOG
+    # #5004). Only requests made since are read as the caller's, or withdrawn below.
+    current = asyncio.current_task()
+    assert current is not None
+    baseline = current.cancelling()
+
+    async def run_supervisor() -> None:
+        nonlocal started
+        started = True
+        await supervisor.run()
 
     def request_stop() -> bool:
         nonlocal first_signal
@@ -1209,6 +1224,11 @@ async def _run_supervisor(
             return False
         # The request first, so nothing the log lines below do can lose it.
         supervisor.stop()
+        if not started:
+            # run() clears a stop when it starts, so one made before its first step would be
+            # lost. Cancelling the unstarted task ends it before it launches anything, as on
+            # main, where every signal cancelled it.
+            runner.cancel()
         now = time.monotonic()
         if first_signal is None:
             first_signal = now
@@ -1227,7 +1247,8 @@ async def _run_supervisor(
             )
         return True
 
-    # A shutdown signal only asks the supervisor to stop, and never cancels a task. A cancellation
+    # A shutdown signal only asks the supervisor to stop, and never cancels a task that has
+    # started; one that has not is cancelled, as request_stop says. A cancellation
     # can cut the drain short: on Windows a second Ctrl-C under ``asyncio.run``'s own handler
     # raises KeyboardInterrupt out of the loop, whose teardown cancels the drain's own task,
     # leaving a child running and losing exit 3 (BACKLOG #5894). A stop request repeats harmlessly.
@@ -1237,7 +1258,7 @@ async def _run_supervisor(
     # The drain's outcome is read from the supervisor, not from how run() ended.
     try:
         _install_own_handlers(route, phase, install_signal_handlers, restore)
-        runner = asyncio.create_task(supervisor.run(), name="supervisor")
+        runner = asyncio.create_task(run_supervisor(), name="supervisor")
         phase.enter(request_stop)
         await runner
     except asyncio.CancelledError as exc:
@@ -1245,7 +1266,7 @@ async def _run_supervisor(
             # run() raises this when it was cancelled from outside while it drained after a
             # watcher failed. The failure still is one, as it is without the cancellation.
             raise exc.__cause__ from exc
-        if _caller_cancelled() and supervisor.drain_failure is None:
+        if current.cancelling() > baseline and supervisor.drain_failure is None:
             # The caller's own cancellation, not a shutdown this returns a code for. It is raised
             # once the closing lines below are logged.
             caller_cancel = exc
@@ -1269,13 +1290,12 @@ async def _run_supervisor(
             phase.close()
         _undo_all(restore)
     drain_failure = supervisor.drain_failure
-    if drain_failure is not None and _caller_cancelled():
-        # Exit 3 outranks the caller's cancellation, which this suppresses, so it is withdrawn as
-        # asyncio asks of code that suppresses one, and a TaskGroup or timeout reads none pending.
-        current = asyncio.current_task()
-        assert current is not None
-        while current.uncancel():
-            pass
+    if drain_failure is not None:
+        # Exit 3 outranks the caller's cancellation, which this suppresses, so the requests made
+        # since entry are withdrawn, as asyncio asks of code that suppresses one, and a TaskGroup
+        # or timeout reads none of them pending. Those pending on entry are left for their owners.
+        while current.cancelling() > baseline:
+            current.uncancel()
     # run() returns on its own only once every watcher has. With every shard tripped, the whole
     # fleet is down, which is not a clean shutdown.
     if len(supervisor.crash_looped) == len(specs):
@@ -1297,12 +1317,6 @@ async def _run_supervisor(
     if caller_cancel is not None:
         raise caller_cancel
     return 1 if len(supervisor.crash_looped) == len(specs) else 0
-
-
-def _caller_cancelled() -> bool:
-    """Whether the task running the caller has a cancellation pending."""
-    current = asyncio.current_task()
-    return current is not None and current.cancelling() > 0
 
 
 class _ShutdownRoute:

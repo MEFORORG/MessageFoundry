@@ -10,6 +10,7 @@ fake process, so no real subprocess is launched."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import signal
 import sys
@@ -787,36 +788,6 @@ async def test_a_second_sigterm_during_the_drain_still_forces_the_child(
         code.cancel()
 
 
-@pytest.mark.asyncio
-async def test_a_stop_made_before_run_starts_ends_that_run() -> None:
-    # A shutdown signal can land after _run_supervisor creates the run task and before its first
-    # step; that stop must not be lost.
-    spawned = False
-
-    async def spawn(spec: ShardSpec) -> _Proc:
-        nonlocal spawned
-        spawned = True
-        return _Proc(exit_on_terminate=True)
-
-    sup = Supervisor([_spec("default")], spawn=_spawner(spawn), terminate_grace=0.2)
-    runner = asyncio.create_task(sup.run())
-    sup.stop()
-    await asyncio.wait_for(runner, 5)
-    assert not spawned
-    # The request is spent: the next run runs until its own stop.
-    proc = _Proc(exit_on_terminate=True)
-
-    async def spawn_again(spec: ShardSpec) -> _Proc:
-        return proc
-
-    sup.spawn = _spawner(spawn_again)
-    runner = asyncio.create_task(sup.run())
-    await asyncio.wait_for(proc.waiting.wait(), 5)
-    sup.stop()
-    await asyncio.wait_for(runner, 5)
-    assert proc.terminated.is_set()
-
-
 class _HungCrlReload:
     """A CRL reload runner whose stop waits until it is cancelled."""
 
@@ -1170,3 +1141,121 @@ def test_the_teardown_bound_refuses_a_value_that_is_not_one() -> None:
     for bad in (float("nan"), float("inf"), -1.0):
         with pytest.raises(ValueError, match="join_timeout"):
             TeardownBoundedExecutor(bad)
+
+
+# BACKLOG #5894, round 3 repair: the wave review's regressions against origin/main.
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.asyncio
+async def test_exit_3_withdraws_only_the_cancels_made_since_entry() -> None:
+    # A cancel request pending on entry belongs to an outer scope, or to a task that swallowed
+    # it earlier without withdrawing it (as BACKLOG #5004). Exit 3 suppresses only the caller's
+    # cancel made during the drain, so only that one is withdrawn; the outer one stays pending.
+    proc = _Proc(terminate_error=PermissionError("refused"), kill_error=PermissionError("refused"))
+
+    async def spawn(spec: ShardSpec) -> _Proc:
+        return proc
+
+    specs = [_spec("default")]
+    sup = Supervisor(specs, spawn=_spawner(spawn), terminate_grace=0.3)
+
+    async def run() -> tuple[int, int]:
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel()
+        # Swallowed, not withdrawn: an outer scope's request still pending.
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(0)
+        assert current.cancelling() == 1
+        code = await _run_supervisor(sup, specs, install_signal_handlers=False)
+        return code, current.cancelling()
+
+    task = asyncio.create_task(run())
+    await asyncio.wait_for(proc.waiting.wait(), 5)
+    task.cancel()  # the caller's, during the drain
+    await asyncio.sleep(0)
+    task.cancel()
+    # Red on the head before this repair, where every pending request was withdrawn: (3, 0).
+    assert await asyncio.wait_for(task, 5) == (3, 1)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.asyncio
+async def test_a_stop_made_before_run_does_not_end_the_next_run() -> None:
+    # As on origin/main: run() clears a stop made while no run was active, so the next run starts
+    # its shards. Red on the head before this repair, where it started none and returned at once.
+    proc = _Proc(exit_on_terminate=True)
+
+    async def spawn(spec: ShardSpec) -> _Proc:
+        return proc
+
+    sup = Supervisor([_spec("default")], spawn=_spawner(spawn), terminate_grace=0.3)
+    sup.stop()
+    runner = asyncio.create_task(sup.run())
+    await asyncio.wait_for(proc.waiting.wait(), 5)
+    assert not runner.done()
+    sup.stop()
+    await asyncio.wait_for(runner, 5)
+    assert proc.terminated.is_set()
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.asyncio
+async def test_a_signal_before_the_run_task_starts_ends_it_with_exit_0() -> None:
+    # A signal that lands after _run_supervisor made the run task but before its first step must
+    # still end it, though run() clears a stop when it starts: the unstarted task is cancelled, as
+    # on main. A cancel request pending on entry does not make that read as the caller's.
+    spawned: list[ShardSpec] = []
+
+    async def spawn(spec: ShardSpec) -> _Proc:
+        spawned.append(spec)
+        return _Proc(exit_on_terminate=True)
+
+    specs = [_spec("default")]
+    sup = Supervisor(specs, spawn=_spawner(spawn), terminate_grace=0.3)
+    route = _ShutdownRoute()
+
+    async def run() -> int:
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel()
+        # A stale request, as an outer scope can leave.
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.sleep(0)
+        loop = asyncio.get_running_loop()
+        task = asyncio.create_task(
+            _run_supervisor(sup, specs, install_signal_handlers=False, route=route)
+        )
+        # Queued after the task's first step, which makes the run task and enters the phase,
+        # and before the run task's own first step.
+        loop.call_soon(route.fire)
+        return await task
+
+    assert await asyncio.wait_for(run(), 5) == 0
+    assert spawned == []
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.asyncio
+async def test_a_crl_stop_error_after_a_failed_install_is_retrieved_and_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from messagefoundry.pipeline import supervisor as supervisor_mod
+
+    class _FailingCrlReload:
+        async def stop(self) -> None:
+            raise ValueError("detail-not-logged")
+
+    def refuse(*args: object) -> None:
+        raise _InstallRefused("no handlers")
+
+    monkeypatch.setattr(supervisor_mod, "_install_shutdown_handlers", refuse)
+    caplog.set_level(logging.WARNING, logger="messagefoundry.pipeline.supervisor")
+    with pytest.raises(_InstallRefused):
+        await _stop_crl_reload(_FailingCrlReload(), True)  # type: ignore[arg-type]
+    [line] = [
+        r.getMessage() for r in caplog.records if "CRL reload's stop failed" in r.getMessage()
+    ]
+    assert line.endswith(": ValueError")
+    assert "detail-not-logged" not in caplog.text
