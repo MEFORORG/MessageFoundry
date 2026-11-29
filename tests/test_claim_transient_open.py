@@ -737,7 +737,8 @@ async def test_the_unopenable_warning_follows_the_write(
         (
             OSError("disk"),
             True,
-            "could not be written as a dead letter, and is held back from delivery (OSError)",
+            "is held back from delivery: its dead-letter write raised, so whether it was written"
+            " is unknown (OSError)",
         ),
     ):
         caplog.clear()

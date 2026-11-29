@@ -528,9 +528,12 @@ async def test_a_batch_the_store_wrote_none_of_says_so(
     _assert_no_token(caplog.records)
 
 
-async def test_an_internal_error_is_still_named_when_the_dead_letter_write_fails(
+async def test_an_internal_error_is_still_named_when_the_dead_letter_write_raises(
     store: MessageStore, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A network store can raise from its commit after the server committed, so an ``Exception``
+    from the write says nothing about whether the rows are DEAD: the line names the error class
+    and says the outcome is unknown, never that the write failed (the Lander's hold on PR 3454)."""
     caplog.set_level(logging.WARNING, logger=LOGGER)
 
     async def fails(*_a: object, **_kw: object) -> int:
@@ -543,7 +546,8 @@ async def test_an_internal_error_is_still_named_when_the_dead_letter_write_fails
 
     lines = [r.getMessage() for r in caplog.records if "the dead-letter write" in r.getMessage()]
     (line,) = lines
-    assert "the dead-letter write failed" in line
+    assert "the dead-letter write raised OSError, so its outcome is unknown" in line
+    assert "failed" not in line
     assert "RuntimeError" in line and "a batch of 2" in line
     _assert_no_token(caplog.records)
 
@@ -574,10 +578,10 @@ async def test_a_cancelled_batch_dead_letter_write_does_not_say_it_failed(
 @pytest.mark.parametrize(
     ("raised", "wording"),
     [
-        (OSError, "the dead-letter write failed"),
-        (asyncio.CancelledError, "outcome is unknown"),
+        (OSError, "the dead-letter write raised OSError, so its outcome is unknown"),
+        (asyncio.CancelledError, "the dead-letter write raised CancelledError, so its outcome"),
     ],
-    ids=["failed", "cancelled"],
+    ids=["exception", "cancelled"],
 )
 async def test_the_single_row_dead_letter_write_line_words_how_it_raised(
     store: MessageStore,
@@ -608,6 +612,5 @@ async def test_the_single_row_dead_letter_write_line_words_how_it_raised(
     lines = [r.getMessage() for r in caplog.records if "the dead-letter write" in r.getMessage()]
     (line,) = lines
     assert wording in line and "RuntimeError" in line and item.id in line
-    if raised is asyncio.CancelledError:
-        assert "failed" not in line
+    assert "failed" not in line
     _assert_no_token(caplog.records)

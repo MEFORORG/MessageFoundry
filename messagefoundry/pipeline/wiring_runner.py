@@ -952,11 +952,11 @@ _NOT_DEAD_LETTERED: Final = f"not written by this call: {_NOT_DEAD_LETTERED_TAIL
 
 def _dead_letter_write_raised(exc: BaseException) -> str:
     """How an internal-error line ends when the dead-letter write raised ``exc`` (BACKLOG #5724).
-    An ``Exception`` failed the write. A cancellation, or any other ``BaseException``, can arrive
-    after the write committed, so the row may already be DEAD and the line cannot say it failed."""
-    if isinstance(exc, Exception):
-        return "the dead-letter write failed"
-    return "the dead-letter write was interrupted, so its outcome is unknown"
+    The write may have committed before it raised: a cancellation can arrive after the commit, and
+    a network store's commit or transaction exit can raise after the server committed. The runner
+    cannot tell which from the exception, so the row may already be DEAD and the line never says
+    the write failed. It names only the error's class, never its text."""
+    return f"the dead-letter write raised {type(exc).__name__}, so its outcome is unknown"
 
 
 def _batch_dead_letter_tail(written: int, members: int) -> str:
@@ -12266,8 +12266,7 @@ class RegistryRunner:
                     item.id, f"internal error: {safe_exc(exc)}"
                 )
             except BaseException as write_exc:
-                # The internal error is still named when the dead-letter write itself fails or is
-                # cancelled.
+                # The internal error is still named when the dead-letter write itself raises.
                 log.warning(
                     "delivery worker %r: internal error delivering %s (%s); %s",
                     name,

@@ -668,11 +668,13 @@ UNOPENABLE_NOT_WRITTEN_OUTCOME: Final = (
     "was not settled by this call: it was already settled or gone, or the epoch fence rolled the"
     " write back"
 )
-#: The ``outcome`` a queue-tag report carries when the dead-letter write itself raised. The claim
-#: keeps the row from being delivered past: a set-aside retries it, and ``claim_fifo_heads`` hands
-#: it to the T17 policy, which may stop the lane (BACKLOG #5735).
+#: The ``outcome`` a queue-tag report carries when the dead-letter write itself raised. A network
+#: store's commit can raise after the server committed, so whether the row was written is unknown
+#: and the outcome never says the write failed. The claim keeps the row from being delivered past:
+#: a set-aside retries it, and ``claim_fifo_heads`` hands it to the T17 policy, which may stop the
+#: lane (BACKLOG #5735).
 UNOPENABLE_WRITE_FAILED_OUTCOME: Final = (
-    "could not be written as a dead letter, and is held back from delivery"
+    "is held back from delivery: its dead-letter write raised, so whether it was written is unknown"
 )
 
 
@@ -746,7 +748,7 @@ async def report_queue_tag_failure(
     audit row and an ``integrity_drift`` alert through the cipher's tag-failure hook (BACKLOG #2593).
 
     The caller has usually dead-lettered the row, so the lane has moved on and the message is
-    ``ERROR``. A caller whose dead-letter write failed reports the tag failure all the same, with
+    ``ERROR``. A caller whose dead-letter write raised reports the tag failure all the same, with
     ``outcome`` saying so (BACKLOG #5735). Names the row by a short id prefix and its stage, never
     a row value. An audit or alert failure is logged and swallowed: reporting must never undo the
     dead-letter. The audit detail's ``cause`` is ``error.cause``, whose values
