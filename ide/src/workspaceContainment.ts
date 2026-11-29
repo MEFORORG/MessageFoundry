@@ -114,11 +114,12 @@ export function committedRelativePath(ws: string, value: string): string | undef
   return below.length === 0 ? "." : below.join("/");
 }
 
-/** `name` without its trailing spaces, in linear time. A `/ +$/` replace backtracks quadratically on
- *  a long run of spaces followed by another character, and a path setting is workspace-supplied. */
-function dropTrailingSpaces(name: string): string {
+/** `name` without its trailing spaces, and without its trailing dots too when `dots`, in linear
+ *  time. A `/ +$/` replace backtracks quadratically on a long run of spaces followed by another
+ *  character, and a path setting is workspace-supplied. */
+function dropTrailingSpacesOrDots(name: string, dots: boolean = false): string {
   let end = name.length;
-  while (end > 0 && name.charCodeAt(end - 1) === 0x20) {
+  while (end > 0 && (name.charCodeAt(end - 1) === 0x20 || (dots && name.charCodeAt(end - 1) === 0x2e))) {
     end--;
   }
   return name.slice(0, end);
@@ -191,7 +192,7 @@ const RESERVED_DEVICE_NAMES: ReadonlySet<string> = new Set([
  */
 export function hasReservedDeviceName(rel: string, win32: boolean = path.sep === "\\"): boolean {
   return someWin32Name(rel, win32, (part) =>
-    RESERVED_DEVICE_NAMES.has(dropTrailingSpaces(part.split(".")[0]).toUpperCase()),
+    RESERVED_DEVICE_NAMES.has(dropTrailingSpacesOrDots(part.split(".")[0]).toUpperCase()),
   );
 }
 
@@ -208,7 +209,14 @@ export type PathSettingKey = "configDir" | "serviceConfig" | "messageSetsDir";
  * only be the operator's own user value, theirs to point anywhere, so it is not checked, and the
  * spelling test runs first, with no I/O. A value spelled outside only by a case outside A-Z that a
  * file system may fold is the exception: the file system is asked whether it names the workspace
- * folder, and if so it is checked (escapesUnderCaseVariant, BACKLOG #5832).
+ * folder, and if so it is checked (escapesUnderCaseVariant, BACKLOG #5832). On a Windows host, so is
+ * a value spelled outside only as a Win32 alias that may reach the folder, for the alias classes
+ * win32Alias names (#8339 item 1). A `\\?\` or `\??\` path spelled inside the folder after its
+ * prefix is checked as that path. Any other value that Win32 path normalization may map into the
+ * folder, at least through a device prefix, a name ending in a dot or a space, an NTFS stream
+ * suffix or an `X$` share, is refused, never normalised and accepted, as securityEditorModel.ts
+ * securityConfigTarget refuses it. A device path naming no drive or share is refused. The alias
+ * classes win32Alias leaves unmapped are not checked.
  *
  * For a value spelled inside the folder, at least these spellings are refused outright, before any
  * I/O; for a variant value the real-path and file-id reads that place it as the workspace come
@@ -232,6 +240,23 @@ export function escapesByLink(ws: string | undefined, value: string, win32: bool
     return false;
   }
   const rel = committedRelativePath(ws, value);
+  // The alias is placed with the host's path module, so the step runs on a Windows host only: on
+  // POSIX a Win32 spelling reads as one name inside the folder.
+  if (win32 && rel === undefined && path.sep === "\\") {
+    const alias = win32Alias(ws, value);
+    if (alias === null) {
+      return true;
+    }
+    if (alias !== undefined) {
+      return escapesAsSpelled(ws, alias, win32, committedRelativePath(ws, alias));
+    }
+  }
+  return escapesAsSpelled(ws, value, win32, rel);
+}
+
+/** {@link escapesByLink} for `value` read as spelled, with no Win32 alias mapping. `rel` is
+ *  `committedRelativePath(ws, value)`. */
+function escapesAsSpelled(ws: string, value: string, win32: boolean, rel: string | undefined): boolean {
   if (rel === undefined) {
     return escapesUnderCaseVariant(ws, value, win32);
   }
@@ -248,6 +273,83 @@ export function escapesByLink(ws: string | undefined, value: string, win32: bool
  *  POSIX it is part of a name. */
 function climbs(value: string, win32: boolean): boolean {
   return value.split(win32 ? /[\\/]/ : /[/]/).includes("..");
+}
+
+/**
+ * For a value spelled outside `ws`, how a Win32 open may reach the folder another way (BACKLOG
+ * #5404, #8339 item 1): undefined when no alias into the folder is found, a path to check as
+ * spelled, or null to refuse. Read on the value as written, since resolving it first turns `/` into
+ * `\`. A `\\?\` or `\??\` prefix before a drive or `UNC\` whose path after it is spelled inside the
+ * folder gives that path, kept as written, for the caller's checks, a `..` in it included. Every
+ * other value is read the way Win32 path normalization, or a caller's abspath, may read it, and
+ * which entry that reaches is not modelled; if this over-reading lands inside the folder, or
+ * differs from it only by a case outside A-Z, it gives null. The over-reading: a device prefix,
+ * `\\.\`, `//?/` and `\\?\` included, roots the path, so a `..` may climb past the drive or share;
+ * every name loses an NTFS stream suffix from its first colon, as `ws::$INDEX_ALLOCATION`, and then
+ * every trailing dot and space, though Win32 is measured to drop only one dot from a folder name and
+ * to keep its spaces; and a share named as a drive letter and `$`, on any server, is read as that
+ * drive. A device path naming anything but a drive or share, such as `\\?\Volume{...}`, gives null,
+ * since where it leads cannot be told by spelling. Spelling only, with no I/O; it reads the host's
+ * path module, so the caller runs it on a Windows host only. Open limits: at least an 8.3 short
+ * name, a subst or mapped drive, and a server alias of a share other than `X$` are not mapped.
+ */
+function win32Alias(ws: string, value: string): string | null | undefined {
+  const device = /^(\\\\\?\\|\\\?\?\\)|^[\\/][\\/][?.][\\/]/.exec(value);
+  let root: string;
+  let names: string[];
+  let resolved: string | undefined;
+  if (device !== null) {
+    const tail = value.slice(device[0].length);
+    if (device[1] !== undefined) {
+      let asWritten: string | undefined;
+      if (/^[A-Za-z]:([\\/]|$)/.test(tail)) {
+        asWritten = tail.length === 2 ? `${tail}\\` : tail;
+      } else if (/^UNC[\\/]/i.test(tail)) {
+        asWritten = `\\\\${tail.slice(4)}`;
+      }
+      if (asWritten !== undefined && committedRelativePath(ws, asWritten) !== undefined) {
+        return asWritten;
+      }
+    }
+    const kept: string[] = [];
+    for (const name of tail.split(/[\\/]/)) {
+      if (name === "..") {
+        kept.pop();
+      } else if (name !== "." && name !== "") {
+        kept.push(name);
+      }
+    }
+    const head = dropTrailingSpacesOrDots(kept[0] ?? "", true);
+    if (/^[A-Za-z]:$/.test(head)) {
+      root = `${head}\\`;
+      names = kept.slice(1);
+    } else if (/^UNC$/i.test(head) && kept.length >= 3) {
+      root = `\\\\${kept[1]}\\${kept[2]}\\`;
+      names = kept.slice(3);
+    } else {
+      return null;
+    }
+  } else {
+    resolved = path.win32.resolve(ws, value);
+    root = path.win32.parse(resolved).root;
+    names = resolved.slice(root.length).split("\\");
+  }
+  const share = /^\\\\[^\\]+\\([A-Za-z])\$\\$/.exec(root);
+  const normalized = (share === null ? root : `${share[1]}:\\`) + names.map(withoutWin32Ending).join("\\");
+  if (normalized === resolved) {
+    return undefined;
+  }
+  const inside =
+    committedRelativePath(ws, normalized) !== undefined ||
+    nonAsciiCaseVariant(path.resolve(ws), normalized, true) !== undefined;
+  return inside ? null : undefined;
+}
+
+/** `name` without an NTFS stream suffix from its first colon, then without its trailing dots and
+ *  spaces, or `name` itself where that leaves nothing. In linear time. */
+function withoutWin32Ending(name: string): string {
+  const colon = name.indexOf(":");
+  return dropTrailingSpacesOrDots(colon < 0 ? name : name.slice(0, colon), true) || name;
 }
 
 /**
@@ -287,13 +389,15 @@ function escapesUnderCaseVariant(ws: string, value: string, win32: boolean): boo
   }
   // The workspace, spelled another way. A `..` is checked on the value as written, since the path
   // rebuilt below has it collapsed.
-  return climbs(value, win32) || escapesByLink(ws, path.join(root, ...variant.rest), win32);
+  const rebuilt = path.join(root, ...variant.rest);
+  return climbs(value, win32) || escapesAsSpelled(ws, rebuilt, win32, committedRelativePath(ws, rebuilt));
 }
 
 /**
  * The refusal a writer shows when {@link escapesByLink} holds. It names the setting, never the value
  * or the link's target (docs/REVIEW-STANDARDS.md R12). Its first remedy works for every writer. The
- * second, an absolute path in user settings, which {@link escapesByLink} does not check, is named
+ * second, an absolute path in user settings, which {@link escapesByLink} does not check unless it is
+ * spelled as a Windows device path or an alias of the workspace folder, is named
  * with the two writers that decline one: the New Route wizard writes only inside the workspace
  * folder, and version-control setup commits no hook for a folder outside it. It also says to remove
  * the workspace value, since a value the workspace sets inside the folder wins over the user's. `fallback` names the
@@ -314,7 +418,9 @@ function linkEscapeCause(subject: string): string {
     "lead out of it, or that Windows may open as another name or a device. At least one of these holds: " +
     "a symbolic link or junction on the path leads out, the path climbs with '..', a folder or file name " +
     "on it is a Windows device name such as nul or com1, a folder or file name on it " +
-    "ends in a dot or a space or holds a colon, or its real path cannot be read. Remove the link, the " +
+    "ends in a dot or a space or holds a colon, or its real path cannot be read. A Windows device path, " +
+    "or a spelling Windows may open as the workspace folder, is refused too: spell such a path with its " +
+    "drive letter or share and the folder's own name. Remove the link, the " +
     "'..' or the colon, rename the folder or file, correct the setting value, or make the workspace " +
     "folder readable, so the path is a plain " +
     "folder or file inside the workspace folder. Commands other than New Route and the commit hook " +

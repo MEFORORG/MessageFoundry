@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+// Batch 20031 (BACKLOG #5404, #8339 item 1, its trailing-dot and `\\?\` halves): on Windows a value
+// spelled outside the workspace folder only as a Win32 alias of a path inside it skipped the
+// writer's link check, so a junction inside the folder that leads out of it was followed. A
+// `\\?\` or `\??\` prefix opens the same path as written, and is checked as that path. A spelling
+// Win32 normalization may map into the folder, through another device prefix or a name ending in
+// a dot or a space, is refused, since which entry that normalization reaches is not modelled.
+import * as assert from "assert";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+
+import { escapesByLink } from "../../workspaceContainment";
+import { unlinkLinks } from "../unlinkLinks";
+
+const onWindows = process.platform === "win32";
+
+suite("b20031: a Win32 alias of the workspace folder is checked by link (BACKLOG #5404, #8339 item 1)", () => {
+  let tmp = "";
+  let ws = "";
+
+  setup(function () {
+    if (!onWindows) {
+      this.skip();
+    }
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), "mf-b20031-"));
+    ws = path.join(tmp, "ws");
+    const outside = path.join(tmp, "outside");
+    fs.mkdirSync(path.join(ws, "plain"), { recursive: true });
+    fs.mkdirSync(outside);
+    fs.symlinkSync(outside, path.join(ws, "out"), "junction");
+  });
+
+  teardown(() => {
+    if (tmp !== "") {
+      unlinkLinks(tmp);
+      fs.rmSync(tmp, { recursive: true, force: true });
+      tmp = "";
+    }
+  });
+
+  test("control: the junction spelled inside the folder is refused, a plain folder is not", () => {
+    assert.strictEqual(escapesByLink(ws, path.join(ws, "out")), true);
+    assert.strictEqual(escapesByLink(ws, path.join(ws, "plain")), false);
+  });
+
+  test("a \\\\?\\ or \\??\\ prefix is checked as the path after it", () => {
+    for (const prefix of ["\\\\?\\", "\\??\\"]) {
+      assert.strictEqual(escapesByLink(ws, prefix + path.join(ws, "out")), true, prefix);
+      assert.strictEqual(escapesByLink(ws, prefix + path.join(ws, "plain")), false, `${prefix} plain`);
+    }
+  });
+
+  test("a normalizing device prefix into the folder is refused, the junction or not", () => {
+    for (const prefix of ["\\\\.\\", "//?/", "\\\\?/", "//./"]) {
+      assert.strictEqual(escapesByLink(ws, prefix + path.join(ws, "out")), true, prefix);
+      assert.strictEqual(escapesByLink(ws, prefix + path.join(ws, "plain")), true, `${prefix} plain`);
+    }
+    // A name below the folder ending in a space, which Win32 keeps: refused, not read as `a`.
+    assert.strictEqual(escapesByLink(ws, `\\\\.\\${path.join(ws, "plain ", "f.txt")}`), true);
+  });
+
+  test("the workspace folder's name with a trailing dot or space is refused", () => {
+    for (const ending of [".", " ", ". .", ".."]) {
+      for (const below of ["out", "plain", "plain "]) {
+        const alias = path.join(tmp, `ws${ending}`, below);
+        assert.strictEqual(escapesByLink(ws, alias), true, JSON.stringify([ending, below]));
+      }
+    }
+    assert.strictEqual(escapesByLink(ws, `//?/${tmp.replace(/\\/g, "/")}/ws./out`), true);
+  });
+
+  test("a device prefix that leads elsewhere, a '..' included, is the operator's own and not checked", () => {
+    assert.strictEqual(escapesByLink(ws, `\\\\.\\${path.join(tmp, "outside", "..", "elsewhere")}`), false);
+    assert.strictEqual(escapesByLink(ws, `\\\\.\\${path.join(tmp, "outside.")}`), false);
+  });
+
+  test("a \\\\?\\ path with a trailing dot on the folder's name is refused, since an abspath drops it", () => {
+    assert.strictEqual(escapesByLink(ws, `\\\\?\\${path.join(tmp, "ws.", "out")}`), true);
+  });
+
+  test("a device path whose '..' climbs past its drive back into the folder is refused", () => {
+    const drive = ws.slice(0, 2);
+    const other = drive.toUpperCase() === "C:" ? "D:" : "C:";
+    for (const prefix of ["\\\\.\\", "//./", "\\\\?\\"]) {
+      assert.strictEqual(escapesByLink(ws, `${prefix}${other}\\..\\${path.join(ws, "plain")}`), true, prefix);
+    }
+    assert.strictEqual(escapesByLink(ws, `\\\\.\\UNC\\srv\\share\\..\\..\\..\\${path.join(ws, "out")}`), true);
+  });
+
+  test("an NTFS stream suffix on the folder's name is refused", () => {
+    for (const suffix of ["::$INDEX_ALLOCATION", ":$I30:$INDEX_ALLOCATION"]) {
+      assert.strictEqual(escapesByLink(ws, `${ws}${suffix}\\out`), true, suffix);
+    }
+  });
+
+  test("an admin share of the folder's drive is refused", () => {
+    const rest = ws.slice(3);
+    const letter = ws[0];
+    for (const server of ["localhost", "127.0.0.1", os.hostname()]) {
+      assert.strictEqual(escapesByLink(ws, `\\\\${server}\\${letter}$\\${rest}\\plain`), true, server);
+    }
+    assert.strictEqual(escapesByLink(ws, `\\\\?\\UNC\\localhost\\${letter}$\\${rest}\\out`), true);
+  });
+
+  test("a \\\\?\\ path that climbs with '..' is refused", () => {
+    assert.strictEqual(escapesByLink(ws, `\\\\?\\${ws}\\..\\ws\\plain`), true);
+  });
+
+  test("a device path naming no drive or share is refused", () => {
+    assert.strictEqual(escapesByLink(ws, "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\ws"), true);
+    assert.strictEqual(escapesByLink(ws, "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\ws"), true);
+  });
+
+  test("a path elsewhere with no alias is still the operator's own and not checked", () => {
+    assert.strictEqual(escapesByLink(ws, path.join(tmp, "outside")), false);
+    assert.strictEqual(escapesByLink(ws, path.join(tmp, "other.", "out")), false);
+  });
+});
