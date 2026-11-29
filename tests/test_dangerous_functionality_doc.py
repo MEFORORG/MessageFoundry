@@ -41,8 +41,8 @@ that exists and does.
 
 Section 11 holds the test harness, ``harness/**``, to its own lists (BACKLOG #2883). The same
 detectors read it: its process-start table and form column, the modules that import by name or
-call the engine's config loader, and the parse sites the six patterns find. It must import no
-``ctypes`` and no archive library. One detector is the harness's own: an assignment to an attribute
+call the engine's config loader or import ``ctypes``, and the parse sites the six patterns find.
+It must import no archive library. One detector is the harness's own: an assignment to an attribute
 of something a module imported, which is how its provision path replaces the shipped command's
 terminal read. Each such assignment is registered in ``_REVIEWED_HARNESS_SWAPS`` and named on the
 page. That detector sees a plain assignment and a ``setattr`` on an imported name, at least; it
@@ -1928,6 +1928,7 @@ _HARNESS = _ROOT / "harness"
 _HARNESS_STARTS_LEAD = "**Process starts.**"
 _HARNESS_IMPORTS_LEAD = "**Import by name.**"
 _HARNESS_LOADS_LEAD = "**Config modules.**"
+_HARNESS_CTYPES_LEAD = "**Native library calls.**"
 _HARNESS_SWAP_LEAD = "**A run-time function swap.**"
 _HARNESS_PARSE_HEADER = "| What it reads | Where it comes from | Harness modules |"
 
@@ -2086,9 +2087,8 @@ def _harness_parse_drift(text: str, live: set[str]) -> list[str]:
 
 
 def _harness_absent_problems(sources: Mapping[str, str]) -> list[str]:
-    """Section 11 says the harness imports no ``ctypes`` and no archive library."""
-    problems = [f"harness/{rel} imports ctypes" for rel in sorted(_ctypes_modules(sources))]
-    return problems + [
+    """Section 11 says the harness imports no archive library."""
+    return [
         f"harness/{rel} imports an archive library" for rel in sorted(_archive_modules(sources))
     ]
 
@@ -2101,6 +2101,7 @@ def _harness_drift(text: str, sources: Mapping[str, str]) -> list[str]:
             text, _HARNESS_IMPORTS_LEAD, _modules_calling(sources, _DYNAMIC_IMPORTS)
         ),
         *_harness_list_drift(text, _HARNESS_LOADS_LEAD, _modules_calling(sources, _CONFIG_LOADERS)),
+        *_harness_list_drift(text, _HARNESS_CTYPES_LEAD, _ctypes_modules(sources)),
         *_harness_swap_drift(text, _harness_swaps(sources)),
         *_harness_parse_drift(text, _parse_sites(sources)),
         *_harness_absent_problems(sources),
@@ -2225,6 +2226,7 @@ def test_harness_drift_is_reported() -> None:
         _drop_line(text, "| `load/connscale/probe.py` |"),
         _drop_line(text, "- `acceptance/probes.py` imports"),
         _drop_line(text, "- `load/shardcert.py` loads"),
+        _drop_line(text, "- `sinks/file.py` loads"),
         # Anchored on the lead, not on "modules", so a correct count of 1 keeps the break live.
         _replace_once(
             text,
