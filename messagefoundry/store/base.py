@@ -2517,8 +2517,10 @@ class AuthStore(Protocol):
         adopt_notify_email: bool = True,
         notify_email: str | None = None,
         audits: Sequence[AuditAppend],
+        role_ids: Sequence[str] = (),
+        assigned_by: str | None = None,
     ) -> None:
-        """Insert one account row.
+        """Insert one account row, and its ``role_ids`` as its role rows.
 
         ``password_generated`` is REQUIRED, with no default, so every caller states whether the
         credential it writes is engine-generated (ADR 0197 Amendment A). It is one of the two writers
@@ -2532,6 +2534,13 @@ class AuthStore(Protocol):
         suggest (BACKLOG #2014); every other caller keeps the default. ``notify_email``, when given,
         is bound as the notification address instead: an administrator's checked address for a
         directory account created without a sign-in (BACKLOG #2021).
+
+        ``role_ids`` are written in the SAME transaction too, each assigned at the row's creation
+        time by ``assigned_by``, as :meth:`set_user_roles` writes them, so no account commits
+        without the roles it was created with (BACKLOG #5968). An id with no ``roles`` row as the
+        write's check reads it raises :class:`UnknownRoleError`, and a role deleted after that read
+        fails the ``user_roles`` foreign key with the driver's integrity error; either way nothing
+        is written.
 
         ``audits`` are appended to the audit chain, in order, in the SAME transaction as the INSERT,
         so the account and its records commit or roll back together, then teed off-box (BACKLOG

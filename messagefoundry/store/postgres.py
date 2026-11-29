@@ -415,6 +415,7 @@ from messagefoundry.store.store import (
     read_transit_bound_attestation_rows,
     reauth_stamp,
     recovery_code_spend,
+    refuse_unknown_birth_roles,
     reingress_token_refusal,
     removal_keeps_way_past,
     report_approval_reseal,
@@ -10133,7 +10134,9 @@ class PostgresStore(ServerCipherWalk):
 
         THE WRITE HOLDS ITS ``users`` ROW WHILE IT WAITS FOR THE AUDIT ADVISORY LOCK. BACKLOG #2222
         reviews that scope for a first sign-in's INSERT only; the directory repoint's UPDATE and
-        the administrator's create (BACKLOG #2221) widen it and are not yet in that item."""
+        the administrator's create (BACKLOG #2221) widen it and are not yet in that item. That
+        create no longer runs here: ``create_user`` with roles holds its role rows too, in its own
+        transaction of the same shape (BACKLOG #5968)."""
         if not audits:
             await self._execute(sql, *params)
             return
@@ -10945,6 +10948,8 @@ class PostgresStore(ServerCipherWalk):
         adopt_notify_email: bool = True,
         notify_email: str | None = None,
         audits: Sequence[AuditAppend],
+        role_ids: Sequence[str] = (),
+        assigned_by: str | None = None,
     ) -> None:
         check_password_generated(password_generated=password_generated, password_hash=password_hash)
         now = time.time() if now is None else now
@@ -10960,14 +10965,24 @@ class PostgresStore(ServerCipherWalk):
             password_generated=password_generated,
             directory_object_id=directory_object_id,
             now=now,
-        )
-        # BACKLOG #2592: the whole row, sealed, in one INSERT.
-        await self._execute_with_audits(
-            _PG_USER_INSERT,
-            user_insert_params(await seal_user_async(self._row_sealer, record)),
-            audits,
-            now=now,
-        )
+        ).with_roles(role_ids, assigned_by=assigned_by, now=now)
+        sealed = await seal_user_async(self._row_sealer, record)
+        if not sealed.roles:
+            # BACKLOG #2592: the whole row, sealed, in one INSERT.
+            await self._execute_with_audits(
+                _PG_USER_INSERT, user_insert_params(sealed), audits, now=now
+            )
+            return
+        # BACKLOG #5968: the account, its role rows and its audits in ONE transaction, so no
+        # account commits without the roles it was created with. A role deleted after the check
+        # below fails the user_roles foreign key, which rolls the whole create back.
+        async with self._timed_acquire(record=False) as conn, conn.transaction():
+            present = await conn.fetch("SELECT id FROM roles")
+            refuse_unknown_birth_roles(sealed, [str(r["id"]) for r in present])
+            await conn.execute(_PG_USER_INSERT, *user_insert_params(sealed))
+            await self._insert_role_grants(conn, user_id, sealed.roles)
+            appended = await self._append_audits(conn, audits, now=now)
+        tee_audits(audits, appended, ts=now)
 
     async def get_user(self, user_id: str) -> UserRecord | None:
         d = await self._fetchone(f"{USER_READ_SQL} WHERE id=$1", user_id)
@@ -11020,15 +11035,17 @@ class PostgresStore(ServerCipherWalk):
             return None
         if updated.roles != current.roles:
             await conn.execute("DELETE FROM user_roles WHERE user_id=$1", current.row.id)
-            for grant in updated.roles:
-                await conn.execute(
-                    _PG_USER_ROLE_INSERT,
-                    current.row.id,
-                    grant.role_id,
-                    grant.assigned_at,
-                    grant.assigned_by,
-                )
+            await self._insert_role_grants(conn, current.row.id, updated.roles)
         return updated
+
+    async def _insert_role_grants(
+        self, conn: Any, user_id: str, grants: Iterable[RoleGrant]
+    ) -> None:
+        """Write ``grants`` as the account's ``user_roles`` rows, inside ``conn``'s transaction."""
+        for grant in grants:
+            await conn.execute(
+                _PG_USER_ROLE_INSERT, user_id, grant.role_id, grant.assigned_at, grant.assigned_by
+            )
 
     async def _write_user_txn(self, user_id: str, change: UserChange) -> UserAuthzRecord | None:
         """:meth:`_write_user` in a transaction of its own."""

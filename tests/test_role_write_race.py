@@ -5,9 +5,9 @@
 ``_validate_roles`` reads the custom roles in a call of its own, before the write. A delete that
 commits in between reaches the write, which the store refuses: with ``UnknownRoleError`` from
 ``existing_roles_only``, or with the driver's integrity error from a role foreign key. Each route
-that writes roles answers that 400, as its up-front check does, never 500. ``POST /users`` also
-removes the roleless account its first write committed, so a retry under the same name is not
-refused as taken.
+that writes roles answers that 400, as its up-front check does, never 500. ``POST /users`` writes
+the account, its roles and its audit row in one store transaction, so a refused create leaves no
+account and a retry under the same name is not refused as taken.
 
 The race is staged by deleting the role inside the store write the route reaches, after the
 route's check read it as present.
@@ -126,78 +126,70 @@ async def test_create_user_racing_a_role_delete_is_400_and_leaves_no_account(
     async with _client(engine, service) as c:
         headers = await _admin_headers(service, c)
         role_id = await _custom_role(service)
-        _delete_first(monkeypatch, service, "set_user_roles", role_id)
+        _delete_first(monkeypatch, service, "create_user", role_id)
         body = {"username": "newbie", "roles": [role_id], "email": "newbie@example.org"}
         r = await c.post("/users", headers=headers, json=body)
         assert r.status_code == 400, r.text
         assert r.json()["detail"] == f"unknown role(s): {role_id}"
-        # The account the first write committed was removed, so the name is free again.
+        # The account, its roles and its audit row are one transaction, so nothing was written.
         assert await service.store.get_user_by_username("newbie") is None
+        rows = await service.store.list_audit(action="user.created", limit=10)
+        assert [row for row in rows if json.loads(row["detail"])["username"] == "newbie"] == []
         # Control: the retry, naming a role that exists, creates the account under that name.
         retry = {"username": "newbie", "roles": ["viewer"], "email": "newbie@example.org"}
         r = await c.post("/users", headers=headers, json=retry)
         assert r.status_code == 201, r.text
 
 
-async def test_the_orphan_removal_after_a_role_write_race_is_audited(
+async def test_create_user_refused_by_the_role_foreign_key_is_400(
     engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """BACKLOG #5968: removing the roleless account a refused role write left is a user deletion,
-    so it writes the ``user.deleted`` row every other deletion writes, naming the account, the
-    acting administrator and the race as its reason."""
+    """The other half of the race: the role is deleted after the store's own role read, so the
+    ``user_roles`` foreign key refuses the create with the driver's integrity error. The service
+    reads that as the deleted role, before it asks whether the username is held."""
     service = await _service(engine)
     async with _client(engine, service) as c:
         headers = await _admin_headers(service, c)
         role_id = await _custom_role(service)
-        written: list[str] = []
-        original: Callable[..., Awaitable[Any]] = service.store.set_user_roles
 
-        async def recording(user_id: str, *args: Any, **kwargs: Any) -> Any:
-            written.append(user_id)
-            return await original(user_id, *args, **kwargs)
+        async def fk_refused(*_args: Any, **_kwargs: Any) -> Any:
+            await service.delete_custom_role(role_id, actor="other-admin")
+            raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")
 
-        monkeypatch.setattr(service.store, "set_user_roles", recording)
-        _delete_first(monkeypatch, service, "set_user_roles", role_id)
-        body = {"username": "orphan", "roles": [role_id], "email": "orphan@example.org"}
+        monkeypatch.setattr(service.store, "create_user", fk_refused)
+        body = {"username": "fk", "roles": [role_id], "email": "fk@example.org"}
         r = await c.post("/users", headers=headers, json=body)
         assert r.status_code == 400, r.text
-    [orphan_id] = written
-    assert await service.store.get_user(orphan_id) is None
-    rows = await service.store.list_audit(action="user.deleted", limit=10)
-    [row] = [row for row in rows if json.loads(row["detail"])["user_id"] == orphan_id]
-    assert row["actor"] == "adm"
-    detail = json.loads(row["detail"])
-    assert detail["username"] == "orphan" and detail["roles"] == [role_id]
-    assert "role write" in detail["reason"]
+        assert r.json()["detail"] == f"unknown role(s): {role_id}"
+        assert await service.store.get_user_by_username("fk") is None
 
 
-async def test_a_refused_orphan_removal_row_keeps_the_400_and_is_logged(
-    engine: Engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("name_read", ["held", "faults"])
+async def test_a_role_refusal_is_read_before_the_username(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, name_read: str
 ) -> None:
-    """BACKLOG #5968: a store refusal of the orphan removal's ``user.deleted`` row does not mask
-    the role refusal. The route still answers 400, the account is still removed, and the log
-    line names the account."""
+    """A role foreign-key refusal stays the 400 when the username re-read would say 409 (a rival
+    holds the name) or would fault (500): the role refusal is read first."""
     service = await _service(engine)
     async with _client(engine, service) as c:
         headers = await _admin_headers(service, c)
         role_id = await _custom_role(service)
-        _delete_first(monkeypatch, service, "set_user_roles", role_id)
-        original: Callable[..., Awaitable[Any]] = service.store.record_audit
 
-        async def refusing(action: str, *args: Any, **kwargs: Any) -> Any:
-            if action == "user.deleted":
-                raise sqlite3.OperationalError("synthetic audit refusal")
-            return await original(action, *args, **kwargs)
+        async def fk_refused(*_args: Any, **_kwargs: Any) -> Any:
+            await service.delete_custom_role(role_id, actor="other-admin")
+            raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")
 
-        monkeypatch.setattr(service.store, "record_audit", refusing)
-        body = {"username": "orphan2", "roles": [role_id], "email": "orphan2@example.org"}
+        async def name_read_answer(_username: str) -> bool:
+            if name_read == "faults":
+                raise sqlite3.OperationalError("synthetic name re-read fault")
+            return True
+
+        monkeypatch.setattr(service.store, "create_user", fk_refused)
+        monkeypatch.setattr(service, "_username_held", name_read_answer)
+        body = {"username": "fk2", "roles": [role_id], "email": "fk2@example.org"}
         r = await c.post("/users", headers=headers, json=body)
         assert r.status_code == 400, r.text
-    assert await service.store.get_user_by_username("orphan2") is None
-    [record] = [
-        rec for rec in caplog.records if "user.deleted row could not be written" in rec.message
-    ]
-    assert record.args is not None and len(record.args) == 1
+        assert r.json()["detail"] == f"unknown role(s): {role_id}"
 
 
 async def test_set_roles_racing_a_role_delete_is_400_and_writes_nothing(
