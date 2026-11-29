@@ -267,7 +267,7 @@ def _win_os_error(code: int, winerror: int) -> OSError:
     return exc
 
 
-@pytest.mark.parametrize("winerror", [21, 31, 32, 33, 53, 54, 64, 69, 70, 71, 303, 1224, 2250])
+@pytest.mark.parametrize("winerror", [21, 31, 32, 33, 51, 53, 54, 64, 69, 70, 71, 303, 1224, 2250])
 def test_a_transient_windows_code_wins_over_errno(winerror: int) -> None:
     """Windows maps several transient codes to EACCES or EINVAL, so the code is read first."""
     assert not file_mod._lasting(_win_os_error(errno.EACCES, winerror))

@@ -59,7 +59,7 @@ from messagefoundry.parsing.sniff import (
     _looks_like_hl7,
 )
 from messagefoundry.parsing.split import one_message_bytes, split_batch
-from messagefoundry.path_reach import is_absent
+from messagefoundry.path_reach import NETWORK_LOSS_WINERRORS, UNREACHABLE_WINERRORS, is_absent
 from messagefoundry.redaction import safe_exc, safe_name
 from messagefoundry.transports import wincred
 from messagefoundry.transports.base import (
@@ -176,17 +176,18 @@ _TRANSIENT_ERRNOS = frozenset(
     if hasattr(errno, name)
 )
 # Windows codes, checked before the errno: the errno CPython maps a Windows code to does not say
-# whether the failure clears by itself, so these are judged by the code. ERROR_NOT_READY 21,
-# ERROR_SHARING_VIOLATION 32, ERROR_LOCK_VIOLATION 33,
-# ERROR_BAD_NETPATH 53, ERROR_UNEXP_NET_ERR 59, ERROR_NETNAME_DELETED 64, ERROR_BAD_NET_NAME 67,
+# whether the failure clears by itself, so these are judged by the code. The share and network
+# codes are path_reach's, the one list the engine keeps of them (BACKLOG #5717 step 7):
+# UNREACHABLE_WINERRORS (53, 67) and NETWORK_LOSS_WINERRORS (51, 59, 64, 1222, 1231, 1232). The rest
+# are the file source's own: ERROR_NOT_READY 21, ERROR_SHARING_VIOLATION 32, ERROR_LOCK_VIOLATION 33,
 # ERROR_DEV_NOT_EXIST 55, ERROR_SEM_TIMEOUT 121, ERROR_VC_DISCONNECTED 240,
-# ERROR_NO_NET_OR_BAD_PATH 1222, ERROR_NETWORK_UNREACHABLE 1231, ERROR_HOST_UNREACHABLE 1232,
 # ERROR_CONNECTION_ABORTED 1236, ERROR_NO_SYSTEM_RESOURCES 1450, ERROR_NOT_CONNECTED 2250, and
 # ERROR_GEN_FAILURE 31, ERROR_NETWORK_BUSY 54, ERROR_TOO_MANY_SESS 69, ERROR_SHARING_PAUSED 70,
 # ERROR_REQ_NOT_ACCEP 71, ERROR_DELETE_PENDING 303, ERROR_USER_MAPPED_FILE 1224.
-_TRANSIENT_WINERRORS = frozenset(
-    {21, 31, 32, 33, 53, 54, 55, 59, 64, 67, 69, 70, 71, 121, 240, 303, 1222, 1224, 1231, 1232}
-    | {1236, 1450, 2250}
+_TRANSIENT_WINERRORS = (
+    UNREACHABLE_WINERRORS
+    | NETWORK_LOSS_WINERRORS
+    | frozenset({21, 31, 32, 33, 54, 55, 69, 70, 71, 121, 240, 303, 1224, 1236, 1450, 2250})
 )
 # On a stat, ERROR_DELETE_PENDING says the file is being deleted, so :func:`_holds` reads it as gone.
 _TRANSIENT_STAT_WINERRORS = _TRANSIENT_WINERRORS - {303}
