@@ -383,14 +383,13 @@ def merge_output(result: dict, update: dict) -> None:
                 # Never the weaker decision's reason; a final deny then gets the fixed one.
                 target.pop("permissionDecisionReason", None)
         elif (
-            decision == "deny"
+            _rank(decision, _PERMISSION_RANKS, unknown=3) == _PERMISSION_RANKS["deny"]
             and _usable_reason(reason)
-            and (
-                not _usable_reason(target.get("permissionDecisionReason"))
-                or target.get("permissionDecisionReason") == _UNKNOWN_DECISION_REASON
-            )
+            and target.get("permissionDecisionReason") in (None, _UNKNOWN_DECISION_REASON)
         ):
             # A real deny's reason tells the model what to do; none, or the bridge's own, does not.
+            # An unrecognised decision is a deny here too. merge_output only ever stores a usable
+            # reason, so an unusable one in target is absent.
             target["permissionDecisionReason"] = reason
         # PermissionRequest's decision is an object whose behavior is allow or deny, ranked the same
         # way; a malformed one is passed on, having no neutral value. On a tie the later one wins
@@ -446,9 +445,10 @@ def _check_update(update: dict, event: str) -> None:
             raise ValueError("Hook output hookSpecificOutput is not an object")
         if specific.get("additionalContext") and not isinstance(specific["additionalContext"], str):
             raise ValueError("Hook output additionalContext is not text")
-        # Copied as it is, so even a falsy one that is not text would reach Codex. Checked on
-        # PreToolUse only, where the reason goes out with a deny; elsewhere a stray one would fail
-        # the event and lose an earlier deny or block, or at SessionStart that hook's context.
+        # merge_output drops a non-text one on every event, so none reaches Codex. On PreToolUse,
+        # where the reason goes out with a deny, it is also a malformed output; elsewhere refusing a
+        # stray one would fail the event and lose an earlier deny or block, or at SessionStart that
+        # hook's context.
         reason = specific.get("permissionDecisionReason")
         if event == "PreToolUse" and reason is not None and not isinstance(reason, str):
             raise ValueError("Hook output permissionDecisionReason is not text")
@@ -705,7 +705,9 @@ def _final_pre_tool_use(result: dict) -> dict:
         specific = {
             **specific,
             "permissionDecision": "deny",
-            "permissionDecisionReason": result.get("reason") or _BLOCK_REASON,
+            "permissionDecisionReason": result["reason"]
+            if _usable_reason(result.get("reason"))
+            else _BLOCK_REASON,
         }
     if specific.get("permissionDecision") != "deny":
         return result

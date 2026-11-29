@@ -724,6 +724,29 @@ def test_a_blank_reason_never_replaces_the_unknown_decision_reason(bridge, later
     )
 
 
+@pytest.mark.parametrize("extra", [{}, {"permissionDecisionReason": " "}], ids=["absent", "blank"])
+def test_an_unknown_decision_that_ranks_up_carries_the_bridge_reason(bridge, extra):
+    result: dict = {}
+    bridge.merge_output(result, _permission("allow", permissionDecisionReason="ok"))
+    bridge.merge_output(result, _permission("block", **extra))
+    assert result["hookSpecificOutput"]["permissionDecisionReason"] == (
+        bridge._UNKNOWN_DECISION_REASON
+    )
+
+
+@pytest.mark.parametrize("earlier", ["deny", "block"])
+def test_on_a_tie_an_unknown_decisions_reason_fills_an_earlier_deny(bridge, earlier):
+    result: dict = {}
+    bridge.merge_output(result, _permission(earlier))
+    bridge.merge_output(result, _permission("Deny", permissionDecisionReason="use a worktree"))
+    assert result["hookSpecificOutput"]["permissionDecisionReason"] == "use a worktree"
+
+
+def test_a_blank_block_reason_gets_the_block_reason(bridge):
+    final = bridge._final_pre_tool_use({"decision": "block", "reason": " "})
+    assert final["hookSpecificOutput"]["permissionDecisionReason"] == bridge._BLOCK_REASON
+
+
 @pytest.mark.parametrize("reason", [[1], {"x": 1}, 0, False], ids=repr)
 def test_a_non_text_reason_with_a_decision_never_reaches_codex_elsewhere(bridge, tmp_path, reason):
     """PermissionRequest is not text-checked, so the merge itself must not carry the reason."""

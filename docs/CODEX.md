@@ -24,7 +24,7 @@ a `hookSpecificOutput.permissionDecision` of deny over ask or allow, and a
 top-level `decision: block` or `continue: false` over later hooks. An
 unrecognised or malformed `permissionDecision` is emitted as deny, so it fails
 closed and a later allow does not replace it; between two of the same rank the
-earlier one and its reason are kept. An explicit `permissionDecision: null`
+earlier one is kept, and its reason as below. An explicit `permissionDecision: null`
 ranks as absent: it is no decision, and a weaker one beside it stands. A merged
 `ask` is passed on as it is. Codex's hook documentation says PreToolUse parses
 `ask` but does not support it yet: the hook run fails and the tool call
@@ -37,10 +37,12 @@ decision is deny keeps only `hookEventName`, set to `PreToolUse`,
 it. Its `permissionDecisionReason` is always non-blank text. On every event a
 null or blank reason is no reason, and so is a non-text one except on
 PreToolUse, where it is a malformed output. No reason never replaces one,
-and a decision that outranks an earlier one carries its own reason or none,
-never the earlier one's. On a tie a later deny's reason replaces an earlier
-deny's only when that one had none or the bridge's own, and a deny left with
-no reason gets a fixed one. Codex's hook documentation accepts `updatedInput` only with allow, and
+and a decision that outranks an earlier one carries its own reason, never the
+earlier one's: an unrecognised one with none carries a fixed reason, and a
+recognised one with none carries none. On a tie a later deny's reason, an
+unrecognised decision's included, replaces an earlier deny's only when that
+one had none or the bridge's own. A final PreToolUse deny left with no
+reason gets a fixed one. Codex's hook documentation accepts `updatedInput` only with allow, and
 reports `continue`, `stopReason` and `suppressOutput` on PreToolUse as a failed
 run that lets the tool run, so a losing hook's field does not undo the deny.
 A `continue: false` with no deny is passed on, and so fails open there.
@@ -63,7 +65,8 @@ the other hooks' context is kept, as in Claude Code. So is a malformed
 SessionStart hook list, matcher group or hook entry, a hook timeout that is not
 a positive finite number, and hook output the bridge cannot merge, at least a
 message or context that is not text and a `hookSpecificOutput` that is not an
-object. A wrongly typed field the bridge can merge is passed on. On PreToolUse
+object. A wrongly typed field the bridge can merge is passed on, but for a non-text
+`permissionDecisionReason`, which is dropped. On PreToolUse
 these deny the tool call, as below; on other events they still fail the event.
 
 On PreToolUse, a fault the bridge catches fails closed. At least malformed or
