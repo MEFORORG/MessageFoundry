@@ -267,9 +267,14 @@ def _win_os_error(code: int, winerror: int) -> OSError:
     return exc
 
 
-@pytest.mark.parametrize("winerror", [21, 31, 32, 33, 51, 53, 54, 64, 69, 70, 71, 303, 1224, 2250])
+@pytest.mark.parametrize(
+    "winerror",
+    [21, 31, 32, 33, 51, 53, 54, 59, 64, 67, 69, 70, 71, 303, 1222, 1224, 1231, 1232, 2250],
+)
 def test_a_transient_windows_code_wins_over_errno(winerror: int) -> None:
-    """Windows maps several transient codes to EACCES or EINVAL, so the code is read first."""
+    """Windows maps several transient codes to EACCES or EINVAL, so the code is read first. The
+    lost-share and network rows (51, 53, 59, 64, 67, 1222, 1231, 1232) come from path_reach's sets,
+    so an edit there that drops one turns its row red here."""
     assert not file_mod._lasting(_win_os_error(errno.EACCES, winerror))
     assert not file_mod._lasting(_win_os_error(errno.EACCES, winerror), stage="archive_dir")
 
@@ -875,6 +880,7 @@ class _FailingStat:
         (OSError(errno.ESTALE, "stale handle"), True),
         (_win_os_error(errno.EINVAL, 64), True),  # ERROR_NETNAME_DELETED
         (_win_os_error(errno.EACCES, 53), True),  # ERROR_BAD_NETPATH
+        (_win_os_error(errno.EINVAL, 51), True),  # ERROR_REM_NOT_LIST, from path_reach
         (OSError(errno.ENOENT, "gone"), False),
         (_win_os_error(errno.ENOENT, 2), False),  # ERROR_FILE_NOT_FOUND
         (OSError(errno.EACCES, "denied"), False),
