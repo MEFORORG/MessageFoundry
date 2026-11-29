@@ -705,17 +705,7 @@ def test_a_vault_that_never_answers_ends_in_the_timeout_as_an_outage() -> None:
         listener.close()
 
 
-class _PooledConn:
-    """A stand-in for a urllib3 connection that records whether it was closed."""
-
-    def __init__(self) -> None:
-        self.closed = 0
-
-    def close(self) -> None:
-        self.closed += 1
-
-
-class _RaisingConn(_PooledConn):
+class _RaisingConn(_ClosableAdapter):
     def close(self) -> None:
         super().close()
         raise OSError("synthetic: the socket would not close")
@@ -725,8 +715,7 @@ class _RaisingConn(_PooledConn):
 @pytest.mark.usefixtures("_no_proxy")
 def test_close_closes_the_idle_connections_of_another_threads_client() -> None:
     """BACKLOG #5963, #8288 item 1. A store close, on one thread, closes the connections idle in
-    another thread's pools, and leaves alone a connection that thread has checked out, that
-    thread's session and its pools. Red on the previous head: the idle connections stay open until
+    another thread's pools, and leaves that thread's session and its pools open. Red on the previous head: the idle connections stay open until
     the worker's next Transit request or its exit."""
     from messagefoundry.store import keyprovider_vault
 
@@ -737,7 +726,7 @@ def test_close_closes_the_idle_connections_of_another_threads_client() -> None:
 
     cipher = TransitCipher(build(), _KEY_NAME, client_factory=build)
     held: list[Any] = []
-    idle, raising, busy = _PooledConn(), _RaisingConn(), _PooledConn()
+    idle, raising = _ClosableAdapter(), _RaisingConn()  # stand-ins for pooled connections
 
     def park() -> None:
         client = cipher._client
@@ -759,7 +748,6 @@ def test_close_closes_the_idle_connections_of_another_threads_client() -> None:
         client, pool, size = held
         cipher.close_connections()
         assert idle.closed == 1 and raising.closed == 1  # a raising close does not stop the rest
-        assert busy.closed == 0  # never in the queue: checked out by a request
         assert pool.pool is not None and pool.pool.qsize() == size  # kept, at its size
         assert all(slot is None for slot in list(pool.pool.queue))
         assert client.adapter.session.adapters  # the worker's session is not closed

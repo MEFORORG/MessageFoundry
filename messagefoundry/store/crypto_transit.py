@@ -612,11 +612,11 @@ def _connection_pools(client: object) -> list[Any]:
         proxies = getattr(http_adapter, "proxy_manager", None)
         managers = [getattr(http_adapter, "poolmanager", None)]
         if isinstance(proxies, Mapping):
-            managers.extend(list(proxies.values()))
+            managers.extend(proxies.values())
         for manager in managers:
-            container = getattr(manager, "pools", None)
+            container: Any = getattr(manager, "pools", None)
             keys = getattr(container, "keys", None)
-            if not callable(keys) or container is None:
+            if not callable(keys):
                 continue
             for key in keys():
                 pool = container.get(key)
@@ -646,19 +646,20 @@ def _close_idle_connections(client: object) -> None:
     raises is logged by the exception's type alone."""
     try:
         for pool in _connection_pools(client):
-            queue_ = getattr(pool, "pool", None)
-            get, put = getattr(queue_, "get", None), getattr(queue_, "put", None)
-            if not callable(get) or not callable(put):
+            slots = getattr(pool, "pool", None)
+            if slots is None:  # a pool already closed
                 continue
+            # Drained whole before any slot goes back: the queue is LIFO, so a slot put back at
+            # once would be the next one taken.
             idle: list[Any] = []
             with contextlib.suppress(queue.Empty):
                 while True:
-                    idle.append(get(block=False))
+                    idle.append(slots.get(block=False))
             for conn in idle:
                 if conn:
                     _close_one(conn)
                 with contextlib.suppress(queue.Full):  # a request returned its own meanwhile
-                    put(None, block=False)
+                    slots.put(None, block=False)
     except Exception as exc:  # noqa: BLE001 -- a close is best-effort; logged, not raised
         name = type(exc).__name__
         _warn_quietly(lambda: ("closing a Transit client's idle connections raised %s", name))
