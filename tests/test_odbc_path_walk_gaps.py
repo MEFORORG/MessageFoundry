@@ -1406,24 +1406,28 @@ def test_hold_d_a_build_whose_loop_stopped_unclosed_logs_that_it_was_not_closed(
 
 
 @pytest.mark.parametrize("fault", [RuntimeError("can't start new thread"), MemoryError()])
-def test_a_fallback_thread_that_cannot_start_is_reported_not_raised(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fault: Exception
-) -> None:
-    """A fallback thread that cannot be created, for lack of a thread or of memory, answers
-    ``False`` so the build runs on the loop, and why is logged; it never raises, which would
-    strand the build's caller (BACKLOG #5747)."""
+def test_a_fallback_thread_that_cannot_start_is_answered_not_raised(fault: Exception) -> None:
+    """A fallback thread that cannot be created, for lack of a thread or of memory, is answered
+    with why, so the build runs on the loop and the WARNING names it; it never raises, which
+    would strand the build's caller (BACKLOG #5747). The control is a thread that can start,
+    which runs the build and answers ``None``."""
     from messagefoundry.pipeline import wiring_runner
+
+    ran = threading.Event()
+    assert wiring_runner._start_build_thread(ran.set) is None
+    assert ran.wait(5)  # the control: a real thread ran it
 
     class Failing(threading.Thread):
         def start(self) -> None:
             raise fault
 
-    ran: list[bool] = []
-    monkeypatch.setattr(threading, "Thread", Failing)
-    with caplog.at_level(logging.WARNING, logger=wiring_runner.log.name):
-        assert wiring_runner._start_build_thread(lambda: ran.append(True)) is False
-    assert ran == []
-    assert any("no thread could start" in r.getMessage() for r in caplog.records)
+    late: list[bool] = []
+    # Patched only for this one synchronous call, so no other thread start meets it.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(threading, "Thread", Failing)
+        answer = wiring_runner._start_build_thread(lambda: late.append(True))
+    assert answer is fault
+    assert late == []
 
 
 @pytest.mark.parametrize("threads", ["start", "none"])
@@ -1462,7 +1466,9 @@ async def test_hold_an_executor_fault_on_the_connection_test_builds_off_the_loop
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(loop, "run_in_executor", faulty)
         if threads == "none":
-            patch.setattr(wiring_runner, "_start_build_thread", lambda _run: False)
+            patch.setattr(
+                wiring_runner, "_start_build_thread", lambda _run: RuntimeError("no thread")
+            )
         with caplog.at_level(logging.WARNING, logger=wiring_runner.log.name):
             async with watch.ticking():
                 direction, connector = await asyncio.wait_for(
@@ -1471,15 +1477,25 @@ async def test_hold_an_executor_fault_on_the_connection_test_builds_off_the_loop
     assert direction == "out"
     assert isinstance(connector, DestinationConnector)
     await connector.aclose()
-    messages = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    messages = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == wiring_runner.log.name and r.levelno == logging.WARNING
+    ]
     assert len(watch.threads) == 1, watch.threads
     if threads == "none":
         assert watch.threads == [threading.get_ident()]
-        assert any("since no thread could start" in m for m in messages), messages
+        assert any(
+            "never began a connector build, so it runs on the event loop, since no thread could "
+            "start (RuntimeError: no thread)" in m
+            for m in messages
+        ), messages
     else:
         assert threading.get_ident() not in watch.threads
         assert all(watch.loop_ran), watch.loop_ran
-        assert any("runs on its own thread" in m for m in messages), messages
+        assert any(
+            "never began a connector build, so it runs on its own thread" in m for m in messages
+        ), messages
 
 
 @pytest.mark.parametrize("fault", ["refused", "cancelled"])

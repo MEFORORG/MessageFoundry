@@ -2990,9 +2990,9 @@ async def test_an_executor_fault_in_a_reload_build_is_never_an_invalid_config(
     engine: Engine, tmp_path: Path, cause: str
 ) -> None:
     """A reload whose connector builds the executor fails, by a broken pool, builds them on the
-    fallback thread instead, since the pool never began them, and succeeds with no failed row: nothing is
-    wrong with the config. The build that meets it first is the reload's build check, which goes
-    through _build_off_loop too (Lander hold 6733221092, item 2). Red (Lander hold 6703767989):
+    fallback thread instead, since the pool never began them, and succeeds with no failed
+    row: nothing is wrong with the config. The build that meets it first is the reload's build
+    check, which goes through _build_off_loop too (Lander hold 6733221092, item 2). Red (Lander hold 6703767989):
     _build_off_loop raised a plain WiringError, which the route answered 422 invalid
     configuration with reason invalid_config; then (Lander hold 6730392844, item 3) an executor
     fault of its own type, which failed the reload where main, building on the loop, succeeded.
@@ -3053,8 +3053,8 @@ async def test_a_reload_executor_fault_leaves_the_previous_inbounds_running(
     engine: Engine,
 ) -> None:
     """The pool fails every connector build for the whole reload, the build check included.
-    Every connector build the pool never began runs on a thread of its own, so the reload goes through and
-    intake is up. Red (Lander hold 6704342060,
+    Every connector build the pool never began runs on a thread of its own, so the reload goes
+    through and intake is up. Red (Lander hold 6704342060,
     item 1): the rollback built through the same pool, so IB_T_ADT failed to start and intake was
     left down; then (Lander hold 6730392844, item 3) the reload failed where main, building on the
     loop, succeeded."""
@@ -3101,8 +3101,8 @@ async def test_a_bare_executor_refusal_in_a_reload_leaves_the_previous_inbounds_
 ) -> None:
     """A hop other than the connector build meets the executor's refusal at submit, a bare
     RuntimeError, and the pool stays refusing for the rollback. The rollback still restarts the
-    previous inbounds, building on a thread of its own what the pool refuses. Red (Lander hold 6704973771,
-    item 1): only an executor fault from a connector build or a broken pool switched the
+    previous inbounds, building what the pool refuses on a thread of its own. Red (Lander hold
+    6704973771, item 1): only an executor fault from a connector build or a broken pool switched the
     rollback, so its builds met the refusing pool and IB_T_ADT was left down."""
     from messagefoundry.pipeline.wiring_runner import RegistryRunner
 
@@ -3142,9 +3142,9 @@ async def test_a_reload_that_fails_for_another_reason_then_meets_a_refusing_pool
 ) -> None:
     """A reload fails for a reason that is no executor fault, a bind conflict, and from then on the
     pool refuses a new thread, so the rollback's restarts meet the refusal. Each build the pool
-    never began runs on a thread of its own, so the previous inbounds are running after the rollback, as on
-    main. Red (Lander hold 6730392844, item 3): the rollback switched to on-loop builds only after
-    an executor fault, so its builds met the refusing pool and IB_T_ADT was left down."""
+    never began runs on a thread of its own, so the previous inbounds are running after the
+    rollback. Red (Lander hold 6730392844, item 3): the rollback switched to on-loop builds only
+    after an executor fault, so its builds met the refusing pool and IB_T_ADT was left down."""
     from messagefoundry.config.wiring import PortConflictError
     from messagefoundry.pipeline.wiring_runner import RegistryRunner
 

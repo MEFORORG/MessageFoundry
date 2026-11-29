@@ -15876,8 +15876,8 @@ async def _build_off_loop[T](
     and E). The build is held by a thread
     future and not by a task, so the loop's shutdown cancel, which reaches every task, cannot drop
     what it builds (Lander hold 6698688363, item 5). As in :func:`asyncio.to_thread`, the thread
-    runs in the default executor, in a copy of the caller's context, except on the fallback
-    below.
+    runs in the default executor, except on the fallback below, and always in a copy of the
+    caller's context.
 
     A build the executor never began, because it refused the work at submit (shut down, a broken
     pool, or no thread it could start) or cancelled or failed it while queued, runs on a daemon
@@ -15940,15 +15940,14 @@ async def _build_off_loop[T](
         # Only the executor cancels or fails ``queued`` with run() not begun, so this is never the
         # build's own failure. Neither the thread start (_start_build_thread) nor the WARNING
         # (_warn_build_fault) raises an Exception, so neither a failed thread nor a raising log
-        # filter leaves ``built``
-        # pending, with its caller waiting forever while it holds the reload lock, nor becomes the
-        # context of a refusal the build raises; an on-loop run() is in the finally as well
-        # (Lander hold 6733221092, item 1).
-        started = _start_build_thread(run)
+        # filter leaves ``built`` pending, with its caller waiting forever while it holds the
+        # reload lock, nor becomes the context of a refusal the build raises; an on-loop run()
+        # is in the finally as well (Lander hold 6733221092, item 1).
+        no_thread = _start_build_thread(run)
         try:
-            _warn_build_fault(loop, what, exc, on_loop=not started)
+            _warn_build_fault(loop, what, exc, no_thread=no_thread)
         finally:
-            if not started:
+            if no_thread is not None:
                 run()
 
     # What the caller awaits, and whether the build runs on the loop here instead.
@@ -15961,12 +15960,13 @@ async def _build_off_loop[T](
         # dequeue must find the build cancelled and build nothing, since it is built below.
         if built.cancel():
             awaited = concurrent.futures.Future()
-            on_loop = not _start_build_thread(runner(awaited))
-            _warn_build_fault(loop, what, exc, on_loop=on_loop)
+            no_thread = _start_build_thread(runner(awaited))
+            on_loop = no_thread is not None
+            _warn_build_fault(loop, what, exc, no_thread=no_thread)
         else:
             # A worker already took it, so the build's own outcome is the answer, awaited below
             # (Lander hold 6704342060, item 2). The fault is logged, since nothing else reports it.
-            _warn_build_fault(loop, what, exc, taken=True)
+            _warn_build_fault(loop, what, exc, no_thread=None, taken=True)
     else:
         queued.add_done_callback(settle)
     if on_loop:
@@ -15981,21 +15981,20 @@ async def _build_off_loop[T](
         raise
 
 
-def _start_build_thread(run: Callable[[], None]) -> bool:
+def _start_build_thread(run: Callable[[], None]) -> Exception | None:
     """Start ``run`` on a daemon thread of its own, for a build the executor never began
-    (:func:`_build_off_loop`); ``False`` when no thread can be started.
+    (:func:`_build_off_loop`). ``None`` when it started; otherwise why no thread could start,
+    which the WARNING :func:`_warn_build_fault` gives names.
 
     It never raises an Exception, so a thread that cannot be created, at least for lack of a
     thread or of memory, leaves the build to run on the loop rather than stranding its caller.
-    Why no thread could start is logged, and a fault in that log line is dropped, since the
-    WARNING :func:`_warn_build_fault` gives still reports the fallback."""
+    Any Exception counts, a programming error in the construction included, since stranding
+    the caller is worse than a build on the loop that the WARNING reports."""
     try:
         threading.Thread(target=run, name="connector-build-fallback", daemon=True).start()
-    except Exception as exc:  # noqa: BLE001 - logged below; the build then runs on the loop
-        with suppress(Exception):
-            log.warning("no thread could start for a connector build: %s", safe_exc(exc))
-        return False
-    return True
+    except Exception as exc:  # noqa: BLE001 - named in the WARNING; the build runs on the loop
+        return exc
+    return None
 
 
 def _warn_build_fault(
@@ -16003,13 +16002,14 @@ def _warn_build_fault(
     what: str,
     fault: BaseException | None,
     *,
+    no_thread: Exception | None,
     taken: bool = False,
-    on_loop: bool = False,
 ) -> None:
     """Log the WARNING :func:`_build_off_loop` gives for an executor ``fault`` (``None`` for a
     cancellation) that met ``what``: where the build runs instead, on a thread of its own or,
-    when ``on_loop``, on the event loop, or, when ``taken``, that a worker already took it and
-    its own outcome stands.
+    when ``no_thread`` names why no thread could start, on the event loop, or, when ``taken``,
+    that a worker already took it and its own outcome stands. ``no_thread`` has no default,
+    so no caller claims a thread by omission.
 
     It never raises an Exception, so the WARNING never stops or strands the build it announces
     (Lander hold 6733221092, item 1). A fault in it, such as a raising log filter, goes to
@@ -16025,14 +16025,16 @@ def _warn_build_fault(
                 what,
                 cause,
             )
+        elif no_thread is not None:
+            log.warning(
+                "the executor never began a %s, so it runs on the event loop, since no thread could start (%s): %s",
+                what,
+                safe_exc(no_thread),
+                cause,
+            )
         else:
             log.warning(
-                "the executor never began a %s, so it runs %s: %s",
-                what,
-                "on the event loop, since no thread could start"
-                if on_loop
-                else "on its own thread",
-                cause,
+                "the executor never began a %s, so it runs on its own thread: %s", what, cause
             )
     except Exception as log_fault:  # noqa: BLE001 - reported to the loop's handler below
         log_fault.__suppress_context__ = True
