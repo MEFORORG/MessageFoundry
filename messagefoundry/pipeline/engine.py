@@ -3656,8 +3656,9 @@ class Engine:
         Off the event loop: the resolve opens the target and each parent, and a slow
         volume would otherwise stall every listener for as long as that takes (vault BACKLOG
         #2581). A default executor that refuses the hop runs it on a thread of its own, or on
-        the loop when no thread can start, with a WARNING, rather than failing the reload (BACKLOG
-        #5755, item 5)."""
+        the loop when that thread's start raises a ``RuntimeError``, with a WARNING, rather than
+        failing the reload (BACKLOG #5755, item 5); docs/SECURITY.md, at the refused-executor
+        hop list, says what another fault starting the thread does."""
         return await to_thread_or_loop(
             "config reload target check", self._existing_reload_target_blocking, config_dir
         )

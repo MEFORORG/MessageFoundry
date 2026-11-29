@@ -1273,8 +1273,8 @@ def driver_file_rule(keyword: str, value: object, verdicts: FileVerdicts) -> str
 #: holding more is refused rather than judged in part, which bounds the time a build or a lane
 #: check spends listing it. A serving engine builds a connector, and runs the lane check, in a
 #: worker thread (``pipeline.wiring_runner``; engine PR 2815, hold F2). A connector the executor
-#: never began is built on a thread of its own, and on the event loop only when no thread can
-#: start, where the bound also bounds the loop's stall (BACKLOG #5747). A
+#: never began is built on a thread of its own, or on the event loop where ``_build_off_loop``
+#: says, where the bound also bounds the loop's stall (BACKLOG #5747). A
 #: CA folder holds a few hundred at most (one file and one link per CA), and a plain entry costs
 #: one ``lstat`` (:func:`_capath_entry_clear`).
 _MAX_CAPATH_ENTRIES = 4096
@@ -1480,8 +1480,9 @@ def _refuse_weak_driver_wrap(
 #: the cap :mod:`messagefoundry.keywrap` puts on a key file (vault BACKLOG #3090, step 8). A CA
 #: bundle is tens or hundreds of KiB, and a client certificate with its key a few KiB. The read
 #: runs when the connection is built, in a worker thread on a serving engine, or, when the
-#: executor never began the build, on a thread of its own, and on its event loop only when no
-#: thread can start, so the cap bounds that stall too (BACKLOG #5747).
+#: executor never began the build, on a thread of its own, or on its event loop where
+#: ``pipeline.wiring_runner._build_off_loop`` says, so the cap bounds that stall too
+#: (BACKLOG #5747).
 _MAX_DRIVER_CA_FILE_BYTES = 1 << 20
 #: ``ERROR_INVALID_NAME``: Windows' answer for a path it cannot spell, such as one with a leading
 #: space before the drive letter.

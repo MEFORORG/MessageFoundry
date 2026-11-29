@@ -8,15 +8,19 @@ start. A reload's rollback is the case it exists for. A refused hop there used t
 rollback before the previous graph's inbounds were back up, and a refused hop in the forward
 reload failed a reload the graph could have taken (BACKLOG #5755, items 3 to 5).
 
-A refused hop runs on a thread of its own, so it stays off the loop. Only when no thread can be
-started does it run on the loop, which blocks the loop for as long as the work takes, and work
-that waits on the loop itself, such as a DICOM listener's shutdown joining a connection thread
-that is committing through the loop, then stalls until that wait times out. Either fallback is
-logged at WARNING every time. It is not for author or embedder code, or anything whose result
-changes with the thread it runs on. The runner's connector builds have their own copy of the
-executor half of this, which also closes what a cancelled build made (``_build_off_loop`` in
-:mod:`messagefoundry.pipeline.wiring_runner`), and runs a refused build on a thread of its own,
-and on the loop only when no thread can start.
+A refused hop runs on a thread of its own, so it stays off the loop. Only when that thread's
+start raises a ``RuntimeError`` does it run on the loop, which blocks the loop for as long as the
+work takes, and work that waits on the loop itself, such as a DICOM listener's shutdown joining a
+connection thread that is committing through the loop, then stalls until that wait times out.
+Either fallback is logged at WARNING every time. Any other fault starting the thread, at least a
+``MemoryError``, is not caught here and logs no such WARNING: the hop can fail, run its work on
+a thread that began anyway, or strand its caller with the work never run, and docs/SECURITY.md,
+at the refused-executor hop list, says when. It is not for author or embedder code, or anything
+whose result changes with the thread it runs on. The runner's connector builds have their own
+copy of the executor half of this, which also closes what a cancelled build made
+(``_build_off_loop`` in :mod:`messagefoundry.pipeline.wiring_runner`), and runs a refused build
+on a thread of its own, and on the loop when that thread's start raises, whether or not the
+thread began, unless a thread that began has already taken the build.
 
 **Keep this a leaf.** It imports the stdlib and :mod:`messagefoundry.redaction` only, so
 ``transports/``, ``auth/`` and ``pipeline/`` can all import it."""
@@ -44,17 +48,22 @@ async def to_thread_or_loop[**P, T](
 ) -> T:
     """``func(*args, **kwargs)`` in the default executor, in a copy of the caller's context, as
     :func:`asyncio.to_thread` runs it, or, when the executor never began it, on a thread of its
-    own, or on the event loop when no thread can be started.
+    own, or on the event loop when that thread's start raises a ``RuntimeError``.
     ``what`` names the hop in the WARNING; it comes first so ``kwargs`` stay ``func``'s own.
 
-    The executor never began it when it refused the work at submit, or cancelled or failed it
-    while it was queued, for example in ``shutdown(cancel_futures=True)``. ``func`` then runs as
-    the fallback, with a WARNING naming ``what``, where it runs and the executor's fault, and its
-    own result or refusal is the answer. ``func`` never began in those cases, so it never runs
-    twice. A pool that queued the work and then failed to start a thread for it raises at submit:
-    the work is cancelled first, so a later dequeue runs nothing, or, if a worker already took
-    it, its own outcome is awaited. Work queued behind a busy or hung pool has not been refused,
-    so the caller waits for it.
+    The executor never began it when it refused the work at submit, or cancelled or failed it while
+    it was queued, for example in ``shutdown(cancel_futures=True)``. ``func`` then runs as the
+    fallback, with a WARNING naming ``what``, where it runs and the executor's fault, and its own
+    result or refusal is the answer. ``func`` never began in those cases, so the fallback never runs
+    it twice. A fallback thread whose start raises something other than a ``RuntimeError``, at least
+    a ``MemoryError``, gets no such WARNING. Its outcomes include at least: the hop fails with
+    ``func`` never run; the hop fails while a thread that began anyway still runs ``func``, so a
+    caller that retries it can run it twice; ``func`` never runs and the caller is stranded; or a
+    thread that began anyway runs ``func`` and answers the caller. docs/SECURITY.md, at the
+    refused-executor hop list, says when. A pool that queued the work and then failed to start a
+    thread for it raises at submit: the work is cancelled first, so a later dequeue runs nothing,
+    or, if a worker already took it, its own outcome is awaited. Work queued behind a busy or hung
+    pool has not been refused, so the caller waits for it.
 
     A cancellation of the caller cancels work still queued, so it never runs. Work already
     running, in the executor or on a thread of its own, finishes there, as with
@@ -83,8 +92,10 @@ async def to_thread_or_loop[**P, T](
 
     def settle(queued: asyncio.Future[None]) -> None:
         # Work the executor cancelled or failed before run() began leaves ``result`` pending; run
-        # it now, so the caller is not left waiting. The fault is read even when ``result`` is
-        # done, so asyncio never logs it as an exception nobody retrieved.
+        # it now, so the caller is not left waiting, except where the thread start raises other
+        # than a RuntimeError before its thread began, which strands the caller (docs/SECURITY.md,
+        # the refused-executor hop list). The fault is read even when ``result`` is done, so
+        # asyncio never logs it as an exception nobody retrieved.
         fault = None if queued.cancelled() else queued.exception()
         if result.done():
             return
@@ -121,7 +132,8 @@ async def to_thread_or_loop[**P, T](
 
 
 def _start_own_thread(run: Callable[[], None]) -> bool:
-    """Start ``run`` on a daemon thread of its own; ``False`` when no thread can be started."""
+    """Start ``run`` on a daemon thread of its own; ``False`` when the start raises a
+    ``RuntimeError``. Any other fault from the start, at least a ``MemoryError``, raises."""
     try:
         threading.Thread(target=run, name="threadhop-fallback", daemon=True).start()
     except RuntimeError:

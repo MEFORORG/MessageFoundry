@@ -4720,7 +4720,8 @@ class RegistryRunner:
         own normaliser never saw, is a :class:`WiringError` too, so the route's ``except
         WiringError`` stays exhaustive and records it as a refused build (Lander hold 6703229134,
         item 2). A build the executor never began runs on a thread of its own instead, or on
-        the loop when no thread can start (Lander hold 6730392844, item 3; BACKLOG #5747)."""
+        the loop when that thread's start raises, as :func:`_build_off_loop` states (Lander
+        hold 6730392844, item 3; BACKLOG #5747)."""
         direction, build = self._test_connector_build(name)
         try:
             return direction, await _build_off_loop(self._hop_posture, build)
@@ -7620,12 +7621,17 @@ class RegistryRunner:
 
         The sessions leave tracking before the hop, so a refused hop or a cancelled caller must
         not drop them unclosed with their worker children alive (BACKLOG #5755, item 4). A default
-        executor that refuses the hop closes them on a thread of its own, or on the loop when no
-        thread can start (:func:`~messagefoundry.threadhop.to_thread_or_loop`). The close runs in a
-        tracked task, so a cancellation of the caller stops only the wait, and
-        :meth:`_teardown_body` waits for it. At least one case still drops them: a close still
-        queued behind a hung pool when a demotion abandons it and a later SHUTDOWN cancels it. A
-        session whose close raises is logged by type and the rest are still closed."""
+        executor that refuses the hop closes them on a thread of its own, or on the loop when
+        that thread's start raises a ``RuntimeError``
+        (:func:`~messagefoundry.threadhop.to_thread_or_loop`). The close runs in a tracked task,
+        so a cancellation of the caller stops only the wait, and :meth:`_teardown_body` waits for
+        it. At least two cases still drop them: a close still queued behind a hung pool when a
+        demotion abandons it and a later SHUTDOWN cancels it, and a fallback thread whose start
+        raises another fault, at least a ``MemoryError``, before it began. On a refused submit
+        that fault raises out of this method, and so out of :meth:`_teardown_body`, and where the
+        executor cancelled or failed the queued close it strands this wait (docs/SECURITY.md, the
+        refused-executor hop list). A session whose close raises is logged by type and the rest
+        are still closed."""
         if not self._sandbox_sessions:
             return
         sessions = list(self._sandbox_sessions.values())
@@ -9095,8 +9101,8 @@ class RegistryRunner:
         (:meth:`_build_check_call`), and the one write the build makes to ``registry``, the
         idempotent :func:`apply_sync_reply_capture_implication`, is made here too, so the thread
         repeats it as a no-op. A check the executor never began runs on a thread of its own
-        instead, or on the loop when no thread can start, with a WARNING
-        (:func:`_build_off_loop`); one that began and then failed raises."""
+        instead, or on the loop when that thread's start raises, with a WARNING, as
+        :func:`_build_off_loop` states; one that began and then failed raises."""
 
         def prepare() -> Callable[[], None]:
             apply_sync_reply_capture_implication(registry)
@@ -15881,15 +15887,16 @@ async def _build_off_loop[T](
 
     A build the executor never began, because it refused the work at submit (shut down, a broken
     pool, or no thread it could start) or cancelled or failed it while queued, runs on a daemon
-    thread of its own instead, so it stays off the loop, with a WARNING naming the cause and
-    where it runs (BACKLOG #5747). Only when no thread can be started does it run on the loop, as
-    every build did before builds left the loop, which blocks the loop while it builds. So an
-    executor fault at this hop never leaves a connector unbuilt (Lander hold 6730392844, item
-    3). ``run()`` never began in those cases, and each build has one claim, so of the executor,
-    the fallback thread and the loop at most one builds it, even when a thread start raised
-    after its thread began, at least a ``MemoryError``, and the loop runs it too (BACKLOG
-    #5747); the caller then awaits what the thread builds. The WARNING comes before any on-loop
-    build runs. When a thread start raised, it comes once the build is claimed, so it names
+    thread of its own instead, so it stays off the loop, with a WARNING naming the cause and where
+    it runs (BACKLOG #5747). When that thread's start raises, whether or not the thread began, the
+    loop builds it, unless a thread that began has already taken it; that is how every build ran
+    before builds left the loop, and it blocks the loop while it builds. So an ``Exception`` from
+    the executor at this hop never leaves a connector unbuilt (Lander hold 6730392844, item 3).
+    ``run()`` never began in those cases, and each build has one claim, so of the executor, the
+    fallback thread and the loop at most one builds it, even when a thread start raised after its
+    thread began, at least a ``MemoryError``, and the loop runs it too (BACKLOG #5747); the caller
+    then awaits whichever of them builds it. The WARNING comes before any
+    on-loop build runs. When a thread start raised, it comes once the build is claimed, so it names
     whichever of the thread and the loop took it; when the thread started, it comes as the
     thread starts, and may come before the thread claims the build. A caller cancelled while the
     fallback thread builds is treated as one cancelled while a worker builds: the build finishes and
@@ -15974,15 +15981,16 @@ async def _build_off_loop[T](
         into: concurrent.futures.Future[T],
         fault: BaseException | None,
     ) -> None:
-        # Build what the executor never began on a thread of its own, or on the loop when no
-        # thread can start. Neither the thread start (_start_build_thread) nor the WARNING
-        # (_warn_build_fault) raises an Exception, and the on-loop build is in a finally, so even
-        # a BaseException from either still builds it, rather than leaving ``into`` pending with
-        # its caller waiting forever while it holds the reload lock (Lander hold 6733221092, item
-        # 1). When the start raised, the claim is taken before the WARNING, so the WARNING names
-        # where the build runs, the thread when a start that raised began anyway; a thread that
-        # started claims the build itself, perhaps after the WARNING. Either way the WARNING comes
-        # before any on-loop build.
+        # Build what the executor never began on a thread of its own, or on the loop when the
+        # thread start raises, unless a thread that began anyway took the build first. Neither
+        # the thread start (_start_build_thread) nor the WARNING (_warn_build_fault) raises an
+        # Exception, and the on-loop build is in a finally, so even a BaseException from either
+        # still builds it, rather than leaving ``into`` pending with its caller waiting forever
+        # while it holds the reload lock (Lander hold 6733221092, item 1). When the start raised,
+        # the claim is taken before the WARNING, so the WARNING names where the build runs, the
+        # thread when a start that raised began anyway; a thread that started claims the build
+        # itself, perhaps after the WARNING. Either way the WARNING comes before any on-loop
+        # build.
         started = False
         no_thread: BaseException | None = None
         try:
@@ -16066,8 +16074,9 @@ async def _build_off_loop[T](
 
 def _start_build_thread(run: Callable[[], None]) -> Exception | None:
     """Start ``run`` on a daemon thread of its own, for a build the executor never began
-    (:func:`_build_off_loop`). ``None`` when it started; otherwise why no thread could start,
-    which the WARNING from :func:`_warn_build_fault` then names.
+    (:func:`_build_off_loop`). ``None`` when ``start()`` returned; otherwise the Exception it
+    raised, whether or not its thread began, which the WARNING from :func:`_warn_build_fault`
+    then names.
 
     It never raises an Exception, so a thread that cannot be created, at least for lack of a
     thread or of memory, leaves the build to run on the loop rather than stranding its caller.
@@ -16094,7 +16103,7 @@ def _warn_build_fault(
 ) -> None:
     """Log the WARNING :func:`_build_off_loop` gives for an executor ``fault`` (``None`` for a
     cancellation) that met ``what``: where the build runs instead, on a thread of its own or,
-    when ``no_thread`` names why no thread could start, on the event loop, unless
+    when ``no_thread`` names the fault its thread start raised, on the event loop, unless
     ``began_anyway`` says that thread began all the same and took the build, or, when ``taken``,
     that a worker already took it and its own outcome stands. ``no_thread`` has no default,
     so no caller claims a thread by omission.
