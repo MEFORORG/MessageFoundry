@@ -908,6 +908,53 @@ async def test_a_corrupt_or_tag_failed_criteria_cell_answers_423(
     assert _refusal_alerts(caplog) == expected
 
 
+@pytest.mark.parametrize("kind", ["CorruptCellError", "CipherError"])
+async def test_a_churning_marker_key_id_is_throttled(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: str
+) -> None:
+    """BACKLOG #5523, review finding 2: the throttle keys held the key id read from the stored
+    marker, so a planted cell that names another key on each recall got one alert and one ERROR per
+    recall past the hourly limit, and churned the throttle's table. They now hold only the preset,
+    the cause and the configured key: four recalls naming four keys alert once and log once. Each
+    recall still writes the route's own refusal row, naming the key its marker named."""
+    pytest.importorskip("psutil")
+    from messagefoundry.api import create_app
+    from messagefoundry.store import cell_tag
+
+    keys = iter(f"{n:x}" * 16 for n in range(10, 16))
+
+    async def _read(**kw: Any) -> dict[str, Any]:
+        if kind == "CorruptCellError":
+            err: CipherError = cell_tag.CorruptCellError(
+                "search_presets", "criteria", kw["preset_id"], None
+            )
+        else:
+            err = CipherError("planted")
+        err.key_id = next(keys)
+        raise err
+
+    service = await _user(engine, Role.OPERATOR, "op")
+    app = create_app(engine, auth=service)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        h = await _login(c, "op")
+        r = await c.post(
+            "/search/presets", json={"name": "n", "criteria": {"content": "SYNTH"}}, headers=h
+        )
+        assert r.status_code == 200, r.text
+        pid = str(r.json()["id"])
+        caplog.set_level(logging.WARNING)
+        with monkeypatch.context() as patched:
+            patched.setattr(engine.store, "get_search_preset", _read)
+            for _ in range(4):
+                r = await c.get("/search/layered", params={"presets": pid}, headers=h)
+                assert r.status_code == 423, r.text
+    assert _refusal_alerts(caplog) == [f"the layered search refused preset {pid[:12]}: {kind}"]
+    named = [d.get("key_id") for d in await _refusal_audits(engine)]
+    assert len(set(named)) == 4  # control: each recall's marker named another key
+    if kind == "CipherError":
+        assert [rec.levelno for rec in _layered_refusal_log(caplog)] == [logging.ERROR]
+
+
 @pytest.mark.parametrize(
     ("audit_error", "label"),
     [

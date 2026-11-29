@@ -10802,13 +10802,20 @@ def create_app(
                 )
             return refusal
 
-        def alert(preset_id: str, cause: str, key_id: str | None = None, *, drift: bool) -> None:
+        # The throttle keys hold only what a planted cell cannot vary per recall: the preset, the
+        # cause and the store's configured key, never a key id read from the stored marker, so a
+        # cell that changes its marker on each recall neither passes the hourly limit nor churns
+        # the throttle's table (BACKLOG #5523, review finding 2).
+        info = engine.store.cipher_info()
+        configured_key = info.active_key_id or info.transit_key_name
+
+        def alert(preset_id: str, cause: str, *, drift: bool) -> None:
             # BACKLOG #5523 items 2 and 14: a refusal the store raised no alert for, once per
-            # preset, cause and key per interval, so a refusal naming another key alerts again. The
-            # sink's own per-subject cooldown applies on top. Drift goes under the store's own
-            # drift subject, so a key refusal on its subject never holds a drift page back. Off-box,
-            # so it names the 12-character preset prefix the store's alerts use, and no key.
-            if not _layered_refusal_log.due((preset_id, f"alert:{cause}:{key_id}")):
+            # preset, cause and configured key per interval. The sink's own per-subject cooldown
+            # applies on top. Drift goes under the store's own drift subject, so a key refusal on
+            # its subject never holds a drift page back. Off-box, so it names the 12-character
+            # preset prefix the store's alerts use, and no key.
+            if not _layered_refusal_log.due((preset_id, f"alert:{cause}:{configured_key}")):
                 return
             reason = f"the layered search refused preset {preset_id[:12]}: {cause}"
             sink = alert_sink_for(request.app.state)
@@ -10856,7 +10863,7 @@ def create_app(
                 # exists, so a refusal, never a 500. Caught before CipherError, which it subclasses.
                 cause, key_id = type(exc).__name__, exc.key_id
                 if isinstance(exc, CorruptCellError):
-                    alert(preset_id, cause, key_id, drift=False)
+                    alert(preset_id, cause, drift=False)
                 refusal = HTTPException(
                     423, f"preset {preset_id} failed its integrity check and cannot be used"
                 )
@@ -10895,9 +10902,9 @@ def create_app(
                 cause, key_id = type(exc).__name__, exc.key_id
                 keyless = isinstance(exc, KeylessSealedCellError)
                 if not isinstance(exc, AADComponentError):
-                    alert(preset_id, cause, key_id, drift=False)
-                # Keyed by the key id too, so a refusal naming another key is logged again.
-                if (more := _layered_due((preset_id, f"{cause}:{key_id}"))) is not None:
+                    alert(preset_id, cause, drift=False)
+                # Keyed by the configured key, never the marker's key id (review finding 2).
+                if (more := _layered_due((preset_id, f"{cause}:{configured_key}"))) is not None:
                     # A keyless open is most likely a store-wide setting: the log names the
                     # store's key configuration, not one key source, since the cell may be a
                     # Transit one or a plant (BACKLOG #5523 item 7).

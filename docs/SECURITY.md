@@ -5154,15 +5154,20 @@ answer, and it is logged at ERROR.
 The store refuses criteria it never writes: a NULL, empty or non-text cell, a sealed one that opens
 to an empty string, and text that is not a JSON object naming `target` and `limit`. Each is drift.
 The store logs a WARNING and writes the `integrity.preset_tag_failed` row on every store. That row
-names the preset id, up to 64 characters, so it links to the route's row for a store-made id. On a
+names the preset id when it has the shape the store writes, so it links to the route's row, and
+otherwise a digest of it. On a
 keyed store the store also raises the `integrity_drift` alert, under `search_presets-tag`. On a
 keyless store the route raises that alert instead, under the same subject. The shape check reads
 the shape only. A keyless store has no tag, so a planted object that names both keys still reads as
-a filter there.
+a filter there. A keyed store with `[store].allow_unmarked_ciphertext = true` has the same gap: it
+reads an unmarked plaintext cell back as written, so a planted object that names both keys reads as
+a filter there too.
 
 The route raises `integrity_drift` under `search_presets-refused` for at least these refusals the
 store raises no alert for: a corrupt cell, a cell the store's keys cannot open, and a sealed cell on
-a store opened with no key. An AAD the code built wrong is logged and not alerted. A key service
+a store opened with no key. An AAD the code built wrong is alerted as a corrupt cell on the
+in-process cipher when the cell's marker names a key the store holds; under Vault Transit it is
+logged and not alerted. A key service
 outage answers 503 and raises no alert. The alert names a 12-character preset prefix and no key. On
 a store a key wrote and that is reopened with no key, the keyed audit chain refuses the route's
 row, so the only records are the route's ERROR lines and the alert.

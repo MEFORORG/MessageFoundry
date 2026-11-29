@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import inspect
 import json
 import logging
@@ -135,10 +136,24 @@ _PRESET_KIND: Final = "preset-criteria"
 #: the whole id, so it links to the row a route writes for the same refusal (BACKLOG #5523 item 26).
 #: Message and preset ids are random, never PHI.
 _ROW_REF_LEN: Final = 12
-#: The most of a row id the audit row and the report memos keep. The store's ids are 32 hex
-#: characters; a row planted outside the store may carry any id, and this bounds what it can add
-#: to the audit chain. An id longer than this is cut, so only its first characters are named.
-_ROW_ID_MAX: Final = 64
+#: The shape of every id the store writes: ``uuid4().hex``. Only an id of this shape goes into the
+#: audit row as itself; a row planted outside the store may carry any id, control characters or
+#: PHI-like text included, so its id is recorded only as a digest (BACKLOG #5523, review finding 10).
+_ROW_ID_SHAPE: Final = re.compile(r"[0-9a-f]{32}")
+#: The hex characters of a SHA-256 digest that stand for a non-conforming row id.
+_ROW_ID_DIGEST_LEN: Final = 16
+
+
+def _recorded_row_id(row_id: object) -> str:
+    """``row_id`` when it has the shape the store writes, else ``sha256:`` and a digest prefix of
+    it, so no free stored text reaches the audit chain or the report memos."""
+    text = str(row_id)
+    if _ROW_ID_SHAPE.fullmatch(text):
+        return text
+    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+    return f"sha256:{digest[:_ROW_ID_DIGEST_LEN]}"
+
+
 #: The keys every preset write's criteria carry: the API dumps the whole criteria model, defaults
 #: included. Criteria without them were written outside the store (BACKLOG #5523 item 1).
 PRESET_CRITERIA_KEYS: Final = ("target", "limit")
@@ -229,7 +244,8 @@ class CellTagError(CipherError):
 
     A subclass of :class:`CipherError`, so every path that already refuses an undecryptable cell
     refuses this one the same way. Its text names the cell and a short row-id prefix, never a row
-    value; the tag-failed audit row names the row id, bounded (BACKLOG #5523 item 26)."""
+    value; the tag-failed audit row names the row id, or a digest of an id the store never writes
+    (BACKLOG #5523 item 26)."""
 
     #: Whether this is tag drift: the cell was sealed for another row, or changed outside the
     #: store's writers. Only drift writes the tag-failed audit row and raises the
@@ -244,10 +260,11 @@ class CellTagError(CipherError):
         _require_tagged_table(table)
         self.table = table
         self.column = column
-        #: The row id, bounded by :data:`_ROW_ID_MAX`, for the tag-failed audit row and the report
-        #: memos (BACKLOG #5523 item 26). Never in an alert or the error text.
-        self.row_id = str(row_id)[:_ROW_ID_MAX]
-        self.row_ref = self.row_id[:_ROW_REF_LEN]
+        #: The row id as :func:`_recorded_row_id` gives it, for the tag-failed audit row and the
+        #: report memos (BACKLOG #5523 item 26): the whole id when it has the store's shape, else a
+        #: digest of it. Never in an alert or the error text.
+        self.row_id = _recorded_row_id(row_id)
+        self.row_ref = str(row_id)[:_ROW_REF_LEN]
         self.channel_id = channel_id
         #: Set once this error needs no further audit write: its row was written, or the cell's row
         #: was written within the interval. So nested boundaries report it once.

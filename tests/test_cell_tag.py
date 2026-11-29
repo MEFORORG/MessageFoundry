@@ -18,6 +18,7 @@ import copy
 import json
 import logging
 import pathlib
+import re
 import sqlite3
 from typing import Any
 
@@ -1081,13 +1082,43 @@ async def test_the_tag_failed_row_names_the_whole_row_id(monkeypatch: pytest.Mon
     # memo is keyed by the row id, so each is audited in its own name.
     decoy = whole[:12] + "-decoy"
     await report_cell_tag_failure(_Sink(), CellTagError("search_presets", "criteria", decoy, None))
-    assert [json.loads(d or "{}")["row"] for d in rows] == [whole, decoy]
+    recorded = [json.loads(d or "{}")["row"] for d in rows]
+    assert recorded[0] == whole and recorded[1].startswith("sha256:") and decoy not in recorded[1]
     # A planted id is bounded, so it cannot grow the audit chain without limit.
     long_id = "x" * 10_000
     await report_cell_tag_failure(
         _Sink(), CellTagError("search_presets", "criteria", long_id, None)
     )
-    assert json.loads(rows[-1] or "{}")["row"] == "x" * 64
+    assert json.loads(rows[-1] or "{}")["row"] == cell_tag._recorded_row_id(long_id)
+    assert len(cell_tag._recorded_row_id(long_id)) == len("sha256:") + 16
+
+
+async def test_a_planted_row_id_never_reaches_the_audit_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BACKLOG #5523, review finding 10: up to 64 characters of a planted row id went into the
+    audit chain as stored text. Only an id of the shape the store writes is recorded as itself; any
+    other, control characters and PHI-like text included, is recorded as a digest."""
+    rows: list[str | None] = []
+
+    class _Sink:
+        async def record_audit(self, action: str, **kw: Any) -> None:
+            rows.append(kw.get("detail"))
+
+    monkeypatch.setattr(cell_tag, "_reported_audit", {})
+    planted = "SMITH^JOHN\r\nMSH|^~\\&|19550102\x00\x1b[31m"
+    assert any(ord(c) < 0x20 for c in planted)  # control: the plant carries control characters
+    await report_cell_tag_failure(
+        _Sink(), CellTagError("search_presets", "criteria", planted, None)
+    )
+    (detail,) = rows
+    assert detail is not None
+    recorded = json.loads(detail)["row"]
+    assert re.fullmatch(r"sha256:[0-9a-f]{16}", recorded)
+    assert "SMITH" not in detail and "19550102" not in detail and "MSH" not in detail
+    assert "\\u0000" not in detail and "\\r" not in detail
+    # Upper-case hex is not the store's shape either, so it is digested too.
+    assert cell_tag._recorded_row_id("A" * 32).startswith("sha256:")
 
 
 def test_a_refused_cell_names_the_key_its_marker_names() -> None:
