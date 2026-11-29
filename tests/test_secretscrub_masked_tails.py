@@ -253,8 +253,7 @@ def test_the_filter_less_json_formatter_branch_is_mask_only_against_the_phi_pass
 #: Residual shapes of BACKLOG #5547 and #5548 that ``secretscrub``'s RESIDUALS comment names, with
 #: the value atoms each still prints. All but ``5547-colon`` wait on the comparison falling back per
 #: tail, which that comment says why. ``5547-colon`` is refused by the grammar itself: the label-head
-#: guard keeps ":" out of ``_BYTES_CHARS``, and ``test_the_invariant_sees_each_tail_guard_removed``
-#: in ``tests/test_log_redaction_secret_domain.py`` is that guard's positive control.
+#: guard keeps ":" out of ``_BYTES_CHARS``.
 KNOWN_RESIDUALS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("5547-padding", "password=b'zqPadVal1=='", ("zqPadVal1",)),
     ("5547-hex-escape", "token=b'zqv1\\x8fzqv2'", ("zqv1", "zqv2")),
