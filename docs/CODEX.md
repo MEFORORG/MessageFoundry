@@ -21,10 +21,12 @@ Matching command hooks run from their current source paths, with their arguments
 and timeouts. Removing or changing a source handler affects the next call.
 The bridge combines context. Among the hooks of one event that complete, it keeps
 a `hookSpecificOutput.permissionDecision` of deny over ask or allow, and a
-top-level `decision: block` or `continue: false` over later hooks.
-PermissionRequest's `hookSpecificOutput.decision` is ranked by its `behavior`:
-deny over a malformed or unknown decision, and either over allow, so a later
-allow never replaces an earlier deny. For how the other
+top-level `decision: block` or `continue: false` over later hooks. An
+unrecognised `permissionDecision` ranks as ask, so a later allow does not
+replace it. PermissionRequest's `hookSpecificOutput.decision` is ranked by its
+`behavior` the same way: deny over a malformed or unknown decision, and either
+over allow, so a later allow never replaces an earlier deny. Between two
+decisions of the same rank, the later one is kept whole. For how the other
 `hookSpecificOutput` keys merge, see `merge_output` in `scripts/codex/bridge.py`.
 The known gap below covers a fault.
 
@@ -37,8 +39,9 @@ New event types appear as unmapped at startup. Unsupported handler types and
 failed commands report errors. The bridge does not silently claim they ran.
 A failed SessionStart hook, exit 2 included, is reported in `systemMessage` and
 the other hooks' context is kept, as in Claude Code. So is a malformed
-SessionStart hook entry or matcher group, and a hook timeout that is not a
-positive number. On other events these still fail the event.
+SessionStart hook list, matcher group or hook entry, a hook timeout that is not
+a positive finite number, and hook output whose fields have the wrong type. On
+other events these still fail the event.
 
 The bridge does not fail closed on a fault; this is a known gap. At least these
 end the bridge or its launcher with a non-zero exit, and no deny or block
@@ -59,7 +62,9 @@ Whether Codex's own launcher keeps that 2 is unverified; an outer
 On Windows a timeout kills the hook's process tree; a descendant that escaped
 it gets a short drain and is then left behind.
 A command-only hook runs in the shell its `shell` key names: `bash` (Git Bash on
-Windows, never the WSL launcher) or `powershell`. With no `shell`, it uses
+Windows, never the WSL launcher) or `powershell`. The Git Bash search never
+looks in a drive root, so a Git installed at one, such as a portable Git
+unpacked to `E:\`, needs `CLAUDE_CODE_GIT_BASH_PATH`. With no `shell`, it uses
 PowerShell on Windows and `sh` elsewhere. Structured `command` and `args` avoid
 shell parsing. Codex's documentation does not say which shell runs a hook command.
 Codex stops the bridge at the event's timeout in `.codex/config.toml`, so every

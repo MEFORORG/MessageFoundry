@@ -77,6 +77,31 @@ def test_a_later_deny_replaces_an_earlier_allow(bridge):
     assert result["hookSpecificOutput"]["decision"] == {"behavior": "deny", "message": "no"}
 
 
+@pytest.mark.parametrize(
+    "first,later",
+    [
+        ({"behavior": "allow"}, {"behavior": "allow", "updatedInput": {"command": "safe"}}),
+        ({"behavior": "deny"}, {"behavior": "deny", "message": "stop", "interrupt": True}),
+    ],
+    ids=["allow-allow", "deny-deny"],
+)
+def test_on_a_tie_the_later_decision_wins_whole(bridge, first, later):
+    result: dict = {}
+    bridge.merge_output(result, _decision(first))
+    bridge.merge_output(result, _decision(later))
+    assert result["hookSpecificOutput"]["decision"] == later
+
+
+@pytest.mark.parametrize("unknown", ["Deny", "block", ["deny"]], ids=str)
+def test_an_unknown_permission_decision_is_not_replaced_by_an_allow(bridge, unknown):
+    result: dict = {}
+    bridge.merge_output(result, {"hookSpecificOutput": {"permissionDecision": unknown}})
+    bridge.merge_output(result, {"hookSpecificOutput": {"permissionDecision": "allow"}})
+    assert result["hookSpecificOutput"]["permissionDecision"] == unknown
+    bridge.merge_output(result, {"hookSpecificOutput": {"permissionDecision": "deny"}})
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
 def test_an_allow_alone_is_kept(bridge):
     """Positive control: the ranking does not drop a decision no other hook contests."""
     result: dict = {}
@@ -132,6 +157,47 @@ def test_a_malformed_session_start_group_keeps_the_other_context(bridge, tmp_pat
     assert "malformed" in result["systemMessage"]
 
 
+@pytest.mark.parametrize(
+    "printed",
+    [
+        {"systemMessage": [1]},
+        {"hookSpecificOutput": "x"},
+        {"hookSpecificOutput": {"additionalContext": 5}},
+    ],
+    ids=["list-message", "output-not-an-object", "context-not-text"],
+)
+def test_a_wrongly_typed_session_start_output_keeps_the_other_context(bridge, tmp_path, printed):
+    bad = _py(f"print({json.dumps(printed)!r})")
+    _settings(tmp_path, "SessionStart", [{"hooks": [_context("earlier"), bad, _context("later")]}])
+    result = bridge.dispatch(tmp_path, _SESSION_START)
+    context = result["hookSpecificOutput"]["additionalContext"]
+    assert "earlier" in context
+    assert "later" in context
+    assert "SessionStart hook" in result["systemMessage"]
+
+
+@pytest.mark.parametrize("hooks", [{"SessionStart": 5}, ["SessionStart"]], ids=["int", "list"])
+def test_a_malformed_session_start_hook_list_keeps_the_bridge_context(bridge, tmp_path, hooks):
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude/settings.json").write_text(json.dumps({"hooks": hooks}), "utf-8")
+    result = bridge.dispatch(tmp_path, _SESSION_START)
+    assert "Read CLAUDE.md now" in result["hookSpecificOutput"]["additionalContext"]
+    assert "malformed" in result["systemMessage"]
+
+
+def test_a_huge_session_start_timeout_keeps_the_other_context(bridge, tmp_path):
+    # JSON hands back an int too large for a float.
+    (tmp_path / ".claude").mkdir()
+    text = json.dumps({"hooks": {"SessionStart": [{"hooks": [_context("earlier"), _py("pass")]}]}})
+    text = text.replace(
+        '"args": ["-c", "pass"]', '"args": ["-c", "pass"], "timeout": 1' + "0" * 400
+    )
+    (tmp_path / ".claude/settings.json").write_text(text, "utf-8")
+    result = bridge.dispatch(tmp_path, _SESSION_START)
+    assert "earlier" in result["hookSpecificOutput"]["additionalContext"]
+    assert "positive finite number" in result["systemMessage"]
+
+
 def test_a_malformed_entry_elsewhere_still_raises(bridge, tmp_path):
     _settings(tmp_path, "PreToolUse", [{"hooks": [{"type": "prompt", "prompt": "x"}]}])
     with pytest.raises(ValueError, match="transport"):
@@ -149,7 +215,7 @@ def test_a_hook_timeout_that_is_not_a_positive_number_is_refused(bridge, tmp_pat
     hook = _py("pass")
     hook["timeout"] = bad
     _settings(tmp_path, "PreToolUse", [{"hooks": [hook]}])
-    with pytest.raises(ValueError, match="positive number"):
+    with pytest.raises(ValueError, match="positive finite number"):
         bridge.dispatch(tmp_path, _PRE_TOOL)
 
 
@@ -161,10 +227,10 @@ def test_a_positive_fractional_hook_timeout_runs(bridge, tmp_path):
 # --- Step 4: a taskkill fault must not skip the kill ------------------------------------
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="taskkill runs only on Windows")
 def test_a_taskkill_fault_still_kills_the_child_and_keeps_the_timeout(
     bridge, tmp_path, monkeypatch
 ):
-    monkeypatch.setattr(bridge.os, "name", "nt")
     real_run = subprocess.run
 
     def failing_run(argv, *args, **kwargs):
@@ -236,11 +302,16 @@ def test_a_wrongly_typed_codex_config_falls_back_to_the_default(bridge, tmp_path
     assert bridge.outer_timeout(tmp_path, "PreToolUse") == bridge.DEFAULT_OUTER_TIMEOUT
 
 
-@pytest.mark.parametrize("value", ["0", "-5", "inf", "nan"])
-def test_a_non_positive_outer_timeout_is_ignored(bridge, tmp_path, value):
+@pytest.mark.parametrize(
+    "value",
+    ["0", "-5", "inf", "nan", '"30"', "1" + "0" * 400],
+    ids=["zero", "negative", "inf", "nan", "string", "huge-int"],
+)
+def test_a_non_positive_outer_timeout_is_ignored(bridge, tmp_path, value, capsys):
     entry = (
         '[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\n'
         'command = "pwsh scripts/codex/invoke.ps1 hook"\ntimeout = {}\n'
     )
     _codex_config(tmp_path, entry.format(value) + entry.format(40))
     assert bridge.outer_timeout(tmp_path, "PreToolUse") == 40.0
+    assert "that entry is ignored" in capsys.readouterr().err

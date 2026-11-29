@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 import functools
 import json
 import math
@@ -176,14 +177,16 @@ class HookBlocked(Exception):
     """A hook exited 2."""
 
 
-def _positive_seconds(value: object) -> bool:
-    """A timeout that is a real, finite, positive number of seconds; a bool is not one."""
-    return (
-        isinstance(value, int | float)
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-        and value > 0
-    )
+def _seconds(value: object) -> float | None:
+    """A timeout as positive, finite seconds, or None. A bool is not one, and neither is an int too
+    large for a float, which JSON and TOML both allow."""
+    if not isinstance(value, int | float) or isinstance(value, bool):
+        return None
+    try:
+        seconds = float(value)
+    except OverflowError:
+        return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
 
 
 def outer_timeout(root: Path, event: str) -> float:
@@ -191,12 +194,10 @@ def outer_timeout(root: Path, event: str) -> float:
     try:
         config = tomllib.loads((root / ".codex/config.toml").read_text(encoding="utf-8-sig"))
         timeouts = [
-            float(hook["timeout"])
+            hook["timeout"]
             for group in config.get("hooks", {}).get(event, [])
             for hook in group.get("hooks", [])
-            if "scripts/codex/invoke.ps1" in str(hook.get("command", ""))
-            and isinstance(hook.get("timeout"), int | float)
-            and not isinstance(hook.get("timeout"), bool)
+            if "scripts/codex/invoke.ps1" in str(hook.get("command", "")) and "timeout" in hook
         ]
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, AttributeError, TypeError) as exc:
         # The bridge never needed this file before; an unreadable or wrongly shaped one must not
@@ -206,8 +207,8 @@ def outer_timeout(root: Path, event: str) -> float:
             file=sys.stderr,
         )
         return DEFAULT_OUTER_TIMEOUT
-    # A cap of zero or less, or one that is not finite, is no budget Codex could keep.
-    usable = [value for value in timeouts if _positive_seconds(value)]
+    # A cap that is not a positive finite number is no budget Codex could keep.
+    usable = [seconds for value in timeouts if (seconds := _seconds(value)) is not None]
     if len(usable) != len(timeouts):
         print(
             "Codex bridge: .codex/config.toml gives the bridge a timeout that is not a positive "
@@ -243,7 +244,10 @@ def find_bash() -> str:
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate)
-    raise FileNotFoundError("Git Bash not found for a shell: bash hook")
+    raise FileNotFoundError(
+        "Git Bash not found for a shell: bash hook; for a Git installed at a drive root, set "
+        "CLAUDE_CODE_GIT_BASH_PATH"
+    )
 
 
 def hook_argv(root: Path, hook: dict) -> list[str]:
@@ -348,27 +352,40 @@ def merge_output(result: dict, update: dict) -> None:
                 target[key] = "\n".join(filter(None, (target.get(key), value)))
             elif key not in ("permissionDecision", "permissionDecisionReason", "decision"):
                 target[key] = value
-        ranks = {None: 0, "allow": 1, "ask": 2, "deny": 3}
-        if ranks.get(source.get("permissionDecision"), 0) > ranks.get(
-            target.get("permissionDecision"), 0
+        # An unrecognised or malformed decision ranks as ask: above an allow, so a later allow never
+        # replaces it, and below a deny. It is passed on for Codex to reject.
+        if _rank(source.get("permissionDecision"), _PERMISSION_RANKS) > _rank(
+            target.get("permissionDecision"), _PERMISSION_RANKS
         ):
             target["permissionDecision"] = source["permissionDecision"]
             if "permissionDecisionReason" in source:
                 target["permissionDecisionReason"] = source["permissionDecisionReason"]
-        # PermissionRequest's decision is an object whose behavior is allow or deny. A later hook's
-        # allow must never replace an earlier deny. An unrecognised decision outranks an allow, so
-        # a malformed answer is passed on for Codex to reject rather than overwritten by an allow.
-        if "decision" in source and _behavior_rank(source["decision"]) > _behavior_rank(
-            target.get("decision")
+        # PermissionRequest's decision is an object whose behavior is allow or deny, ranked the same
+        # way. On a tie the later one wins whole, as before ranking, so its updatedInput or interrupt
+        # is kept.
+        if "decision" in source and _rank(_behavior(source["decision"]), _BEHAVIOR_RANKS) >= _rank(
+            _behavior(target.get("decision")), _BEHAVIOR_RANKS
         ):
             target["decision"] = source["decision"]
 
 
-def _behavior_rank(decision: object) -> int:
-    if decision is None:
+_PERMISSION_RANKS = {"allow": 1, "ask": 2, "deny": 3}
+_BEHAVIOR_RANKS = {"allow": 1, "deny": 3}
+
+
+def _rank(value: object, ranks: dict[str, int]) -> int:
+    if value is None:
         return 0
-    behavior = decision.get("behavior") if isinstance(decision, dict) else None
-    return {"allow": 1, "deny": 3}.get(behavior, 2) if isinstance(behavior, str) else 2
+    return ranks.get(value, 2) if isinstance(value, str) else 2
+
+
+def _behavior(decision: object) -> object:
+    """A decision's behavior; one that is set but is not an object with a behavior is malformed."""
+    if decision is None:
+        return None
+    if isinstance(decision, dict) and decision.get("behavior") is not None:
+        return decision["behavior"]
+    return "malformed"
 
 
 def _hook_label(hook: object) -> str:
@@ -419,7 +436,17 @@ def dispatch(root: Path, payload: dict) -> dict:
             )
         }
     )
-    for group in config.get("hooks", {}).get(event, []):
+    # Claude Code treats any SessionStart hook failure as non-blocking, so each SessionStart step below
+    # that can fault on a malformed setting or output reports it and keeps every other hook's context.
+    # Elsewhere a fault propagates.
+    try:
+        groups = list(config.get("hooks", {}).get(event, []))
+    except (AttributeError, TypeError) as exc:
+        if event != "SessionStart":
+            raise
+        _session_start_fault(result, f"hook list is malformed: {exc}")
+        groups = []
+    for group in groups:
         try:
             matcher = group.get("matcher", "")
             if matcher not in ("", "*") and not any(
@@ -428,87 +455,95 @@ def dispatch(root: Path, payload: dict) -> dict:
                 continue
             hooks = list(group.get("hooks", []))
         except (AttributeError, TypeError, re.error) as exc:
-            # A malformed matcher group is as non-blocking at SessionStart as a failed hook.
             if event != "SessionStart":
                 raise
-            message = f"Codex bridge: SessionStart hook group {group!r} is malformed: {exc}"
-            print(message, file=sys.stderr)
-            merge_output(result, {"systemMessage": message})
+            _session_start_fault(result, f"hook group {group!r} is malformed: {exc}")
             continue
         for hook in hooks:
             try:
-                # Inside the try, so a malformed entry at SessionStart keeps every other hook's
-                # context, as a failed one does.
-                if hook.get("type") != "command" or hook.get("async"):
-                    raise ValueError(
-                        f"Unsupported Claude hook transport: {hook.get('type')}, async={hook.get('async', False)}"
-                    )
                 if deadline is None:
                     # Read only once a hook will run, so an event with none skips the file. The
                     # margin never takes more than half the budget, or a short cap would run nothing.
                     cap = outer_timeout(root, event)
                     deadline = time.monotonic() + cap - min(OUTER_TIMEOUT_MARGIN, cap / 2)
-                argv = hook_argv(root, hook)
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(argv, 0)
-                limit = hook.get("timeout", 30)
-                if limit is not None and not _positive_seconds(limit):
-                    raise ValueError(f"Claude hook timeout must be a positive number: {limit!r}")
-                completed = run_hook(
-                    argv, payload, root, env, remaining if limit is None else min(limit, remaining)
-                )
-                if completed.stderr:
-                    print(completed.stderr, file=sys.stderr, end="")
-                if completed.returncode == 2:
-                    raise HookBlocked(completed.stderr or "Claude hook blocked this event")
-                completed.check_returncode()
-            except (
-                OSError,
-                ValueError,
-                KeyError,
-                TypeError,
-                AttributeError,
-                subprocess.SubprocessError,
-                HookBlocked,
-            ) as exc:
-                # A failed SessionStart hook, exit 2 included, is a non-blocking error in Claude
-                # Code: the session starts with every other hook's context. Elsewhere it propagates.
+                update = _hook_update(root, hook, payload, env, event, deadline)
+                if update is not None:
+                    # Merged into a copy, so an update that faults part-way leaves no half of itself.
+                    merged = copy.deepcopy(result)
+                    merge_output(merged, update)
+                    result = merged
+            except _HOOK_FAULTS as exc:
                 # Run as `python bridge.py hook` or `pwsh -File invoke.ps1 hook`, a hook's exit 2
                 # and a fault `__main__` catches both exit 2, with no deny or block output.
                 # docs/CODEX.md states what the registered line returns.
                 if event != "SessionStart":
                     raise
-                label = _hook_label(hook)
-                message = f"Codex bridge: SessionStart hook {label!r} failed: {exc}"
-                print(message, file=sys.stderr)
-                merge_output(result, {"systemMessage": message})
-                continue
-            output = completed.stdout.strip()
-            if not output:
-                continue
-            try:
-                update = json.loads(output)
-            except json.JSONDecodeError:
-                if event != "SessionStart":
-                    print(output, file=sys.stderr)
-                    continue
-                output = output.replace(
-                    "scripts\\coord\\seat.ps1",
-                    "scripts\\codex\\invoke.ps1 run scripts/coord/seat.ps1",
-                )
-                update = {
-                    "hookSpecificOutput": {"hookEventName": event, "additionalContext": output}
-                }
-            if not isinstance(update, dict):
-                if event != "SessionStart":
-                    raise ValueError("Hook JSON output must be an object")
-                message = "Codex bridge: a SessionStart hook printed JSON that is not an object"
-                print(message, file=sys.stderr)
-                merge_output(result, {"systemMessage": message})
-                continue
-            merge_output(result, update)
+                _session_start_fault(result, f"hook {_hook_label(hook)!r} failed: {exc}")
     return result
+
+
+#: What one hook can raise from a malformed entry, its run or its output. OverflowError: an int too
+#: large for a float, which JSON allows anywhere.
+_HOOK_FAULTS = (
+    OSError,
+    ValueError,
+    KeyError,
+    TypeError,
+    AttributeError,
+    OverflowError,
+    subprocess.SubprocessError,
+    HookBlocked,
+)
+
+
+def _session_start_fault(result: dict, detail: str) -> None:
+    message = f"Codex bridge: SessionStart {detail}"
+    print(message, file=sys.stderr)
+    merge_output(result, {"systemMessage": message})
+
+
+def _hook_update(
+    root: Path, hook: dict, payload: dict, env: dict[str, str], event: str, deadline: float
+) -> dict | None:
+    """Run one hook and return its output as an update for merge_output, or None for no output."""
+    if hook.get("type") != "command" or hook.get("async"):
+        raise ValueError(
+            f"Unsupported Claude hook transport: {hook.get('type')}, async={hook.get('async', False)}"
+        )
+    # Checked before argv is resolved, so a bad setting is named ahead of any resolution fault.
+    limit = hook.get("timeout", 30)
+    seconds = None if limit is None else _seconds(limit)
+    if limit is not None and seconds is None:
+        raise ValueError(f"Claude hook timeout must be a positive finite number: {limit!r}")
+    argv = hook_argv(root, hook)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(argv, 0)
+    completed = run_hook(
+        argv, payload, root, env, remaining if seconds is None else min(seconds, remaining)
+    )
+    if completed.stderr:
+        print(completed.stderr, file=sys.stderr, end="")
+    if completed.returncode == 2:
+        raise HookBlocked(completed.stderr or "Claude hook blocked this event")
+    completed.check_returncode()
+    output = completed.stdout.strip()
+    if not output:
+        return None
+    try:
+        update = json.loads(output)
+    except json.JSONDecodeError:
+        if event != "SessionStart":
+            print(output, file=sys.stderr)
+            return None
+        output = output.replace(
+            "scripts\\coord\\seat.ps1",
+            "scripts\\codex\\invoke.ps1 run scripts/coord/seat.ps1",
+        )
+        return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": output}}
+    if not isinstance(update, dict):
+        raise ValueError("Hook JSON output is not an object")
+    return update
 
 
 def main() -> int:
