@@ -1443,14 +1443,18 @@ function Edit-UnquotedMatches([string]$Text, [char[]]$Map, [string]$Pattern, [st
 # It returns $null, so neither reading is made, for what it does not model, at least: an unterminated
 # quote, a posix `<<` (heredoc or here-string), a `$( )`, `${ }` or posix backtick substitution, and a
 # PowerShell block comment or here-string. -UntilOp stops at the first Op or Comment and reads no
-# further. A misreading costs a false deny, never an allow: both readings run after every reading the
-# gate made before them and only add to those.
+# further, and at one of those constructs it returns the words read so far, then an undecidable one.
+# A misreading costs a false deny, never an allow: both readings run after every reading the gate made
+# before them and only add to those.
 function Read-ShellWords([string]$Text, [string]$Convention, [switch]$UntilOp) {
     $posix = $Convention -ne 'pwsh'
     $esc = $(if ($posix) { [char]'\' } else { [char]'`' })
     $opChars = $(if ($posix) { ';&|()<>' } else { ';&|()<>{}' })
     $blanks = " `t`r`n"
     $toks = [System.Collections.Generic.List[object]]::new()
+    # Under -UntilOp a construct this walk does not read ends it there, as an undecidable word, so the
+    # words already read are kept: a heredoc or `${ }` AFTER a victim does not hide it.
+    $cut = [pscustomobject]@{ Kind = 'Word'; Raw = ''; Odd = $true; Value = $null }
     $n = $Text.Length
     $i = 0
     while ($i -lt $n) {
@@ -1462,8 +1466,8 @@ function Read-ShellWords([string]$Text, [string]$Convention, [switch]$UntilOp) {
         }
         if ($opChars.IndexOf($c) -ge 0) {
             if ($c -eq [char]'<' -and $i + 1 -lt $n) {
-                if ($posix -and $Text[$i + 1] -eq [char]'<') { return $null }
-                if (-not $posix -and $Text[$i + 1] -eq [char]'#') { return $null }
+                if ($posix -and $Text[$i + 1] -eq [char]'<') { return $(if ($UntilOp) { $toks.Add($cut); $toks.ToArray() } else { $null }) }
+                if (-not $posix -and $Text[$i + 1] -eq [char]'#') { return $(if ($UntilOp) { $toks.Add($cut); $toks.ToArray() } else { $null }) }
             }
             if ($UntilOp) { break }
             $toks.Add([pscustomobject]@{ Kind = 'Op'; Raw = [string]$c }); $i++; continue
@@ -1474,7 +1478,7 @@ function Read-ShellWords([string]$Text, [string]$Convention, [switch]$UntilOp) {
             while ($i -lt $n -and $Text[$i] -ne [char]"`n") { $i++ }
             $toks.Add([pscustomobject]@{ Kind = 'Comment'; Raw = $Text.Substring($s, $i - $s) }); continue
         }
-        if (-not $posix -and $c -eq [char]'@' -and $i + 1 -lt $n -and '"'''.IndexOf($Text[$i + 1]) -ge 0) { return $null }
+        if (-not $posix -and $c -eq [char]'@' -and $i + 1 -lt $n -and '"'''.IndexOf($Text[$i + 1]) -ge 0) { return $(if ($UntilOp) { $toks.Add($cut); $toks.ToArray() } else { $null }) }
         $s = $i
         $sb = [System.Text.StringBuilder]::new()
         $ok = $true; $odd = $false; $spans = 0; $bare = 0
@@ -1482,29 +1486,32 @@ function Read-ShellWords([string]$Text, [string]$Convention, [switch]$UntilOp) {
             $c = $Text[$i]
             if ($blanks.IndexOf($c) -ge 0 -or $opChars.IndexOf($c) -ge 0) { break }
             if ($c -eq $esc) {
-                if ($i + 1 -ge $n) { return $null }
+                if ($i + 1 -ge $n) { return $(if ($UntilOp) { $toks.Add($cut); $toks.ToArray() } else { $null }) }
                 $odd = $true
                 $nx = $Text[$i + 1]
+                # A posix backslash-newline joins the lines; inside a PowerShell word a backtick-newline
+                # passes the newline (measured with pwsh 7.6), so the word is left undecided there.
+                if (-not $posix -and $i -gt $s -and "`r`n".IndexOf($nx) -ge 0) { $ok = $false }
                 if ($nx -eq [char]"`n") { $i += 2; continue }
                 if ($nx -eq [char]"`r" -and $i + 2 -lt $n -and $Text[$i + 2] -eq [char]"`n") { $i += 3; continue }
                 # A PowerShell escape such as `n stands for a control character, not its letter.
                 if (-not $posix -and '0abefnrtuv'.IndexOf($nx) -ge 0) { $ok = $false }
                 [void]$sb.Append($nx); $bare++; $i += 2; continue
             }
-            if ($posix -and $c -eq [char]'`') { return $null }
+            if ($posix -and $c -eq [char]'`') { return $(if ($UntilOp) { $toks.Add($cut); $toks.ToArray() } else { $null }) }
             if ($c -eq [char]'$') {
                 $nx = $(if ($i + 1 -lt $n) { $Text[$i + 1] } else { [char]0 })
-                if ($nx -eq [char]'(' -or $nx -eq [char]'{') { return $null }
+                if ($nx -eq [char]'(' -or $nx -eq [char]'{') { return $(if ($UntilOp) { $toks.Add($cut); $toks.ToArray() } else { $null }) }
                 if ($posix -and $nx -eq [char]"'") {
                     # ANSI-C quoting: a backslash escapes. Only an escape that stands for the one printing
                     # character after it is decoded; any other leaves the word undecidable.
                     $odd = $true; $spans++; $i += 2
                     while ($true) {
-                        if ($i -ge $n) { return $null }
+                        if ($i -ge $n) { return $(if ($UntilOp) { $toks.Add($cut); $toks.ToArray() } else { $null }) }
                         $q = $Text[$i]
                         if ($q -eq [char]"'") { $i++; break }
                         if ($q -eq [char]'\') {
-                            if ($i + 1 -ge $n) { return $null }
+                            if ($i + 1 -ge $n) { return $(if ($UntilOp) { $toks.Add($cut); $toks.ToArray() } else { $null }) }
                             if ("\'`"?".IndexOf($Text[$i + 1]) -ge 0) { [void]$sb.Append($Text[$i + 1]) } else { $ok = $false }
                             $i += 2; continue
                         }
@@ -1521,7 +1528,7 @@ function Read-ShellWords([string]$Text, [string]$Convention, [switch]$UntilOp) {
                 $wordIsSpan = (-not $posix -and $i -eq $s)
                 $spans++; $i++
                 while ($true) {
-                    if ($i -ge $n) { return $null }
+                    if ($i -ge $n) { return $(if ($UntilOp) { $toks.Add($cut); $toks.ToArray() } else { $null }) }
                     $q = $Text[$i]
                     if ($q -eq $c) {
                         # PowerShell writes a quote inside its own kind of quotes by doubling it.
@@ -1529,13 +1536,13 @@ function Read-ShellWords([string]$Text, [string]$Convention, [switch]$UntilOp) {
                         $i++; break
                     }
                     if ($c -eq [char]'"') {
-                        if ($posix -and $q -eq [char]'`') { return $null }
+                        if ($posix -and $q -eq [char]'`') { return $(if ($UntilOp) { $toks.Add($cut); $toks.ToArray() } else { $null }) }
                         if ($q -eq [char]'$') {
-                            if ($i + 1 -lt $n -and ($Text[$i + 1] -eq [char]'(' -or $Text[$i + 1] -eq [char]'{')) { return $null }
+                            if ($i + 1 -lt $n -and ($Text[$i + 1] -eq [char]'(' -or $Text[$i + 1] -eq [char]'{')) { return $(if ($UntilOp) { $toks.Add($cut); $toks.ToArray() } else { $null }) }
                             $ok = $false
                         }
                         elseif ($q -eq $esc) {
-                            if ($i + 1 -ge $n) { return $null }
+                            if ($i + 1 -ge $n) { return $(if ($UntilOp) { $toks.Add($cut); $toks.ToArray() } else { $null }) }
                             $e = $Text[$i + 1]
                             $odd = $true
                             if ($posix) {
@@ -1669,28 +1676,43 @@ function Get-AddedCommandReadings([string]$Cmd, [string]$Convention) {
     # THE ENVIRONMENT'S `-c` (#8240 item 47, under BACKLOG #5588). git takes GIT_CONFIG_COUNT with
     # GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n>, and GIT_CONFIG_PARAMETERS, as `-c` overrides, so
     # `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/nope git commit` in the
-    # primary was ALLOWED on origin/main 2c5ee633840, in each host's spelling. Where an assignment to one
-    # of them names a key on rule 3c's disarm list in the same word, every `git` word after it that the
-    # shell reads as code is spelled `git -c <key>=`, so rule 3c judges the `-c` git would apply. Not
-    # read, at least: a name set without `=` (`Set-Item env:...`, `SetEnvironmentVariable`), a key
-    # spelled apart from its name (a variable, a later word), and a key outside the disarm list. The
-    # name must be one the shell reads as code, so a quoted mention sets nothing. A one-command prefix
-    # assignment is read as if it were exported, so a later `git` on the line is refused too: a false
-    # deny, never an allow.
+    # primary was ALLOWED on origin/main 2c5ee633840, in each host's spelling. An assignment to one of
+    # them is read where it can set the variable: at the start of a command after other assignments,
+    # as an argument of `env`, `export`, `declare`, `typeset`, `readonly`, `local` or `set`, quoted or
+    # not, and as PowerShell's `$env:` or `${env:}`. Where its value, with quotes and escapes dropped,
+    # names a key on rule 3c's disarm list, every `git` word after it, path-qualified or inside a
+    # quoted payload included, is spelled `git -c <key>=`, so rule 3c judges the `-c` git would apply.
+    # Not read, at least: a name set without `=` (`Set-Item env:...`, `SetEnvironmentVariable`), a key
+    # held in a variable, a git run without a `git` word after the assignment (`"git"`, a script, an
+    # interpreter that runs git), and a key outside the disarm list. A one-command prefix assignment
+    # is read as if it were exported, and a `git` in prose after it is read too: false denies, never
+    # an allow.
     $envCfg = $null
-    $envHits = [regex]::Matches($named, 'GIT_CONFIG_(?:KEY_\d+|PARAMETERS)[''"]?[ \t]*=[ \t]*[^\s;&|]*?(?<key>core\.hookspath|core\.worktree|alias\.[\w.-]+|include\.path|includeif\.)',
+    $envKey = $null
+    $envHits = [regex]::Matches($named, '(?<=(?:^|[;&|(){}\r\n`]|\b(?:env|export|declare|typeset|readonly|local|set)\b)[ \t]*(?:(?:-\S+|[A-Za-z_]\w*=\S*|''[^''\r\n]*''|"[^"\r\n]*")[ \t]+)*[''"]?|\$\{?env:)GIT_CONFIG_(?:KEY_\d+|PARAMETERS)\}?[''"]?[ \t]*=[ \t]*(?<val>(?:"[^"\r\n]*"|''[^''\r\n]*''|[^\s;&|"''])*)',
                                 [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
     if ($envHits.Count -gt 0) {
         $envMap = Get-QuoteStateMap $named $Convention
-        $envCfg = @($envHits | Where-Object { $envMap[$_.Index] -eq [char]'N' } | Select-Object -First 1)[0]
+        foreach ($h in $envHits) {
+            # Code, or the first character inside a quote that opens in code (`env "GIT_..."`), so an
+            # assignment written inside a commit message is not read.
+            $hAt = $h.Index
+            $inCode = ($envMap[$hAt] -eq [char]'N') -or ($hAt -gt 0 -and '"'''.IndexOf($named[$hAt - 1]) -ge 0 -and
+                                                       ($hAt -eq 1 -or $envMap[$hAt - 2] -eq [char]'N'))
+            if (-not $inCode) { continue }
+            $k = [regex]::Match(($h.Groups['val'].Value -replace '[''"\\`]', ''),
+                                'core\.hookspath|core\.worktree|alias\.[\w.-]+|include\.path|includeif\.',
+                                [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+            if ($k.Success) { $envCfg = $h; $envKey = $k.Value; break }
+        }
     }
     if ($envCfg) {
         $from = $envCfg.Index + $envCfg.Length
         $withC = [System.Text.StringBuilder]::new()
         $last = 0
-        foreach ($g in [regex]::Matches($named, '(?<![\w./\\-])git(?i:\.exe)?(?=[\s;&|)}]|$)', $opts)) {
-            if ($g.Index -lt $from -or $envMap[$g.Index] -ne [char]'N') { continue }
-            [void]$withC.Append($named, $last, $g.Index - $last).Append("git -c $($envCfg.Groups['key'].Value)=")
+        foreach ($g in [regex]::Matches($named, '(?<![\w.-])git(?i:\.exe)?(?=[\s;&|)}''"]|$)', $opts)) {
+            if ($g.Index -lt $from) { continue }
+            [void]$withC.Append($named, $last, $g.Index + $g.Length - $last).Append(" -c $envKey=")
             $last = $g.Index + $g.Length
         }
         [void]$withC.Append($named, $last, $named.Length - $last)
@@ -1736,6 +1758,10 @@ function Get-AddedCommandReadings([string]$Cmd, [string]$Convention) {
         $map = Get-QuoteStateMap $outer $Convention
     }
     if ($outer -cne $named -and $outer -cne $Cmd) { $outer }
+    # The joined reading of that outer text too, so a closed one-line `$( )` elsewhere on the line no
+    # longer stops it (review round 4759b9781c). A `${ }`, a backtick span or a heredoc still does.
+    $joinedOuter = $(if ($outer -cne $named) { Get-JoinedWordsReading $outer $Convention })
+    if ($joinedOuter -and $joinedOuter -cne $Cmd -and $joinedOuter -cne $joined) { $joinedOuter }
 }
 
 # The candidate list of one reading: the resolver's own-window answer, read from that invocation's scan
@@ -3522,8 +3548,8 @@ retry is blocked too, STOP and tell the user. Do not route around this.
 }
 
 # EVERY GIT CALL THIS HOOK MAKES IS A READ, AND INVOKE-GITREAD CACHES ITS ANSWER (BACKLOG #5655 step 3
-# review). Get-AddedCommandReadings hands rules 3c, 3d, 3 and 3b up to thirteen strings (eleven before
-# its joined and environment readings, BACKLOG #5588, #5655), and each pass
+# review). Get-AddedCommandReadings hands rules 3c, 3d, 3 and 3b up to fourteen strings (eleven before
+# its three joined and environment readings, BACKLOG #5588, #5655), and each pass
 # asked git again what an earlier pass had asked: a hoisted string carries the command's earlier lines,
 # so their invocations were resolved once per hoist. Its COST note has the measured times. The cache is
 # keyed by the argument list, with the one fold below, and it keeps the output lines and the exit code,
@@ -4661,11 +4687,14 @@ if ($tool -in @("Bash", "PowerShell")) {
     $disarms = foreach ($seg in (Get-ScannableSegments $cmd (Get-HostConvention $tool))) {
         if ($seg.Scan -cnotmatch $gitInvocation) { continue }
         $first = $true
+        # Where every match of the loop below starts, for the word-start loop after it.
+        $taken = [System.Collections.Generic.List[int]]::new()
         # `--config-env` (BACKLOG #5588) is git's top-level `-c` with the value read from an environment
         # variable, in both spellings git accepts: `--config-env=<key>=<var>` and `--config-env <key>=<var>`.
         # It is an override like `-c`, so nothing after it is a read; the $viaConfig test below keeps it so.
         foreach ($m in [regex]::Matches($seg.Scan, "(?<via>--config-env(?:=|\s+)|\bconfig\b[^|;&]*?\s|-c\s+)(?<key>$dangerKeys)(?<rest>[^|;&]*)",
                                          [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+            $taken.Add($m.Index)
             # A LATER match counts only where a git word owns it, with no true separator between them
             # (review round b62475f26d): `git config core.hooksPath ; grep -c alias.x f` is a read and a
             # grep. The first match is kept as it always was.
@@ -4680,30 +4709,40 @@ if ($tool -in @("Bash", "PowerShell")) {
         # core` drops core.hooksPath with the rest of `core`, and `--rename-section <x> core` makes every
         # `<x>.*` key a `core.*` one, so `git config x.hooksPath /nope` then a rename disarms the hooks
         # with no danger key ever written; both were ALLOWED on origin/main 2c5ee633840. git spells them
-        # `--remove-section`/`--rename-section` and, since 2.46, `remove-section`/`rename-section`. The
-        # section is read as $badKey, and each match is judged only where a git word owns it, as a later
-        # match above is, and AFTER every match above, so none of those loses its place as the first.
-        foreach ($m in [regex]::Matches($seg.Scan, '(?<via>\bconfig\b[^|;&]*?\s(?:--)?(?:remove-section|rename-section(?:\s+[^\s|;&]+)?)\s+)(?<key>(?:core|alias|include)(?=[\s|;&]|$)|includeif\.[^\s|;&]*)(?<rest>[^|;&]*)',
-                                         [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
-            $gw = Get-AnyGitWordBefore $seg.Scan $m.Index
-            if ($gw -lt 0 -or (Test-TrueSeparatorIn $seg.Scan.Substring($gw, $m.Index - $gw))) { continue }
-            [pscustomobject]@{ Seg = $seg; Dis = $m }
+        # `--remove-section`/`--rename-section`, takes a unique prefix (`--rem`, `--ren`) and options in
+        # any order, and since 2.46 also `remove-section`/`rename-section`. Removing `core`, `include`
+        # or an `includeIf` section is judged, and a rename to or from those or `alias`. The section is
+        # read as $badKey. Each match is judged only where a git word owns it, as a later match above
+        # is, and AFTER every match above, so none of those loses its place as the first. The `config`
+        # word is read both as `\bconfig\b` and as a word of its own; the next loop says why. Not read,
+        # at least: a section name the scan blanks or splits, and an option value between the mode and
+        # the name.
+        $secEnd = '(?=[\s|;&)}<>]|$)'
+        $secOpt = '(?:\s+-[^\s|;&)}<>]*)*'
+        $secWord = '[^\s|;&)}<>-][^\s|;&)}<>]*'
+        $secIncl = "include$secEnd|includeif\.[^\s|;&)}<>]*"
+        $secPatterns = foreach ($anchor in @('\bconfig\b[^|;&]*?\s', '(?<!\S)config\s(?:[^|;&]*?\s)?')) {
+            "(?<via>$anchor(?:--rem[\w-]*|remove-section)$secOpt\s+)(?<key>core$secEnd|$secIncl)(?<rest>[^|;&]*)"
+            "(?<via>$anchor(?:--ren[\w-]*|rename-section)$secOpt(?:\s+$secWord$secOpt)??\s+)(?<key>(?:core|alias)$secEnd|$secIncl)(?<rest>[^|;&]*)"
+        }
+        $secSeen = [System.Collections.Generic.HashSet[int]]::new()
+        foreach ($pat in $secPatterns) {
+            foreach ($m in [regex]::Matches($seg.Scan, $pat, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
+                if (-not $secSeen.Add($m.Index)) { continue }
+                $gw = Get-AnyGitWordBefore $seg.Scan $m.Index
+                if ($gw -lt 0 -or (Test-TrueSeparatorIn $seg.Scan.Substring($gw, $m.Index - $gw))) { continue }
+                [pscustomobject]@{ Seg = $seg; Dis = $m }
+            }
         }
         # A `config` WORD OF ITS OWN (#8240 item 50, under BACKLOG #5588). `\bconfig\b` above also
         # matches inside a word such as `-c foo.config=1`, and the match then starts there, so the
         # invocation's own window ends before a `-C` that follows it: `git -c foo.config=1 -C '<p>'
         # config core.hooksPath /nope` from outside was ALLOWED on origin/main 2c5ee633840. The same
         # disarm is matched again from a `config` that starts a word, and judged after the matches above
-        # wherever it starts somewhere else, under the same owning-word test.
-        # $taken holds where the first loop's own matches start, from its own pattern.
-        $taken = $null
+        # wherever no match of the first loop starts there, under the same owning-word test.
         foreach ($m in [regex]::Matches($seg.Scan, "(?<via>(?<!\S)config\s(?:[^|;&]*?\s)?)(?<key>$dangerKeys)(?<rest>[^|;&]*)",
                                          [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
-            if ($null -eq $taken) {
-                $taken = @(foreach ($d in [regex]::Matches($seg.Scan, "(?<via>--config-env(?:=|\s+)|\bconfig\b[^|;&]*?\s|-c\s+)(?<key>$dangerKeys)(?<rest>[^|;&]*)",
-                                                           [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) { $d.Index })
-            }
-            if ($taken -contains $m.Index) { continue }
+            if ($taken.Contains($m.Index)) { continue }
             $gw = Get-AnyGitWordBefore $seg.Scan $m.Index
             if ($gw -lt 0 -or (Test-TrueSeparatorIn $seg.Scan.Substring($gw, $m.Index - $gw))) { continue }
             [pscustomobject]@{ Seg = $seg; Dis = $m }

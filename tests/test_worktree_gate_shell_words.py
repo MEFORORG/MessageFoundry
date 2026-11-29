@@ -156,7 +156,6 @@ DENIED: list[tuple[str, str, str, str]] = [
     ("git config --rename-section x core", "primary", "Bash", "changing 'core'"),
     ("git config remove-section core", "primary", "Bash", "changing 'core'"),
     ("git config rename-section core x", "primary", "Bash", "changing 'core'"),
-    ("git config --remove-section alias", "primary", "Bash", "changing 'alias'"),
     ("git config --remove-section include", "primary", "Bash", "changing 'include'"),
     ("git config --local --remove-section core", "primary", "Bash", "changing 'core'"),
     ("git config --remove-section 'core'", "primary", "Bash", "changing 'core'"),
@@ -170,6 +169,64 @@ DENIED: list[tuple[str, str, str, str]] = [
     ("git config core.hooks''Path /nope", "primary", "PowerShell", "SHARED git"),
     ("git config core.hooks`Path /nope", "primary", "PowerShell", "SHARED git"),
     ('git config core.hooks""Path /nope', "primary", "PowerShell", "SHARED git"),
+    # Review round 4759b9781c: spellings the first build of these readings still allowed.
+    (
+        "git -c foo.config=1 -C '{p}' config --remove-section core",
+        "outside",
+        "Bash",
+        "changing 'core'",
+    ),
+    ("(git config --remove-section core)", "primary", "Bash", "changing 'core'"),
+    ("(git config --remove-section core)", "primary", "PowerShell", "changing 'core'"),
+    ("git config --remove-section core>/dev/null", "primary", "Bash", "changing 'core'"),
+    ("git config --remove-section --local core", "primary", "Bash", "changing 'core'"),
+    ("git config --rem core", "primary", "Bash", "changing 'core'"),
+    ("git config --rename-section --local x core", "primary", "Bash", "changing 'core'"),
+    ("git config --rename-section x alias", "primary", "Bash", "changing 'alias'"),
+    (
+        'env "GIT_CONFIG_COUNT=1" "GIT_CONFIG_KEY_0={h}" "GIT_CONFIG_VALUE_0=/nope" git commit -m x',
+        "primary",
+        "Bash",
+        "SHARED git",
+    ),
+    (
+        "GIT_CONFIG_PARAMETERS=\"'user.name=a' '{h}=/nope'\" git commit -m x",
+        "primary",
+        "Bash",
+        "SHARED git",
+    ),
+    (
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooks''Path GIT_CONFIG_VALUE_0=/nope git commit -m x",
+        "primary",
+        "Bash",
+        "SHARED git",
+    ),
+    (
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0={h} GIT_CONFIG_VALUE_0=/nope bash -c 'git commit -m x'",
+        "primary",
+        "Bash",
+        "SHARED git",
+    ),
+    (
+        "${{env:GIT_CONFIG_KEY_0}}='{h}'; $env:GIT_CONFIG_COUNT=1; "
+        "$env:GIT_CONFIG_VALUE_0='/nope'; git commit -m x",
+        "primary",
+        "PowerShell",
+        "SHARED git",
+    ),
+    ("echo $(date); git -C ''{p} reset --hard", "outside", "Bash", "SHARED PRIMARY"),
+    (
+        'git worktree remove "{tmp}/x;y/../Primary-wt" ${{X}}',
+        "primary",
+        "Bash",
+        "worktree remove",
+    ),
+    (
+        'git worktree remove "{tmp}/x;y/../Primary-wt" <<EOF',
+        "primary",
+        "Bash",
+        "worktree remove",
+    ),
     # #8240 item 50: a `config` word inside a `-c` value hid the `-C` after it.
     ("git -c foo.config=1 -C '{p}' config {k}", "outside", "Bash", "SHARED git"),
 ]
@@ -208,6 +265,13 @@ ALLOWED: list[tuple[str, str, str]] = [
         "Bash",
     ),
     ("git -c foo.config=1 log", "primary", "Bash"),
+    # Removing the aliases cannot redirect a command, so it is not refused.
+    ("git config --remove-section alias", "primary", "Bash"),
+    # A mention of the variable that is no assignment sets nothing (review round 4759b9781c).
+    ("grep -rn GIT_CONFIG_KEY_0={h} tests && git diff --stat", "primary", "Bash"),
+    ("echo GIT_CONFIG_KEY_0={h}; git status", "primary", "Bash"),
+    ("MY_GIT_CONFIG_KEY_0={h} git status", "primary", "Bash"),
+    ('git commit -m "then export GIT_CONFIG_KEY_0={h}"', "primary", "Bash"),
     # A quoted mention of the variable sets nothing, so it is not read as git's `-c`.
     ("echo 'GIT_CONFIG_KEY_0={h}'; git status", "primary", "Bash"),
     ("git status ; echo 'git worktree remove x'", "primary", "Bash"),
@@ -227,7 +291,9 @@ ALLOWED: list[tuple[str, str, str]] = [
     ),
     ("git -C {o} config --remove-section core", "outside", "Bash"),
     # PowerShell ends a word that starts with a quote at its closing quote, so these pass `<path>-`
-    # and `wt`, or an empty argument and `<p>`, and name neither worktree nor primary.
+    # and `wt`, or an empty argument and `<p>`. The second holds only while
+    # $PSNativeCommandArgumentPassing is not Legacy; under Legacy the empty argument is dropped and the
+    # command runs against the primary, so that row pins the gate's ALLOW, not a safe command.
     ('git worktree remove "{tmp}/Primary-"wt', "primary", "PowerShell"),
     ("git -C ''{p} reset --hard", "outside", "PowerShell"),
     # A blank inside the joined word: `<p> copy` is another repository, and the joined reading
