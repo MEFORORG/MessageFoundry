@@ -341,8 +341,13 @@ def _expiry_told(item: ast.withitem, with_node: ast.AST, parents: dict[ast.AST, 
     ``try`` with a handler naming ``TimeoutError``; and every handler of that ``try`` that could
     catch a ``TimeoutError`` opens with ``if not <name>.expired(): raise``. The release's own
     ``finally`` inside the ``with`` then runs while a cancel is still in flight, the conversion
-    comes only after it, and an outside cancel, or a TimeoutError the deadline did not cause,
-    leaves as it came. Nothing else is accepted by this rule."""
+    comes only after it, and before the deadline fires an outside cancel, or a TimeoutError the
+    deadline did not cause, leaves as it came. **Also accepted, at least:** an arm that can catch a
+    cancel (``CancelledError``, ``BaseException``, or a tuple or variable that may hold one) and
+    opens with the same check. ``_may_catch_a_timeout`` reads it as a possible catcher that need
+    only check expiry, so such an arm that goes on to end the cancel, for example by ``return``, can
+    swallow an outside cancel that lands after the deadline has fired, during the release. The
+    shipped call sites have no such arm."""
     expr = item.context_expr
     if not (isinstance(expr, ast.Call) and callee_name(expr) in {"timeout", "timeout_at"}):
         return False

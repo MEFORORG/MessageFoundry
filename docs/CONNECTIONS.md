@@ -2752,9 +2752,10 @@ A `DatabaseRef(...)` reference sync reads a partner database too, so it gets the
   bounds the statement, so an uncancelled one holds the sequential sync pass, and every other
   set's sync behind it, until it returns. A cursor the driver refuses with `HYC00` or `HY092`
   fails as `ReferenceStatementTimeoutRefused` only where the pool set a non-zero
-  `statement_timeout` and the connection holds a non-zero query timeout; otherwise it is
-  classified as any other driver refusal of a cursor. A DATABASE connection reads it by the same
-  rule.
+  `statement_timeout` and the connection holds a non-zero query timeout. On such a pool with no
+  timeout on the handle, it fails as a permanent configuration fault that does not name
+  `statement_timeout`, since none reached the cursor; at `statement_timeout = 0` it is classified
+  as any other driver refusal of a cursor. A DATABASE connection reads it by the same rule.
 - **The result must fit the declared columns.** At least these refusals apply. A `key_column` or
   `value_column` the result lacks, or holds twice, as a join can, fails the sync as
   `ReferenceColumnMismatch`, and so does a result with no `value_column` set that holds any column
@@ -4951,8 +4952,10 @@ Facts that are easy to get wrong, stated plainly first:
   connection but refuses the ODBC query timeout on a cursor refuses every cursor; a send and the
   connection test read `HYC00` or `HY092` there as the same configuration fault, while a poll,
   mark or lookup reports it as an ordinary failure whose error names `statement_timeout`. It is
-  read so only where the connection's driver handle holds a non-zero query timeout; with none, no
-  query timeout reached the cursor, and the refusal is classified as any other. Such a
+  read so only where the connection's driver handle holds a non-zero query timeout. With none on
+  the handle, on a pool that set a non-zero value, no query timeout reached the cursor, and the
+  refusal is a distinct permanent configuration fault that stops the lane and does not name
+  `statement_timeout`; at `0` it is classified as any other. Such a
   connection needs `0`. Both
   refusals are readings of pyodbc's documentation and source, not measurements. A `DatabaseRef` reference sync
   takes `statement_timeout` too, 30 s unset, by the SQL Server preset's rule (*A `DatabaseRef`
