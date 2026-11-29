@@ -2143,6 +2143,21 @@ async def _share_account_row_pg(conn: Any, user_id: str) -> None:
     await conn.execute("SELECT 1 FROM users WHERE id=$1 FOR SHARE", user_id)
 
 
+#: The strip write-back's first statement (BACKLOG #5651): it locks a batch's message rows in
+#: ``(received_at, id)`` order, the order the scan read them in. ``FOR NO KEY UPDATE`` is the lock
+#: the UPDATE itself takes, so an insert that only references the row is not held up.
+_PG_STRIP_LOCK_SQL = (
+    "SELECT 1 FROM messages WHERE id = ANY($1::text[]) ORDER BY received_at, id FOR NO KEY UPDATE"
+)
+
+
+def _strip_comparands(updates: Sequence[StripUpdate]) -> list[bytes]:
+    """The SHA-256 of each update's stored cell, as UTF-8, in order: the strip write-back's
+    compare-and-swap comparand (BACKLOG #5651). The server hashes ``convert_to(raw, 'UTF8')``,
+    the same bytes, so a cell another writer changed after the batch read it fails the match."""
+    return [hashlib.sha256(u.stored.encode("utf-8")).digest() for u in updates]
+
+
 class PostgresStore(ServerCipherWalk):
     """PostgreSQL-backed durable queue (the :class:`Store` protocol). Open with :meth:`open`."""
 
@@ -13051,6 +13066,12 @@ class PostgresStore(ServerCipherWalk):
                     )
         return purged
 
+    #: The most characters, not encoded bytes, of new cells one strip write-back UPDATE carries
+    #: (BACKLOG #5651). Even at 4 UTF-8 bytes a character that is far under PostgreSQL's 1 GiB limit
+    #: on an array datum and on a Bind message, and it keeps one statement small against the pool's
+    #: command timeout.
+    _STRIP_WRITE_CHARS = 16 * 2**20
+
     async def strip_embedded_documents(
         self,
         *,
@@ -13067,6 +13088,21 @@ class PostgresStore(ServerCipherWalk):
         cutoff AND not in-flight). Returns a :class:`StripResult` (counts + bytes; no PHI)."""
         stamp = time.time() if now is None else now
         inflight = [OutboxStatus.PENDING.value, OutboxStatus.INFLIGHT.value]
+        # BACKLOG #5651 step 11: a keep-forever connection's rows are never stripped, so the scan
+        # leaves them out rather than reading their bodies to skip each one. With a keep-forever
+        # global window only the connections given a finite cutoff can be stripped, so the read
+        # names those; otherwise it leaves out the ones set to keep forever. channel_id is NOT
+        # NULL, so <> ALL of an empty list keeps every row. The = ANY test is on channel_id || '',
+        # which no index matches: on the bare column the planner can take ix_messages_channel and
+        # sort, so each batch re-reads every remaining row of the named connections (measured on
+        # PostgreSQL 16; tests/test_embedded_document_pruning.py pins the plan on the live leg).
+        cutoffs = connection_cutoffs or {}
+        if older_than == float("-inf"):
+            channel_sql = "(m.channel_id || '') = ANY($6::text[])"
+            channels = sorted(c for c, cutoff in cutoffs.items() if cutoff != float("-inf"))
+        else:
+            channel_sql = "m.channel_id <> ALL($6::text[])"
+            channels = sorted(c for c, cutoff in cutoffs.items() if cutoff == float("-inf"))
 
         async def fetch(scan_cutoff: float, after: StripCursor, limit: int) -> list[Any]:
             # BACKLOG #5651: one keyset batch on (received_at, id), so the scan stays on
@@ -13079,6 +13115,7 @@ class PostgresStore(ServerCipherWalk):
                 " WHERE m.received_at < $1"
                 " AND m.received_at >= $3 AND (m.received_at > $3 OR m.id > $4)"
                 " AND m.raw <> '' AND m.documents_pruned IS NULL"
+                f" AND {channel_sql}"
                 " AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.message_id = m.id"
                 " AND q.status = ANY($2::text[])) ORDER BY m.received_at, m.id LIMIT $5",
                 scan_cutoff,
@@ -13086,28 +13123,56 @@ class PostgresStore(ServerCipherWalk):
                 at,
                 last_id,
                 limit,
+                channels,
             )
+
+        def chunks(updates: Sequence[StripUpdate]) -> Iterator[Sequence[StripUpdate]]:
+            # Consecutive runs of at most _STRIP_WRITE_CHARS of new cells, at least one row each.
+            start = size = 0
+            for i, u in enumerate(updates):
+                cost = len(u.new_cell)
+                if i > start and size + cost > self._STRIP_WRITE_CHARS:
+                    yield updates[start:i]
+                    start, size = i, 0
+                size += cost
+            if start < len(updates):
+                yield updates[start:]
 
         async def write(updates: Sequence[StripUpdate]) -> list[StripUpdate]:
             # The compare-and-swap guard, and its limit, are document_strip's: its module docstring
-            # states both. A failure rolls back the whole batch.
-            landed: list[StripUpdate] = []
+            # states both. Here (BACKLOG #5651 step 12) the batch's rows are first locked in keyset
+            # order, the order the per-row UPDATEs took them in, and then written by a few guarded
+            # UPDATEs rather than one per row. Each UPDATE starts after the locks are held, so its
+            # in-flight check sees every replay that committed before its row was locked, as a
+            # per-row UPDATE did. The guard compares the SHA-256 of the stored cell, so a statement
+            # carries each row's new cell and not its stored one as well; the size cap counts new
+            # cells, and a row over it goes alone. A failure rolls back the whole batch.
+            if not updates:
+                return []
+            digests = await asyncio.to_thread(_strip_comparands, updates)
+            ids: set[str] = set()
             async with self._timed_acquire() as conn, conn.transaction():
-                for u in updates:
-                    tag = await conn.execute(
-                        "UPDATE messages SET raw=$1, documents_pruned=$2"
-                        " WHERE id=$3 AND documents_pruned IS NULL AND raw=$4"
-                        " AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.message_id = messages.id"
-                        " AND q.status = ANY($5::text[]))",
-                        u.new_cell,
+                await conn.execute(_PG_STRIP_LOCK_SQL, [u.message_id for u in updates])
+                at = 0
+                for chunk in chunks(updates):
+                    changed = await conn.fetch(
+                        "UPDATE messages m SET raw = u.new_cell, documents_pruned = $1"
+                        " FROM ROWS FROM (pg_catalog.unnest($2::text[]),"
+                        " pg_catalog.unnest($3::text[]), pg_catalog.unnest($4::bytea[]))"
+                        " AS u(id, new_cell, digest)"
+                        " WHERE m.id = u.id AND m.documents_pruned IS NULL"
+                        " AND pg_catalog.sha256(pg_catalog.convert_to(m.raw, 'UTF8')) = u.digest"
+                        " AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.message_id = m.id"
+                        " AND q.status = ANY($5::text[])) RETURNING m.id",
                         stamp,
-                        u.message_id,
-                        u.stored,
+                        [u.message_id for u in chunk],
+                        [u.new_cell for u in chunk],
+                        digests[at : at + len(chunk)],
                         inflight,
                     )
-                    if _rowcount(tag) == 1:
-                        landed.append(u)
-            return landed
+                    at += len(chunk)
+                    ids.update(r["id"] for r in changed)
+            return [u for u in updates if u.message_id in ids]
 
         return await run_strip_pass(
             self._cipher,
