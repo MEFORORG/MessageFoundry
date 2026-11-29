@@ -1390,20 +1390,29 @@ class _TransportLane(_BackgroundDispatcher[_LaneItem]):
         self.transport = transport
         #: Alerts this transport's full queue refused, over the sink's life.
         self.dropped = 0
+        #: How a task start() replaced had ended (a CancelledError for a cancel), held for the
+        #: next close to raise, as a close raised the end of the one drain it found ended.
+        self.prior_end: BaseException | None = None
 
     def start(self) -> None:
         """Start the drain, or start it again when it has ended, cancelled or raising, so a later
         alert for this transport is not left on a queue nothing drains. An ended task's exception
-        is read here and logged by type only, so asyncio never logs it unretrieved with its text."""
+        is read here and logged by type only, so asyncio never logs it unretrieved with its text,
+        and is held in :attr:`prior_end` for the next close to raise."""
         task = self._task
         if task is not None and task.done():
             self._task = None
-            if not task.cancelled() and (exc := task.exception()) is not None:
+            if task.cancelled():
+                end: BaseException | None = asyncio.CancelledError()
+            else:
+                end = task.exception()
+            if end is not None:
                 log.warning(
                     "alert transport %s queue task had ended with %s; starting it again",
                     self.transport.name,
-                    type(exc).__name__,
+                    type(end).__name__,
                 )
+                self.prior_end = self.prior_end or end
         super().start()
 
     def _drop_sentinels(self) -> None:
@@ -2881,13 +2890,16 @@ class NotifierAlertSink:
         sink after engine.stop(), so such a task can only meet a stopped runner. Runs even when
         the sink was never started; what was queued then stays queued for a later start.
 
-        Each running task's sentinel goes on its queue before the first await, so an alert emitted
-        once the close has begun stays queued for a later start rather than being sent by this
-        close, as with one drain. The close waits for every task to end, so one transport's task
-        that ended, cancelled or raising, does not cut a healthy one: once all have ended, the
-        close logs each such end by type and raises the first exception one ended with, or else
-        a ``CancelledError`` for one cancelled from elsewhere. A task already ended is not given
-        a sentinel, so a full queue nothing drains cannot hang the close.
+        Each running task's sentinel goes on its queue before the first await where the queue has
+        room, so an alert emitted once the close has begun stays queued for a later start rather
+        than being sent by this close, as with one drain. On a full queue the sentinel waits for
+        room, and an alert emitted meanwhile can take the freed slot ahead of it, as with one
+        drain. The close waits for every task to end, so one transport's task that ended,
+        cancelled or raising, does not cut a healthy one: once all have ended, the close logs each
+        such end by type and raises the first exception one ended with, or else a
+        ``CancelledError`` for one cancelled from elsewhere, counting an end a start() replaced.
+        A task already ended is not given a sentinel, so a full queue nothing drains cannot hang
+        the close.
 
         A close cancelled, while a sentinel waits on a full queue or while a task drains, cancels
         every transport's task and waits for each (BACKLOG #5907), so the startup unwind's cut
@@ -2895,32 +2907,57 @@ class NotifierAlertSink:
         grace is still left running (:meth:`_cut_sends`)."""
         self._closing = True
         lanes = [(lane, lane._task) for lane in self._lanes if lane._task is not None]
+        ends_read = False
         try:
-            ends: list[Awaitable[None]] = []
+            # A sentinel that finds its queue full waits for room on a put task of its own. One
+            # whose transport's task ends first is never placed and is cancelled below, so a task
+            # that ends with its queue full cannot hold the close.
+            puts: list[asyncio.Future[None]] = []
             for lane, task in lanes:
                 if task.done():
                     continue
                 try:
                     lane._queue.put_nowait(None)  # sentinel: drain what's queued, then stop
                 except asyncio.QueueFull:
-                    ends.append(self._end_lane(lane, task, placed=False))
-                else:
-                    ends.append(self._end_lane(lane, task, placed=True))
-            if ends:
-                await asyncio.gather(*ends)
+                    puts.append(asyncio.ensure_future(lane._queue.put(None)))
+            try:
+                # The close waits on the transports' tasks themselves, so its cancel reaches each
+                # in this same pass, as a cancel of one drain's close reached that drain through
+                # its await, and no task starts another queued send before the cut. With
+                # return_exceptions, one task's end, cancelled or raising, cuts no other.
+                await asyncio.gather(*(task for _, task in lanes), return_exceptions=True)
+            finally:
+                for put in puts:
+                    if not put.done():
+                        put.cancel()
+            ends_read = True
             self._raise_lane_ends(lanes)
         finally:
             try:
                 cut = [task for _, task in lanes if not task.done()]
                 for task in cut:
-                    task.cancel()
+                    if task.cancelling() == 0:  # else the close's cancelled wait passed it on
+                        task.cancel()
                 if cut:
                     await asyncio.gather(*cut, return_exceptions=True)
             finally:
                 for lane, task in lanes:
+                    # A cut close never reaches _raise_lane_ends: read the end here, by type only,
+                    # so asyncio never logs it unretrieved with its text.
+                    if (
+                        not ends_read
+                        and task.done()
+                        and not task.cancelled()
+                        and (exc := task.exception()) is not None
+                    ):
+                        log.warning(
+                            "alert transport %s queue task ended with %s",
+                            lane.transport.name,
+                            type(exc).__name__,
+                        )
                     if lane._task is task:
                         lane._task = None
-                        if task.done():
+                        if task.done() and not lane._queue.empty():
                             # A task that ended before taking its sentinel leaves it queued, and
                             # a later start() would end on it at once, leaving every alert
                             # queued after it undrained.
@@ -2945,32 +2982,19 @@ class NotifierAlertSink:
                     self._closing = False
 
     @staticmethod
-    async def _end_lane(lane: _TransportLane, task: asyncio.Task[None], *, placed: bool) -> None:
-        """Wait for one transport's task to end on its sentinel. A sentinel that found the queue
-        full waits for room, or for the task to end without it, whichever comes first, so a task
-        that ends with its queue full cannot hold the close. Never raises but for a cancel, which
-        reaches the transport's task at once, as a cancel of one drain's close reached that drain,
-        so the task cannot start another queued send before the close's cut."""
-        try:
-            if not placed:
-                put = asyncio.ensure_future(lane._queue.put(None))
-                try:
-                    await asyncio.wait({put, task}, return_when=asyncio.FIRST_COMPLETED)
-                finally:
-                    if not put.done():
-                        put.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        except asyncio.CancelledError:
-            task.cancel()
-            raise
-
-    @staticmethod
     def _raise_lane_ends(lanes: list[tuple[_TransportLane, asyncio.Task[None]]]) -> None:
         """Once every transport's task has ended, log each that ended cancelled or raising, by
-        type only (CLAUDE.md section 9), and raise the first exception, or else a cancel."""
+        type only (CLAUDE.md section 9), and raise the first exception, or else a cancel. An end
+        a start() found and replaced (:attr:`_TransportLane.prior_end`) is raised the same way,
+        as a close raised the end of the one drain it found ended."""
         first: BaseException | None = None
         cancelled = False
         for lane, task in lanes:
+            prior, lane.prior_end = lane.prior_end, None
+            if isinstance(prior, asyncio.CancelledError):
+                cancelled = True
+            elif prior is not None:
+                first = first or prior
             if task.cancelled():
                 cancelled = True
                 log.warning("alert transport %s queue task ended cancelled", lane.transport.name)

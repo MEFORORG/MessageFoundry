@@ -13,6 +13,7 @@ cancelled close, the head must too. Only the head-of-line tests are red there.""
 from __future__ import annotations
 
 import asyncio
+import gc
 import logging
 from typing import Any
 
@@ -344,7 +345,7 @@ async def test_a_lane_cancelled_elsewhere_does_not_hang_or_cut_its_sibling(
     assert "alert transport webhook queue task ended cancelled" in caplog.text
 
 
-@pytest.mark.parametrize("passes", [1, 2])
+@pytest.mark.parametrize("passes", [0, 1, 2])
 async def test_a_cancelled_close_does_not_start_the_next_queued_send(passes: int) -> None:
     """A cancel of the close reaches the transport's task at once, as it reached main's drain
     through the close's own await, so the task does not start the send of the next queued alert
@@ -412,6 +413,59 @@ async def test_a_start_restarts_a_lane_that_ended() -> None:
     await asyncio.gather(lane, return_exceptions=True)
     sink.connection_stopped("OB_T0", detail="probe")
     sink.start()
-    await asyncio.wait_for(sink.aclose(), 5.0)
+    with pytest.raises(asyncio.CancelledError):  # the replaced end, raised as main raised it
+        await asyncio.wait_for(sink.aclose(), 5.0)
     assert _names(a) == ["OB_T0"] and _names(good) == ["OB_T0"]
     assert sink.transport_dropped == {"webhook": 0, "email": 0}
+
+
+async def test_the_unwind_still_raises_the_end_of_a_lane_its_start_replaced(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """api.app._close_notifier starts the sink before closing it. On origin/main that start was a
+    no-op over a dead drain, and the close raised the drain's end out of the unwind. The head's
+    start restarts the dead lane, and the close still raises that end, logged by type only."""
+
+    class _Escapes(_Recording):
+        async def send(self, event: dict[str, Any], **kw: Any) -> None:
+            raise _Escape("SECRET-TEXT")
+
+    odd, good = _Escapes("webhook"), _Recording("email")
+    sink = NotifierAlertSink([odd, good])
+    sink.start()
+    sink.connection_stopped("OB_U0", detail="probe")
+    await _wait_for(lambda: bool(good.events))
+    dead = sink._lanes[0]._task
+    assert dead is not None
+    await asyncio.wait({dead})
+    with pytest.raises(_Escape):
+        await asyncio.wait_for(appmod._unwind_failed_start(None, sink), 30.0)
+    # The sink's own line names the type only; the teardown's line for a raising step logs it
+    # with its traceback, on origin/main too.
+    assert "queue task had ended with _Escape; starting it again" in caplog.text
+
+
+async def test_a_cut_close_reads_the_end_of_a_dead_lane(caplog: pytest.LogCaptureFixture) -> None:
+    """A lane dead with an exception is skipped by the close; when the close is cut, its end is
+    still read and logged by type, so asyncio never logs it unretrieved with its text."""
+
+    class _Escapes(_Recording):
+        async def send(self, event: dict[str, Any], **kw: Any) -> None:
+            raise _Escape("SECRET-TEXT")
+
+    odd, hung = _Escapes("webhook"), _Hung("email")
+    sink = NotifierAlertSink([odd, hung])
+    sink.start()
+    sink.connection_stopped("OB_V0", detail="probe")
+    dead = sink._lanes[0]._task
+    assert dead is not None
+    await asyncio.wait({dead})
+    await asyncio.wait_for(hung.entered.wait(), 5.0)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(sink.aclose(), 0.2)
+    del dead
+    gc.collect()
+    await asyncio.sleep(0)
+    assert "alert transport webhook queue task ended with _Escape" in caplog.text
+    assert "never retrieved" not in caplog.text
+    assert "SECRET-TEXT" not in caplog.text

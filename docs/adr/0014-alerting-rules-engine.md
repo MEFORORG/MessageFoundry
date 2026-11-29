@@ -280,7 +280,7 @@ webhook **ignores** it. `recipients = None` (the default) is byte-identical to b
 > shallow copy of the event, and handles the next event once every send has ended. The pop still
 > happens before any `send`, so this decision and the posture below are unchanged.
 
-> **Note (2026-11-29, BACKLOG #5907 step 1).** `_handle` is gone, and the event no longer carries
+> **Note (2026-11-29, BACKLOG #5907 step 1).** `NotifierAlertSink._handle` is gone, and the event no longer carries
 > `_recipients` at all. `_emit` hands the recipients, beside the event rather than in it, to
 > `_fan_out`, which puts one item per selected transport on that transport's own bounded queue;
 > each transport's task sends its items in order, so one transport no longer waits for another.

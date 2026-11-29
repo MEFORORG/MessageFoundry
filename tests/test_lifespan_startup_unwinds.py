@@ -875,7 +875,7 @@ def _track_drains(
     sink: NotifierAlertSink, into: list[asyncio.Task[None]] | None = None
 ) -> list[asyncio.Task[None]]:
     """Record each delivery task ``sink.start()`` makes, in ``into`` when given. A cut close
-    drops the sink's own reference to the task before the task ends, so ``sink._task is None``
+    drops the sink's own reference to the task before the task ends, so a transport's ``_task is None``
     cannot see a drain such a close left running; these can."""
     drains: list[asyncio.Task[None]] = [] if into is None else into
     real_start = sink.start

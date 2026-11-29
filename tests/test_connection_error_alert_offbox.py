@@ -151,7 +151,7 @@ class _RecordingTransport:
 
 
 async def test_no_transport_or_observer_is_handed_the_reason() -> None:
-    # A transport that keeps _-prefixed keys still never sees the reason: _handle pops it.
+    # A transport that keeps _-prefixed keys still never sees the reason: _emit pops it before the fan-out.
     transport = _RecordingTransport()
     observed: list[dict[str, Any]] = []
     store = _RecordingStore()
