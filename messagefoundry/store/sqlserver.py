@@ -14162,9 +14162,11 @@ class SqlServerStore(ServerCipherWalk):
 
         BACKLOG #5730: the message's queue rows are locked first under ``UPDLOCK``, one keyed read
         at a time in ``seq`` order, then its finalize applock is taken, and only then is the
-        ``stuck`` count read, ``inflight`` included. Why the rows are locked before the count, and
-        why a ``pending`` row is locked too, are :meth:`PostgresStore.replay`'s; unlike it, this
-        locks every row of the message, ``done`` rows included, in recover mode too. Rows, then the
+        ``stuck`` count read, ``inflight`` included. Why a ``pending`` row is locked before the
+        finalize lock is :meth:`PostgresStore.replay`'s. Unlike it, this locks every row of the
+        message, ``inflight`` and ``done`` rows included, in either mode, so a writer that locks two
+        of them in another order, such as an expired-lease sweep, can deadlock it too, and the low
+        priority below makes the replay the victim. Rows, then the
         applock, then the message row is the order the finalizing writers take (at least a
         completion and ``cancel_queued``). :meth:`purge_message_bodies` is not one of them: it takes
         no finalize applock, and its statements write the message row before its ``done`` and

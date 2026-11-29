@@ -162,8 +162,9 @@ async def test_postgres_inflight_seen_before_the_finalize_lock_keeps_recover_mod
 
 
 async def test_postgres_inflight_only_message_resends_nothing() -> None:
-    pg, _conn, calls, _isolation = _postgres_fake(stuck=1, requeued=0)
+    pg, _conn, calls, _isolation = _postgres_fake(stuck=1, requeued=0, inflight_seen=True)
     assert await pg.replay("m1", now=5.0, audit=no_operator_audit) == 0
+    assert calls[1] == "SELECT 1 FROM queue WHERE message_id=$1 AND status=$2 LIMIT 1"
     assert not any(c.startswith("DELETE FROM delivered_keys") for c in calls)
     assert not any(c.startswith("UPDATE messages") for c in calls)
     pg._event.assert_not_awaited()  # type: ignore[attr-defined]

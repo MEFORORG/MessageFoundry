@@ -492,7 +492,8 @@ async def _writer_guard(db: aiosqlite.Connection, lock: asyncio.Lock) -> AsyncIt
     before the block runs. If the transaction is somehow still open after it, the guard raises
     :class:`AbandonedTransactionError`. In no case does the block run inside the stranger's
     transaction, which is the torn write this guard exists to stop. The entry check is
-    :func:`_roll_back_abandoned`, which :func:`_writer_txn` also runs before a ``BEGIN IMMEDIATE``."""
+    :func:`_roll_back_abandoned`, which :func:`_writer_txn` also runs before a
+    ``BEGIN IMMEDIATE``."""
     async with lock:
         await _roll_back_abandoned(db)
         try:

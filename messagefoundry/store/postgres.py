@@ -8996,12 +8996,14 @@ class PostgresStore(ServerCipherWalk):
         read, ``inflight`` included. The replay recovers when that read found an ``inflight`` row
         or the count is not 0, so an ``inflight`` row that completes while the replay waits on the
         finalize lock still leaves it in recover mode, and its ``done`` sibling is not re-sent.
-        No ``inflight`` row is locked: every write that finishes one and could change this
-        message's status takes the finalize lock before it commits, and this transaction holds that
-        lock until its own commit, so no finalizer that read the queue before this commit can write
-        a terminal status over the one written here. Rows, then the finalize lock, then the message
-        row is the order
-        the finalizing writers take (at least a completion and ``cancel_queued``). A ``pending``
+        No ``inflight`` row is locked: every finalizing write that finishes one takes the finalize
+        lock before it commits, and this transaction holds that lock until its own commit, so no
+        finalizer that read the queue before this commit can write a terminal status over the one
+        written here. ``route_handoff`` takes no finalize lock and writes the message's status as
+        it consumes its ``inflight`` ingress row; the module header says why pipeline order keeps it
+        clear of a finalize, and a replay of such a message finds no ``dead`` or ``pending`` row and
+        writes no status. Rows, then the finalize lock, then the message row is the order the
+        finalizing writers take (at least a completion and ``cancel_queued``). A ``pending``
         row is locked before the finalize lock: left unlocked, the UPDATE would lock it while
         holding the finalize lock, and a cancel or completion holding that row and waiting on the
         finalize lock would deadlock it.
@@ -9017,8 +9019,8 @@ class PostgresStore(ServerCipherWalk):
         for its queue INSERT's foreign key, and ``FOR UPDATE`` would wait on it.
 
         Cycles that remain, each ending in 40P01 and one of the two rolled back, at least:
-        recover's UPDATE locks a ``dead`` RESPONSE row before the message row, the reverse of the
-        purge's order, as main's recover UPDATE does; a row that became ``pending`` after the
+        recover's first read locks a ``dead`` RESPONSE row before the message row, the reverse of
+        the purge's order, as main's recover UPDATE did; a row that became ``pending`` after the
         first read, or a ``pending`` row inserted after it, is met by the UPDATE while the
         finalize lock is held, so a writer holding that row and waiting on the finalize lock closes
         a cycle; and re-send's UPDATE locks ``done`` rows while holding the finalize lock, so a
