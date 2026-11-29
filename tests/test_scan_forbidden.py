@@ -431,7 +431,8 @@ def test_the_run_reports_how_many_files_it_examined(
     err = capsys.readouterr().err
     assert (
         "scan_forbidden: examined 1 file(s) across 1 named path(s); 0 more were binary, not regular"
-        " files, unreadable or under a forbidden path, so their content was not scanned as text."
+        " files, unreadable or under a forbidden path, so none counts as scanned; a binary file's text"
+        " was still searched."
     ) in err.splitlines(), err
 
 
@@ -2676,7 +2677,8 @@ def test_an_unlistable_directory_fails_the_walk_as_an_instrument(
     # The summary counts the directory it could not list, rather than saying none was unreadable.
     assert (
         "scan_forbidden: examined 1 file(s) across 1 named path(s); 1 more were binary, not regular"
-        " files, unreadable or under a forbidden path, so their content was not scanned as text."
+        " files, unreadable or under a forbidden path, so none counts as scanned; a binary file's text"
+        " was still searched."
     ) in err.splitlines(), err
 
 
@@ -2690,7 +2692,8 @@ def test_a_missing_path_root_is_not_counted_as_a_file_set_aside(
     assert "nope/:0: does not exist, so its files were not scanned (fail closed)" in err, err
     assert (
         "scan_forbidden: examined 0 file(s) across 1 named path(s); 0 more were binary, not regular"
-        " files, unreadable or under a forbidden path, so their content was not scanned as text."
+        " files, unreadable or under a forbidden path, so none counts as scanned; a binary file's text"
+        " was still searched."
     ) in err.splitlines(), err
 
 
@@ -3791,23 +3794,30 @@ def test_a_walked_directory_replaced_by_a_file_is_passed_over(
     assert sf_main.main(["--path", str(root)]) == 0
 
 
+def _nul_files(word: str) -> dict[str, bytes]:
+    cjk, wide = "中文", "x\n".encode("utf-16-le") * 1100
+    return {
+        "utf8-with-a-nul": f"header\x00\ncontact {word} here\n".encode(),
+        "bomless-utf16-mostly-cjk": (cjk * 40 + f" {word} " + cjk * 40).encode("utf-16-le"),
+        "bomless-utf16-be-mostly-cjk": (cjk * 40 + f" {word} " + cjk * 40).encode("utf-16-be"),
+        "utf16-tail-past-the-head": b"x" * 5000 + f"\ncontact {word}\n".encode("utf-16-le"),
+        "binary-around-text": f"\x00\x01\x02 {word} 203.0.113.9".encode(),
+        "utf16-head-then-utf8-tail": wide + f"\ncontact {word}\n".encode(),
+        "utf16-bom-head-then-utf8-tail": codecs.BOM_UTF16_LE
+        + wide
+        + f"\ncontact {word}\n".encode(),
+        "utf16-head-then-shifted-utf16-tail": (
+            wide + b"\x01" + f"contact {word}\n".encode("utf-16-le")
+        ),
+        "bomless-utf32": f"contact {word} here\n".encode("utf-32-le") * 5,
+    }
+
+
 #: Files the head test used to call binary, each holding the synthetic token: UTF-8 text with a NUL
 #: in its head, UTF-16 text without a mark whose characters are mostly above U+00FF (so the shape
-#: test does not take it as wide text), a UTF-8 head before a UTF-16 tail past the head, and a blob
-#: of binary bytes around ASCII text (BACKLOG #5583).
-_NUL_FILES = {
-    "utf8-with-a-nul": b"header\x00\ncontact ACME here\n",
-    "bomless-utf16-mostly-cjk": ("中文" * 40 + " ACME " + "中" * 40).encode("utf-16-le"),
-    "utf16-tail-past-the-head": b"x" * 5000 + "\ncontact ACME\n".encode("utf-16-le"),
-    "binary-around-text": b"\x00\x01\x02 ACME 203.0.113.9",
-    "utf16-head-then-utf8-tail": "x\n".encode("utf-16-le") * 1100 + b"\ncontact ACME\n",
-    "utf16-bom-head-then-utf8-tail": (
-        codecs.BOM_UTF16_LE + "x\n".encode("utf-16-le") * 1100 + b"\ncontact ACME\n"
-    ),
-    "utf16-head-then-shifted-utf16-tail": (
-        "x\n".encode("utf-16-le") * 1100 + b"\x01" + "contact ACME\n".encode("utf-16-le")
-    ),
-}
+#: test does not take it as wide text), a UTF-16 tail past a UTF-8 head and the reverse, a shifted
+#: UTF-16 tail, BOM-less UTF-32, and a blob of binary bytes around ASCII text (BACKLOG #5583).
+_NUL_FILES = _nul_files("ACME")
 
 
 @pytest.mark.parametrize("name", sorted(_NUL_FILES))
@@ -3818,6 +3828,33 @@ def test_a_file_with_a_nul_is_still_scanned_for_tokens(sf, tmp_path: Path, name:
     p.write_bytes(_NUL_FILES[name])
     hits = sf.scan_file(p)
     assert any("customer name (ACME)" in h for h in hits), hits
+
+
+@pytest.mark.parametrize("word", ["XACME", "ACMEX", "plain"])
+@pytest.mark.parametrize("name", sorted(_NUL_FILES))
+def test_a_file_with_a_nul_and_no_token_stays_clean(
+    sf, tmp_path: Path, name: str, word: str
+) -> None:
+    """The negative control for the readings above: a near miss on either side of the token, or no
+    token, in the same shapes reads clean, so no reading moves a word boundary."""
+    p = tmp_path / f"{name}.dat"
+    p.write_bytes(_nul_files(word)[name])
+    assert sf.scan_file(p) == []
+
+
+def test_an_allowlisted_line_in_utf16_text_stays_allowed(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A byte reading keeps whole lines, so a vetted line with a non-ASCII letter is still one line."""
+    line = "vetted contact ACME é sample"
+    monkeypatch.setattr(sf, "ALLOWLIST", [re.compile(re.escape(line))])
+    for name, data in {
+        "allow16.txt": codecs.BOM_UTF16_LE + f"{line}\n".encode("utf-16-le"),
+        "allow8.txt": b"x" * 5000 + f"\x00\n{line}\n".encode(),
+    }.items():
+        p = tmp_path / name
+        p.write_bytes(data)
+        assert sf.scan_file(p) == [], name
 
 
 def test_a_path_run_over_a_binary_file_with_a_token_fails(
@@ -3831,7 +3868,7 @@ def test_a_path_run_over_a_binary_file_with_a_token_fails(
     (root / "blob.bin").write_bytes(_NUL_FILES["binary-around-text"])
     assert sf_main.main(["--path", str(root)]) == 1
     err = capsys.readouterr().err
-    assert "blob.bin:1: customer name (ACME)" in err, err
+    assert "blob.bin:0: customer name (ACME)" in err, err
     assert "examined 0 file(s)" in err and "1 more were binary" in err, err
     # The control: binary bytes with no token still read as zero files scanned, and refuse.
     (root / "blob.bin").write_bytes(b"\x00\x01\x02\xff\xfe\x00 plain bytes")
