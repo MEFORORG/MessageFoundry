@@ -82,7 +82,7 @@ async def test_postgres_blanks_everything_from_one_eligibility_read() -> None:
     assert await store.purge_message_bodies(older_than=100.0, now=200.0) == 2
 
     reads = [s for s, _a in conn.calls if _ELIGIBLE in s]
-    assert len(reads) == 1, reads  # before the fix, every one of five statements re-read it
+    assert len(reads) == 1, reads  # before the fix, every one of four statements re-read it
     (blank,) = reads
     assert blank.startswith("WITH elig AS MATERIALIZED (")
     for target in ("UPDATE messages", "UPDATE queue", "UPDATE response", "UPDATE message_events"):
@@ -173,10 +173,10 @@ async def test_sqlserver_releases_only_from_the_eligible_table_and_counts_from_o
     ]
 
 
-async def test_postgres_the_one_blank_gets_the_five_statements_budget() -> None:
-    """Five statements each had a command_timeout; the one that replaced them gets their sum, and
-    no limit stays no limit."""
-    for configured, expected in ((30, 150), (0, None)):
+async def test_postgres_the_one_blank_gets_the_four_statements_budget() -> None:
+    """Four statements each had a command_timeout (the RESPONSE-token blank and the reply erase were
+    already one CTE); the one that replaced them gets their sum, and no limit stays no limit."""
+    for configured, expected in ((30, 120), (0, None)):
         conn = _PgConn(purged=0, holders=[])
         store, _decrefs = _pg(conn, command_timeout=configured)
         await store.purge_message_bodies(older_than=100.0)

@@ -12929,7 +12929,7 @@ class PostgresStore(ServerCipherWalk):
                     [OutboxStatus.DONE.value, OutboxStatus.CANCELLED.value],
                     Stage.RESPONSE.value,
                     OutboxStatus.DEAD.value,
-                    # The budget the five statements this replaced had between them, each its own
+                    # The budget the four statements this replaced had between them, each its own
                     # command_timeout; 0 (no limit) stays unlimited.
                     timeout=(
                         _PURGE_BLANKS * self._settings.command_timeout
@@ -13490,9 +13490,10 @@ def _rowcount(command_tag: str) -> int:
 
 
 #: How many statements :meth:`PostgresStore.purge_message_bodies` blanked with before BACKLOG #5739
-#: made them one: the body, outbound, RESPONSE-token, reply and event-detail blanks. Its one
-#: statement gets that many command_timeouts.
-_PURGE_BLANKS: Final = 5
+#: made them one: the body blank, the outbound blank, the RESPONSE-token blank and reply erase
+#: (already one CTE), and the event-detail blank. Its one statement gets that many
+#: command_timeouts, the sum of the four budgets.
+_PURGE_BLANKS: Final = 4
 
 
 def _pg_cutoff_case(
