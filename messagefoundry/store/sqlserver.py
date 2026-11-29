@@ -10925,10 +10925,13 @@ class SqlServerStore(ServerCipherWalk):
                     aad_of=partial(row_tag_aad, table, column),
                 )
                 continue
+            # A sealed account's secret is the user pass's alone; store.py's twin says why
+            # (BACKLOG #5611).
+            unsealed = " AND (authz_seal IS NULL OR authz_seal = '')" if table == "users" else ""
             while True:
                 rows = await self._fetchall(
                     f"SELECT TOP (?) id, {column} AS v FROM {table}"
-                    f" WHERE {self._rotation_scan(column)}",
+                    f" WHERE {self._rotation_scan(column)}{unsealed}",
                     (batch, active_like),
                 )
                 if not rows:
@@ -11027,6 +11030,36 @@ class SqlServerStore(ServerCipherWalk):
                         await cur.execute(
                             "UPDATE reference SET value=? WHERE name=? AND version=? AND [key]=?",
                             (enc, rname, rver, rkey),
+                        )
+                    await self._commit(conn)
+                except Exception:
+                    await conn.rollback()
+                    raise
+            await self._charge_bound_batch()
+            total += len(rows)
+        # `shared_body` is keyed by its content address `hash`, not `id` -- its own pass (BACKLOG
+        # #5611). The schema note says nothing on this backend fills it today, but the payload read
+        # opens a row here whenever `queue.body_ref` names one, so a row under a retired key would be
+        # lost when that key is dropped. The hash is over the plaintext, so a re-seal never moves it.
+        while True:
+            rows = await self._fetchall(
+                f"SELECT TOP (?) hash, body FROM shared_body WHERE {self._rotation_scan('body')}",
+                (batch, active_like),
+            )
+            if not rows:
+                break
+            body_updates = [
+                (
+                    self._reencrypt_value(r["body"], cell_aad("shared_body", "body", r["hash"])),
+                    r["hash"],
+                )
+                for r in rows
+            ]
+            async with self._acquire() as conn, self._cursor(conn) as cur:
+                try:
+                    for enc, bhash in body_updates:
+                        await cur.execute(
+                            "UPDATE shared_body SET body=? WHERE hash=?", (enc, bhash)
                         )
                     await self._commit(conn)
                 except Exception:

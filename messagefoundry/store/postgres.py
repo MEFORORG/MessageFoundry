@@ -4321,10 +4321,13 @@ class PostgresStore(ServerCipherWalk):
                     aad_of=functools.partial(row_tag_aad, table, column),
                 )
                 continue
+            # A sealed account's secret is the user pass's alone; store.py's twin says why
+            # (BACKLOG #5611).
+            unsealed = " AND (authz_seal IS NULL OR authz_seal = '')" if table == "users" else ""
             while True:
                 rows = await self._fetchall(
                     f"SELECT id, {column} AS v FROM {table}"
-                    f" WHERE {column} NOT LIKE $1 AND {column} <> '' LIMIT $2",
+                    f" WHERE {column} NOT LIKE $1 AND {column} <> ''{unsealed} LIMIT $2",
                     active_like,
                     batch,
                 )

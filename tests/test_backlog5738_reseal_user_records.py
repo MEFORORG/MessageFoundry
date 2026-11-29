@@ -120,7 +120,7 @@ async def test_a_lost_compare_and_set_is_still_charged(
 
 @pytest.mark.parametrize("cls", [PostgresStore, SqlServerStore])
 async def test_a_server_store_charges_a_lost_compare_and_set(cls: type[Any]) -> None:
-    store = cls.__new__(cls)
+    store = object.__new__(cls)
     store._row_sealer = RowSealer(bytes(32))
     store._cipher = make_cipher(generate_key(), write_v2=True)
     calls: list[str] = []

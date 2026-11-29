@@ -13793,8 +13793,9 @@ class MessageStore:
         active_like = f"{cipher.active_marker_prefix}%"
         # BACKLOG #2592: first, each sealed account's TOTP secret re-encrypted and the account
         # re-sealed under the active key in one write (rotation_reseal), so the loop below finds those
-        # secrets already under the active key. The loop then rotates the rest, which are accounts
-        # whose record has no seal or fails it and is refused anyway.
+        # secrets already under the active key. The loop then rotates only the secrets of accounts
+        # with no seal (BACKLOG #5611): an account whose seal the pass refused is left as it is, its
+        # secret included, and report_user_reseal logs it.
         # Vault BACKLOG #5635: a pre-flight read before any pass writes, so a refusal for a seal
         # under a key this run does not hold leaves the store as this method found it.
         preflight = classify_unrotated(self._row_sealer, await self._unrotated_seals())
@@ -13829,12 +13830,16 @@ class MessageStore:
                         aad_of=functools.partial(row_tag_aad, table, column),
                     )
                     continue
+                # A sealed account's secret is the user pass's alone, above (BACKLOG #5611).
+                unsealed = (
+                    " AND (authz_seal IS NULL OR authz_seal = '')" if table == "users" else ""
+                )
                 while True:
                     # Anything not already under the active key (plaintext or a retired-key blob),
                     # excluding NULL/blank. Rewritten rows match active_like next round, so this ends.
                     cur = await self._db.execute(
                         f"SELECT id, {column} FROM {table}"
-                        f" WHERE {self._rotation_scan(column)} LIMIT ?",
+                        f" WHERE {self._rotation_scan(column)}{unsealed} LIMIT ?",
                         (active_like, batch),
                     )
                     rows = list(await cur.fetchall())
@@ -14000,7 +14005,10 @@ class MessageStore:
         caller holds ``self._lock``). Mirrors :meth:`_reencrypt_shared_body_to_active` but keys on the
         composite PK ``(attachment_id, seq)``. Decrypt (via the keyring) → encrypt (active), one chunk at
         a time so the whole document is never materialized to re-seal it; the content-address ``id`` is
-        over the PLAINTEXT, so a re-seal never changes it (rotation-stable)."""
+        over the PLAINTEXT, so a re-seal never changes it (rotation-stable). At most 16 rows a
+        batch, as on postgres.py and sqlserver.py: a chunk is about 1.33 MiB sealed, so the 500-row
+        batch of the other passes would hold about 650 MiB of ciphertext at once (BACKLOG #5611)."""
+        batch = min(batch, 16)
         rotated = 0
         while True:
             cur = await self._db.execute(
