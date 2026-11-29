@@ -1082,13 +1082,18 @@ class QueueStore(StoreLifecycle, Protocol):
         :class:`WorkerDeathOutcome` comes back."""
         ...
 
-    async def dead_letter_now(self, outbox_id: str, error: str, now: float | None = None) -> None:
+    async def dead_letter_now(self, outbox_id: str, error: str, now: float | None = None) -> bool:
         """Force one outbox row terminal (``DEAD``) immediately — **fail-fast**, no retry consumed
         and no backoff. For deliveries that can never succeed as-is and must not hold the FIFO lane:
         a permanent partner reject (``AR``), an internal/code error under the error-and-continue
         policy, or an undecryptable payload. Replayable via the dead-letter API like any dead row.
         Contrast :meth:`mark_failed`, which reschedules with backoff (and only dead-letters once a
-        finite ``max_attempts`` is exhausted)."""
+        finite ``max_attempts`` is exhausted).
+
+        The row is read under a lock, and one already ``done``, ``dead`` or ``cancelled`` is left as
+        it is, so a late failure never turns a delivered row DEAD and its message ERROR (ADR 0157
+        Amendment D, BACKLOG #5724). Returns whether this call wrote the row: ``False`` for a
+        resolved or vanished row, and for a write the H1 fence rolled back."""
         ...
 
     async def mark_batch_failed(
@@ -1102,22 +1107,27 @@ class QueueStore(StoreLifecycle, Protocol):
         :meth:`mark_failed` (ADR 0082). One disposition, decided from the head member's attempts and
         applied identically to every member, so all N re-pend to the same ``next_attempt_at`` (re-claimed
         as the identical contiguous prefix — strict FIFO preserved) or all dead-letter together. The
-        head is the first member still present, and the returned :class:`FailOutcome` names it, with
+        head is the first member still open (the first present when every member is resolved), and
+        the returned :class:`FailOutcome` names it, with
         the shared ``next_attempt_at`` as ``retry_at`` when rescheduled and the members written DEAD
         as ``dead``. An empty or wholly vanished batch returns an empty outcome, and so does a final
         write the H1 fence rolled back. On the
         retry branch a terminal member (neither ``inflight`` nor ``pending``) is skipped, event and
         all, as in
         :meth:`mark_failed`, and the shared retry time is returned even when every member was
-        skipped."""
+        skipped. On the DEAD branch a member already ``done``, ``dead`` or ``cancelled`` is skipped
+        the same way and is not counted in ``dead`` (ADR 0157 Amendment D)."""
         ...
 
     async def dead_letter_batch(
         self, outbox_ids: Sequence[str], error: str, now: float | None = None
-    ) -> None:
+    ) -> int:
         """Force N outbound rows terminal (``DEAD``) in one transaction — the batch counterpart of
         :meth:`dead_letter_now` (ADR 0082 ratified decision #1). A **permanent** envelope reject
-        dead-letters all N together (atomic, no retry consumed); the operator replays the batch."""
+        dead-letters all N together (atomic, no retry consumed); the operator replays the batch. A
+        member already ``done``, ``dead`` or ``cancelled`` keeps its state, as in
+        :meth:`dead_letter_now`. Returns how many rows this call wrote: 0 when none was open, or
+        when the H1 fence rolled the write back."""
         ...
 
     # --- recovery / replay ---------------------------------------------------
@@ -1776,7 +1786,8 @@ class QueueStore(StoreLifecycle, Protocol):
 
     async def in_pipeline_depth(self) -> int:
         """Count of NOT-DONE rows (status ``pending``|``inflight``) across **every** stage
-        (ingress + routed + outbound) — a whole-pipeline drain gauge, vs :meth:`stats` which sees only
+        (ingress + routed + outbound + response, the last a captured reply that still owes its
+        re-ingress, BACKLOG #5670) — a whole-pipeline drain gauge, vs :meth:`stats` which sees only
         the outbound stage. Lets a consumer tell a true drain from a stalled router/transform."""
         ...
 

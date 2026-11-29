@@ -15,7 +15,7 @@ messagefoundry_build_info{version="test"} 1.0
 # TYPE messagefoundry_oldest_pending_age_seconds gauge
 # HELP messagefoundry_outbox_status Current count of outbound rows by status.
 # TYPE messagefoundry_outbox_status gauge
-# HELP messagefoundry_in_pipeline Current not-done rows across every stage (ingress + routed + outbound).
+# HELP messagefoundry_in_pipeline Current not-done rows across every stage (ingress + routed + outbound + response).
 # TYPE messagefoundry_in_pipeline gauge
 messagefoundry_in_pipeline 0.0
 # HELP messagefoundry_store_committed_txns_total Physical store transactions committed (process lifetime).

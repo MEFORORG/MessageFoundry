@@ -976,7 +976,7 @@ def audits_cell_tag[S: _AuditSink, **P, R](
 class CellTagSink(_AuditSink, Protocol):
     async def dead_letter_now(
         self, outbox_id: str, error: str, now: float | None = None
-    ) -> None: ...
+    ) -> bool: ...
 
 
 def dead_letters_on_cell_tag[S: CellTagSink, **P](
@@ -1056,10 +1056,13 @@ def dead_letters_on_cell_tag[S: CellTagSink, **P](
     return wrapper
 
 
-async def dead_letter_on_cell_tag(store: CellTagSink, row_id: str, err: CellTagError) -> None:
+async def dead_letter_on_cell_tag(store: CellTagSink, row_id: str, err: CellTagError) -> bool:
     """Dead-letter the in-flight queue row ``row_id`` whose message failed its cell tag, so the lane
     moves on and the message is ``ERROR`` (count-and-log), then audit the failure. The one policy for
-    a stage that met a tag failure, on the async handoffs and the runner's fused path alike.
+    a stage that met a tag failure, on the async handoffs and the runner's fused path alike. Returns
+    whether the store wrote the dead-letter: a row already settled or gone, or one whose write the
+    epoch fence rolled back, is not written (BACKLOG #5724), and a WARNING says so. The audit is
+    written either way, since the tag verdict stands whoever settled the row.
 
     The audit is written even when the dead-letter fails with an ``Exception``, whose error then
     propagates: the row stays in flight, meets the tag failure again on its re-run and is
@@ -1068,14 +1071,25 @@ async def dead_letter_on_cell_tag(store: CellTagSink, row_id: str, err: CellTagE
     ``SystemExit``, propagates with NO audit write, so a store write never holds up a shutdown;
     that audit row is written only if the cell is refused again."""
     try:
-        await store.dead_letter_now(row_id, str(err))
+        wrote = await store.dead_letter_now(row_id, str(err))
     except Exception:
         # Exception, not BaseException: a cancellation, KeyboardInterrupt or SystemExit propagates
         # at once and skips the audit write, which is then made only if the cell is refused again.
         # An Exception is re-raised after the audit.
         await report_cell_tag_failure(store, err)
         raise
+    if not wrote:
+        # The cell's coordinates and its short row reference only, as the module's other lines
+        # name a row, never the cell's content.
+        _log.warning(
+            "the queue row whose %s.%s cell (row %s) failed its tag was not written by this call:"
+            " it was already settled or gone, or the epoch fence rolled the write back",
+            err.table,
+            err.column,
+            err.row_ref,
+        )
     await report_cell_tag_failure(store, err)
+    return wrote
 
 
 async def report_cell_tag_failures(store: _AuditSink, failures: list[CellTagError]) -> None:
