@@ -407,8 +407,8 @@ numpy**), lazily imported so a SQLite-only install and a console peek-import sta
   kept one carries no place. The frames between that one and the screen are not named, and where the text
   passes through `safe_exc`, its 200-character cut can drop the place from the end, so a reader cannot count
   on finding it. Its chain holds only the stand-in naming the raised class. If building the text or that
-  stand-in itself raises, the error carries the fixed text "DICOM library error" and a stand-in that names no
-  class instead. It gets none of the raised exception's traceback, so no frame below the screen is on it; its callers' frames, which
+  stand-in itself raises, that part alone is replaced: the text by the fixed "DICOM library error", the
+  stand-in by one that names no class. A `MemoryError` raised there leaves as the fresh one described below. It gets none of the raised exception's traceback, so no frame below the screen is on it; its callers' frames, which
   still hold the object being sent, join it as it propagates, as any exception's do. It is not a delivery
   error, so the worker treats it as an internal error. The worker's log line, and the alert the STOP policy
   sends, name `DicomLibraryError`, or `DicomLibraryTimeoutError` for a timeout. At least the row's

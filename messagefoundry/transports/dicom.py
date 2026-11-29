@@ -907,8 +907,9 @@ def _call_screened(call: Callable[[], None]) -> None:
     bytes and data set. Where its message is withheld, its text names the file, line and function
     of the innermost frame the raised exception came from, which is code; the frames between it and
     this one, the engine's own included, are not named, so a fault there loses its call path. If
-    building the text or the cause raises, both fall back to constants, so the failure of the
-    screen carries nothing of the raised exception either. Nothing the error holds
+    building its class, text or cause raises, that one falls back to a constant, so the failure of
+    the screen carries nothing of the raised exception either; a :class:`MemoryError` there leaves
+    as the fresh one below. Nothing the error holds
     refers back to it, so it is freed when its last holder drops it, not when the garbage collector
     runs. A delivery error keeps its own traceback.
 
@@ -929,24 +930,45 @@ def _call_screened(call: Callable[[], None]) -> None:
     except MemoryError:
         out_of_memory = True
     except Exception as exc:  # noqa: BLE001 - a failure no arm classified; screened, not dropped
+        # Each field falls back to a constant on its own, so a failure building one keeps the
+        # others, and nothing of the failed build, which holds exc as its context, is kept.
+        kind: type[DicomLibraryError] = DicomLibraryError
+        text = _SCREEN_FALLBACK_TEXT
+        cause: type[_LibraryCause] = _LibraryCause
         try:
             # By its type: isinstance can read the exception's __class__, which runs its class's
             # code.
-            kind: type[DicomLibraryError] = (
-                DicomLibraryTimeoutError
-                if issubclass(type(exc), TimeoutError)
-                else DicomLibraryError
-            )
-            text = _safe_library_exc(exc)
-            cause: type[_LibraryCause] = _library_cause_class(_type_name(exc))
+            if issubclass(type(exc), TimeoutError):
+                kind = DicomLibraryTimeoutError
         except BaseException:  # noqa: BLE001 - nothing of the failed screen may carry exc out
-            kind, text, cause = DicomLibraryError, "DICOM library error", _LibraryCause
+            _screen_fell_back()
+        try:
+            text = _safe_library_exc(exc)
+        except MemoryError:
+            out_of_memory = True
+        except BaseException:  # noqa: BLE001 - nothing of the failed screen may carry exc out
+            _screen_fell_back()
+        try:
+            cause = _library_cause_class(_type_name(exc))
+        except MemoryError:
+            out_of_memory = True
+        except BaseException:  # noqa: BLE001 - nothing of the failed screen may carry exc out
+            _screen_fell_back()
     if out_of_memory:
         # Raised outside the except, so the caller's instance is not set as its context.
         raise MemoryError()
     # Raised with nothing bound to it here, so the error cannot refer to itself through this frame,
     # which its traceback holds: that cycle would keep it alive until the garbage collector ran.
     raise kind(text) from cause()
+
+
+_SCREEN_FALLBACK_TEXT = "DICOM library error"
+
+
+def _screen_fell_back() -> None:
+    """Record, in a constant line, that :func:`_call_screened` built a field from its fallback.
+    What broke it is not named: its text, and even its class, may be the library's."""
+    logger.debug("The DICOM screen could not build its error text or cause; a constant stands in")
 
 
 _TRACEBACK_OF: Any = BaseException.__dict__["__traceback__"]

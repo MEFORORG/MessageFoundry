@@ -1616,12 +1616,6 @@ async def test_test_connection_carries_no_library_text(
     assert raised.value.__context__ is None
 
 
-def test_a_memory_error_is_not_screened() -> None:
-    # A resource fault keeps its own type, as the DICOMweb client leaves it.
-    with pytest.raises(MemoryError):
-        dicom_module._call_screened(_raiser(MemoryError()))
-
-
 def test_a_missing_pynetdicom_is_a_deploy_error_not_a_screened_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1749,6 +1743,7 @@ def test_a_class_with_a_hostile_class_property_is_still_screened() -> None:
 
     with pytest.raises(dicom_module.DicomLibraryError) as raised:
         dicom_module._call_screened(_raiser(Hostile(_UNPINNED)))
+    assert "Hostile" in str(raised.value)  # not the fallback: named with no class code run
     assert not isinstance(raised.value, TimeoutError)
     assert raised.value.__context__ is None
     assert _UID not in "".join(traceback.format_exception(raised.value))
@@ -1821,17 +1816,32 @@ def test_a_memory_error_holds_no_frame_below_the_screen() -> None:
     assert held and held[0]() is None
 
 
-@pytest.mark.parametrize("step", ["_safe_library_exc", "_library_cause_class", "_type_name"])
+@pytest.mark.parametrize(
+    ("step", "text_falls_back", "cause_falls_back"),
+    [
+        ("_safe_library_exc", True, False),
+        ("_library_cause_class", False, True),
+        ("_type_name", True, True),
+    ],
+)
+@pytest.mark.parametrize("raised_class", [RuntimeError, TimeoutError])
 def test_a_screen_whose_own_text_raises_leaks_no_library_exception(
-    step: str, monkeypatch: pytest.MonkeyPatch
+    step: str,
+    text_falls_back: bool,
+    cause_falls_back: bool,
+    raised_class: type[Exception],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The text and cause are built while the library's exception is being handled, so a raise
-    # there would carry it as __context__. The screen then falls back to constants.
+    # there would carry it as __context__. Each field then falls back to a constant on its own.
     monkeypatch.setattr(dicom_module, step, _raiser(RuntimeError(f"screen failed on {_UID}")))
     with pytest.raises(dicom_module.DicomLibraryError) as raised:
-        dicom_module._call_screened(_raiser(RuntimeError(_UNPINNED)))
-    assert str(raised.value) == "DICOM library error"
-    assert type(raised.value.__cause__) is dicom_module._LibraryCause
+        dicom_module._call_screened(_raiser(raised_class(_UNPINNED)))
+    assert (str(raised.value) == "DICOM library error") is text_falls_back
+    assert (type(raised.value.__cause__) is dicom_module._LibraryCause) is cause_falls_back
+    assert isinstance(raised.value.__cause__, dicom_module._LibraryCause)
+    # A timeout is still one, so Test Connection still reads it as timed out.
+    assert isinstance(raised.value, TimeoutError) is (raised_class is TimeoutError)
     assert raised.value.__context__ is None
     assert raised.value.__cause__.__context__ is None and raised.value.__cause__.__cause__ is None
     assert _UID not in "".join(traceback.format_exception(raised.value))
@@ -1864,3 +1874,29 @@ def test_a_memory_error_the_caller_holds_is_not_changed() -> None:
     assert shared.__cause__ is library
     assert shared.__notes__ == ["a note"]
     assert shared.__traceback__ is not None
+
+
+def test_a_memory_error_while_the_screen_builds_its_text_leaves_as_a_memory_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A resource fault in the screen itself is still a resource fault, with nothing of exc on it.
+    monkeypatch.setattr(dicom_module, "_safe_library_exc", _raiser(MemoryError(_UID)))
+    with pytest.raises(MemoryError) as raised:
+        dicom_module._call_screened(_raiser(RuntimeError(_UNPINNED)))
+    assert type(raised.value) is MemoryError and raised.value.args == ()
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert _UID not in "".join(traceback.format_exception(raised.value))
+
+
+def test_a_screen_that_falls_back_logs_a_constant_line(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(dicom_module, "_safe_library_exc", _raiser(RuntimeError(_UID)))
+    with (
+        caplog.at_level(logging.DEBUG, logger=dicom_module.logger.name),
+        pytest.raises(dicom_module.DicomLibraryError),
+    ):
+        dicom_module._call_screened(_raiser(RuntimeError(_UNPINNED)))
+    lines = [r.getMessage() for r in caplog.records if r.name == dicom_module.logger.name]
+    assert any("a constant stands in" in line for line in lines)  # CONTROL
+    assert not any(_UID in line for line in lines)
