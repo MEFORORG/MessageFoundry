@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 import threading
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import pytest
@@ -56,25 +57,51 @@ def _facts(verdict: AuditVerdict) -> tuple[Any, ...]:
     )
 
 
-def _serve_pages(store: Any, rows: list[dict[str, Any]]) -> list[int]:
-    """Fake ``store._fetchall`` over ``rows`` as SQL Server would answer the audit reads: the
-    ``seq = 1`` read in ``id`` order, and any other read in ``(seq, id)`` order, cut by its ``TOP``
-    and its ``(seq, id)`` keyset when it has them. Returns the list each read's row count lands in."""
+def _serve_pages(
+    store: Any, rows: list[dict[str, Any]], on_read: Callable[[str], None] | None = None
+) -> list[int]:
+    """Fake ``store._fetchall`` over ``rows`` as SQL Server would answer the audit reads: the head
+    read, the NULL-``seq`` read, the ``seq = 1`` read in ``id`` order, and any other read in
+    ``(seq, id)`` order with NULLs first, cut by its head bound, its keyset and its ``TOP``.
+    ``on_read`` runs after each read, so a test can append between reads. Returns the list each
+    row read's row count lands in."""
     sizes: list[int] = []
 
+    def order(r: Mapping[str, Any]) -> tuple[bool, int, int]:
+        return (r["seq"] is not None, r["seq"] or 0, r["id"])
+
     async def fetchall(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
-        if "WHERE seq = 1" in sql:
-            got = sorted((r for r in rows if r["seq"] == 1), key=lambda r: r["id"])
+        if "MAX(seq) AS head" in sql:
+            got: list[dict[str, Any]] = [
+                {"head": max((r["seq"] for r in rows if r["seq"] is not None), default=None)}
+            ]
         else:
-            got = sorted(rows, key=lambda r: (r["seq"], r["id"]))
-            if params:
-                seq, tie, rid = params
-                got = [r for r in got if r["seq"] > seq or (r["seq"] == tie and r["id"] > rid)]
+            if "WHERE seq IS NULL" in sql:
+                got = sorted((r for r in rows if r["seq"] is None), key=lambda r: int(r["id"]))
+            elif "WHERE seq = 1" in sql:
+                got = sorted((r for r in rows if r["seq"] == 1), key=lambda r: int(r["id"]))
+            else:
+                got = sorted(rows, key=order)
+                if "WHERE seq <= ?" in sql:
+                    got = [r for r in got if r["seq"] is not None and r["seq"] <= params[0]]
+                elif "WHERE seq >= ?" in sql:
+                    seq, tie, rid, through = params
+                    got = [
+                        r
+                        for r in got
+                        if r["seq"] is not None
+                        and r["seq"] >= seq
+                        and (r["seq"] > tie or r["id"] > rid)
+                        and r["seq"] <= through
+                    ]
             top = re.search(r"TOP \((\d+)\)", sql)
             if top is not None:
                 got = got[: int(top.group(1))]
-        sizes.append(len(got))
-        return [dict(r) for r in got]
+            sizes.append(len(got))
+            got = [dict(r) for r in got]
+        if on_read is not None:
+            on_read(sql)
+        return got
 
     store._fetchall = fetchall
     return sizes
@@ -179,7 +206,7 @@ async def test_an_empty_log_reads_one_page_and_verifies(monkeypatch: pytest.Monk
     assert _facts(verdict) == _facts(
         verify_audit_rows([], mac_keys={}, mac_fn=stub_transit_mac, capable=True)
     )
-    assert sizes == [0, 0]  # the genesis read, then one empty page
+    assert sizes == [0]  # the NULL-seq read; with no head there is no page to read
 
 
 async def test_every_page_and_the_verdict_mac_off_the_loop(
@@ -199,6 +226,14 @@ async def test_every_page_and_the_verdict_mac_off_the_loop(
             names.append(threading.current_thread().name)
             return stub_transit_mac(data)
 
+    verdict_threads: list[str] = []
+    real_verdict = store_module.AuditChainWalk.verdict
+
+    def recorded_verdict(walk: Any) -> Any:
+        verdict_threads.append(threading.current_thread().name)
+        return real_verdict(walk)
+
+    monkeypatch.setattr(store_module.AuditChainWalk, "verdict", recorded_verdict)
     rows = _chain(5)
     store, _ = _store(rows, mac_fn=_BlockingMac())
 
@@ -206,6 +241,9 @@ async def test_every_page_and_the_verdict_mac_off_the_loop(
 
     assert verdict[0] is True, verdict
     assert len(threads) == len(rows)
+    # The verdict makes the closing range rows' handover-tag MACs, so it runs on the pool too.
+    assert len(verdict_threads) == 1, verdict_threads
+    names += verdict_threads
     assert loop_thread not in threads
     assert all(n.startswith(f"{row_seal.TRANSIT_BULK_THREAD_PREFIX}_") for n in names), names
 
@@ -228,3 +266,95 @@ def test_a_bad_expected_row_is_refused_before_any_page() -> None:
         store_module.AuditChainWalk(
             None, mac_keys={}, mac_fn=None, capable=False, expected_rows=[(0, "x")]
         )
+
+
+async def test_rows_appended_during_the_walk_are_not_walked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The pages stop at the head read first, as one read would: an anchor taken then still holds,
+    and a log written as fast as it is walked still lets the walk end."""
+    monkeypatch.setattr(sqlserver, "_AUDIT_VERIFY_PAGE_ROWS", 2)
+    full = _chain(12)
+    rows = full[:6]
+    anchor = (6, rows[-1]["row_hash"])
+
+    def append(_sql: str) -> None:
+        if len(rows) < len(full):
+            rows.append(full[len(rows)])
+
+    store = _bare("sqlserver", mac_fn=stub_transit_mac)
+    _serve_pages(store, rows, on_read=append)
+
+    verdict = await store.verify_audit_chain(expected_anchor=anchor)
+
+    assert verdict[0] is True and verdict.rows == 6, verdict
+    assert len(rows) > 6  # rows were appended while it walked
+
+
+async def test_a_first_append_after_the_head_read_is_not_walked() -> None:
+    """A log empty at the head read is walked as empty, though its genesis row lands next."""
+    rows: list[dict[str, Any]] = []
+    later = _chain(3)
+
+    def first_append(sql: str) -> None:
+        if "MAX(seq)" in sql:
+            rows.extend(later)
+
+    store = _bare("sqlserver", mac_fn=stub_transit_mac)
+    _serve_pages(store, rows, on_read=first_append)
+
+    verdict = await store.verify_audit_chain()
+
+    assert _facts(verdict) == _facts(
+        verify_audit_rows([], mac_keys={}, mac_fn=stub_transit_mac, capable=True)
+    )
+
+
+async def test_a_null_seq_is_a_break_at_the_first_position(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Possible only were the NOT NULL dropped. One read sorts a NULL ``seq`` first."""
+    monkeypatch.setattr(sqlserver, "_AUDIT_VERIFY_PAGE_ROWS", 2)
+    rows = _chain(4)
+    unsequenced = {**rows[1], "id": 50, "seq": None}
+    store, _ = _store([*rows, unsequenced], mac_fn=stub_transit_mac)
+
+    verdict = await store.verify_audit_chain()
+    direct = verify_audit_rows(
+        [unsequenced, *rows], mac_keys={}, mac_fn=stub_transit_mac, capable=True
+    )
+
+    assert verdict[0] is False and "seq=1, row id=50" in (verdict[1] or ""), verdict
+    assert _facts(verdict) == _facts(direct)
+
+
+def test_a_walk_gives_one_verdict_and_none_after_a_failed_page() -> None:
+    rows = _chain(3)
+    walk = store_module.AuditChainWalk(rows[0], mac_keys={}, mac_fn=stub_transit_mac, capable=True)
+    walk.feed(rows)
+    assert walk.verdict()[0] is True
+    with pytest.raises(RuntimeError, match="has ended"):
+        walk.verdict()
+    with pytest.raises(RuntimeError, match="has ended"):
+        walk.feed(rows)
+
+    class _MacDown(Exception):
+        pass
+
+    def failing_mac(data: bytes, /) -> str:
+        raise _MacDown
+
+    failed = store_module.AuditChainWalk(rows[0], mac_keys={}, mac_fn=failing_mac, capable=True)
+    with pytest.raises(_MacDown):
+        failed.feed(rows)
+    with pytest.raises(RuntimeError, match="has ended"):
+        failed.verdict()
+
+
+def test_a_broken_chain_keeps_the_break_min_would_pick() -> None:
+    """The walk keeps one break, not a list: the lowest position, a reasonless break first."""
+    breaks = store_module._FirstAuditBreak()
+    assert not breaks
+    for found in [(5, "a", None), (2, "b", "why"), (2, "c", None), (2, "d", None), (3, "e", None)]:
+        breaks.append(found)
+    assert breaks and breaks.first() == (2, "c", None)

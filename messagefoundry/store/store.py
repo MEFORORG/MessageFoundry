@@ -8317,6 +8317,31 @@ def verify_audit_rows(
     return walk.verdict()
 
 
+class _FirstAuditBreak:
+    """The break :func:`verify_audit_rows` reports, kept as the walk finds breaks rather than as
+    a list of them all: a broken chain then costs the walk no memory per row (BACKLOG #5741). It is
+    the break ``min`` over the whole list would pick, the lowest position first, then a break with
+    no reason before one with a reason, then the one found first."""
+
+    def __init__(self) -> None:
+        self._first: tuple[int, Any, str | None] | None = None
+
+    def append(self, found: tuple[int, Any, str | None]) -> None:
+        if self._first is None or (found[0], found[2] is not None) < (
+            self._first[0],
+            self._first[2] is not None,
+        ):
+            self._first = found
+
+    def __bool__(self) -> bool:
+        return self._first is not None
+
+    def first(self) -> tuple[int, Any, str | None]:
+        if self._first is None:
+            raise RuntimeError("no audit chain break was found")
+        return self._first
+
+
 class AuditChainWalk:
     """The :func:`verify_audit_rows` walk fed a page at a time, so a backend need not hold all of
     ``audit_log`` at once (BACKLOG #5741). The verdict is the one :func:`verify_audit_rows` returns
@@ -8348,13 +8373,27 @@ class AuditChainWalk:
             expected_rows=expected_rows,
         )
         next(self._walk)  # the set-up, which refuses a bad expected row before any page
+        #: False once the walk has given its verdict or a page raised: it can then give no verdict.
+        self._open = True
+
+    def _ensure_open(self) -> None:
+        if not self._open:
+            raise RuntimeError(
+                "this audit chain walk has ended: it gave its verdict or a page failed"
+            )
 
     def feed(self, rows: Iterable[Mapping[str, Any]]) -> None:
-        """Walk the next ``rows``, which continue the rows fed before them in ``seq`` order."""
+        """Walk the next ``rows``, which continue the rows fed before them in ``seq`` order. An
+        error a MAC raises ends the walk, and :meth:`verdict` then refuses."""
+        self._ensure_open()
+        self._open = False
         self._walk.send(rows)
+        self._open = True
 
     def verdict(self) -> AuditVerdict:
-        """The verdict on every row fed. Call it once, after the last page."""
+        """The verdict on every row fed. Once only, and never after a page that raised."""
+        self._ensure_open()
+        self._open = False
         try:
             self._walk.send(None)
         except StopIteration as done:
@@ -8387,7 +8426,7 @@ def _audit_chain_walk(
     # would show it need the key.
     ranged = capable or key_unavailable
     #: (walk position, row id, reason). The position is the sequence number that row should hold.
-    breaks: list[tuple[int, Any, str | None]] = []
+    breaks = _FirstAuditBreak()
     prev: Any = ""
     # The prefix (BACKLOG #328) and the expected rows (vault BACKLOG #2612) are one mechanism: a set
     # of (seq, head) witnesses, each head captured AT its position in this same walk. A repeated
@@ -8560,7 +8599,7 @@ def _audit_chain_walk(
                 )
             )
     if breaks:
-        first_pos, first_id, reason = min(breaks, key=lambda b: (b[0], b[2] is not None))
+        first_pos, first_id, reason = breaks.first()
         return AuditVerdict(
             False,
             f"audit chain broken at seq={first_pos}, row id={first_id}"

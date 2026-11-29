@@ -2288,6 +2288,8 @@ _AUDIT_APPEND_LOCK = "mefor:audit_append"
 #: to the bulk pool makes, so a cancelled verify leaves at most one page's MACs running there. A
 #: judgement, not a measurement.
 _AUDIT_VERIFY_PAGE_ROWS: Final = 500
+#: The ``audit_log`` columns each SQL Server chain read selects (BACKLOG #5741).
+_AUDIT_ROW_COLUMNS: Final = "id, seq, ts, actor, action, channel_id, detail, client, row_hash"
 # Vault BACKLOG #2779: the last-administrator guard's lock, the T-SQL analog of the Postgres
 # store's. Every guarded removal in every engine-shard process queues on this one name.
 _ADMIN_GUARD_LOCK = "mefor:last_admin"
@@ -4712,10 +4714,7 @@ class SqlServerStore(ServerCipherWalk):
         """``AuditRangeHost`` primitive: every audit row, in ``seq`` order."""
         top = "" if limit is None else f"TOP ({int(limit)}) "
         rows: list[Mapping[str, Any]] = list(
-            await self._fetchall(
-                f"SELECT {top}id, seq, ts, actor, action, channel_id, detail, client, row_hash"
-                " FROM audit_log ORDER BY seq"
-            )
+            await self._fetchall(f"SELECT {top}{_AUDIT_ROW_COLUMNS} FROM audit_log ORDER BY seq")
         )
         return rows
 
@@ -4725,30 +4724,33 @@ class SqlServerStore(ServerCipherWalk):
         paged walk reads as the genesis row the first such row it walks (BACKLOG #5741)."""
         rows: list[Mapping[str, Any]] = list(
             await self._fetchall(
-                "SELECT id, seq, ts, actor, action, channel_id, detail, client, row_hash"
-                " FROM audit_log WHERE seq = 1 ORDER BY id"
+                f"SELECT {_AUDIT_ROW_COLUMNS} FROM audit_log WHERE seq = 1 ORDER BY id"
             )
         )
         return rows[0] if rows else None
 
     async def _audit_rows_page(
-        self, after: tuple[Any, Any] | None, limit: int
+        self, after: tuple[Any, Any] | None, limit: int, *, through: Any
     ) -> list[Mapping[str, Any]]:
-        """Up to ``limit`` audit rows in ``(seq, id)`` order, after the row ``after`` names as
-        ``(seq, id)``, or from the first row when it is ``None`` (BACKLOG #5741).
+        """Up to ``limit`` audit rows with ``seq`` at most ``through``, in ``(seq, id)`` order, after
+        the row ``after`` names as ``(seq, id)``, or from the first row when it is ``None`` (BACKLOG
+        #5741).
 
         The keyset is the pair, not ``seq`` alone, so a page boundary cannot skip a row: the schema
         makes ``seq`` unique, but the walk is what reports a repeated ``seq``, so it must still be
-        handed every row if that constraint were ever dropped."""
-        cols = "id, seq, ts, actor, action, channel_id, detail, client, row_hash"
+        handed every row if that constraint were ever dropped. The leading ``seq >= ?`` gives the
+        optimizer a range seek on the ``seq`` index, which the bare ``OR`` form may not."""
         top = f"TOP ({int(limit)}) "
         if after is None:
-            rows = await self._fetchall(f"SELECT {top}{cols} FROM audit_log ORDER BY seq, id")
+            rows = await self._fetchall(
+                f"SELECT {top}{_AUDIT_ROW_COLUMNS} FROM audit_log WHERE seq <= ? ORDER BY seq, id",
+                (through,),
+            )
         else:
             rows = await self._fetchall(
-                f"SELECT {top}{cols} FROM audit_log"
-                " WHERE seq > ? OR (seq = ? AND id > ?) ORDER BY seq, id",
-                (after[0], after[0], after[1]),
+                f"SELECT {top}{_AUDIT_ROW_COLUMNS} FROM audit_log"
+                " WHERE seq >= ? AND (seq > ? OR id > ?) AND seq <= ? ORDER BY seq, id",
+                (after[0], after[0], after[1], through),
             )
         return list(rows)
 
@@ -15705,13 +15707,20 @@ class SqlServerStore(ServerCipherWalk):
         the walk, and the first divergent row id is reported after it (BACKLOG #1904 made the walk
         shared). Only when the walk found no break is the anchor head compared, with
         :func:`hmac.compare_digest` over :func:`~messagefoundry.store.store.audit_mac_bytes`."""
-        # The walk is `verify_audit_rows`, shared by all three backends (BACKLOG #1904): each keyed row
-        # is checked under the key of its OWN range, so a rotation no longer reads as tampering. It is
-        # fed a page at a time (BACKLOG #5741), so the whole log is never held at once, and each
-        # page's MACs run on the bulk pool. The verdict is the one walk over every row in the same
-        # order, however the rows are cut into pages.
+        # The walk is the one `verify_audit_rows` runs, shared by all three backends (BACKLOG
+        # #1904): each keyed row is checked under the key of its OWN range, so a rotation no longer
+        # reads as tampering. Here it is fed a page at a time (BACKLOG #5741), so the whole log is
+        # never held at once, and each page's MACs run on the bulk pool.
+        #
+        # The pages stand in for the one read `verify_audit_rows` is given, so they are bounded by
+        # the head read FIRST: a row appended while the walk runs is not walked, as a row committed
+        # after one read was not, and a log written faster than the walk still lets it end. Every
+        # append commits under the applock in seq order, so each row at or below that head, the
+        # genesis row included, is committed when the head is read.
+        head = await self._fetchall("SELECT MAX(seq) AS head FROM audit_log")
+        through = head[0]["head"] if head else None
         walk = AuditChainWalk(
-            await self._audit_genesis_row(),
+            None if through is None else await self._audit_genesis_row(),
             mac_keys=self._audit_mac_keys,
             mac_fn=self._audit_mac_fn,
             capable=self._audit_keyed_capable(),
@@ -15719,9 +15728,17 @@ class SqlServerStore(ServerCipherWalk):
             expected_prefix=expected_prefix,
             expected_rows=expected_rows,
         )
+        # A NULL seq, possible only were the schema's NOT NULL dropped, sorts first and is a break
+        # at position 1, where one read would have walked it. No keyset can page past it, so the
+        # first such row alone is walked: the verdict is the same failure at the same position.
+        unsequenced = await self._fetchall(
+            f"SELECT TOP (1) {_AUDIT_ROW_COLUMNS} FROM audit_log WHERE seq IS NULL ORDER BY id"
+        )
+        if unsequenced:
+            await cipher_bulk_call(self._audit_mac_fn, walk.feed, unsequenced)
         after: tuple[Any, Any] | None = None
-        while True:
-            page = await self._audit_rows_page(after, _AUDIT_VERIFY_PAGE_ROWS)
+        while through is not None:
+            page = await self._audit_rows_page(after, _AUDIT_VERIFY_PAGE_ROWS, through=through)
             if page:
                 await cipher_bulk_call(self._audit_mac_fn, walk.feed, page)
             if len(page) < _AUDIT_VERIFY_PAGE_ROWS:
