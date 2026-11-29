@@ -1535,6 +1535,11 @@ def test_a_shallow_clone_of_this_repository_is_refused_by_its_package(
             "b\n## 1. Admits the file\n",
             "NO-ITEM",
         ),
+        # Shape 6 (review of 84e2fb72656): `##` and whitespace right after the heading on its own line.
+        # origin/main's block ended there and read NO-BANNER.
+        ("83", f"## 83. ## x\n\n> {SHIPPED} SHIPPED\n\nb\n", "BLOCKING"),
+        ("83", f"## 83.\t##\tx\n\n> {SHIPPED} SHIPPED\n\nb\n", "BLOCKING"),
+        ("83", f"## 83. ##\n\n> {SHIPPED} SHIPPED\n\nb\n", "BLOCKING"),
         # Shape 5: a heading that starts a line only after a U+2028.
         ("82", f"## 1. Other\n\nprose{LSEP}## 82. T\n\n> {SHIPPED} SHIPPED\n\nb\n", "NO-ITEM"),
     ],

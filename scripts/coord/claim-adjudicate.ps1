@@ -427,9 +427,17 @@ foreach ($mode in 'raw', 'norm') {
         $corpus[$mode][$f] = $text
         foreach ($m in $items) {
             # The block runs to the first heading starting at or after this heading's own end.
-            $j = $starts.BinarySearch($m.Index + $m.Length)
+            $headEnd = $m.Index + $m.Length
+            $j = $starts.BinarySearch($headEnd)
             if ($j -lt 0) { $j = -bnot $j }
             $end = if ($j -lt $starts.Count) { $starts[$j] } else { $text.Length }
+            # RAW ENDS AT AN INLINE `##` RIGHT AFTER THE HEADING, as origin/main's per-key match did: it
+            # searched `(?m)^##\s` in the text after the heading, where position 0 counts as a line
+            # start, so `## 5. ## x` was a block of the heading alone and read NO-BANNER. Running on to
+            # the banner below released what origin/main held (review of 84e2fb72656).
+            if ($mode -eq 'raw' -and [regex]::IsMatch($text.Substring($headEnd, [Math]::Min(3, $text.Length - $headEnd)), '^##\s')) {
+                $end = $headEnd
+            }
             $n = if ($mode -eq 'raw') { $m.Groups['n'].Value } else { ConvertTo-ItemNumber $m.Groups['n'].Value }
             if (-not $itemIndex[$mode].ContainsKey($n)) { $itemIndex[$mode][$n] = [System.Collections.Generic.List[object]]::new() }
             $itemIndex[$mode][$n].Add([pscustomobject]@{ File = $f; Start = $m.Index; Length = $end - $m.Index })
@@ -743,7 +751,8 @@ foreach ($f in $files) {
     }
 
     # Every copy in both readings is judged, and the first that does not protect the item decides
-    # (item 2). The count is the larger reading's, since each copy stands once in each reading.
+    # (item 2). The count is the larger reading's: most copies stand once in each reading, but a
+    # zero-padded or non-ASCII-digit heading, or one after a U+2028, stands only in the normalised one.
     $judged = @(foreach ($b in $blocks) {
             $s = Get-BannerState $b.Text $b.Mode
             [pscustomobject]@{ File = $b.File; State = $s.State; Why = $s.Why; Protects = $s.Protects }
