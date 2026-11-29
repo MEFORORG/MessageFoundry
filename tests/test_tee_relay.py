@@ -644,6 +644,58 @@ async def test_stop_closes_copy_listener_connections(tmp_path: Path) -> None:
         await mefor.stop()
 
 
+async def test_a_copy_sent_during_stop_neither_acks_nor_displaces_the_worker_sentinel(
+    tmp_path: Path,
+) -> None:
+    # BACKLOG #5975: a copy connection that outlived the start of stop() could still ACK a message
+    # and enqueue it after the MEFOR worker's stop sentinel. With a one-slot queue the enqueue
+    # evicted the sentinel, so the worker forwarded the copy, parked in get() and stop() never
+    # returned.
+    corepoint = await FakeMllpServer().start()
+    mefor = await _gated_server()  # the worker stays busy on the first copy until released
+    relay = TeeRelay(
+        RelayConfig(
+            listen_epic=("127.0.0.1", 0),
+            corepoint=corepoint.address,
+            mefor=mefor.address,
+            db_path=str(tmp_path / "tee.db"),
+            listen_corepoint_copy=("127.0.0.1", 0),
+            mefor_queue_max=1,
+        )
+    )
+    await relay.start()
+    copy_addr = relay.copy_address
+    assert copy_addr is not None
+    reader, writer = await _open_and_send(copy_addr, SAMPLE)
+    stopping: asyncio.Task[None] | None = None
+    try:
+        assert mllp.parse_ack(await _read_ack(reader))[0] == "AA"
+        await mefor.wait_for(1)  # the worker holds the first copy; the queue is empty
+        stopping = asyncio.create_task(relay.stop())
+        await asyncio.sleep(0.1)  # stop() has begun: the sentinel is queued or about to be
+        reply = b""
+        with contextlib.suppress(OSError):  # the relay may already have reset the connection
+            writer.write(mllp.frame(SAMPLE))
+            await writer.drain()
+            async with asyncio.timeout(2.0):
+                reply = await reader.read(4096)
+        mefor.release.set()
+        done, _ = await asyncio.wait({stopping}, timeout=5.0)
+        assert stopping in done, "stop() hung: the late copy displaced the worker's stop sentinel"
+        assert reply == b"", "a copy sent after stop() began was ACKed"
+        assert mefor.received == [SAMPLE]  # only the copy taken before stop() reached MEFOR
+    finally:
+        mefor.release.set()
+        if stopping is not None and not stopping.done():
+            stopping.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await stopping
+        await _close(writer)
+        await relay.stop()
+        await corepoint.stop()
+        await mefor.stop()
+
+
 async def test_stop_cancels_a_handler_past_the_grace_and_records_it(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
