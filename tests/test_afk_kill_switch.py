@@ -560,6 +560,7 @@ def test_an_array_holding_one_usable_payload_gives_no_skill_instruction(sb: Sand
     instruction for a payload _hookinput.ps1 refuses."""
     # The control: the same object, not in an array, is an undeclared seat's instruction.
     assert _instruction(_seat_banner(sb, "off", None))
+    sb.set_state(variables={"MEFOR_AFK_KILL": "off"})
     payload = {"hook_event_name": "SessionStart", "source": "startup", "cwd": str(sb.repo)}
     proc = sb.run(KILL, "-Banner", stdin=json.dumps([payload]), KORUS_SEAT="", KORUS_AGENT="")
     assert proc.returncode == 0 and proc.stdout == "", (proc.stdout, proc.stderr)
