@@ -90,8 +90,8 @@ from messagefoundry.transports.base import (
     ReplyBodyDropped,
     encode_wire_body,
     insecure_hop_refused,
-    positive_seconds,
     register_destination,
+    request_timeout_seconds,
 )
 from messagefoundry.transports.bounded_read import (
     _FIELD_NAME,
@@ -2987,8 +2987,9 @@ class RestDestination(DestinationConnector):
         self._hop = hop_identity("REST", config.name)
         self.method: str = str(s.get("method", "POST")).upper()
         # BACKLOG #5796: positive, because urllib reads a zero timeout as a non-blocking socket and
-        # refuses a negative one, so either would build and then fail every send.
-        self.timeout: float = positive_seconds(
+        # refuses a negative one, so either would build and then fail every send. BACKLOG #5959:
+        # within the socket bound too; request_timeout_seconds says why.
+        self.timeout: float = request_timeout_seconds(
             s.get("timeout_seconds", 30.0), knob="timeout_seconds", transport="REST destination"
         )
         encoding = s.get("encoding", "utf-8")

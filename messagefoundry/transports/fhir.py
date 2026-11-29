@@ -95,8 +95,8 @@ from messagefoundry.transports.base import (
     NegativeAckError,
     ReplyBodyDropped,
     encode_wire_body,
-    positive_seconds,
     register_destination,
+    request_timeout_seconds,
 )
 from messagefoundry.transports.bounded_read import (
     EgressReplyError,
@@ -1211,8 +1211,8 @@ class FhirDestination(DestinationConnector):
                 "(ASVS 14.2.1); see docs/SECURITY-LOOSENING.md",
                 config.name,
             )
-        # BACKLOG #5959: above zero, as REST's; positive_seconds says why.
-        self.timeout: float = positive_seconds(
+        # BACKLOG #5959: above zero and within the socket bound; request_timeout_seconds says why.
+        self.timeout: float = request_timeout_seconds(
             s.get("timeout_seconds", 30.0), knob="timeout_seconds", transport="FHIR destination"
         )
         self.encoding: str = s.get("encoding", "utf-8")
@@ -2242,8 +2242,9 @@ class FhirLookupExecutor:
     ) -> _LookupPlan:
         """What this lookup's checks run before any lookup is built settle, once it passes them
         (BACKLOG #8299 items 2, 3 and 9): its base url, scheme and static headers, screened and
-        bounded, its timeout, its hop declarations, the SMART settings refusals of BACKLOG #5800,
-        and its read hop's trust anchor, with the #5511 chain-check refusal of an http url. At
+        bounded, its timeout, its hop declarations, the SMART settings refusals of BACKLOG #5800
+        and the ``smart_timeout_seconds`` and ``smart_expiry_skew_seconds`` refusals of BACKLOG
+        #5959, and its read hop's trust anchor, with the #5511 chain-check refusal of an http url. At
         least the SMART refusals and a non-bool ``verify_tls`` name the setting and not the lookup.
         The build loop runs at least the cleartext-credential check, the #5511 refusal of an https
         url on the OS roots, and the rest of the SMART provider's checks later, so a refusal from
@@ -2268,8 +2269,8 @@ class FhirLookupExecutor:
         _refuse_unsendable_static_headers(s, setting="FhirLookup", connection=label)
         headers = cls._build_headers(s)
         refuse_unsendable_static_request(url, headers, setting=f"FhirLookup {cname!r}")
-        # BACKLOG #5959: above zero, as REST's; positive_seconds says why.
-        timeout = positive_seconds(
+        # BACKLOG #5959: above zero and within the socket bound; request_timeout_seconds says why.
+        timeout = request_timeout_seconds(
             s.get("timeout_seconds", 30.0),
             knob="timeout_seconds",
             transport=f"FhirLookup {cname!r}",
