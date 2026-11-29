@@ -204,6 +204,7 @@ from messagefoundry.store.queue_tag import (
     report_queue_tag_failure,
     reseal_unless_tag_failure,
     set_aside_deadline,
+    settle_unsettled_claim,
     unopenable_log_text,
 )
 from messagefoundry.store.row_seal import (
@@ -11850,7 +11851,8 @@ class SqlServerStore(ServerCipherWalk):
         to drain others), flipping them to ``inflight`` and bumping ``attempts``. ``READPAST, UPDLOCK,
         ROWLOCK`` is the T-SQL ``FOR UPDATE SKIP LOCKED`` analog so concurrent workers skip rather than
         block or double-claim. An undecryptable payload is dead-lettered and dropped (poison-row
-        containment), not raised."""
+        containment), not raised. A row whose open or its settling raises any other error is
+        settled alone, as the base protocol says (BACKLOG #5723)."""
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", "next_attempt_at<=?"]
         filters: list[Any] = [stage, OutboxStatus.PENDING.value, now]
@@ -11891,13 +11893,21 @@ class SqlServerStore(ServerCipherWalk):
                 await conn.rollback()
                 raise
         items = []
+        unsettled: Exception | None = None
         for row in rows:
             d = dict(zip(columns, row))  # noqa: B905
             try:
-                payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
-            except CipherError as exc:
-                if await self._dead_letter_unopenable(d, stage, exc) is not None:
-                    await self._set_aside_claimed([d], now)
+                try:
+                    payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
+                except CipherError as exc:
+                    if await self._dead_letter_unopenable(d, stage, exc) is not None:
+                        await self._set_aside_claimed([d], now)
+                    continue
+            except Exception as failed:  # noqa: BLE001 -- settled per row, raised below if nothing opened
+                # BACKLOG #5723: one row's failed handling must not throw away the rows already
+                # opened, nor leave the rest of the batch inflight. The SQLite twin is the same.
+                await settle_unsettled_claim(self, d["id"], failed)
+                unsettled = unsettled or failed
                 continue
             items.append(
                 OutboxItem(
@@ -11911,6 +11921,11 @@ class SqlServerStore(ServerCipherWalk):
                     stage=stage,
                 )
             )
+        if unsettled is not None and not items:
+            try:
+                raise unsettled
+            finally:
+                unsettled = None  # no frame-traceback cycle
         return items
 
     def _open_claimed(self, d: dict[str, Any], stage: str) -> str:
@@ -11969,7 +11984,8 @@ class SqlServerStore(ServerCipherWalk):
         (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim. If this write fails
         too, its error propagates out of the claim, and on
         this backend only ``reset_stale_inflight`` at the next start re-pends the rows: a claim
-        here sets no lease."""
+        here sets no lease. ``claim_ready`` contains it to the one row and returns the rest
+        (BACKLOG #5723)."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
             " dead-lettered, for a reason the claim could not settle",

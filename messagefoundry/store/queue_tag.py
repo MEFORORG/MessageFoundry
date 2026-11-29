@@ -38,6 +38,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol
 
+from messagefoundry.config.models import RetryPolicy
 from messagefoundry.store.crypto import (
     NO_STORE_ID,
     CipherError,
@@ -67,6 +68,7 @@ __all__ = [
     "no_verdict_fault",
     "queue_open_fault",
     "release_unreturned",
+    "settle_unsettled_claim",
     "set_aside_deadline",
     "CorruptQueueCellError",
     "QueueTagCause",
@@ -218,6 +220,69 @@ async def release_unreturned(store: _Releaser, lanes: Iterable[Iterable[Any]]) -
             "could not release %d claimed queue row(s) after an error in the claim (%s);"
             " they stay inflight until the next start",
             len(ids),
+            type(failed).__name__,
+        )
+
+
+class _FailMarker(Protocol):
+    async def mark_failed(
+        self, outbox_id: str, error: str, retry: RetryPolicy, now: float | None = None
+    ) -> Any: ...
+
+
+#: The policy the unordered claim's fallback dead-letter passes to ``mark_failed`` (BACKLOG
+#: #5723): no retry, so the write takes ``mark_failed``'s DEAD branch, whatever the row's attempts.
+_NO_RETRY: Final = RetryPolicy(max_attempts=0)
+
+
+async def settle_unsettled_claim(store: _FailMarker, row_id: str, error: Exception) -> None:
+    """Settle one row of an unordered claim (``claim_ready``) whose open, or the handling of its
+    failed open, raised ``error`` (BACKLOG #5723), so the claim can still return the rest of its
+    batch. Before this, the error propagated out of the claim and threw away the rows it had
+    already opened, leaving the whole batch ``inflight`` until the next start.
+
+    An error in the engine's own code (:data:`PROGRAMMING_ERRORS`) marks a poison row: retrying it
+    can only fail the same way, and re-pending it would put it first in every later claim. So it is
+    dead-lettered through ``mark_failed`` with no retry, a second write path that does not run the
+    dead-letter write that may have just failed, and its message is finalized to ``ERROR`` there.
+    A row already settled (its dead-letter committed before the error) is left as it is, since
+    ``mark_failed``'s DEAD branch declines a resolved row. If that write fails too, the row stays
+    as it stands, ``inflight`` unless its dead-letter already committed, until
+    ``reset_stale_inflight`` at the next start, as a claim that raised left every row before.
+
+    Any other error is a store fault in a write the claim could not complete, at least a failed
+    set-aside after a key service gave no verdict. That says nothing about the row, so it is not
+    dead-lettered (BACKLOG #5735) and is left as it stands, as above.
+
+    Each case writes an ERROR line naming the row id and the error's type only, never its text,
+    which can echo a stored value. The claim itself still raises the first such error when no row
+    of its batch opened, so an engine error is not reduced to a log line when there is nothing to
+    deliver; it is when healthy rows come back with it."""
+    name = type(error).__name__
+    if not isinstance(error, PROGRAMMING_ERRORS):
+        _log.error(
+            "claimed queue row %s could not be settled (%s); it is left as it stands, inflight"
+            " unless its dead-letter committed, until the next start, and the rest of the claim"
+            " is returned",
+            row_id,
+            name,
+        )
+        return
+    _log.error(
+        "claimed queue row %s hit an engine error (%s) in its open or dead-letter path;"
+        " dead-lettering it through mark_failed, and the rest of the claim is returned",
+        row_id,
+        name,
+    )
+    try:
+        await store.mark_failed(
+            row_id, f"the claim could not open or dead-letter this row ({name})", _NO_RETRY
+        )
+    except Exception as failed:  # noqa: BLE001 -- the claim's healthy rows must still be returned
+        _log.error(
+            "could not dead-letter claimed queue row %s (%s); it is left as it stands, inflight"
+            " unless its dead-letter committed, until the next start",
+            row_id,
             type(failed).__name__,
         )
 

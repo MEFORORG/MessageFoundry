@@ -6973,3 +6973,23 @@ async def test_mark_failed_at_its_cap_leaves_a_done_row_done(store) -> None:
     assert outcome == FailOutcome()
     outbox = await store.outbox_for(mid)
     assert outbox[0]["status"] == OutboxStatus.DONE.value
+
+
+async def test_claim_ready_poison_rows_do_not_block_or_livelock_the_lane(
+    store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5723 on a live server: the scenario in tests/_claim_ready_poison_contract.py."""
+    from messagefoundry.store.crypto import CipherError  # noqa: PLC0415
+    from tests._claim_ready_poison_contract import run_poison_scenario  # noqa: PLC0415
+
+    opener = store._outbox_item
+
+    def patch_open(poison: set[str]) -> None:
+        def _open(row: Any) -> Any:
+            if row["message_id"] in poison:
+                raise CipherError("bad cell")
+            return opener(row)
+
+        monkeypatch.setattr(store, "_outbox_item", _open)
+
+    await run_poison_scenario(store, monkeypatch, patch_open)

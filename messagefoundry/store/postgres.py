@@ -208,6 +208,7 @@ from messagefoundry.store.queue_tag import (
     report_queue_tag_failure,
     reseal_unless_tag_failure,
     set_aside_deadline,
+    settle_unsettled_claim,
     unopenable_log_text,
 )
 from messagefoundry.store.row_seal import (
@@ -5542,7 +5543,9 @@ class PostgresStore(ServerCipherWalk):
         """Atomically claim up to ``limit`` due rows at ``stage`` (UNORDERED — skips a backing-off row
         to drain others), marking them ``inflight`` and bumping ``attempts``, via a single
         ``FOR UPDATE SKIP LOCKED`` CTE so concurrent workers don't block or double-claim. An
-        undecryptable payload is dead-lettered and dropped (poison-row containment), not raised."""
+        undecryptable payload is dead-lettered and dropped (poison-row containment), not raised. A
+        row whose open or its settling raises any other error is settled alone, as the base
+        protocol says (BACKLOG #5723)."""
         now = time.time() if now is None else now
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         claim_args: list[Any] = [
@@ -5583,12 +5586,24 @@ class PostgresStore(ServerCipherWalk):
         )
         rows = await self._fetchall(sql, *claim_args)
         items: list[OutboxItem] = []
+        unsettled: Exception | None = None
         for row in rows:
             try:
-                items.append(await cipher_call(self._cipher, self._outbox_item, row))
-            except CipherError as exc:
-                if await self._dead_letter_unopenable(row, exc) is not None:
-                    await self._set_aside_claimed([row], now)
+                try:
+                    items.append(await cipher_call(self._cipher, self._outbox_item, row))
+                except CipherError as exc:
+                    if await self._dead_letter_unopenable(row, exc) is not None:
+                        await self._set_aside_claimed([row], now)
+            except Exception as failed:  # noqa: BLE001 -- settled per row, raised below if nothing opened
+                # BACKLOG #5723: one row's failed handling must not throw away the rows already
+                # opened, nor leave the rest of the batch inflight. The SQLite twin is the same.
+                await settle_unsettled_claim(self, row["id"], failed)
+                unsettled = unsettled or failed
+        if unsettled is not None and not items:
+            try:
+                raise unsettled
+            finally:
+                unsettled = None  # no frame-traceback cycle
         return items
 
     def set_leader_epoch(self, epoch: int | None, *, lease_key: str | None = None) -> None:
@@ -6204,7 +6219,8 @@ class PostgresStore(ServerCipherWalk):
         """Re-pend claimed rows :data:`TRANSIENT_OPEN_BACKOFF_SECONDS` past the fault
         (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim. If this write fails
         too, its error propagates out of the claim; the rows'
-        lease and startup recovery re-pend them."""
+        lease and startup recovery re-pend them. ``claim_ready`` contains it to the one row and
+        returns the rest (BACKLOG #5723)."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
             " dead-lettered, for a reason the claim could not settle",

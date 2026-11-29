@@ -204,6 +204,7 @@ from messagefoundry.store.queue_tag import (
     report_queue_tag_failure,
     reseal_unless_tag_failure,
     set_aside_deadline,
+    settle_unsettled_claim,
     unopenable_log_text,
 )
 from messagefoundry.store.row_seal import (
@@ -16078,7 +16079,8 @@ class MessageStore:
         ``channel_id`` / ``destination_name`` scope the claim so a per-lane worker only takes its own
         rows; omitting both claims across all lanes at the stage (tests / single-dispatcher). This is
         the UNORDERED claim — it skips a backing-off row to drain others; :meth:`claim_next_fifo` is
-        the strict-order variant."""
+        the strict-order variant. A row whose open or its settling raises is settled alone, as the
+        base protocol says (BACKLOG #5723)."""
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", "next_attempt_at<=?"]
         params: list[object] = [stage, OutboxStatus.PENDING.value, now]
@@ -16111,14 +16113,27 @@ class MessageStore:
         # the batch INFLIGHT and, with the worker re-raising, silently stop the destination from
         # draining (review H-1). Dead-letter the bad row and deliver the rest.
         items: list[OutboxItem] = []
+        unsettled: Exception | None = None
         for row in rows:
             try:
-                items.append(await self._outbox_item_from_row(row))
-            except Exception as exc:
-                # STANDALONE: this runs post-claim-commit; force an immediate inline commit so it never
-                # tries to join a group batch (Hazard A — a claim's dead-letter must not group).
-                if await self._dead_letter_unopenable(row, exc) is not None:
-                    await self._set_aside_claimed([row], now)
+                try:
+                    items.append(await self._outbox_item_from_row(row))
+                except Exception as exc:
+                    # STANDALONE: this runs post-claim-commit; force an immediate inline commit so it
+                    # never tries to join a group batch (Hazard A — a claim's dead-letter must not
+                    # group).
+                    if await self._dead_letter_unopenable(row, exc) is not None:
+                        await self._set_aside_claimed([row], now)
+            except Exception as failed:  # noqa: BLE001 -- settled per row, raised below if nothing opened
+                # BACKLOG #5723: one row's failed handling must not throw away the rows already
+                # opened, nor leave the rest of the batch inflight.
+                await settle_unsettled_claim(self, row["id"], failed)
+                unsettled = unsettled or failed
+        if unsettled is not None and not items:
+            try:
+                raise unsettled
+            finally:
+                unsettled = None  # no frame-traceback cycle
         return items
 
     async def _outbox_item_from_row(self, row: aiosqlite.Row) -> OutboxItem:
@@ -16222,7 +16237,8 @@ class MessageStore:
         row is retried for as long as the fault lasts, with no cap or alert; only
         ``claim_fifo_heads`` hands a fault to T17. If this write fails too,
         its error propagates out of the claim and the rows stay ``inflight`` until
-        ``reset_stale_inflight`` at the next start."""
+        ``reset_stale_inflight`` at the next start; ``claim_ready`` contains it to the one row and
+        returns the rest (BACKLOG #5723)."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
             " dead-lettered, for a reason the claim could not settle",

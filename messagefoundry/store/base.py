@@ -641,7 +641,20 @@ class QueueStore(StoreLifecycle, Protocol):
         stage: str = Stage.OUTBOUND.value,
         channel_id: str | None = None,
         destination_name: str | None = None,
-    ) -> list[OutboxItem]: ...
+    ) -> list[OutboxItem]:
+        """Claim up to ``limit`` due rows at ``stage`` (UNORDERED: it skips a backing-off row to
+        drain others), marking them ``inflight`` and bumping ``attempts``, then open each after the
+        claim commits. A row that does not open is settled as :meth:`claim_next_fifo` says, and the
+        rest are returned.
+
+        **A row whose open, or the settling of its failed open, raises** is settled on its own
+        (BACKLOG #5723, :func:`~messagefoundry.store.queue_tag.settle_unsettled_claim`), so it never
+        throws away the rows already opened or leaves the rest of the batch ``inflight``. An error in
+        the engine's own code marks a poison row, which is dead-lettered through :meth:`mark_failed`
+        with no retry and so never comes back first in a later claim. A store fault leaves that one
+        row as it stands until :meth:`reset_stale_inflight`. Each writes an ERROR line. The claim
+        returns the rows that opened, and raises the first such error only when none did."""
+        ...
 
     async def claim_next_fifo(
         self,
@@ -670,8 +683,8 @@ class QueueStore(StoreLifecycle, Protocol):
         failed is still alerted, and its audit row attempted. On the server backends, which contain only
         ``CipherError``, any other error propagates and leaves the row ``inflight`` until
         :meth:`reset_stale_inflight` or, on Postgres, its lease expiry re-pends it; the SQLite
-        claims dead-letter it as an unopenable row. :meth:`claim_ready` and
-        :meth:`claim_next_fifo_batch` settle a row the same way.
+        claims dead-letter it as an unopenable row. :meth:`claim_next_fifo_batch` settles a row the same way, and so does
+        :meth:`claim_ready`, except that it contains any error in that settling to the one row.
 
         On the Postgres backend (active-passive HA) the claim also reclaims this lane's stranded head —
         a crashed/fenced prior leader's expired-lease ``inflight`` row — in the same transaction before

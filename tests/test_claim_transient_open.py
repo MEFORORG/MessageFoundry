@@ -225,7 +225,11 @@ async def test_a_failed_dead_letter_write_still_reports_the_tag_failure(
         await store.close()
 
 
-@_ALL_CLAIMS
+@pytest.mark.parametrize(
+    "claim",
+    [_claim_next_fifo, _claim_next_fifo_batch, _claim_fifo_heads],
+    ids=["claim_next_fifo", "claim_next_fifo_batch", "claim_fifo_heads"],
+)
 async def test_a_programming_error_in_the_dead_letter_write_stays_loud(
     tmp_path: pathlib.Path, claim: Claim, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -239,6 +243,42 @@ async def test_a_programming_error_in_the_dead_letter_write_stays_loud(
         monkeypatch.setattr(store, "dead_letter_now", broken)
         with pytest.raises(TypeError):
             await claim(store)
+    finally:
+        await store.close()
+
+
+async def test_a_programming_error_in_claim_ready_s_dead_letter_write_is_settled_alone(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The unordered claim's twin (BACKLOG #5723). The tampered head's dead-letter write hits an
+    engine bug: the head is dead-lettered through ``mark_failed`` instead, with an ERROR line naming
+    the error's type, and the healthy row behind it is returned rather than thrown away. A claim
+    that meets only such a row still raises it."""
+    store, _cipher, db = await _open(tmp_path)
+    try:
+        _tamper_head(db)
+
+        async def broken(*_a: Any, **_kw: Any) -> None:
+            raise TypeError("dead_letter_now() got an unexpected keyword argument")
+
+        monkeypatch.setattr(store, "dead_letter_now", broken)
+        caplog.set_level(logging.ERROR, logger="messagefoundry.store.queue_tag")
+        items = await _claim_ready(store)
+        assert [i.payload for i in items] == ["B2"]
+        assert _rows(db) == [("dead", 1), ("inflight", 1)]
+        assert any(
+            "engine error (TypeError)" in r.getMessage() and r.levelno == logging.ERROR
+            for r in caplog.records
+        )
+
+        await store.enqueue_message(channel_id="IB", raw="MSH|r", deliveries=[(_DEST, "B3")])
+        _side(
+            db,
+            "UPDATE queue SET handler_name='MOVED' WHERE rowid=(SELECT MAX(rowid) FROM queue)",
+        )
+        with pytest.raises(TypeError):
+            await _claim_ready(store)
+        assert _rows(db) == [("dead", 1), ("inflight", 1), ("dead", 1)]
     finally:
         await store.close()
 
