@@ -50,3 +50,25 @@ def empty_crl(
         .next_update(now + 30 * _DAY)
         .sign(key, hashes.SHA256())
     )
+
+
+def crl_listing(
+    key: ec.EllipticCurvePrivateKey, ca: x509.Certificate, *revoked: int
+) -> x509.CertificateRevocationList:
+    """A CRL from ``ca`` listing the ``revoked`` serials, possibly none, each revoked two hours
+    ago; issued an hour ago and in effect for seven days."""
+    now = datetime.datetime.now(datetime.UTC)
+    builder = (
+        x509.CertificateRevocationListBuilder()
+        .issuer_name(ca.subject)
+        .last_update(now - datetime.timedelta(hours=1))
+        .next_update(now + 7 * _DAY)
+    )
+    for serial in revoked:
+        builder = builder.add_revoked_certificate(
+            x509.RevokedCertificateBuilder()
+            .serial_number(serial)
+            .revocation_date(now - datetime.timedelta(hours=2))
+            .build()
+        )
+    return builder.sign(key, hashes.SHA256())
