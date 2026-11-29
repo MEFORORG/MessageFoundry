@@ -954,7 +954,14 @@ def test_a_later_whole_second_success_beats_an_older_fractional_failure(tmp_path
         assert _required(tmp_path, *order)["state"] == "SUCCESS"
 
 
-@pytest.mark.parametrize("stamp", [None, "", "not a time"], ids=["absent", "empty", "garbage"])
+@pytest.mark.parametrize(
+    "stamp",
+    # None and "" are missing stamps. The last two are present but unparseable, one sorting above
+    # the digits as text and one below, so the failure fails closed whichever way a text
+    # comparison would have ordered it.
+    [None, "", "not a time", "-"],
+    ids=["absent", "empty", "garbage-sorting-above-digits", "garbage-sorting-below-digits"],
+)
 def test_a_failure_with_no_usable_stamp_does_not_lose_to_an_older_success(
     tmp_path: Path, stamp: str | None
 ) -> None:
@@ -1011,6 +1018,40 @@ def test_a_run_cancelled_while_queued_is_ranked_by_its_completion(tmp_path: Path
     rerun = {**_run("test"), "startedAt": "2026-10-22T11:00:00Z"}
     for order in ((cancelled, rerun), (rerun, cancelled)):
         assert _required(tmp_path, *order)["state"] == "SUCCESS"
+
+
+def test_a_later_failure_with_no_start_time_does_not_lose_to_an_older_success(
+    tmp_path: Path,
+) -> None:
+    """No startedAt, a completedAt after an older success: the failure speaks, either order. Both
+    the completedAt fallback and the fail-closed tie give that answer, so this pins the outcome,
+    not which of the two produced it; the cancelled-while-queued test above pins the fallback."""
+    green = {**_run("test"), "startedAt": "2026-10-22T10:00:00Z"}
+    red = {
+        **_run("test", "FAILURE"),
+        "startedAt": None,
+        "completedAt": "2026-10-22T11:00:00Z",
+    }
+    for order in ((green, red), (red, green)):
+        assert _required(tmp_path, *order)["failing"] == ["test"]
+
+
+def test_the_start_time_outranks_the_completion_time(tmp_path: Path) -> None:
+    """Two concurrent runs: the later-started FAILURE finishes first, the earlier-started SUCCESS
+    finishes last. The latest start wins, so the failure speaks; ranking by completion first would
+    let the success speak and read a failing head as green."""
+    green = {
+        **_run("test"),
+        "startedAt": "2026-10-22T10:00:00Z",
+        "completedAt": "2026-10-22T10:30:00Z",
+    }
+    red = {
+        **_run("test", "FAILURE"),
+        "startedAt": "2026-10-22T10:10:00Z",
+        "completedAt": "2026-10-22T10:20:00Z",
+    }
+    for order in ((green, red), (red, green)):
+        assert _required(tmp_path, *order)["failing"] == ["test"]
 
 
 def test_the_contexts_query_asks_for_completed_at() -> None:
