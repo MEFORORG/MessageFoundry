@@ -480,10 +480,11 @@ async def test_the_notifier_pages_a_signal_under_its_own_type_with_labels_only(
     sent: list[dict[str, Any]] = []
     sink = NotifierAlertSink([], realert_seconds=300.0)
 
-    def _capture(event: dict[str, Any], *, dropped: str | None) -> None:
+    def _capture(event: dict[str, Any], **_routing: Any) -> None:
         sent.append(dict(event))
 
-    monkeypatch.setattr(sink, "_enqueue", _capture)
+    # The fan-out to the transports' queues (BACKLOG #5907 step 1) receives the finished event.
+    monkeypatch.setattr(sink, "_fan_out", _capture)
     sink.security_signal("account:alice", signal="bulk_export", count=1500, detail="one export")
     sink.security_signal("account:alice", signal="bulk_export", count=1500, detail="one export")
     assert len(sent) == 1  # the realert throttle collapses the repeat

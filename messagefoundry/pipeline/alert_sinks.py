@@ -1406,6 +1406,20 @@ class _TransportLane(_BackgroundDispatcher[_LaneItem]):
                 )
         super().start()
 
+    def _drop_sentinels(self) -> None:
+        """Take every close sentinel off the queue, keeping the queued alerts in order. Called only
+        once the task has ended, so nothing else reads the queue meanwhile."""
+        kept: list[_LaneItem] = []
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if item is not None:
+                kept.append(item)
+        for item in kept:
+            self._queue.put_nowait(item)  # never full: at most as many as were taken off
+
     async def _handle(self, item: _LaneItem, delivered: Callable[[], None]) -> None:
         await self._sink._send(self.transport, item, delivered)
 
@@ -1568,7 +1582,7 @@ class NotifierAlertSink:
         # #46: an outbound lane went down. _emit's notification throttle keys on (type, connection),
         # with a config_fault kind under a key of its own (_instance_type), so a retry storm on one
         # lane collapses to one notification per kind per cooldown. detail can echo a
-        # partner's reply, so it rides under _detail: stored as the alert reason, popped in _handle
+        # partner's reply, so it rides under _detail: stored as the alert reason, popped in _emit
         # before any transport sees the event (BACKLOG #5021). Off-box carries the class instead.
         self._emit(
             {
@@ -2228,7 +2242,7 @@ class NotifierAlertSink:
         """Wire (or clear) a callback told ``(transport name, event)`` each time a transport's send
         returns without raising: the relay accepted every recipient, or the webhook answered 2xx
         (vault BACKLOG #3849). A send a drain cancel reached before it returned is not told, as
-        :meth:`_handle` says. The offline ``provision-admin`` uses it to tell a page that went out
+        :meth:`_send` says. The offline ``provision-admin`` uses it to tell a page that went out
         from one the notifier only accepted. Called on the event loop as each send returns, in no
         set order across transports; an observer that raises is logged and never stops the drain."""
         self._delivery_observer = observer
@@ -2507,8 +2521,11 @@ class NotifierAlertSink:
         """Put the alert on the queue of each transport ``targets`` names (None = all), each with a
         shallow copy of its own, so a key one transport or the observer adds or drops cannot reach
         a sibling (BACKLOG #5907 step 1). A full queue refuses it for that transport only, counted
-        in :attr:`transport_dropped` and logged by transport and event type, never the alert's
-        text. The alert counts in :attr:`undelivered` once when at least one queue took it."""
+        in :attr:`transport_dropped` and logged by transport, event type and connection, as the
+        one queue's drop was, never the alert's free text. The alert counts in
+        :attr:`undelivered` once when at least one queue took it, and also when it selected no
+        configured transport, as an alert handled without being delivered; an alert every queue
+        refused is not counted."""
         lanes = [lane for lane in self._lanes if targets is None or lane.transport.name in targets]
         if not lanes:
             # Not reached through notifier_from_settings today: it builds no sink without a
@@ -2531,9 +2548,10 @@ class NotifierAlertSink:
                 continue
             lane.dropped += 1
             log.warning(
-                "alert transport %s queue full; dropping a %s alert for it (%d dropped on it)",
+                "alert transport %s queue full; dropping %s for %r for it (%d dropped on it)",
                 lane.transport.name,
                 event.get("type"),
+                event.get("connection"),
                 lane.dropped,
             )
         if queued:
@@ -2902,34 +2920,49 @@ class NotifierAlertSink:
                 for lane, task in lanes:
                     if lane._task is task:
                         lane._task = None
-                self._closing = False
+                        if task.done():
+                            # A task that ended before taking its sentinel leaves it queued, and
+                            # a later start() would end on it at once, leaving every alert
+                            # queued after it undrained.
+                            lane._drop_sentinels()
                 self._started = False
-                # In a finally of its own (BACKLOG #5907 step 3), so a second cancel landing on
-                # the drain's wait still cancels the control tasks dispatched before the drain wait
-                # ends. Read after that wait, so a task dispatched during it is cancelled too.
-                pending = [task for task in self._control_tasks if not task.done()]
-                for task in pending:
-                    task.cancel()
-                if pending:
-                    log.warning(
-                        "%d alert control_action task(s) still running at shutdown were cancelled",
-                        len(pending),
-                    )
-                    await asyncio.gather(*pending, return_exceptions=True)
+                try:
+                    # In a finally of its own (BACKLOG #5907 step 3), so a second cancel landing
+                    # on the drain's wait still cancels the control tasks dispatched before the
+                    # drain wait ends. Read after that wait, so a task dispatched during it is
+                    # cancelled too.
+                    pending = [task for task in self._control_tasks if not task.done()]
+                    for task in pending:
+                        task.cancel()
+                    if pending:
+                        log.warning(
+                            "%d alert control_action task(s) still running at shutdown were "
+                            "cancelled",
+                            len(pending),
+                        )
+                        await asyncio.gather(*pending, return_exceptions=True)
+                finally:
+                    self._closing = False
 
     @staticmethod
     async def _end_lane(lane: _TransportLane, task: asyncio.Task[None], *, placed: bool) -> None:
         """Wait for one transport's task to end on its sentinel. A sentinel that found the queue
         full waits for room, or for the task to end without it, whichever comes first, so a task
-        that ends with its queue full cannot hold the close. Never raises but for a cancel."""
-        if not placed:
-            put = asyncio.ensure_future(lane._queue.put(None))
-            try:
-                await asyncio.wait({put, task}, return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                if not put.done():
-                    put.cancel()
-        await asyncio.wait({task})
+        that ends with its queue full cannot hold the close. Never raises but for a cancel, which
+        reaches the transport's task at once, as a cancel of one drain's close reached that drain,
+        so the task cannot start another queued send before the close's cut."""
+        try:
+            if not placed:
+                put = asyncio.ensure_future(lane._queue.put(None))
+                try:
+                    await asyncio.wait({put, task}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    if not put.done():
+                        put.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
 
     @staticmethod
     def _raise_lane_ends(lanes: list[tuple[_TransportLane, asyncio.Task[None]]]) -> None:
@@ -3117,18 +3150,14 @@ class NotifierAlertSink:
         # cancel of that task is bounded by _DRAIN_CANCEL_GRACE_SECONDS, whose comment says why,
         # even for a send that swallows it. (The _BackgroundDispatcher docstring says what a
         # cancel does not stop.)
-        chosen = [transport]
-        sends = [asyncio.create_task(deliver(transport), name=transport.name)]
+        send = asyncio.create_task(deliver(transport), name=transport.name)
         try:
-            await asyncio.wait(sends)
+            await asyncio.wait({send})
         except asyncio.CancelledError:
-            await self._cut_sends(sends, reached)
+            await self._cut_sends([send], reached)
             raise
-        escaped: list[BaseException] = []
-        for transport, task in zip(chosen, sends, strict=True):
-            if task.cancelled():
-                if task in logged_cancel:
-                    continue  # deliver named this cancel already
+        if send.cancelled():
+            if send not in logged_cancel:  # else deliver named this cancel already
                 # The drain was not cancelled, and deliver did not log this cancel: at least a
                 # send that cancelled its own task and returned before the cancel landed, or an
                 # observer that raised CancelledError. Say so rather than drop it; the drain goes
@@ -3139,10 +3168,8 @@ class NotifierAlertSink:
                     event.get("type"),
                     event.get("connection"),
                 )
-            elif (exc := task.exception()) is not None:
-                escaped.append(exc)  # read for every send, so the loop reports none unretrieved
-        if escaped:
-            raise escaped[0]  # what deliver let out, raised once every send has ended
+        elif (exc := send.exception()) is not None:
+            raise exc  # what deliver let out, which ends this transport's task as on main
 
     async def _cut_sends(
         self, sends: list[asyncio.Task[None]], reached: set[asyncio.Task[None]]
@@ -3150,11 +3177,11 @@ class NotifierAlertSink:
         """The drain was cancelled during an event's sends (BACKLOG #5907): pass the cancel on to
         each, every repeat of it too, and wait at most :data:`_DRAIN_CANCEL_GRACE_SECONDS` for
         them to end. The sends still running at the cancel go into ``reached`` first, which keeps
-        each from counting as delivered (:meth:`_handle`); their transports are named in one
+        each from counting as delivered (:meth:`_send`); their transports are named in one
         WARNING, which says nothing of how each send then ends, and a send still running after the
         grace is left, held and counted in another."""
         reached.update(task for task in sends if not task.done())
-        running = [task.get_name() for task in sends if task in reached]  # named by _handle
+        running = [task.get_name() for task in sends if task in reached]  # named by _send
         self._sends_cut += len(running)
         if running:
             # Transport names only, nothing of the alert, as the left-send line below is a count.

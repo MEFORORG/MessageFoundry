@@ -280,6 +280,14 @@ webhook **ignores** it. `recipients = None` (the default) is byte-identical to b
 > shallow copy of the event, and handles the next event once every send has ended. The pop still
 > happens before any `send`, so this decision and the posture below are unchanged.
 
+> **Note (2026-11-29, BACKLOG #5907 step 1).** `_handle` is gone, and the event no longer carries
+> `_recipients` at all. `_emit` hands the recipients, beside the event rather than in it, to
+> `_fan_out`, which puts one item per selected transport on that transport's own bounded queue;
+> each transport's task sends its items in order, so one transport no longer waits for another.
+> Where the two paragraphs here say `_handle` pops `_recipients`, read that the key is never put
+> in the event; the webhook payload still cannot carry recipient addresses, and `_post` still
+> strips every `_`-prefixed key.
+
 **PHI / secret posture.** Recipient addresses are **operator config, not PHI** — but they are still an
 **internal routing key that never crosses the webhook wire**: `_handle` pops `_recipients` before any
 `send`, and `WebhookTransport._post` additionally strips **every** `_`-prefixed key from the serialized

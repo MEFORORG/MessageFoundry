@@ -98,8 +98,8 @@ async def test_a_full_transport_queue_drops_only_for_that_transport(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A transport whose queue is full refuses the alert for itself alone: counted in
-    transport_dropped, logged as a WARNING naming the transport and the event type, never the
-    alert's text or connection, and the healthy transport still gets every alert."""
+    transport_dropped, logged as a WARNING naming the transport and the event type and connection, never the
+    alert's free text, and the healthy transport still gets every alert."""
     hung, good = _Hung("webhook"), _Recording("email")
     sink = NotifierAlertSink([hung, good], max_queue=2)
     sink.start()
@@ -107,7 +107,7 @@ async def test_a_full_transport_queue_drops_only_for_that_transport(
         sink.connection_stopped("OB_FIRST", detail="probe")
         await asyncio.wait_for(hung.entered.wait(), 5.0)  # the hung transport holds the first
         for n in range(5):  # two fill the hung transport's queue, three overflow it
-            sink.connection_stopped(f"OB_SECRETNAME{n}", detail="SECRET-DETAIL")
+            sink.connection_stopped(f"OB_N{n}", detail="SECRET-DETAIL")
             await _wait_for(lambda n=n: len(good.events) == n + 2)
         assert sink.transport_dropped == {"webhook": 3, "email": 0}
         drops = [
@@ -325,8 +325,9 @@ async def test_a_lane_cancelled_elsewhere_does_not_hang_or_cut_its_sibling(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A transport's task cancelled from elsewhere with its queue full does not hang the close,
-    which drains the healthy transport and then raises the cancel, as main's close did for a drain
-    cancelled from elsewhere."""
+    which drains the healthy transport and then raises the cancel. Head-only: on origin/main this
+    close hangs, its sentinel waiting forever on a full queue nothing drains; with room on the
+    queue, main's close raised the cancel the same way."""
     hung, good = _Hung("webhook"), _Recording("email")
     sink = NotifierAlertSink([hung, good], max_queue=1)
     sink.start()
@@ -341,6 +342,62 @@ async def test_a_lane_cancelled_elsewhere_does_not_hang_or_cut_its_sibling(
         await asyncio.wait_for(sink.aclose(), 5.0)
     assert _names(good) == ["OB_X0", "OB_X1"]
     assert "alert transport webhook queue task ended cancelled" in caplog.text
+
+
+@pytest.mark.parametrize("passes", [1, 2])
+async def test_a_cancelled_close_does_not_start_the_next_queued_send(passes: int) -> None:
+    """A cancel of the close reaches the transport's task at once, as it reached main's drain
+    through the close's own await, so the task does not start the send of the next queued alert
+    before the cut: main kept that alert queued, and a send started then would run on in a worker
+    thread past the store's close. Holds on origin/main too."""
+    entered: list[str] = []
+    gate = asyncio.Event()
+
+    class _FirstWaits(_Recording):
+        async def send(self, event: dict[str, Any], **kw: Any) -> None:
+            entered.append(event["connection"])
+            if event["connection"] == "OB_1":
+                await gate.wait()
+            else:
+                await asyncio.Event().wait()  # a later send hangs until cut
+            await super().send(event, **kw)
+
+    t = _FirstWaits("email")
+    sink = NotifierAlertSink([t])
+    sink.start()
+    sink.connection_stopped("OB_1", detail="probe")
+    sink.connection_stopped("OB_2", detail="probe")
+    await _wait_for(lambda: entered == ["OB_1"])
+    close = asyncio.create_task(sink.aclose())
+    await asyncio.sleep(0)  # the close is waiting on the task
+    gate.set()
+    for _ in range(passes):
+        await asyncio.sleep(0)
+    close.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(close, 5.0)
+    assert entered == ["OB_1"]
+    assert sink.sends_cut == 0
+    assert sink.undelivered == 1  # OB_2, still queued
+
+
+async def test_a_start_after_a_cut_close_drains_what_was_queued_after_it() -> None:
+    """A cut close used to leave its sentinel queued, so a later start() ended on it at once and an
+    alert emitted after the cut was never sent. Head-only: origin/main left the sentinel too."""
+    hung = _Gated("email")
+    sink = NotifierAlertSink([hung])
+    sink.start()
+    for n in range(3):
+        sink.connection_stopped(f"OB_{n}", detail="probe")
+    await asyncio.wait_for(hung.entered.wait(), 5.0)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(sink.aclose(), 0.1)
+    sink.connection_stopped("OB_AFTER", detail="probe")
+    hung.release.set()
+    sink.start()
+    await asyncio.wait_for(sink.aclose(), 5.0)
+    assert _names(hung) == ["OB_1", "OB_2", "OB_AFTER"]
+    assert sink.undelivered == 1  # OB_0, whose send the cut reached
 
 
 async def test_a_start_restarts_a_lane_that_ended() -> None:
