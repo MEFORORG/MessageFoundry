@@ -2143,8 +2143,9 @@ class FhirLookupExecutor:
             # BACKLOG #5911, vault #8299 item 5: a SMART lookup meets the outbounds' early refusal
             # of a Digest web proxy on its https token hop, so the refusal comes before this
             # lookup's proxy credential crossing is judged and recorded. A lookup builds SMART only,
-            # so the OAuth2 settings beside it, which name no provider it builds, are set aside;
-            # the proxy route reads only proxy_* keys and headers.
+            # so the OAuth2 settings beside it, which name no provider it builds, are set aside.
+            # They are set aside for the route alone: the early refusal reads which provider the
+            # settings configure, and two configured providers would make it pass.
             proxy = egress_route_from_settings(
                 {k: v for k, v in s.items() if not k.startswith("oauth2_")} if smart else s,
                 dest_scheme=scheme,
