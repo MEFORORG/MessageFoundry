@@ -438,7 +438,8 @@ def register(app: FastAPI, deps: UiDeps) -> None:
                 scan_limit=deps.default_scan_limit,
             )
         except HTTPException as exc:
-            if exc.status_code in (400, 404):
+            # 423: a stored preset the engine refused (BACKLOG #5523), shown on the page as a 400 is.
+            if exc.status_code in (400, 404, 423):
                 return HTMLResponse(
                     # for_echo: the layered 404 detail quotes the preset id the caller sent.
                     pages.message_search(

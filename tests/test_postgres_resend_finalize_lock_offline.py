@@ -151,7 +151,10 @@ async def test_a_preset_upsert_holds_the_owner_account_row_first() -> None:
 
     store._aenc = seal_logged
     await store.upsert_search_preset(
-        preset_id="p-1", owner_user_id="u-1", name="n", criteria='{"q": 1}'
+        preset_id="p-1",
+        owner_user_id="u-1",
+        name="n",
+        criteria='{"q": 1, "target": "both", "limit": 50}',
     )
     held = log.index("SELECT 1 FROM users WHERE id=$1 FOR SHARE")
     assert log.index("seal") < held, log

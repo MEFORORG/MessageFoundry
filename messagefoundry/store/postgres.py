@@ -7412,7 +7412,7 @@ class PostgresStore(ServerCipherWalk):
         criteria: str,
         now: float | None = None,
     ) -> tuple[str, bool]:
-        require_preset_criteria(criteria)  # BACKLOG #5523: a read refuses a blank cell
+        require_preset_criteria(criteria)  # BACKLOG #5523: what a read refuses as drift
         now = time.time() if now is None else now
         async with self._timed_acquire() as conn, conn.transaction(isolation="read_committed"):
             find = "SELECT id FROM search_presets WHERE owner_user_id=$1 AND name=$2"

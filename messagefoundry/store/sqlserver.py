@@ -9351,7 +9351,7 @@ class SqlServerStore(ServerCipherWalk):
         criteria: str,
         now: float | None = None,
     ) -> tuple[str, bool]:
-        require_preset_criteria(criteria)  # BACKLOG #5523: a read refuses a blank cell
+        require_preset_criteria(criteria)  # BACKLOG #5523: what a read refuses as drift
         now = time.time() if now is None else now
         async with self._acquire() as conn:
             try:

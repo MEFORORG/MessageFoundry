@@ -135,6 +135,10 @@ _PRESET_KIND: Final = "preset-criteria"
 #: the whole id, so it links to the row a route writes for the same refusal (BACKLOG #5523 item 26).
 #: Message and preset ids are random, never PHI.
 _ROW_REF_LEN: Final = 12
+#: The most of a row id the audit row and the report memos keep. The store's ids are 32 hex
+#: characters; a row planted outside the store may carry any id, and this bounds what it can add
+#: to the audit chain. An id longer than this is cut, so only its first characters are named.
+_ROW_ID_MAX: Final = 64
 #: The keys every preset write's criteria carry: the API dumps the whole criteria model, defaults
 #: included. Criteria without them were written outside the store (BACKLOG #5523 item 1).
 PRESET_CRITERIA_KEYS: Final = ("target", "limit")
@@ -239,8 +243,9 @@ class CellTagError(CipherError):
         _require_tagged_table(table)
         self.table = table
         self.column = column
-        #: The whole row id, for the tag-failed audit row only (BACKLOG #5523 item 26).
-        self.row_id = str(row_id)
+        #: The row id, bounded by :data:`_ROW_ID_MAX`, for the tag-failed audit row and the report
+        #: memos (BACKLOG #5523 item 26). Never in an alert or the error text.
+        self.row_id = str(row_id)[:_ROW_ID_MAX]
         self.row_ref = self.row_id[:_ROW_REF_LEN]
         self.channel_id = channel_id
         #: Set once this error needs no further audit write: its row was written, or the cell's row
@@ -653,7 +658,9 @@ _reported_lock = threading.Lock()
 
 def _memo_key(err: CellTagError) -> _Key:
     # By class, not only by drift: a corrupt or unmarked read never mutes a moved cell (BACKLOG #5650).
-    return (err.table, err.column, err.row_ref, type(err))
+    # By the row id, not its 12-character prefix: a planted row sharing a prefix must not mute the
+    # real row's report (BACKLOG #5523 item 26).
+    return (err.table, err.column, err.row_id, type(err))
 
 
 def _warning_key(err: CellTagError) -> _Key:

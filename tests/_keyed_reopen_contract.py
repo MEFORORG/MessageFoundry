@@ -99,9 +99,7 @@ def plain(cell: Cell) -> str:
 #: The cells whose writer takes :func:`plain` in another shape.
 _SHAPES: dict[Cell, Callable[[str], Any]] = {
     ("messages", "raw"): lambda text: f"MSH|^~\\&|{text}",
-    ("messages", "metadata"): lambda text: json.dumps(
-        {"synth": text, "target": "both", "limit": 50}
-    ),
+    ("messages", "metadata"): lambda text: json.dumps({"synth": text}),
     ("search_presets", "criteria"): lambda text: json.dumps(
         {"synth": text, "target": "both", "limit": 50}
     ),

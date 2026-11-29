@@ -942,6 +942,20 @@ def transit_seal_key_id(mount: str, key_name: str) -> str:
     return row_seal_key_id(named.digest())
 
 
+def transit_version_head(text: str) -> tuple[str, str] | None:
+    """``(N, rest)`` for an ASCII ``vault:v<N>:<rest>`` string, ``N`` 1 to 10 ASCII digits with no
+    leading zero, else ``None``. The one version rule a Transit MAC and a Transit ciphertext are
+    read by (BACKLOG #5523); ``rest`` is not read."""
+    if not text.isascii() or not text.startswith(_TRANSIT_MAC_PREFIX):
+        return None
+    version, sep, rest = text[len(_TRANSIT_MAC_PREFIX) :].partition(":")
+    if not sep or not version or len(version) > _TRANSIT_VERSION_MAX_DIGITS:
+        return None
+    if not all("0" <= c <= "9" for c in version) or version.startswith("0"):
+        return None
+    return version, rest
+
+
 def transit_mac_version(mac: str) -> int | None:
     """The key version a well-formed Transit MAC string names, or ``None`` when it is not one.
 
@@ -950,13 +964,10 @@ def transit_mac_version(mac: str) -> int | None:
     0217, *The strict parse*) and re-encodes to the same text, so one seal has one stored form
     (``validate=True`` alone accepts non-zero pad bits). Parsed by hand; anything else is Forged
     with no Transit call, so no malformed body reaches Transit to draw a 400."""
-    if not mac.isascii() or not mac.startswith(_TRANSIT_MAC_PREFIX):
+    head = transit_version_head(mac)
+    if head is None:
         return None
-    version, sep, body = mac[len(_TRANSIT_MAC_PREFIX) :].partition(":")
-    if not sep or not version or len(version) > _TRANSIT_VERSION_MAX_DIGITS:
-        return None
-    if not all("0" <= c <= "9" for c in version) or version.startswith("0"):
-        return None
+    version, body = head
     try:
         digest = base64.b64decode(body, validate=True)
     except binascii.Error:

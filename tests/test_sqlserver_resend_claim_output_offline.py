@@ -177,7 +177,10 @@ async def test_a_preset_upsert_holds_the_owner_account_row_first() -> None:
 
     store._aenc = seal
     await store.upsert_search_preset(
-        preset_id="p-1", owner_user_id="u-1", name="n", criteria='{"q": 1}'
+        preset_id="p-1",
+        owner_user_id="u-1",
+        name="n",
+        criteria='{"q": 1, "target": "both", "limit": 50}',
     )
     held = cur.executed.index("SELECT id FROM users WITH (HOLDLOCK, ROWLOCK) WHERE id=?")
     reads = [i for i, s in enumerate(cur.executed) if s.startswith("SELECT id FROM search_presets")]

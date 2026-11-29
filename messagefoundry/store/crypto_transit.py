@@ -106,7 +106,11 @@ from messagefoundry.store.keyprovider_vault import (
     transit_key_name_setting,
     vault_failure_text,
 )
-from messagefoundry.store.row_seal import configure_transit_bulk_workers, transit_mac_version
+from messagefoundry.store.row_seal import (
+    configure_transit_bulk_workers,
+    transit_mac_version,
+    transit_version_head,
+)
 
 if TYPE_CHECKING:
     from messagefoundry.config.settings import StoreSettings
@@ -510,22 +514,12 @@ def _log_unread_decrypt_body(length: int) -> None:
     )
 
 
-#: The most digits a ``vault:v<N>:`` version may have and still be named on an error (BACKLOG #5523).
-_CIPHERTEXT_VERSION_MAX_DIGITS = 10
-
-
 def _ciphertext_key_id(key: str, ciphertext: str) -> str | None:
-    """``<key>:vault:v<N>`` for a Transit ciphertext that starts ``vault:v<N>:``, ``N`` 1 to 10 ASCII
-    digits with no leading zero, else ``None`` (BACKLOG #5523 items 6 and 15). Only that prefix is
-    read; it is stored text, so nothing else of it is passed on."""
-    if not ciphertext.startswith("vault:v"):
-        return None
-    head, sep, _rest = ciphertext[len("vault:v") :].partition(":")
-    if not sep or not 0 < len(head) <= _CIPHERTEXT_VERSION_MAX_DIGITS:
-        return None
-    if not all("0" <= c <= "9" for c in head) or head.startswith("0"):
-        return None
-    return f"{key}:vault:v{head}"
+    """``<key>:vault:v<N>`` for a Transit ciphertext whose version head
+    :func:`~messagefoundry.store.row_seal.transit_version_head` reads, else ``None`` (BACKLOG #5523
+    items 6 and 15). Only that head is read; it is stored text, so nothing else of it is passed on."""
+    head = transit_version_head(ciphertext)
+    return None if head is None else f"{key}:vault:v{head[0]}"
 
 
 def _probe_mac_version(answer: object) -> int | None:

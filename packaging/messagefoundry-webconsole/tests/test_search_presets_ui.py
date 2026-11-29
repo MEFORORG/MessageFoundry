@@ -189,3 +189,27 @@ async def test_search_layered_criteria_charges_once(engine: Engine) -> None:
         # composed run charges token 2 only -> within budget
         assert lay.status_code == 200, lay.text
         assert "match(es)" in lay.text
+
+
+async def test_a_refused_stored_preset_renders_the_search_page(engine: Engine) -> None:
+    """BACKLOG #5523: criteria that are not a preset object are now a 423 from the engine, where
+    they were a 400. The /ui layered search renders the search page with the refusal for a 423, as
+    it does for a 400, rather than raising it past the page. Control: the preset layers first."""
+    from messagefoundry.store import MessageStore
+
+    service = await _op(engine)
+    transport = httpx.ASGITransport(app=create_app(engine, auth=service, serve_ui=True))
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+        await c.post("/ui/login", data={"username": "op", "password": PW})
+        s = await c.post("/ui/messages/search/presets", data={"name": "acme", "content": "MRN999"})
+        assert s.status_code in (200, 303), s.text
+        r = await c.get("/ui/messages/search")
+        pid = r.text.split("/ui/messages/search/presets/", 1)[1].split("/delete", 1)[0]
+        lay = await c.get("/ui/messages/search/layered", params={"presets": pid})
+        assert lay.status_code == 200, lay.text  # control
+        assert isinstance(engine.store, MessageStore)  # a SQLite engine: the raw write needs _db
+        await engine.store._db.execute("UPDATE search_presets SET criteria='[]' WHERE id=?", (pid,))
+        await engine.store._db.commit()
+        lay = await c.get("/ui/messages/search/layered", params={"presets": pid})
+    assert lay.status_code == 423, lay.text
+    assert "Saved presets" in lay.text and "not a preset object" in lay.text

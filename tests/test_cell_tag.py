@@ -1061,7 +1061,7 @@ def test_criteria_that_are_not_a_preset_object_are_drift(
         assert [t for t, reason in seen if "not a preset object" in reason] == ["search_presets"]
 
 
-async def test_the_tag_failed_row_names_the_whole_row_id() -> None:
+async def test_the_tag_failed_row_names_the_whole_row_id(monkeypatch: pytest.MonkeyPatch) -> None:
     """BACKLOG #5523 item 26: the route's refusal row names the whole preset id, and the store's
     tag-failed row named only a 12-character prefix, so the two were linked by a prefix alone.
     The audit row now names the whole id; the alert and the error text keep the prefix."""
@@ -1071,11 +1071,23 @@ async def test_the_tag_failed_row_names_the_whole_row_id() -> None:
         async def record_audit(self, action: str, **kw: Any) -> None:
             rows.append(kw.get("detail"))
 
+    monkeypatch.setattr(cell_tag, "_reported_audit", {})
     whole = "0123456789abcdef0123456789abcdef"
     err = CellTagError("search_presets", "criteria", whole, None)
     await report_cell_tag_failure(_Sink(), err)
     assert [json.loads(d or "{}") for d in rows] == [{"cell": "criteria", "row": whole}]
     assert err.row_ref == whole[:12] and whole not in str(err) and whole not in err.alert_reason()
+    # A planted row that shares the 12-character prefix does not mute the real row's report: the
+    # memo is keyed by the row id, so each is audited in its own name.
+    decoy = whole[:12] + "-decoy"
+    await report_cell_tag_failure(_Sink(), CellTagError("search_presets", "criteria", decoy, None))
+    assert [json.loads(d or "{}")["row"] for d in rows] == [whole, decoy]
+    # A planted id is bounded, so it cannot grow the audit chain without limit.
+    long_id = "x" * 10_000
+    await report_cell_tag_failure(
+        _Sink(), CellTagError("search_presets", "criteria", long_id, None)
+    )
+    assert json.loads(rows[-1] or "{}")["row"] == "x" * 64
 
 
 def test_a_refused_cell_names_the_key_its_marker_names() -> None:

@@ -10775,8 +10775,8 @@ def create_app(
                 # write_audit_soft itself is not used: it logs the traceback, whose frames reach
                 # the route frame's decrypted `criterias`. Names the refusal's own status and
                 # cause, which the row would have held, at most once per preset, cause and failure
-                # class per interval: an outage fails every write. Later failures in that window
-                # leave no row and no log line.
+                # class per interval: an outage fails every write. A later failure in that window
+                # leaves no row and no line of its own; the next line names how many there were.
                 failed = type(exc).__name__
             except Exception as exc:  # noqa: BLE001 -- a defect must not replace the refusal owed
                 # A backstop for a fault outside that set, a defect in the chain seal say: logged
@@ -10798,11 +10798,13 @@ def create_app(
 
         def alert(preset_id: str, cause: str, key_id: str | None = None) -> None:
             # BACKLOG #5523 items 2 and 14: a refusal the store raised no alert for, once per
-            # preset and cause per interval. The sink's own per-subject cooldown applies on top.
-            if _layered_refusal_log.due((preset_id, f"alert:{cause}")):
+            # preset, cause and key per interval, so a refusal naming another key alerts again. The
+            # sink's own per-subject cooldown applies on top. Off-box, so the preset is named by
+            # the 12-character prefix the store's own alerts use.
+            if _layered_refusal_log.due((preset_id, f"alert:{cause}:{key_id}")):
                 alert_preset_refusal(
                     alert_sink_for(request.app.state),
-                    f"the layered search refused preset {preset_id}: {cause}"
+                    f"the layered search refused preset {preset_id[:12]}: {cause}"
                     + (f" (key {key_id})" if key_id else ""),
                 )
 
@@ -10883,7 +10885,8 @@ def create_app(
                 cause, key_id = type(exc).__name__, exc.key_id
                 keyless = isinstance(exc, KeylessSealedCellError)
                 alert(preset_id, cause, key_id)
-                if (more := _layered_due((preset_id, cause))) is not None:
+                # Keyed by the key id too, so a refusal naming another key is logged again.
+                if (more := _layered_due((preset_id, f"{cause}:{key_id}"))) is not None:
                     # A keyless open is most likely a store-wide setting: the log names the
                     # store's key configuration, not one key source, since the cell may be a
                     # Transit one or a plant (BACKLOG #5523 item 7).

@@ -308,7 +308,7 @@ async def test_a_stored_criteria_cell_that_is_not_a_preset_object_is_drift(
     tagged = await engine.store.list_audit(action=PRESET_TAG_FAILED_ACTION)
     assert [json.loads(a["detail"]) for a in tagged] == [{"cell": "criteria", "row": pid}]
     assert _refusal_alerts(caplog) == [
-        f"the layered search refused preset {pid}: MalformedCriteriaError"
+        f"the layered search refused preset {pid[:12]}: MalformedCriteriaError"
     ]
     assert "MRN999" not in caplog.text
 
@@ -747,7 +747,7 @@ async def test_a_transit_refusal_on_the_criteria_is_logged_at_error(
     assert await _refusal_audits(engine) == [refused, refused, refused]
     assert await engine.store.list_audit(action=PRESET_TAG_FAILED_ACTION) == []
     assert _refusal_alerts(caplog) == [
-        f"the layered search refused preset {pid}: CipherError (key mf-store-secret:vault:v3)"
+        f"the layered search refused preset {pid[:12]}: CipherError (key mf-store-secret:vault:v3)"
     ]
     assert "MRN999" not in caplog.text
 
@@ -898,7 +898,7 @@ async def test_a_corrupt_or_tag_failed_criteria_cell_answers_423(
         {"presets": 1, "refused": pid, "status": 423, "cause": kind, "key_id": _SYNTH_KEY_ID}
     ]
     expected = (
-        [f"the layered search refused preset {pid}: CorruptCellError (key {_SYNTH_KEY_ID})"]
+        [f"the layered search refused preset {pid[:12]}: CorruptCellError (key {_SYNTH_KEY_ID})"]
         if kind == "CorruptCellError"
         else []
     )

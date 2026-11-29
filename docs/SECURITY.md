@@ -5155,7 +5155,9 @@ The store refuses criteria it never writes: a NULL, empty or non-text cell, a se
 to an empty string, and text that is not a JSON object naming `target` and `limit`. Each is drift.
 The store logs a WARNING and writes the `integrity.preset_tag_failed` row, which names the same
 whole preset id, on every store. On a keyed store it also raises the `integrity_drift` alert. On a
-keyless store the route raises that alert instead, under the subject `search_presets-refused`.
+keyless store the route raises that alert instead, under the subject `search_presets-refused`. The
+shape check reads the shape only. A keyless store has no tag, so a planted object that names both
+keys still reads as a filter there.
 
 The route raises the same alert where the store raises none: a corrupt cell, a cell the store's
 keys cannot open, and a sealed cell on a store opened with no key. A key service outage answers 503
