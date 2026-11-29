@@ -847,23 +847,21 @@ async def cipher_bulk_off_loop[T](cipher: object, call: Callable[[], T]) -> T:
     """``call()`` never on the loop: on the Transit bulk pool when ``cipher`` blocks on I/O, as
     :func:`cipher_bulk_call` runs it, else in a worker thread (BACKLOG #5688).
 
-    For a bulk encrypt the caller reserved in the persisted invocation bound first. A cancelled
-    caller waits for the worker to end before the cancellation propagates, because the worker
-    keeps encrypting: returning at once would let a store close settle the bound while invocations
-    are still being spent, which under-counts them. The cost is that a stop waits out the whole
-    burst, every Transit round trip in it included. A second cancellation stops that wait, so the
-    burst is also tracked for the bound's settlement, which waits for it whatever happens to this
-    caller (:func:`~messagefoundry.store.gcm_bound.track_off_loop_burst`). A failure the worker
-    raises after the cancellation is logged by class, never dropped."""
+    For a bulk encrypt the caller reserved in the persisted invocation bound first. The burst is
+    tracked for the bound's settlement, which waits for the worker to end whatever happens to this
+    caller (:func:`~messagefoundry.store.gcm_bound.track_off_loop_burst`), so a cancelled caller
+    returns at once: the worker keeps running, and a store close still does not settle before it
+    ends. A failure the worker raises after the cancellation is logged by class, never dropped."""
+    run, on_done = track_off_loop_burst(cipher, call)
     work = asyncio.ensure_future(
-        _in_transit_bulk_pool(call) if cipher_blocks_on_io(cipher) else asyncio.to_thread(call)
+        _in_transit_bulk_pool(run) if cipher_blocks_on_io(cipher) else asyncio.to_thread(run)
     )
-    track_off_loop_burst(cipher, work)
+    work.add_done_callback(on_done)
     try:
+        # Shielded, so a cancelled caller leaves the worker's future to finish and be logged.
         return await asyncio.shield(work)
     except asyncio.CancelledError:
         work.add_done_callback(_log_abandoned_failure)
-        await asyncio.wait([work])
         raise
 
 

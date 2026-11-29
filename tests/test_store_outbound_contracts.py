@@ -135,5 +135,5 @@ def test_every_backend_dedups_and_reserves_before_it_seals(cls: Any) -> None:
     # (BACKLOG #5688); the server backends call reserve_invocations_ahead directly.
     token = "_reserve_burst_ahead(" if cls is MessageStore else "reserve_invocations_ahead("
     reserve = src.index(token)
-    seal = src.index("asyncio.to_thread(_seal, ")
+    seal = src.index("partial(_seal, ref, plaintext_chunks)")
     assert dedup < reserve < seal, cls.__name__

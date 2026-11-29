@@ -33,7 +33,7 @@ from typing import Any
 import pytest
 
 from messagefoundry.config.settings import StoreSettings
-from messagefoundry.store import MessageStore, crypto, row_seal
+from messagefoundry.store import MessageStore, crypto, gcm_bound, row_seal
 from messagefoundry.store.crypto import AesGcmCipher, IdentityCipher, generate_key, make_cipher
 from messagefoundry.store.postgres import PostgresStore
 from messagefoundry.store.sqlserver import SqlServerStore
@@ -140,28 +140,40 @@ async def test_sqlite_snapshot_reservation_keeps_the_checkpoint_lock_order(
         await store.close()
 
 
-async def test_a_cancelled_off_loop_burst_waits_for_its_worker() -> None:
-    """A cancelled write must not return while its worker still encrypts, or a close could settle
-    the bound before those invocations are spent."""
+async def test_a_settlement_waits_for_a_cancelled_burst_s_worker() -> None:
+    """A cancelled caller returns at once, but its worker keeps encrypting, so a settlement must
+    still wait for the worker rather than square the bound under it. The asyncio future is
+    cancelled too, as a shutdown that cancels every task does, which does not stop the thread."""
+    cipher = _aes()
     started = threading.Event()
     release = threading.Event()
     finished: list[bool] = []
+    adds: list[int] = []
+
+    async def add(key_id: str, count: int) -> int:
+        adds.append(count)
+        return 1_000_000 + count
+
+    await gcm_bound.checkpoint_invocations(cipher, add)  # hydrate, so the settle has work
 
     def burst() -> None:
         started.set()
         release.wait(5)
         finished.append(True)
 
-    task = asyncio.create_task(row_seal.cipher_bulk_off_loop(IdentityCipher(), burst))
+    task = asyncio.create_task(row_seal.cipher_bulk_off_loop(cipher, burst))
     while not started.is_set():
         await asyncio.sleep(0.01)
     task.cancel()
-    await asyncio.sleep(0.05)
-    assert not task.done(), "the cancellation returned while the worker was still running"
-    release.set()
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await asyncio.wait_for(task, timeout=5)
+    settle = asyncio.create_task(gcm_bound.checkpoint_invocations(cipher, add, settle=True))
+    await asyncio.sleep(0.1)
+    assert not settle.done(), "the settlement ran while the cancelled burst's worker still ran"
+    release.set()
+    await asyncio.wait_for(settle, timeout=5)
     assert finished == [True]
+    assert adds[-1] < 0, "the settlement did not refund the unspent reserve"
 
 
 # --- Postgres (offline) ----------------------------------------------------------------------------

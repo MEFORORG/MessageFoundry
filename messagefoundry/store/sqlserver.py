@@ -10751,7 +10751,7 @@ class SqlServerStore(ServerCipherWalk):
         names without them and ``@Resource`` takes at most 255 characters."""
         items = list(rows.items())  # read on the loop, so the worker never iterates a live mapping
         # O(rows) on its own, so it runs off the loop too, and before anything is reserved.
-        await asyncio.to_thread(self._guard_reference_widths, name, dict(items))
+        await asyncio.to_thread(lambda: self._guard_reference_widths(name, dict(items)))
         await reserve_invocations_ahead(self._cipher, self.add_cipher_invocations, len(items))
         cipher = self._cipher
 
@@ -13629,7 +13629,8 @@ class SqlServerStore(ServerCipherWalk):
         await reserve_invocations_ahead(
             self._cipher, self.add_cipher_invocations, len(plaintext_chunks)
         )
-        sealed = await asyncio.to_thread(_seal, ref, plaintext_chunks)
+        # Tracked, so the bound's settlement at close waits for the seal's worker (BACKLOG #5688).
+        sealed = await cipher_bulk_off_loop(self._cipher, partial(_seal, ref, plaintext_chunks))
         del plaintext_chunks
         now = time.time()
         async with self._acquire() as conn:

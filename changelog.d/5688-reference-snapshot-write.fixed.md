@@ -11,7 +11,9 @@
 - **An attachment put can no longer deadlock the SQLite store's writers.** `put_attachment`
   reserved its invocations with the bound's pass lock held and then waited on the store's writer
   lock, the reverse of the order a checkpoint takes them in. With a third writer holding the writer
-  lock while both queued, the two could wedge each other and every later writer. Every SQLite path
-  that takes both locks now takes the writer lock first. A store close also waits for an off-loop
-  encrypt burst still running before it settles the invocation bound, so it cannot refund reserve
-  the burst then spends.
+  lock while both queued, the two could wedge each other and every later writer. The attachment
+  put and the reference snapshot write now take the writer lock first, as the checkpoint, the
+  at-open seal and the rotation batch already did. On every backend, a store close also waits for
+  a reference snapshot's or an attachment put's off-loop encrypt burst still running before it
+  settles the invocation bound, so it cannot refund reserve that burst then spends. A cancelled
+  snapshot write now returns without waiting for its burst; the close still waits for it.

@@ -176,7 +176,6 @@ from messagefoundry.store.gcm_bound import (
     counts_under_dek,
     idle_checkpoint_total,
     reserve_invocations_ahead,
-    track_off_loop_burst,
 )
 from messagefoundry.store.keyprovider import KeyProviderError
 from messagefoundry.store.metadata import (
@@ -15010,9 +15009,10 @@ class MessageStore:
         # add_cipher_invocations took the pass lock first and the writer lock second, which could
         # deadlock against a checkpoint (BACKLOG #5688).
         await self._reserve_burst_ahead(len(plaintext_chunks))
-        seal = asyncio.ensure_future(asyncio.to_thread(_seal, ref, plaintext_chunks))
-        track_off_loop_burst(self._cipher, seal)  # the settlement at close waits for it
-        sealed = await seal
+        # Tracked, so the bound's settlement at close waits for the seal's worker (BACKLOG #5688).
+        sealed = await cipher_bulk_off_loop(
+            self._cipher, functools.partial(_seal, ref, plaintext_chunks)
+        )
         del plaintext_chunks
         now = time.time()
         async with _writer_guard(self._db, self._lock):
@@ -20801,10 +20801,11 @@ class MessageStore:
     # ``_add_cipher_invocations_locked``; it is never handed ``add_cipher_invocations``, which would
     # take the writer lock under the pass lock. A path that took the pass lock and then queued on the
     # writer lock behind one holding the writer lock and waiting on the pass lock would wedge both,
-    # and with them every later writer on the store. The paths that take both:
-    # ``checkpoint_cipher_invocations`` and ``_reserve_burst_ahead`` (which ``put_attachment`` and
-    # ``write_reference_snapshot`` call) enter through ``_writer_guard``; ``_seal_surface`` and
-    # ``_charge_bound_batch`` run with the writer lock held by their caller.
+    # and with them every later writer on the store. A new path that takes both must keep this
+    # order. The paths that take both include at least ``checkpoint_cipher_invocations`` and
+    # ``_reserve_burst_ahead`` (which ``put_attachment`` and ``write_reference_snapshot`` call),
+    # which enter through ``_writer_guard``, and ``_seal_surface`` and ``_charge_bound_batch``,
+    # which run with the writer lock held by their caller.
 
     async def add_cipher_invocations(self, key_id: str, count: int) -> int:
         """Atomically add ``count`` invocations to ``key_id``'s persisted total; return the new total.

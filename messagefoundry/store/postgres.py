@@ -8468,7 +8468,10 @@ class PostgresStore(ServerCipherWalk):
         await reserve_invocations_ahead(
             self._cipher, self.add_cipher_invocations, len(plaintext_chunks)
         )
-        sealed = await asyncio.to_thread(_seal, ref, plaintext_chunks)
+        # Tracked, so the bound's settlement at close waits for the seal's worker (BACKLOG #5688).
+        sealed = await cipher_bulk_off_loop(
+            self._cipher, functools.partial(_seal, ref, plaintext_chunks)
+        )
         del plaintext_chunks
         now = time.time()
         # READ COMMITTED pinned, so the ON CONFLICT below waits out a concurrent put and inserts
