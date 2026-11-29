@@ -75,10 +75,14 @@ def _write(tmp_path: Path, states: dict[str, str]) -> Path:
     return p
 
 
-def test_all_active_passes(tmp_path: Path) -> None:
-    """The healthy case — and the baseline the failure cases are measured against."""
+def test_all_active_passes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The healthy case — and the baseline the failure cases are measured against.
+
+    It also prints the all-clear line, the positive control for the tests that assert its absence.
+    """
     states = dict.fromkeys(_required_workflow_files(), "active")
     assert main(["--states-json", str(_write(tmp_path, states))]) == 0
+    assert "required contexts belong to active workflows." in capsys.readouterr().out
 
 
 def test_one_disabled_workflow_is_caught(
@@ -127,11 +131,15 @@ def test_disabled_inactivity_counts_too(tmp_path: Path) -> None:
     assert main(["--states-json", str(_write(tmp_path, states))]) == 1
 
 
-def test_an_empty_workflow_list_fails_closed(tmp_path: Path) -> None:
+def test_an_empty_workflow_list_fails_closed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     """ "The API returned nothing" must never read as "everything is fine"."""
     p = tmp_path / "empty.json"
     p.write_text(json.dumps({"total_count": 0, "workflows": []}), encoding="utf-8")
     assert main(["--states-json", str(p)]) == 2
+    # The positive control for the strays-only test, which asserts this line's absence.
+    assert "the API returned ZERO workflows" in capsys.readouterr().err
 
 
 def test_an_unreadable_payload_fails_closed(tmp_path: Path) -> None:
@@ -428,6 +436,8 @@ def test_a_path_off_the_allowlist_exits_2(monkeypatch: pytest.MonkeyPatch, templ
 
 #: Each spelling the allowlist refuses although nothing about it is a required file: an unrelated
 #: workflow a branch could add, such as one whose name holds a space or an ampersand.
+_UNCHECKED = "required context not checked, because a workflow entry fault may hide its state"
+
 _STRAY = [
     pytest.param(".github/workflows/Build & Test.yml", id="ampersand-and-spaces"),
     pytest.param(".github/workflows/build test.yml", id="space"),
@@ -460,14 +470,18 @@ def test_a_stray_path_still_reports_a_disabled_required_workflow(
 def test_a_stray_path_still_reports_an_absent_required_workflow(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stray: str
 ) -> None:
-    """The same for the other finding kind: a required workflow the server does not list."""
+    """The other finding kind: a required workflow with no readable entry is still named.
+
+    Named as not checked rather than absent, because the refused entry may be that file.
+    """
     entries = _active_entries()
     name = Path(str(entries[0]["path"])).name
     odd = {"path": stray, "state": "active"}
     _stub_gh(monkeypatch, json.dumps([{"workflows": [odd, *entries[1:]]}]))
     assert main(["--repo", "owner/name"]) == 2
     err = capsys.readouterr().err
-    assert f"workflow {name} not present on the server" in err, err
+    assert f"{_UNCHECKED}: " in err and f"(workflow {name})" in err, err
+    assert "not present on the server" not in err, err
     assert f"workflow path {stray!r} is not canonical" in err, err
 
 
@@ -540,7 +554,7 @@ def test_only_strays_is_not_reported_as_zero_workflows(
     assert main(["--repo", "owner/name"]) == 2
     err = capsys.readouterr().err
     assert "ZERO workflows" not in err, err
-    assert "not present on the server" in err, err
+    assert _UNCHECKED in err, err
     for stray in strays:
         assert f"workflow path {stray!r} is not canonical" in err, err
 
@@ -560,29 +574,113 @@ def test_a_stray_repeated_by_a_page_shift_is_named_once(
 def test_a_faulty_required_entry_does_not_hide_a_disabled_one(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A fault on one required file's entry leaves it absent; another file's disabled state still prints."""
+    """A fault on one required file's entry leaves it not checked; another file's disabled state prints."""
     entries = _active_entries()
+    faulty = Path(str(entries[0]["path"])).name
     disabled = Path(str(entries[1]["path"])).name
-    entries[0] = {**entries[0], "path": f".github/workflows/ {Path(str(entries[0]['path'])).name}"}
+    entries[0] = {**entries[0], "path": f".github/workflows/ {faulty}"}
     entries[1] = {**entries[1], "state": "disabled_manually"}
     _stub_gh(monkeypatch, json.dumps([{"workflows": entries}]))
     assert main(["--repo", "owner/name"]) == 2
     err = capsys.readouterr().err
     assert f"{disabled}  [state='disabled_manually']" in err, err
-    assert "not present on the server" in err, err
+    assert f"(workflow {faulty})" in err and _UNCHECKED in err, err
 
 
-def test_a_conflict_listed_active_first_still_reports_the_disabled_record(
+def test_a_disguised_required_entry_is_not_called_absent(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The sweep reads the non-active record of a conflicting required file, not the first seen."""
+    """Review round-f561f51431 finding 2: the server lists the file, under a spelling it refuses.
+
+    "not present on the server" would send an operator after a missing file instead of a bad entry.
+    """
+    entries = _active_entries()
+    name = Path(str(entries[0]["path"])).name
+    entries[0] = {**entries[0], "path": f".github/workflows/ {name}"}
+    _stub_gh(monkeypatch, json.dumps([{"workflows": entries}]))
+    assert main(["--repo", "owner/name"]) == 2
+    err = capsys.readouterr().err
+    assert "not present on the server" not in err, err
+    assert f"{_UNCHECKED}: " in err and f"(workflow {name})" in err, err
+
+
+def _error_lines(err: str) -> list[str]:
+    return [line for line in err.splitlines() if line.startswith("::error::")]
+
+
+def test_a_fault_on_every_entry_names_the_cause_first(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Review round-f561f51431 finding 1: every entry refused, so no state was read at all.
+
+    No required file may be called absent, and the cause must be the first annotation, inside
+    GitHub's per-step cap of 10.
+    """
+    entries = [{**entry, "path": "/" + str(entry["path"])} for entry in _active_entries()]
+    _stub_gh(monkeypatch, json.dumps([{"workflows": entries}]))
+    assert main(["--repo", "owner/name"]) == 2
+    err = capsys.readouterr().err
+    assert "not present on the server" not in err, err
+    first = _error_lines(err)[0]
+    assert "could not read workflow state" in first and "is not canonical" in first, err
+
+
+def test_a_conflict_on_every_required_file_is_not_the_vault_shape(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Review round-f561f51431 finding 3: every required file listed both active and deleted.
+
+    Which record is true is unknown, so neither the EVERY banner nor the re-enable hint may fire,
+    and the conflicts, the true cause, come first.
+    """
+    entries = _active_entries()
+    deleted = [{**entry, "state": "deleted"} for entry in entries]
+    _stub_gh(monkeypatch, json.dumps([{"workflows": entries}, {"workflows": deleted}]))
+    assert main(["--repo", "owner/name"]) == 2
+    err = capsys.readouterr().err
+    assert "EVERY required context" not in err, err
+    assert "gh workflow enable" not in err, err
+    assert "[state='deleted']" not in err, err
+    assert "is listed with conflicting states" in _error_lines(err)[0], err
+
+
+def test_two_different_malformed_entries_are_both_counted(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One line each, though the message names neither entry, so fixing one does not hide the other."""
+    bad = [{"path": "x", "state": 1}, {"path": 2, "state": "active"}]
+    _stub_gh(monkeypatch, json.dumps([{"workflows": [*bad, *_active_entries()]}]))
+    assert main(["--repo", "owner/name"]) == 2
+    assert capsys.readouterr().err.count("lacks a usable `path` or `state`") == 2
+
+
+def test_a_broken_read_inside_an_entry_still_aborts(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A RecursionError is a broken read, not one bad entry, so it is not collected as a fault."""
+
+    def recurse(_: str) -> str | None:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr("scripts.ci.check_required_workflow_state._direct_workflow_file", recurse)
+    _stub_gh(monkeypatch, json.dumps([{"workflows": _active_entries()}]))
+    assert main(["--repo", "owner/name"]) == 2
+    out, err = capsys.readouterr()
+    assert "RecursionError" in err, err
+    assert "checked" not in out, out
+
+
+def test_a_conflict_listed_active_first_is_named_not_passed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The first record seen does not decide a conflicting required file: it is named not checked."""
     entries = _active_entries()
     name = Path(str(entries[0]["path"])).name
     later = {**entries[0], "state": "disabled_manually"}
     _stub_gh(monkeypatch, json.dumps([{"workflows": entries}, {"workflows": [later]}]))
     assert main(["--repo", "owner/name"]) == 2
     err = capsys.readouterr().err
-    assert f"{name}  [state='disabled_manually']" in err, err
+    assert f"{_UNCHECKED}: " in err and f"(workflow {name})" in err, err
     assert f"workflow {name} is listed with conflicting states" in err, err
 
 
