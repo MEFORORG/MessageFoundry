@@ -177,8 +177,12 @@ def _seeder(tmp_path: Path) -> Path:
     return p
 
 
-def seed(repo: Path, tmp_path: Path, specs: list[dict[str, Any]]) -> dict[str, Any]:
+def seed(
+    repo: Path, tmp_path: Path, specs: list[dict[str, Any]], *, box_cwd: Path | None = None
+) -> dict[str, Any]:
     """Write messages straight into the inbox, the way anything running as this user can.
+
+    ``box_cwd`` addresses the box of another worktree of ``repo``, in the same queue.
 
     Deliberately NOT via ``mail.ps1 -Send`` for most tests: the send-side body cap is advisory and is
     bypassed by exactly this route, so the caps arm has to use it. It mints ids and claim tokens by
@@ -195,7 +199,7 @@ def seed(repo: Path, tmp_path: Path, specs: list[dict[str, Any]]) -> dict[str, A
             "-Root",
             str(mail_root(repo)),
             "-Cwd",
-            str(repo),
+            str(box_cwd or repo),
             "-KeyLib",
             str(MAIL_KEY),
             "-ClaimLib",
@@ -366,9 +370,9 @@ def receipts(repo: Path) -> list[str]:
     return sorted(p.name for p in d.glob("*.json")) if d.is_dir() else []
 
 
-def box_files(repo: Path, key: str, sub: str) -> list[str]:
+def box_files(repo: Path, key: str, sub: str, pattern: str = "*.json") -> list[str]:
     d = mail_root(repo) / "box" / key / sub
-    return sorted(p.name for p in d.glob("*.json")) if d.is_dir() else []
+    return sorted(p.name for p in d.glob(pattern)) if d.is_dir() else []
 
 
 def tree(root: Path) -> set[str]:

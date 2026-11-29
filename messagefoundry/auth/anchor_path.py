@@ -459,6 +459,30 @@ def _strip_win_prefix(path: str) -> str | None:
     path keeps its prefix, since it has no other spelling. Any other device path answers ``None``.
 
     The shapes refused for vault BACKLOG #5515 are listed once, in :func:`windows_chain`."""
+    stripped = _strip_win_prefix_keeping_reserved(path)
+    # Stripped, a reserved name after the drive, share or volume (``NUL``, ``ca.pem.``) would be
+    # read by Win32's rules, and by abspath's, not as the name the open reads.
+    if stripped is not None and path.startswith(_WIN_PREFIXES) and ntpath.isreserved(stripped):
+        return None
+    return stripped
+
+
+_WIN_PREFIXES = ("\\\\?\\", "\\\\.\\", "\\??\\")
+
+
+def _reserved_after_prefix(path: str) -> str | None:
+    """The stripped form of a device-prefixed ``path`` that :func:`_strip_win_prefix` refuses only
+    because a name after its drive, share or volume is one ``ntpath.isreserved`` reports, or
+    ``None``. :func:`windows_chain` walks it up to that name, so the folders the open passes
+    through first are still judged, and then refuses it definitely (vault BACKLOG #5197)."""
+    stripped = _strip_win_prefix_keeping_reserved(path)
+    if stripped is not None and path.startswith(_WIN_PREFIXES) and ntpath.isreserved(stripped):
+        return stripped
+    return None
+
+
+def _strip_win_prefix_keeping_reserved(path: str) -> str | None:
+    """:func:`_strip_win_prefix` without its reserved-name refusal."""
     # A normalized device prefix: ``\\.\`` or ``\\?\`` in any mix of slashes, but not the verbatim
     # all-backslash ``\\?\``.
     head = path[:4]
@@ -468,22 +492,18 @@ def _strip_win_prefix(path: str) -> str | None:
         and _climbs_out_of_device(path[4:])
     ):
         return None
-    for prefix in ("\\\\?\\", "\\\\.\\", "\\??\\"):
+    for prefix in _WIN_PREFIXES:
         if path.startswith(prefix):
             rest = path[len(prefix) :]
             if prefix != "\\\\.\\" and not _verbatim_rest_is_plain(rest):
                 return None
             if rest[:4].upper() == "UNC\\":
-                stripped = "\\\\" + rest[4:]
-            elif len(rest) >= 2 and rest[1] == ":" and rest[0].isascii() and rest[0].isalpha():
-                stripped = rest
-            elif rest[:7].lower() == "volume{":
-                stripped = "\\\\?\\" + rest
-            else:
-                return None
-            # Stripped, a reserved name after the drive, share or volume (``NUL``, ``ca.pem.``)
-            # would be read by Win32's rules, and by abspath's, not as the name the open reads.
-            return None if ntpath.isreserved(stripped) else stripped
+                return "\\\\" + rest[4:]
+            if len(rest) >= 2 and rest[1] == ":" and rest[0].isascii() and rest[0].isalpha():
+                return rest
+            if rest[:7].lower() == "volume{":
+                return "\\\\?\\" + rest
+            return None
     return path
 
 
@@ -502,11 +522,23 @@ def _strip_nt_target(target: str) -> str | None:
     """A link or ``subst`` target, an NT path, in the form the walk reads, or ``None`` for one
     :func:`windows_chain`'s vault BACKLOG #5515 list refuses."""
     head = target[:4].replace("/", "\\")
-    if head in ("\\\\.\\", "\\\\?\\", "\\??\\") and not (
+    if head in _WIN_PREFIXES and not (
         target[:4] in ("\\\\?\\", "\\??\\") and _verbatim_rest_is_plain(target[4:])
     ):
         return None
     return _strip_win_prefix(target)
+
+
+def _reserved_nt_target(target: str) -> str | None:
+    """A link or ``subst`` target :func:`_strip_nt_target` refuses only for a reserved name
+    after its prefix, stripped, or ``None``. The kernel reads such a target as written, so the
+    walk reads the folders before that name and then refuses definitely (:func:`_walk_chain`),
+    as for a path of that kind. A bare drive after the prefix (``\\??\\C:NUL``) is not one: it
+    keeps the cause :func:`_strip_nt_target`'s ``None`` gives."""
+    if target[:4] not in ("\\\\?\\", "\\??\\") or not _verbatim_rest_is_plain(target[4:]):
+        return None
+    held = _reserved_after_prefix(target)
+    return None if held is None or _drive_relative(held) else held
 
 
 #: The DOS device names, as ``ntpath.isreserved`` reads them. Win32 opens one as the device where
@@ -528,6 +560,17 @@ def _is_dos_device_name(name: str) -> bool:
 
 _DEVICE_NAME = "a name in the path is a DOS device name, which Windows may open as the device"
 _TRAILING = "a name in the path ends in a space or a dot"
+_RESERVED = (
+    "the text after a device prefix holds a name that is a DOS device name, ends in a space or a "
+    "dot, or holds a character Windows reserves, such as a colon, which the walk cannot read as "
+    "the object the open reads"
+)
+
+
+def _is_reserved_name(name: str) -> bool:
+    """Whether the one ``name`` is one ``ntpath.isreserved`` reports. Rooted first, so a name
+    holding a colon is read as a name, not as a drive."""
+    return ntpath.isreserved("\\" + name)
 
 
 def walk_name_cause(name: str, child: str, *, device: bool) -> WalkCause | None:
@@ -651,6 +694,31 @@ SHARE_CAUSE = "the path is on a network share, whose permissions this host canno
 #: account can add links onto a share, and a list of object roots always trails that namespace,
 #: so the walk does not read it as a folder on the link's drive (vault BACKLOG #5197 item 9).
 _ROOTED_LINK = "a link points at a rooted path with no drive"
+_LINK_UNREAD = "a link points at a path this check does not read"
+_SUBST_UNREAD = "a drive stands for a path this check does not read"
+#: The cause kinds :func:`windows_path_verdict` reads as a definite finding, not an indeterminate
+#: one, so a matching pin cannot load the anchor past them at ``enforce`` (vault BACKLOG #5197).
+#: Each comes from the spelling of the path, of the working directory a relative path is joined
+#: to, or of a link or ``subst`` target on it, which the walk does not read as the object the open
+#: reaches, so no read the host could make would settle it. At least a share, a name the probe
+#: could not read, a volume or drive the walk cannot judge, a folder that is not a directory,
+#: and too many links stay indeterminate: those are about what the host could not read, not about
+#: the spelling. Every cause not in this set is indeterminate. This over-refuses at least a
+#: spelling Win32 would open as the same object, such as a folder ``x.`` it trims to ``x``, and a
+#: link into a namespace the walk does not read, which may have no other spelling.
+DEFINITE_CAUSE_KINDS = frozenset(
+    {
+        _DEVICE_NAME,
+        _RESERVED,
+        _TRAILING,
+        _STREAM,
+        _DEVICE_PATH,
+        _DRIVE_RELATIVE,
+        _ROOTED_LINK,
+        _LINK_UNREAD,
+        _SUBST_UNREAD,
+    }
+)
 
 
 def _no_volume_cause(_root: str) -> str | None:
@@ -669,9 +737,16 @@ def windows_chain(
     volume_cause: Callable[[str], str | None] = _no_volume_cause,
     drive_target: Callable[[str], str | None] = _no_drive_target,
     last_is_folder: bool = False,
+    walk_reserved: bool = True,
 ) -> tuple[list[tuple[str, str]], WalkCause | None]:
     """The chain of ``(object path, kind)`` from the volume root to the anchor, and a cause when the
     walk could not finish. The cause is a :class:`WalkCause`, whose ``kind`` names no path.
+
+    ``walk_reserved=False`` turns off the walk into a device-prefixed path, link or ``subst``
+    target that holds a reserved name: such a text ends the walk at once with
+    :data:`_DEVICE_PATH`, :data:`_LINK_UNREAD` or :data:`_SUBST_UNREAD`, as before vault BACKLOG
+    #5197. A caller that reads a walk that ends at a missing folder as a clear, as the ODBC
+    file-keyword check does, passes it, so such a text is never cleared.
 
     ``last_is_folder`` says the open passes through the path's last name as a folder, as a caller
     that walks the folder holding a file, or a folder whose entries a driver opens, does. A DOS
@@ -716,7 +791,15 @@ def windows_chain(
       volume, a name ``ntpath.isreserved`` reports: at least a DOS device name, a name ending in
       a space or a dot, and one holding a ``:`` or a wildcard. A verbatim prefix skips Win32's
       rules for those names, and a ``\\\\.\\`` prefix its device-name rule, so the open reads a
-      file named ``NUL`` where the stripped text reads the device.
+      file named ``NUL`` where the stripped text reads the device. The walk still reads the
+      folders before the first such name, by the stripped text, and stops there with the
+      definite :data:`_RESERVED` cause (vault BACKLOG #5197). It answers that cause too where
+      the walk finishes without reaching the name, and from a link or ``subst`` target of this
+      kind on, for every name after it. A walk that stops earlier keeps its own cause, so a
+      share or a folder the host could not read before the name stays indeterminate. A path or target that an earlier rule in this list refuses, or
+      that is a bare drive after its prefix, gets that rule's cause instead, with nothing read.
+    - Of these causes, the ones in :data:`DEFINITE_CAUSE_KINDS` are definite findings in
+      :func:`windows_path_verdict`, and every other cause is indeterminate.
     - Any path, prefixed or not, that reaches a DOS device name (:data:`_DOS_DEVICE_NAMES`) as a
       folder, or as its last name once a link or ``subst`` target is spliced in. The walk probes
       and reads each object by its own Win32 text, which opens the device, where the open passes
@@ -732,10 +815,25 @@ def windows_chain(
 
     These over-refuse: at least a device name a ``..`` after it removes under ``\\\\.\\``, a
     last name the open reads as the device too once a link or ``subst`` drive is passed, and, on
-    Windows 11, the names it no longer reserves.
+    Windows 11, the names it no longer reserves. Each is refused definitely, so a matching pin
+    does not load past it either.
 
     A path that reaches a share ends with :data:`SHARE_CAUSE`."""
     full = _strip_win_prefix(path)
+    held = _reserved_after_prefix(path) if full is None and walk_reserved else None
+    if held is not None and not _drive_relative(held):
+        # The open reads every name after the prefix as written, so the walk reads the folders
+        # before the first reserved one, which Win32 opens as the same objects, and then refuses
+        # definitely: a reserved name it cannot open by its own text, under a folder anyone can
+        # write, must not pass on a pin (vault BACKLOG #5197).
+        return _walk_chain(
+            held,
+            probe,
+            volume_cause,
+            drive_target,
+            last_is_folder=last_is_folder,
+            verbatim=True,
+        )
     # A prefixed drive with no separator after it (``\\?\C:``, ``\\.\C:``) is the volume device,
     # not a drive-relative path.
     if full is None or (full != path and _drive_relative(full)):
@@ -749,11 +847,68 @@ def windows_chain(
         cwd_text = cwd() if callable(cwd) else cwd
         base = _strip_win_prefix(cwd_text)
         if base is None or (
-            cwd_text[:4].replace("/", "\\") in ("\\\\.\\", "\\\\?\\", "\\??\\")
+            cwd_text[:4].replace("/", "\\") in _WIN_PREFIXES
             and _prefixed_cwd_refuses(base, full, cwd_text[4:])
         ):
             return [], WalkCause.plain(_DEVICE_PATH)
         full = ntpath.join(base, full)
+    return _walk_chain(
+        full,
+        probe,
+        volume_cause,
+        drive_target,
+        last_is_folder=last_is_folder,
+        verbatim=False,
+        walk_reserved=walk_reserved,
+    )
+
+
+def _walk_chain(
+    full: str,
+    probe: WinProbe,
+    volume_cause: Callable[[str], str | None],
+    drive_target: Callable[[str], str | None],
+    *,
+    last_is_folder: bool,
+    verbatim: bool,
+    walk_reserved: bool = True,
+) -> tuple[list[tuple[str, str]], WalkCause | None]:
+    """:func:`windows_chain`'s walk of ``full``, a rooted path with no prefix left to strip but a
+    volume GUID's. ``verbatim`` says the open reads every name as written, as after a device
+    prefix holding a reserved name; a link or ``subst`` target of that kind sets it from its
+    splice on. Once set, a name ``ntpath.isreserved`` reports ends the walk before it is probed,
+    with the definite :data:`_RESERVED` cause (vault BACKLOG #5197). A walk that finishes
+    without reaching one, as where a ``..`` after it removes it, ends with that cause too, since
+    the text still held it. A walk that stops earlier keeps its own cause, as the same path with
+    no reserved name would: a share, a volume or a name the host could not read stays
+    indeterminate, and a spelling cause is definite already."""
+    mode = [verbatim]
+    chain, cause = _walk_names(
+        full,
+        probe,
+        volume_cause,
+        drive_target,
+        last_is_folder=last_is_folder,
+        verbatim=mode,
+        walk_reserved=walk_reserved,
+    )
+    if mode[0] and cause is None:
+        return chain, WalkCause.plain(_RESERVED)
+    return chain, cause
+
+
+def _walk_names(
+    full: str,
+    probe: WinProbe,
+    volume_cause: Callable[[str], str | None],
+    drive_target: Callable[[str], str | None],
+    *,
+    last_is_folder: bool,
+    verbatim: list[bool],
+    walk_reserved: bool,
+) -> tuple[list[tuple[str, str]], WalkCause | None]:
+    """:func:`_walk_chain`'s loop. ``verbatim`` is its one-item flag, which a reserved link or
+    ``subst`` target sets."""
     chain: list[tuple[str, str]] = []
     seen: set[str] = set()
 
@@ -802,10 +957,13 @@ def windows_chain(
                 return chain, WalkCause.plain(_TOO_MANY_HOPS)
             target = _strip_nt_target(substituted)
             if not target:
-                return chain, WalkCause(
-                    f"the drive {drive} stands for a path this check does not read",
-                    "a drive stands for a path this check does not read",
-                )
+                target = _reserved_nt_target(substituted) if walk_reserved else None
+                if not target:
+                    return chain, WalkCause(
+                        f"the drive {drive} stands for a path this check does not read",
+                        _SUBST_UNREAD,
+                    )
+                verbatim[0] = True
             # The target with the rest of the path, not the target alone: a letter defined onto a
             # bare drive (``\??\C:``) makes ``S:\ca.pem`` read as ``C:\ca.pem``, which is rooted.
             # A drive-relative result (``\??\C:certs``) is refused at the top of the next pass.
@@ -821,6 +979,8 @@ def windows_chain(
         spliced = False
         for i, name in enumerate(parts):
             child = ntpath.join(cur, name)
+            if verbatim[0] and _is_reserved_name(name):
+                return chain, WalkCause(f"{child!r}: {_RESERVED}", _RESERVED)
             # A device name is refused where the open passes through it as a folder, or reads a
             # file of that name after a link or a subst splice. The caller's own last name is the
             # device for the open too, so it is walked unless the caller says the open passes
@@ -846,10 +1006,13 @@ def windows_chain(
                     return chain, WalkCause.plain(_TOO_MANY_HOPS)
                 spliced_target = _strip_nt_target(target or "")
                 if not spliced_target:
-                    return chain, WalkCause(
-                        f"the link {child!r} points at a path this check does not read",
-                        "a link points at a path this check does not read",
-                    )
+                    spliced_target = _reserved_nt_target(target or "") if walk_reserved else None
+                    if not spliced_target:
+                        return chain, WalkCause(
+                            f"the link {child!r} points at a path this check does not read",
+                            _LINK_UNREAD,
+                        )
+                    verbatim[0] = True
                 if _drive_relative(spliced_target):
                     return chain, WalkCause.plain(_DRIVE_RELATIVE)
                 if spliced_target[:1] in ("\\", "/") and spliced_target[1:2] not in ("\\", "/"):
@@ -886,13 +1049,15 @@ def windows_path_verdict(
 ) -> PathVerdict:
     """Evaluate the whole Windows chain. Pure: every input that touches the host is injected.
     :func:`windows_chain` says what ``volume_cause`` and ``drive_target`` answer. Every object the
-    walk reached is evaluated, even when the walk stopped early."""
+    walk reached is evaluated, even when the walk stopped early. A cause is an indeterminate
+    finding, which a matching pin may load past at ``enforce``, except one of
+    :data:`DEFINITE_CAUSE_KINDS`, which is definite."""
     chain, cause = windows_chain(
         path, cwd, probe, volume_cause=volume_cause, drive_target=drive_target
     )
     findings: list[ChainFinding] = []
     if cause is not None:
-        findings.append(ChainFinding(path, PATH, False, cause))
+        findings.append(ChainFinding(path, PATH, cause.kind in DEFINITE_CAUSE_KINDS, cause))
     for obj, kind in chain:
         findings.extend(evaluate_windows_object(obj, kind, read_security(obj, kind), trust))
     found = _dedupe(findings, fold_case=True)

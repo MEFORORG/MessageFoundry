@@ -1846,8 +1846,18 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
     # stands and is kept here: it refuses an insecure hop and has messagefoundry/odbc_dsn.py append
     # Encrypt= and TrustServerCertificate= to a DSN string (BACKLOG #3714), a first-party TLS posture
     # decision with no crypto-shaped expression for any pattern instrument to match (an INSTRUMENT
-    # LIMIT, named in BACKLOG #1164).
-    "messagefoundry/transports/database.py": frozenset({"key_cert:via messagefoundry.keywrap"}),
+    # LIMIT, named in BACKLOG #1164). Vault BACKLOG #3090 step 7: each pool connect of a generic
+    # lane runs the lane anchor check on its sslca (trust_anchors.refuse_lane_anchor_at_connect),
+    # which hashes the file and judges its content, as the lane check at build does.
+    "messagefoundry/transports/database.py": frozenset(
+        {
+            "key_cert:via messagefoundry.keywrap",
+            "compare:via messagefoundry.auth.trust_anchors",  # the pin compare in evaluate_anchor
+            "hash:via messagefoundry.auth.trust_anchors",
+            "key_cert:via messagefoundry.auth.trust_anchors",
+            "tls_context:via messagefoundry.auth.trust_anchors",
+        }
+    ),
     "messagefoundry/transports/dicom.py": frozenset(
         {
             "sign_verify:via messagefoundry.config.tls_policy",
@@ -3333,6 +3343,12 @@ POWERSHELL_OPERATION_INVENTORY: dict[str, frozenset[str]] = {
     # Fixed-length file names for a session's worktree pin and a notice's throttle stamp, from a
     # session id or a notice key.
     "scripts/hooks/_hookinput.ps1": frozenset({"hash:SHA256"}),
+    # SHA-256 of the -WakeOut delivery file, compared by mail-watch.ps1 before it forwards the
+    # file. Not a secret and not a signature.
+    "scripts/hooks/mail-drain.ps1": frozenset({"hash:SHA256"}),
+    # The other half of the mail-drain.ps1 row's check: the SHA-256 of the wake file it read back,
+    # compared with the one the drain printed.
+    "scripts/hooks/mail-watch.ps1": frozenset({"hash:SHA256"}),
     # Three CSPRNG bytes as the suffix of a decision record id, after its millisecond UTC stamp, so
     # two records written in the same millisecond are unlikely to collide (24 bits, so not
     # impossible). A collision costs at least a record: the log's reader keys records by id, and

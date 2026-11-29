@@ -37,6 +37,8 @@ from messagefoundry.verify.model import (
 if TYPE_CHECKING:
     import urllib.request
 
+    from messagefoundry.auth.anchor_path import PathVerdict
+
 #: The ladder's rungs, in the order :func:`~messagefoundry.auth.oidc.claims.validate_id_token` walks
 #: them, each with the closed-set reason slugs that indict it. Order is load-bearing: it is what lets
 #: a single call yield a verdict per rung.
@@ -340,6 +342,30 @@ _PATH_WORDS = {
     False: "replaceable through its path",
     None: "could not be settled",
 }
+#: What the row says for a definite finding about the path's spelling
+#: (``anchor_path.DEFINITE_CAUSE_KINDS``, vault BACKLOG #5197), beside a replaceable folder or not.
+#: No pin and no fix to a folder's access list clears it, so the row names the engine's own fix,
+#: to move and respell the anchor. No semicolon: the row's evidence separates its fields with one.
+_SPELLING_WORDS = (
+    "spelled in a way the check does not read as the file the engine opens, so move it to a "
+    "folder only administrators and the engine's account can change, named by a plain drive path "
+    "with no device prefix and no DOS device name or other reserved name on the way"
+)
+
+
+def _path_words(path_ok: bool | None, check: PathVerdict | None) -> str:
+    """The row's words for the path verdict. A definite verdict with any path-wide definite finding
+    (kind ``path``) is a spelling refusal, whatever else was found: the engine's fix for it is the
+    move and respell, as its own refusal says."""
+    from messagefoundry.auth.anchor_path import PATH
+
+    if (
+        path_ok is False
+        and check is not None
+        and any(f.insecure and f.kind == PATH for f in check.findings)
+    ):
+        return _SPELLING_WORDS
+    return _PATH_WORDS[path_ok]
 
 
 #: The ``fed.idp_tls`` row's id and title.
@@ -436,7 +462,7 @@ def _tls_row(
     evidence = (
         f"{ANCHOR_DIGEST}={verdict.fingerprint}; pin="
         f"{'not set' if verdict.pin_ok is None else 'matches'}; "
-        f"acl={_ACL_WORDS[verdict.acl_ok]}; path={_PATH_WORDS[verdict.path_ok]}; checked as {account}"
+        f"acl={_ACL_WORDS[verdict.acl_ok]}; path={_path_words(verdict.path_ok, check)}; checked as {account}"
     )
     caller = (
         f" Checked as {account}, not as the service account, and the path check trusts the "
@@ -456,7 +482,7 @@ def _tls_row(
         title,
         Status.MANUAL,
         f"pinned to {ca}, but ACL: {_ACL_WORDS[verdict.acl_ok]}; path: "
-        f"{_PATH_WORDS[verdict.path_ok]}. The engine loads it without refusing at this "
+        f"{_path_words(verdict.path_ok, check)}. The engine loads it without refusing at this "
         "[security].enforcement setting, so a person must confirm it." + caller,
         evidence=evidence,
     ), opener

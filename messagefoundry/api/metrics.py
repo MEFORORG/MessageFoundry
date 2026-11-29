@@ -537,7 +537,7 @@ class _MetricsCollector:
 
         in_pipeline = _gauge(
             "messagefoundry_in_pipeline",
-            "Current not-done rows across every stage (ingress + routed + outbound).",
+            "Current not-done rows across every stage (ingress + routed + outbound + response).",
         )
         in_pipeline.add_metric([], float(s.in_pipeline))
         yield in_pipeline

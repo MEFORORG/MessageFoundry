@@ -268,10 +268,13 @@ def test_postgres_blanks_the_token_and_erases_the_reply_from_one_eligible_read()
         if isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.JoinedStr)
     ]
     [statement] = [t for t in texts if "UPDATE response SET body=NULL" in t]
-    assert "WITH elig AS ({eligible})" in statement  # the one read of the eligible set
+    assert "WITH elig AS MATERIALIZED ({eligible})" in statement  # the one read of the eligible set
     assert statement.count("{eligible}") == 1
     assert "UPDATE queue SET payload=''" in statement
-    assert statement.count("message_id IN (SELECT id FROM elig)") == 2
+    # BACKLOG #5739: the body, outbound, token, reply and event blanks all read that one CTE.
+    assert "UPDATE messages SET" in statement and "UPDATE message_events SET" in statement
+    assert statement.count("message_id IN (SELECT id FROM elig)") == 4
+    assert statement.count(" AND id IN (SELECT id FROM elig)") == 1  # the body blank
 
 
 @pytest.mark.parametrize("module", _BACKENDS)

@@ -67,6 +67,8 @@ __all__ = [
     "QUEUE_TAG_CAUSES",
     "QUEUE_TAG_FAILED_ACTION",
     "TRANSIENT_OPEN_BACKOFF_SECONDS",
+    "UNOPENABLE_NOT_WRITTEN_OUTCOME",
+    "UNOPENABLE_WRITE_FAILED_OUTCOME",
     "QueueOpenFault",
     "fault_text",
     "no_verdict_fault",
@@ -81,6 +83,8 @@ __all__ = [
     "alert_queue_tag_failure",
     "is_tag_failure",
     "is_transient_open_failure",
+    "log_unopenable",
+    "log_unopenable_write_failed",
     "open_queue_cell",
     "queue_payload_aad",
     "queue_row_aad",
@@ -291,7 +295,9 @@ async def settle_unsettled_claim(
     least the event and finalize writes with ``dead_letter_now``, so a bug there fails both, and the
     row is then left as below. Its message is finalized once its other rows resolve. A row whose tag
     failed is then reported (:func:`report_queue_tag_failure`), with an outcome saying whether it
-    was dead-lettered, so a failing fallback does not drop the integrity signal. The DEAD write's
+    was dead-lettered, or, when ``mark_failed`` raised, that this is unknown
+    (:data:`UNOPENABLE_WRITE_FAILED_OUTCOME`, BACKLOG #5724), so a failing fallback does not drop
+    the integrity signal. The DEAD write's
     event reason names the open's error type and ``error``'s type, and says no more about where
     ``error`` was raised. A row that ``mark_failed`` declines is left as it is, and its tag failure
     is reported here, with an outcome saying the claim's writes left it so, unless ``error`` was
@@ -335,8 +341,8 @@ async def settle_unsettled_claim(
     )
     if not poison:
         _log.error(
-            "claimed queue row %s could not be settled (%s at %s); it is not dead-lettered here"
-            " and is left as the claim's writes left it, and the claim goes on with its other rows",
+            "claimed queue row %s could not be settled (%s at %s); this step does not dead-letter it"
+            " and it is left as the claim's writes left it, and the claim goes on with its other rows",
             row_id,
             name,
             _raised_at(error),
@@ -364,7 +370,7 @@ async def settle_unsettled_claim(
             row_id,
             type(failed).__name__,
         )
-        report_outcome: str | None = "could not be dead-lettered"
+        report_outcome: str | None = UNOPENABLE_WRITE_FAILED_OUTCOME
     else:
         if outcome.dead:
             report_outcome = "was dead-lettered"
@@ -820,6 +826,25 @@ def open_queue_cell(cipher: Cipher, row: Any) -> str:
     return opened
 
 
+#: The ``outcome`` a queue-tag report carries when this call's dead-letter write wrote nothing
+#: (BACKLOG #5724): another writer had already settled the row, it was gone, or the epoch fence
+#: rolled the write back. :func:`settle_unsettled_claim` words its own declined write differently.
+#: Neither this nor :data:`UNOPENABLE_WRITE_FAILED_OUTCOME` contains the
+#: word ``dead-lettered``, so a search for it finds only rows that were written, as the runner's
+#: refusal lines promise.
+UNOPENABLE_NOT_WRITTEN_OUTCOME: Final = (
+    "was not settled by this call: it was already settled or gone, or the epoch fence rolled the"
+    " write back"
+)
+#: The ``outcome`` a queue-tag report carries when the dead-letter write itself raised. A network
+#: store's commit can raise after the server committed. So whether the row was written is unknown,
+#: and the outcome never says the write failed. The claim keeps the row from being delivered past
+#: (BACKLOG #5735).
+UNOPENABLE_WRITE_FAILED_OUTCOME: Final = (
+    "is held back from delivery: its dead-letter write raised, so whether it was written is unknown"
+)
+
+
 def unopenable_log_text(exc: BaseException) -> str:
     """What a WARNING may say about ``exc``, the error that refused a row's payload (BACKLOG #5982).
 
@@ -836,6 +861,32 @@ def unopenable_log_text(exc: BaseException) -> str:
     if isinstance(exc, QueueTagError):
         return f"{type(exc).__name__} (cause {exc.cause})"
     return type(exc).__name__
+
+
+def log_unopenable(
+    logger: logging.Logger, row_id: object, exc: BaseException, *, wrote: bool
+) -> None:
+    """The WARNING for a claimed row whose payload could not be opened, written after the
+    dead-letter write and from what it returned (lane B review F2, BACKLOG #5724). It names the row
+    and the fault as :func:`unopenable_log_text` allows, never the error itself: a record keeps its
+    args, and the error's traceback holds the claim frame's locals, which can include other rows'
+    opened bodies (BACKLOG #5884). Only a row this call wrote says ``dead-lettered``."""
+    outcome = "was dead-lettered" if wrote else UNOPENABLE_NOT_WRITTEN_OUTCOME
+    logger.warning("undecryptable queue row %s (%s) %s", row_id, unopenable_log_text(exc), outcome)
+
+
+def log_unopenable_write_failed(
+    logger: logging.Logger, row_id: object, exc: BaseException, failed: BaseException
+) -> None:
+    """The WARNING when the dead-letter write for an unopenable row raised ``failed``: the row, the
+    fault and the write error's class, under :func:`log_unopenable`'s rules."""
+    logger.warning(
+        "undecryptable queue row %s (%s) %s (%s)",
+        row_id,
+        unopenable_log_text(exc),
+        UNOPENABLE_WRITE_FAILED_OUTCOME,
+        type(failed).__name__,
+    )
 
 
 class _AuditSink(Protocol):
@@ -865,7 +916,7 @@ async def report_queue_tag_failure(
     audit row and an ``integrity_drift`` alert through the cipher's tag-failure hook (BACKLOG #2593).
 
     The caller has usually dead-lettered the row, so the lane has moved on and the message is
-    ``ERROR``. A caller whose dead-letter write failed reports the tag failure all the same, with
+    ``ERROR``. A caller whose dead-letter write raised reports the tag failure all the same, with
     ``outcome`` saying so (BACKLOG #5735). The audit row and the alert name the row by a short id
     prefix and its stage, never a row value. An audit write failure is logged at ERROR by its type,
     with no exception text, and swallowed. The audit

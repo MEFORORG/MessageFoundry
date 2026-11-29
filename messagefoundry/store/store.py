@@ -192,10 +192,14 @@ from messagefoundry.store.queue_tag import (
     QUEUE_TAG_COLUMNS,
     QUEUE_TAG_SELECT,
     TRANSIENT_OPEN_BACKOFF_SECONDS,
+    UNOPENABLE_NOT_WRITTEN_OUTCOME,
+    UNOPENABLE_WRITE_FAILED_OUTCOME,
     QueueOpenFault,
     QueueTagError,
     alert_queue_tag_failure,
     is_transient_open_failure,
+    log_unopenable,
+    log_unopenable_write_failed,
     no_retry,
     no_verdict_fault,
     open_queue_cell,
@@ -207,7 +211,6 @@ from messagefoundry.store.queue_tag import (
     reseal_unless_tag_failure,
     set_aside_deadline,
     settle_unsettled_claim,
-    unopenable_log_text,
 )
 from messagefoundry.store.row_seal import (
     ADSET_KIND,
@@ -405,6 +408,25 @@ def _warn_unsealable_orphans(skipped: list[Any], lane: str, what: str, missing: 
         missing,
         ", ".join(sorted({str(r[lane]) for r in skipped})),
     )
+
+
+def _log_dead_orphans(
+    killed: Sequence[Any], lane: str | int, what: str, missing: str, *, logger: logging.Logger
+) -> int:
+    """WARN on ``logger``, the backend's own, about the rows a committed startup sweep
+    dead-lettered, and return their count. Shared by all three backends; ``lane`` indexes each row
+    (a column name, or a tuple position on SQL Server). Lane names are joined with ``str()``, so a
+    NULL one cannot raise after the commit."""
+    if killed:
+        logger.warning(
+            "dead-lettered %d orphaned %s row(s) at startup for missing %s(s): %s",
+            len(killed),
+            what,
+            missing,
+            ", ".join(sorted({str(r[lane]) for r in killed})),
+            stacklevel=2,  # the record names the sweep that called, not this helper
+        )
+    return len(killed)
 
 
 @asynccontextmanager
@@ -1427,12 +1449,13 @@ class FailOutcome:
     prove a row is PENDING. It is ``None`` on every other path.
 
     ``dead`` is how many rows this call's DEAD write covered: on SQLite, the rows it wrote under the
-    single writer; on Postgres and SQL Server, the rows the transaction read present before an
+    single writer; on Postgres and SQL Server, the rows the transaction read still open before an
     unfenced write, whose row count those backends do not read. It is 0 on the retry branch, for a
-    vanished row or an empty batch, and for a final write the H1 epoch fence rolled back.
+    vanished or resolved row or an empty batch, and for a final write the H1 epoch fence rolled back.
 
     ``head_id`` and ``attempts`` name the row the store decided from, with the attempts it read
-    there: the one row, or a batch's first member still present. Both are ``None`` when no row was
+    there: the one row, or a batch's first member still open, or its first present when every
+    member is resolved (ADR 0157 Amendment D). Both are ``None`` when no row was
     present, and on Postgres and SQL Server also when the H1 fence rolled back a DEAD write on a row
     that was present. They can differ from what the claim returned: a lease sweep can re-pend a row under a
     slow send, and a second claim then spends another attempt.
@@ -1455,6 +1478,12 @@ _RESOLVED_STATUSES: Final = (
     OutboxStatus.DEAD.value,
     OutboxStatus.CANCELLED.value,
 )
+
+
+def _batch_head[M](members: Sequence[M], status: Callable[[M], object]) -> M:
+    """The member a failed batch decides from: the first still open, or the first when every member
+    is resolved (ADR 0157 Amendment D, BACKLOG #5724). ``members`` must not be empty."""
+    return next((m for m in members if status(m) not in _RESOLVED_STATUSES), members[0])
 
 
 @dataclass(frozen=True, slots=True)
@@ -11651,10 +11680,14 @@ def _connection_event_where(
     since: float | None,
     before_id: int | None,
     allowed_channels: Sequence[str] | None,
+    scope: Callable[[list[str], list[object], str, Sequence[str] | None], None] = (
+        _append_channel_scope
+    ),
 ) -> tuple[str, list[Any]]:
     """The ``?`` ``WHERE`` text and its bound values for a connection-event page and its extent, so
     the two read the same set (BACKLOG #2438). SQLite and SQL Server both bind ``?`` and both call
-    this module-level builder, so the per-channel scope is written once for the two of them."""
+    this module-level builder, so the per-channel scope is written once for the two of them.
+    ``scope`` writes that scope; SQL Server passes its binary-exact form (BACKLOG #5659)."""
     where: list[str] = []
     params: list[Any] = []
     if connection is not None:
@@ -11675,7 +11708,7 @@ def _connection_event_where(
     # hides shared-outbound topology. None leaves the read unrestricted.
     if allowed_channels is not None:
         where.append("direction='inbound'")
-        _append_channel_scope(where, params, "connection", allowed_channels)
+        scope(where, params, "connection", allowed_channels)
     return (" WHERE " + " AND ".join(where)) if where else "", params
 
 
@@ -16230,28 +16263,30 @@ class MessageStore:
         (:meth:`_set_aside_claimed`)."""
         if is_transient_open_failure(exc) or isinstance(exc, (sqlite3.OperationalError, OSError)):
             return queue_open_fault(exc)
-        # A string, never the error: a record keeps its args, and the error's traceback holds the
-        # claim frame's locals, which can include other rows' opened bodies (BACKLOG #5884).
-        log.warning(
-            "dead-lettering undecryptable queue row %s: %s", row["id"], unopenable_log_text(exc)
-        )
         try:
-            await self.dead_letter_now(row["id"], f"undecryptable payload: {exc}", _standalone=True)
+            wrote = await self.dead_letter_now(
+                row["id"], f"undecryptable payload: {exc}", _standalone=True
+            )
         except PROGRAMMING_ERRORS:
             raise
         except Exception as failed:  # noqa: BLE001 -- a store fault, which the caller contains
-            log.warning(
-                "could not dead-letter queue row %s (%s); it is retried",
-                row["id"],
-                type(failed).__name__,
-            )
+            log_unopenable_write_failed(log, row["id"], exc, failed)
             if isinstance(exc, QueueTagError):
                 await report_queue_tag_failure(
-                    self, self._cipher, row, error=exc, outcome="could not be dead-lettered"
+                    self, self._cipher, row, error=exc, outcome=UNOPENABLE_WRITE_FAILED_OUTCOME
                 )
             return queue_open_fault(failed)
+        log_unopenable(log, row["id"], exc, wrote=wrote)
         if isinstance(exc, QueueTagError):
-            await report_queue_tag_failure(self, self._cipher, row, error=exc)
+            # BACKLOG #5724: the tag verdict stands whoever settled the row, so the audit row is
+            # written either way and its detail holds no outcome; only the WARNING and the alert
+            # say what this call's write did.
+            if wrote:
+                await report_queue_tag_failure(self, self._cipher, row, error=exc)
+            else:
+                await report_queue_tag_failure(
+                    self, self._cipher, row, error=exc, outcome=UNOPENABLE_NOT_WRITTEN_OUTCOME
+                )
         return None
 
     async def _set_aside_claimed(self, tail: Sequence[aiosqlite.Row], now: float | None) -> None:
@@ -16268,8 +16303,8 @@ class MessageStore:
         ``reset_stale_inflight`` at the next start; ``claim_ready`` contains it to the one row and
         returns the rest only when it is an engine error or a ``CipherError`` (BACKLOG #5723)."""
         log.warning(
-            "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
-            " dead-lettered, for a reason the claim could not settle",
+            "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened, or"
+            " its dead-letter write raised, for a reason the claim could not settle",
             len(tail),
             TRANSIENT_OPEN_BACKOFF_SECONDS,
         )
@@ -16647,7 +16682,12 @@ class MessageStore:
         every lane with >=1 PENDING row at ``stage``, paired with its HEAD row's (rowid-min pending
         row's) ``next_attempt_at`` — head-of-line-aware by construction. ``DISTINCT`` + per-lane head
         sub-select under the write lock (the universe is registry-bounded); no writes, no commit
-        needed (mirrors the single claim's read-only early return)."""
+        needed (mirrors the single claim's read-only early return).
+
+        ONE statement, the head read correlated per lane (BACKLOG #5673 item 1): it was a lane
+        SELECT plus one head SELECT per lane, up to 4,097 round trips holding the writer lock.
+        It stays on the writer connection: a pooled reader's borrow has no timeout, and the
+        dispatcher's liveness backstop must not wait on one."""
         lane_col = (
             "channel_id"
             if stage in (Stage.INGRESS.value, Stage.ROUTED.value, Stage.RESPONSE.value)
@@ -16658,24 +16698,18 @@ class MessageStore:
         if after is not None:
             where += f" AND {lane_col} > ?"  # resume-after-lane cursor (ascending lane order)
             params.append(after)
-        out: list[tuple[str, float]] = []
         async with self._lock:
+            # The head sub-select's binds come first: SQLite numbers `?` in text order.
             cur = await self._db.execute(
-                f"SELECT DISTINCT {lane_col} AS lane FROM queue WHERE {where}"
-                " ORDER BY lane LIMIT ?",
-                (*params, limit),
+                "SELECT d.lane, (SELECT h.next_attempt_at FROM queue h"
+                f" WHERE h.stage=? AND h.{lane_col}=d.lane AND h.status=?"
+                " ORDER BY h.rowid LIMIT 1) AS head"
+                f" FROM (SELECT DISTINCT {lane_col} AS lane FROM queue WHERE {where}"
+                " ORDER BY lane LIMIT ?) d ORDER BY d.lane",
+                (stage, OutboxStatus.PENDING.value, *params, limit),
             )
-            lane_rows = await cur.fetchall()
-            for lr in lane_rows:
-                cur = await self._db.execute(
-                    f"SELECT next_attempt_at FROM queue WHERE stage=? AND {lane_col}=? AND status=?"
-                    " ORDER BY rowid LIMIT 1",
-                    (stage, lr["lane"], OutboxStatus.PENDING.value),
-                )
-                head = await cur.fetchone()
-                if head is not None:
-                    out.append((lr["lane"], head["next_attempt_at"]))
-        return out
+            rows = await cur.fetchall()
+        return [(r["lane"], r["head"]) for r in rows]
 
     async def release_claimed(self, ids: Sequence[str], now: float | None = None) -> None:
         """Return never-dispatched INFLIGHT rows to ``pending``, undoing exactly the claim's
@@ -16735,8 +16769,9 @@ class MessageStore:
         now: float | None = None,
         *,
         _standalone: bool = False,
-    ) -> None:
+    ) -> bool:
         """Force a row terminal (``DEAD``) immediately without consuming a retry — **fail-fast**.
+        Returns whether it wrote: ``False`` for a vanished or resolved row (see the base contract).
 
         For a delivery that can never succeed as-is and must not hold the FIFO lane: a permanent
         partner reject (``AR``), an internal/code error under the error-and-continue policy, or an
@@ -16753,10 +16788,13 @@ class MessageStore:
         )  # PHI chokepoint (#120) — incl. the f"undecryptable payload: {exc}" callers
         now = time.time() if now is None else now
 
-        async def _body() -> None:
+        async def _body() -> bool:
             row = await self._row(outbox_id)
-            if row is None:
-                raise _AbortMember(None)
+            # ADR 0157 Amendment D (BACKLOG #5724), as mark_failed's DEAD branch: a row already DONE,
+            # DEAD or CANCELLED is left as it is, so a late failure cannot turn a delivered row DEAD
+            # and its message ERROR. Read under the writer lock.
+            if row is None or row["status"] in _RESOLVED_STATUSES:
+                raise _AbortMember(False)
             await self._db.execute(
                 "UPDATE queue SET status=?, next_attempt_at=?, last_error=?, updated_at=? WHERE id=?",
                 (
@@ -16769,6 +16807,7 @@ class MessageStore:
             )
             await self._event(row["message_id"], "dead", row["destination_name"], error, now)
             await self._maybe_finalize_message(row["message_id"], now)
+            return True
 
         if _standalone:
             # Inline immediate commit (mirrors the disabled path) — never enrol in the committer.
@@ -16777,12 +16816,12 @@ class MessageStore:
             # _run_grouped would have left this arm with the `except Exception` shape it copied.
             try:
                 async with _writer_txn(self._db, self._lock):
-                    await _body()
+                    wrote = await _body()
                     await self._commit()
             except _AbortMember:
-                pass  # vanished row: _writer_txn rolled it back under the lock
-            return
-        await self._run_grouped(_body)
+                return False  # vanished or resolved row: _writer_txn rolled it back under the lock
+            return wrote
+        return bool(await self._run_grouped(_body))
 
     async def record_worker_death(
         self, outbox_id: str, cap: int, error: str, now: float | None = None
@@ -18025,9 +18064,10 @@ class MessageStore:
         preserved), or all dead-letter together — never a split batch that fractures the prefix. Returns
         a :class:`FailOutcome`: the shared ``next_attempt_at`` as ``retry_at`` when rescheduled (the
         runner arms the lane retry wake on it), and the members it dead-lettered as ``dead``, decided
-        from the first member still present (``head_id``). A vanished member is skipped, and on the retry
-        branch so is a member that is neither INFLIGHT nor PENDING (ADR 0157 Amendment A, widened
-        2026-09-29), which is a terminal member; it keeps its own state."""
+        from the first member still open, or the first present when every member is resolved
+        (``head_id``). A vanished member is skipped, and on either branch so is a member already DONE,
+        DEAD or CANCELLED, which keeps its own state (ADR 0157 Amendments A, widened 2026-09-29, and
+        D)."""
         error = safe_text(error)  # PHI chokepoint (#120)
         now = time.time() if now is None else now
         outcome = FailOutcome()
@@ -18038,8 +18078,11 @@ class MessageStore:
             present = [(oid, r) for oid, r in rows if r is not None]
             if not present:
                 raise _AbortMember(None)  # every member vanished — nothing to do
-            # ONE disposition for the whole batch, from the HEAD member's (post-claim) attempts.
-            head_attempts = present[0][1]["attempts"]
+            # ONE disposition for the whole batch, from the HEAD member's (post-claim) attempts. The
+            # head is the first member still open: a resolved member has left the batch, so its
+            # attempts decide nothing (ADR 0157 Amendment D, BACKLOG #5724).
+            head_id, head_row = _batch_head(present, lambda m: m[1]["status"])
+            head_attempts = head_row["attempts"]
             if retry.max_attempts is not None and head_attempts >= retry.max_attempts:
                 status, next_at, event = OutboxStatus.DEAD.value, now, "dead"
             else:
@@ -18053,6 +18096,10 @@ class MessageStore:
             changed = 0
             finalize: dict[str, None] = {}
             for outbox_id, row in present:
+                # ADR 0157 Amendment D (BACKLOG #5724): the DEAD branch skips a resolved member, as
+                # mark_failed's does. Read under the writer lock.
+                if not retrying and row["status"] in _RESOLVED_STATUSES:
+                    continue
                 cur = await self._db.execute(
                     "UPDATE queue SET status=?, next_attempt_at=?, last_error=?, updated_at=?"
                     " WHERE id=?" + (" AND status IN (?, ?)" if retrying else ""),
@@ -18084,7 +18131,7 @@ class MessageStore:
             outcome = FailOutcome(
                 retry_at=next_at if retrying else None,
                 dead=0 if retrying else changed,
-                head_id=present[0][0],
+                head_id=head_id,
                 attempts=head_attempts,
                 dead_messages=tuple(finalize),  # filled on the DEAD branch only, in handed order
             )
@@ -18098,20 +18145,24 @@ class MessageStore:
 
     async def dead_letter_batch(
         self, outbox_ids: Sequence[str], error: str, now: float | None = None
-    ) -> None:
+    ) -> int:
         """Force N outbound rows terminal (``DEAD``) in ONE transaction — the batch counterpart of
         :meth:`dead_letter_now` (ADR 0082 ratified decision #1). A **permanent** partner reject (``AR``)
         of the envelope can never succeed as-is, so all N dead-letter together (atomic, no retry
         consumed), preserving the atomic-batch guarantee; the operator replays the dead-lettered batch.
-        The finalizer runs once per distinct ``message_id``; a vanished member is skipped."""
+        The finalizer runs once per distinct ``message_id``; a vanished member is skipped, and so is a
+        member already DONE, DEAD or CANCELLED, which keeps its state (ADR 0157 Amendment D).
+        Returns the count of rows written."""
         error = safe_text(error)  # PHI chokepoint (#120)
         now = time.time() if now is None else now
 
-        async def _body() -> None:
+        async def _body() -> int:
+            written = 0
             finalize: dict[str, None] = {}
             for outbox_id in outbox_ids:
                 row = await self._row(outbox_id)
-                if row is None:
+                # ADR 0157 Amendment D (BACKLOG #5724): read under the writer lock.
+                if row is None or row["status"] in _RESOLVED_STATUSES:
                     continue
                 await self._db.execute(
                     "UPDATE queue SET status=?, next_attempt_at=?, last_error=?, updated_at=?"
@@ -18125,11 +18176,13 @@ class MessageStore:
                     ),
                 )
                 await self._event(row["message_id"], "dead", row["destination_name"], error, now)
+                written += 1
                 finalize[row["message_id"]] = None
             for message_id in sorted(finalize):  # H-8 canonical order (see below)
                 await self._maybe_finalize_message(message_id, now)
+            return written
 
-        await self._run_grouped(_body)
+        return int(await self._run_grouped(_body))
 
     @staticmethod
     def _lane_col(stage: str) -> str:
@@ -18319,15 +18372,7 @@ class MessageStore:
         if killed:  # a sweep that only skipped wrote nothing to commit
             await self._commit()
         _warn_unsealable_orphans(skipped, lane, what, missing)
-        if killed:
-            log.warning(
-                "dead-lettered %d orphaned %s row(s) at startup for missing %s(s): %s",
-                len(killed),
-                what,
-                missing,
-                ", ".join(sorted({str(r[lane]) for r in killed})),
-            )
-        return len(killed)
+        return _log_dead_orphans(killed, lane, what, missing, logger=log)
 
     async def dead_letter_missing_destinations(
         self, valid_names: set[str], now: float | None = None
@@ -22257,6 +22302,10 @@ class MessageStore:
         # and counted by nothing. `owner` holds the user_id, not the username, which is what
         # makes this a single keyed DELETE rather than a name lookup.
         await self._db.execute("DELETE FROM search_presets WHERE owner_user_id=?", (user_id,))
+        # BACKLOG #5671 (S05-93): only this uploader's next reserve sweeps its stale rows, so a
+        # removed account's rows would otherwise stay. A later release or touch of one is a no-op.
+        # A reserve checks no account, so an upload already past authentication can still add one.
+        await self._db.execute("DELETE FROM upload_reservation WHERE uploader_id=?", (user_id,))
         await self._db.execute("DELETE FROM users WHERE id=?", (user_id,))
 
     async def record_login_success(
@@ -24396,15 +24445,17 @@ class MessageStore:
             return {r["status"]: r["n"] for r in await cur.fetchall()}
 
     async def in_pipeline_depth(self) -> int:
-        """NOT-DONE rows (``pending``|``inflight``) across **every** stage — the whole-pipeline drain
-        gauge. Runs on a pooled read-only connection (lockfree-reads; see :meth:`stats`)."""
+        """NOT-DONE rows (``pending``|``inflight``) across **every** stage, the response stage's
+        owed re-ingress tokens included (BACKLOG #5670) — the whole-pipeline drain gauge. Runs on a
+        pooled read-only connection (lockfree-reads; see :meth:`stats`)."""
         async with self._read() as db:
             cur = await db.execute(
-                "SELECT COUNT(*) AS n FROM queue WHERE stage IN (?,?,?) AND status IN (?,?)",
+                "SELECT COUNT(*) AS n FROM queue WHERE stage IN (?,?,?,?) AND status IN (?,?)",
                 (
                     Stage.INGRESS.value,
                     Stage.ROUTED.value,
                     Stage.OUTBOUND.value,
+                    Stage.RESPONSE.value,
                     OutboxStatus.PENDING.value,
                     OutboxStatus.INFLIGHT.value,
                 ),

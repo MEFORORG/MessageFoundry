@@ -21,7 +21,7 @@ import pytest
 
 from messagefoundry.config.models import RetryPolicy
 from messagefoundry.store import MessageStatus, MessageStore, OutboxStatus
-from messagefoundry.store.store import DbStatus, DiskFreeStatus
+from messagefoundry.store.store import DbStatus, DiskFreeStatus, Stage
 from tests._store_audit import no_operator_audit, no_purge_audit
 
 
@@ -1120,6 +1120,23 @@ async def test_in_pipeline_depth_spans_stages_and_excludes_done(store: MessageSt
     assert await store.in_pipeline_depth() == 3  # inflight still counts as not-done
     await store.mark_done(items[0].id, now=2.0)
     assert await store.in_pipeline_depth() == 2  # one outbound delivered → excluded
+
+
+async def test_in_pipeline_depth_counts_an_owed_reply_reingress(store: MessageStore) -> None:
+    """BACKLOG #5670: a captured reply that still owes its re-ingress is a ``response``-stage row,
+    and a drain that leaves it out reports the pipeline empty with that work queued. Red before:
+    the delivered row left the count at 0."""
+    await store.enqueue_message(channel_id="c1", raw="x", deliveries=[("d1", "p1")], now=0.0)
+    [item] = await store.claim_ready(destination_name="d1", now=1.0)
+    await store.complete_with_response(
+        item.id, body="MSH|^~\\&|", outcome="accepted", reingress_to="LB_1", now=2.0
+    )
+    assert await store.in_pipeline_depth() == 1  # the pending re-ingress token
+    token = await store.claim_next_fifo("LB_1", now=3.0, stage=Stage.RESPONSE.value)
+    assert token is not None
+    assert await store.in_pipeline_depth() == 1  # inflight still counts
+    await store.mark_done(token.id, now=4.0)
+    assert await store.in_pipeline_depth() == 0  # control: a settled token drops out
 
 
 # --- purge (soft-cancel) -----------------------------------------------------

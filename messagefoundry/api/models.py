@@ -816,7 +816,7 @@ class StatsResetResult(BaseModel):
 
 class StatsResponse(BaseModel):
     outbox_by_status: dict[str, int]
-    # NOT-DONE rows (pending|inflight) across every stage (ingress + routed + outbound) — a
+    # NOT-DONE rows (pending|inflight) across every stage (ingress + routed + outbound + response) — a
     # whole-pipeline drain gauge, vs outbox_by_status which sees only the outbound stage. Defaults to 0
     # so a client reading an older engine (no field) degrades gracefully.
     in_pipeline: int = 0

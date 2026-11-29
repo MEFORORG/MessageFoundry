@@ -595,6 +595,26 @@ def test_the_walk_clears_a_local_path() -> None:
     assert _walk(r"Q:\certs\ca.pem", drives={"Q:\\": _NO_ROOT}) is False
 
 
+@pytest.mark.parametrize(
+    ("path", "links", "substs"),
+    [
+        (r"C:\certs\lnk\ca.pem", {r"C:\certs\lnk": r"\\?\C:\missing\NUL"}, None),
+        (r"C:\certs\lnk", {r"C:\certs\lnk": r"\??\C:\missing\ca.pem."}, None),
+        (r"S:\ca.pem", None, {"S:": r"\??\C:\missing\NUL"}),
+        (r"\\?\C:\missing\NUL\ca.pem", None, None),
+    ],
+)
+def test_the_walk_never_clears_a_reserved_name_text_through_a_missing_folder(
+    path: str, links: dict[str, str] | None, substs: dict[str, str] | None
+) -> None:
+    """Vault BACKLOG #5197. The anchor walk now walks into a device-prefixed text holding a
+    reserved name, but this check reads a missing folder as a clear, so it refuses such a text as
+    written, as before: never ``False``. Red under the walk into it, which answered ``False``.
+    A target the link guard reads as leaving the host answers ``True``, which refuses too."""
+    missing = {r"C:\missing": FileNotFoundError(2, "not there")}
+    assert _walk(path, links, substs=substs, failing=missing) is not False
+
+
 def test_the_walk_refuses_a_mapped_network_drive_up_or_down() -> None:
     """The drive is judged by its type, read locally, so its server is never opened, and a server
     that is down at the build changes nothing."""

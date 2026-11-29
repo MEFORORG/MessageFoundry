@@ -57,7 +57,7 @@ messagefoundry_oldest_pending_age_seconds{connection="IB_ACME_ADT",destination="
 # TYPE messagefoundry_outbox_status gauge
 messagefoundry_outbox_status{status="pending"} 3.0
 messagefoundry_outbox_status{status="dead"} 1.0
-# HELP messagefoundry_in_pipeline Current not-done rows across every stage (ingress + routed + outbound).
+# HELP messagefoundry_in_pipeline Current not-done rows across every stage (ingress + routed + outbound + response).
 # TYPE messagefoundry_in_pipeline gauge
 messagefoundry_in_pipeline 7.0
 # HELP messagefoundry_store_committed_txns_total Physical store transactions committed (process lifetime).

@@ -7488,6 +7488,35 @@ async def test_backlog_2097_nocount_persistence_probe() -> None:
     assert restored == 0
 
 
+async def test_lane_discovery_and_the_head_claim_leave_nocount_off() -> None:
+    """BACKLOG #5673: ``list_fifo_lanes`` and the shipped ``claim_fifo_heads`` batch each open with
+    ``SET NOCOUNT ON``. Both run parameterized, which the ``BACKLOG-2097-NOCOUNT`` probe above reads
+    as restored on return (``parameterized=0`` on both hosted legs, merge-group run 46227404768).
+    This pins that reading for these two batches: a one-connection store lends the next borrower
+    the same session, the asserted session id proves it did, and a leaked bit would hand a later
+    ``cursor.rowcount`` reader -1. The plain-batch control shows the instrument sees the bit."""
+    from messagefoundry.config.settings import load_settings
+    from messagefoundry.store.sqlserver import SqlServerStore
+
+    settings = load_settings(environ=os.environ).store
+    async with SqlServerStore._one_connection_store(settings, posture=None) as one:
+        try:
+            spid, baseline = await _nocount_reading(one)
+            assert baseline == 0, "the session arrived with NOCOUNT on, so this reads nothing"
+            await one.list_fifo_lanes(Stage.OUTBOUND.value)
+            spid_l, listed = await _nocount_reading(one)
+            await one.claim_fifo_heads(Stage.OUTBOUND.value, [f"OB_5673_{uuid4().hex[:6]}"])
+            spid_c, claimed = await _nocount_reading(one)
+            await one._fetchall("SET NOCOUNT ON; SELECT 1 AS one")
+            _, plain = await _nocount_reading(one)
+        finally:
+            await one._execute("SET NOCOUNT OFF;")
+    assert spid == spid_l == spid_c, "the readings came from different sessions"
+    assert plain == 512, "the control did not see NOCOUNT: the instrument is dead"
+    assert listed == 0, "list_fifo_lanes left SET NOCOUNT ON on its connection"
+    assert claimed == 0, "the claim_fifo_heads batch left SET NOCOUNT ON on its connection"
+
+
 async def test_transit_bound_attestation_roundtrip_ss(store) -> None:
     """BACKLOG #2337: record, replace and withdraw the vault_transit bound attestation, each with its
     audit row in the same transaction."""

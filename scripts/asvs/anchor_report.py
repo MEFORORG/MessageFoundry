@@ -63,6 +63,7 @@ import os
 import stat
 import subprocess  # nosec B404 - fixed argv, no shell; see _git
 import sys
+import traceback
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -122,9 +123,19 @@ class AnchorOutcome:
 #: THE DISCLOSURE RULE, stated once where the type is defined. The ASVS VOCABULARY is public: anchor,
 #: scorecard, verifier, stale. The CONTENT is not. A path-to-requirement map enumerates what is
 #: covered over a closed domain, so publishing it hands out the gaps by subtraction. This module
-#: therefore reports COUNTS and FILE PATHS and never a requirement identifier, a verdict, or a
-#: coverage figure -- and there is deliberately no flag to opt back in, because the safe place to read
-#: per-row detail is the verifier, run where the record lives.
+#: therefore writes, itself, only: its own fixed text; counts; file paths (the ``--scorecard`` and
+#: ``--root`` paths, as pathlib renders them, and each cited path that no longer resolves); the
+#: scorecard's sha256 content digest, cut to 16 hex digits; the engine's HEAD commit SHA, cut to
+#: 12, or the word "unresolved"; the ``--changed-since`` argument as given; exception class names;
+#: code locations as ``file:function:line``, with a count of frames dropped; and argparse's own
+#: usage, help and error text, which can echo a command-line argument. Never a requirement
+#: identifier, a verdict, a coverage figure or an exception message. There is deliberately no flag
+#: to opt back in, because the safe place to read per-row detail is the verifier, run where the
+#: record lives. What the interpreter writes itself is outside this list: at least the traceback of
+#: an exception raised before the guard in :func:`main`, and of an exception that is not an
+#: ``Exception``, such as ``KeyboardInterrupt``, which escapes that guard.
+#: ``test_every_output_line_is_a_kind_the_disclosure_rule_allows`` pins the report's lines and the
+#: git NOTE line; it does not pin the refusal lines or argparse's text.
 #:
 #: THE RULE COVERS ERROR PATHS, which is where output stops being reviewed and where this module has
 #: already lost it once. See :func:`_refuse_unreadable`.
@@ -204,8 +215,11 @@ def changed_paths(root: Path, since: str) -> set[str] | None:
     resolved and touched nothing; None means the question was never answered. Reporting "no anchors
     in the changed files" off a failed ``git diff`` is the same clean-looking zero this whole module
     exists to refuse, and it is the cheaper mistake to make because the output looks identical.
+
+    ``--no-renames`` because a rename lists only its NEW path, and an anchor that still cites the
+    old one is exactly the anchor this range broke.
     """
-    proc = _git(root, "diff", "--name-only", f"{since}...HEAD")
+    proc = _git(root, "diff", "--no-renames", "--name-only", f"{since}...HEAD")
     if proc.returncode != 0:
         return None
     return {line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip()}
@@ -320,16 +334,52 @@ def _refuse_unreadable(scorecard: Path, exc: BaseException) -> int:
     )
 
 
+#: How many frames a refusal names, and how many of them are the outermost. Past the bound the
+#: refusal keeps the outermost (``main`` and ``_measure``), a count of the frames it dropped, and
+#: the innermost rest, so a deep stack cannot flood the log. Frames of this module between the two
+#: ends are dropped with the rest.
+_FRAMES_NAMED = 8
+_ENTRY_FRAMES = 2
+
+
+def _where(exc: BaseException) -> str:
+    """The traceback's frames as ``file:function:line``, outermost first.
+
+    A frame's location is CODE, not record content: a module's base name, a function name and a line
+    number. The directory is dropped because it is the runner's checkout path, which says nothing
+    about the defect. Read from the frames directly rather than through ``traceback.extract_tb``,
+    which obeys ``sys.tracebacklimit`` (``0`` would name nothing) and reads every source line.
+    """
+    # THIS RUNS INSIDE THE LAST-RESORT GUARD, so it must not raise. An exception here would escape
+    # main: exit 1, the findings code, and a chained traceback that prints the ORIGINAL exception's
+    # message, which the refusal withholds, to the public log.
+    try:
+        names = [
+            f"{Path(frame.f_code.co_filename).name}:{frame.f_code.co_name}:"
+            f"{'?' if lineno is None else lineno}"
+            for frame, lineno in traceback.walk_tb(exc.__traceback__)
+        ]
+        if len(names) > _FRAMES_NAMED:
+            kept_inner = _FRAMES_NAMED - _ENTRY_FRAMES
+            dropped = len(names) - _FRAMES_NAMED
+            names = [*names[:_ENTRY_FRAMES], f"... ({dropped} more)", *names[-kept_inner:]]
+        return " > ".join(names) or "unknown"
+    except Exception as naming_exc:
+        return f"unknown (naming the frames failed: {type(naming_exc).__name__})"
+
+
 def _refuse_unfinished(exc: BaseException) -> int:
-    """Refuse a run that failed after the record loaded, naming the exception's TYPE only.
+    """Refuse a run that failed after the record loaded, naming the exception's TYPE and WHERE.
 
     Its message can quote a path or a line of what was being read, and this output goes to a public
     log, so it stays behind for the same reason :func:`_refuse_unreadable` withholds the reader's.
+    The frames are named: the guard in :func:`main` is broad, so a defect in this module lands here
+    too, and a class name alone gives nobody a file or a line to start from.
     """
     return _refuse(
-        f"the report could not finish ({type(exc).__name__}). This run is not evidence about any "
-        "anchor, and the exception's own message is withheld because this output goes to a public "
-        "log."
+        f"the report could not finish ({type(exc).__name__}, at {_where(exc)}). This run is not "
+        "evidence about any anchor, and the exception's own message is withheld because this "
+        "output goes to a public log."
     )
 
 
@@ -448,7 +498,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         # BROAD for the reason the read boundary in _measure is: at least a missing or hung git, a
         # cited file that will not open and a console that cannot encode the report land here, and
-        # each would otherwise be a traceback and exit 1, a finding nobody measured.
+        # each would otherwise be a traceback and exit 1, a finding nobody measured. A defect in
+        # this module lands here too; see _refuse_unfinished.
         return _refuse_unfinished(exc)
 
 

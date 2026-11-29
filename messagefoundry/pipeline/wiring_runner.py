@@ -48,7 +48,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum, StrEnum, auto
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, Protocol, assert_never, cast
+from typing import Any, Final, Literal, NamedTuple, Protocol, assert_never, cast
 
 from messagefoundry.auth.ratelimit import SlidingWindowRateLimiter
 from messagefoundry.auth.trust_anchors import (
@@ -880,7 +880,7 @@ def _note_stop_dead_letter(worker: str, name: str, failed: FailOutcome, stage: s
     row that always crashes. Ids and counts only, never the error text.
 
     The line counts and names from ``failed``, the store's report, not from the arm's own list of
-    rows. A batch takes one disposition from its first member still present, on that member's
+    rows. A batch takes one disposition from its first member still open, on that member's
     attempts alone. docs/USER-GUIDE.md, *A lane stopped processing*, also says how to replay a
     dead row, by stage."""
     if not failed.dead:
@@ -910,7 +910,7 @@ def _note_stop_dead_letter(worker: str, name: str, failed: FailOutcome, stage: s
     if len(messages) > _STOP_LINE_MAX_MESSAGES:
         named = f"the first {_STOP_LINE_MAX_MESSAGES}: {named}"
     log.warning(
-        "%s %r: batch row %s, the first one still present, had made %d attempt(s), at or past its "
+        "%s %r: batch row %s, the first one still open, had made %d attempt(s), at or past its "
         "retry cap, so the stop dead-lettered the batch instead of re-pending it, on that row's "
         "attempts alone; the store reports %d row(s) from %d message(s), %s; "
         + (
@@ -938,6 +938,43 @@ class _EngineCause(Enum):
     STORE_READ = "hit a store read fault before sending"
 
 
+#: How a permanent-refusal line ends, by whether the store wrote the dead-letter (BACKLOG #5724):
+#: a row another writer already settled keeps its state, and one whose write the epoch fence rolled
+#: back is re-pended (ADR 0157 D1; best-effort, so a failed re-pend leaves it for recovery). The
+#: not-written wordings never contain the first, so a search for it finds only rows written; a
+#: batch line that counts some members written names them with it.
+_DEAD_LETTERED: Final = "dead-lettered"
+_NOT_DEAD_LETTERED_TAIL: Final = (
+    "already settled or gone, or rolled back by the epoch fence, which re-pends it or, if that"
+    " fails, leaves it in flight for recovery"
+)
+_NOT_DEAD_LETTERED: Final = f"not written by this call: {_NOT_DEAD_LETTERED_TAIL}"
+
+
+def _dead_letter_write_raised(exc: BaseException) -> str:
+    """How an internal-error line ends when the dead-letter write raised ``exc`` (BACKLOG #5724).
+    The write may have committed before it raised. A cancellation can arrive after the commit, and
+    a network store's commit or transaction exit can raise after the server committed. The runner
+    cannot tell which from the exception. So the row may already be DEAD, and the line never says
+    the write failed. It names only the error's class, never its text."""
+    return f"the dead-letter write raised {type(exc).__name__}, so its outcome is unknown"
+
+
+def _batch_dead_letter_tail(written: int, members: int) -> str:
+    """How a batch refusal line ends, by how many of its ``members`` the store wrote. None written
+    takes the not-written wording (BACKLOG #5724). The fence rolls a batch back whole, so when some
+    were written the rest were skipped as settled or gone, never fenced."""
+    if written == 0:  # first, so an empty batch is never logged as written
+        return (
+            "no member written by this call: each was already settled or gone, or the epoch fence"
+            " rolled the batch back, which re-pends its rows or, if that fails, leaves them in"
+            " flight for recovery"
+        )
+    if written == members:
+        return _DEAD_LETTERED
+    return f"{written} of them {_DEAD_LETTERED}, the rest already settled or gone"
+
+
 class _RefusalLog:
     """The WARNING a permanent refusal writes after the delivery worker dead-letters it, throttled per
     (connection, refusal code) (BACKLOG #3043). The key has a third field, ``exhausted``, below.
@@ -959,8 +996,9 @@ class _RefusalLog:
     message would write one line per message. The first refusal of a pair always logs, and says
     that more like it in the window are counted rather than logged. Later ones inside
     :data:`_REFUSAL_LOG_WINDOW_SECONDS` are counted by ROW, and the next line the pair writes
-    reports that count. This throttles only the log line. Every refused row is still dead-lettered
-    with its own event, status and count. The count-and-log invariant (CLAUDE.md section 2) is about
+    reports that count. This throttles only the log line. Every refused row the store wrote is
+    still dead-lettered with its own event, status and count; a row already settled, or one the
+    epoch fence rolled back, is not, and its line says so (BACKLOG #5724). The count-and-log invariant (CLAUDE.md section 2) is about
     that store record and its disposition, not one log line per message: a delivered message writes
     no per-message log line either. So the store stays the complete record. A count still held when
     the runner tears down is not written; teardown starts a fresh log, so the first refusal after a
@@ -12139,18 +12177,19 @@ class RegistryRunner:
                 await self._stop_lane_retaining(name, [item.id], exc, fault)
                 return _ItemOutcome.STOPPED, None
             if exc.permanent:
-                await self.store.dead_letter_now(item.id, safe_exc(exc))
+                wrote = await self.store.dead_letter_now(item.id, safe_exc(exc))
                 # BACKLOG #3043: this arm used to dead-letter with no log line at all. Class name
                 # and code only, never the text: see _RefusalLog for why, and for the throttle.
+                # BACKLOG #5724: a row already settled is not dead-lettered, and the line says so.
                 self._refusal_log.warning(
                     name,
                     exc,
                     1,
-                    "delivery worker %r: outbox row %s (message %s) refused permanently; "
-                    "dead-lettered",
+                    "delivery worker %r: outbox row %s (message %s) refused permanently; %s",
                     name,
                     item.id,
                     item.message_id,
+                    _DEAD_LETTERED if wrote else _NOT_DEAD_LETTERED,
                 )
                 # A configuration fault reaches here only under credential_fault_policy =
                 # "dead_letter", and every queued row meets it, so it alerts once for the lane.
@@ -12234,13 +12273,28 @@ class RegistryRunner:
                 )
                 self._hold_for_operator(name, "outbound")
                 return _ItemOutcome.STOPPED, None
+            try:
+                wrote = await self.store.dead_letter_now(
+                    item.id, f"internal error: {safe_exc(exc)}"
+                )
+            except BaseException as write_exc:
+                # The internal error is still named when the dead-letter write itself raises.
+                log.warning(
+                    "delivery worker %r: internal error delivering %s (%s); %s",
+                    name,
+                    item.id,
+                    type(exc).__name__,
+                    _dead_letter_write_raised(write_exc),
+                )
+                raise
+            # BACKLOG #5724: the line says what the store wrote, so it follows the write.
             log.warning(
-                "delivery worker %r: internal error delivering %s (%s); dead-lettering",
+                "delivery worker %r: internal error delivering %s (%s); %s",
                 name,
                 item.id,
                 type(exc).__name__,
+                _DEAD_LETTERED if wrote else _NOT_DEAD_LETTERED,
             )
-            await self.store.dead_letter_now(item.id, f"internal error: {safe_exc(exc)}")
         else:
             # #46: a successful delivery means the lane is up — edge-trigger
             # connection_restored if it had been marked down (no-op otherwise). Not for a send
@@ -12658,18 +12712,19 @@ class RegistryRunner:
                 await self._stop_lane_retaining(name, ids, exc, fault)
                 return _ItemOutcome.STOPPED, None
             if exc.permanent:
-                await self.store.dead_letter_batch(ids, safe_exc(exc))
+                written = await self.store.dead_letter_batch(ids, safe_exc(exc))
                 # BACKLOG #3043, the batch twin of the single-row line. `ids` is never empty here:
                 # a send only happens with a member kept, and an earlier refusal keeps every id.
+                # BACKLOG #5724: a member already settled is not dead-lettered, and the line counts.
                 self._refusal_log.warning(
                     name,
                     exc,
                     len(ids),
-                    "delivery worker %r: a batch of %d (head outbox row %s) refused permanently; "
-                    "dead-lettered",
+                    "delivery worker %r: a batch of %d (head outbox row %s) refused permanently; %s",
                     name,
                     len(ids),
                     ids[0],
+                    _batch_dead_letter_tail(written, len(ids)),
                 )
                 if self._config_fault_lane_down(name, connector, exc):  # as the single row
                     self._note_lane_config_fault(name, ids[0], exc)
@@ -12711,10 +12766,10 @@ class RegistryRunner:
         except Exception as exc:
             # A framing error (unparseable/non-HL7 head) or an internal/code error — NOT the partner's
             # fault. The per-connection policy decides: STOP halts the lane and alerts, and
-            # mark_batch_failed re-pends the batch, or dead-letters its members still present when
+            # mark_batch_failed re-pends the batch, or dead-letters its members still open when
             # the first of them has reached a finite cap, whatever the others' attempts (it skips a
-            # vanished member, and on the retry branch a terminal one); CONTINUE (default)
-            # dead-letters the members still present (bad data can never frame/deliver —
+            # vanished member and a resolved one); CONTINUE (default)
+            # dead-letters the members still open (bad data can never frame/deliver —
             # replayable from the DLQ) so a code bug or a mis-typed feed can't wedge the lane.
             # A fault one member's own step raised (its re-attach, its frame check, or the head's
             # MSH-10 read) names that member by its outbox id, never its content, in the log,
@@ -12748,16 +12803,28 @@ class RegistryRunner:
                 )
                 self._hold_for_operator(name, "outbound")
                 return _ItemOutcome.STOPPED, None
+            try:
+                written = await self.store.dead_letter_batch(
+                    ids, _member_error(f"internal error: {safe_exc(exc)}", current)
+                )
+            except BaseException as write_exc:
+                log.warning(  # as the single row: the internal error is still named
+                    "delivery worker %r: framing/internal error delivering a batch of %d (%s%s); %s",
+                    name,
+                    len(ids),
+                    type(exc).__name__,
+                    member,
+                    _dead_letter_write_raised(write_exc),
+                )
+                raise
+            # BACKLOG #5724: as the single row, the line counts what the store wrote.
             log.warning(
-                "delivery worker %r: framing/internal error delivering a batch of %d (%s%s); "
-                "dead-lettering",
+                "delivery worker %r: framing/internal error delivering a batch of %d (%s%s); %s",
                 name,
                 len(ids),
                 type(exc).__name__,
                 member,
-            )
-            await self.store.dead_letter_batch(
-                ids, _member_error(f"internal error: {safe_exc(exc)}", current)
+                _batch_dead_letter_tail(written, len(ids)),
             )
         else:
             if gated:
@@ -12819,7 +12886,7 @@ class RegistryRunner:
         ``colliding-delimiters`` one has a header that cannot be written (BACKLOG #5972), and any other reads as
         refused by the frame check, with its code beside it."""
         for outbox_id, error, exc in refused:
-            await self.store.dead_letter_now(outbox_id, error)
+            wrote = await self.store.dead_letter_now(outbox_id, error)
             # getattr and str, as _RefusalLog.warning reads it: a connector may raise a subclass
             # built without a code, or with one that is not a string, and neither may turn this
             # loop into an AttributeError or a TypeError after the dead-letter.
@@ -12830,11 +12897,13 @@ class RegistryRunner:
                 name,
                 exc,
                 1,
-                "delivery worker %r: batch member %s refused permanently, %s; dead-lettered "
-                "alone, apart from the rest of its batch",
+                "delivery worker %r: batch member %s refused permanently, %s; %s",
                 name,
                 outbox_id,
                 reason,
+                "dead-lettered alone, apart from the rest of its batch"
+                if wrote
+                else _NOT_DEAD_LETTERED,
             )
 
     def _lane_stopping_fault(self, exc: NegativeAckError) -> _LaneFault | None:

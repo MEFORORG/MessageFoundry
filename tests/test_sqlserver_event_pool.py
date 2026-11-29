@@ -119,21 +119,22 @@ class _OrphanCursor(h.AsyncRecCursor):
     """Answers a startup sweep's orphan SELECT with two rows no registry names, and models the
     queue rows' status for its ``UPDATE ... OUTPUT inserted.id WHERE id=? [AND status IN (?, ?)]``.
 
-    ``at_lock`` runs once, when the first applock is taken: after the sweep read and sealed its rows,
-    before it writes, which is where another writer can move a row."""
+    ``at_write`` runs once, before the first status UPDATE: after the sweep read and sealed its
+    rows, before it writes, which is where another writer can move a row. Since BACKLOG #5729 the
+    sweep takes no lock before that UPDATE, so this is the whole window."""
 
-    def __init__(self, at_lock: Any = None, names: tuple[Any, Any] = ("GONE_A", "GONE_B")) -> None:
+    def __init__(self, at_write: Any = None, names: tuple[Any, Any] = ("GONE_A", "GONE_B")) -> None:
         super().__init__()
         self.status: dict[str, str] = {"q-1": "pending", "q-2": "pending"}
         self.names = names
-        self.at_lock = at_lock
+        self.at_write = at_write
         self._matched: list[tuple[str]] = []
 
     async def execute(self, sql: str, params: Any = ()) -> None:
+        if sql.startswith("UPDATE queue SET status=?") and self.at_write is not None:
+            self.at_write(self.status)
+            self.at_write = None
         await super().execute(sql, params)
-        if "sp_getapplock" in sql and self.at_lock is not None:
-            self.at_lock(self.status)
-            self.at_lock = None
         if sql.startswith("UPDATE queue SET status=?") and " OUTPUT inserted.id" in sql:
             row_id = params[4]
             allowed = params[5:7] if " AND status IN (?, ?)" in sql else None
@@ -145,7 +146,7 @@ class _OrphanCursor(h.AsyncRecCursor):
 
     async def fetchall(self) -> Any:
         if self._last.startswith("SELECT id, message_id,"):
-            return [("q-1", "m-1", self.names[0]), ("q-2", "m-2", self.names[1])]
+            return [("q-1", "m-1", self.names[0], 1), ("q-2", "m-2", self.names[1], 2)]
         if self._last.startswith("UPDATE queue SET status=?"):
             return self._matched
         return await super().fetchall()
@@ -221,7 +222,8 @@ async def test_no_event_statement_is_built_under_a_finalize_applock(case: str) -
     if method.startswith("dead_letter_missing_"):
         # A sweep's sealed last_error is built with its event, before the locks too.
         assert not any(held for _thread, _aad, held in cipher.sealed)
-    # Built early, still executed late: each event INSERT runs after the first finalize applock.
+    # Built early, still executed late: each event INSERT runs after the first finalize applock,
+    # or, in a sweep, after the first row write, which since BACKLOG #5729 comes before any applock.
     executed = _statements(cur)
     statements = [sql for sql, _params in executed]
     first_lock = next(
@@ -231,7 +233,14 @@ async def test_no_event_statement_is_built_under_a_finalize_applock(case: str) -
     )
     inserts = [i for i, sql in enumerate(statements) if sql == ss._SQL_INSERT_EVENT]
     assert len(inserts) == len(events), (inserts, len(events))
-    assert all(i > first_lock for i in inserts), statements
+    if method.startswith("dead_letter_missing_"):
+        first_write = next(
+            i for i, sql in enumerate(statements) if sql.startswith("UPDATE queue SET status")
+        )
+        assert first_write < first_lock, statements
+        assert all(first_write < i < first_lock for i in inserts), statements
+    else:
+        assert all(i > first_lock for i in inserts), statements
 
 
 @pytest.mark.parametrize("batched", [False, True])
@@ -295,7 +304,7 @@ async def test_a_sweep_leaves_a_row_that_moved_after_its_read(sweep: str, moved:
     store._leader_epoch = None
     cipher = _BlockingCipher()
     store._cipher = cipher
-    cur = _OrphanCursor(at_lock=move)
+    cur = _OrphanCursor(at_write=move)
     # The control row was claimed before the read: INFLIGHT is one of the statuses the read selects,
     # so the status term must still admit it.
     cur.status["q-2"] = "inflight"
@@ -330,7 +339,7 @@ async def test_a_sweep_whose_every_row_moved_writes_and_counts_nothing(
     warning, and its commit is a read-only release that A1 does not count."""
     store = h.bare_store()
     store._leader_epoch = None
-    cur = _OrphanCursor(at_lock=_move_both)
+    cur = _OrphanCursor(at_write=_move_both)
     conn = h.RecConn()
     with caplog.at_level("WARNING", logger=ss.__name__):
         dead = await h.drive_async(store, sweep, cursor=cur, conn=conn, **_SWEEP)
@@ -348,7 +357,7 @@ async def test_a_sweep_logs_only_what_it_dead_lettered(
     """The warning counts and names the rows written, not the rows read."""
     store = h.bare_store()
     store._leader_epoch = None
-    cur = _OrphanCursor(at_lock=_cancel_q1)
+    cur = _OrphanCursor(at_write=_cancel_q1)
     with caplog.at_level("WARNING", logger=ss.__name__):
         dead = await h.drive_async(store, sweep, cursor=cur, conn=h.RecConn(), **_SWEEP)
     assert dead == 1
@@ -393,24 +402,28 @@ class _PgSweepConn:
     returning the command tag asyncpg would. q-1 is the row a test moves; q-2 (in flight) and q-3
     (pending) are the controls, one for each status the read selects."""
 
-    def __init__(self, lane: str) -> None:
+    def __init__(self, lane: str, move: Any = None) -> None:
         self.lane = lane
+        self.move = move
         self.status: dict[str, str] = {"q-1": "pending", "q-2": "inflight", "q-3": "pending"}
 
     @asynccontextmanager
     async def transaction(self, **_kw: Any) -> AsyncIterator[None]:
         yield
 
-    async def fetch(self, sql: str, *_args: Any) -> list[dict[str, str]]:
+    async def fetch(self, sql: str, *_args: Any) -> list[dict[str, Any]]:
         assert sql.startswith("SELECT id, message_id,"), sql
         return [
-            {"id": "q-1", "message_id": "m-1", self.lane: "GONE_A"},
-            {"id": "q-2", "message_id": "m-2", self.lane: "GONE_B"},
-            {"id": "q-3", "message_id": "m-3", self.lane: "GONE_C"},
+            {"id": "q-1", "message_id": "m-1", self.lane: "GONE_A", "seq": 1},
+            {"id": "q-2", "message_id": "m-2", self.lane: "GONE_B", "seq": 2},
+            {"id": "q-3", "message_id": "m-3", self.lane: "GONE_C", "seq": 3},
         ]
 
     async def execute(self, sql: str, *args: Any) -> str:
         assert sql.startswith("UPDATE queue SET status=$1"), sql
+        if self.move is not None:  # once, before the first write: the window a row can move in
+            self.move(self.status)
+            self.move = None
         row_id = args[4]
         allowed = args[5:7] if " AND status IN ($6, $7)" in sql else None
         current = self.status.get(row_id)
@@ -422,8 +435,9 @@ class _PgSweepConn:
 
 def _pg_sweep_store(conn: _PgSweepConn, move: Any) -> tuple[PostgresStore, list[str], list[str]]:
     """A bare PostgresStore over ``conn``, recording the message ids it writes a ``dead`` event for
-    and finalizes. ``move`` runs when the finalize locks are taken: after the read, before the
-    writes, which is where another writer can move a row."""
+    and finalizes. ``move`` runs before the first write: after the read, which took no lock, so
+    that is where another writer can move a row. Since BACKLOG #5729 the finalize locks follow the
+    writes, so a move there would come too late."""
     events: list[str] = []
     finalized: list[str] = []
     store = object.__new__(PostgresStore)
@@ -435,8 +449,10 @@ def _pg_sweep_store(conn: _PgSweepConn, move: Any) -> tuple[PostgresStore, list[
     async def aenc(value: str | None, *, aad: bytes) -> str | None:
         return value
 
+    conn.move = move
+
     async def lock_finalize_batch(_conn: Any, _ids: Any) -> None:
-        move(conn.status)
+        return None
 
     async def event(_conn: Any, message_id: str, *_rest: Any) -> None:
         events.append(message_id)

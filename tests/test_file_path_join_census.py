@@ -529,7 +529,12 @@ SITES: dict[str, Site] = {
         "that path and its own link targets.",
     ),
     "messagefoundry/auth/anchor_path.py::windows_chain": Site(
-        4,
+        1,
+        OPERATOR,
+        "Joins the operator's relative path to the working directory before the walk.",
+    ),
+    "messagefoundry/auth/anchor_path.py::_walk_names": Site(
+        3,
         OPERATOR,
         "Walks the operator's configured path component by component to judge it; names come from "
         "that path and its own reparse targets.",

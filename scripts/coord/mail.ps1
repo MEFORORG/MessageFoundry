@@ -367,6 +367,11 @@ function Write-Message {
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
         throw "Publish FAILED for box $Key -- the message was NOT queued. $($r.Error)"
     }
+    # A move keeps the write time of the tmp/ write, and mail-watch.ps1 reads the write time as when
+    # the file arrived (its "A WRITE TIME IS NOT AN ARRIVAL TIME" block): a file it saw at arm time is
+    # watched again once this changes it. So stamp the inbox copy now. Best effort: a drain may
+    # already have claimed it, and a failure leaves the tmp/ write time, the earlier behaviour.
+    try { [System.IO.File]::SetLastWriteTimeUtc($r.Path, [DateTime]::UtcNow) } catch { }
     return $r.Path
 }
 
