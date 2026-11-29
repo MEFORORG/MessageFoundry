@@ -1970,6 +1970,24 @@ QUEUE_TAG_SUBJECT = "queue-tag"
 QUEUE_CORRUPT_SUBJECT = "queue-corrupt"
 
 
+#: The ``integrity_drift`` subject for a layered-search preset refusal that the store raised no alert
+#: for (BACKLOG #5523 items 2 and 14): a corrupt cell, a key or format refusal, a sealed cell on a
+#: keyless store, or drift on a keyless store, whose cipher has no alert hook. Apart from
+#: ``search_presets-tag``, the store's drift subject, so a key refusal never holds a drift page
+#: back inside the notifier's per-subject cooldown.
+PRESET_REFUSAL_SUBJECT = "search_presets-refused"
+
+
+def alert_preset_refusal(sink: AlertSink, reason: str) -> None:
+    """Raise ``integrity_drift`` under :data:`PRESET_REFUSAL_SUBJECT`. The reason names a preset id
+    and an error class, never a criterion, so it carries no PHI. Never raises: an alert failure must
+    not change the refusal the route answers."""
+    try:
+        sink.integrity_drift(PRESET_REFUSAL_SUBJECT, reason=reason, drift_count=1)
+    except Exception:  # noqa: BLE001 — an alert-sink failure must never change the answer
+        log.warning("preset-refusal integrity alert could not be delivered")
+
+
 def alert_cell_tag_failure(sink: AlertSink, table: str, reason: str) -> None:
     """Raise ``integrity_drift`` for a store cell its tag-checked open refused, whatever the cause
     the reason states: a failed row tag, or for a queue row any cause

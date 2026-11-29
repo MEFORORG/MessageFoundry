@@ -69,7 +69,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.telemetry import TelemetryConfig
-from pydantic import PrivateAttr, TypeAdapter, ValidationError
+from pydantic import BaseModel, PrivateAttr, TypeAdapter, ValidationError
 from starlette.datastructures import MutableHeaders
 from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -481,6 +481,7 @@ from messagefoundry.pipeline.alerts import (
     AlertSink,
     LoggingAlertSink,
     administrator_granted_alert,
+    alert_preset_refusal,
     authority_seal_alert,
     authority_seal_page,
     directory_sign_in_audit_alert,
@@ -551,7 +552,9 @@ from messagefoundry.store.base import (
 from messagefoundry.store.cell_tag import (
     BlankCellError,
     CellTagError,
+    CorruptCellError,
     KeylessSealedCellError,
+    MalformedCriteriaError,
     NonTextCellError,
     SealedBlankCellError,
 )
@@ -1068,6 +1071,24 @@ async def _get_engine(request: Request) -> Engine:
     if engine is None:
         raise HTTPException(status_code=503, detail="engine not started")
     return engine
+
+
+async def _note_summary_access(
+    request: Request,
+    store: Store,
+    identity: Identity,
+    channel_id: str | None,
+    rows: Sequence[BaseModel],
+) -> None:
+    """Coalesce a read's PHI-summary exposure into the per-actor/hour ``summary_access`` census
+    (review M-5), the one copy every census read calls (BACKLOG #5523 item 9). ``rows`` are counted
+    as returned, so call it after redaction. Writes nothing when no row carries a readable or a
+    display-masked PHI property, so a fully redacted read cannot amplify into audit growth."""
+    exposed, masked = count_exposed(rows), count_masked(rows)
+    if exposed or masked:
+        await request.app.state.summary_auditor.note(
+            store, identity.username, channel_id, exposed, time.time(), masked=masked
+        )
 
 
 def _executor_gauges(app: FastAPI) -> tuple[int | None, int | None]:
@@ -7909,11 +7930,7 @@ def create_app(
         # A holder gets both masked, and this list has no reveal of its own: see
         # field_authz.ERROR_TEXT_MASKED_UNTIL_REVEALED (BACKLOG #2436).
         dead = [redact_unauthorized(d, identity) for d in dead]
-        exposed, masked = count_exposed(dead), count_masked(dead)
-        if exposed or masked:
-            await request.app.state.summary_auditor.note(
-                engine.store, identity.username, channel_id, exposed, time.time(), masked=masked
-            )
+        await _note_summary_access(request, engine.store, identity, channel_id, dead)
         return DeadLetterList(
             total=total,
             limit=limit,
@@ -8391,11 +8408,7 @@ def create_app(
         # Every patient-identifying value actually returned is audited SERVER-SIDE (coalesced per
         # actor/hour) — never gated on a client flag, so a scripted bulk fetch can't harvest the
         # patient census unaudited (review M-5). Counted post-redaction = exactly what's returned.
-        exposed, masked = count_exposed(messages), count_masked(messages)
-        if exposed or masked:
-            await request.app.state.summary_auditor.note(
-                engine.store, identity.username, channel_id, exposed, time.time(), masked=masked
-            )
+        await _note_summary_access(request, engine.store, identity, channel_id, messages)
         return MessageList(total=total, limit=limit, offset=offset, messages=messages)
 
     async def search_messages(
@@ -8481,11 +8494,7 @@ def create_app(
         )
         # The summary exposure (matched rows actually carrying a summary) is ALSO coalesced into the
         # standard summary_access audit, mirroring /messages — so a search-then-harvest can't dodge it.
-        exposed, masked = count_exposed(messages), count_masked(messages)
-        if exposed or masked:
-            await request.app.state.summary_auditor.note(
-                engine.store, identity.username, channel_id, exposed, time.time(), masked=masked
-            )
+        await _note_summary_access(request, engine.store, identity, channel_id, messages)
         return MessageSearchResults(
             messages=messages,
             scanned=result.scanned,
@@ -8979,17 +8988,9 @@ def create_app(
             detail=json.dumps({"message_id": message_id, "revealed": revealed}),
             client=client_ip(request),
         )
-        rows = [detail, *outbox, *events]
-        exposed, masked = count_exposed(rows), count_masked(rows)
-        if exposed or masked:
-            await request.app.state.summary_auditor.note(
-                engine.store,
-                identity.username,
-                row["channel_id"],
-                exposed,
-                time.time(),
-                masked=masked,
-            )
+        await _note_summary_access(
+            request, engine.store, identity, row["channel_id"], [detail, *outbox, *events]
+        )
         return detail
 
     @app.get("/messages/{message_id}/raw", response_model=MessageBody)
@@ -10708,6 +10709,14 @@ def create_app(
     # event loop only.
     _layered_refusal_log = SealFailureThrottle(interval=3600.0, track_max=4096)
 
+    def _layered_due(key: tuple[str, str]) -> str | None:
+        """``None`` when ``key``'s record is muted for the interval, which counts it; else the suffix
+        that record ends with, naming how many were muted since the last (BACKLOG #5523 item 20)."""
+        muted = _layered_refusal_log.due_after(key)
+        if muted is None:
+            return None
+        return f"; {muted} more since the last record" if muted else ""
+
     @app.get("/search/layered", response_model=MessageSearchResults)
     async def layered_search(
         request: Request,
@@ -10730,26 +10739,29 @@ def create_app(
         if len(ids) > _MAX_PRESET_LAYERS:
             raise HTTPException(400, f"at most {_MAX_PRESET_LAYERS} presets may be layered")
 
-        async def refuse(preset_id: str, refusal: HTTPException, cause: str) -> HTTPException:
+        async def refuse(
+            preset_id: str, refusal: HTTPException, cause: str, key_id: str | None = None
+        ) -> HTTPException:
             # BACKLOG #5523: a refused recall of a stored preset writes the route's own audit row,
-            # naming the caller, the preset, the status and the error class, never a cipher text or
-            # a criterion. A drift refusal also has the store's tag-failed row; this one records
-            # who asked. The caller raises the refusal, after any except clause has ended. Best
-            # effort, as the store's tag-failed row is: on a Vault Transit store the audit MAC is
-            # Transit's, so during the outage the 503 arm answers, this write fails too, and the
-            # refusal must still be the answer, not a 500.
+            # naming the caller, the preset, the status, the error class and any key id the cipher
+            # named, never a cipher text or a criterion. A drift refusal also has the store's
+            # tag-failed row, which names the same whole preset id (item 26); this one records who
+            # asked. The caller raises the refusal, after any except clause has ended. Best effort,
+            # as the store's tag-failed row is: during a Transit outage this write fails too, and
+            # the refusal must still be the answer, not a 500.
+            detail: dict[str, Any] = {
+                "presets": len(ids),
+                "refused": preset_id,
+                "status": refusal.status_code,
+                "cause": cause,
+            }
+            if key_id is not None:
+                detail["key_id"] = key_id
             try:
                 await engine.store.record_audit(
                     "preset.layered_search",
                     actor=identity.username,
-                    detail=json.dumps(
-                        {
-                            "presets": len(ids),
-                            "refused": preset_id,
-                            "status": refusal.status_code,
-                            "cause": cause,
-                        }
-                    ),
+                    detail=json.dumps(detail),
                     client=client_ip(request),
                 )
             except AUDIT_WRITE_DEFECTS as exc:
@@ -10773,37 +10785,54 @@ def create_app(
                 failed = f"defect {type(exc).__name__}"
             else:
                 return refusal
-            if _layered_refusal_log.due((preset_id, f"audit:{cause}:{failed}")):
+            if (more := _layered_due((preset_id, f"audit:{cause}:{failed}"))) is not None:
                 _log.error(
-                    "layered search could not audit its refusal of preset %s (%s %s; %s)",
+                    "layered search could not audit its refusal of preset %s (%s %s; %s)%s",
                     preset_id,
                     str(refusal.status_code),
                     cause,
                     failed,
+                    more,
                 )
             return refusal
+
+        def alert(preset_id: str, cause: str, key_id: str | None = None) -> None:
+            # BACKLOG #5523 items 2 and 14: a refusal the store raised no alert for, once per
+            # preset and cause per interval. The sink's own per-subject cooldown applies on top.
+            if _layered_refusal_log.due((preset_id, f"alert:{cause}")):
+                alert_preset_refusal(
+                    alert_sink_for(request.app.state),
+                    f"the layered search refused preset {preset_id}: {cause}"
+                    + (f" (key {key_id})" if key_id else ""),
+                )
 
         criterias: list[dict[str, Any]] = []
         for preset_id in ids:
             refusal: HTTPException | None = None
             cause = ""
+            key_id: str | None = None
             try:
                 row = await engine.store.get_search_preset(
                     preset_id=preset_id, owner_user_id=identity.user_id
                 )
-            except (BlankCellError, NonTextCellError) as exc:
-                # BACKLOG #5523: the store refused a NULL, empty or non-text criteria cell, or a
-                # sealed one that opens to an empty value, which it never writes (audited and
-                # logged there, and alerted on a keyed store), so it never reads as an empty filter
-                # that would widen the search. Its own text: a keyless store has no integrity tag
-                # for such a cell to fail.
+            except (BlankCellError, NonTextCellError, MalformedCriteriaError) as exc:
+                # BACKLOG #5523: the store refused a NULL, empty or non-text criteria cell, a
+                # sealed one that opens to an empty value, or one that is not a preset object
+                # (items 1 and 23), none of which it writes. Audited and logged there, and alerted
+                # on a keyed store, so it never reads as an empty filter that widens the search. A
+                # keyless store's cipher has no alert hook, so the alert is raised here. Its own
+                # text: a keyless store has no integrity tag for such a cell to fail.
                 cause = type(exc).__name__
                 if isinstance(exc, SealedBlankCellError):
                     shape = "criteria that open to an empty value"
                 elif isinstance(exc, BlankCellError):
                     shape = "blank criteria"
+                elif isinstance(exc, MalformedCriteriaError):
+                    shape = "criteria that are not a preset object"
                 else:
                     shape = "non-text criteria"
+                if not engine.store.cipher_info().encrypts:
+                    alert(preset_id, cause)
                 refusal = HTTPException(
                     423,
                     f"preset {preset_id} has {shape}, written outside the store, and cannot be used",
@@ -10811,9 +10840,12 @@ def create_app(
             except CellTagError as exc:
                 # BACKLOG #2593: the criteria fail their owner tag (alerted and audited), hold an
                 # unmarked value (audited; the cipher alerted, BACKLOG #5650) or are corrupt
-                # (logged); the store refused. The caller's own preset exists, so a refusal, never
-                # a 500. Caught before CipherError, which it subclasses.
-                cause = type(exc).__name__
+                # (logged, and alerted here: the store raises no alert for a cell that is not
+                # drift, BACKLOG #5523 item 14); the store refused. The caller's own preset
+                # exists, so a refusal, never a 500. Caught before CipherError, which it subclasses.
+                cause, key_id = type(exc).__name__, exc.key_id
+                if isinstance(exc, CorruptCellError):
+                    alert(preset_id, cause, key_id)
                 refusal = HTTPException(
                     423, f"preset {preset_id} failed its integrity check and cannot be used"
                 )
@@ -10822,11 +10854,12 @@ def create_app(
                 # so a later try may succeed. Its text goes to the log only, as in uploads, and as
                 # a str: the exception's traceback would reach this frame's decrypted `criterias`.
                 # Once per preset and reason per interval, as the other arms log: an outage fails
-                # every recall, and a changed reason is logged again (BACKLOG #5523).
-                cause = type(exc).__name__
-                if _layered_refusal_log.due((preset_id, f"{cause}:{exc}")):
+                # every recall, and a changed reason is logged again (BACKLOG #5523). No alert: an
+                # outage says nothing about the cell.
+                cause, key_id = type(exc).__name__, exc.key_id
+                if (more := _layered_due((preset_id, f"{cause}:{exc}"))) is not None:
                     _log.warning(
-                        "layered search answered 503 on preset %s: %s", preset_id, str(exc)
+                        "layered search answered 503 on preset %s: %s%s", preset_id, str(exc), more
                     )
                 refusal = HTTPException(
                     503,
@@ -10843,20 +10876,26 @@ def create_app(
                 # write that fails leaves no row, and its own ERROR is logged at most once per
                 # preset, cause and failure class per interval. Transit's AEAD refusal of
                 # a cell planted across owners is a CellTagError above (BACKLOG #5650). The outage
-                # above is a WARNING: it says nothing about the cell.
-                cause = type(exc).__name__
+                # above is a WARNING: it says nothing about the cell. The record names the key id
+                # the cipher read from the value, where it did (items 6 and 15), so a key not
+                # supplied, a retired version and a corrupt value read apart; it is alerted too
+                # (items 2 and 14), since the store raises no alert for it.
+                cause, key_id = type(exc).__name__, exc.key_id
                 keyless = isinstance(exc, KeylessSealedCellError)
-                if _layered_refusal_log.due((preset_id, cause)):
+                alert(preset_id, cause, key_id)
+                if (more := _layered_due((preset_id, cause))) is not None:
                     # A keyless open is most likely a store-wide setting: the log names the
                     # store's key configuration, not one key source, since the cell may be a
                     # Transit one or a plant (BACKLOG #5523 item 7).
                     _log.error(
-                        "layered search refused preset %s: %s",
+                        "layered search refused preset %s: %s%s%s",
                         preset_id,
                         f"{cause}; the store opened with no encryption key, so configure the "
                         "[store] key that sealed it, or treat the cell as written outside the store"
                         if keyless
                         else cause,
+                        f" (key {key_id})" if key_id else "",
+                        more,
                     )
                 refusal = HTTPException(
                     423,
@@ -10871,25 +10910,25 @@ def create_app(
             if refusal is not None:
                 # Raised after the handler, so the refusal chains nothing (BACKLOG #1796): `from
                 # None` would still leave the store's and the cipher's errors on __context__.
-                raise await refuse(preset_id, refusal, cause)
+                raise await refuse(preset_id, refusal, cause, key_id)
             if row is None:
                 raise HTTPException(404, f"no such preset: {preset_id}")
             # No chain (BACKLOG #2085): the decode error holds the criteria, which can quote a
-            # content needle. json's RecursionError is this 400 too, not a 500. The old TypeError
-            # arm is gone: get_search_preset returns the criteria through the cipher as a
-            # non-blank str, and refuses a NULL, blank or non-text cell itself (BACKLOG #5523).
-            # A store that broke that contract, a test double say, gets this 400, not a TypeError's
-            # 500 (BACKLOG #5523).
+            # content needle. json's RecursionError is this 400 too, not a 500. get_search_preset
+            # returns the criteria as a preset object's text, and refuses any other cell itself
+            # (BACKLOG #5523 items 1 and 23). A store that broke that contract, a test double say,
+            # gets this 400, not a TypeError's 500.
             stored = row["criteria"]
             criteria, refused = (
                 json_loads_or_refusal(stored) if isinstance(stored, str) else (None, "not text")
             )
             if refused is not None or not isinstance(criteria, dict):
-                # BACKLOG #5523: the store writes criteria as a JSON object, so this was written
-                # outside it. Logged, once per preset per interval, and audited each time.
-                if _layered_refusal_log.due((preset_id, "malformed")):
+                # Logged, once per preset per interval, and audited each time.
+                if (more := _layered_due((preset_id, "malformed"))) is not None:
                     _log.warning(
-                        "layered search refused preset %s: its criteria are malformed", preset_id
+                        "layered search refused preset %s: its criteria are malformed%s",
+                        preset_id,
+                        more,
                     )
                 raise await refuse(
                     preset_id,
@@ -10924,18 +10963,8 @@ def create_app(
         )
         # BACKLOG #5523: coalesced into summary_access after the route's own row, as
         # /messages/search does, so a layered recall is no way round the harvest signal (review
-        # M-5). Counted post-redaction; note() writes nothing when both counts are zero, and is
-        # skipped then, as the other call sites skip it.
-        exposed, masked = count_exposed(messages), count_masked(messages)
-        if exposed or masked:
-            await request.app.state.summary_auditor.note(
-                engine.store,
-                identity.username,
-                meta["channel_id"],
-                exposed,
-                time.time(),
-                masked=masked,
-            )
+        # M-5).
+        await _note_summary_access(request, engine.store, identity, meta["channel_id"], messages)
         return MessageSearchResults(
             messages=messages,
             scanned=result.scanned,

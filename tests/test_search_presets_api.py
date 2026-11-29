@@ -39,6 +39,8 @@ from tests._admin_account import create_local_user_chosen
 
 PW = "Correct-Horse-Battery-Staple-9"
 ADT = "MSH|^~\\&|S|F|R|RF|20260101||ADT^A01|MSG1|P|2.5.1\rPID|1||MRN999^^^H^MR||DOE^JANE\r"
+#: A key id of the in-process shape (16 hex characters), naming no real key (BACKLOG #5523).
+_SYNTH_KEY_ID = "f" * 16
 
 
 @pytest.fixture
@@ -250,13 +252,29 @@ async def test_layered_compose_and_conflicts(engine: Engine) -> None:
     assert layered and "MRN999" not in " ".join(str(a["detail"] or "") for a in layered)
 
 
-@pytest.mark.parametrize("stored", ['{"content": "MRN999', "[]", "5"], ids=["bad", "list", "int"])
-async def test_malformed_stored_criteria_are_still_a_400(
+@pytest.mark.parametrize(
+    "stored",
+    [
+        '{"content": "MRN999',
+        "[]",
+        "5",
+        "{}",
+        '{"channel_id": null}',
+        '{"content": "MRN999", "target": "both"}',
+        '{"content": "MRN999", "limit": 50}',
+    ],
+    ids=["bad", "list", "int", "empty-object", "null-channel", "no-limit", "no-target"],
+)
+async def test_a_stored_criteria_cell_that_is_not_a_preset_object_is_drift(
     engine: Engine, stored: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """BACKLOG #2085 moved this decode to ``json_loads_or_refusal`` so its 400 chains nothing. The
-    chain itself is not visible over HTTP, and the source gate in
-    ``tests/test_from_none_is_not_redaction.py`` pins it; this pins that the refusal is unchanged."""
+    """BACKLOG #5523 items 1 and 23: every preset write dumps the whole criteria model, so a cell
+    that is not a JSON object naming ``target`` and ``limit`` was written outside the store. On
+    ``origin/main`` it was a route-level 400 with no integrity row or alert, and a planted ``{}``
+    or ``{"channel_id": null}`` read as an empty filter, widening the search. Now the store refuses
+    it as drift: a 423, the store's ``integrity.preset_tag_failed`` row naming the whole preset id
+    (item 26), the route's refusal row, and, on this keyless store, whose cipher has no alert hook,
+    the route's alert. Control: the preset recalls before the plant."""
     pytest.importorskip("psutil")
     from messagefoundry.api import create_app
 
@@ -269,21 +287,45 @@ async def test_malformed_stored_criteria_are_still_a_400(
         )
         assert r.status_code == 200, r.text
         pid = r.json()["id"]
+        r = await c.get("/search/layered", params={"presets": pid}, headers=h)
+        assert r.status_code == 200, r.text  # control
         assert isinstance(engine.store, MessageStore)  # a SQLite engine: the raw write needs _db
         await engine.store._db.execute(
             "UPDATE search_presets SET criteria=? WHERE id=?", (stored, pid)
         )
         await engine.store._db.commit()
-        caplog.set_level(logging.WARNING, logger="messagefoundry.api.app")
+        caplog.set_level(logging.WARNING)
         r = await c.get("/search/layered", params={"presets": pid}, headers=h)
-    assert r.status_code == 400, r.text
-    assert r.json()["detail"] == f"preset {pid} has malformed criteria"
-    # BACKLOG #5523: the store never writes it, so the refusal is logged and audited, not silent.
-    assert [(rec.levelno, rec.getMessage()) for rec in _layered_refusal_log(caplog)] == [
-        (logging.WARNING, f"layered search refused preset {pid}: its criteria are malformed")
-    ]
+    assert r.status_code == 423, r.text
+    assert r.json()["detail"] == (
+        f"preset {pid} has criteria that are not a preset object, written outside the store, and"
+        " cannot be used"
+    )
+    assert "MRN999" not in r.text
     assert await _refusal_audits(engine) == [
-        {"presets": 1, "refused": pid, "status": 400, "cause": "malformed"}
+        {"presets": 1, "refused": pid, "status": 423, "cause": "MalformedCriteriaError"}
+    ]
+    tagged = await engine.store.list_audit(action=PRESET_TAG_FAILED_ACTION)
+    assert [json.loads(a["detail"]) for a in tagged] == [{"cell": "criteria", "row": pid}]
+    assert _refusal_alerts(caplog) == [
+        f"the layered search refused preset {pid}: MalformedCriteriaError"
+    ]
+    assert "MRN999" not in caplog.text
+
+
+def _refusal_alerts(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The reasons of the ``integrity_drift`` alerts the route raised under its preset-refusal
+    subject (BACKLOG #5523 items 2 and 14), read from the logging fallback sink an app with no
+    ``[alerts]`` notifier uses."""
+    from messagefoundry.pipeline.alerts import PRESET_REFUSAL_SUBJECT
+
+    return [
+        str(rec.args[2])
+        for rec in caplog.records
+        if rec.name == "messagefoundry.pipeline.alerts"
+        and rec.msg.startswith("ALERT integrity_drift")
+        and isinstance(rec.args, tuple)
+        and rec.args[0] == PRESET_REFUSAL_SUBJECT
     ]
 
 
@@ -670,28 +712,44 @@ async def test_a_transit_refusal_on_the_criteria_is_logged_at_error(
 ) -> None:
     """BACKLOG #5523: a Transit refusal that is not the value's AEAD tag, a key-version refusal say,
     stays a plain ``CipherError``, not a ``CellTagError``, so it writes no integrity audit row and
-    raises no alert. It is a 423, and the route writes its own ``preset.layered_search`` row for
-    each refused recall. It is logged at ERROR with the type name alone, once per preset and error
-    class per interval: no exception object, cipher text or criteria. The cipher raises the error
-    by hand, so this pins the route's arm, not how ``TransitCipher`` classifies a refusal.
-    Transit's AEAD refusal takes the integrity arm (BACKLOG #5650; the next test)."""
+    the store raises no alert; the route raises one, once per interval (items 2 and 14). It is a
+    423, and the route writes its own ``preset.layered_search`` row for each refused recall. It is
+    logged at ERROR with the type name and the key id alone, once per preset and error class per
+    interval: no exception object, cipher text or criteria. The cipher raises the error by hand, so
+    this pins the route's arm, not how ``TransitCipher`` classifies a refusal. Transit's AEAD
+    refusal takes the integrity arm (BACKLOG #5650; the next test)."""
     refusal = CipherError("Transit decrypt refused (key='mf-store-secret'): MRN999")
+    refusal.key_id = "mf-store-secret:vault:v3"
+    caplog.set_level(logging.WARNING)
     r, raised, pid = await _layered_with_decrypt_raising(
-        engine, monkeypatch, caplog, refusal, recalls=2
+        engine, monkeypatch, caplog, refusal, recalls=3
     )
     assert r.status_code == 423, r.text
     assert "mf-store-secret" not in r.text and "MRN999" not in r.text
     assert r.json()["detail"].startswith(f"preset {pid} cannot be opened with the store's keys")
     assert raised[-1].__context__ is None and raised[-1].__cause__ is None
     assert "mf-store-secret" not in repr(raised[-1].args) and "MRN999" not in repr(raised[-1].args)
-    # _layered_refusal_log also checks no record carries exc_info or a non-str arg. Two refusals,
-    # one ERROR: the second falls inside the interval.
+    # _layered_refusal_log also checks no record carries exc_info or a non-str arg. Three refusals,
+    # one ERROR: the others fall inside the interval.
     assert [(rec.levelno, rec.getMessage()) for rec in _layered_refusal_log(caplog)] == [
-        (logging.ERROR, f"layered search refused preset {pid}: CipherError")
+        (
+            logging.ERROR,
+            f"layered search refused preset {pid}: CipherError (key mf-store-secret:vault:v3)",
+        )
     ]
-    refused = {"presets": 1, "refused": pid, "status": 423, "cause": "CipherError"}
-    assert await _refusal_audits(engine) == [refused, refused]
+    refused = {
+        "presets": 1,
+        "refused": pid,
+        "status": 423,
+        "cause": "CipherError",
+        "key_id": "mf-store-secret:vault:v3",
+    }
+    assert await _refusal_audits(engine) == [refused, refused, refused]
     assert await engine.store.list_audit(action=PRESET_TAG_FAILED_ACTION) == []
+    assert _refusal_alerts(caplog) == [
+        f"the layered search refused preset {pid}: CipherError (key mf-store-secret:vault:v3)"
+    ]
+    assert "MRN999" not in caplog.text
 
 
 async def test_a_transit_tag_refusal_on_the_criteria_is_an_audited_integrity_refusal(
@@ -822,18 +880,29 @@ async def test_a_corrupt_or_tag_failed_criteria_cell_answers_423(
 ) -> None:
     """BACKLOG #5523: the integrity arm takes every ``CellTagError`` the store raises, a corrupt
     cell under a held key included: a 423 naming no cipher detail, and the route's refusal row
-    naming the class."""
+    naming the class and the key id the cipher read. A corrupt cell is not drift, so the store
+    raises no alert for it, and the route raises one (item 14). A tag failure is the store's to
+    alert, so the route raises none for it (control)."""
     from messagefoundry.store import cell_tag
 
     async def _read(**kw: Any) -> dict[str, Any]:
-        raise getattr(cell_tag, kind)("search_presets", "criteria", kw["preset_id"], None)
+        err = getattr(cell_tag, kind)("search_presets", "criteria", kw["preset_id"], None)
+        err.key_id = _SYNTH_KEY_ID
+        raise err
 
+    caplog.set_level(logging.WARNING)
     r, pid = await _layered_with_preset_read(engine, monkeypatch, caplog, _read)
     assert r.status_code == 423, r.text
     assert r.json()["detail"] == f"preset {pid} failed its integrity check and cannot be used"
     assert await _refusal_audits(engine) == [
-        {"presets": 1, "refused": pid, "status": 423, "cause": kind}
+        {"presets": 1, "refused": pid, "status": 423, "cause": kind, "key_id": _SYNTH_KEY_ID}
     ]
+    expected = (
+        [f"the layered search refused preset {pid}: CorruptCellError (key {_SYNTH_KEY_ID})"]
+        if kind == "CorruptCellError"
+        else []
+    )
+    assert _refusal_alerts(caplog) == expected
 
 
 @pytest.mark.parametrize(
@@ -874,6 +943,59 @@ async def test_a_refusal_whose_audit_write_fails_is_logged_with_its_failure_clas
     ]
     assert "no row" not in caplog.text and "no audit" not in caplog.text
     assert await _refusal_audits(engine) == []
+
+
+async def test_a_muted_refusal_whose_audit_write_failed_is_counted_in_the_next_record(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """BACKLOG #5523 item 20: after the first failed audit write in an interval, a repeated refusal
+    whose write also failed logged nothing, so it left no trace at all. The next record now names
+    how many were muted. The route's throttle runs on a fake clock here."""
+    pytest.importorskip("psutil")
+    from messagefoundry.api import app as app_module
+    from messagefoundry.api import create_app
+    from messagefoundry.store.cell_tag import CellTagError
+    from messagefoundry.store.row_seal import SealFailureThrottle
+
+    now = [1000.0]
+
+    def _throttle(**kw: Any) -> SealFailureThrottle:
+        return SealFailureThrottle(**kw, clock=lambda: now[0])
+
+    monkeypatch.setattr(app_module, "SealFailureThrottle", _throttle)
+    service = await _user(engine, Role.OPERATOR, "op")
+    app = create_app(engine, auth=service)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+        h = await _login(c, "op")
+        r = await c.post(
+            "/search/presets", json={"name": "n", "criteria": {"content": "MRN999"}}, headers=h
+        )
+        assert r.status_code == 200, r.text
+        pid = str(r.json()["id"])
+        record_audit = engine.store.record_audit
+
+        async def _read(**kw: Any) -> dict[str, Any]:
+            raise CellTagError("search_presets", "criteria", kw["preset_id"], None)
+
+        async def _audit(action: str, *a: Any, **kw: Any) -> None:
+            if action == "preset.layered_search":
+                raise RuntimeError("acquire timed out")
+            await record_audit(action, *a, **kw)
+
+        monkeypatch.setattr(engine.store, "get_search_preset", _read)
+        monkeypatch.setattr(engine.store, "record_audit", _audit)
+        caplog.set_level(logging.WARNING, logger="messagefoundry.api.app")
+        for _ in range(3):
+            r = await c.get("/search/layered", params={"presets": pid}, headers=h)
+            assert r.status_code == 423, r.text
+        now[0] += 3600.0
+        r = await c.get("/search/layered", params={"presets": pid}, headers=h)
+        assert r.status_code == 423, r.text
+    line = f"layered search could not audit its refusal of preset {pid} (423 CellTagError; RuntimeError)"
+    assert [rec.getMessage() for rec in _layered_refusal_log(caplog)] == [
+        line,
+        f"{line}; 2 more since the last record",
+    ]
 
 
 async def test_layered_search_feeds_the_summary_access_audit(engine: Engine) -> None:
@@ -1055,7 +1177,9 @@ async def test_a_recreated_username_does_not_inherit_the_departed_operators_pres
 async def _store_criteria(engine: Engine, pid: str, criteria: dict[str, Any]) -> None:
     """Replace a preset's stored criteria THROUGH the store, so the cell is sealed by the cipher as
     every real write is. A raw ``UPDATE`` of plaintext works only on an engine with no key, so a
-    test that planted it would pass for a reason a keyed store does not share (BACKLOG #6700)."""
+    test that planted it would pass for a reason a keyed store does not share (BACKLOG #6700). The
+    model's defaults fill ``target`` and ``limit`` unless ``criteria`` names them, as every API
+    write's dump carries both (BACKLOG #5523 item 1)."""
     assert isinstance(engine.store, MessageStore)  # a SQLite engine: the owner read needs _db
     cur = await engine.store._db.execute(
         "SELECT owner_user_id, name FROM search_presets WHERE id=?", (pid,)
@@ -1066,7 +1190,7 @@ async def _store_criteria(engine: Engine, pid: str, criteria: dict[str, Any]) ->
         preset_id=pid,
         owner_user_id=row["owner_user_id"],
         name=row["name"],
-        criteria=json.dumps(criteria),
+        criteria=json.dumps({"target": "both", "limit": 50, **criteria}),
     )
     assert (effective, replaced) == (pid, True)
 

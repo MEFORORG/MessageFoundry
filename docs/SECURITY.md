@@ -5144,24 +5144,28 @@ caller amplify into unbounded `audit_log` growth. `GET /messages/{id}` and `GET 
 unconditional dedicated rows (`message_view`, `message_search`) regardless, and so does the body fetch
 `GET /messages/{id}/raw` (`message_body_view`, whose detail names the `surface` that asked), as do
 `GET /messages/{id}/responses` (`response.read`) and `GET /search/layered` (`preset.layered_search`).
-`GET /search/layered` also tries to write its `preset.layered_search` row when it refuses a
-stored preset while loading it, naming at least the number of presets layered, the preset id, the
-status and the refusal cause, an error class name or `malformed` (BACKLOG #5523). The write is
-best effort: a failed write does not change the answer, and it is logged at ERROR. A refusal of
-the composed layers writes no such row. A refusal row has `refused` in its detail, which tells it
-from a search that ran. A NULL, empty or non-text criteria cell, and a sealed one that opens to an
-empty string, are refused by the store itself, which logs a WARNING and writes the
-`integrity.preset_tag_failed` row on every store, and on a keyed store raises the
-`integrity_drift` alert, as for a moved preset. A sealed criteria cell that a store opened with no
-key reads is refused too, as a cell the store's keys cannot open: a 423, with no store row or
-alert. The route tries to write its refusal row, and it is written only where the audit chain
-accepts it, for example on a store that was always keyless. On a store a key wrote and that is
-reopened with no key, the keyed audit chain refuses that row, so the only records are the
-route's rate-limited ERROR lines: the refusal and that it could not audit it. The store rate-limits its WARNING, alert and
-`integrity.preset_tag_failed` row for a repeated refusal, and the route rate-limits some of its
-refusal logs, including the failed-write ERROR. These limits are best effort and held in memory per
-engine process, and the AlertSink's per-subject re-alert cooldown applies on top, so the operator
-may see fewer notifications than refusals.
+**Refused presets (BACKLOG #5523).** When `GET /search/layered` refuses a stored preset as it
+loads it, it tries to write a `preset.layered_search` row. The row names at least the number of
+presets layered, the whole preset id, the status and the cause, and the key id the cipher read
+from the value where it read one. A refusal row has `refused` in its detail. A refusal of the
+composed layers writes no such row. The write is best effort: a failed write does not change the
+answer, and it is logged at ERROR.
+
+The store refuses criteria it never writes: a NULL, empty or non-text cell, a sealed one that opens
+to an empty string, and text that is not a JSON object naming `target` and `limit`. Each is drift.
+The store logs a WARNING and writes the `integrity.preset_tag_failed` row, which names the same
+whole preset id, on every store. On a keyed store it also raises the `integrity_drift` alert. On a
+keyless store the route raises that alert instead, under the subject `search_presets-refused`.
+
+The route raises the same alert where the store raises none: a corrupt cell, a cell the store's
+keys cannot open, and a sealed cell on a store opened with no key. A key service outage answers 503
+and raises no alert. On a store a key wrote and that is reopened with no key, the keyed audit chain
+refuses the route's row, so the only records are the route's ERROR lines and the alert.
+
+At least these are rate-limited, best effort, in memory per engine process: the store's WARNING,
+alert and `integrity.preset_tag_failed` row, and the route's refusal logs and alert. The route
+counts each of its log lines muted in the interval, and its next such line names the count. The AlertSink's
+per-subject re-alert cooldown applies on top, so an operator may see fewer alerts than refusals.
 
 **Roles and visibility.** `messages:view_raw` is **not** a superset of `messages:view_summary` —
 `Identity.has()` is a flat membership check. The built-in roles happen to grant them nested
