@@ -1754,14 +1754,24 @@ def test_a_class_with_a_hostile_class_property_is_still_screened() -> None:
     assert _UID not in "".join(traceback.format_exception(raised.value))
 
 
+def test_a_withheld_message_names_where_it_was_raised() -> None:
+    # The attached frames are gone, so a withheld message names its place in the text, as on main.
+    with pytest.raises(dicom_module.DicomLibraryError) as raised:
+        dicom_module._call_screened(_raiser(RuntimeError(_UNPINNED)))
+    assert dicom_module._MESSAGE_WITHHELD in str(raised.value)  # CONTROL: the withheld branch
+    assert "in fail)" in str(raised.value)
+
+
 @pytest.mark.parametrize("exc", [KeyError(), RuntimeError(_REFUSAL)], ids=["empty", "pinned"])
-def test_a_screened_error_names_where_it_was_raised(exc: BaseException) -> None:
-    # The attached frames are gone, so a kept or empty message names its place in the text.
+def test_a_kept_message_carries_no_place(exc: BaseException) -> None:
+    # A kept message reaches Test Connection's detail and its audit row, so it is as on main: no
+    # file, line or function is appended to it.
     with pytest.raises(dicom_module.DicomLibraryError) as raised:
         dicom_module._call_screened(_raiser(exc))
     assert type(exc).__name__ in str(raised.value)  # CONTROL
     assert dicom_module._MESSAGE_WITHHELD not in str(raised.value)  # CONTROL: the kept branch
-    assert "in fail)" in str(raised.value)
+    assert "raised at" not in str(raised.value)
+    assert str(raised.value) == dicom_module._safe_library_exc(exc)
 
 
 @pytest.mark.usefixtures("_no_gc")
@@ -1809,3 +1819,48 @@ def test_a_memory_error_holds_no_frame_below_the_screen() -> None:
         dicom_module._call_screened(fail)
     assert type(raised.value) is MemoryError  # CONTROL: still alive and unscreened
     assert held and held[0]() is None
+
+
+@pytest.mark.parametrize("step", ["_safe_library_exc", "_library_cause_class", "_type_name"])
+def test_a_screen_whose_own_text_raises_leaks_no_library_exception(
+    step: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The text and cause are built while the library's exception is being handled, so a raise
+    # there would carry it as __context__. The screen then falls back to constants.
+    monkeypatch.setattr(dicom_module, step, _raiser(RuntimeError(f"screen failed on {_UID}")))
+    with pytest.raises(dicom_module.DicomLibraryError) as raised:
+        dicom_module._call_screened(_raiser(RuntimeError(_UNPINNED)))
+    assert str(raised.value) == "DICOM library error"
+    assert type(raised.value.__cause__) is dicom_module._LibraryCause
+    assert raised.value.__context__ is None
+    assert raised.value.__cause__.__context__ is None and raised.value.__cause__.__cause__ is None
+    assert _UID not in "".join(traceback.format_exception(raised.value))
+
+
+def test_a_memory_error_leaves_with_no_message() -> None:
+    # Its message would reach last_error unscreened, so a fresh one with none is raised.
+    with pytest.raises(MemoryError) as raised:
+        dicom_module._call_screened(_raiser(MemoryError(f"could not hold {_UID}")))
+    assert type(raised.value) is MemoryError  # CONTROL: its own type
+    assert raised.value.args == ()
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert _UID not in "".join(traceback.format_exception(raised.value))
+
+
+def test_a_memory_error_the_caller_holds_is_not_changed() -> None:
+    # A shared instance, such as one a library keeps and raises again, keeps what it held.
+    library = RuntimeError(_UNPINNED)
+    shared = MemoryError("held")
+    shared.add_note("a note")
+    shared.__cause__ = library
+
+    def fail() -> None:
+        raise shared
+
+    with pytest.raises(MemoryError) as raised:
+        dicom_module._call_screened(fail)
+    assert raised.value is not shared
+    assert shared.args == ("held",)
+    assert shared.__cause__ is library
+    assert shared.__notes__ == ["a note"]
+    assert shared.__traceback__ is not None

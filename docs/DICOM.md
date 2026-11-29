@@ -402,17 +402,20 @@ numpy**), lazily imported so a SQLite-only install and a console peek-import sta
   `DicomLibraryTimeoutError`, a subclass that is still a `TimeoutError`, so Test Connection reports it with
   its fixed "timed out" detail, as before the screen. Those steps are mostly the libraries' own, and an engine
   fault raised there is screened the same way. Its text is the screened one the engine's own log lines carry,
-  so its message is kept only where it is a pinned line or a codec error's text built from its attributes,
-  followed by the file, line and function of the innermost frame it was raised from; the frames between that
-  one and the screen are not named. Its chain holds only the stand-in naming the raised class. It gets none
-  of the raised exception's traceback, so no frame below the screen is on it; its callers' frames, which
+  so its message is kept only where it is a pinned line or a codec error's text built from its attributes.
+  A withheld message is replaced by the file, line and function of the innermost frame it was raised from; a
+  kept one carries no place. The frames between that one and the screen are not named, and where the text
+  passes through `safe_exc`, its 200-character cut can drop the place from the end, so a reader cannot count
+  on finding it. Its chain holds only the stand-in naming the raised class. If building the text or that
+  stand-in itself raises, the error carries the fixed text "DICOM library error" and a stand-in that names no
+  class instead. It gets none of the raised exception's traceback, so no frame below the screen is on it; its callers' frames, which
   still hold the object being sent, join it as it propagates, as any exception's do. It is not a delivery
   error, so the worker treats it as an internal error. The worker's log line, and the alert the STOP policy
   sends, name `DicomLibraryError`, or `DicomLibraryTimeoutError` for a timeout. At least the row's
   `last_error`, the worker's fault log and, except for a timeout, Test Connection's result detail with the
-  audit row that records it get the screened text. A `MemoryError` keeps its own type and message, and its
-  chain, its notes and the frames below the screen are cut. The limit above for a hostile exception class still
-  applies. Some deploy checks run before that step and are not wrapped, so they keep their own text: at least
+  audit row that records it get the screened text. A `MemoryError` leaves as a fresh `MemoryError` with no
+  message, chain or notes, and none of the frames below the screen; the raised instance is not changed. The
+  limit above for a hostile exception class still applies. Some deploy checks run before that step and are not wrapped, so they keep their own text: at least
   the `[dicom]` extra's pydicom readers, the pynetdicom import and, on Test Connection, pynetdicom's SOP class
   import.
 

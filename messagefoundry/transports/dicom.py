@@ -812,29 +812,26 @@ def _ignore_pydicom_value_warnings() -> None:
 _redact_flagged_peer_values()
 
 
-def _safe_library_exc(exc: BaseException, *, placed: bool = False) -> str:
+def _safe_library_exc(exc: BaseException) -> str:
     """An exception pydicom or pynetdicom raised, for the engine's own log and error text: its class,
     and its message only where :func:`_screened_line` keeps it. ``redact()`` does not recognise a
     UID, so a refused one would survive it. A codec error's ``str()`` is never read here: it names
-    a byte. A withheld message is replaced by where ``exc`` was raised; with ``placed``, a kept one
-    is followed by it too.
+    a byte. A withheld message is replaced by where ``exc`` was raised.
 
     The callers build a delivery error, a :class:`DicomLibraryError` or a log line from this while
     handling a library failure, so a raise here would carry that failure's text past them. The class name is read by
     :func:`~messagefoundry.config.wiring._type_name`, since ``type(exc).__name__`` runs a metaclass's
     code, and anything else that fails on such a class withholds the message."""
     name = _type_name(exc)
-    where = f" (raised at {_raised_at(exc)})"
-    suffix = where if placed else ""
     try:
         if isinstance(exc, UnicodeError) or prints_a_codec_error(exc):
-            return safe_exc(exc) + suffix
+            return safe_exc(exc)
         line = _screened_line(str(exc))
         if line is not None:
-            return (f"{name}: {safe_text(line)}" if line else name) + suffix
+            return f"{name}: {safe_text(line)}" if line else name
     except Exception as failed:  # noqa: BLE001 - a third-party exception's str() or class
         logger.debug("A DICOM exception's text was withheld: %s", _type_name(failed))
-    return f"{name}: {_MESSAGE_WITHHELD}{where}"
+    return f"{name}: {_MESSAGE_WITHHELD} (raised at {_raised_at(exc)})"
 
 
 class _LibraryCause(Exception):
@@ -899,55 +896,59 @@ class DicomLibraryTimeoutError(DicomLibraryError, TimeoutError):
 
 def _call_screened(call: Callable[[], None]) -> None:
     """``call()``, with a :class:`DeliveryError` given :func:`_drop_library_text_from_chain`, a
-    :class:`MemoryError` keeping its type and message with :func:`_cut_memory_error`, and any
-    other ``Exception`` re-raised as a :class:`DicomLibraryError`, or a
-    :class:`DicomLibraryTimeoutError` for a ``TimeoutError``. Keep a deploy error, such as a missing
-    ``[dicom]`` extra, outside the call: an engine fault inside it is screened as the library's are.
+    :class:`MemoryError` replaced by a fresh one with no message, chain or notes, and any other
+    ``Exception`` re-raised as a :class:`DicomLibraryError`, or a :class:`DicomLibraryTimeoutError`
+    for a ``TimeoutError``. Keep a deploy error, such as a missing ``[dicom]`` extra, outside the
+    call: an engine fault inside it is screened as the library's are.
 
     The new error is given none of the raised exception's traceback, whose frames below this one
     hold the libraries' locals. Its traceback starts at the raise below and gathers its callers'
     frames as it goes up the stack, as any exception's does, and those still hold the object's
-    bytes and data set. Its text names the file, line and function of the innermost frame the
-    raised exception came from, which is code; the frames between it and this one, the engine's
-    own included, are not named, so a fault there loses its call path. Nothing the error holds
+    bytes and data set. Where its message is withheld, its text names the file, line and function
+    of the innermost frame the raised exception came from, which is code; the frames between it and
+    this one, the engine's own included, are not named, so a fault there loses its call path. If
+    building the text or the cause raises, both fall back to constants, so the failure of the
+    screen carries nothing of the raised exception either. Nothing the error holds
     refers back to it, so it is freed when its last holder drops it, not when the garbage collector
     runs. A delivery error keeps its own traceback.
 
     It is raised outside the ``except``, so the library's exception is not set as its context. That
     holds only while no caller up the stack is itself handling an exception, since a raise sets
-    whatever is being handled then as the context; no caller here is."""
+    whatever is being handled then as the context; no caller here is.
+
+    A :class:`MemoryError` is replaced rather than cut, since the caller may hold the raised
+    instance, and its message would reach ``last_error`` unscreened. Its type is kept, as the
+    DICOMweb client keeps it."""
+    out_of_memory = False
     try:
         call()
         return
     except DeliveryError as exc:
         _drop_library_text_from_chain(exc)
         raise
-    except MemoryError as exc:
-        _cut_memory_error(exc)
-        raise
+    except MemoryError:
+        out_of_memory = True
     except Exception as exc:  # noqa: BLE001 - a failure no arm classified; screened, not dropped
-        # By its type: isinstance can read the exception's __class__, which runs its class's code.
-        kind = (
-            DicomLibraryTimeoutError if issubclass(type(exc), TimeoutError) else DicomLibraryError
-        )
-        text = _safe_library_exc(exc, placed=True)
-        cause = _library_cause_class(_type_name(exc))
+        try:
+            # By its type: isinstance can read the exception's __class__, which runs its class's
+            # code.
+            kind: type[DicomLibraryError] = (
+                DicomLibraryTimeoutError
+                if issubclass(type(exc), TimeoutError)
+                else DicomLibraryError
+            )
+            text = _safe_library_exc(exc)
+            cause: type[_LibraryCause] = _library_cause_class(_type_name(exc))
+        except BaseException:  # noqa: BLE001 - nothing of the failed screen may carry exc out
+            kind, text, cause = DicomLibraryError, "DICOM library error", _LibraryCause
+    if out_of_memory:
+        # Raised outside the except, so the caller's instance is not set as its context.
+        raise MemoryError()
     # Raised with nothing bound to it here, so the error cannot refer to itself through this frame,
     # which its traceback holds: that cycle would keep it alive until the garbage collector ran.
     raise kind(text) from cause()
 
 
-def _cut_memory_error(exc: BaseException) -> None:
-    """Cut ``exc``'s chain, notes and the frames below the raise that re-raises it, keeping its type
-    and message. Nothing is replaced with a stand-in, since building one allocates and this is a
-    resource fault, and every write goes through :class:`BaseException`'s own descriptors, so none
-    of the exception class's code runs. A bare ``raise`` then starts its traceback afresh."""
-    for link in ("__cause__", "__context__", "__traceback__"):
-        _BASE_EXCEPTION_ATTRS[link].__set__(exc, None)
-    _BASE_EXCEPTION_ATTRS["__dict__"].__get__(exc).pop("__notes__", None)
-
-
-_BASE_EXCEPTION_ATTRS: Any = BaseException.__dict__
 _TRACEBACK_OF: Any = BaseException.__dict__["__traceback__"]
 
 
