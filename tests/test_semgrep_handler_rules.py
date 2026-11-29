@@ -47,6 +47,7 @@ import collections
 import functools
 import importlib.util
 import json
+import types
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -298,15 +299,39 @@ def test_gate_reports_a_malformed_result_instead_of_raising() -> None:
 
 def test_gate_fails_on_an_offsetting_miss_and_extra_hit() -> None:
     # A rule that stops firing on one annotated line and fires on an unannotated line instead keeps
-    # its per-rule total, so only the (rule, file, line) set comparison can see it.
+    # its per-rule total, so the per-rule counts cannot see it; the line-anchored comparison must
+    # name both the miss and the extra hit. A regression pin: the (rule, line) gate already did this.
     gate = _load_gate()
     text, payload = _canned(gate)
     want, _ok = gate.annotated_findings(text)
     taken = {line for _rule, line in want}
     spare = next(n for n in range(1, len(text.split("\n")) + 1) if n not in taken)
-    payload["results"][0]["start"]["line"] = spare
+    moved = payload["results"][0]
+    rule, line = moved["check_id"].split(".")[-1], moved["start"]["line"]
+    moved["start"]["line"] = spare
     failure = gate.check(payload, text)
-    assert failure is not None and "missed" in failure and "unannotated" in failure
+    assert failure is not None
+    missed, _sep, unannotated = failure.partition("unannotated")
+    assert repr((rule, gate._FIXTURE.name, line)) in missed
+    assert repr((rule, gate._FIXTURE.name, spare)) in unannotated
+
+
+def test_gate_reads_the_file_name_from_either_separator() -> None:
+    # The name is read with PureWindowsPath so a backslash path reads the same as a slash path.
+    gate = _load_gate()
+    text, payload = _canned(gate)
+    for r in payload["results"]:
+        r["path"] = f"C:\\Temp\\tmpx\\{gate._FIXTURE.name}"
+    assert gate.check(payload, text) is None
+
+
+@pytest.mark.parametrize("line", [pytest.param(12.0, id="float"), pytest.param("12", id="str")])
+def test_gate_refuses_a_line_that_is_not_an_int(line: object) -> None:
+    gate = _load_gate()
+    text, payload = _canned(gate)
+    payload["results"][0]["start"]["line"] = line
+    failure = gate.check(payload, text)
+    assert failure is not None and "cannot read" in failure
 
 
 def test_gate_fails_on_a_finding_in_another_file() -> None:
@@ -353,7 +378,8 @@ def _run_main(
         calls.append(list(argv))
         return _Proc(json.dumps(payload), returncode)
 
-    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+    # Patch the gate's own reference only; the stdlib module stays real for every other caller.
+    monkeypatch.setattr(gate, "subprocess", types.SimpleNamespace(run=fake_run))
     return gate.main(), calls
 
 
@@ -368,12 +394,14 @@ def test_main_passes_a_clean_run(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize("returncode", [1, 2, 7])
 def test_main_fails_on_an_error_exit_beside_a_clean_payload(
-    monkeypatch: pytest.MonkeyPatch, returncode: int
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], returncode: int
 ) -> None:
     # BACKLOG #5463: the gate ignored semgrep's exit code whenever its stdout parsed as JSON.
     _text, payload = _canned(_load_gate())
     rc, _calls = _run_main(monkeypatch, payload, returncode)
     assert rc == 1
+    err = capsys.readouterr().err
+    assert "exited non-zero" in err and f"(rc={returncode})" in err
 
 
 def test_main_fails_when_semgrep_reports_errors(monkeypatch: pytest.MonkeyPatch) -> None:
