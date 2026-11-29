@@ -291,7 +291,8 @@ def _held_as_written(key: str, payload: dict[str, Any], live: dict[str, Any]) ->
 #: the next write. Cheap and loud against expensive and silent.
 #:
 #: `anchor_repair` was the one it missed. The same function consumes it as an instruction -- it
-#: lets one run omit `reviewed_by` and `residual` -- and nothing reads it back, so it
+#: lets one run omit `reviewed_by`, `residual` and the verification stamps -- and nothing reads it
+#: back, so it
 #: sat in the record FREEZING the cell: a later ordinary residual correction, authored from the live
 #: cell and therefore carrying the flag forward, is refused with "declared anchor_repair but
 #: 'residual' differs from the record". That is the #1333 freeze shape, reintroduced through a
@@ -309,7 +310,8 @@ _NAMED_CONTROLS = ("anchor_repair",)
 _REPAIR_WITNESS = "anchor_repaired_at"
 
 #: The verification stamps, which name a cell's last full read. A pass that only repairs anchors
-#: moves neither (docs/ASVS-ASSESSMENT-METHOD.md section 3.1), so a declared repair holds both.
+#: moves neither (docs/ASVS-ASSESSMENT-METHOD.md section 3.1), so a declared repair carries both
+#: from the record and refuses a stated one that differs from it, a stamp the record lacks included.
 _STAMPS = ("last_verified", "verified_at")
 
 
@@ -564,6 +566,12 @@ def render(cell: dict[str, Any], live: dict[str, Any] | None = None) -> str:
             out.append(f"level = {int(cell[key])}")
         elif key == "reviewed_by" and isinstance(cell.get(key), dict) and cell[key]:
             out.append(f"reviewed_by = {_reviewed_by_table(cell[key])}")
+        elif key in _STAMPS and key not in cell:
+            # `main` requires both stamps on every payload but a declared repair, and carries the
+            # record's into a repair, so from `main` this is reached only for a stamp the record
+            # lacks. Writing nothing keeps the record's bytes rather than inventing a read (BACKLOG
+            # #5867).
+            continue
         elif cell.get(key) or key not in _OPTIONAL_ORDERED:
             out.append(f"{key} = {toml_str(cell[key])}")
     # Carry through every other scalar from BOTH SOURCES -- decision_closed and friends off the live
@@ -997,8 +1005,9 @@ def main(argv: list[str] | None = None) -> int:
     for c in payload:
         live = live_cells.get(c.get("id"), {})
         # An ANCHOR REPAIR re-points citations after the code moved; it must not touch anything else.
-        # Declaring it lets the payload omit `reviewed_by` and `residual`, and buys that by holding
-        # every top-level field it does not re-point to the record. The glyph scan still runs.
+        # Declaring it lets the payload omit `reviewed_by`, `residual` and the verification stamps,
+        # and buys that by holding every top-level field it does not re-point to the record. The
+        # glyph scan still runs.
         anchor_repair = bool(c.get("anchor_repair"))
         if anchor_repair:
             # AN OMITTED OPTIONAL FIELD TAKES THE RECORD'S VALUE HERE, ONCE, SO THE CHECKS BELOW AND
@@ -1010,7 +1019,11 @@ def main(argv: list[str] | None = None) -> int:
             # it. A copy, so the payload never shares an object with the record it is checked against.
             # A blank record value is still written as nothing, and refused as field loss, as it is
             # on the ordinary path.
-            for f in _OPTIONAL_ORDERED:
+            #
+            # THE STAMPS ARE CARRIED THE SAME WAY (BACKLOG #5867). A pass that only repairs anchors
+            # moves neither (docs/ASVS-ASSESSMENT-METHOD.md section 3.1), so a repair is not required
+            # to state them, and a stamp the record lacks stays absent: `render` writes none.
+            for f in (*_OPTIONAL_ORDERED, *_STAMPS):
                 kept = live.get(f, _ABSENT)
                 legacy = f == "reviewed_by" and isinstance(kept, str) and bool(kept.strip())
                 if f not in c and kept is not _ABSENT and not legacy:
@@ -1031,9 +1044,7 @@ def main(argv: list[str] | None = None) -> int:
                 # echoing the live cell carries the flag forward without anyone choosing it.
                 print(
                     "        The payload ALSO declares it. If that was an echo of the live cell "
-                    "rather than a fresh repair, drop it and re-run -- while it is set, every "
-                    "field but the anchors and the repair date must match the record or this "
-                    "run refuses."
+                    "rather than a fresh repair, drop it and re-run."
                 )
         if anchor_repair:
             # ONE LOOP HOLDS EVERY TOP-LEVEL FIELD A REPAIR DOES NOT RE-POINT (BACKLOG #5867).
@@ -1044,17 +1055,14 @@ def main(argv: list[str] | None = None) -> int:
             # close the cell by setting `decision_closed`. A pass that only repairs anchors moves
             # neither stamp (docs/ASVS-ASSESSMENT-METHOD.md section 3.1). An omitted key is carried,
             # so it is held; a key the record lacks is a change, an empty string included, except an
-            # empty optional ordered field, which `render` writes as nothing. A stamp the record
-            # does not hold, absent or blank, is not held: the required check makes the payload
-            # state one, so holding it would refuse every repair of that cell.
+            # empty optional ordered field, which `render` writes as nothing. The stamps are held
+            # like any other field, so a repair that states one the record lacks is refused.
             #
             # A cell the record lacks is not held either. Its refusal is that it is not present.
             #
             # The glyph scan below runs here too, and finds nothing on these fields because they
             # equal the record; it is what covers the evidence a repair DOES rewrite (#1884).
             for key in c if live else ():
-                if key in _STAMPS and not str(live.get(key, "")).strip():
-                    continue
                 if key not in repointed and not _held_as_written(key, c, live):
                     what = "the verdict" if key == "verdict" else _printable(repr(key))
                     problems.append(
@@ -1112,7 +1120,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
         # Every field `render` always writes, derived so the two cannot drift apart.
         required = tuple(k for k in _ORDERED if k not in _OPTIONAL_ORDERED)
-        if not anchor_repair:
+        if anchor_repair:
+            # The stamps are the record's, carried above and held to it, not stated (BACKLOG #5867).
+            required = tuple(k for k in required if k not in _STAMPS)
+        else:
             required = required + ("reviewed_by",)
         for field in required:
             value = c.get(field)

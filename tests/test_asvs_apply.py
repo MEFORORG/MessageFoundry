@@ -3607,7 +3607,8 @@ def test_a_hash_inside_a_string_is_not_a_comment(tmp_path: Path, value: str) -> 
 
 
 def _repair_111(**over: object) -> dict:
-    """A declared repair of `1.1.1` that re-points its anchors and restates nothing optional."""
+    """A declared repair of the fixture's first cell that re-points its anchors and restates
+    nothing optional."""
     cell = _cell_111(anchor_repair=True, anchor_repaired_at="2026-08-12", **over)
     for field in ("reviewed_by", "residual"):
         if field not in over:
@@ -3628,10 +3629,13 @@ def test_a_repair_that_omits_the_optional_prose_keeps_the_records_values(tmp_pat
 def test_a_repair_of_an_na_cell_that_omits_its_residual_keeps_the_rationale(
     tmp_path: Path,
 ) -> None:
-    """The `na` rationale check read the payload alone too, so it refused the omission."""
-    rec = _record(tmp_path)
+    """The `na` rationale check read the payload alone too, so it refused the omission. The cell is
+    the fixture's closed one under a synthetic id that is no ASVS requirement number."""
+    rec = tmp_path / "asvs-scorecard.toml"
+    rec.write_text(FIXTURE.replace('id = "5.4.3"', 'id = "99.9.9"', 1), encoding="utf-8")
     repair = {
         **_naked_543(),
+        "id": "99.9.9",
         "decision_closed": True,
         "decision_closed_by": "owner",
         "anchor_repair": True,
@@ -3644,7 +3648,7 @@ def test_a_repair_of_an_na_cell_that_omits_its_residual_keeps_the_rationale(
     repair.pop("reviewed_by", None)
     rc = main([str(_payload(tmp_path, [repair])), "--scorecard", str(rec), "--apply"])
     assert rc == 0
-    got = _cell_after(rec, "5.4.3")
+    got = _cell_after(rec, "99.9.9")
     assert got["residual"] == "enterprise-provided control, outside the declared scope"
     assert got["reviewed_by"] == _RB_OWNER
 
@@ -3769,12 +3773,47 @@ def test_a_repair_stating_an_empty_optional_field_the_record_lacks_applies(
     assert field not in _cell_after(rec)
 
 
-def test_a_repair_of_a_cell_with_no_stamp_may_state_one(tmp_path: Path) -> None:
-    """The required check makes every payload state `verified_at`. Held to a record that has none,
-    no repair of that cell could apply."""
+def _record_without_verified_at(tmp_path: Path) -> Path:
     rec = tmp_path / "asvs-scorecard.toml"
     sha = 'verified_at = "1111111111111111111111111111111111111111"\n'
     rec.write_text(FIXTURE.replace(sha, "", 1), encoding="utf-8")
     assert "verified_at" not in _cell_after(rec), "the fixture splice did not land"
-    rc = main([str(_payload(tmp_path, [_repair_111()])), "--scorecard", str(rec), "--apply"])
+    return rec
+
+
+def test_a_repair_that_omits_the_stamps_keeps_the_records(tmp_path: Path) -> None:
+    """A repair moves neither stamp, so it need not state them; the record's are carried."""
+    rec = _record(tmp_path)
+    repair = _repair_111()
+    del repair["last_verified"], repair["verified_at"]
+    rc = main([str(_payload(tmp_path, [repair])), "--scorecard", str(rec), "--apply"])
     assert rc == 0
+    got = _cell_after(rec)
+    assert got["last_verified"] == "2026-08-09"
+    assert got["verified_at"] == "1" * 40
+
+
+def test_a_repair_of_a_cell_with_no_stamp_that_omits_it_writes_none(tmp_path: Path) -> None:
+    """The required check made every repair state `verified_at`, so a repair of a cell with none
+    wrote a fresh stamp claiming a full read the repair never made."""
+    rec = _record_without_verified_at(tmp_path)
+    repair = _repair_111()
+    del repair["verified_at"]
+    rc = main([str(_payload(tmp_path, [repair])), "--scorecard", str(rec), "--apply"])
+    assert rc == 0
+    got = _cell_after(rec)
+    assert "verified_at" not in got
+    assert got["evidence"][0]["line"] == 11
+
+
+def test_a_repair_that_states_a_stamp_the_record_lacks_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rec = _record_without_verified_at(tmp_path)
+    before = rec.read_bytes()
+    rc = main([str(_payload(tmp_path, [_repair_111()])), "--scorecard", str(rec), "--apply"])
+    assert rc == 1
+    assert "declared anchor_repair but 'verified_at' differs from the record" in (
+        capsys.readouterr().out
+    )
+    assert rec.read_bytes() == before
