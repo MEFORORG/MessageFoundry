@@ -131,3 +131,62 @@ def test_a_gated_job_not_started_in_a_running_push_run_does_not_release(
         _workflow_run(8, 200, "push", "in_progress"),
     ]
     assert _release(monkeypatch, tmp_path, checks, runs, capsys) == 1
+
+
+class _Slept(Exception):
+    """Raised from the patched sleep, so the poll loop stops after printing its first wait line."""
+
+
+def test_the_wait_line_does_not_call_a_context_with_no_check_run_running(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Lander hold on PR 3451: ``A`` has a check run still running in push run 8, while ``B`` has
+    no check run in that run yet, only a finished green in merge-queue run 7. The wait line named
+    both as "still running", which is false of ``B``."""
+
+    def check(id_: int, name: str, suite: int, status: str, conclusion: str | None) -> Any:
+        return {**_check(id_, suite, status, conclusion), "name": name}
+
+    answers: dict[str, Any] = {
+        "compare": {"status": "behind"},
+        "branches": {"protection": {"required_status_checks": {"contexts": ["A", "B"]}}},
+        "rules": [[]],
+        "check-runs": [
+            {
+                "check_runs": [
+                    check(10, "B", 100, "completed", "success"),
+                    check(11, "A", 200, "in_progress", None),
+                ]
+            }
+        ],
+        "statuses": [[]],
+        "actions": [
+            {
+                "workflow_runs": [
+                    _workflow_run(7, 100, "merge_group", "completed"),
+                    _workflow_run(8, 200, "push", "in_progress"),
+                ]
+            }
+        ],
+    }
+
+    def fake(args: list[str]) -> Any:
+        path = next(a for a in args if a.startswith("repos/o/r/")).split("?", 1)[0].split("/")
+        return answers[path[-1] if path[3] == "commits" else path[3]]
+
+    def sleep(_s: float) -> None:
+        raise _Slept
+
+    monkeypatch.setattr(tp, "gh_api", fake)
+    monkeypatch.setattr(time, "sleep", sleep)
+    contexts = tmp_path / "required-contexts.txt"
+    contexts.write_text("A\nB\n", encoding="utf-8")
+    with pytest.raises(_Slept):
+        tp.main(["--repo", "o/r", "--sha", "abc", "--contexts-file", str(contexts)])
+    out = capsys.readouterr().out
+    line = next(x for x in out.splitlines() if x.startswith("waiting for"))
+    # Whatever the line calls "still running" stops at the next clause.
+    running = line.split("still running", 1)[1].split(";", 1)[0]
+    assert "'A'" in running, line
+    assert "'B'" not in running, line
+    assert "'B'" in line, line
