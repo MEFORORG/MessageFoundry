@@ -2915,8 +2915,8 @@ def _not_a_property(
     class with a base (it may inherit ``name``, a metaclass or an ``__init_subclass__``), a member
     bound by assignment or as a nested class, an imported class, and where either source stores an
     attribute named ``name`` on anything or calls anything named ``setattr``, ``delattr`` or
-    ``__setattr__``. Other routes that rebind a class member, at least ``exec``, are not
-    seen."""
+    ``__setattr__``. Other routes that rebind a class member, at least ``exec`` and a write
+    through ``vars()`` in a class body, are not seen."""
     if not isinstance(base, ast.Name):
         return False
     if reading.any_setattr or name in reading.attr_stores:
@@ -3404,7 +3404,7 @@ def _accessor_shape_clause(qual: str, path: str, mine_is_property: bool | None) 
         "an accessor decorator such as @Base.x.setter (as this screen resolves them)"
     )
     clause.tail = (
-        "A call that reads the member as a value or calls it gets something else, so the "
+        "A call that reads the member as a value or calls it may get something else, so the "
         "observable may go red for that change and not for the reintroduction. Copy the live "
         "decorators; the mutation lives in a different repository from the symbol it shadows, so "
         "nothing else keeps the two in step"
