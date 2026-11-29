@@ -25,9 +25,11 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -37,6 +39,7 @@ sys.path.insert(0, str(ROOT / "scripts" / "asvs"))
 
 from anchor_provenance import ABSENT, AMBIGUOUS, AT_LINE, classify  # noqa: E402
 from anchor_report import (  # noqa: E402
+    _FRAMES_NAMED,
     EXIT_FINDINGS,
     EXIT_INSTRUMENT,
     EXIT_OK,
@@ -426,6 +429,109 @@ def test_an_unresolvable_range_says_so_in_the_report(
     assert "GIT WOULD NOT ANSWER" in out, out
 
 
+_GIT_LOCATION_VARS = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"})
+
+
+def _git_in(root: Path, *args: str) -> None:
+    # No global or system config and no inherited GIT_* location, so the fixture commits on any
+    # runner and acts on its own repository only.
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
+    env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@invalid",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        check=True,
+        capture_output=True,
+        env=env,
+        timeout=60,
+    )
+
+
+def _repo_with_a_rename(root: Path) -> None:
+    """``engine_module.py`` committed at tag ``base``, then renamed to ``moved_module.py``."""
+    _git_in(root, "init", "-q")
+    _git_in(root, "add", "engine_module.py")
+    _git_in(root, "commit", "-q", "-m", "base")
+    _git_in(root, "tag", "base")
+    _git_in(root, "mv", "engine_module.py", "moved_module.py")
+    _git_in(root, "commit", "-q", "-m", "rename")
+
+
+def test_a_renamed_file_attributes_its_old_path_to_the_range(tree: tuple[Path, Path]) -> None:
+    """RED when: rename detection is on. A rename then lists only its NEW path, so an anchor still
+    citing the old path -- the anchor this range broke -- is never attributed to the range."""
+    root, _ = tree
+    _repo_with_a_rename(root)
+    changed = changed_paths(root, "base")
+    assert changed is not None
+    assert "engine_module.py" in changed, changed
+    assert "moved_module.py" in changed, changed
+
+
+#: Every line a run may print, as a full-line pattern, one per kind the disclosure rule in
+#: ``anchor_report.py`` allows. ``{scorecard}``, ``{root}`` and ``{since}`` are the run's own
+#: arguments, matched exactly. A line matching none of them is a new output kind, and the rule's
+#: list has to be re-read before this set grows.
+_ALLOWED_LINES = (
+    r"# asvs-anchor-report scorecard=sha256:[0-9a-f]{{16}} engine=(?:[0-9a-f]{{12}}|unresolved)",
+    r"ASVS anchor report -- does each citation still reach the code it names\?",
+    r"  scorecard          : {scorecard}",
+    r"  engine root        : {root}",
+    r"  anchors examined   : \d+",
+    r"  resolving          : \d+",
+    r"  NOT RESOLVING      : \d+",
+    r"    file missing     : \d+ \(the cited file is not in this tree\)",
+    r"    token gone       : \d+ \(file is here, the quoted text is not\)",
+    r"    ambiguous        : \d+ \(occurs more than once, so it locates nothing\)",
+    r"  changed since      : {since} \(\d+ path\(s\) in the range\)",
+    r"  changed since      : {since} -- GIT WOULD NOT ANSWER, so the narrowing below is absent "
+    r"rather than empty",
+    r"  NOT RESOLVING in a file THIS range touched : \d+ of \d+ affected file\(s\)",
+    r"",
+    r"files carrying at least one anchor that no longer resolves \(\d+\):",
+    r"  +\d+  engine_module\.py",
+    r"REPORTED, NOT REPAIRED\. A vanished token has four causes and only two are re-anchors: it "
+    r"moved, it was renamed, THE GAP IT CERTIFIED WAS CLOSED \(retire the anchor\), or the control "
+    r"it named was removed \(re-score\)\. Read the row before touching the citation\.",
+    r"NOTE: git could not resolve {since}\.\.\.HEAD in {root}, so the changed-file narrowing is "
+    r"UNKNOWN rather than empty\.",
+)
+
+
+@pytest.mark.parametrize("since", ["base", "no-such-ref"])
+def test_every_output_line_is_a_kind_the_disclosure_rule_allows(
+    tree: tuple[Path, Path], capsys: pytest.CaptureFixture[str], since: str
+) -> None:
+    """RED when: a run prints a line of a kind the disclosure rule does not list. Both the
+    narrowed report and the unresolvable range, with a finding, so every summary row appears."""
+    root, record = tree
+    _repo_with_a_rename(root)
+    code, out = _run(
+        ["--scorecard", str(record), "--root", str(root), "--changed-since", since], capsys
+    )
+    assert code == EXIT_OK, out
+    assert "files carrying at least one anchor" in out, out  # the per-file rows were printed
+    if since == "base":
+        # The renamed file's OLD path is the one the anchor cites, and the range broke it.
+        assert "NOT RESOLVING in a file THIS range touched : 1 of 1" in out, out
+    args = {"scorecard": str(record), "root": str(root), "since": since}
+    allowed = [
+        re.compile(p.format(**{k: re.escape(v) for k, v in args.items()})) for p in _ALLOWED_LINES
+    ]
+    stray = [line for line in out.splitlines() if not any(p.fullmatch(line) for p in allowed)]
+    assert not stray, f"output kinds the disclosure rule does not list: {stray}"
+
+
 def _assert_instrument_refusal(code: int, out: str, exc_name: str) -> None:
     """A failure after the record loaded: exit 2, the class named, its message and any total absent."""
     assert code == EXIT_INSTRUMENT, f"exited {code}, not {EXIT_INSTRUMENT}:\n{out}"
@@ -517,6 +623,109 @@ def test_a_directory_at_a_cited_path_is_still_missing(
 
     assert code == EXIT_FINDINGS, out
     assert "file missing     : 1" in out, out
+
+
+def _frames_named(out: str) -> list[str]:
+    """The refusal's frame list, outermost first."""
+    return out.split(", at ", 1)[1].split("). ", 1)[0].split(" > ")
+
+
+def test_a_defect_after_the_record_loads_names_where_it_failed(
+    tree: tuple[Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RED when: a programming error after the load is reported only as a class name, with no file,
+    function or line, so the one place it could be located is a debugger nobody has attached."""
+    root, record = tree
+
+    def _defective_summarise(*_args: object, **_kwargs: object) -> list[str]:
+        raise KeyError(SENTINEL_ID)
+
+    monkeypatch.setattr("anchor_report.summarise", _defective_summarise)
+
+    code, out = _run(["--scorecard", str(record), "--root", str(root)], capsys)
+
+    _assert_instrument_refusal(code, out, "KeyError")
+    raise_line = _defective_summarise.__code__.co_firstlineno + 1
+    frames = _frames_named(out)
+    assert frames[0].startswith("anchor_report.py:main:"), out
+    assert frames[1].startswith("anchor_report.py:_measure:"), out
+    # The line the exception was RAISED on, not the line the frame's code starts on.
+    assert frames[-1] == f"{Path(__file__).name}:_defective_summarise:{raise_line}", out
+    # The directory is the runner's checkout path, not a location in the code.
+    assert str(ROOT) not in out, out
+
+
+@pytest.mark.parametrize("depth_past_bound", [0, 1, 20])
+def test_a_deep_failure_keeps_the_outer_frames_and_the_failing_one(
+    tree: tuple[Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    depth_past_bound: int,
+) -> None:
+    """RED when: a stack at or past the bound loses the failing call or this module's entry frames,
+    names every frame of it, or is cut while it still fits. ``sys.tracebacklimit = 0`` must not
+    hide the frames either."""
+    root, record = tree
+
+    def _descend(depth: int) -> list[str]:
+        if depth == 0:
+            return _innermost_failure()
+        return _descend(depth - 1)
+
+    def _innermost_failure() -> list[str]:
+        raise KeyError(SENTINEL_ID)
+
+    # main, _measure, the lambda, depth + 1 calls of _descend and _innermost_failure.
+    total = _FRAMES_NAMED + depth_past_bound
+    monkeypatch.setattr("anchor_report.summarise", lambda *_a, **_k: _descend(total - 5))
+    saved_limit = getattr(sys, "tracebacklimit", None)
+    sys.tracebacklimit = 0
+    try:
+        code, out = _run(["--scorecard", str(record), "--root", str(root)], capsys)
+    finally:
+        # Restored before the assertions, so a failure here still reports its own traceback.
+        if saved_limit is None:
+            del sys.tracebacklimit
+        else:
+            sys.tracebacklimit = saved_limit
+
+    _assert_instrument_refusal(code, out, "KeyError")
+    frames = _frames_named(out)
+    assert frames[0].startswith("anchor_report.py:main:"), out
+    assert frames[1].startswith("anchor_report.py:_measure:"), out
+    assert frames[-1].startswith(f"{Path(__file__).name}:_innermost_failure:"), out
+    if depth_past_bound == 0:
+        assert len(frames) == _FRAMES_NAMED, out
+        assert not any(f.startswith("...") for f in frames), out
+    else:
+        assert frames[2] == f"... ({depth_past_bound} more)", out
+        assert len(frames) == _FRAMES_NAMED + 1, out
+
+
+def test_a_failure_to_name_the_frames_still_exits_2(
+    tree: tuple[Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RED when: the frame naming raises inside the last-resort guard and the run exits 1."""
+    root, record = tree
+
+    def _defective_summarise(*_args: object, **_kwargs: object) -> list[str]:
+        raise KeyError(SENTINEL_ID)
+
+    def _broken_walk(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError(SENTINEL_ID)
+
+    monkeypatch.setattr("anchor_report.summarise", _defective_summarise)
+    # A stub in place of the module's own binding, so the stdlib module stays whole for pytest.
+    monkeypatch.setattr("anchor_report.traceback", SimpleNamespace(walk_tb=_broken_walk))
+
+    code, out = _run(["--scorecard", str(record), "--root", str(root)], capsys)
+
+    _assert_instrument_refusal(code, out, "KeyError")
+    assert "at unknown (naming the frames failed: RuntimeError)" in out, out
 
 
 def test_a_refusal_with_no_usable_stderr_still_exits_2(
