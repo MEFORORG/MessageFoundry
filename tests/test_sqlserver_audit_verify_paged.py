@@ -25,6 +25,7 @@ import pytest
 
 from messagefoundry.store import row_seal, sqlserver
 from messagefoundry.store import store as store_module
+from messagefoundry.store.crypto import AUDIT_SCHEME_IN_HEAP
 from messagefoundry.store.store import (
     AUDIT_KEY_EPOCH_ACTION,
     AUDIT_TRANSIT_KEY_ID,
@@ -72,8 +73,9 @@ def _serve_pages(
 
     async def fetchall(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         if "MAX(seq) AS head" in sql:
+            sequenced = [r["seq"] for r in rows if r["seq"] is not None]
             got: list[dict[str, Any]] = [
-                {"head": max((r["seq"] for r in rows if r["seq"] is not None), default=None)}
+                {"head": max(sequenced, default=None), "n": len(sequenced)}
             ]
         else:
             if "WHERE seq IS NULL" in sql:
@@ -143,14 +145,17 @@ async def test_the_paged_verdict_is_the_one_walk_verdict(
 
 
 @pytest.mark.parametrize("page", [1, 2, 3, 4])
-@pytest.mark.parametrize("break_tag", [False, True], ids=["tag-ok", "tag-broken"])
+@pytest.mark.parametrize("broken", [None, "row", "tag"])
 async def test_a_key_range_row_across_a_page_boundary(
-    page: int, break_tag: bool, monkeypatch: pytest.MonkeyPatch
+    page: int, broken: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The range row's digest and handover tag are checked against rows fed in earlier pages."""
+    """The range row's digest and handover tag are checked against rows fed in earlier pages. The
+    "tag" chain's range row carries a valid row MAC and a handover tag taken over another scheme,
+    so the tag check is the one that fires."""
     monkeypatch.setattr(sqlserver, "_AUDIT_VERIFY_PAGE_ROWS", page)
-    rows, keys = _rotated_chain(scheme=None, tag_scheme=None)
-    if break_tag:
+    tag_scheme = AUDIT_SCHEME_IN_HEAP if broken == "tag" else None
+    rows, keys = _rotated_chain(scheme=None, tag_scheme=tag_scheme)
+    if broken == "row":
         rows[1]["detail"] = '{"rewritten": true}'
     store, _ = _store(rows, mac_key=next(iter(keys.values())))
     store._audit_mac_keys = dict(keys)
@@ -158,7 +163,9 @@ async def test_a_key_range_row_across_a_page_boundary(
     verdict = await store.verify_audit_chain()
     direct = verify_audit_rows(rows, mac_keys=keys, mac_fn=None, capable=True)
 
-    assert verdict[0] is (not break_tag), verdict
+    assert verdict[0] is (broken is None), verdict
+    if broken == "tag":
+        assert "not authorised" in (verdict[1] or ""), verdict
     assert _facts(verdict) == _facts(direct)
 
 
@@ -197,7 +204,7 @@ async def test_every_comparator_argument_still_reaches_the_walk(
     assert (await store.verify_audit_chain(expected_rows=[(2, "not-the-hash")]))[0] is False
 
 
-async def test_an_empty_log_reads_one_page_and_verifies(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_an_empty_log_reads_no_page_and_verifies(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sqlserver, "_AUDIT_VERIFY_PAGE_ROWS", 2)
     store, sizes = _store([], mac_fn=stub_transit_mac)
 
@@ -212,7 +219,8 @@ async def test_an_empty_log_reads_one_page_and_verifies(monkeypatch: pytest.Monk
 async def test_every_page_and_the_verdict_mac_off_the_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A MAC that blocks on I/O: every row MAC and the closing handover tag run on the bulk pool."""
+    """A MAC that blocks on I/O: every row MAC, and the verdict, which makes any closing handover-tag
+    MAC, run on the bulk pool. This chain has no range row, so only the verdict's thread is seen."""
     monkeypatch.setattr(sqlserver, "_AUDIT_VERIFY_PAGE_ROWS", 2)
     loop_thread = threading.get_ident()
     names: list[str] = []
@@ -358,3 +366,19 @@ def test_a_broken_chain_keeps_the_break_min_would_pick() -> None:
     for found in [(5, "a", None), (2, "b", "why"), (2, "c", None), (2, "d", None), (3, "e", None)]:
         breaks.append(found)
     assert breaks and breaks.first() == (2, "c", None)
+
+
+@pytest.mark.parametrize("page", [1, 2, 3])
+async def test_a_row_repeating_another_rows_seq_and_id_fails_closed(
+    page: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Possible only were the primary key dropped: a page ending on the pair cannot page past its
+    twin, so the count of rows walked falls short and the verify fails rather than passing."""
+    monkeypatch.setattr(sqlserver, "_AUDIT_VERIFY_PAGE_ROWS", page)
+    rows = _chain(5)
+    rows.append({**rows[2], "detail": "planted"})  # the same (seq, id) as row 3
+    store, _ = _store(rows, mac_fn=stub_transit_mac)
+
+    verdict = await store.verify_audit_chain()
+
+    assert verdict[0] is False, verdict

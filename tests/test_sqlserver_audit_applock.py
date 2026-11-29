@@ -131,9 +131,12 @@ async def test_the_paged_verify_reads_real_pages(
     verdict = await store.verify_audit_chain()
     assert verdict[0] is True and verdict.rows == total, verdict
 
-    async with store._pool.acquire() as conn:
-        cur = await conn.cursor()
-        await cur.execute("UPDATE audit_log SET detail = 'rewritten' WHERE seq = 4")
-        await conn.commit()
-    broken = await store.verify_audit_chain()
-    assert broken[0] is False and "seq=4" in (broken[1] or ""), broken
+    try:
+        async with store._pool.acquire() as conn:
+            cur = await conn.cursor()
+            await cur.execute("UPDATE audit_log SET detail = 'rewritten' WHERE seq = 4")
+            await conn.commit()
+        broken = await store.verify_audit_chain()
+        assert broken[0] is False and "seq=4" in (broken[1] or ""), broken
+    finally:
+        await _truncate_audit(store)  # leave no tampered chain for a later test on this database

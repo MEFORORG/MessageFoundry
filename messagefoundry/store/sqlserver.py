@@ -4736,10 +4736,13 @@ class SqlServerStore(ServerCipherWalk):
         the row ``after`` names as ``(seq, id)``, or from the first row when it is ``None`` (BACKLOG
         #5741).
 
-        The keyset is the pair, not ``seq`` alone, so a page boundary cannot skip a row: the schema
-        makes ``seq`` unique, but the walk is what reports a repeated ``seq``, so it must still be
-        handed every row if that constraint were ever dropped. The leading ``seq >= ?`` gives the
-        optimizer a range seek on the ``seq`` index, which the bare ``OR`` form may not."""
+        The keyset is the pair, not ``seq`` alone: the schema makes ``seq`` unique, but the walk is
+        what reports a repeated ``seq``, so a page boundary must not skip one if that constraint were
+        ever dropped. The pair is unique only while ``id`` is, which the primary key makes it. A row
+        sharing another's ``(seq, id)``, or a NULL ``id``, is skipped where a page ends on that pair;
+        :meth:`verify_audit_chain` counts the rows it walked against the rows the head read counted,
+        and fails on a shortfall. The leading ``seq >= ?`` gives the optimizer a range seek on the
+        ``seq`` index, which the bare ``OR`` form may not."""
         top = f"TOP ({int(limit)}) "
         if after is None:
             rows = await self._fetchall(
@@ -15717,8 +15720,11 @@ class SqlServerStore(ServerCipherWalk):
         # after one read was not, and a log written faster than the walk still lets it end. Every
         # append commits under the applock in seq order, so each row at or below that head, the
         # genesis row included, is committed when the head is read.
-        head = await self._fetchall("SELECT MAX(seq) AS head FROM audit_log")
+        head = await self._fetchall(
+            "SELECT MAX(seq) AS head, COUNT_BIG(*) AS n FROM audit_log WHERE seq IS NOT NULL"
+        )
         through = head[0]["head"] if head else None
+        expected = int(head[0]["n"] or 0) if head else 0
         walk = AuditChainWalk(
             None if through is None else await self._audit_genesis_row(),
             mac_keys=self._audit_mac_keys,
@@ -15737,13 +15743,25 @@ class SqlServerStore(ServerCipherWalk):
         if unsequenced:
             await cipher_bulk_call(self._audit_mac_fn, walk.feed, unsequenced)
         after: tuple[Any, Any] | None = None
+        walked = 0
         while through is not None:
             page = await self._audit_rows_page(after, _AUDIT_VERIFY_PAGE_ROWS, through=through)
+            walked += len(page)
             if page:
                 await cipher_bulk_call(self._audit_mac_fn, walk.feed, page)
             if len(page) < _AUDIT_VERIFY_PAGE_ROWS:
                 break
             after = (page[-1]["seq"], page[-1]["id"])
+        if walked != expected:
+            # The pages did not hand over every row the head read counted, which one read would
+            # have walked: a row shares another's (seq, id), or rows changed during the walk. No
+            # append can, so this is a failure, never a pass.
+            return AuditVerdict(
+                False,
+                f"audit chain not read whole: {expected} row(s) at or below seq={through}, "
+                f"{walked} walked -- a row may repeat another's (seq, id), or rows were changed "
+                "during the walk",
+            )
         # The closing range rows' handover tags are MACs too, so the verdict runs on the pool.
         return await cipher_bulk_call(self._audit_mac_fn, walk.verdict)
 

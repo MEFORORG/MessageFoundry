@@ -8247,7 +8247,9 @@ def verify_audit_rows(
     expected_rows: Sequence[tuple[int, str]] | None = None,
 ) -> AuditVerdict:
     """Recompute the audit chain over ``rows`` (all of ``audit_log``, in ``seq`` order) -- the ONE
-    walk all three backends' ``verify_audit_chain`` run, so the rule cannot drift between them.
+    walk all three backends' ``verify_audit_chain`` run, so the rule cannot drift between them. The
+    SQL Server store feeds the same walk a page at a time through :class:`AuditChainWalk` (BACKLOG
+    #5741); the Postgres and SQLite stores call this.
 
     ``capable`` says whether this process holds a keying secret, and it decides the rule (vault
     BACKLOG #2594): **a process that holds a key requires every row keyed, from the first.** Row 1
@@ -8425,7 +8427,8 @@ def _audit_chain_walk(
     # digest it carries, or renames the row, is not seen here: the MACs and handover tags that
     # would show it need the key.
     ranged = capable or key_unavailable
-    #: (walk position, row id, reason). The position is the sequence number that row should hold.
+    #: The first break found, as (walk position, row id, reason). The position is the sequence
+    #: number that row should hold.
     breaks = _FirstAuditBreak()
     prev: Any = ""
     # The prefix (BACKLOG #328) and the expected rows (vault BACKLOG #2612) are one mechanism: a set

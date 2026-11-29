@@ -122,7 +122,7 @@ def serve_rows(store: Any, rows: list[dict[str, Any]]) -> None:
         # SQL Server's paged verify (BACKLOG #5741): its head read, its NULL-seq read, and pages
         # bounded by the head and cut by its (seq, id) keyset. No TOP: these chains are short.
         if "MAX(seq) AS head" in sql:
-            return [{"head": max((int(r["seq"]) for r in rows), default=None)}]
+            return [{"head": max((int(r["seq"]) for r in rows), default=None), "n": len(rows)}]
         if "WHERE seq IS NULL" in sql:
             return []
         if "WHERE seq <= ?" in sql:
