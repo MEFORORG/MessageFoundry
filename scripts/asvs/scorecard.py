@@ -3197,7 +3197,10 @@ def _signature(
     ``this`` and ``self, /`` are one shape); it is recorded as a leading ``<bound>``. That includes
     ``__new__``, which has no ``staticmethod`` decorator to read. A caller can pass that parameter,
     as ``C.m(obj)`` or ``C.__new__(C)`` do, and by keyword, so renaming it, ``cls`` to ``klass``
-    for example, can break such a call and still pass this screen. `static` says whether to read
+    for example, can break such a call and still pass this screen. Such a method with no positional
+    parameter but a ``*args`` records a ``<bound>`` too, since ``*args`` takes the bound argument:
+    ``def m(*args)`` and ``def m(self, *args)`` are one shape, though a call passing ``self=`` by
+    keyword breaks on the first. `static` says whether to read
     `fn` as a ``staticmethod``; when it is ``None``, whether `decorators` holds
     ``builtins.staticmethod`` says.
     """
@@ -3206,9 +3209,14 @@ def _signature(
     positional = [p.arg for p in args.args]
     if static is None:
         static = "builtins.staticmethod" in decorators
-    if method and not static and (posonly or positional):
-        (posonly if posonly else positional).pop(0)
-        posonly.insert(0, "<bound>")
+    if method and not static:
+        if posonly or positional:
+            (posonly if posonly else positional).pop(0)
+            posonly.insert(0, "<bound>")
+        elif args.vararg:
+            # ``def m(*args)`` takes the bound argument as ``args[0]``, so every call
+            # ``def m(self, *args)`` takes, it takes too (BACKLOG #5590).
+            posonly.insert(0, "<bound>")
     return (
         isinstance(fn, ast.AsyncFunctionDef),
         _is_generator(fn),

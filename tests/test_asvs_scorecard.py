@@ -2843,6 +2843,41 @@ def test_prove_absences_screen_reads_a_positional_only_self_as_a_bound_parameter
     assert _refused("class C(C):\n    def m(): ...\n", plain, tmp_path)
 
 
+def test_prove_absences_screen_reads_star_args_as_taking_the_bound_parameter(
+    tmp_path: Path,
+) -> None:
+    """``def m(*args)`` takes the bound argument as ``args[0]``, so it accepts every call
+    ``def m(self, *args)`` accepts, through the instance or the class. Refused on main, as PR 3144
+    finding 3 found. BACKLOG #5590.
+
+    The controls: the fold reads ``*args`` as the bound parameter only, so a ``*args`` method still
+    differs from a method with no ``*args`` or with a named parameter after ``self``, and nothing is
+    folded where there is no bound parameter, in a ``staticmethod`` or at module level."""
+    starred = "class C:\n    def m(self, *args): ...\n"
+    assert _screen("class C(C):\n    def m(*args):\n        return 1\n", starred, tmp_path) == []
+    bare = "class C:\n    def m(*args): ...\n"
+    assert _screen("class C(C):\n    def m(self, *args):\n        return 1\n", bare, tmp_path) == []
+    assert (
+        _screen(
+            "class C(C):\n    def m(self, /, *args, k=1): ...\n",
+            "class C:\n    def m(*args, k=2): ...\n",
+            tmp_path,
+        )
+        == []
+    )
+    assert _refused(
+        "class C(C):\n    def m(*args): ...\n", "class C:\n    def m(self): ...\n", tmp_path
+    )
+    assert _refused(
+        "class C(C):\n    def m(*args): ...\n",
+        "class C:\n    def m(self, a, *args): ...\n",
+        tmp_path,
+    )
+    static = "class C:\n    @staticmethod\n    def m(a, *args): ...\n"
+    assert _refused("class C(C):\n    @staticmethod\n    def m(*args): ...\n", static, tmp_path)
+    assert _refused("def m(*args): ...\n", "def m(a, *args): ...\n", tmp_path)
+
+
 def test_prove_absences_screen_reads_a_walrus_in_a_match_guard(tmp_path: Path) -> None:
     """A ``:=`` in a ``case`` guard binds in the enclosing scope, so the name may no longer be the
     target's ``def`` and there is nothing to compare it against."""
