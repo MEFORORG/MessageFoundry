@@ -57,7 +57,7 @@ suite("b20031: a Win32 alias of the workspace folder is checked by link (BACKLOG
       assert.strictEqual(escapesByLink(ws, prefix + path.join(ws, "out")), true, prefix);
       assert.strictEqual(escapesByLink(ws, prefix + path.join(ws, "plain")), true, `${prefix} plain`);
     }
-    // A name below the folder ending in a space, which Win32 keeps: refused, not read as `a`.
+    // A name below the folder ending in a space, which Win32 keeps: refused, not read as `plain`.
     assert.strictEqual(escapesByLink(ws, `\\\\.\\${path.join(ws, "plain ", "f.txt")}`), true);
   });
 

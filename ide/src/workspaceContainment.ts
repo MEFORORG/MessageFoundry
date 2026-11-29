@@ -285,15 +285,17 @@ function climbs(value: string, win32: boolean): boolean {
 const WIN32_DEVICE_PREFIX = /^(\\\\\?\\|\\\?\?\\)|^[\\/][\\/][?.][\\/]/;
 
 /**
- * For a value spelled outside `ws`, or a device-prefixed value whatever its spelling, how a Win32 open may reach the folder another way (BACKLOG
- * #5404, #8339 item 1): undefined when no alias into the folder is found, a path to check as
- * spelled, or null to refuse. Read on the value as written, since resolving it first turns `/` into
- * `\`. A `\\?\` or `\??\` prefix before a drive or `UNC\` whose path after it is spelled inside the
- * folder gives that path, kept as written, for the caller's checks, a `..` in it included. Every
- * other value is read the way Win32 path normalization, or a caller's abspath, may read it, and
- * which entry that reaches is not modelled; if this over-reading lands inside the folder, or
- * differs from it only by a case outside A-Z, it gives null, the folder being taken both as spelled
- * and over-read the same way ({@link win32OverRead}). The over-reading: a device prefix, `\\.\`,
+ * For a value spelled outside `ws`, or a device-prefixed value whatever its spelling, how a Win32
+ * open may reach the folder another way (BACKLOG #5404, #8339 item 1): undefined when no alias into
+ * the folder is found, a path to check as spelled, or null to refuse. Read on the value as written,
+ * since resolving it first turns `/` into `\`. A `\\?\` or `\??\` prefix before a drive or `UNC\`
+ * whose path after it is spelled inside the folder gives that path, kept as written, for the
+ * caller's checks, a `..` in it included. Every other value is read the way Win32 path
+ * normalization, or a caller's abspath, may read it, and which entry that reaches is not modelled;
+ * if this over-reading lands inside the folder, taken both as spelled and over-read the same way
+ * ({@link win32OverRead}), it gives null. If it differs from the folder only by a case outside A-Z,
+ * it gives undefined, for the caller's file-system probe, when the value is not changed by the
+ * over-reading and the difference is from the folder as spelled; otherwise null. The over-reading: a device prefix, `\\.\`,
  * `//?/` and `\\?\` included, roots the path, so a `..` may climb past the drive or share; every
  * name, a UNC server and share name included, loses an NTFS stream suffix from its first colon, as
  * `ws::$INDEX_ALLOCATION`, and then every trailing dot and space, though Win32 is measured to drop
@@ -428,8 +430,8 @@ function escapesUnderCaseVariant(ws: string, value: string, win32: boolean): boo
 /**
  * The refusal a writer shows when {@link escapesByLink} holds. It names the setting, never the value
  * or the link's target (docs/REVIEW-STANDARDS.md R12). Its first remedy works for every writer. The
- * second, an absolute path in user settings, which {@link escapesByLink} does not check unless it is
- * spelled as a Windows device path or an alias of the workspace folder, is named
+ * second, an absolute path in user settings, which {@link escapesByLink} does not check except for
+ * the Windows device paths and aliases of the workspace folder it names, is named
  * with the two writers that decline one: the New Route wizard writes only inside the workspace
  * folder, and version-control setup commits no hook for a folder outside it. It also says to remove
  * the workspace value, since a value the workspace sets inside the folder wins over the user's. `fallback` names the
@@ -446,7 +448,7 @@ export function linkEscapeRefusal(key: PathSettingKey, fallback?: string): strin
 /** What {@link linkEscapeRefusal} and {@link readerLinkEscapeNotice} share: the cause and the remedy. */
 function linkEscapeCause(subject: string): string {
   return (
-    `${subject} inside the workspace folder that may ` +
+    `${subject} inside the workspace folder, or a Windows device path or alias of it, that may ` +
     "lead out of it, or that Windows may open as another name or a device. At least one of these holds: " +
     "a symbolic link or junction on the path leads out, the path climbs with '..', a folder or file name " +
     "on it is a Windows device name such as nul or com1, a folder or file name on it " +
