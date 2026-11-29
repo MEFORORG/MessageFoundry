@@ -752,7 +752,7 @@ class _RenameUndo:
             left = _reference_split(self._config_dir, self._prepared, still_new)[0]
             others = _reference_split(self._config_dir, self._prepared, rewritten)[1]
             changed_text = (
-                f"; these changed otherwise and may name either table: "
+                f"; these changed otherwise or could not be read and may name either table: "
                 f"{_reference_split(self._config_dir, self._prepared, changed)[0]}"
                 if changed
                 else ""

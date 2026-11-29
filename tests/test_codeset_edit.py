@@ -1113,6 +1113,43 @@ def test_rename_write_with_an_unrestored_reference_keeps_the_code_set_under_it(
     assert str(tmp_path) not in message
 
 
+def test_rename_write_with_an_unrestored_reference_names_an_unreadable_one_as_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reference left byte-identical whose read returns ``None`` after the failed write is not
+    known to have changed: the refusal says it changed otherwise or could not be read."""
+    from messagefoundry.config import impact
+
+    cs_dir = _with_referrers(tmp_path)
+    real_read = impact._read_or_none
+    failed: list[bool] = []
+
+    def fail(prepared: impact.PreparedRename) -> list[object]:
+        (file,) = [f for f, _raw, _new in prepared.files if f.endswith("mod_a.py")]
+        Path(file).write_bytes(next(new for f, _raw, new in prepared.files if f == file))
+        failed.append(True)
+        raise impact.RenameWriteError(f"writing {file} failed", [file])
+
+    def unreadable_b(file: str) -> bytes | None:
+        if failed and file.endswith("mod_b.py"):
+            return None
+        return real_read(file)
+
+    monkeypatch.setattr(impact, "write_rename", fail)
+    monkeypatch.setattr(impact, "_read_or_none", unreadable_b)
+    before = (tmp_path / "mod_b.py").read_bytes()
+    with pytest.raises(WiringError) as err:
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    monkeypatch.undo()
+    assert (tmp_path / "mod_b.py").read_bytes() == before, "control: mod_b.py is unchanged"
+    assert sorted(os.listdir(cs_dir)) == ["meals.csv", "meals.policy.toml"]
+    message = str(err.value)
+    assert "may still name 'meals': mod_a.py." in message
+    assert "these changed otherwise or could not be read and may name either table: mod_b.py" in (
+        message
+    )
+
+
 def test_rename_write_with_an_unrestored_but_unchanged_reference_moves_the_code_set_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
