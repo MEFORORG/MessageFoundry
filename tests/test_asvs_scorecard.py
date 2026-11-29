@@ -2565,38 +2565,48 @@ def test_signature_tells_which_keyword_only_parameter_has_the_default() -> None:
 _STATEFUL_OBS_TEST = (
     "from pathlib import Path\n\nfrom scanner import scan\n\n\n"
     "def test_clean():\n"
-    "    marker = Path(__file__).with_name('ran.txt')\n"
+    "    marker = Path(__file__).parent / {marker!r}\n"
     "    assert not marker.exists()\n"
-    "    marker.write_text('1', encoding='utf-8')\n"
+    "    {write}\n"
     "    assert scan('x') == 'clean'\n"
 )
 
 
-def test_prove_absences_refuses_a_baseline_run_that_wrote_into_the_scratch_tree(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("marker", "write"),
+    [
+        ("ran.txt", "marker.write_text('1', encoding='utf-8')"),
+        ("ran_dir", "marker.mkdir()"),
+        (
+            "__pycache__/ran.txt",
+            "marker.parent.mkdir(exist_ok=True); marker.write_text('1', encoding='utf-8')",
+        ),
+    ],
+    ids=["file", "directory", "file-under-pycache"],
+)
+def test_prove_absences_rebuilds_the_tree_a_baseline_run_wrote_into(
+    tmp_path: Path, marker: str, write: str
 ) -> None:
-    """An observable that fails once a file it wrote exists is green on the baseline and red on the
-    mutated run, whatever the mutation does. On main the mutated run used the tree the baseline
-    wrote into, so a mutation that changes nothing was counted as a proof. BACKLOG #5590, the
-    dirty-scratch half.
+    """An observable that fails once something it wrote exists is green on the baseline and red on
+    a mutated run in the same tree, whatever the mutation does. On main the mutated run used the
+    tree the baseline wrote into, so a mutation that changes nothing was counted as a proof; the
+    directory and ``__pycache__`` forms were not seen at all. BACKLOG #5590, the dirty-scratch half.
 
-    The control: the same mutation against an observable that writes nothing is UNPROVEN, so the
-    red here comes from the residue alone."""
+    The tree is rebuilt before the mutated run, so the do-nothing mutation is UNPROVEN, and a
+    mutation that does bite is still proved in the rebuilt tree."""
     _module(tmp_path, "scanner.py", _SCANNER)
-    _obs_test(tmp_path, "test_scanner.py", _STATEFUL_OBS_TEST)
-    claim = _live_claim(
-        "def scan(p):\n    return 'clean'", "scanner.py", "test_scanner.py::test_clean"
-    )
-    findings = prove_absences([claim], tmp_path)
+    _obs_test(tmp_path, "test_scanner.py", _STATEFUL_OBS_TEST.format(marker=marker, write=write))
+    node = "test_scanner.py::test_clean"
+    idle = _live_claim("def scan(p):\n    return 'clean'", "scanner.py", node)
+    findings = prove_absences([idle], tmp_path)
     assert findings.proved_absences == 0
-    assert any(
-        "PROVE-ERROR" in p and "wrote into the scratch tree" in p for p in findings.problems
-    ), findings.problems
-    assert not (tmp_path / "ran.txt").exists()  # the run never touches the root
-    _obs_test(tmp_path, "test_scanner.py", _OBS_TEST)
-    control = prove_absences([claim], tmp_path)
-    assert control.proved_absences == 0
-    assert any("UNPROVEN" in p for p in control.problems), control.problems
+    assert any("UNPROVEN" in p for p in findings.problems), findings.problems
+    assert any("baseline run" in a and "rebuilt" in a for a in findings.advisories), (
+        findings.advisories
+    )
+    assert not (tmp_path / marker).exists()  # the run never touches the root
+    biting = _live_claim("def scan(p):\n    return 'dirty'", "scanner.py", node)
+    assert prove_absences([biting], tmp_path).proved_absences == 1
 
 
 def test_prove_absences_refuses_an_async_swap(tmp_path: Path) -> None:
@@ -2757,6 +2767,10 @@ def test_prove_absences_screen_accepts_an_override_of_one_inherited_accessor(
     assert _screen(getter, prop, tmp_path) == []
 
 
+def _accessor_refused(mutation: str, target_source: str, tmp_path: Path) -> bool:
+    return any("as an accessor of" in p for p in _screen(mutation, target_source, tmp_path))
+
+
 def test_prove_absences_screen_refuses_an_accessor_of_a_binding_that_is_not_a_property(
     tmp_path: Path,
 ) -> None:
@@ -2764,33 +2778,70 @@ def test_prove_absences_screen_refuses_an_accessor_of_a_binding_that_is_not_a_pr
     from something with none, so building the class raises before any call runs. Accepted on main,
     which took any ``@C.x.setter`` as an accessor, as PR 3144 finding 2 found. BACKLOG #5590.
 
-    The refusal does not rest on the signature: the same-signature getter is refused too. The
-    controls: an accessor of a live property, of a property the class inherits, of a name bound by
-    assignment and of an imported class are each still accepted, as on main."""
+    The refusal does not rest on the signature or on a live definition to compare: it holds for a
+    same-signature getter, for a later def that shadows the accessor, for a live class with no
+    such member, and for a bare ``@x.getter`` over a plain def in the mutation's own class body."""
     plain = "class C:\n    def x(self): ...\n"
     setter = "class C(C):\n    @C.x.setter\n    def x(self, v): ...\n"
     problems = _screen(setter, plain, tmp_path)
-    assert len(problems) == 1 and "accessor of C.x" in problems[0], problems
-    assert _refused("class C(C):\n    @C.x.getter\n    def x(self): ...\n", plain, tmp_path)
-    nested = "class C:\n    class x:\n        pass\n"
-    assert _refused("class C(C):\n    @C.x.deleter\n    def x(self): ...\n", nested, tmp_path)
-    prop = "class C:\n    @property\n    def x(self): ...\n"
-    assert _screen(setter, prop, tmp_path) == []
-    inherited = (
-        "class B:\n    @property\n    def x(self): ...\n\nclass C(B):\n    def x(self): ...\n"
+    assert len(problems) == 1 and "as an accessor of C.x" in problems[0], problems
+    assert _accessor_refused(
+        "class C(C):\n    @C.x.getter\n    def x(self): ...\n", plain, tmp_path
     )
+    nested = "class C:\n    class x:\n        pass\n"
+    assert _accessor_refused(
+        "class C(C):\n    @C.x.deleter\n    def x(self): ...\n", nested, tmp_path
+    )
+    shadowed = "class C(C):\n    @C.x.setter\n    def x(self, v): ...\n    def x(self): ...\n"
+    assert _accessor_refused(shadowed, plain, tmp_path)
+    memberless = plain + "\nclass D(C):\n    pass\n"
+    assert _accessor_refused(
+        "class D(D):\n    @C.x.setter\n    def x(self, v): ...\n", memberless, tmp_path
+    )
+    bare = "class C(C):\n    def x(self): ...\n    @x.getter\n    def x(self): ...\n"
+    assert _accessor_refused(bare, plain, tmp_path)
+
+
+def test_prove_absences_screen_reads_an_inherited_accessor_as_binding_a_property(
+    tmp_path: Path,
+) -> None:
+    """``@B.x.setter`` binds a property built on ``B.x``. Over a live property that is the same
+    shape, and is accepted, as on main. Over a live plain method it makes ``obj.x()`` call what
+    ``obj.x`` now returns, and is refused, where main compared nothing for it."""
+    base = "class B:\n    @property\n    def x(self): ...\n\n"
+    override = "class C(C):\n    @B.x.setter\n    def x(self, v): ...\n"
     assert (
-        _screen("class C(C):\n    @B.x.setter\n    def x(self, v): ...\n", inherited, tmp_path)
+        _screen(override, base + "class C(B):\n    @property\n    def x(self): ...\n", tmp_path)
         == []
     )
-    sub = (
-        "class B:\n    @property\n    def x(self): ...\n\nclass A(B):\n    pass\n\n"
-        "class C(A):\n    def x(self): ...\n"
-    )
-    assert _screen("class C(C):\n    @A.x.setter\n    def x(self, v): ...\n", sub, tmp_path) == []
-    assigned = "class C:\n    x = property(lambda self: 1)\n"
-    assert _screen(setter, assigned, tmp_path) == []
-    imported = "from base import C\n\nclass D(C):\n    def x(self): ...\n"
+    assert _screen(override, base + "class C(B):\n    pass\n", tmp_path) == []
+    problems = _screen(override, base + "class C(B):\n    def x(self): ...\n", tmp_path)
+    assert len(problems) == 1 and "shape decorator builtins.property" in problems[0], problems
+    # A live inherited accessor still accepts a property over it, and refuses a plain method.
+    live = base + "class C(B):\n    @B.x.setter\n    def x(self, v): ...\n"
+    assert _screen("class C(C):\n    @property\n    def x(self): ...\n", live, tmp_path) == []
+    assert _refused("class C(C):\n    def x(self): ...\n", live, tmp_path)
+
+
+def test_prove_absences_screen_accepts_an_accessor_it_cannot_read_as_not_a_property(
+    tmp_path: Path,
+) -> None:
+    """Where the reading cannot see that ``C.x`` is not a property, the accessor is accepted, as on
+    main: a property bound by assignment or attribute assignment, by ``setattr``, through a class
+    decorator or metaclass, through an inherited member, or from an imported class."""
+    setter = "class C(C):\n    @C.x.setter\n    def x(self, v): ...\n"
+    targets = [
+        "class C:\n    @property\n    def x(self): ...\n",
+        "class C:\n    x = property(lambda self: 1)\n",
+        "class C:\n    def x(self): ...\n\nC.x = property(C.x)\n",
+        "class C:\n    def x(self): ...\n\nsetattr(C, 'x', property(C.x))\n",
+        "@props\nclass C:\n    def x(self): ...\n",
+        "class C(metaclass=Props):\n    def x(self): ...\n",
+        "class B:\n    @property\n    def x(self): ...\n\nclass C(B):\n    pass\n",
+    ]
+    for target in targets:
+        assert _screen(setter, target, tmp_path) == [], target
+    imported = "from base import C\n\nclass D(C):\n    pass\n"
     assert (
         _screen("class D(D):\n    @C.x.setter\n    def x(self, v): ...\n", imported, tmp_path) == []
     )
@@ -2922,25 +2973,21 @@ def test_prove_absences_screen_reads_a_positional_only_self_as_a_bound_parameter
 def test_prove_absences_screen_reads_star_args_as_taking_the_bound_parameter(
     tmp_path: Path,
 ) -> None:
-    """``def m(*args)`` takes the bound argument as ``args[0]``, so it accepts every call
-    ``def m(self, *args)`` accepts, through the instance or the class. Refused on main, as PR 3144
-    finding 3 found. BACKLOG #5590.
+    """A mutation's ``def m(*args)`` takes the bound argument as ``args[0]``, so it accepts every
+    call a live ``def m(self, *args)`` accepts, through the instance or the class. Refused on main,
+    as PR 3144 finding 3 found. BACKLOG #5590.
 
-    The controls: the fold reads ``*args`` as the bound parameter only, so a ``*args`` method still
-    differs from a method with no ``*args`` or with a named parameter after ``self``, and nothing is
-    folded where there is no bound parameter, in a ``staticmethod`` or at module level."""
+    The fold is one way: a mutation's ``def m(self, *args)`` over a live ``def m(*args)`` refuses
+    the call ``C.m()``, and is refused. The other controls: a ``*args`` method still differs from
+    a method with no ``*args`` or with a named parameter after ``self``, and nothing is folded
+    where there is no bound parameter, in a ``staticmethod`` or at module level."""
     starred = "class C:\n    def m(self, *args): ...\n"
     assert _screen("class C(C):\n    def m(*args):\n        return 1\n", starred, tmp_path) == []
+    keyword = "class C:\n    def m(self, /, *args, k=1): ...\n"
+    assert _screen("class C(C):\n    def m(*args, k=2): ...\n", keyword, tmp_path) == []
     bare = "class C:\n    def m(*args): ...\n"
-    assert _screen("class C(C):\n    def m(self, *args):\n        return 1\n", bare, tmp_path) == []
-    assert (
-        _screen(
-            "class C(C):\n    def m(self, /, *args, k=1): ...\n",
-            "class C:\n    def m(*args, k=2): ...\n",
-            tmp_path,
-        )
-        == []
-    )
+    assert _screen("class C(C):\n    def m(*args):\n        return 1\n", bare, tmp_path) == []
+    assert _refused("class C(C):\n    def m(self, *args): ...\n", bare, tmp_path)
     assert _refused(
         "class C(C):\n    def m(*args): ...\n", "class C:\n    def m(self): ...\n", tmp_path
     )
