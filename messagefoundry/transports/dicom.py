@@ -865,13 +865,19 @@ def _drop_library_text_from_chain(exc: BaseException) -> None:
     raise: it runs on the way out of a delivery failure, and a raise would replace that failure with
     an internal error, which can stop the lane."""
     link = exc.__cause__ if exc.__cause__ is not None else exc.__context__
+    # Both links are cleared before anything that can allocate or raise, so a raise building the
+    # stand-in, a MemoryError say, leaves exc holding nothing of the library's. Writing None
+    # allocates nothing. Setting __cause__ also sets __suppress_context__.
     exc.__context__ = None
+    exc.__cause__ = None
+    if link is None:
+        return
     # By its type, as the SCU reads a library class. A stand-in already set is kept, so a second
-    # pass leaves the library class it names. Setting __cause__ also sets __suppress_context__.
-    if link is not None and issubclass(type(link), _LibraryCause):
+    # pass leaves the library class it names.
+    if issubclass(type(link), _LibraryCause):
         exc.__cause__ = link
         return
-    exc.__cause__ = None if link is None else _library_cause_class(_type_name(link))()
+    exc.__cause__ = _library_cause_class(_type_name(link))()
 
 
 class DicomLibraryError(Exception):
@@ -911,7 +917,10 @@ def _call_screened(call: Callable[[], None]) -> None:
     the screen carries nothing of the raised exception either; a :class:`MemoryError` there leaves
     as the fresh one below. Nothing the error holds
     refers back to it, so it is freed when its last holder drops it, not when the garbage collector
-    runs. A delivery error keeps its own traceback.
+    runs. A delivery error keeps its own traceback; if its scrub raises, it leaves with no chain at
+    all. Each step of this function that runs while the raised exception is handled is guarded, so
+    nothing raised there, the call or its result failing to allocate included, leaves with that
+    exception as its context.
 
     It is raised outside the ``except``, so the library's exception is not set as its context. That
     holds only while no caller up the stack is itself handling an exception, since a raise sets
@@ -925,25 +934,34 @@ def _call_screened(call: Callable[[], None]) -> None:
         call()
         return
     except DeliveryError as exc:
-        scrubbed = True
         try:
             _drop_library_text_from_chain(exc)
         except BaseException:  # noqa: BLE001 - its failure holds exc's raw chain as context
-            scrubbed = False
-        if not scrubbed:
-            # The engine's own class and attribute writes, so no library code runs here.
+            # Writing None allocates nothing and runs no library code, so this cannot raise.
             exc.__context__ = None
-            exc.__cause__ = _LibraryCause()
+            exc.__cause__ = None
         raise
     except MemoryError:
         out_of_memory = True
     except Exception as exc:  # noqa: BLE001 - a failure no arm classified; screened, not dropped
-        # Each field falls back to a constant on its own, so a failure building one keeps the
-        # others.
-        kind, failed_kind = _screen_field(_screened_kind, exc, DicomLibraryError)
-        text, failed_text = _screen_field(_safe_library_exc, exc, _SCREEN_FALLBACK_TEXT)
-        cause, failed_cause = _screen_field(_screened_cause, exc, _LibraryCause)
-        out_of_memory = failed_kind or failed_text or failed_cause
+        # The constants first, which a load of a name sets without allocating.
+        kind: type[DicomLibraryError] = DicomLibraryError
+        text = _SCREEN_FALLBACK_TEXT
+        cause: type[_LibraryCause] = _LibraryCause
+        try:
+            # Each field falls back to a constant on its own, so a failure building one keeps the
+            # others.
+            kind, failed_kind = _screen_field(_screened_kind, exc, DicomLibraryError)
+            text, failed_text = _screen_field(_safe_library_exc, exc, _SCREEN_FALLBACK_TEXT)
+            cause, failed_cause = _screen_field(_screened_cause, exc, _LibraryCause)
+            out_of_memory = failed_kind or failed_text or failed_cause
+        except MemoryError:
+            # _screen_field catches its own, so this is the call or its result failing to
+            # allocate. Anything raised from here would carry exc as its context.
+            out_of_memory = True
+        except BaseException:  # noqa: BLE001 - as above, for any other raise
+            # A field is bound only once built, so each one keeps its value or its constant.
+            pass
     if out_of_memory:
         # Raised outside the except, so the caller's instance is not set as its context.
         raise MemoryError()
@@ -3218,9 +3236,15 @@ class DicomScuDestination(DestinationConnector):
         try:
             self._store_object(object_bytes)
         except DeliveryError as exc:
+            # Scrubbed first, so a raise forgetting the count carries no library text as context.
+            try:
+                _drop_library_text_from_chain(exc)
+            except BaseException:  # noqa: BLE001 - its failure holds exc's raw chain as context
+                # Writing None allocates nothing and runs no library code, so this cannot raise.
+                exc.__context__ = None
+                exc.__cause__ = None
             if isinstance(exc, NegativeAckError) and exc.permanent:
                 self._forget_object(object_bytes)
-            _drop_library_text_from_chain(exc)
             raise
 
     def _store_object(self, object_bytes: bytes) -> None:

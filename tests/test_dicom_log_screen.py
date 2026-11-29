@@ -1930,6 +1930,58 @@ def test_a_delivery_error_whose_scrub_raises_leaks_no_library_exception(
     with pytest.raises(DeliveryError) as raised:
         dicom_module._call_screened(fail)
     assert "the peer refused the store" in str(raised.value)  # CONTROL: its own engine text
-    assert type(raised.value.__cause__) is dicom_module._LibraryCause
+    assert raised.value.__cause__ is None
     assert raised.value.__context__ is None
     assert _UID not in "".join(traceback.format_exception(raised.value))
+
+
+def test_the_chain_scrub_clears_both_links_before_it_can_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A raise building the stand-in must not leave the library's exception on the error it scrubs.
+    monkeypatch.setattr(dicom_module, "_library_cause_class", _raiser(MemoryError()))
+    error = RuntimeError("engine text")
+    error.__cause__ = RuntimeError(_UNPINNED)
+    with pytest.raises(MemoryError):
+        dicom_module._drop_library_text_from_chain(error)
+    assert error.__cause__ is None and error.__context__ is None
+
+
+def test_a_delivery_error_whose_scrub_fallback_would_raise_leaks_no_library_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from messagefoundry.transports.base import DeliveryError
+
+    # Nested pressure: the scrub raises before it writes a link, and anything that allocates in
+    # the fallback raises too. The fallback must still leave nothing of the library's on the error.
+    monkeypatch.setattr(dicom_module, "_drop_library_text_from_chain", _raiser(MemoryError()))
+    monkeypatch.setattr(dicom_module, "_LibraryCause", _raiser(MemoryError(_UID)))
+
+    def fail() -> None:
+        raise DeliveryError("the peer refused the store") from RuntimeError(_UNPINNED)
+
+    with pytest.raises(DeliveryError) as raised:
+        dicom_module._call_screened(fail)
+    assert "the peer refused the store" in str(raised.value)  # CONTROL: its own engine text
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert _UID not in "".join(traceback.format_exception(raised.value))
+
+
+@pytest.mark.parametrize("raised", [RuntimeError, MemoryError])
+def test_a_screen_whose_field_call_itself_raises_leaks_no_library_exception(
+    raised: type[BaseException], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The call to the guarded helper, or its result, can fail to allocate before the helper's own
+    # guard runs; that raise would carry the library's exception as its context.
+    monkeypatch.setattr(dicom_module, "_screen_field", _raiser(raised(_UID)))
+    with pytest.raises((dicom_module.DicomLibraryError, MemoryError)) as caught:
+        dicom_module._call_screened(_raiser(TimeoutError(_UNPINNED)))
+    if raised is MemoryError:
+        assert type(caught.value) is MemoryError and caught.value.args == ()
+    else:
+        assert type(caught.value) is dicom_module.DicomLibraryError
+        assert str(caught.value) == dicom_module._SCREEN_FALLBACK_TEXT
+        assert type(caught.value.__cause__) is dicom_module._LibraryCause
+    assert caught.value.__context__ is None
+    assert _UNPINNED not in "".join(traceback.format_exception(caught.value))
+    assert _UID not in "".join(traceback.format_exception(caught.value))
