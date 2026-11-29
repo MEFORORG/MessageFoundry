@@ -816,7 +816,7 @@ def main() -> int:
             print(f"Codex bridge: {exc}", file=sys.stderr)
             return block_exit
         if result:
-            print(json.dumps(result))
+            print(json.dumps(result, allow_nan=False))
         return 0
     if args.mode == "doctor":
         config = json.loads((ROOT / ".claude/settings.json").read_text(encoding="utf-8-sig"))

@@ -7,6 +7,7 @@ PreToolUse fault into a fixed deny on exit 0. Disposable sources only."""
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import shutil
@@ -661,3 +662,24 @@ def test_a_deny_after_an_unknown_one_keeps_the_bridge_reason_end_to_end(bridge, 
     _write(tmp_path, _pre_tool(unknown, null))
     specific = bridge.hook_output(tmp_path, _PRE_TOOL)["hookSpecificOutput"]
     assert specific["permissionDecisionReason"] == bridge._UNKNOWN_DECISION_REASON
+
+
+# --- The trial merge serialises as main prints ---------------------------------------------------
+
+
+def _dumps_allow_nan(function: str) -> list[object]:
+    """The allow_nan keyword of each json.dumps call in a bridge function, None where it is unset."""
+    tree = ast.parse((ROOT / "scripts/codex/bridge.py").read_text(encoding="utf-8"))
+    node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == function)
+    found: list[object] = []
+    for call in ast.walk(node):
+        if isinstance(call, ast.Call) and ast.unparse(call.func) == "json.dumps":
+            keywords = {k.arg: k.value for k in call.keywords}
+            value = keywords.get("allow_nan")
+            found.append(value.value if isinstance(value, ast.Constant) else value)
+    return found
+
+
+def test_main_prints_with_allow_nan_false_as_the_trial_merge_checks():
+    assert _dumps_allow_nan("_merged") == [False]
+    assert _dumps_allow_nan("main") == [False]
