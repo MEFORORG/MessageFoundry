@@ -29,11 +29,14 @@ five only NUL can reach :func:`_whole_field`. Under a rule other than a ``keep``
 (BACKLOG #5533 item 14), so there a NUL reaches :func:`_whole_field` only when the message
 declares it. A ``keep`` rule passed straight to this adapter skips that shared C0 refusal, and
 the kept value is written back, so an undeclared NUL in it reaches :func:`_whole_field`, which
-refuses it. The shared site-code pass that runs after the rules writes no digit the message
-declares as a separator.
+refuses it. Before :func:`_whole_field`, :func:`_refuse_control` refuses a C0 byte a reader would
+get, as the engine adapter does (BACKLOG #5540). The shared site-code pass that runs after the
+rules writes no digit the message declares as a separator.
 """
 
 from __future__ import annotations
+
+import re
 
 from .keying import Keyer
 from .rules import (
@@ -46,6 +49,7 @@ from .rules import (
 from .surrogates import (
     Seps,
     SurrogateSeparatorRefused,
+    _decode_hex,
     normalized_message,
     obx5_kind,
     preserve_obx5_value,
@@ -109,13 +113,16 @@ def anonymize_message(
         for fields in segments:
             if fields[0] != seg_id and not (is_msh and fields is header):
                 continue
-            if _skip_obx5(rule, fields, seps):
+            if index >= len(fields):
                 continue
-            if index < len(fields):
-                value = surrogate_field_recorded(
-                    rule.path, _kind_for(rule, fields), fields[index], keyer, seps, found
-                )
-                fields[index] = _whole_field(rule.path, value, field_sep)
+            if _skip_obx5(rule, fields, seps):
+                _refuse_control(rule.path, fields[index], seps)
+                continue
+            kind = _kind_for(rule, fields)
+            value = surrogate_field_recorded(rule.path, kind, fields[index], keyer, seps, found)
+            if kind != SurrogateKind.KEEP:
+                _refuse_control(rule.path, value, seps)
+            fields[index] = _whole_field(rule.path, value, field_sep)
     encoded = "\r".join(field_sep.join(fields) for fields in segments)
     output = scrub_message_site_codes(encoded, keyer, rules)
     if blanked is not None and found:
@@ -137,6 +144,29 @@ def _whole_field(path: str, value: str, field_sep: str) -> str:
         cause = "a segment separator, an MLLP frame byte or NUL"
     else:
         return value
+    raise SurrogateSeparatorRefused(path, cause)
+
+
+def _refuse_control(path: str, value: str, seps: Seps) -> None:
+    """Refuse, body-free (:class:`SurrogateSeparatorRefused`), a value that would carry a C0
+    control character to a reader (vault BACKLOG #5540): one written as is that the message does
+    not declare as its field, component, repetition or subcomponent separator, a declared escape
+    character included; or one a hex escape decodes to, such as ``\\X07\\``, whatever the message
+    declares. This covers what ``surrogates._no_control`` misses: a declared C0 escape character,
+    a hex escape, and an OBX-5 value the free-text rule preserves. An ``X`` in either case, an
+    unclosed escape and a lone last hex digit all count, so this refuses at least what the
+    engine's parser decodes to a C0 character. The same check is in ``messagefoundry_toolkit/anon/hl7.py``."""
+    structure = seps.field + seps.component + seps.repetition + seps.subcomponent
+    if any(char < " " and char not in structure for char in value):
+        cause = "a C0 control character"
+    elif seps.escape in value and any(
+        char < " "
+        for match in re.finditer(re.escape(seps.escape) + "[Xx]([0-9A-Fa-f]*)", value)
+        for char in _decode_hex(match.group(1))
+    ):
+        cause = "a hex escape that decodes to a C0 control character"
+    else:
+        return
     raise SurrogateSeparatorRefused(path, cause)
 
 

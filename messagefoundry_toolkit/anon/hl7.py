@@ -18,7 +18,9 @@ names at least the cases known to differ. The contract:
   :class:`AnonError` rather than crashing the caller or leaking the body in a traceback; and
 * OBX-5 is preserved only against an **allowlist** of value types (``preserve_obx5_value``) — an
   unrecognized, absent or empty OBX-2 means the value is redacted, never passed through. A value
-  under a date type keeps its year only (``obx5_kind``).
+  under a date type keeps its year only (``obx5_kind``); and
+* a field a rule other than a ``keep`` writes, and an OBX-5 value the free-text rule preserves,
+  is refused when it would carry a C0 control character to a reader (:func:`_refuse_control`).
 
 Never string-slices raw HL7: surrogation goes through ``Message.set``'s whole-field write, and the
 site-code pass splits only on the message's actual separators.
@@ -26,12 +28,16 @@ site-code pass splits only on the message's actual separators.
 
 from __future__ import annotations
 
+import re
+
 from messagefoundry.parsing.message import Message
 
 from .keying import Keyer
 from .rules import AnonError, FieldRule, SurrogateKind, _refuse_unwritable_rules
 from .surrogates import (
     Seps,
+    SurrogateSeparatorRefused,
+    _decode_hex,
     normalized_message,
     obx5_kind,
     preserve_obx5_value,
@@ -95,9 +101,12 @@ def anonymize_message(
                 if value is None:  # field absent/empty — nothing to surrogate
                     continue
                 if _skip_obx5(rule, msg, occ, value, seps):
+                    _refuse_control(rule.path, value, seps)
                     continue
                 kind = _kind_for(rule, msg, occ)
                 scrubbed = surrogate_field_recorded(rule.path, kind, value, keyer, seps, found)
+                if kind != SurrogateKind.KEEP:
+                    _refuse_control(rule.path, scrubbed, seps)
                 msg.set(rule.path, scrubbed, occurrence=occ)
         encoded = msg.encode()
     except AnonError:
@@ -111,6 +120,29 @@ def anonymize_message(
     if blanked is not None and found:
         blanked.extend(found)
     return output
+
+
+def _refuse_control(path: str, value: str, seps: Seps) -> None:
+    """Refuse, body-free (:class:`SurrogateSeparatorRefused`), a value that would carry a C0
+    control character to a reader (vault BACKLOG #5540): one written as is that the message does
+    not declare as its field, component, repetition or subcomponent separator, a declared escape
+    character included; or one a hex escape decodes to, such as ``\\X07\\``, whatever the message
+    declares. This covers what ``surrogates._no_control`` misses: a declared C0 escape character,
+    a hex escape, and an OBX-5 value the free-text rule preserves. An ``X`` in either case, an
+    unclosed escape and a lone last hex digit all count, so this refuses at least what the
+    engine's parser decodes to a C0 character. The same check is in ``tee/anon/hl7.py``."""
+    structure = seps.field + seps.component + seps.repetition + seps.subcomponent
+    if any(char < " " and char not in structure for char in value):
+        cause = "a C0 control character"
+    elif seps.escape in value and any(
+        char < " "
+        for match in re.finditer(re.escape(seps.escape) + "[Xx]([0-9A-Fa-f]*)", value)
+        for char in _decode_hex(match.group(1))
+    ):
+        cause = "a hex escape that decodes to a C0 control character"
+    else:
+        return
+    raise SurrogateSeparatorRefused(path, cause)
 
 
 def _skip_obx5(rule: FieldRule, msg: Message, occurrence: int, value: str, seps: Seps) -> bool:
