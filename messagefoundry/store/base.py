@@ -4903,11 +4903,13 @@ def store_call_errors() -> tuple[type[Exception], ...]:
     return (RuntimeError, OSError, ValueError, *store_driver_errors())
 
 
+@cache
 def sealed_read_errors() -> tuple[type[Exception], ...]:
     """What a refused read of a sealed record can raise (BACKLOG #5559): :func:`store_call_errors`
     and ``CipherError``, from a record that cannot be decrypted. The same caveat holds: a caller
     that must not read a bug as a refusal re-raises
-    :data:`~messagefoundry.audit_write.AUDIT_WRITE_DEFECTS` first."""
+    :data:`~messagefoundry.audit_write.AUDIT_WRITE_DEFECTS` first. Cached, as
+    :func:`store_call_errors` is, so a refusal path builds no tuple (BACKLOG #5559 added item 10)."""
     return (*store_call_errors(), CipherError)
 
 

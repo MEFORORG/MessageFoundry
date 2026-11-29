@@ -30,6 +30,29 @@ this line.**
   `OperationInterrupted` handler renders it for a `/ui` path, at least after the shutdown drain
   cancels an outliving operation while its request still waits. A seam change: the hook moves the
   engine UI seam. (`BACKLOG #5903`)
+- **The TOTP enroll and confirm pages say when an enrolment code is owed.** Where a page offers
+  the Continue to the confirm re-auth, a directory account that owes an ADR 0207 enrolment code now
+  reads the notice there, before the re-auth, rather than first meeting the field on the confirm
+  form. The enroll page's code form states the notice beside the field too. A failed read of
+  whether a code is owed, or of whether a confirm proof is held, no longer loses the enroll page
+  that shows the staged secret, where it answered 500. A failed code read shows no notice and no
+  field; a failed proof read answers as the confirm page does with no proof held, the Continue, or
+  the code form under the `require_action_step_up` opt-out. (`BACKLOG #5931`)
+
+### Changed
+
+- **A refused account read on a user page answers a console page, not raw JSON.** Where the page
+  itself is answered, a 423 or a 503 from the checked account read is a page with that status, a
+  503 keeping its `Retry-After`: at least the detail page, the federated identity screen, its
+  unlink confirmation, and the channel-scope save. The delete confirmation answers a 503 that way,
+  and for a 423 record still shows the confirmation itself, with 200. On a re-render for a
+  refused user action, the action's own message and status are the answer, on every user action
+  rather than only the delete, and a store refusal from that read, or from the detail page's
+  role list, no longer turns it into a 500. A
+  404 answers as before. The user forms now answer a refusal of 423 or 5xx with that status where
+  they answered 400. The console reads the refusal-versus-defect rule through
+  `api.security.is_account_read_refusal`, which replaces `account_read_errors`. A seam change.
+  (`BACKLOG #5559`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 

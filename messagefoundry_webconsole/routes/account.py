@@ -21,11 +21,10 @@ from messagefoundry.api.auth_models import (
     PasswordChangeRequest,
 )
 from messagefoundry.api.security import (
-    account_read_errors,
     client_ip,
+    is_account_read_refusal,
     pending_credential_deadline_for,
 )
-from messagefoundry.audit_write import AUDIT_WRITE_DEFECTS
 from messagefoundry.auth import AuthProvider, Identity
 from messagefoundry.auth import webauthn as webauthn_mod
 from messagefoundry.auth.service import (
@@ -479,15 +478,15 @@ def register(app: FastAPI, deps: UiDeps) -> None:
     async def _checked_profile_email(identity: Identity, service: AuthService) -> str | None:
         """The caller's profile ``email``, read through the JSON plane's checked account read
         (``AdminHandlers.checked_user``), never a store row nobody checked (BACKLOG #5559). When
-        that read raises ``HTTPException`` or one of ``account_read_errors()`` other than
-        ``AUDIT_WRITE_DEFECTS``, the form offers no suggestion and a WARNING names the account.
-        Any other exception raises."""
+        that read raises ``HTTPException`` or an exception ``is_account_read_refusal`` reads as a
+        refusal, the form offers no suggestion and a WARNING names the account. Any other
+        exception raises."""
         try:
             user = await admin.checked_user(service=service, user_id=identity.user_id)
         except HTTPException as exc:
             reason = f"answered {exc.status_code}"
-        except account_read_errors() as exc:
-            if isinstance(exc, AUDIT_WRITE_DEFECTS):
+        except Exception as exc:
+            if not is_account_read_refusal(exc):
                 raise
             reason = f"failed ({type(exc).__name__})"
         else:
@@ -563,6 +562,43 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             )
         return RedirectResponse("/ui", status_code=303)
 
+    def _log_enrol_page_fault(identity: Identity, what: str, exc: Exception) -> None:
+        """One line for a read an enroll or confirm page made without losing the page: a refusal
+        (``is_account_read_refusal``) at WARNING, anything else, a Vault Transit outage included,
+        at ERROR, each naming the exception's type alone."""
+        level = logging.WARNING if is_account_read_refusal(exc) else logging.ERROR
+        _log.log(
+            level,
+            "%s for account %s: its read failed (%s)",
+            what,
+            scrub_log_argument(identity.user_id),
+            type(exc).__name__,
+        )
+
+    async def _enrolment_code_owed(
+        service: AuthService, request: Request, identity: Identity, *, fail_soft: bool
+    ) -> bool:
+        """Whether the page should state that this session owes an ADR 0207 enrolment code.
+
+        Without ``fail_soft`` a failed read raises, as it did: a confirm page's code form places
+        the field from it. With it, no ``Exception`` from the read loses the page: that is the
+        Continue in the form's place, where it only chooses the notice (BACKLOG #5931 step 3),
+        and the enroll page, code form included, which holds a secret just staged and shown
+        nowhere else. The failure is logged (:func:`_log_enrol_page_fault`) and the page states
+        no notice and no field. The service still checks the code at the confirm: a code form
+        posted without the field is refused there, and the confirm page that answers the refusal
+        asks for the code."""
+        try:
+            return await service.enrolment_code_required(session_token(request), identity)
+        except Exception as exc:
+            # Broad on purpose under fail_soft: the docstring says why.
+            if not fail_soft:
+                raise
+            _log_enrol_page_fault(
+                identity, "the enrolment code notice and field were not shown", exc
+            )
+            return False
+
     @app.post("/ui/account/mfa/enroll")
     async def ui_mfa_enroll(
         request: Request,
@@ -582,9 +618,26 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         # binding the enroll proof was just spent and no confirm proof is held, so the page carries
         # the Continue button to the confirm re-auth rather than the code form (BACKLOG #5931).
         # ADR 0207: the form carries the enrolment-code field when this session's first factor
-        # owes one.
-        code_form = await _confirm_proof_held(request)
-        owed = code_form and await service.enrolment_code_required(session_token(request), identity)
+        # owes one. With the Continue button in the form's place, the page says so instead, so the
+        # operator learns before the confirm re-auth that its form will ask for the code (BACKLOG
+        # #5931 step 3). The field itself cannot ride the Continue: that post carries no TOTP
+        # code, so the gate sends it to the re-auth unread.
+        # No ``Exception`` from either read loses the page that shows the staged secret. A failed
+        # proof read answers as the confirm GET does with no proof held: the Continue, whose
+        # re-auth makes every check again, or under the require_action_step_up opt-out, where the
+        # Continue's empty post would be checked as a wrong code, the code form.
+        try:
+            code_form = await _confirm_proof_held(request)
+        except Exception as exc:
+            # Broad on purpose: the secret was staged and is shown nowhere else.
+            code_form = not service.action_step_up_required
+            _log_enrol_page_fault(
+                identity,
+                "the enroll page's confirm proof was not read"
+                + ("" if code_form else "; it offered the Continue"),
+                exc,
+            )
+        owed = await _enrolment_code_owed(service, request, identity, fail_soft=True)
         return HTMLResponse(
             pages.mfa_enroll_page(
                 enroll.secret, enroll.otpauth_uri, enrolment_code=owed, code_form=code_form
@@ -605,7 +658,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         # require_action_step_up opt-out the page keeps main's code form: there the Continue's
         # empty post is not sent to the re-auth, so it would be checked as a wrong code.
         code_form = not service.action_step_up_required or await _confirm_proof_held(request)
-        owed = code_form and await service.enrolment_code_required(session_token(request), identity)
+        owed = await _enrolment_code_owed(service, request, identity, fail_soft=not code_form)
         return HTMLResponse(pages.mfa_confirm_page(enrolment_code=owed, code_form=code_form))
 
     @app.post("/ui/account/mfa/verify")
@@ -685,7 +738,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             # so the page offers the Continue button to a fresh re-auth instead of a form that would
             # drop the next code (BACKLOG #5931); the form renders under the opt-out.
             code_form = await _confirm_proof_held(request)
-            owed = code_form and await service.enrolment_code_required(token, identity)
+            owed = await _enrolment_code_owed(service, request, identity, fail_soft=not code_form)
             return HTMLResponse(
                 pages.mfa_confirm_page(error=error, enrolment_code=owed, code_form=code_form),
                 status_code=400,

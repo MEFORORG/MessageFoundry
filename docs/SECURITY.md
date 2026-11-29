@@ -1836,7 +1836,7 @@ are still answered as a failing record and reported**, a false alarm the reads c
 tampering, because the role rows are read apart from the account's row. Since BACKLOG #5520,
 `PUT /users/{user_id}/roles`, and the console's `POST /ui/users/{user_id}/roles` that calls it,
 read the account this way before they write, so that false alarm there refuses the role change
-with the 423 (the console shows its text on a 400 page) and is reported as above. Before, a local
+with the 423 (the console answers a 423 page showing its text) and is reported as above. Before, a local
 account's role write went ahead in that case, and a directory account's was refused 400: an
 over-refusal, kept by decision d20261123T150929936-d70a0b. Where
 `[auth].require_action_step_up` is on, the default, `PATCH /users/{user_id}` reads the account
