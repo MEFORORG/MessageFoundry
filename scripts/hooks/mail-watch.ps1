@@ -39,8 +39,9 @@
     session falls back to the default drain until the next arming event. Re-arming is
     therefore a hook's job, not this script's.
 
-    IT DOES NOT DUPLICATE THE DRAIN. It waits for mail, then runs mail-drain.ps1 and rewakes with that
-    output. One definition of consume-and-receipt, not two -- if this rendered its own copy, the two
+    IT DOES NOT DUPLICATE THE DRAIN. It waits for mail, then runs mail-drain.ps1 in its wake mode
+    (-Wake), which renders, writes the delivery and marks what it showed, and exits 2 when it wrote
+    one. One definition of render-and-receipt, not two -- if this rendered its own copy, the two
     would drift and the copy that drifts is the one nobody tests.
 
     WHAT IT WAITS FOR IS "MAIL THIS SESSION HAS NOT BEEN SHOWN", NOT "A NON-EMPTY INBOX". Those were the
@@ -158,12 +159,10 @@ try {
     # a skipped file that no drain shows this turn (over the prompt drain's caps, say) waits for the
     # turn's Stop drain rather than waking the session.
     #
-    # The drain it runs still sees UserPromptSubmit, so it stays NON-CONSUMING: a wake that never
-    # reaches the session must leave the mail for the next drain, never move it to seen/ unshown. It
-    # also honours shown-markers, so it cannot re-render what the prompt already showed. Its frame says
-    # the mail "arrived before this turn's prompt", which is false for a wake, so the delivery below
-    # leads with a line saying what this is. Rewriting the event to Stop would fix the frame by making
-    # the drain consume, which is the trade this file refuses.
+    # The drain runs in WAKE MODE (mail-drain.ps1, -Wake): it consumes nothing whatever the event, shows
+    # only the arrivals named to it, writes the delivery itself, and marks only what that delivery
+    # rendered, after it went out. So a wake that fails before its output leaves the mail unmarked for
+    # the next UserPromptSubmit drain, and its frame says it is a wake rather than a prompt's drain.
     $armEvent = [string]$hook.hook_event_name
     $skip = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     if ($armEvent -eq 'UserPromptSubmit') {
@@ -222,20 +221,14 @@ try {
                 })
             if ($pending.Count -gt 0) {
                 # Hand the same stdin straight through, so the drain resolves the identical box, applies
-                # the identical session filter, and writes the identical receipt.
-                $out = ($stdinRaw | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') 2>$null)
-                $text = $null
-                if ($out) { try { $text = ($out | ConvertFrom-Json).hookSpecificOutput.additionalContext } catch { } }
-                if ($text) {
-                    if ($armEvent -eq 'UserPromptSubmit') {
-                        $text = "[mefor-mail] WAKE: this mail arrived AFTER your last prompt; mail-watch woke this session" +
-                        " to show it, and no prompt came with it. Where the lines below say it arrived before this" +
-                        " turn's prompt, they are wrong for a wake.`n" + $text
-                    }
-                    # stderr, then exit 2. That pair IS the delivery.
-                    [Console]::Error.WriteLine($text)
-                    exit 2
-                }
+                # the identical session filter, and writes the identical receipt. Its stderr is NOT
+                # redirected: in wake mode the drain writes the delivery there itself, straight to this
+                # hook's stream, and marks the mail only after that write, so a delivery that never
+                # went out leaves nothing marked. Its exit 2 says it wrote one.
+                $names = @($pending | ForEach-Object { $_.Name }) -join '/'
+                $null = ($stdinRaw | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') -Wake -WakeNames $names)
+                # stderr, then exit 2. That pair IS the delivery.
+                if ($LASTEXITCODE -eq 2) { exit 2 }
                 # Nothing deliverable: expired, or addressed to another session sharing this box. Skip
                 # those files and keep watching, so standing mail for someone else cannot spend this
                 # one-shot watcher on every poll of every turn.
