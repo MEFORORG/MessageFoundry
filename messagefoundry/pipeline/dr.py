@@ -168,7 +168,13 @@ class DrProfileNotLeading(RuntimeError):
     and from the runner's refusals of the reload, the lease read and the stopped-graph read, before
     the reload changed any lane, and from a listener's bind, after which the reload rolled back,
     so this module does not import the runner. Its abort keeps kind
-    ``profile``, the step that refused."""
+    ``profile``, the step that refused. ``bound`` is True only when a listener of the profile's
+    reload bound before the refusal, so the abort's reason says a listener may have answered
+    only then."""
+
+    def __init__(self, message: str, *, bound: bool = False) -> None:
+        super().__init__(message)
+        self.bound = bound
 
 
 class DrProfileGraphStopped(RuntimeError):
@@ -703,16 +709,22 @@ class DrCoordinator:
             # bind failed (vault BACKLOG #3094).
             if isinstance(exc, DrProfileNotLeading):
                 # BACKLOG #5906: the profile's reload stopped at a lease read, because this
-                # node's coordinator no longer reads it as leader: at its lock, before its quiesce,
-                # or at a listener's bind, which releases a listener that bound after the loss and
-                # rolls the reload back. So a listener of the profile may have answered briefly
-                # before the refusal. An operator reload here would be refused the same way.
+                # node's coordinator no longer reads it as leader: the engine's own read, the
+                # runner's at its lock or before its quiesce, or at a listener's bind, which
+                # releases a listener that bound after the loss and rolls the reload back. Only
+                # when a bind of that reload ran may a listener have answered, so only then does
+                # the reason, which is teed off the box, say so. An operator reload here would
+                # be refused the same way.
+                answered = (
+                    "a listener it bound before the refusal was released, or is left registered "
+                    "for the demotion teardown, and may have answered; "
+                    if exc.bound
+                    else "it bound no listener; "
+                )
                 reason = (
                     "DR run-profile activation refused: this node no longer holds the cluster "
                     "lease, so the profile step stopped at a lease read and the box stays "
-                    "passive; a listener it bound before the loss was released, or is left for "
-                    "the demotion teardown, and may have answered briefly; "
-                    f"{_RUN_ON_THE_LEASE_HOLDER}"
+                    f"passive; {answered}{_RUN_ON_THE_LEASE_HOLDER}"
                 )
             elif isinstance(exc, DrProfileGraphStopped):
                 reason = (

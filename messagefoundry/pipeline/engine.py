@@ -489,12 +489,14 @@ class ReloadStepFailure:
     detail: str
 
 
-def _dr_profile_not_leading() -> DrProfileNotLeading:
+def _dr_profile_not_leading(*, bound: bool = False) -> DrProfileNotLeading:
     """The DR profile step's lease refusal (BACKLOG #5906), in its own words: a follower's graph
-    has already stopped, and a DR activation is not a reload to retry on the leader."""
+    has already stopped, and a DR activation is not a reload to retry on the leader. ``bound``
+    says a listener of the profile's reload bound before the refusal."""
     return DrProfileNotLeading(
         "this node does not hold the cluster lease, so the DR profile step stopped at a lease "
-        "read and applied no graph"
+        "read and applied no graph",
+        bound=bound,
     )
 
 
@@ -1458,7 +1460,9 @@ class Engine:
             if isinstance(exc, RunnerLeaseLostError) or not_leading:
                 # BACKLOG #5906: the DR coordinator's own type, so its abort row can name the
                 # lease without importing the runner.
-                raise _dr_profile_not_leading() from exc
+                raise _dr_profile_not_leading(
+                    bound=isinstance(exc, RunnerLeaseLostError) and exc.bound
+                ) from exc
             if isinstance(exc, RunnerNotRunningError):
                 # A graph stopped on a node that still leads: its own DR type, for the same
                 # reason, so the abort does not say a bind failed (BACKLOG #5906).

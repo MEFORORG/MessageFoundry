@@ -3077,11 +3077,15 @@ reload stops any listener. Each read is point in time, so what they guarantee is
 reload is refused when the flag reads false at any read. Each listener's bind reads the flag
 again right before it binds and right after (BACKLOG #5906): a flag that goes false after the
 runner's second read is refused at the next bind, a listener that bound after the loss is
-released, the reload rolls back, and on such a node the rollback binds none of the previous
+released, or, where that release fails, left registered for the graph's teardown, the reload
+rolls back, and on such a node the rollback binds none of the previous
 graph's listeners. A flag that goes false only after the last bind is not refused: that reload
 resumes lanes on the node, and `Engine._stop_graph` takes them down only once the reload ends,
-since it waits on the same lock. A promotion's bring-up reads the flag before each of its store
-steps and before its graph start, and its start binds through the same bind reads. A cluster convergence pass on such a node is
+since it waits on the same lock. A promotion's bring-up reads the flag before each of the
+engine's own store steps, the in-flight recovery, the state cache re-read, the three dead-letter
+sweeps and the reference-set materialize, and before its graph start, and its start binds through
+the same bind reads. The store work inside the runner's start has no read of its own, at least its
+lane-anchor checks, its lookup CA checks and its dispatcher seeds. A cluster convergence pass on such a node is
 refused the same way, before it loads the config, and retried each interval; the first pass of
 such a run logs at INFO with no traceback, the rest at DEBUG. A DR activation's reload would be
 refused too, and its `dr_activation_aborted` row names the lease. Only an embedder that skips the

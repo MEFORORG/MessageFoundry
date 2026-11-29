@@ -661,7 +661,10 @@ class RunnerLeaseLostError(RunnerNotRunningError):
     handler of :class:`RunnerNotRunningError` takes it, at least the control route's 503; its own
     text, because this graph is running. The alert action catches it ahead of its parent, so its
     INFO line names the lease. A reload's refusal is mapped by the reload routes instead; the
-    parent's docstring says how."""
+    parent's docstring says how.
+
+    ``bound`` is True on a reload's refusal when a listener of that reload had bound before it
+    was refused, so the text a caller writes says a listener may have answered only then."""
 
     def __init__(self, name: str, detail: str | None = None) -> None:
         super().__init__(
@@ -670,6 +673,7 @@ class RunnerLeaseLostError(RunnerNotRunningError):
             or f"connection {name!r}: this node no longer holds the cluster lease, so it starts "
             "no connection; its graph stops shortly, and the leader runs it",
         )
+        self.bound = False
 
     @classmethod
     def for_reload(cls) -> RunnerLeaseLostError:
@@ -2383,6 +2387,13 @@ class RegistryRunner:
         # against this map when a connector is built (a missing key fails loud — see resolve_env_settings).
         self._env_values: dict[str, Any] = dict(env_values or {})
         self._sources: dict[str, SourceConnector] = {}
+        # BACKLOG #5906: a listener left registered because its release after a bind-time lease
+        # loss failed, by name. A later stop of it that fails keeps it registered too, so a
+        # teardown can still reach it (:meth:`_stop_inbound_unsafe`).
+        self._unreleased: dict[str, SourceConnector] = {}
+        # BACKLOG #5906: how many binds have returned, so a reload refused for the lease can say
+        # whether any listener of its bound before the refusal.
+        self._bind_count = 0
         # ADR 0157 Inc 4: inbound stop() tasks a DEMOTE abandoned when they overran the budget. Always
         # EMPTY unless a demotion abandoned one, which is why every consumer sits behind a falsy-list
         # guard and single-node never touches this list.
@@ -4960,7 +4971,8 @@ class RegistryRunner:
         not cover intake, the ingress commit a listener makes. A listen source does not read
         ``leader_gate``. Each bind reads the lease right before and right after it
         (:meth:`_start_inbound_unsafe`, BACKLOG #5906), so a lease lost during a start's awaits is
-        refused at the bind, or the listener it bound is released. A lease lost after that leaves
+        refused at the bind, or the listener it bound is released, or, where that release fails,
+        left registered for the graph's teardown. A lease lost after that leaves
         the listener taking messages until ``Engine._stop_graph`` stops it, whether or not a
         successor has acquired."""
         if not self._running and not (stop and self.has_residual_state):
@@ -6576,8 +6588,10 @@ class RegistryRunner:
                     f"inbound connection {name!r}: cannot bind {host}:{port} — {detail}"
                 ) from exc
             raise
+        self._bind_count += 1
         # BACKLOG #5906: read again once the bind returned, since the bind awaits. A lease lost
-        # during it releases the listener before it is registered, so nothing is left bound.
+        # during it releases the listener before it is registered, or, if that release fails,
+        # leaves it registered for a teardown.
         await self._release_bind_without_lease(name, source)
         self._sources[name] = source
         self._failed.pop(
@@ -6639,7 +6653,8 @@ class RegistryRunner:
         """The re-check after inbound ``name``'s bind returned (BACKLOG #5906): a lease lost
         during the bind stops the listener ``source`` before it is registered, then raises
         :class:`RunnerLeaseLostError` with an ERROR naming the step and the lease state. A stop
-        that fails is logged, and the refusal is still raised."""
+        that fails leaves the listener registered, passes it through the #122 log-halt gate, and
+        the refusal is still raised."""
         if self._coordinator.is_leader():
             return
         try:
@@ -6647,8 +6662,9 @@ class RegistryRunner:
         except BaseException as exc:
             # Registered after all, so a teardown, the reload rollback's or Engine._stop_graph's,
             # still reaches the listener and retries its stop; dropped here, it would stay bound
-            # with nothing holding it.
+            # with nothing holding it. Marked, so a retry that fails keeps it registered too.
             self._sources[name] = source
+            self._unreleased[name] = source
             task = asyncio.current_task()
             if not isinstance(exc, Exception) and (
                 not isinstance(exc, asyncio.CancelledError)
@@ -6664,11 +6680,13 @@ class RegistryRunner:
                 self._lease_state(),
                 safe_exc(exc),
             )
-            raise RunnerLeaseLostError(
-                name,
-                f"connection {name!r}: this node lost the cluster lease while its listener bound, "
-                "and the listener could not be released yet; the graph's teardown stops it",
-            ) from exc
+            if not await self._gate_unreleased_listener(name):
+                raise RunnerLeaseLostError(
+                    name,
+                    f"connection {name!r}: this node lost the cluster lease while its listener "
+                    "bound, and the listener could not be released yet; the graph's teardown "
+                    "stops it",
+                ) from exc
         log.error(
             "inbound %r: lease lost during the bind (%s), so the listener that bound was released",
             name,
@@ -6680,11 +6698,44 @@ class RegistryRunner:
             "the listener was released; the leader runs it",
         )
 
+    async def _gate_unreleased_listener(self, name: str) -> bool:
+        """The #122 rebind gate (ADR 0162) for a listener left registered after a failed release
+        (BACKLOG #5906), the refusal half of :meth:`_resume_inbound_processing` that every other
+        bind on a running graph passes. The bind is refused, so the halt is never lifted here and
+        no worker is re-armed. While the log is still unwritable the inbound is marked halted,
+        the refusal pages, and its stop is tried once more, as a refused rebind's is; one that
+        fails again leaves it registered (:meth:`_stop_inbound_unsafe`). Returns whether that
+        stop released it. On a graph not yet running :meth:`start`'s own unbind is the gate."""
+        if not self._running or not self._inbound_log_halted(name) or self._log_recovery_ok():
+            return False
+        self._log_halted.add(name)
+        self._log_write_refused_restart(name)
+        try:
+            await self._stop_inbound_unsafe(name)
+        except Exception as exc:
+            log.error(
+                "inbound %r: the log is unwritable and the listener left bound after the lease "
+                "loss could not be stopped (%s); it is left registered for the teardown",
+                name,
+                safe_exc(exc),
+            )
+            return False
+        return True
+
     async def _stop_inbound_unsafe(self, name: str) -> None:
-        """stop_inbound body without the reload lock — for callers that already hold it."""
+        """stop_inbound body without the reload lock — for callers that already hold it. A
+        listener left registered after a failed release (BACKLOG #5906) whose stop fails again
+        stays registered, so a teardown can still reach it."""
         source = self._sources.pop(name, None)
         if source is not None:
-            await source.stop()
+            try:
+                await source.stop()
+            except BaseException:
+                if self._unreleased.get(name) is source:
+                    self._sources.setdefault(name, source)
+                raise
+            if self._unreleased.get(name) is source:
+                del self._unreleased[name]
 
     def _record_failed(
         self, name: str, exc: BaseException, *, kind: Direction, store_fault: bool | None = None
@@ -7612,6 +7663,11 @@ class RegistryRunner:
                     "wiring start stopped: this node lost the cluster lease during the start; "
                     "what it built is left for the demotion teardown"
                 )
+                # #122 (ADR 0162): the same gate a start that bound every listener passes above,
+                # so a listener this start left bound, one whose release failed included, does
+                # not stay up into an unwritable log until that teardown.
+                if self._log_write_stopped:
+                    await self._unbind_for_log_failure()
                 raise
             except Exception:
                 # A truly fatal startup error (store / DB-lookup executor — NOT a single connection, which
@@ -8217,6 +8273,7 @@ class RegistryRunner:
         for name, task in zip(names, tasks, strict=True):
             if task.done() and not task.cancelled() and task.exception() is None:
                 self._sources.pop(name, None)
+                self._unreleased.pop(name, None)
 
     async def _teardown_unsafe(
         self,
@@ -8464,6 +8521,7 @@ class RegistryRunner:
         self._saturation_detectors.clear()
         self._next_saturation_alert.clear()
         self._sources.clear()
+        self._unreleased.clear()
         # B12 (ADR 0061): drop the per-lane wake Events now that every worker is cancelled+gathered. Safe
         # here (post-teardown) — NEVER clear/delete lane Events mid-run (a removed-but-draining worker and
         # a re-added lane both reuse them by name via get-or-create). No-op when per_lane_wake is off.
@@ -10257,6 +10315,7 @@ class RegistryRunner:
             # Step 2 rebuilds both lookup executors for the new graph; the rollback restores these.
             old_lookup_executor = self._lookup_executor
             old_fhir_lookup_executor = self._fhir_lookup_executor
+            binds_before = self._bind_count  # BACKLOG #5906: did a bind of this reload return?
 
             try:
                 # 1. Quiesce intake: stop every inbound source so no NEW messages are accepted. Any
@@ -10434,7 +10493,9 @@ class RegistryRunner:
                         "reload cancelled; rolling back inbound intake to the previous graph"
                     )
                 elif isinstance(exc, RunnerLeaseLostError):
-                    # BACKLOG #5906: the bind logged its own ERROR; this is not a fault.
+                    # BACKLOG #5906: the bind logged its own ERROR; this is not a fault. Read
+                    # before the rollback, whose own restarts would count as binds too.
+                    exc.bound = self._bind_count != binds_before
                     log.error(
                         "reload refused at a bind: this node lost the cluster lease; rolling back"
                     )

@@ -1136,7 +1136,7 @@ async def test_a_step_4_preflight_that_does_not_answer_aborts_within_the_takeove
     assert row["kind"] == "profile"
 
 
-@pytest.mark.parametrize("lost", ["before_the_profile_step", "during_the_preflight"])
+@pytest.mark.parametrize("lost", ["before_the_profile_step", "during_the_preflight", "at_a_bind"])
 async def test_an_activation_on_a_lease_lost_node_names_the_lease_in_its_abort(
     box: _Box, monkeypatch: pytest.MonkeyPatch, lost: str
 ) -> None:
@@ -1150,7 +1150,8 @@ async def test_an_activation_on_a_lease_lost_node_names_the_lease_in_its_abort(
     with kind "lease" (tests/test_runner_doors_not_running.py), so those reads are made to pass
     here. A lease lost before the profile step is refused by the engine's own read, before the
     preflight; one lost during the preflight is refused by the runner's, which this case keeps
-    covered."""
+    covered. One lost once a listener of the profile's reload has bound is refused at that bind's
+    second read: only then may the reason, teed off the box, say a listener may have answered."""
     engine = box.engine
     coord = engine.dr_coordinator
     assert coord is not None
@@ -1162,7 +1163,20 @@ async def test_an_activation_on_a_lease_lost_node_names_the_lease_in_its_abort(
     monkeypatch.setattr(coord, "_not_leading", lambda: False)
     preflight = engine._dr_preflight
     preflights: list[object] = []
-    if lost == "before_the_profile_step":
+    if lost == "at_a_bind":
+        release = rr._release_bind_without_lease
+
+        async def losing_release(name: str, source: Any) -> None:
+            monkeypatch.setattr(rr, "_coordinator", not_leading)
+            await release(name, source)
+
+        async def counted_preflight(*args: Any, **kwargs: Any) -> Any:
+            preflights.append(args)
+            return await preflight(*args, **kwargs)
+
+        monkeypatch.setattr(rr, "_release_bind_without_lease", losing_release)
+        monkeypatch.setattr(engine, "_dr_preflight", counted_preflight)
+    elif lost == "before_the_profile_step":
         monkeypatch.setattr(rr, "_coordinator", not_leading)
         assert rr.lease_lost
 
@@ -1186,6 +1200,12 @@ async def test_an_activation_on_a_lease_lost_node_names_the_lease_in_its_abort(
     text = str(caught.value)
     assert "no longer holds the cluster lease" in text and "stays passive" in text
     assert "could not bind" not in text and "reload on the leader" not in text
+    if lost == "at_a_bind":
+        assert "may have answered" in text and "bound no listener" not in text
+    else:
+        # Refused before any bind, so the off-box row must not send an operator looking for
+        # partner traffic that could not have happened (BACKLOG #5906).
+        assert "may have answered" not in text and "it bound no listener" in text
     assert coord.active is False and engine.dr_active is False
     assert not rr.inbound_running(_CRIT) and not rr.inbound_running(_NORM)
     (row,) = await _rows(engine.store, "dr_activation_aborted")

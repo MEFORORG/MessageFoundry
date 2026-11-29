@@ -27,6 +27,8 @@ import pytest
 
 from messagefoundry.config.settings import EgressSettings
 from messagefoundry.config.wiring import load_config
+from messagefoundry.logging_guard import LogSinkEvent
+from messagefoundry.pipeline import wiring_runner
 from messagefoundry.pipeline.dr import DrActivationError
 from messagefoundry.pipeline.engine import Engine, PromotionLeaseLostError
 from messagefoundry.pipeline.wiring_runner import (
@@ -37,6 +39,7 @@ from messagefoundry.pipeline.wiring_runner import (
 from messagefoundry.store import MessageStore
 from messagefoundry.transports.file import FileSource
 from tests.test_cluster_graph_gating import _FlipCoordinator, _minimal_graph
+from tests.test_connection_scheduler import _DeadLogGuard, _LogPageSink
 from tests.test_runner_doors_not_running import (
     _IN,
     _abort_kinds,
@@ -199,7 +202,12 @@ async def store(tmp_path: Path):
     await s.close()
 
 
-def _runner(store: MessageStore, tmp_path: Path, coordinator: _LeaseCoordinator) -> RegistryRunner:
+def _runner(
+    store: MessageStore,
+    tmp_path: Path,
+    coordinator: _LeaseCoordinator,
+    alert_sink: _LogPageSink | None = None,
+) -> RegistryRunner:
     return RegistryRunner(
         _unsharded_registry(tmp_path),
         store,
@@ -207,6 +215,7 @@ def _runner(store: MessageStore, tmp_path: Path, coordinator: _LeaseCoordinator)
         poll_interval=0.02,
         egress=EgressSettings(deny_by_default=False),
         coordinator=coordinator,
+        alert_sink=alert_sink,
     )
 
 
@@ -370,6 +379,109 @@ async def test_a_listener_whose_release_fails_stays_registered_for_the_teardown(
         assert _IN in runner._sources  # still reachable
         await runner.stop(reason=TeardownReason.DEMOTE, budget_seconds=2.0)
         assert runner._sources == {} and not runner.has_residual_state
+    finally:
+        monkeypatch.undo()
+        await runner.stop()
+
+
+def _losing_start_failing_stop(
+    monkeypatch: pytest.MonkeyPatch, coordinator: _LeaseCoordinator, failures: int
+) -> list[str]:
+    """The bind takes the lease away; the first ``failures`` stops after that raise."""
+    start, stop = FileSource.start, FileSource.stop
+    stops: list[str] = []
+
+    async def losing_start(self: FileSource, *args: Any, **kwargs: Any) -> None:
+        await start(self, *args, **kwargs)
+        coordinator.leader = False
+
+    async def failing_stop(self: FileSource) -> None:
+        if not coordinator.leader and stops.count("failed") < failures:
+            stops.append("failed")
+            raise OSError("planted stop failure")
+        stops.append("stopped")
+        await stop(self)
+
+    monkeypatch.setattr(FileSource, "start", losing_start)
+    monkeypatch.setattr(FileSource, "stop", failing_stop)
+    return stops
+
+
+async def test_a_reload_rollback_whose_stop_fails_again_keeps_the_unreleased_listener(
+    store: MessageStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The release after the bind fails, and so does the rollback's stop of it. Red before the
+    fix: the rollback popped the listener before its stop raised and dropped it, so it stayed
+    bound with nothing holding it, and the rollback logged it as left unbound."""
+    coordinator = _LeaseCoordinator()
+    runner = _runner(store, tmp_path, coordinator)
+    await runner.start()
+    try:
+        stops = _losing_start_failing_stop(monkeypatch, coordinator, failures=2)
+        caplog.set_level(logging.ERROR, logger="messagefoundry.pipeline.wiring_runner")
+        with pytest.raises(RunnerLeaseLostError):
+            await runner.reload(_unsharded_registry(tmp_path))
+        assert stops == ["stopped", "failed", "failed"]  # the quiesce, the release, the rollback
+        assert _IN in runner._sources  # still reachable by a teardown
+        assert not any("left unbound" in r.getMessage() for r in caplog.records)
+        await runner.stop(reason=TeardownReason.DEMOTE, budget_seconds=2.0)
+        assert stops[-1] == "stopped" and runner._sources == {}
+        assert not runner.has_residual_state
+    finally:
+        monkeypatch.undo()
+        await runner.stop()
+
+
+@pytest.mark.parametrize("failures", [1, 2], ids=["retry-releases", "retry-fails"])
+async def test_an_unreleased_listener_passes_the_log_halt_gate(
+    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failures: int
+) -> None:
+    """#122: a restart on a graph whose log is unwritable binds, the lease is lost and the release
+    fails. The gate every other rebind passes still refuses it: the inbound stays marked halted,
+    the refusal pages and its stop is tried again. Red before the fix: the listener stayed
+    registered and serving with no mark and no page."""
+    coordinator = _LeaseCoordinator()
+    sink = _LogPageSink()
+    runner = _runner(store, tmp_path, coordinator, alert_sink=sink)
+    await runner.start()
+    guard = _DeadLogGuard()
+    try:
+        monkeypatch.setattr(wiring_runner, "active_log_guard", lambda: guard)
+        await runner._respond_to_log_sink_event(
+            LogSinkEvent(sink="file", stage="unwritable", reason="disk full", stop_requested=True)
+        )
+        assert _IN not in runner._sources  # the halt unbound it
+        sink.pages.clear()
+        stops = _losing_start_failing_stop(monkeypatch, coordinator, failures=failures)
+        with pytest.raises(RunnerLeaseLostError):
+            await runner.start_inbound(_IN)
+        assert _IN in runner._log_halted
+        assert any("refused to restart connection" in p for p in sink.pages)
+        assert stops[:2] == ["failed", "stopped" if failures == 1 else "failed"]
+        assert (_IN in runner._sources) is (failures == 2)  # kept for the teardown if it failed
+    finally:
+        monkeypatch.undo()
+        await runner.stop()
+
+
+async def test_a_start_refused_at_a_bind_into_an_unwritable_log_unbinds_its_listeners(
+    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The start's own #122 gate runs on its lease branch too, so the listener whose release
+    failed does not stay up into a dead log until the demotion teardown."""
+    coordinator = _LeaseCoordinator()
+    runner = _runner(store, tmp_path, coordinator, alert_sink=_LogPageSink())
+    guard = _DeadLogGuard()
+    monkeypatch.setattr(wiring_runner, "active_log_guard", lambda: guard)
+    stops = _losing_start_failing_stop(monkeypatch, coordinator, failures=1)
+    try:
+        with pytest.raises(RunnerLeaseLostError):
+            await runner.start()
+        assert stops == ["failed", "stopped"]  # the release, then the gate's unbind
+        assert runner._sources == {}
     finally:
         monkeypatch.undo()
         await runner.stop()
