@@ -17,25 +17,18 @@
 # abbreviation (`grep --rec x /proc`). Recognising the program is required to deny, so each of these
 # is a silent allow. Inverting that, so only provably non-walking programs are allowed, is the
 # deeper fix and is not built. Nor does it catch at least some walks on a line the views blank as
-# heredoc body that bash runs as a command. Such a line can follow a delimiter bash finds only by
-# joining a backslash-newline (`E\` then `OF`), or sit in a later heredoc the views open after
-# ending a body early, at a raw delimiter bash joins to the line before it (`x\` then `EOF`) or at
-# a padded copy (` EOF`), since the views compare after .Trim(). It can also sit in a heredoc the
-# views open inside a body they never saw. Hide-HeredocBodies reads only the first opener on a
-# line that sits at the line's start or after whitespace, so in a command with no quote, at least,
-# a second opener on a line (`cat <<A <<B`) and a glued one (`cat<<EOF`) can leave their bodies
-# visible. The heredoc pass reads a `$(...)` or backtick substitution there only where one of its
-# readings puts the line in a body whose delimiter is unquoted, so at least these are missed: a
-# walk outside a substitution, as in `cat <<EOF\nx\\\nEOF\ncat <<B\nEOF\nfind /proc\nB` and
-# `cat <<A <<B\nA\ncat <<C\nB\nfind /proc\nC`; a substitution in a later heredoc whose delimiter
-# is quoted; a substitution in a heredoc the views open after a padded copy of a QUOTED delimiter,
-# since the pass ends a quoted body where bash ends it, for a delimiter it captures whole, and
-# opens nothing in it, as in
-# `cat <<'EOF'\n EOF\ncat <<B\nEOF\n$(find /proc)\nB`; a substitution in a heredoc the views open
-# inside the body of an opener they miss, since the pass reads every opener as bash does and so
-# finds the line in no body, as in `cat <<A <<B\nA\ncat <<C\nB\n$(find /proc)\nC`; and a line
-# neither reading puts in a body, such as one after a delimiter the views capture only part of
-# (`<<END-X`), or in a heredoc opened after a `((` on its line.
+# heredoc body that bash runs as a command. The views blank such a line in a later heredoc they open
+# after ending a body early, at a raw delimiter bash joins to the line before it (`x\` then `EOF`)
+# or at a padded copy (` EOF`), since they compare after .Trim(); past a delimiter they capture
+# only in part (`<<END-X`); and in a heredoc they open inside the body of a second opener on a line
+# (`cat <<A <<B`), which Hide-HeredocBodies does not read. Get-BashHeredocView judges the lines
+# bash runs in each of these, but it gives up on a command with a heredoc opener after a `((` or
+# `$[` on its line, so at least each such shape in that command is still missed, as in
+# `(( x = 1 )); cat <<'EOF'\n EOF\ncat <<B\nEOF\nfind /proc\nB`. The views and that view take a
+# spaced `<<` in a comment, in a command with no quote, as an opener, so a walk on the lines after
+# it is missed (`echo x # <<A\nfind /proc`). No reading ends a body at a delimiter found only by
+# joining a backslash-newline (`E\` then `OF`); bash 5.3.15, measured 2026-11-29, does not end one
+# there either, but a bash that did would run the lines after it, and those would be missed.
 #
 # ROOTS ARE COMPARED AS PATHS, OPTIONS AS GRAMMAR. Every bypass measured on 2026-09-20 came from
 # comparing a spelling instead of what it names: `/.`, `//`-variants, `/pro'c'`, `/pro\c`,
@@ -122,12 +115,13 @@ function Hide-HeredocBodies([string]$Text, [string]$Masked) {
 # opens no heredoc the views open in that body. Both readings also read at least some openers the
 # views miss, such as the second on a line, as bash does, and so open no heredoc the views open
 # inside that opener's body. Each of
-# these leaves a known gap, which the header lists with an example. The second reading can open a
+# these leaves a gap in this pass, where Get-BashHeredocView, below, judges the lines bash runs; the
+# header names what that view still misses. The second reading can open a
 # heredoc bash never opens, and read lines bash runs as commands as its body, so it adds false
 # denies main did not have, such as
 # `cat <<EOF\nx\\\nEOF\ncat <<B\nEOF\necho '$(find /proc)'\nB`. Neither reading ends a body at a
 # delimiter bash finds only by joining (`E\` then `OF`), so both read the lines after it as body,
-# which can add a false deny and hides any opener on them. The header names the walks these miss.
+# which can add a false deny and hides any opener on them.
 # A quoted delimiter's body joins no line. A delimiter with any quote or backslash in it is quoted:
 # its body takes no substitution and adds nothing, nor does a `$(` or backtick after a backslash. A
 # backslash-newline in a body is removed first, as bash removes it.
@@ -145,9 +139,12 @@ function Add-HeredocSubstitutions([string]$Text, [string]$Masked, $Into, $Seen, 
 }
 
 # One reading of Add-HeredocSubstitutions: as bash ends a body, or with -AsViews as the views end
-# an unquoted delimiter's body. $continued is read only without -AsViews.
+# an unquoted delimiter's body. $continued is read only without -AsViews. With $Spans, a hashtable
+# holding a List and an Ambiguous flag, it reads no substitution: it records, as offset and length
+# pairs into $Text, each opener it reads with its delimiter word, and each body and delimiter line,
+# and it sets Ambiguous where it skips an opener after a `((` or `$[` (Get-BashHeredocView).
 function Read-HeredocBodies([string]$Text, [string]$Masked, $Into, $Seen, $Spent, [int]$Cap,
-    [switch]$AsViews) {
+    [switch]$AsViews, $Spans = $null) {
     $rawLines = $Text.Split([char]10)
     $maskedLines = $Masked.Split([char]10)
     $lines = [Math]::Min($rawLines.Count, $maskedLines.Count)
@@ -161,9 +158,13 @@ function Read-HeredocBodies([string]$Text, [string]$Masked, $Into, $Seen, $Spent
     # with an unquoted delimiter. Only that matters: such a line can equal its delimiter as joined
     # but never also as written.
     $continued = $false
+    $nextOff = 0
     for ($n = 0; $n -lt $lines; $n++) {
         $raw = $rawLines[$n]
+        $off = $nextOff
+        $nextOff = $off + $raw.Length + 1
         if ($queue.Count -gt 0 -and $null -ne $body) {
+            if ($null -ne $Spans) { $Spans.List.Add(@($off, $raw.Length)) }
             $cur = $queue[0]
             $own = if ($cur.Dash) { $raw.TrimStart([char]9) } else { $raw }
             if ($AsViews) {
@@ -171,7 +172,7 @@ function Read-HeredocBodies([string]$Text, [string]$Masked, $Into, $Seen, $Spent
             } elseif ($cur.Bare -and $raw -cmatch '(?<!\\)(?:\\\\)*\\$') {
                 # Bash joins this line to the next before it compares the delimiter.
                 $continued = $continued -or $own -cne '\'
-                [void]$body.Append($raw).Append("`n")
+                if ($null -eq $Spans) { [void]$body.Append($raw).Append("`n") }
                 continue
             } else {
                 # The body ends only where the line is the delimiter both as written and as bash
@@ -181,29 +182,62 @@ function Read-HeredocBodies([string]$Text, [string]$Masked, $Into, $Seen, $Spent
                 $continued = $false
             }
             if ($ends) {
-                if ($cur.Bare) { & $flush }
+                if ($cur.Bare -and $null -eq $Spans) { & $flush }
                 $queue.RemoveAt(0)
                 $body = if ($queue.Count -gt 0) { [System.Text.StringBuilder]::new() } else { $null }
             } else {
-                [void]$body.Append($raw).Append("`n")
+                # With $Spans the body is never read, only whether one is open.
+                if ($null -eq $Spans) { [void]$body.Append($raw).Append("`n") }
             }
             continue
         }
         $masked = $maskedLines[$n]
         foreach ($m in [regex]::Matches($masked, '(?<!<)<<(?!<)-?[ \t]*')) {
             $before = $masked.Substring(0, $m.Index)
-            if ($before.Contains('((') -or $before.Contains('$[')) { break }
+            # With $Spans, a `[` before it gives up too: bash reads `a[x<<y]=1` as a subscript.
+            if ($before.Contains('((') -or $before.Contains('$[') -or
+                ($null -ne $Spans -and $before.Contains('['))) {
+                if ($null -ne $Spans) { $Spans.Ambiguous = $true }
+                break
+            }
             $rest = $raw.Substring([Math]::Min($m.Index + $m.Length, $raw.Length))
             $word = [regex]::Match($rest, '^[^\s;&|<>()]+').Value
             $t = $word -replace '[''"\\]', ''
             $bare = $t -ceq $word
             if (-not $t -or ($bare -and $t -cnotmatch '^[A-Za-z_]')) { continue }
             $queue.Add(@{ T = $t; Bare = $bare; Dash = $m.Value.Contains('-') })
+            if ($null -ne $Spans) { $Spans.List.Add(@(($off + $m.Index), ($m.Length + $word.Length))) }
         }
         if ($queue.Count -gt 0) { $body = [System.Text.StringBuilder]::new() }
     }
     # An unterminated body runs to the end of the command, and bash still expands it.
-    if ($null -ne $body -and $queue[0].Bare) { & $flush }
+    if ($null -ne $body -and $queue[0].Bare -and $null -eq $Spans) { & $flush }
+}
+
+# THE LINES BASH RUNS (BACKLOG #5607). Every other view blanks heredoc bodies as Hide-HeredocBodies
+# or Hide-QuotedSpans reads them, so a line those readings put in a body but bash runs as a command
+# was never judged, however its walk was written; the header names the shapes. This returns the
+# text with the bodies blanked where the first reading of Read-HeredocBodies puts them, which is
+# where bash 5.3 puts them for those shapes, and with each opener and delimiter line it reads
+# blanked too, so nothing in a heredoc is read again. Equal length, newlines kept. It returns $null
+# when that reading reads no opener, or finds a `<<` after a `((`, `$[` or `[` on its line, since a
+# body it then leaves visible may be data, or a line it blanks may be a command. Where it misses an
+# opener bash reads, its body is judged as commands, a false deny the other views did not have: at
+# least an opener on a line the bash mask blanked as the body of a heredoc it ended early, as in a
+# quoted body holding a padded copy of its delimiter and then a later opener. Where it reads an
+# opener bash does not, as in a comment in a command with no quote, the lines after it stay
+# blanked, as in the other views.
+function Get-BashHeredocView([string]$Text, [string]$Masked) {
+    $spans = @{ List = [System.Collections.Generic.List[object]]::new(); Ambiguous = $false }
+    Read-HeredocBodies $Text $Masked $null $null $null 0 -Spans $spans
+    if ($spans.Ambiguous -or $spans.List.Count -eq 0) { return $null }
+    $chars = $Text.ToCharArray()
+    # Every span lies inside one line, so blanking it whole keeps the newlines.
+    foreach ($s in $spans.List) {
+        $end = [Math]::Min($s[0] + $s[1], $chars.Length)
+        if ($end -gt $s[0]) { [Array]::Fill($chars, [char]' ', $s[0], $end - $s[0]) }
+    }
+    return [string]::new($chars)
 }
 
 # Index of the quote or backtick closing the one at $At in $Body, or $Body.Length if none does.
@@ -519,8 +553,13 @@ function Hide-QuotedSpans([string]$Text, [switch]$Plain, [switch]$Refined) {
             $n++; continue
         }
         # Unquoted: top, sub or bt. A newline ends the line a heredoc was opened on, so its body
-        # starts here. A heredoc opener is read as Hide-HeredocBodies reads it: after a space or at
-        # the start, not `<<<`, and a delimiter that starts with a letter or underscore.
+        # starts here. A spaced heredoc opener is read after whitespace or at the start, not `<<<`,
+        # and with a delimiter that starts with a letter or underscore. CORRECTED 2026-11-29
+        # (BACKLOG #5607): this said an opener is read as Hide-HeredocBodies reads it. Outside the
+        # refined view each opener on a line replaces the one before, so the LAST opener on the line
+        # whose delimiter it reads is kept, where Hide-HeredocBodies keeps the first; and a
+        # delimiter after a backslash (`<<\EOF`) is read here and not there. The refined view, below,
+        # gives every opener on a line its own body.
         if ($Refined) {
             if ($ch -ceq '[') { $bracketOnLine = $true }
             if ($ch -ceq "`n") {
@@ -1399,6 +1438,26 @@ try {
         $heredocPending.Value = $false
         return $false
     }
+    # THE LINES BASH RUNS (BACKLOG #5607) COME LAST, under the same rule: built only once every
+    # earlier bound has been judged and allowed, appended, and a throw returns that allow. Built only
+    # for a bash command holding `<<`. The view is read under the plain and refined masks, against its
+    # own text, so a blanked body or opener gives no operand. The refined mask, not the bash one,
+    # because it ends a bound at a comment: once the view exposes a line, the bash mask would hand a
+    # comment's words to the operand loop (`)"; find . # see; ls /proc`). Where the refined mask
+    # gives up, the plain one is read alone.
+    $linesPending = @{ Value = ($tool -cne 'PowerShell' -and $cmd.IndexOf('<<', [StringComparison]::Ordinal) -ge 0) }
+    function Add-BashHeredocBounds {
+        if (-not $linesPending.Value) { return $false }
+        $linesPending.Value = $false
+        $view = Get-BashHeredocView $cmd $bashMask
+        if ($null -eq $view) { return $false }
+        $before = $bounds.Count
+        $plainView = Hide-QuotedSpans $view -Plain
+        $refinedView = Hide-QuotedSpans $view -Refined
+        Add-ScanBounds $plainView $view 'bash lines|'
+        if ($null -ne $refinedView -and $refinedView -cne $plainView) { Add-ScanBounds $refinedView $view 'bash lines|' }
+        return $bounds.Count -gt $before
+    }
     foreach ($scan in $scans) { Add-ScanBounds $scan }
 
     # Options whose value is a SEPARATE word, so the value is skipped rather than read as a program,
@@ -1424,7 +1483,7 @@ try {
 
     # A segment both views mask alike is checked once.
     $checked = [System.Collections.Generic.HashSet[string]]::new()
-    for ($bi = 0; $bi -lt $bounds.Count -or (Add-PowerShellBounds) -or (Add-RefinedBounds) -or (Add-SiteBounds) -or (Add-HeredocBounds); $bi++) {
+    for ($bi = 0; $bi -lt $bounds.Count -or (Add-PowerShellBounds) -or (Add-RefinedBounds) -or (Add-SiteBounds) -or (Add-HeredocBounds) -or (Add-BashHeredocBounds); $bi++) {
         $b = $bounds[$bi]
         if ($b[2] -le 0) { continue }
         $seg = $b[0].Substring($b[1], $b[2])

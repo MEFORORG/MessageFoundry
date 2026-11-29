@@ -1142,23 +1142,87 @@ def test_the_heredoc_pass_adds_no_deny_for_data(command: str) -> None:
     assert_allowed(run_guard(bash(command)))
 
 
+# BACKLOG #5607: THE LINES BASH RUNS AFTER A HEREDOC THE VIEWS MISREAD. Each walk runs in bash
+# (bash 5.3.15, measured 2026-11-29, with `echo` in place of the walk), and every view on
+# origin/main 2c5ee633840 blanked its line as heredoc body, so each row was allowed there: a padded
+# copy of a quoted delimiter, a second opener on a line, a raw delimiter bash joins to the line
+# before it, and a delimiter the views capture only in part each ended or opened a body where bash
+# does not. The first three rows were this file's known gaps.
+HEREDOC_BASH_LINES_DENY = [
+    pytest.param(
+        "cat <<'EOF'\n EOF\ncat <<B\nEOF\n$(find /proc)\nB",
+        id="padded-copy-of-a-quoted-delimiter-substitution",
+    ),
+    pytest.param(
+        "cat <<A <<B\nA\ncat <<C\nB\n$(find /proc)\nC",
+        id="second-opener-on-a-line-substitution",
+    ),
+    pytest.param("cat <<A <<B\nA\ncat <<C\nB\nfind /proc\nC", id="second-opener-on-a-line-walk"),
+    pytest.param(
+        "cat <<'EOF'\n EOF\ncat <<B\nEOF\nfind /proc\nB",
+        id="padded-copy-of-a-quoted-delimiter-walk",
+    ),
+    pytest.param("cat <<END-X\nx\nEND-X\nfind /proc", id="delimiter-captured-in-part"),
+    pytest.param(
+        "cat <<EOF\nx\\\nEOF\ncat <<B\nEOF\nfind /proc\nB", id="raw-delimiter-bash-joins-walk"
+    ),
+    pytest.param(
+        "cat <<EOF\nx\\\nEOF\ncat <<'B'\nEOF\n$(find /proc)\nB",
+        id="raw-delimiter-bash-joins-then-quoted-heredoc",
+    ),
+    pytest.param(
+        "(( x = 1 ))\ncat <<'EOF'\n EOF\ncat <<B\nEOF\nfind /proc\nB",
+        id="arithmetic-on-an-earlier-line",
+    ),
+    pytest.param("cat <<A <<B\nA\ncat <<C\nB\ngrep -r x /\nC", id="second-opener-grep"),
+    pytest.param(
+        "cat <<-A <<-B\n\tA\ncat <<C\n\tB\nfind /proc\nC", id="second-dash-opener-on-a-line"
+    ),
+]
+
+
+@pytest.mark.parametrize("command", HEREDOC_BASH_LINES_DENY)
+def test_a_walk_bash_runs_after_a_misread_heredoc_is_denied(command: str) -> None:
+    assert_denied(run_guard(bash(command)))
+
+
+# THE CONTROLS: a body is data where bash ends it, including a body the views never end, a body in
+# a commit message, a body after `((` on its line, and a quoted body that quotes a shape above.
+HEREDOC_BASH_LINES_ALLOW = [
+    pytest.param("cat <<END-X\nfind /proc\nEND-X", id="body-of-a-delimiter-captured-in-part"),
+    pytest.param(
+        "git commit -F - <<'EOF'\nIt's about find /proc and grep -r x /\nEOF",
+        id="commit-message-body",
+    ),
+    pytest.param("echo \"$(cat <<'EOF'\ndon't run find /proc\nEOF\n)\"", id="body-in-a-quoted-sub"),
+    pytest.param(
+        "(( n = 1 )); cat <<EOF\nfind /proc is data\nEOF", id="body-after-arithmetic-on-its-line"
+    ),
+    pytest.param("cat <<-EOF\n\tfind /proc\n\tEOF", id="dash-body"),
+    pytest.param(
+        "git commit -F - <<'EOF'\nExample: cat <<A <<B\nA\ncat <<C\nB\nfind /proc\nC\nEOF",
+        id="quoted-body-quoting-a-second-opener",
+    ),
+]
+
+
+@pytest.mark.parametrize("command", HEREDOC_BASH_LINES_ALLOW)
+def test_the_lines_bash_runs_view_adds_no_deny_for_data(command: str) -> None:
+    assert_allowed(run_guard(bash(command)))
+
+
 # KNOWN GAPS, PINNED AS THEY ARE: bash runs the walk in each of these, and the guard allows it. The
 # guard's header names each shape. A fix that starts denying one fails this test on purpose: move
 # the row to a deny corpus then, move both counts in EXPECTED_ROW_COUNTS, and drop the shape from
 # the header.
 HEREDOC_KNOWN_GAP_ALLOW = [
+    # Get-BashHeredocView gives up on a command with an opener after `((` on its line.
     pytest.param(
-        "cat <<'EOF'\n EOF\ncat <<B\nEOF\n$(find /proc)\nB",
-        id="known-gap-padded-copy-of-a-quoted-delimiter",
+        "(( x = 1 )); cat <<'EOF'\n EOF\ncat <<B\nEOF\nfind /proc\nB",
+        id="known-gap-arithmetic-on-the-opener-line",
     ),
-    # The substitution form reaches the heredoc pass; the bare walk is the views' half alone.
-    pytest.param(
-        "cat <<A <<B\nA\ncat <<C\nB\n$(find /proc)\nC",
-        id="known-gap-second-opener-on-a-line-substitution",
-    ),
-    pytest.param(
-        "cat <<A <<B\nA\ncat <<C\nB\nfind /proc\nC", id="known-gap-second-opener-on-a-line-walk"
-    ),
+    # A spaced `<<` in a comment, in a command with no quote, is read as an opener.
+    pytest.param("echo x # <<A\nfind /proc", id="known-gap-opener-in-a-comment"),
 ]
 
 
@@ -1954,7 +2018,9 @@ EXPECTED_ROW_COUNTS = {
     "SITE_TEXT_ALLOW": 21,
     "HEREDOC_SUBSTITUTION_DENY": 33,
     "HEREDOC_SUBSTITUTION_ALLOW": 15,
-    "HEREDOC_KNOWN_GAP_ALLOW": 3,
+    "HEREDOC_BASH_LINES_DENY": 10,
+    "HEREDOC_BASH_LINES_ALLOW": 6,
+    "HEREDOC_KNOWN_GAP_ALLOW": 2,
 }
 
 
