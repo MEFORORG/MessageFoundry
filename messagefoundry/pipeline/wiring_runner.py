@@ -15888,8 +15888,9 @@ async def _build_off_loop[T](
     3). ``run()`` never began in those cases, and each build has one claim, so of the executor,
     the fallback thread and the loop at most one builds it, even when a thread start raised
     after its thread began, at least a ``MemoryError``, and the loop runs it too (BACKLOG
-    #5747); the caller then awaits what the thread builds, and the WARNING, given once the loop's
-    run is over, names the thread. A caller cancelled while the fallback
+    #5747); the caller then awaits what the thread builds, and the WARNING, given once the build
+    is claimed and before any on-loop build runs, names the thread. A caller cancelled while the
+    fallback
     thread builds is treated as one cancelled while a worker builds: the build finishes and
     what it built is closed. The fallback thread is a daemon that the loop's shutdown does not
     join, unlike the default executor's threads, so a fallback build whose caller the shutdown
@@ -15919,47 +15920,91 @@ async def _build_off_loop[T](
     # fallback thread that finishes with its loop not running does not log it a second time.
     abandoned = False
 
-    def runner(into: concurrent.futures.Future[T]) -> Callable[[], bool]:
+    def runner(
+        into: concurrent.futures.Future[T],
+    ) -> tuple[Callable[[], bool], Callable[[], None]]:
         # One claim per build. Of the runs that can race for it, at least the fallback thread and
-        # the loop when a thread start raised after its thread began, at most one builds, in the
-        # caller's context; the others return False and the caller awaits the one that builds.
-        claim = threading.Lock()
+        # the loop when a thread start raised after its thread began, at most one takes it and
+        # builds, in the caller's context; the caller awaits the one that builds. claim() is
+        # False for a run that lost the build, or found it cancelled while queued.
+        lock = threading.Lock()
 
-        def run() -> bool:
-            if not claim.acquire(blocking=False):
-                return False  # another run of this build took it
-            if not into.set_running_or_notify_cancel():
-                return False  # cancelled while queued: nothing is built
+        def claim() -> bool:
+            return lock.acquire(blocking=False) and into.set_running_or_notify_cancel()
+
+        def build_claimed() -> None:
             try:
                 result = context.run(stamped)
             except BaseException as exc:  # noqa: BLE001 - handed to the awaiting caller
                 into.set_exception(exc)
             else:
                 into.set_result(result)
-            return True
 
-        return run
+        return claim, build_claimed
 
     def on_own_thread(
-        run: Callable[[], bool], into: concurrent.futures.Future[T]
+        claim: Callable[[], bool],
+        build_claimed: Callable[[], None],
+        into: concurrent.futures.Future[T],
     ) -> Callable[[], None]:
         # The fallback thread is a daemon the loop's shutdown does not join, so its build can
         # finish with the loop no longer running, where its caller may never resume to take what
         # it built. That is logged, as an abandoned build is when its loop is not running.
         def target() -> None:
-            if run() and not abandoned and not loop.is_running():
+            if not claim():
+                return  # the loop took the build
+            build_claimed()
+            if not abandoned and not loop.is_running():
                 _warn_undelivered_build(into)
 
         return target
 
-    built: concurrent.futures.Future[T] = concurrent.futures.Future()
-    run = runner(built)
+    def fall_back(
+        claim: Callable[[], bool],
+        build_claimed: Callable[[], None],
+        into: concurrent.futures.Future[T],
+        fault: BaseException | None,
+    ) -> None:
+        # Build what the executor never began on a thread of its own, or on the loop when no
+        # thread can start. Neither the thread start (_start_build_thread) nor the WARNING
+        # (_warn_build_fault) raises an Exception, and the on-loop build is in a finally, so even
+        # a BaseException from either still builds it, rather than leaving ``into`` pending with
+        # its caller waiting forever while it holds the reload lock (Lander hold 6733221092, item
+        # 1). The claim is taken before the WARNING, so the WARNING names where the build runs,
+        # the thread when a start that raised began anyway, and comes before any on-loop build.
+        started = False
+        no_thread: BaseException | None = None
+        try:
+            no_thread = _start_build_thread(on_own_thread(claim, build_claimed, into))
+            started = no_thread is None
+        except BaseException as start_fault:
+            no_thread = start_fault
+            raise
+        finally:
+            took = not started and claim()
+            try:
+                _warn_build_fault(
+                    loop,
+                    what,
+                    fault,
+                    no_thread=no_thread,
+                    began_anyway=not started and not took,
+                )
+            finally:
+                if took:
+                    build_claimed()
 
-    def settle(queued: asyncio.Future[bool]) -> None:
+    built: concurrent.futures.Future[T] = concurrent.futures.Future()
+    claim, build_claimed = runner(built)
+
+    def run() -> None:
+        if claim():
+            build_claimed()
+
+    def settle(queued: asyncio.Future[None]) -> None:
         # A work item the executor cancelled or failed before run() began leaves ``built`` pending;
-        # build it now, on a thread of its own, or on the loop when no thread can start, so the
-        # caller is not left waiting. The fault is read even when ``built`` is already done, so
-        # asyncio never logs it as an exception that was never retrieved.
+        # build it now, so the caller is not left waiting. The fault is read even when ``built`` is
+        # already done, so asyncio never logs it as an exception that was never retrieved.
         exc = None if queued.cancelled() else queued.exception()
         if built.done():
             return
@@ -15967,27 +16012,12 @@ async def _build_off_loop[T](
             built.set_exception(exc)  # a BaseException that is not an Exception passes through
             return
         # Only the executor cancels or fails ``queued`` with run() not begun, so this is never the
-        # build's own failure. Neither the thread start (_start_build_thread) nor the WARNING
-        # (_warn_build_fault) raises an Exception, so neither a failed thread nor a raising log
-        # filter leaves ``built`` pending, with its caller waiting forever while it holds the
-        # reload lock, nor becomes the context of a refusal the build raises. The on-loop run()
-        # is in a finally, so even a BaseException from the thread start builds it, and the
-        # WARNING follows it, so it can name where the build ran (Lander hold 6733221092, item 1).
-        started = False
-        try:
-            no_thread = _start_build_thread(on_own_thread(run, built))
-            started = no_thread is None
-        finally:
-            # Builds nothing if a thread that began anyway took the build first.
-            built_here = not started and run()
-        _warn_build_fault(
-            loop, what, exc, no_thread=no_thread, began_anyway=not started and not built_here
-        )
+        # build's own failure, nor the context of a refusal the build raises.
+        fall_back(claim, build_claimed, built, exc)
 
-    # What the caller awaits, and for a refused submit, the fallback's run, the executor's fault
-    # and why no thread could start, for the WARNING given below.
+    # What the caller awaits, and for a refused submit, the executor's fault.
     awaited = built
-    refused: tuple[Callable[[], bool], RuntimeError, Exception | None] | None = None
+    refusal: RuntimeError | None = None
     try:
         queued = loop.run_in_executor(None, run)
     except RuntimeError as exc:  # the executor was shut down, or its pool is broken
@@ -15995,28 +16025,23 @@ async def _build_off_loop[T](
         # dequeue must find the build cancelled and build nothing, since it is built below.
         if built.cancel():
             awaited = concurrent.futures.Future()
-            fallback = runner(awaited)
-            refused = (fallback, exc, _start_build_thread(on_own_thread(fallback, awaited)))
+            refusal = exc
         else:
             # A worker already took it, so the build's own outcome is the answer, awaited below
             # (Lander hold 6704342060, item 2). The fault is logged, since nothing else reports it.
             _warn_build_fault(loop, what, exc, no_thread=None, taken=True)
     else:
         queued.add_done_callback(settle)
-    if refused is not None:
-        fallback, fault, no_thread = refused
+    if refusal is not None:
         # Outside the handler, so a refusal the build raises does not carry the executor's fault
-        # as its context into the tracebacks that log it. Through the build's one claim, since a
-        # thread whose start raised may have begun and taken the build; either way the outcome
-        # is awaited below, so what the thread built is answered, or closed if abandoned.
-        built_here = no_thread is not None and fallback()
-        _warn_build_fault(
-            loop,
-            what,
-            fault,
-            no_thread=no_thread,
-            began_anyway=no_thread is not None and not built_here,
-        )
+        # as its context into the tracebacks that log it. A BaseException out of the fallback
+        # leaves this caller, so what the fallback built is closed rather than dropped.
+        try:
+            fall_back(*runner(awaited), awaited, refusal)
+        except BaseException:
+            abandoned = True
+            awaited.add_done_callback(functools.partial(_close_abandoned_build, loop))
+            raise
     try:
         # Not shielded: a cancelled caller cancels this wrapper, which cancels a build still queued.
         return await asyncio.wrap_future(awaited, loop=loop)
@@ -16050,7 +16075,7 @@ def _warn_build_fault(
     what: str,
     fault: BaseException | None,
     *,
-    no_thread: Exception | None,
+    no_thread: BaseException | None,
     began_anyway: bool = False,
     taken: bool = False,
 ) -> None:
