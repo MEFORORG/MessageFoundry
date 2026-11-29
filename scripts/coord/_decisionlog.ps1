@@ -1061,7 +1061,7 @@ function Get-DecisionCostRung {
     $weekState = [string](Get-DecisionJsonValue $week 'state')
     $toReset = Get-DecisionJsonValue $week 'minutes_to_reset'
     # BEFORE THE FLOOR, so a gone window cannot HIT by any route.
-    # -lt, not -le: usage.ps1 rounds to whole minutes, so 0 can be a live window's last 30 seconds.
+    # -lt, not -le: usage.ps1 truncates to whole minutes, so 0 is a live window's last minute.
     if ($null -ne $toReset -and [double]$toReset -lt 0) {
         return (New-DecisionRung 'UNKNOWN' "the weekly window's reset has passed, so this reading describes a window that is gone")
     }

@@ -853,7 +853,14 @@ function Get-WindowReport($w, [string]$ReadRoot) {
     $resetEpoch = $w.resets_at_epoch
     $minsToReset = $null
     if ($resetEpoch) {
-        try { $minsToReset = [math]::Round(([System.DateTimeOffset]::FromUnixTimeSeconds([long]$resetEpoch) - [System.DateTimeOffset]::UtcNow).TotalMinutes, 0) } catch { }
+        # TRUNCATED, as the status line's countdown is: 59m50s left is 59, not the 60 that Round gave and
+        # every printer then showed as 1h00m (BACKLOG #5877).
+        try { $minsToReset = [math]::Floor(([System.DateTimeOffset]::FromUnixTimeSeconds([long]$resetEpoch) - [System.DateTimeOffset]::UtcNow).TotalMinutes) } catch { }
+    }
+    # The reset can pass between Test-WindowResetPassed above and the subtraction here, so a negative
+    # count is the same gone window, never a negative countdown.
+    if ($null -ne $minsToReset -and $minsToReset -lt 0) {
+        return [ordered]@{ label = $Label; state = "UNKNOWN"; reason = "no current reading: this window's reset has passed"; used_percentage = $null }
     }
 
     $o = [ordered]@{

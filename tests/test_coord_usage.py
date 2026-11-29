@@ -2032,6 +2032,17 @@ def test_a_reading_whose_reset_has_passed_is_no_current_reading(tmp_path: Path) 
     assert "95.0%" not in human and "resets in" not in human, human
 
 
+def test_the_reader_truncates_minutes_to_reset_rather_than_rounding_them(tmp_path: Path) -> None:
+    """Under an hour left is 0h, as the status line prints it. Round turned 59m50s into 60 minutes, so
+    the reader printed 1h00m beside a status line showing 0h59m (BACKLOG #5877)."""
+    publish(tmp_path, seven=40.0, seven_epoch=int(time.time()) + 3599)
+    _, d = read(tmp_path)
+    left = d["seven_day"]["minutes_to_reset"]
+    assert left is not None and 0 <= left <= 59, d
+    _, _, human = reader("-StateDir", str(tmp_path), pin=None)
+    assert "resets in 0h" in human and "resets in 1h00m" not in human, human
+
+
 def test_a_wired_root_with_a_gone_window_gets_no_never_ran_diagnosis(fake_home: Path) -> None:
     """The reading is seconds old, so "no session has started" and "the statusLine never runs" are
     both false. The control is the same root with a stale reading, which does get them."""
