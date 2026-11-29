@@ -170,12 +170,15 @@ from messagefoundry.store.document_strip import (
     run_strip_pass,
 )
 from messagefoundry.store.gcm_bound import (
+    OffLoopBurst,
+    await_off_loop_bursts,
     bind_store_salt,
     bounded_cipher,
     checkpoint_invocations,
     counts_under_dek,
     idle_checkpoint_total,
     reserve_invocations_ahead,
+    reserve_off_loop_burst,
 )
 from messagefoundry.store.keyprovider import KeyProviderError
 from messagefoundry.store.metadata import (
@@ -15008,11 +15011,11 @@ class MessageStore:
         # _reserve_burst_ahead, in the store's lock order: handing reserve_invocations_ahead
         # add_cipher_invocations took the pass lock first and the writer lock second, which could
         # deadlock against a checkpoint (BACKLOG #5688).
-        await self._reserve_burst_ahead(len(plaintext_chunks))
-        # Tracked, so the bound's settlement at close waits for the seal's worker (BACKLOG #5688).
-        sealed = await cipher_bulk_off_loop(
-            self._cipher, functools.partial(_seal, ref, plaintext_chunks)
+        burst = await self._reserve_burst_ahead(
+            len(plaintext_chunks), functools.partial(_seal, ref, plaintext_chunks)
         )
+        # A worker thread, never the Transit bulk pool: this runs before the inbound's ACK.
+        sealed = await cipher_bulk_off_loop(self._cipher, burst, bulk_pool=False)
         del plaintext_chunks
         now = time.time()
         async with _writer_guard(self._db, self._lock):
@@ -15684,7 +15687,6 @@ class MessageStore:
         the writer lock: on the Transit bulk pool under a cipher that blocks on I/O, else in a worker
         thread. The bound's settlement at close waits for that burst."""
         items = list(rows.items())  # read on the loop, so the worker never iterates a live mapping
-        await self._reserve_burst_ahead(len(items))
         cipher = self._cipher
 
         def build() -> tuple[SealedDict[str], list[tuple[str, str, str, str]]]:
@@ -15696,7 +15698,8 @@ class MessageStore:
             encrypted = [(name, version, k, v) for (k, _), v in zip(encoded, sealed, strict=True)]
             return sealed_reference_set(name, encoded), encrypted
 
-        cache, encrypted = await cipher_bulk_off_loop(cipher, build)
+        burst = await self._reserve_burst_ahead(len(items), build)
+        cache, encrypted = await cipher_bulk_off_loop(cipher, burst)
         async with _writer_txn(self._db, self._lock):
             # Drop the set's prior version(s) — we keep only the active snapshot per name.
             await self._db.execute("DELETE FROM reference WHERE name=?", (name,))
@@ -21005,6 +21008,10 @@ class MessageStore:
         if bounded_cipher(self._cipher) is None:
             return None
 
+        if settle:
+            # Wait out the off-loop bursts before the writer lock, so no writer queues through the
+            # wait; the settlement looks again under the pass lock (BACKLOG #5688).
+            await await_off_loop_bursts(self._cipher)
         async with _writer_guard(self._db, self._lock):
             return await checkpoint_invocations(
                 self._cipher, self._add_cipher_invocations_unwinding, settle=settle, strict=strict
@@ -21019,22 +21026,27 @@ class MessageStore:
         except BaseException as exc:
             await _unwind_and_raise(self._db, exc, role="writer")
 
-    async def _reserve_burst_ahead(self, count: int) -> None:
-        """Reserve ``count`` encrypts ahead in the persisted bound before a burst spends them (ASVS
-        11.3.4), in the store's lock order: the writer lock, then the pass lock (the LOCK ORDER
-        comment above :meth:`add_cipher_invocations`). A reservation on SQLite commits the one
-        writer connection, so it runs in a writer transaction of its own, before the burst's own
-        write. Skips both locks when the reserve already covers the burst. The reserve is shared,
-        not earmarked, so a burst that overlaps this one can still spend past it."""
+    async def _reserve_burst_ahead[T](self, count: int, call: Callable[[], T]) -> OffLoopBurst[T]:
+        """Reserve ``count`` encrypts ahead in the persisted bound (ASVS 11.3.4) and register
+        ``call``, the burst that spends them, for the bound's settlement
+        (:func:`~messagefoundry.store.gcm_bound.reserve_off_loop_burst`), in the store's lock
+        order: the writer lock, then the pass lock (the LOCK ORDER comment above
+        :meth:`add_cipher_invocations`). A reservation on SQLite commits the one writer connection,
+        so it runs in a writer transaction of its own, before the burst's own write. When the
+        reserve already covers the burst it takes the pass lock alone and registers without
+        charging, so the burst still never starts inside a settlement. The reserve is shared, not
+        earmarked, so a burst that overlaps this one can still spend past it."""
         bound = bounded_cipher(self._cipher)
-        if bound is None or count <= 0:
-            return
-        if bound.invocation_bound_enabled and not bound.invocation_reserve_shortfall(count):
-            return
-        async with _writer_guard(self._db, self._lock):
-            await reserve_invocations_ahead(
-                self._cipher, self._add_cipher_invocations_unwinding, count
-            )
+        if (
+            bound is not None
+            and count > 0
+            and (not bound.invocation_bound_enabled or bound.invocation_reserve_shortfall(count))
+        ):
+            async with _writer_guard(self._db, self._lock):
+                return await reserve_off_loop_burst(
+                    self._cipher, self._add_cipher_invocations_unwinding, count, call
+                )
+        return await reserve_off_loop_burst(self._cipher, None, count, call)
 
     async def reserve_upload_quota(
         self,

@@ -80,7 +80,7 @@ from messagefoundry.store.crypto import (
 from messagefoundry.store.crypto import (
     TransitSealRefused as TransitSealRefused,
 )
-from messagefoundry.store.gcm_bound import track_off_loop_burst
+from messagefoundry.store.gcm_bound import OffLoopBurst, log_by_class
 from messagefoundry.subject_checksum import shorten_with_checksum
 
 log = logging.getLogger(__name__)
@@ -843,20 +843,24 @@ async def cipher_bulk_call[**P, T](
     return call(*args, **kwargs)
 
 
-async def cipher_bulk_off_loop[T](cipher: object, call: Callable[[], T]) -> T:
-    """``call()`` never on the loop: on the Transit bulk pool when ``cipher`` blocks on I/O, as
-    :func:`cipher_bulk_call` runs it, else in a worker thread (BACKLOG #5688).
+async def cipher_bulk_off_loop[T](
+    cipher: object, burst: OffLoopBurst[T], *, bulk_pool: bool = True
+) -> T:
+    """Run ``burst`` never on the loop: on the Transit bulk pool when ``cipher`` blocks on I/O and
+    ``bulk_pool`` is set, as :func:`cipher_bulk_call` runs a call, else in a worker thread (BACKLOG
+    #5688). ``bulk_pool=False`` is for a caller on the ingest path, which must not queue behind
+    the pool's long walks.
 
-    For a bulk encrypt the caller reserved in the persisted invocation bound first. The burst is
-    tracked for the bound's settlement, which waits for the worker to end whatever happens to this
-    caller (:func:`~messagefoundry.store.gcm_bound.track_off_loop_burst`), so a cancelled caller
-    returns at once: the worker keeps running, and a store close still does not settle before it
-    ends. A failure the worker raises after the cancellation is logged by class, never dropped."""
-    run, on_done = track_off_loop_burst(cipher, call)
+    ``burst`` comes from :func:`~messagefoundry.store.gcm_bound.reserve_off_loop_burst`, so the
+    bound's settlement waits for its worker to end whatever happens to this caller. A cancelled
+    caller therefore returns at once; the worker keeps running. A failure the worker raises after
+    the cancellation is logged by class, never dropped."""
     work = asyncio.ensure_future(
-        _in_transit_bulk_pool(run) if cipher_blocks_on_io(cipher) else asyncio.to_thread(run)
+        _in_transit_bulk_pool(burst.run)
+        if bulk_pool and cipher_blocks_on_io(cipher)
+        else asyncio.to_thread(burst.run)
     )
-    work.add_done_callback(on_done)
+    work.add_done_callback(burst.on_done)
     try:
         # Shielded, so a cancelled caller leaves the worker's future to finish and be logged.
         return await asyncio.shield(work)
@@ -871,10 +875,7 @@ def _log_abandoned_failure(work: asyncio.Future[Any]) -> None:
         return
     exc = work.exception()
     if exc is not None:
-        log.warning(
-            "an off-loop cipher burst failed after its caller was cancelled: %s",
-            type(exc).__name__,
-        )
+        log_by_class(exc, "an off-loop cipher burst failed after its caller was cancelled (%s)")
 
 
 def _batch_cost(plaintext: str, aad: bytes | None) -> int:

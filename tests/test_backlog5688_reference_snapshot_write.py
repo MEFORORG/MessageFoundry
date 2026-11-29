@@ -140,27 +140,32 @@ async def test_sqlite_snapshot_reservation_keeps_the_checkpoint_lock_order(
         await store.close()
 
 
-async def test_a_settlement_waits_for_a_cancelled_burst_s_worker() -> None:
-    """A cancelled caller returns at once, but its worker keeps encrypting, so a settlement must
-    still wait for the worker rather than square the bound under it. The asyncio future is
-    cancelled too, as a shutdown that cancels every task does, which does not stop the thread."""
+async def _hydrated(adds: list[int]) -> tuple[AesGcmCipher, gcm_bound.AddInvocations]:
     cipher = _aes()
-    started = threading.Event()
-    release = threading.Event()
-    finished: list[bool] = []
-    adds: list[int] = []
 
     async def add(key_id: str, count: int) -> int:
         adds.append(count)
         return 1_000_000 + count
 
-    await gcm_bound.checkpoint_invocations(cipher, add)  # hydrate, so the settle has work
+    await gcm_bound.checkpoint_invocations(cipher, add)  # hydrate, so a settle has work
+    return cipher, add
 
-    def burst() -> None:
+
+async def test_a_settlement_waits_for_a_cancelled_burst_s_worker() -> None:
+    """A cancelled caller returns at once, but its worker keeps encrypting, so a settlement must
+    still wait for the worker rather than square the bound under it."""
+    adds: list[int] = []
+    cipher, add = await _hydrated(adds)
+    started = threading.Event()
+    release = threading.Event()
+    finished: list[bool] = []
+
+    def work() -> None:
         started.set()
         release.wait(5)
         finished.append(True)
 
+    burst = await gcm_bound.reserve_off_loop_burst(cipher, add, 1, work)
     task = asyncio.create_task(row_seal.cipher_bulk_off_loop(cipher, burst))
     while not started.is_set():
         await asyncio.sleep(0.01)
@@ -174,6 +179,71 @@ async def test_a_settlement_waits_for_a_cancelled_burst_s_worker() -> None:
     await asyncio.wait_for(settle, timeout=5)
     assert finished == [True]
     assert adds[-1] < 0, "the settlement did not refund the unspent reserve"
+
+
+async def test_a_started_burst_holds_the_settlement_when_its_future_ends_first() -> None:
+    """A shutdown that cancels every task cancels the future awaiting a worker too, and that does
+    not stop the thread: the settlement must still wait for the worker."""
+    adds: list[int] = []
+    cipher, add = await _hydrated(adds)
+    release = threading.Event()
+    burst = await gcm_bound.reserve_off_loop_burst(cipher, add, 1, lambda: release.wait(5))
+    worker = asyncio.ensure_future(asyncio.to_thread(burst.run))
+    await asyncio.sleep(0.05)  # the worker has started run()
+    ended: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    ended.cancel()
+    burst.on_done(ended)
+    settle = asyncio.create_task(gcm_bound.checkpoint_invocations(cipher, add, settle=True))
+    await asyncio.sleep(0.1)
+    assert not settle.done(), "the settlement ran while a started worker still ran"
+    release.set()
+    await asyncio.wait_for(settle, timeout=5)
+    await worker
+
+
+async def test_an_abandoned_burst_releases_the_settlement_and_never_encrypts() -> None:
+    """A call cancelled before any worker started it releases the settlement, and refuses to run
+    if a worker reaches it after all, so no encrypt happens behind a settled bound."""
+    adds: list[int] = []
+    cipher, add = await _hydrated(adds)
+    ran: list[bool] = []
+    burst = await gcm_bound.reserve_off_loop_burst(cipher, add, 1, lambda: ran.append(True))
+    ended: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    ended.cancel()
+    burst.on_done(ended)
+    await asyncio.wait_for(gcm_bound.checkpoint_invocations(cipher, add, settle=True), timeout=5)
+    with pytest.raises(RuntimeError, match="abandoned"):
+        burst.run()
+    assert ran == []
+
+
+async def test_a_covered_burst_does_not_start_inside_a_settlement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A snapshot whose reserve already covers it takes no writer lock, but it still registers
+    under the pass lock, so it waits for a settlement holding that lock rather than spend the
+    reserve the settlement is refunding."""
+    cipher = _aes()
+    store = await MessageStore.open(
+        tmp_path / "ref.db", cipher=cipher, audit_mac_key=cipher.audit_mac_key()
+    )
+    try:
+        assert not cipher.invocation_reserve_shortfall(len(_ROWS)), "the reserve must cover it"
+        threads = _record_encrypt_threads(monkeypatch)
+        lock = gcm_bound._pass_lock(cipher)
+        await lock.acquire()  # stands in for a settlement mid-add
+        try:
+            write = asyncio.create_task(
+                store.write_reference_snapshot(name="codes", version="v1", rows=_ROWS)
+            )
+            await asyncio.sleep(0.2)
+            assert threads == [], "the burst encrypted while a settlement held the pass lock"
+        finally:
+            lock.release()
+        await asyncio.wait_for(write, timeout=10)
+        assert len(threads) == len(_ROWS)
+    finally:
+        await store.close()
 
 
 # --- Postgres (offline) ----------------------------------------------------------------------------

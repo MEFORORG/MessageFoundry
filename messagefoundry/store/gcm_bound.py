@@ -70,7 +70,6 @@ amendment traces the path by symbol (BACKLOG #2187; a seat decision under owner 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import threading
 import weakref
@@ -93,8 +92,11 @@ __all__ = [
     "checkpoint_invocations",
     "counts_under_dek",
     "idle_checkpoint_total",
+    "log_by_class",
     "reserve_invocations_ahead",
-    "track_off_loop_burst",
+    "OffLoopBurst",
+    "await_off_loop_bursts",
+    "reserve_off_loop_burst",
 ]
 
 log = logging.getLogger(__name__)
@@ -166,93 +168,131 @@ def _pass_lock(bound: AesGcmCipher) -> asyncio.Lock:
 
 
 #: Off-loop encrypt bursts still running, per bounded cipher (BACKLOG #5688). A burst spends a
-#: reservation made before it started, outside every lock, so nothing else orders it against a
+#: reservation made before it started, outside the writer lock, so nothing else orders it against a
 #: settlement. A settlement squares the persisted total with what was spent so far and refunds the
 #: rest of the reserve; one that ran mid-burst would refund invocations the burst then spends, and
-#: the persisted total would trail them: an under-count. So a settlement waits for every burst
-#: tracked here on its own loop first. Each entry is a future the burst's WORKER resolves as it
-#: ends, never the asyncio future that awaits it: cancelling that one does not stop a running
-#: thread. A burst on another loop is not waited for, the same residual the pass locks carry. Weak
-#: on the cipher, as the pass locks are; each future leaves its set when it resolves.
+#: the persisted total would trail them: an under-count. So a burst registers here under the
+#: cipher's pass lock, in the same hold as its reservation, and a settlement waits for every burst
+#: registered on its own loop and looks again holding that lock. Each entry is a future the burst's
+#: WORKER resolves as it ends, never the asyncio future that awaits it: cancelling that one does not
+#: stop a running thread. A burst on another loop is not waited for, the same residual the pass
+#: locks carry. Weak on the cipher, as the pass locks are; each future leaves its set when it
+#: resolves, or when its loop closed before the worker could resolve it.
 _BURSTS: weakref.WeakKeyDictionary[AesGcmCipher, set[asyncio.Future[None]]] = (
     weakref.WeakKeyDictionary()
 )
 _BURSTS_GUARD = threading.Lock()
 
 
-def _ignore(_: asyncio.Future[Any]) -> None:
-    return None
+class OffLoopBurst[T]:
+    """An encrypt burst to run in a worker, registered for the bound's settlement (BACKLOG #5688).
 
+    Made by :func:`reserve_off_loop_burst`. Hand :meth:`run` to the worker and add :meth:`on_done`
+    as a done callback of the asyncio future awaiting it. A worker that starts :meth:`run` releases
+    the settlement as it ends, however that future ended. :meth:`on_done` releases it when that
+    future ends before any worker started :meth:`run`, as cancelling a queued call does; :meth:`run`
+    then raises instead of encrypting, if a worker reaches it after all."""
 
-def track_off_loop_burst[T](
-    cipher: object, call: Callable[[], T]
-) -> tuple[Callable[[], T], Callable[[asyncio.Future[Any]], None]]:
-    """Track ``call``, an encrypt burst about to run in a worker, so a settlement on ``cipher``
-    waits until the worker ends (BACKLOG #5688). Call it on the loop.
-
-    Returns ``(run, on_done)``. Hand ``run`` to the worker in place of ``call``, and add ``on_done``
-    as a done callback of the asyncio future awaiting it. A worker that runs ``run`` releases the
-    settlement as it ends, however that future ended. ``on_done`` releases it when that future ends
-    before any worker started ``run``, as a cancellation of a queued call does; ``run`` then raises
-    instead of encrypting, if a worker reaches it after all. For a cipher this store does not bound
-    it returns ``call`` unchanged and a no-op."""
-    bound = bounded_cipher(cipher)
-    if bound is None:
-        return call, _ignore
-    loop = asyncio.get_running_loop()
-    finished: asyncio.Future[None] = loop.create_future()
-    with _BURSTS_GUARD:
-        running = _BURSTS.get(bound)
-        if running is None:
-            running = _BURSTS[bound] = set()
-        running.add(finished)
-
-    def forget(done: asyncio.Future[None]) -> None:
+    def __init__(self, call: Callable[[], T], bound: AesGcmCipher | None = None) -> None:
+        self._call = call
+        self._bound = bound
+        self._state = threading.Lock()
+        self._started = False
+        self._abandoned = False
+        self._finished: asyncio.Future[None] | None = None
+        if bound is None:
+            return
+        loop = asyncio.get_running_loop()
+        self._loop = loop
+        finished: asyncio.Future[None] = loop.create_future()
+        self._finished = finished
         with _BURSTS_GUARD:
-            left = _BURSTS.get(bound)
+            running = _BURSTS.get(bound)
+            if running is None:
+                running = _BURSTS[bound] = set()
+            running.add(finished)
+        finished.add_done_callback(self._forget)
+
+    def _forget(self, done: asyncio.Future[None]) -> None:
+        if self._bound is None:
+            return
+        with _BURSTS_GUARD:
+            left = _BURSTS.get(self._bound)
             if left is not None:
                 left.discard(done)
 
-    finished.add_done_callback(forget)
-    state = threading.Lock()
-    started = abandoned = False
+    def _finish(self) -> None:
+        if self._finished is not None and not self._finished.done():
+            self._finished.set_result(None)
 
-    def finish() -> None:
-        if not finished.done():
-            finished.set_result(None)
-
-    def run() -> T:
-        nonlocal started
-        with state:
-            if abandoned:
+    def run(self) -> T:
+        with self._state:
+            if self._abandoned:
                 raise RuntimeError("an off-loop encrypt burst ran after its caller abandoned it")
-            started = True
+            self._started = True
         try:
-            return call()
+            return self._call()
         finally:
-            # A closed loop raises RuntimeError: no settlement on it is left to wait.
-            with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(finish)
+            if self._finished is not None:
+                try:
+                    self._loop.call_soon_threadsafe(self._finish)
+                except RuntimeError:
+                    # The loop closed first: no settlement on it is left to wait, so only the
+                    # entry goes, or it would keep the cipher alive.
+                    log.warning("an off-loop encrypt burst ended after its event loop closed")
+                    self._forget(self._finished)
 
-    def on_done(_: asyncio.Future[Any]) -> None:
-        nonlocal abandoned
-        with state:
-            if started:
+    def on_done(self, _: asyncio.Future[Any]) -> None:
+        with self._state:
+            if self._started:
                 return  # the worker's own finally releases it
-            abandoned = True
-        finish()
+            self._abandoned = True
+        self._finish()
 
-    return run, on_done
+
+async def reserve_off_loop_burst[T](
+    cipher: Cipher | None, add: AddInvocations | None, count: int, call: Callable[[], T]
+) -> OffLoopBurst[T]:
+    """Reserve ``count`` encrypts ahead, as :func:`reserve_invocations_ahead` does, and register
+    ``call`` as an off-loop burst, in ONE hold of the cipher's pass lock (BACKLOG #5688).
+
+    One hold, so no settlement can run between the reservation and the registration and refund
+    what the burst is about to spend: a settlement holding the lock finishes first, and one waiting
+    on it sees the burst. ``add`` ``None`` registers without reserving, for a caller that found the
+    reserve already covers the burst and cannot charge with the lock order it holds (SQLite takes
+    its writer lock before the pass lock, and only to charge). For a cipher this store does not
+    bound it takes no lock and tracks nothing."""
+    bound = bounded_cipher(cipher)
+    if bound is None:
+        return OffLoopBurst(call)
+    async with _pass_lock(bound):
+        if add is not None and count > 0:
+            await _reserve_locked(bound, add, count)
+        return OffLoopBurst(call, bound)
 
 
 def _running_bursts(bound: AesGcmCipher) -> list[asyncio.Future[None]]:
-    """The bursts :func:`track_off_loop_burst` holds for ``bound`` on this loop, still running."""
-    loop = asyncio.get_running_loop()
+    """The bursts registered for ``bound`` on this loop, still running. With no running loop, every
+    one still running: a sync read can only defer work to the next pass."""
+    try:
+        loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
     with _BURSTS_GUARD:
-        return [w for w in _BURSTS.get(bound, ()) if not w.done() and w.get_loop() is loop]
+        return [
+            w
+            for w in _BURSTS.get(bound, ())
+            if not w.done() and (loop is None or w.get_loop() is loop)
+        ]
 
 
-async def _await_off_loop_bursts(bound: AesGcmCipher) -> None:
+async def await_off_loop_bursts(cipher: Cipher | None) -> None:
+    """Wait for the off-loop bursts registered for ``cipher`` on this loop to end. A backend that
+    takes a lock of its own before a settlement calls this first, so it does not hold that lock
+    through the wait; the settlement still looks again under the pass lock."""
+    bound = bounded_cipher(cipher)
+    if bound is None:
+        return
     running = _running_bursts(bound)
     if running:
         await asyncio.wait(running)
@@ -317,7 +357,7 @@ async def _add_then_grant(
     except Exception as exc:
         if cancelled:
             # The cancellation wins, but the failure is recorded rather than dropped.
-            _log_by_class(
+            log_by_class(
                 exc, "the AES-GCM invocation bound's add failed after its pass was cancelled (%s)"
             )
             raise asyncio.CancelledError from exc
@@ -329,7 +369,7 @@ async def _add_then_grant(
         raise asyncio.CancelledError
 
 
-def _log_by_class(exc: BaseException, message: str, *args: object) -> None:
+def log_by_class(exc: BaseException, message: str, *args: object) -> None:
     """``message`` at WARNING with ``exc``'s class as its last argument, the traceback at DEBUG
     only: a driver's message may carry a path or a value (CLAUDE.md section 9, BACKLOG #5720)."""
     log.warning(message, *args, type(exc).__name__)
@@ -369,7 +409,7 @@ async def _account(
             if INVOCATION_BOUND_NOTE not in getattr(exc, "__notes__", ()):
                 exc.add_note(INVOCATION_BOUND_NOTE)
             raise
-        _log_by_class(
+        log_by_class(
             exc,
             "could not reach the AES-GCM invocation bound for the active key while %s (%s); the "
             "in-process ceiling still applies and the next pass retries",
@@ -390,7 +430,7 @@ async def checkpoint_invocations(
     further. So ``rotate-key``'s millions of re-encrypts are accounted even where they outran the refill
     cadence, while a short-lived CLI process that encrypted a handful of values does not permanently burn
     a whole 2**16 block of the key's budget. Idempotent: a second settle finds nothing to correct.
-    A settlement first waits for the off-loop bursts :func:`track_off_loop_burst` holds on this
+    A settlement first waits for the off-loop bursts :func:`reserve_off_loop_burst` registered on this
     cipher, so it never squares the total while one is still spending (BACKLOG #5688).
 
     ``strict=True`` (a store open's first pass) raises on any failed add, so an open never proceeds on
@@ -407,7 +447,7 @@ async def checkpoint_invocations(
         return None
     while True:
         if settle:
-            await _await_off_loop_bursts(bound)
+            await await_off_loop_bursts(bound)
         async with _pass_lock(bound):
             # A burst can register while this pass waits for the lock, for example behind the
             # reservation that precedes it, so look again holding it (BACKLOG #5688).
@@ -462,11 +502,16 @@ async def reserve_invocations_ahead(cipher: Cipher | None, add: AddInvocations, 
     if bound is None or count <= 0:
         return
     async with _pass_lock(bound):
-        if not bound.invocation_bound_enabled:
-            bound.enable_invocation_bound()
-        need = bound.invocation_reserve_shortfall(ahead=count)
-        if need:
-            await _account(bound, add, need, "reserving ahead of an at-rest seal")
+        await _reserve_locked(bound, add, count)
+
+
+async def _reserve_locked(bound: AesGcmCipher, add: AddInvocations, count: int) -> None:
+    """:func:`reserve_invocations_ahead`'s reservation, with the cipher's pass lock held."""
+    if not bound.invocation_bound_enabled:
+        bound.enable_invocation_bound()
+    need = bound.invocation_reserve_shortfall(ahead=count)
+    if need:
+        await _account(bound, add, need, "reserving ahead of an at-rest seal")
 
 
 async def bind_store_salt(cipher: Cipher | None, ensure: EnsureSalt) -> None:

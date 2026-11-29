@@ -166,6 +166,7 @@ from messagefoundry.store.gcm_bound import (
     bind_store_salt,
     checkpoint_invocations,
     reserve_invocations_ahead,
+    reserve_off_loop_burst,
 )
 from messagefoundry.store.metadata import (
     decode_response_headers,
@@ -10752,7 +10753,6 @@ class SqlServerStore(ServerCipherWalk):
         items = list(rows.items())  # read on the loop, so the worker never iterates a live mapping
         # O(rows) on its own, so it runs off the loop too, and before anything is reserved.
         await asyncio.to_thread(lambda: self._guard_reference_widths(name, dict(items)))
-        await reserve_invocations_ahead(self._cipher, self.add_cipher_invocations, len(items))
         cipher = self._cipher
 
         def build() -> tuple[SealedDict[str], list[tuple[str, str, str, str]]]:
@@ -10764,7 +10764,8 @@ class SqlServerStore(ServerCipherWalk):
             encrypted = [(name, version, k, v) for (k, _), v in zip(encoded, sealed, strict=True)]
             return sealed_reference_set(name, encoded), encrypted
 
-        cache, encrypted = await cipher_bulk_off_loop(cipher, build)
+        burst = await reserve_off_loop_burst(cipher, self.add_cipher_invocations, len(items), build)
+        cache, encrypted = await cipher_bulk_off_loop(cipher, burst)
         now = time.time()
         resource = "mefor:reference:" + hashlib.sha256(name.rstrip(" ").encode()).hexdigest()
         async with self._acquire() as conn:
@@ -13626,11 +13627,14 @@ class SqlServerStore(ServerCipherWalk):
                 raise
         if exists:
             return ref
-        await reserve_invocations_ahead(
-            self._cipher, self.add_cipher_invocations, len(plaintext_chunks)
+        burst = await reserve_off_loop_burst(
+            self._cipher,
+            self.add_cipher_invocations,
+            len(plaintext_chunks),
+            partial(_seal, ref, plaintext_chunks),
         )
-        # Tracked, so the bound's settlement at close waits for the seal's worker (BACKLOG #5688).
-        sealed = await cipher_bulk_off_loop(self._cipher, partial(_seal, ref, plaintext_chunks))
+        # A worker thread, never the Transit bulk pool: this runs before the inbound's ACK.
+        sealed = await cipher_bulk_off_loop(self._cipher, burst, bulk_pool=False)
         del plaintext_chunks
         now = time.time()
         async with self._acquire() as conn:

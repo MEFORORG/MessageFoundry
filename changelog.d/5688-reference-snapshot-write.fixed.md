@@ -4,8 +4,8 @@
   the reserve already covers it. It also runs the JSON encoding, the at-rest encrypts (batched
   under Transit) and the read cache's seal off the event loop. On Postgres and SQL Server the
   write's transaction takes a lock per reference set before its DELETE. A second process writing
-  the same set waits for that lock up to `command_timeout`, and its write fails rather than
-  leaving the first writer's rows behind. Postgres inserts the rows in batches. The reference purge
+  the same set waits for that lock, then replaces the first writer's rows. Only if it waits longer
+  than `command_timeout` does its write fail, rather than leave the first writer's rows behind. Postgres inserts the rows in batches. The reference purge
   does not take that lock. The Postgres and SQL Server changes were tested against offline fakes,
   not a live server.
 - **An attachment put can no longer deadlock the SQLite store's writers.** `put_attachment`

@@ -173,6 +173,7 @@ from messagefoundry.store.gcm_bound import (
     bind_store_salt,
     checkpoint_invocations,
     reserve_invocations_ahead,
+    reserve_off_loop_burst,
 )
 from messagefoundry.store.metadata import (
     decode_response_headers,
@@ -5527,7 +5528,6 @@ class PostgresStore(ServerCipherWalk):
         for the lock up to ``command_timeout`` and fails if the first holds it longer. The lock
         orders the writers by arrival, not by when each read its source."""
         items = list(rows.items())  # read on the loop, so the worker never iterates a live mapping
-        await reserve_invocations_ahead(self._cipher, self.add_cipher_invocations, len(items))
         cipher = self._cipher
 
         def build() -> tuple[SealedDict[str], list[tuple[str, str, str, str]]]:
@@ -5539,7 +5539,8 @@ class PostgresStore(ServerCipherWalk):
             encrypted = [(name, version, k, v) for (k, _), v in zip(encoded, sealed, strict=True)]
             return sealed_reference_set(name, encoded), encrypted
 
-        cache, encrypted = await cipher_bulk_off_loop(cipher, build)
+        burst = await reserve_off_loop_burst(cipher, self.add_cipher_invocations, len(items), build)
+        cache, encrypted = await cipher_bulk_off_loop(cipher, burst)
         # READ COMMITTED pinned: the DELETE after the lock wait must see the rival's committed rows,
         # which a snapshot fixed when the lock statement began (repeatable read) would not.
         async with (
@@ -8465,13 +8466,14 @@ class PostgresStore(ServerCipherWalk):
         async with self._timed_acquire() as conn:
             if await conn.fetchval("SELECT 1 FROM attachment WHERE id=$1", ref) is not None:
                 return ref
-        await reserve_invocations_ahead(
-            self._cipher, self.add_cipher_invocations, len(plaintext_chunks)
+        burst = await reserve_off_loop_burst(
+            self._cipher,
+            self.add_cipher_invocations,
+            len(plaintext_chunks),
+            functools.partial(_seal, ref, plaintext_chunks),
         )
-        # Tracked, so the bound's settlement at close waits for the seal's worker (BACKLOG #5688).
-        sealed = await cipher_bulk_off_loop(
-            self._cipher, functools.partial(_seal, ref, plaintext_chunks)
-        )
+        # A worker thread, never the Transit bulk pool: this runs before the inbound's ACK.
+        sealed = await cipher_bulk_off_loop(self._cipher, burst, bulk_pool=False)
         del plaintext_chunks
         now = time.time()
         # READ COMMITTED pinned, so the ON CONFLICT below waits out a concurrent put and inserts
