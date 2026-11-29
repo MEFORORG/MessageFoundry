@@ -528,7 +528,10 @@ def test_every_output_line_is_a_kind_the_disclosure_rule_allows(
     allowed = [
         re.compile(p.format(**{k: re.escape(v) for k, v in args.items()})) for p in _ALLOWED_LINES
     ]
-    stray = [line for line in out.splitlines() if not any(p.fullmatch(line) for p in allowed)]
+    lines = out.splitlines()
+    # 17 is what both arms print today; fewer means a section went missing, so the walk is thin.
+    assert len(lines) >= 17, f"the run printed {len(lines)} lines, not the 17 this fixture gives"
+    stray = [line for line in lines if not any(p.fullmatch(line) for p in allowed)]
     assert not stray, f"output kinds the disclosure rule does not list: {stray}"
 
 
