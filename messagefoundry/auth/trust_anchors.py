@@ -2482,9 +2482,14 @@ def database_ca_anchor_spec(
     *,
     kind: str = "outbound connection",
     label: str | None = None,
+    strict: bool = False,
 ) -> AnchorSpec | None:
     """The CA file a generic DATABASE connection hands its driver as ``odbc_params`` ``sslca``, or
     ``None`` (module item 12, vault BACKLOG #3090 step 7).
+
+    ``strict`` is the connect-time check's (:func:`refuse_lane_anchor_at_connect`): a spelling
+    whose stat fails for any reason other than a missing name raises that ``OSError``, rather than
+    reading as no file, so a fault never skips the check (:func:`_names_a_file`).
 
     ``None`` when the connection names no ``sslca``, when its driver never reads it
     (:func:`unread_ca_reason`) and the value is not refused below, and when no spelling the build
@@ -2548,7 +2553,7 @@ def database_ca_anchor_spec(
         # keyword, where a refusal here would be reported against tls_ca_file.
         return None
     spellings = driver_file_spellings(*ca)
-    path = next((p for p in spellings if os.path.exists(p) and not os.path.isdir(p)), None)
+    path = next((p for p in spellings if _names_a_file(p, strict=strict)), None)
     if path is None:
         return None
     return AnchorSpec(
@@ -2561,6 +2566,21 @@ def database_ca_anchor_spec(
         # would refuse for its size, and never read more of one (vault BACKLOG #3090, step 7).
         max_bytes=_MAX_DRIVER_CA_FILE_BYTES,
     )
+
+
+def _names_a_file(path: str, *, strict: bool) -> bool:
+    """Whether ``path`` names something other than a directory, as :func:`database_ca_anchor_spec`
+    picks a spelling. Without ``strict``, any stat failure reads as no file, as
+    ``os.path.exists`` reads it. With ``strict``, only a missing name does
+    (``FileNotFoundError``, ``NotADirectoryError``); any other ``OSError``, such as a denied stat
+    of a parent folder or a share fault, is raised."""
+    if not strict:
+        return os.path.exists(path) and not os.path.isdir(path)
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return not stat.S_ISDIR(st.st_mode)
 
 
 def outbound_anchor_spec(
@@ -2700,7 +2720,9 @@ _CONNECTION_ANCHOR_KEYS = (
 )
 
 
-def lane_anchor_spec(direction: str, name: str, settings: Mapping[str, Any]) -> AnchorSpec | None:
+def lane_anchor_spec(
+    direction: str, name: str, settings: Mapping[str, Any], *, strict: bool = False
+) -> AnchorSpec | None:
     """The dialling CA of one outbound lane, of one inbound ``Ftp`` poller, or of one
     ``FhirLookup``, or ``None``.
 
@@ -2714,7 +2736,8 @@ def lane_anchor_spec(direction: str, name: str, settings: Mapping[str, Any]) -> 
     (vault BACKLOG #3582).
 
     A generic DATABASE lane's CA is its ``odbc_params`` ``sslca`` (:func:`database_ca_anchor_spec`,
-    module item 12), under the same label. It takes no ``tls_ca_file``, so a lane has one CA."""
+    module item 12), under the same label. It takes no ``tls_ca_file``, so a lane has one CA.
+    ``strict`` is :func:`database_ca_anchor_spec`'s."""
     if direction == "fhir_lookup":
         return outbound_anchor_spec(
             name, settings, kind="fhir lookup", label=fhir_lookup_record_name(name)
@@ -2722,8 +2745,12 @@ def lane_anchor_spec(direction: str, name: str, settings: Mapping[str, Any]) -> 
     if direction == "inbound":
         kind, label = "inbound connection", inbound_record_name(name)
         spec = outbound_anchor_spec(name, settings, kind=kind, label=label)
-        return spec or database_ca_anchor_spec(name, settings, kind=kind, label=label)
-    return outbound_anchor_spec(name, settings) or database_ca_anchor_spec(name, settings)
+        return spec or database_ca_anchor_spec(
+            name, settings, kind=kind, label=label, strict=strict
+        )
+    return outbound_anchor_spec(name, settings) or database_ca_anchor_spec(
+        name, settings, strict=strict
+    )
 
 
 def registry_anchor_specs(
@@ -3398,7 +3425,12 @@ def _judge_content(data: bytes, spec: AnchorSpec) -> PinReason | None:
 
 
 def refuse_lane_anchor_at_connect(
-    direction: str, name: str, settings: Mapping[str, Any], *, enforcing: bool
+    direction: str,
+    name: str,
+    settings: Mapping[str, Any],
+    *,
+    enforcing: bool,
+    built_with: str | None = None,
 ) -> None:
     """The lane check's judgement of one lane's CA, for a connection the lane's pool opens after
     the build (vault BACKLOG #3090, step 7; module item 12). The pool's executor runs it on the
@@ -3415,14 +3447,33 @@ def refuse_lane_anchor_at_connect(
     Raises :class:`AnchorSettingRefused` where the lane check does: for a value the spec refuses,
     and for a path the OS will not take or a pin that does not parse. It raises
     :class:`AnchorReadFault` for a file it cannot read, so a fault never skips the check, and
-    :class:`TrustAnchorError` for a refused file. A ``MemoryError`` is raised as it is. ``None``
-    from the spec, at least for a missing file, a directory, or a CA the driver never reads,
-    passes, as the build leaves those to the driver."""
+    :class:`TrustAnchorError` for a refused file. A ``MemoryError`` is raised as it is.
+
+    The spec is picked with ``strict`` (:func:`database_ca_anchor_spec`): a spelling whose stat
+    fails for any reason other than a missing name raises :class:`AnchorReadFault`. ``built_with``
+    is the ``setting`` of the spec the build found, or ``None`` when it found none: a lane whose
+    build found its CA file, and whose spec now finds none, is refused, since the file the build
+    judged is gone. A spec of ``None`` otherwise passes, at least for a missing file the build
+    did not find either, a directory, or a CA the driver never reads, as the build leaves those
+    to the driver."""
     try:
-        spec = lane_anchor_spec(direction, name, settings)
+        spec = lane_anchor_spec(direction, name, settings, strict=True)
     except ValueError as exc:
         raise AnchorSettingRefused(str(exc)) from exc
+    except OSError as exc:
+        setting = built_with or f"{direction} connection '{name}' odbc_params sslca"
+        why = exc.strerror or type(exc).__name__
+        raise AnchorReadFault(
+            f"{setting}: the CA file's path could not be read to pick the file: {why}",
+            setting=setting,
+        ) from exc
     if spec is None:
+        if built_with is not None:
+            raise AnchorReadFault(
+                f"{built_with}: no spelling names the CA file the build checked; it was moved "
+                "or removed since",
+                setting=built_with,
+            )
         return
     try:
         verdict = evaluate_anchor(spec)

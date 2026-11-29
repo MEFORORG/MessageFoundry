@@ -91,6 +91,7 @@ from messagefoundry.auth.trust_anchors import (
     inbound_lane_reads_ca,
     read_if_regular,
     refuse_lane_anchor_at_connect,
+    unread_ca_reason,
 )
 from messagefoundry.config.db_lookup import DbLookupError
 from messagefoundry.config.models import (
@@ -3315,8 +3316,8 @@ class CaRefusedAtConnect(Exception):
     pointer to the server log, never the path or the refusal's own text, which name the CA's
     folders and its SHA-256 and so go to the server log only, as a build refusal's do.
 
-    ``transient`` marks a read fault the next read may not repeat, such as a file mid-rename or a
-    share lost for a moment (``trust_anchors._transient_read_fault``): the connect is still
+    ``transient`` marks a read of the found CA file that failed with a fault the next read may not
+    repeat (``trust_anchors.AnchorReadFault``, never a denied read): the connect is still
     refused, but :func:`_connect` retries it rather than stop the lane."""
 
     def __init__(self, text: str, *, transient: bool = False) -> None:
@@ -3957,6 +3958,31 @@ def _checked_connect[**P, T](
     return fn(*args, **kwargs)
 
 
+def _built_ca_setting(direction: str, name: str, settings: Mapping[str, Any]) -> str | None:
+    """The ``setting`` the lane CA spec names when this build finds an ``sslca`` file
+    (``auth.trust_anchors.database_ca_anchor_spec`` picks the same spelling), or ``None`` when it
+    finds none, or the driver reads no CA. Only the ``sslca`` value is walked, not the other file
+    keywords, so an ``sslcapath`` folder is not listed a second time at build. A value that does
+    not judge cleanly gives ``None``: the build refuses it first, and the connect check refuses it
+    again on its own."""
+    value = generic_odbc_param(settings, "sslca")
+    if not _sent_text(value):
+        return None
+    setting = f"{direction} connection '{name}' odbc_params sslca"
+    try:
+        if unread_ca_reason(settings) is not None:  # as the spec reads it
+            return None
+        with judging_file_keyword(setting):
+            verdicts = file_keyword_verdicts(value)
+        found = any(
+            os.path.exists(p) and not os.path.isdir(p)
+            for p in driver_file_spellings(value, verdicts)
+        )
+    except (ValueError, OSError):
+        return None
+    return setting if found else None
+
+
 def _sslca_connect_check(
     direction: str, name: str | None, settings: Mapping[str, Any]
 ) -> Callable[[], None] | None:
@@ -3977,7 +4003,9 @@ def _sslca_connect_check(
     for each new refusal and at DEBUG while it repeats.
 
     The settings are copied at construction, ``odbc_params`` included, so the check judges the
-    values the DSN was built from even if the mapping is edited later."""
+    values the DSN was built from even if the mapping is edited later. Which CA file the build
+    found is read then too (:func:`_built_ca_setting`), so a connect that finds it gone refuses.
+    That read stats the file, as the build's own ``sslca`` read just did."""
     if name is None or not inbound_lane_reads_ca(ConnectorType.DATABASE, settings):
         return None
     enforcing = (current_hop_posture() or HopPosture.fail_closed(enforcing=None)).enforcing
@@ -3985,13 +4013,16 @@ def _sslca_connect_check(
     frozen = {k: settings[k] for k in _CONNECTION_ANCHOR_KEYS if k in settings}
     if isinstance(params := frozen.get("odbc_params"), Mapping):
         frozen["odbc_params"] = dict(params)
+    built_with = _built_ca_setting(direction, name, frozen)
     last: str | None = None
 
     def check() -> None:
         nonlocal last
         refused: CaRefusedAtConnect | None = None
         try:
-            refuse_lane_anchor_at_connect(direction, name, frozen, enforcing=enforcing)
+            refuse_lane_anchor_at_connect(
+                direction, name, frozen, enforcing=enforcing, built_with=built_with
+            )
         except (TrustAnchorError, AnchorSettingRefused) as exc:
             text = str(exc)
             level = logging.DEBUG if text == last else logging.WARNING

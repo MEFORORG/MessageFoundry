@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import errno
 import logging
+import os
 import sys
 import threading
 import types
@@ -205,6 +206,49 @@ async def test_a_file_the_check_cannot_read_refuses_the_connect(
             await dest.send('{"a": 1}')
         assert refused.value.config_fault
     assert dialled == []
+
+
+async def test_a_ca_stat_that_fails_refuses_the_connect_rather_than_skip_it(
+    tmp_path: Path, dialled: list[str], judged: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Picking the spelling used to read any stat failure as no file, so the check returned
+    nothing for that spelling. A stat that fails for any reason but a missing name now refuses
+    the connect. Not red on c7702b1708c on Windows, measured: there the remote-path walk of the
+    same path met the stat failure first and refused the connect; it pins the outcome either
+    way."""
+    ca = _ca(tmp_path)
+    dest = _destination(ca)
+    real_stat = os.stat
+
+    def stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if os.fspath(path) == str(ca):
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", stat)
+    with pytest.raises(NegativeAckError) as refused:
+        await dest.send('{"a": 1}')
+    assert refused.value.config_fault
+    assert dialled == []
+
+
+async def test_a_ca_the_build_found_and_is_now_gone_refuses_the_connect(
+    tmp_path: Path, dialled: list[str], judged: None
+) -> None:
+    """The build checked a file; with it removed, the connect is refused, not left to the driver.
+    A lane whose build found no file still leaves it to the driver. Red on c7702b1708c: the
+    connect dials."""
+    ca = _ca(tmp_path)
+    dest = _destination(ca)
+    ca.unlink()
+    with pytest.raises(NegativeAckError) as refused:
+        await dest.send('{"a": 1}')
+    assert refused.value.config_fault
+    assert dialled == []
+    never = tmp_path / "never.pem"
+    with pytest.raises(Exception, match="dialled|DATABASE connect failed"):
+        await _destination(never).send('{"a": 1}')
+    assert len(dialled) == 1
 
 
 async def test_a_file_past_the_build_cap_refuses_the_connect(
