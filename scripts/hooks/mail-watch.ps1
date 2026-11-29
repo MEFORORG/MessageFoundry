@@ -80,6 +80,10 @@ param(
 
 $ErrorActionPreference = 'SilentlyContinue'
 
+# The wake delivery file's name shape, in the session's box: <prefix><32 hex><suffix>.
+$WAKE_OUT_PREFIX = 'wake-out-'
+$WAKE_OUT_SUFFIX = '.tmp'
+
 # This watcher's own start time, the cutoff the arm-time snapshot below uses. The PROCESS start, not
 # the moment this line runs, so the window it opens includes pwsh's own startup: an earlier cutoff
 # can only turn a skip into a duplicate, never an arrival into a skip.
@@ -134,12 +138,24 @@ try {
     # The drain's box: a subdirectory cwd is raised to its worktree root (BACKLOG #7581).
     $boxPath = Resolve-BoxPath -Path $cwd
     $key = ConvertTo-BoxKey -Path $boxPath
-    $inboxDir = Join-Path $root "box/$key/inbox"
+    $boxDir = Join-Path $root "box/$key"
+    $inboxDir = Join-Path $boxDir 'inbox'
     # Mail queued under an older key (the path-only key, or a subdirectory's own key before #7581) is
     # moved into this box each pass, by the same function the drain uses, so the pending test below
     # sees it under the one box the drain will read.
     $oldKeys = Get-BoxReadKeys -Path $cwd -Resolved $boxPath
-    $shownDir = Join-Path $root "box/$key/shown"
+    $shownDir = Join-Path $boxDir 'shown'
+    # A wake's delivery file (see the drain call below) lives in this box, at its top level, which no
+    # sweep or listing reads: they enumerate the box's named subdirectories. One a killed watcher left
+    # holds a rendered body, so each arming removes this box's that are over an hour old. A live one
+    # lasts one drain run, a few seconds, so an hour cannot reach another watcher's file in use.
+    try {
+        $staleCut = [DateTime]::UtcNow.AddHours(-1)
+        foreach ($wf in @(Get-ChildItem -LiteralPath $boxDir -Filter "$WAKE_OUT_PREFIX*$WAKE_OUT_SUFFIX" -File -EA SilentlyContinue)) {
+            if ($wf.LastWriteTimeUtc -lt $staleCut) { Remove-Item -LiteralPath $wf.FullName -Force -EA SilentlyContinue }
+        }
+    }
+    catch { }
     # Validated before any path is built from it, exactly as the drain does; $null means UNMARKABLE.
     $sessionKey = ConvertTo-SessionKey -SessionId ([string]$hook.session_id)
 
@@ -284,20 +300,36 @@ try {
                 # that never arrived is skipped by the next UserPromptSubmit drain; the next Stop drain
                 # ignores marks, re-renders it and consumes it.
                 $names = @($pending | ForEach-Object { $_.Name }) -join '/'
-                $wakeFile = [System.IO.Path]::GetTempFileName()
+                # IN THE SESSION'S OWN BOX, NOT %TEMP%. The file holds a rendered mail body, so a watcher
+                # killed between the drain's write and the finally below would leave it behind. In the
+                # box it sits beside the inbox copy of the same mail, under the box's own access, and
+                # the arm-time sweep above removes it; in %TEMP% nothing would. The name is unguessable
+                # and CreateNew refuses one that already exists, so nothing planted is written through
+                # or deleted: a create that fails runs no drain this pass, and the set is asked again.
+                $wakeFile = Join-Path $boxDir "$WAKE_OUT_PREFIX$([guid]::NewGuid().ToString('N'))$WAKE_OUT_SUFFIX"
+                $out = $null
+                $created = $false
                 try {
-                    $out = ($stdinRaw | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') -Wake -WakeNames $names -WakeOut $wakeFile 2>$null)
-                    if ($LASTEXITCODE -eq 2) {
-                        $text = [System.IO.File]::ReadAllText($wakeFile)
-                        if ($text) {
-                            # stderr, then exit 2. That pair IS the delivery.
-                            [Console]::Error.Write($text)
-                            [Console]::Error.Flush()
-                            exit 2
+                    ([System.IO.File]::Open($wakeFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)).Dispose()
+                    $created = $true
+                }
+                catch { }
+                if ($created) {
+                    # The finally runs on the `exit 2` too, so a delivered wake leaves no file behind.
+                    try {
+                        $out = ($stdinRaw | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') -Wake -WakeNames $names -WakeOut $wakeFile 2>$null)
+                        if ($LASTEXITCODE -eq 2) {
+                            $text = [System.IO.File]::ReadAllText($wakeFile)
+                            if ($text) {
+                                # stderr, then exit 2. That pair IS the delivery.
+                                [Console]::Error.Write($text)
+                                [Console]::Error.Flush()
+                                exit 2
+                            }
                         }
                     }
+                    finally { Remove-Item -LiteralPath $wakeFile -Force -EA SilentlyContinue }
                 }
-                finally { Remove-Item -LiteralPath $wakeFile -Force -EA SilentlyContinue }
                 # Nothing shown. ONLY a file the drain POSITIVELY names as not this session's mail (for
                 # another session sharing this box) leaves the watch, so standing mail for someone else
                 # cannot run the drain on every poll. Anything else is asked again: a root that did not

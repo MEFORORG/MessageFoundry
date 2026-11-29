@@ -213,6 +213,42 @@ def test_an_arrival_after_a_prompt_arming_wakes_as_a_wake_and_consumes_nothing(
     assert len(_inbox(repo)) == 1, "the wake consumed the mail it showed"
 
 
+def test_a_delivered_wake_leaves_no_delivery_file_in_the_box(repo: Path, tmp_path: Path) -> None:
+    """The -WakeOut file holds a rendered body; it lives in the session's box and is deleted after.
+
+    The positive control is the wake itself: the drain wrote the file and the watcher read it, or the
+    body could not be on the watcher's stderr.
+    """
+    proc = _start(repo, "UserPromptSubmit", max_wait=30)
+    try:
+        _wait_armed(repo)
+        seed(repo, tmp_path, [{"body": "delivered through the file"}])
+    finally:
+        rc, err = _finish(proc)
+    assert rc == 2, err
+    assert "delivered through the file" in err, err
+    boxes = list((mail_root(repo) / "box").glob("*"))
+    assert len(boxes) == 1, boxes
+    assert not list(boxes[0].glob("wake-out-*")), "the wake's delivery file was left in the box"
+
+
+def test_a_stale_delivery_file_is_removed_at_arming(repo: Path, tmp_path: Path) -> None:
+    """One a killed watcher left, over an hour old, goes at the next arming; a fresh one stays."""
+    seed(repo, tmp_path, [{"body": "makes the box"}])
+    boxes = list((mail_root(repo) / "box").glob("*"))
+    assert len(boxes) == 1, boxes
+    stale = boxes[0] / ("wake-out-" + "a" * 32 + ".tmp")
+    fresh = boxes[0] / ("wake-out-" + "b" * 32 + ".tmp")
+    for f in (stale, fresh):
+        f.write_text("rendered body", encoding="utf-8")
+    old = time.time() - 2 * 3600
+    os.utime(stale, (old, old))
+    rc, err = _finish(_start(repo, "UserPromptSubmit", max_wait=3))
+    assert rc == 0, err
+    assert not stale.exists(), "a stale delivery file survived the arming"
+    assert fresh.exists(), "the arming removed a delivery file that could still be in use"
+
+
 def test_mail_for_another_session_neither_ends_the_watch_nor_repeats_held_mail(
     repo: Path, tmp_path: Path
 ) -> None:
