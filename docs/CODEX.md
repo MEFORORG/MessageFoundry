@@ -29,10 +29,15 @@ ranks as absent: it is no decision, and a weaker one beside it stands. A merged
 `ask` is passed on as it is. Codex's hook documentation says PreToolUse parses
 `ask` but does not support it yet: the hook run fails and the tool call
 continues. So an `ask` that wins does not stop the tool on PreToolUse; only a
-deny or a block does. A PreToolUse output whose final decision is deny keeps only
-`hookEventName`, `permissionDecision`, `permissionDecisionReason` and
-`additionalContext` in `hookSpecificOutput`, so a losing hook's `updatedInput`,
-which Codex accepts only with allow, does not turn the deny into a failed run.
+deny or a block does. On PreToolUse a top-level `decision: block` is also
+emitted as a `permissionDecision` deny. A PreToolUse output whose final
+decision is deny keeps only `hookEventName`, set to `PreToolUse`,
+`permissionDecision`, `permissionDecisionReason` and `additionalContext` in
+`hookSpecificOutput`, and only `systemMessage`, `decision` and `reason` beside
+it. Codex's hook documentation accepts `updatedInput` only with allow, and
+reports `continue`, `stopReason` and `suppressOutput` on PreToolUse as a failed
+run that lets the tool run, so a losing hook's field does not undo the deny.
+A `continue: false` with no deny is passed on, and so fails open there.
 PermissionRequest's `hookSpecificOutput.decision` is ranked by its
 `behavior`: deny over a malformed or unknown decision, which is passed on as it
 is, and either over allow, so a later allow never replaces an earlier deny.
@@ -57,9 +62,11 @@ these deny the tool call, as below; on other events they still fail the event.
 
 On PreToolUse, a fault the bridge catches fails closed. At least malformed or
 unreadable settings, a missing session id, a malformed hook entry, a hook that
-exits non-zero other than 2, cannot start or times out, hook output the bridge
-cannot use or re-serialise, and an internal error in dispatch end in a deny on
-exit 0. Codex's hook documentation names exit 0 with a `hookSpecificOutput`
+exits non-zero other than 2, cannot start or times out, JSON hook output the
+bridge cannot use or re-serialise, a non-finite number included, and an
+internal error in dispatch end in a deny on exit 0. Stdout that is not JSON is
+not a fault there: the bridge writes it to stderr and ignores it, as Codex
+ignores plain text on PreToolUse, so a deny printed after a stray line is lost. Codex's hook documentation names exit 0 with a `hookSpecificOutput`
 `permissionDecision` of `deny` as a way to deny a tool call. The deny carries
 only `hookEventName`, `permissionDecision` and a fixed
 `permissionDecisionReason` naming the fault's class, never a raw value; the
@@ -72,7 +79,8 @@ least these end the bridge or its launcher with a non-zero exit, and no deny or
 block output, which the registered line delivers to Codex as 1: a hook that
 exits non-zero other than 2, or times out, on any event but SessionStart and
 PreToolUse, and, on any event, PreToolUse included, a payload the bridge cannot
-parse or a missing `.venv`. The bridge then prints none of the event's output,
+parse, one that parses but is not an object with a `hook_event_name`, or a
+missing `.venv`. The bridge then prints none of the event's output,
 so what earlier hooks returned, a deny included, is lost, and later hooks of
 the event do not run. How Codex handles that 1 is not measured here. The
 assumed behaviour is that Codex treats an exit other than 0 or 2 as a

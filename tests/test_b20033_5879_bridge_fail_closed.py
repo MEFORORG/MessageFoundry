@@ -426,6 +426,71 @@ def test_an_allow_keeps_its_updated_input(bridge, tmp_path):
     assert specific["updatedInput"] == {"command": "x"}
 
 
+def _pre_tool(*hooks: dict) -> dict:
+    return {"hooks": {"PreToolUse": [{"hooks": list(hooks)}]}}
+
+
+def test_a_final_deny_drops_unsupported_top_level_fields(bridge, tmp_path):
+    stop = _prints('{"continue": false, "stopReason": "stop", "suppressOutput": true}')
+    _write(tmp_path, _pre_tool(_DENY_HOOK, stop, _prints('{"systemMessage": "note"}')))
+    result = bridge.hook_output(tmp_path, _PRE_TOOL)
+    assert set(result) == {"hookSpecificOutput", "systemMessage"}
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_a_top_level_block_is_a_deny_without_a_losing_allow(bridge, tmp_path):
+    block = _prints('{"decision": "block", "reason": "no"}')
+    _write(tmp_path, _pre_tool(block, _ALLOW_WITH_INPUT))
+    result = bridge.hook_output(tmp_path, _PRE_TOOL)
+    specific = result["hookSpecificOutput"]
+    assert specific["permissionDecision"] == "deny"
+    assert specific["permissionDecisionReason"] == "no"
+    assert "updatedInput" not in specific
+    assert result["decision"] == "block"
+
+
+def test_a_deny_is_labelled_pre_tool_use(bridge, tmp_path):
+    other = _prints('{"hookSpecificOutput": {"hookEventName": "PostToolUse"}}')
+    unknown = _prints('{"hookSpecificOutput": {"permissionDecision": "block"}}')
+    for hooks in ((unknown,), (_DENY_HOOK, other)):
+        _write(tmp_path, _pre_tool(*hooks))
+        specific = bridge.hook_output(tmp_path, _PRE_TOOL)["hookSpecificOutput"]
+        assert specific["hookEventName"] == "PreToolUse"
+
+
+@pytest.mark.parametrize("reason", ["NaN", "Infinity", "[1]", "{}", "0", "false"])
+def test_a_reason_codex_cannot_read_is_an_output_deny(bridge, tmp_path, reason):
+    text = (
+        '{"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": '
+        + reason
+        + "}}"
+    )
+    _write(tmp_path, _pre_tool(_prints(text)))
+    result = bridge.hook_output(tmp_path, _PRE_TOOL)
+    json.loads(json.dumps(result, allow_nan=False))
+    _assert_fault_deny(bridge, result, "output")
+
+
+def test_a_non_finite_number_elsewhere_in_output_is_an_output_deny(bridge, tmp_path):
+    _write(tmp_path, _pre_tool(_prints('{"hookSpecificOutput": {"updatedInput": NaN}}')))
+    _assert_fault_deny(bridge, bridge.hook_output(tmp_path, _PRE_TOOL), "output")
+
+
+def test_a_broken_stderr_does_not_cost_the_fault_deny(bridge, tmp_path, monkeypatch):
+    class Broken:
+        def write(self, text: str) -> int:
+            raise OSError("stderr closed")
+
+        def flush(self) -> None:
+            raise OSError("stderr closed")
+
+    _write(tmp_path, {"hooks": None})
+    monkeypatch.setattr(sys, "stderr", Broken())
+    result = bridge.hook_output(tmp_path, _PRE_TOOL)
+    monkeypatch.undo()
+    _assert_fault_deny(bridge, result, "settings")
+
+
 # --- The prose says what the code does ------------------------------------------------------------
 
 

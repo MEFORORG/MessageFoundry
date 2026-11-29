@@ -575,13 +575,14 @@ def test_a_run_child_exiting_10_is_not_remapped(tmp_path):
 
 # The exit code each fault gave on origin/main, through each launch path. "registered" runs the
 # .codex/config.toml line with no outer shell; its pwsh -Command reports the script's exit 2 as 1.
-# With no .venv, invoke.ps1 throws before the bridge runs, which exits 1.
+# With no .venv, invoke.ps1 throws before the bridge runs, which exits 1. Since BACKLOG #5879 only
+# the faults before dispatch keep these codes; the rest are a deny on exit 0.
 _MAIN_FAULT_EXIT = {"registered": 1, "direct": 2, "invoke": 2}
 
 
 @pytest.mark.parametrize("path", list(_MAIN_FAULT_EXIT))
 @pytest.mark.parametrize("fault", list(_FAULTS))
-def test_every_fault_path_exits_as_on_main(tmp_path, path, fault):
+def test_every_fault_paths_exit_code_by_launch_path(tmp_path, path, fault):
     settings_text, payload, venv = _FAULTS[fault]
     if path != "direct" and shutil.which("pwsh") is None:
         pytest.skip("requires PowerShell")

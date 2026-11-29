@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import functools
 import json
 import math
@@ -426,6 +427,10 @@ def _check_update(update: dict) -> None:
             raise ValueError("Hook output hookSpecificOutput is not an object")
         if specific.get("additionalContext") and not isinstance(specific["additionalContext"], str):
             raise ValueError("Hook output additionalContext is not text")
+        # Copied as it is, so even a falsy one that is not text would reach Codex.
+        reason = specific.get("permissionDecisionReason")
+        if reason is not None and not isinstance(reason, str):
+            raise ValueError("Hook output permissionDecisionReason is not text")
 
 
 def _merged(result: dict, update: dict) -> dict:
@@ -441,9 +446,14 @@ def _merged(result: dict, update: dict) -> dict:
         trial["hookSpecificOutput"] = {**trial["hookSpecificOutput"]}
     merge_output(trial, update)
     try:
-        json.dumps(trial)
+        # allow_nan=False, as main prints: a bare NaN or Infinity token is not JSON Codex can read.
+        json.dumps(trial, allow_nan=False)
     except RecursionError:
         raise ValueError("Hook output cannot be re-serialised: it is nested too deep") from None
+    except ValueError:
+        raise ValueError(
+            "Hook output cannot be re-serialised: it holds a non-finite number"
+        ) from None
     return trial
 
 
@@ -519,17 +529,24 @@ def hook_output(root: Path, payload: object) -> dict:
         return dispatch(root, payload, phase)
     except HookBlocked:
         raise
-    except Exception as exc:  # noqa: BLE001 - every fault on PreToolUse becomes a deny
+    # Broad on purpose, against CLAUDE.md section 6's catch-specifically default: on PreToolUse any
+    # fault, a programming error included, must deny rather than let the tool run. It is logged.
+    except Exception as exc:  # noqa: BLE001
         kind = _fault_kind(phase.kind, exc)
-        # On stderr only: the detail can name a setting, never the model-visible reason.
-        print(f"Codex bridge: PreToolUse fault ({kind}), tool call denied: {exc}", file=sys.stderr)
-        return {
+        deny = {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
                 "permissionDecisionReason": _fault_reason(kind),
             }
         }
+        # On stderr only: the detail can name a setting, never the model-visible reason. A broken
+        # stderr must not cost the deny.
+        with contextlib.suppress(OSError, ValueError):
+            print(
+                f"Codex bridge: PreToolUse fault ({kind}), tool call denied: {exc}", file=sys.stderr
+            )
+        return deny
 
 
 def dispatch(root: Path, payload: dict, phase: _Phase | None = None) -> dict:
@@ -625,27 +642,49 @@ def dispatch(root: Path, payload: dict, phase: _Phase | None = None) -> dict:
                     _check_update(update)
                     result = _merged(result, update)
             except _HOOK_FAULTS as exc:
-                # Run as `python bridge.py hook` or `pwsh -File invoke.ps1 hook`, a hook's exit 2
-                # and a fault `__main__` catches both exit 2, with no deny or block output.
-                # docs/CODEX.md states what the registered line returns.
+                # A hook's exit 2 is a block, raised on every event but SessionStart. A fault is
+                # raised too; on PreToolUse hook_output turns it into a deny, and elsewhere
+                # `__main__` exits 2 with no output. docs/CODEX.md states what the registered line
+                # returns.
                 if event != "SessionStart":
                     raise
                 _session_start_fault(result, f"hook {_hook_label(hook, hook_index)} failed: {exc}")
     phase.kind = "internal"
-    specific = result.get("hookSpecificOutput")
-    if event == "PreToolUse" and specific and specific.get("permissionDecision") == "deny":
-        # Codex reports updatedInput beside anything but allow, or a field it does not support, as a
-        # failed hook run and runs the tool, so a losing hook's updatedInput would undo the deny.
-        result["hookSpecificOutput"] = {
-            key: value for key, value in specific.items() if key in _DENY_FIELDS
-        }
-    return result
+    return _final_pre_tool_use(result) if event == "PreToolUse" else result
 
 
-#: The hookSpecificOutput fields a PreToolUse deny keeps; Codex's hook documentation names these.
+#: The fields a PreToolUse deny keeps. Codex's hook documentation names these for PreToolUse; it
+#: accepts updatedInput only with allow, and reports continue, stopReason and suppressOutput there,
+#: or any field it does not support, as a failed hook run, and then runs the tool.
 _DENY_FIELDS = frozenset(
     ("hookEventName", "permissionDecision", "permissionDecisionReason", "additionalContext")
 )
+_DENY_TOP_FIELDS = frozenset(("hookSpecificOutput", "systemMessage", "decision", "reason"))
+_BLOCK_REASON = "Codex bridge: a hook blocked this tool call"
+
+
+def _final_pre_tool_use(result: dict) -> dict:
+    """A final deny with only the fields Codex reads for one, so no losing hook's field undoes it.
+
+    A top-level block is a deny too, so a losing allow's permissionDecision or updatedInput does not
+    go out beside it.
+    """
+    specific = result.get("hookSpecificOutput") or {}
+    if result.get("decision") == "block" and specific.get("permissionDecision") != "deny":
+        specific = {
+            **specific,
+            "permissionDecision": "deny",
+            "permissionDecisionReason": result.get("reason") or _BLOCK_REASON,
+        }
+    if specific.get("permissionDecision") != "deny":
+        return result
+    final = {key: value for key, value in result.items() if key in _DENY_TOP_FIELDS}
+    final["hookSpecificOutput"] = {
+        **{key: value for key, value in specific.items() if key in _DENY_FIELDS},
+        # Merged from whichever hook wrote it last, so possibly absent or another event's name.
+        "hookEventName": "PreToolUse",
+    }
+    return final
 
 
 #: What one hook can raise from a malformed entry, its run or its output. RecursionError: output
