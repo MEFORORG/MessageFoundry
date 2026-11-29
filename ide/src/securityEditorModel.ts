@@ -14,9 +14,17 @@ import {
   hasColonInName,
   hasReservedDeviceName,
   hasTrailingDotOrSpaceName,
+  missing,
+  reachesWorkspace,
+  rootAndSegments,
   type ContainedPathSetting,
+  type LinkFs,
   type PathSettingScopes,
 } from "./workspaceContainment";
+
+// The link-check file-system reads and the alias placement moved to workspaceContainment.ts, so the
+// writers' escapesByLink and this editor share one placement (BACKLOG #5404, #8339 item 1).
+export { NO_FILE_ID, securityFileId, type LinkFs } from "./workspaceContainment";
 
 /**
  * The value and scope {@link securityConfigTarget} judges for `messagefoundry.serviceConfig`, from
@@ -41,42 +49,10 @@ export function securityConfigInput(
 /** The service-settings file the editor reads and writes, or why it may not. */
 export type ConfigTarget = { readonly ok: true; readonly path: string } | { readonly ok: false; readonly problem: string };
 
-/** The file-system reads the link check makes, as fs.lstatSync and fs.realpathSync.native make
- *  them: each throws an error carrying `code` for a path it cannot read. `fileId`, a file's device
- *  and file id as text, as fs.statSync reads them, places a case-variant spelling of the workspace
- *  where its real path keeps the spelling's case, and a user-set path spelled outside the workspace
- *  that reaches it by another spelling; without it both are refused. It throws, as statSync does,
- *  for a path it cannot read, and with code {@link NO_FILE_ID} for an entry that has no file id. */
-export interface LinkFs {
-  lstat(p: string): { isSymbolicLink(): boolean };
-  realpath(p: string): string;
-  fileId?(p: string): string;
-}
-
-/** The error code {@link LinkFs.fileId} throws for an entry whose file system reports no file id. */
-export const NO_FILE_ID = "ENOFILEID";
-
-/** {@link LinkFs.fileId} as the editor reads it: `p`'s device and file id from fs.statSync, which
- *  follows links. A file id of 0, which a file system that keeps none can report for every entry,
- *  throws {@link NO_FILE_ID} rather than match another entry's. */
-export function securityFileId(p: string): string {
-  const st = fs.statSync(p, { bigint: true });
-  if (st.ino === 0n) {
-    throw Object.assign(new Error("no file id"), { code: NO_FILE_ID });
-  }
-  return `${st.dev}:${st.ino}`;
-}
-
 /** The `.code-workspace` file VS Code's `workspace.workspaceFile` names, as a path, or undefined for
  *  none and for an untitled workspace, whose folders and settings the operator chose. */
 export function workspaceFilePath(file: { readonly scheme: string; readonly fsPath: string } | undefined): string | undefined {
   return file === undefined || file.scheme === "untitled" ? undefined : file.fsPath;
-}
-
-/** Whether `e` says only that the path does not exist, the one lstat error the check passes over. */
-function missing(e: unknown): boolean {
-  const code = typeof e === "object" && e !== null ? (e as { code?: unknown }).code : undefined;
-  return code === "ENOENT" || code === "ENOTDIR";
 }
 
 /** Whether `rel`, a relative path inside `root`, passes through no link. The rules are rule 2 of
@@ -138,120 +114,6 @@ function isWorkspaceFolder(root: string, head: string, fsx: LinkFs): boolean | u
   } catch (e) {
     return missing(e) ? false : undefined;
   }
-}
-
-/** `p`'s root (drive, UNC share or `/`) and the segments below it, as `p` spells them, or undefined
- *  for a spelling the root does not split, at least a `\\?\` or `\\.\` prefix before a drive. A
- *  one-component prefixed spelling (`\\.\x.toml`) is parsed whole as the root, with no segments. */
-function rootAndSegments(p: string): { readonly head: string; readonly segments: readonly string[] } | undefined {
-  const head = path.parse(p).root;
-  const segments = segmentsBelow(head, p);
-  return segments === undefined ? undefined : { head, segments };
-}
-
-/** The path `head` and the first `n` of `segments` spell. */
-function prefixOf(head: string, segments: readonly string[], n: number): string {
-  return path.join(head, ...segments.slice(0, n));
-}
-
-/**
- * Where `target`, spelled outside the workspace folder `root`, reaches that folder by another
- * spelling (BACKLOG #5411, #8237 item 16): the segments below the workspace folder of the first
- * folder on `target`, shallowest first and the drive or share root included, that is inside it,
- * followed by the segments of `target` below that folder; and whether it was placed by file id
- * (`byId`) rather than by real path. A folder is inside when its real path is inside the folder's,
- * which was measured to place a junction and a directory symbolic link onto the folder or one below
- * it (a subst drive is UNMEASURED), or when a folder on its real path has the workspace folder's
- * {@link LinkFs.fileId}, which was measured to place a UNC loopback admin share: Node keeps a UNC spelling's server and share, so the real path
- * of `\\localhost\C$\ws` is that spelling and not `C:\ws`, while the device and file id are the same
- * (measured 2026-11-27 on Windows 11 with standalone Node v24.20.0, not the editor's Electron
- * runtime, through `\\localhost\D$` and `\\127.0.0.1\D$`). An entry with no file id ({@link NO_FILE_ID}), the workspace folder's own
- * included, is placed by real path only, so where the workspace folder, or a folder on an alias's
- * real path, has none, a UNC alias of it is not placed (an open limit below). False when no folder on `target` is inside, the walk
- * stopping at the first that does not exist; undefined when the workspace folder cannot be read,
- * a folder on `target` is a dangling link, any other read fails, a spelling cannot be split into
- * its folders ({@link rootAndSegments}), or there is no `fileId`.
- *
- * Open limit: a real path follows every link at once, so an alias whose target passes through a
- * link the repository holds, at any depth, is placed where that link leads, not in the workspace
- * folder, and the repository's link is not checked: an alias onto `ws\linked` or onto
- * `ws\linked\deeper`, where `ws\linked` is the repository's link (measured). Only a walk that
- * follows each link one hop at a time would see it pass through the folder.
- */
-function reachesWorkspace(
-  root: string,
-  target: string,
-  fsx: LinkFs,
-): { readonly rest: string[]; readonly byId: boolean } | false | undefined {
-  if (fsx.fileId === undefined) {
-    return undefined;
-  }
-  // Each id read once: consecutive folders on a path share their real path's ancestors.
-  const ids = new Map<string, string | undefined>();
-  const idOf = (p: string): string | undefined => {
-    if (!ids.has(p)) {
-      try {
-        ids.set(p, fsx.fileId?.(p));
-      } catch (e) {
-        if (typeof e !== "object" || e === null || (e as { code?: unknown }).code !== NO_FILE_ID) {
-          throw e;
-        }
-        ids.set(p, undefined);
-      }
-    }
-    return ids.get(p);
-  };
-  let realRoot: string;
-  let rootId: string | undefined;
-  try {
-    realRoot = fsx.realpath(root);
-    rootId = idOf(root);
-  } catch {
-    return undefined;
-  }
-  const spelled = rootAndSegments(target);
-  if (spelled === undefined) {
-    return undefined;
-  }
-  for (let i = 0; i <= spelled.segments.length; i++) {
-    const prefix = prefixOf(spelled.head, spelled.segments, i);
-    const tail = spelled.segments.slice(i);
-    let real: string;
-    try {
-      real = fsx.realpath(prefix);
-    } catch (e) {
-      if (!missing(e)) {
-        return undefined;
-      }
-      try {
-        fsx.lstat(prefix);
-        return undefined; // the entry exists but its target does not: a dangling link
-      } catch (e2) {
-        return missing(e2) ? false : undefined;
-      }
-    }
-    const below = segmentsBelow(realRoot, real);
-    if (below !== undefined) {
-      return { rest: [...below, ...tail], byId: false };
-    }
-    if (rootId === undefined) {
-      continue;
-    }
-    const onReal = rootAndSegments(real);
-    if (onReal === undefined) {
-      return undefined;
-    }
-    for (let j = 0; j <= onReal.segments.length; j++) {
-      try {
-        if (idOf(prefixOf(onReal.head, onReal.segments, j)) === rootId) {
-          return { rest: [...onReal.segments.slice(j), ...tail], byId: true };
-        }
-      } catch {
-        return undefined; // the folders on an existing real path exist, so any error refuses
-      }
-    }
-  }
-  return false;
 }
 
 /** The refusal for a user-set path {@link reachesWorkspace} could not read. */

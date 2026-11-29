@@ -233,15 +233,25 @@ suite("b532r: writers check the real path of a path setting (BACKLOG #5404 item 
     });
   });
 
-  test("a value spelled outside the folder, or no folder open, is not checked", () => {
+  test("a value spelled outside the folder, or no folder open, is not checked, but on a Windows host", () => {
     // The operator's own user value may point anywhere. The spies refuse every read, so a false
-    // answer means no read was made.
+    // answer means no read was made. On a Windows host with win32 set, a value spelled outside is
+    // placed by real location (#8339 item 1): a name a Win32 open may read as another is refused
+    // before any read, and a read the spies refuse refuses.
     const ws = path.resolve(path.sep, "b532r-ide-no-such-ws");
-    for (const v of [path.resolve(path.sep, "b532r-ide-elsewhere", "cfg."), "../away"]) {
-      let answer: boolean | undefined;
-      const calls = fsCalls(() => (answer = escapesByLink(ws, v, true)));
-      assert.strictEqual(answer, false, JSON.stringify(v));
-      assert.deepStrictEqual(calls, []);
+    const dotted = path.resolve(path.sep, "b532r-ide-elsewhere", "cfg.");
+    for (const win32 of [true, false]) {
+      const placed = win32 && path.sep === "\\";
+      for (const v of [dotted, "../away"]) {
+        let answer: boolean | undefined;
+        const calls = fsCalls(() => (answer = escapesByLink(ws, v, win32)));
+        assert.strictEqual(answer, placed, JSON.stringify([v, win32]));
+        if (placed && v === "../away") {
+          assert.notDeepStrictEqual(calls, [], "the placement made no read, so the spies prove nothing");
+        } else {
+          assert.deepStrictEqual(calls, [], JSON.stringify([v, win32]));
+        }
+      }
     }
     assert.strictEqual(escapesByLink(undefined, "cfg"), false);
   });
