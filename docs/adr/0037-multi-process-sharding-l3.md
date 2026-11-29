@@ -177,3 +177,21 @@ that arrives before the handlers are installed, or after `supervise` returns, wh
 on an abandoned CRL pass's worker thread. On POSIX the loop handlers stay installed and swallow
 it, so the process can ignore SIGINT and SIGTERM for that long. On Windows `asyncio.run`'s own
 handler takes a Ctrl-C, and the exit code, 3 included, is lost.
+
+**Note (2026-11-29, BACKLOG #5894, decided under the owner's delegation of 2026-11-29, record
+d20261129T034312111-133ec2):** amends the 2026-11-28 note. While the supervisor's handlers are
+installed, no number of shutdown signals ends the process sooner. Each wait in the drain is bounded
+by `terminate_grace`, and a repeated signal during the drain is logged with how long the stop has
+run. A raw exit after N signals is rejected: on POSIX, and wherever a Windows child's kill-on-close
+job could not be made, it would let children outlive the process, and everywhere it would skip the
+graceful stop and the exit 3 report. The
+CLI's `supervise` loop now runs with a default executor whose closing wait is bounded at 10 s
+(`TeardownBoundedExecutor` in `messagefoundry/pipeline/supervisor.py`), so the teardown window
+the 2026-11-28 note gives as up to 300 s is at most that long; what a signal in that window does is
+still as that note says. A signal the loop delivers before the CRL reload's stop has taken its
+first step is logged and dropped, so the stop still runs. A cancellation of `supervise`'s own task
+from outside is raised once the drain ends, with two exceptions at least: a failed drain still
+returns 3, and a watcher that failed is raised in its place.
+**Known limit:** the interpreter's own exit still joins every pool worker thread with no timeout.
+A call that never returns, such as an abandoned CRL pass hung on a share, still holds the process
+after the loop has closed, and only killing the process bounds that.

@@ -1416,9 +1416,9 @@ async def test_supervise_keeps_running_while_any_shard_is_alive(
         except BaseException as failure:
             await _stop(task, failure)
             raise
-        # Stands in for the signal handler, which cancels the inner runner; supervise handles both
-        # cancellations through the same except arm.
-        task.cancel()
+        # Stands in for the signal handler, which only asks the supervisor to stop (BACKLOG #5894).
+        # A cancel of supervise's own task is the caller's, and is raised rather than returned.
+        built[0].stop()
         code = await asyncio.wait_for(task, timeout=2.0)
     assert code == 0
     assert healthy[0].terminated
@@ -1486,9 +1486,10 @@ async def test_supervise_names_two_crash_looped_engine_shards_past_the_log_redac
         except BaseException as failure:
             await _stop(task, failure)
             raise
-        # With one engine shard alive supervise runs on, so the cancel stands in for the signal
-        # handler. It does nothing to a task that has returned.
-        task.cancel()
+        # With one engine shard alive supervise runs on, so the stop stands in for the signal
+        # handler, which only asks the supervisor to stop (BACKLOG #5894). It does nothing to a
+        # supervisor that has returned.
+        built[0].stop()
         code = await asyncio.wait_for(task, timeout=5.0)
     assert code == (0 if survivor else 1)
     closing = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR][-1]

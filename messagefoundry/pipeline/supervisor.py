@@ -53,11 +53,14 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_for_futures
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from messagefoundry import proctree
 from messagefoundry.childenv import engine_environment, python_child_argv
@@ -75,6 +78,10 @@ logger = logging.getLogger(__name__)
 
 #: How long (seconds) to wait for a child to exit after a terminate() before escalating to kill().
 DEFAULT_TERMINATE_GRACE = 10.0
+
+#: How long (seconds) ``supervise``'s loop waits at teardown for its worker-thread calls
+#: (:class:`TeardownBoundedExecutor`, BACKLOG #5894). Its own knob, not ``terminate_grace``.
+TEARDOWN_JOIN_TIMEOUT = 10.0
 
 #: Restart backoff (vault BACKLOG #2773): the delay before relaunching after the first fast exit, and
 #: the cap the doubling stops at. Ten fast exits in a row span about four minutes of retrying.
@@ -1039,11 +1046,14 @@ async def supervise(
     )
     crl_reload.start()
     # One set of shutdown handlers spans both phases, so a signal between them is not left to
-    # ``asyncio.run``'s own handler, which would cancel this task and lose the exit code.
+    # ``asyncio.run``'s own handler, which would cancel this task and lose the exit code. They are
+    # installed inside the try, so an install that raises still stops the started CRL runner.
     route = _ShutdownRoute()
-    restore = _install_shutdown_handlers(route.fire) if install_signal_handlers else []
+    restore: list[Callable[[], None]] = []
     try:
         try:
+            if install_signal_handlers:
+                _install_shutdown_handlers(route.fire, restore)
             return await _run_supervisor(supervisor, specs, install_signal_handlers, route=route)
         finally:
             await _stop_crl_reload(crl_reload, install_signal_handlers, route=route)
@@ -1099,29 +1109,61 @@ async def _stop_crl_reload(
     """Stop ``crl_reload``, and let a shutdown signal cut the wait.
 
     Without this a signal sent while a pass hangs would do nothing until the stop timeout ran out.
-    Here a shutdown signal that arrives while the stop runs cancels it instead, which abandons the
-    pass. One that arrived after the supervisor returned and before this began is dropped, not
-    acted on: it asked for the shutdown already under way, and cancelling the stop before its first
-    step would skip the runner's stop altogether; a further signal cuts the wait. ``route`` is the
-    one :func:`supervise` installed for both phases; without it, this installs its own handlers
-    (:func:`_install_shutdown_handlers`) when ``install_signal_handlers``. What a signal during
-    ``asyncio.run``'s teardown does is stated in ADR 0037's BACKLOG #5894 note of 2026-11-28. A cut
-    skips the runner's stop-time resolve of the alerts it still has open. Where the handlers are
-    installed, a signal that arrives once the runner has abandoned the pass, while it waits for the pass's cancel to land, is absorbed by the runner,
+    Here a shutdown signal that arrives once the stop has begun cancels it instead, which abandons
+    the pass; each such signal is logged. One the loop delivers before the stop's first step is
+    logged and dropped, not acted on: at least one held since the supervisor returned, and one
+    already queued on the loop when this began. It asked for the shutdown already under way, and
+    cancelling the stop before its first step would skip the runner's stop altogether; a further
+    signal cuts the wait. ``route`` is the one :func:`supervise` installed for both phases; without
+    it, this installs its own handlers (:func:`_install_shutdown_handlers`) when
+    ``install_signal_handlers``. What a signal during ``asyncio.run``'s teardown does is stated in
+    ADR 0037's BACKLOG #5894 notes. A cut skips the runner's stop-time resolve of the alerts it
+    still has open. Where the handlers are installed, a signal that arrives once the runner has
+    abandoned the pass, while it waits for the pass's cancel to land, is absorbed by the runner,
     which resolves as usual, and no WARNING is logged here. The abandoned pass's worker thread
     cannot be cancelled: the process can still wait at exit for that thread to return, as the
     runner's :meth:`stop` says."""
-    stop = asyncio.ensure_future(crl_reload.stop())
+    started = False
+
+    async def stop_runner() -> None:
+        nonlocal started
+        started = True
+        await crl_reload.stop()
+
+    stop = asyncio.ensure_future(stop_runner())
 
     def cut() -> bool:
+        if not started:
+            logger.info(
+                "supervise: shutdown signal before the CRL reload's stop began; the stop runs, "
+                "and a further signal cuts it"
+            )
+            return True
+        # The runner may absorb the cancel, as the docstring says; the WARNING below is the
+        # record of a cut that happened.
+        logger.info("supervise: shutdown signal while the CRL reload stops; asking to cut the wait")
         stop.cancel()
         return True
 
-    phase, restore = _shutdown_phase(route, install_signal_handlers)
-    phase.enter(cut, replay=False)
+    phase = _ShutdownRoute() if route is None else route
+    restore: list[Callable[[], None]] = []
     try:
+        _install_own_handlers(route, phase, install_signal_handlers, restore)
+        phase.enter(cut, replay=False)
         await asyncio.wait({stop})
     except asyncio.CancelledError:
+        stop.cancel()
+        raise
+    except Exception:
+        # An install that raised: the runner's stop still runs, uncut, before the error goes on.
+        # A cancellation of that wait cancels the stop too, so none is left orphaned.
+        try:
+            await asyncio.wait({stop})
+        except asyncio.CancelledError:
+            stop.cancel()
+            raise
+        raise
+    except BaseException:
         stop.cancel()
         raise
     finally:
@@ -1144,46 +1186,78 @@ async def _run_supervisor(
     route: _ShutdownRoute | None = None,
 ) -> int:
     """Run ``supervisor`` until it returns, and return :func:`supervise`'s code. A shutdown signal
-    asks it to stop; it returns once its drain ends.
+    asks it to stop; it returns once its drain ends. Every signal is logged, and none after the
+    first changes anything: no count of them ends the process sooner (BACKLOG #5894, decided under
+    the owner's delegation of 2026-11-29), because each wait in the drain is already bounded by
+    ``terminate_grace``.
+
+    A cancellation of the task running this, such as a ``wait_for`` timeout, is the caller's: once
+    the supervisor's drain ends, it is raised, not turned into a code. A failed drain outranks it
+    and returns 3, as :meth:`Supervisor.run` ranks the two.
 
     ``route`` is the one :func:`supervise` installed for both phases; without it, this installs its
     own handlers when ``install_signal_handlers``."""
-    runner = asyncio.create_task(supervisor.run(), name="supervisor")
-    signals = 0
+    runner: asyncio.Task[None] | None = None
+    first_signal: float | None = None
+    caller_cancel: asyncio.CancelledError | None = None
 
     def request_stop() -> bool:
-        nonlocal signals
-        if runner.done():
-            return False  # the supervisor has returned; the signal is the next phase's
-        signals += 1
-        if signals == 1:
-            logger.info("supervise: shutdown signal; draining the engine shards")
-        else:
-            logger.info("supervise: shutdown signal while draining; the drain continues")
+        nonlocal first_signal
+        if runner is None or runner.done():
+            # The supervisor has returned, and the signal is the next phase's. (``runner`` is
+            # never None here: this phase is entered only once it exists.)
+            return False
+        # The request first, so nothing the log lines below do can lose it.
         supervisor.stop()
+        now = time.monotonic()
+        if first_signal is None:
+            first_signal = now
+            logger.info(
+                "supervise: shutdown signal; draining the engine shards, each of the drain's "
+                "waits bounded by terminate_grace (%gs), so the whole drain can take several",
+                supervisor.terminate_grace,
+            )
+        else:
+            logger.info(
+                "supervise: shutdown signal while draining; the stop has run %.1fs and continues, "
+                "each of its waits bounded by terminate_grace (%gs); further signals change "
+                "nothing",
+                now - first_signal,
+                supervisor.terminate_grace,
+            )
         return True
 
     # A shutdown signal only asks the supervisor to stop, and never cancels a task. A cancellation
     # can cut the drain short: on Windows a second Ctrl-C under ``asyncio.run``'s own handler
     # raises KeyboardInterrupt out of the loop, whose teardown cancels the drain's own task,
     # leaving a child running and losing exit 3 (BACKLOG #5894). A stop request repeats harmlessly.
-    phase, restore = _shutdown_phase(route, install_signal_handlers)
-    phase.enter(request_stop)
-
+    # The handlers go in inside the try, so one that raises still has the undos already made run.
+    phase = _ShutdownRoute() if route is None else route
+    restore: list[Callable[[], None]] = []
     # The drain's outcome is read from the supervisor, not from how run() ended.
     try:
+        _install_own_handlers(route, phase, install_signal_handlers, restore)
+        runner = asyncio.create_task(supervisor.run(), name="supervisor")
+        phase.enter(request_stop)
         await runner
     except asyncio.CancelledError as exc:
         if isinstance(exc.__cause__, Exception) and supervisor.drain_failure is None:
             # run() raises this when it was cancelled from outside while it drained after a
             # watcher failed. The failure still is one, as it is without the cancellation.
             raise exc.__cause__ from exc
-        logger.info("supervise: shutting down")
+        if _caller_cancelled() and supervisor.drain_failure is None:
+            # The caller's own cancellation, not a shutdown this returns a code for. It is raised
+            # once the closing lines below are logged.
+            caller_cancel = exc
+        else:
+            logger.info("supervise: shutting down")
     except ShardDrainError:
         pass
     except KeyboardInterrupt:
         # At least a watcher's KeyboardInterrupt, or a Ctrl-C when the stop handlers were not
         # installed (``install_signal_handlers`` False).
+        if runner is None:
+            raise
         runner.cancel()
         await asyncio.gather(runner, return_exceptions=True)
     except SystemExit:
@@ -1191,8 +1265,17 @@ async def _run_supervisor(
             raise
     finally:
         phase.leave()
+        if route is None:
+            phase.close()
         _undo_all(restore)
     drain_failure = supervisor.drain_failure
+    if drain_failure is not None and _caller_cancelled():
+        # Exit 3 outranks the caller's cancellation, which this suppresses, so it is withdrawn as
+        # asyncio asks of code that suppresses one, and a TaskGroup or timeout reads none pending.
+        current = asyncio.current_task()
+        assert current is not None
+        while current.uncancel():
+            pass
     # run() returns on its own only once every watcher has. With every shard tripped, the whole
     # fleet is down, which is not a clean shutdown.
     if len(supervisor.crash_looped) == len(specs):
@@ -1211,60 +1294,99 @@ async def _run_supervisor(
             "supervise: the shutdown drain failed: %s; a process may be stranded", drain_failure
         )
         return 3
+    if caller_cancel is not None:
+        raise caller_cancel
     return 1 if len(supervisor.crash_looped) == len(specs) else 0
 
 
+def _caller_cancelled() -> bool:
+    """Whether the task running the caller has a cancellation pending."""
+    current = asyncio.current_task()
+    return current is not None and current.cancelling() > 0
+
+
 class _ShutdownRoute:
-    """Where a shutdown signal goes: the phase that is running. When none is, or the running one
-    declines it (its ``target`` returns False), the signal is held for the next phase to
-    :meth:`enter`, which acts on it when ``replay`` and otherwise drops it."""
+    """Where a shutdown signal goes: the phase that is running. When the running one declines it
+    (its ``target`` returns False), the signal is held for the next phase to :meth:`enter`, which
+    acts on it when ``replay`` and otherwise drops it, logged; one still held when the route is
+    closed (:meth:`close`) is logged there. One that arrives with no phase running is logged and
+    changes nothing: at least on POSIX after both phases have ended, where the loop handlers stay
+    installed through ``asyncio.run``'s teardown. On Windows the handlers are removed once
+    :func:`supervise` returns, so a later Ctrl-C reaches this only if it was queued before."""
 
     def __init__(self) -> None:
         self._target: Callable[[], bool] | None = None
-        self._pending = False
+        self._held = 0
 
     def fire(self) -> None:
-        if self._target is None or not self._target():
-            self._pending = True
+        if self._target is None:
+            logger.info(
+                "supervise: shutdown signal after the supervisor stopped; the exit already under "
+                "way continues"
+            )
+        elif not self._target():
+            self._held += 1
 
     def enter(self, target: Callable[[], bool], *, replay: bool = True) -> None:
         self._target = target
-        if self._pending:
-            self._pending = False
-            if replay:
-                self.fire()
+        held, self._held = self._held, 0
+        if not held:
+            return
+        if replay:
+            self.fire()
+        else:
+            logger.info(
+                "supervise: %d shutdown signal(s) after the engine shards stopped; the shutdown "
+                "already under way continues",
+                held,
+            )
 
     def leave(self) -> None:
         self._target = None
 
+    def close(self) -> None:
+        """End the route: a signal still held is logged, since no phase will take it."""
+        self._target = None
+        held, self._held = self._held, 0
+        if held:
+            logger.info(
+                "supervise: %d shutdown signal(s) after the engine shards stopped; the shutdown "
+                "already under way continues",
+                held,
+            )
 
-def _shutdown_phase(
-    route: _ShutdownRoute | None, install_signal_handlers: bool
-) -> tuple[_ShutdownRoute, list[Callable[[], None]]]:
-    """``route`` with no undos when :func:`supervise` gave one; otherwise a route of its own, with
-    handlers installed for it when ``install_signal_handlers``, and their undos."""
-    if route is not None:
-        return route, []
-    own = _ShutdownRoute()
-    return own, _install_shutdown_handlers(own.fire) if install_signal_handlers else []
+
+def _install_own_handlers(
+    route: _ShutdownRoute | None,
+    phase: _ShutdownRoute,
+    install_signal_handlers: bool,
+    restore: list[Callable[[], None]],
+) -> None:
+    """Give ``phase`` handlers of its own when :func:`supervise` gave no ``route`` and
+    ``install_signal_handlers`` asks for them. Called inside the caller's try, so an install that
+    raises still has the undos already in ``restore`` run."""
+    if route is None and install_signal_handlers:
+        _install_shutdown_handlers(phase.fire, restore)
 
 
-def _install_shutdown_handlers(callback: Callable[[], None]) -> list[Callable[[], None]]:
-    """Make every shutdown signal call ``callback`` on the loop, and return the undos to run once
-    the phase it serves ends (:func:`_undo_all`).
+def _install_shutdown_handlers(
+    callback: Callable[[], None], undo: list[Callable[[], None]]
+) -> None:
+    """Make every shutdown signal call ``callback`` on the loop, and append to ``undo`` what to
+    run once the phase it serves ends (:func:`_undo_all`). Each undo is appended as soon as its
+    handler is in, so one that raises leaves the caller the undos already made.
 
     Where the loop takes signal handlers, as on POSIX, they go through it, and stay installed until
-    the loop closes, so a late signal still reaches ``callback``. Where it does not, as on Windows, a plain ``signal.signal`` handler replaces the
-    process's own, ``asyncio.run``'s SIGINT handler included, and hands ``callback`` to the loop
-    thread-safely; its undo puts the previous handler back. A signal that cannot be given a
-    handler, at least off the main thread, is logged at WARNING and keeps whatever handler the
-    process already has."""
+    the loop closes, so a late signal still reaches ``callback``. Where it does not, as on Windows,
+    a plain ``signal.signal`` handler replaces the process's own, ``asyncio.run``'s SIGINT handler
+    included, and hands ``callback`` to the loop thread-safely; its undo puts the previous handler
+    back. A signal that cannot be given a handler, at least off the main thread, is logged at
+    WARNING and keeps whatever handler the process already has."""
     loop = asyncio.get_running_loop()
 
     def on_os_signal(signum: int, frame: object) -> None:
         loop.call_soon_threadsafe(callback)
 
-    undo: list[Callable[[], None]] = []
     for sig in _shutdown_signals():
         try:
             loop.add_signal_handler(sig, callback)
@@ -1280,11 +1402,10 @@ def _install_shutdown_handlers(callback: Callable[[], None]) -> list[Callable[[]
             logger.warning("supervise: no shutdown handler for %s: %s", sig.name, exc)
             continue
         undo.append(functools.partial(_restore_signal, sig, on_os_signal, previous))
-    return undo
 
 
 def _undo_all(undos: Sequence[Callable[[], None]]) -> None:
-    """Run every undo :func:`_install_shutdown_handlers` returned. One that fails is logged, and
+    """Run every undo :func:`_install_shutdown_handlers` appended. One that fails is logged, and
     the rest still run."""
     for undo in undos:
         try:
@@ -1301,6 +1422,58 @@ def _restore_signal(
     the default action is, rather than leave ``ours`` pointing at a loop about to close."""
     if signal.getsignal(sig) is ours:
         signal.signal(sig, signal.SIG_DFL if previous is None else previous)  # type: ignore[arg-type]
+
+
+class TeardownBoundedExecutor(ThreadPoolExecutor):
+    """A default executor for ``supervise``'s loop whose ``shutdown(wait=True)`` waits at most
+    ``join_timeout`` seconds for the calls still running (BACKLOG #5894).
+
+    ``asyncio.run`` ends by shutting the loop's default executor down, and waits up to 300 s for
+    it. Under ``supervise`` a call still running there is at least an abandoned CRL pass or a
+    discovery that outlived a cancel, and its worker thread cannot be cancelled. On POSIX the
+    supervisor's loop signal handlers swallow SIGINT and SIGTERM all that time. With this
+    executor the wait ends after ``join_timeout``, logged at WARNING, and the loop closes.
+
+    Known limit: the interpreter's own exit still joins every pool worker thread with no
+    timeout, so a call that never returns still holds the process after this. Only killing the
+    process bounds that."""
+
+    def __init__(self, join_timeout: float = TEARDOWN_JOIN_TIMEOUT) -> None:
+        if not (math.isfinite(join_timeout) and join_timeout >= 0):
+            raise ValueError(
+                f"join_timeout must be a finite number of seconds >= 0, got {join_timeout!r}"
+            )
+        super().__init__(thread_name_prefix="asyncio")
+        self.join_timeout = join_timeout
+        self._calls_lock = threading.Lock()
+        self._calls: set[Future[Any]] = set()
+
+    def submit[**P, T](self, fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Future[T]:
+        future = super().submit(fn, *args, **kwargs)
+        with self._calls_lock:
+            self._calls.add(future)
+        # Added after the set, so a call already finished is discarded at once rather than kept.
+        future.add_done_callback(self._settled)
+        return future
+
+    def _settled(self, future: Future[Any]) -> None:
+        with self._calls_lock:
+            self._calls.discard(future)
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        super().shutdown(wait=False, cancel_futures=cancel_futures)
+        if not wait:
+            return
+        with self._calls_lock:
+            running = set(self._calls)
+        _, unfinished = wait_for_futures(running, timeout=self.join_timeout)
+        if unfinished:
+            logger.warning(
+                "supervise: %d worker-thread call(s) still running %gs after the shutdown began; "
+                "the loop closes without them, and the process still waits for them at exit",
+                len(unfinished),
+                self.join_timeout,
+            )
 
 
 def _shutdown_signals() -> tuple[signal.Signals, ...]:

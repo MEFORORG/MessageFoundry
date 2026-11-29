@@ -904,3 +904,269 @@ def test_a_handler_not_installed_from_python_is_restored_as_the_default() -> Non
         assert signal.getsignal(signal.SIGINT) is signal.SIG_DFL
     finally:
         _restore_signals(previous)
+
+
+# BACKLOG #5894, round 2 (decided under the owner's delegation of 2026-11-29): the three review
+# findings parked on builder/b20022-supervisor, the bounded executor teardown, and a logged line
+# for every extra stop signal. No count of signals ends the process sooner.
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.asyncio
+async def test_a_signal_already_queued_when_the_crl_stop_begins_does_not_skip_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Finding 1: a signal the loop has queued, but not yet run, when the CRL stop begins runs
+    # after the stop's cut is in place and before the stop task's first step. Acting on it would
+    # cancel the stop before the runner's stop ran at all.
+    caplog.set_level(logging.INFO, logger="messagefoundry.pipeline.supervisor")
+
+    class _QuickCrlReload:
+        def __init__(self) -> None:
+            self.stopped = False
+
+        async def stop(self) -> None:
+            await asyncio.sleep(0)
+            self.stopped = True
+
+    route = _ShutdownRoute()
+    asyncio.get_running_loop().call_soon(route.fire)
+    crl = _QuickCrlReload()
+    await asyncio.wait_for(_stop_crl_reload(crl, True, route=route), 5)  # type: ignore[arg-type]
+    assert crl.stopped
+    assert "cut the wait for the CRL reload" not in caplog.text
+    assert "before the CRL reload's stop began" in caplog.text
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.asyncio
+async def test_an_outside_cancel_is_raised_once_the_drain_ends_not_turned_into_exit_0() -> None:
+    # Finding 2: a cancellation of the task running _run_supervisor, such as a wait_for timeout,
+    # is the caller's. It used to come back as exit 0, a clean shutdown.
+    proc = _Proc(exit_on_terminate=True)
+
+    async def spawn(spec: ShardSpec) -> _Proc:
+        return proc
+
+    specs = [_spec("default")]
+    sup = Supervisor(specs, spawn=_spawner(spawn), terminate_grace=0.3)
+    task = asyncio.create_task(_run_supervisor(sup, specs, install_signal_handlers=False))
+    await asyncio.wait_for(proc.waiting.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 5)
+    # The drain still ran to its end before the cancellation was raised.
+    assert proc.terminated.is_set()
+    assert proc.returncode == -15
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.asyncio
+async def test_an_outside_cancel_after_a_failed_drain_still_returns_3() -> None:
+    # A failed drain outranks the cancellation, as Supervisor.run ranks the two: a child may be
+    # running, and only exit 3 says so.
+    proc = _Proc(terminate_error=PermissionError("refused"), kill_error=PermissionError("refused"))
+
+    async def spawn(spec: ShardSpec) -> _Proc:
+        return proc
+
+    specs = [_spec("default")]
+    sup = Supervisor(specs, spawn=_spawner(spawn), terminate_grace=0.3)
+    task = asyncio.create_task(_run_supervisor(sup, specs, install_signal_handlers=False))
+    await asyncio.wait_for(proc.waiting.wait(), 5)
+    task.cancel()
+    assert await asyncio.wait_for(task, 5) == 3
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.asyncio
+async def test_a_suppressed_cancel_is_withdrawn_when_exit_3_outranks_it() -> None:
+    # Returning 3 suppresses the caller's cancellation, so the task must not still read as being
+    # cancelled, or a TaskGroup or timeout around it misreads its own state.
+    proc = _Proc(terminate_error=PermissionError("refused"), kill_error=PermissionError("refused"))
+
+    async def spawn(spec: ShardSpec) -> _Proc:
+        return proc
+
+    specs = [_spec("default")]
+    sup = Supervisor(specs, spawn=_spawner(spawn), terminate_grace=0.3)
+
+    async def run() -> tuple[int, int]:
+        code = await _run_supervisor(sup, specs, install_signal_handlers=False)
+        current = asyncio.current_task()
+        assert current is not None
+        return code, current.cancelling()
+
+    task = asyncio.create_task(run())
+    await asyncio.wait_for(proc.waiting.wait(), 5)
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()  # a second request, as a timeout and a TaskGroup abort together make
+    assert await asyncio.wait_for(task, 5) == (3, 0)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.asyncio
+async def test_a_standalone_crl_stop_whose_install_raises_still_runs_the_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from messagefoundry.pipeline import supervisor as supervisor_mod
+
+    class _QuickCrlReload:
+        stopped = False
+
+        async def stop(self) -> None:
+            self.stopped = True
+
+    def refuse(*args: object) -> None:
+        raise _InstallRefused("no handlers")
+
+    monkeypatch.setattr(supervisor_mod, "_install_shutdown_handlers", refuse)
+    crl = _QuickCrlReload()
+    with pytest.raises(_InstallRefused):
+        await _stop_crl_reload(crl, True)  # type: ignore[arg-type]
+    # The install's failure does not cancel the runner's stop before its first step.
+    assert crl.stopped
+
+
+class _RecordingCrlReload:
+    """Stands in for the CRL reload runner ``supervise`` builds, recording its start and stop."""
+
+    instances: list[_RecordingCrlReload] = []
+
+    def __init__(self, **kwargs: object) -> None:
+        self.started = False
+        self.stopped = False
+        type(self).instances.append(self)
+
+    def start(self) -> None:
+        self.started = True
+
+    async def stop(self) -> None:
+        self.stopped = True
+
+
+class _InstallRefused(RuntimeError):
+    pass
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.asyncio
+async def test_a_handler_install_that_raises_still_stops_the_crl_runner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Finding 3: supervise starts the CRL runner, then installs the shutdown handlers. An install
+    # that raised there sat outside the try whose finally stops the runner, so the runner was
+    # left running past supervise.
+    from messagefoundry.pipeline import crl_reload
+    from messagefoundry.pipeline import supervisor as supervisor_mod
+    from messagefoundry.pipeline.supervisor import supervise
+    from tests.test_supervisor import _DISCOVERY
+
+    def refuse(*args: object) -> None:
+        raise _InstallRefused("no handlers")
+
+    async def no_refusal(config: str) -> None:
+        return None
+
+    monkeypatch.setattr(_RecordingCrlReload, "instances", [])
+    monkeypatch.setattr(supervisor_mod, "discover_shard_specs", lambda *a, **k: [_spec("a")])
+    monkeypatch.setattr(supervisor_mod, "preflight_shard_config", no_refusal)
+    monkeypatch.setattr(crl_reload, "CrlReloadRunner", _RecordingCrlReload)
+    monkeypatch.setattr(supervisor_mod, "_install_shutdown_handlers", refuse)
+    with pytest.raises(_InstallRefused):
+        await asyncio.wait_for(supervise("cfg", install_signal_handlers=True, **_DISCOVERY), 5)
+    [runner] = _RecordingCrlReload.instances
+    assert runner.started
+    assert runner.stopped
+
+
+@pytest.mark.timeout(30)
+def test_each_extra_ctrl_c_on_windows_during_the_drain_is_logged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="messagefoundry.pipeline.supervisor")
+    proc = _Proc()
+    assert _two_ctrl_c_during_the_drain(proc, grace=0.3) == 0
+    lines = [r.getMessage() for r in caplog.records]
+    assert sum("draining the engine shards" in line for line in lines) == 1
+    [extra] = [line for line in lines if "shutdown signal while draining" in line]
+    assert "the stop has run" in extra and "terminate_grace (0.3s)" in extra
+    assert "further signals change nothing" in extra
+
+
+def test_signals_held_after_the_shards_stopped_are_logged_when_dropped(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.INFO, logger="messagefoundry.pipeline.supervisor")
+    route = _ShutdownRoute()
+    route.enter(lambda: False)
+    route.fire()
+    route.fire()
+    route.leave()
+    acted: list[bool] = []
+
+    def target() -> bool:
+        acted.append(True)
+        return True
+
+    route.enter(target, replay=False)
+    assert acted == []
+    assert "2 shutdown signal(s) after the engine shards stopped" in caplog.text
+    route.leave()
+    route.fire()  # no phase running, as during asyncio.run's teardown
+    assert "after the supervisor stopped" in caplog.text
+
+
+@pytest.mark.timeout(30)
+def test_the_executor_teardown_ends_within_its_bound_while_a_thread_is_blocked(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # asyncio.run waits up to 300 s for its default executor at teardown. supervise's loop runs
+    # with one whose wait is bounded, so the loop closes while a worker thread is still blocked.
+    import threading
+    import time
+
+    from messagefoundry.last_resort import run_guarded
+    from messagefoundry.pipeline.supervisor import TeardownBoundedExecutor
+
+    release = threading.Event()
+    entered = threading.Event()
+
+    def blocked() -> None:
+        entered.set()
+        release.wait(timeout=20)
+
+    async def main() -> int:
+        asyncio.get_running_loop().run_in_executor(None, blocked)  # abandoned, as a cut CRL pass
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        return 3
+
+    def timed(executor: TeardownBoundedExecutor | None) -> float:
+        # A timer releases the thread after 2 s, so an unbounded teardown takes about that long.
+        release.clear()
+        entered.clear()
+        timer = threading.Timer(2.0, release.set)
+        timer.start()
+        try:
+            started = time.monotonic()
+            assert run_guarded(main(), default_executor=executor) == 3
+            return time.monotonic() - started
+        finally:
+            release.set()
+            timer.cancel()
+
+    # CONTROL: with the stock executor, the teardown waits for the blocked thread.
+    assert timed(None) >= 1.5
+    elapsed = timed(TeardownBoundedExecutor(0.2))
+    assert elapsed < 1.5, f"teardown took {elapsed:.1f}s"
+    assert "worker-thread call(s) still running" in caplog.text
+
+
+def test_the_teardown_bound_refuses_a_value_that_is_not_one() -> None:
+    from messagefoundry.pipeline.supervisor import TeardownBoundedExecutor
+
+    for bad in (float("nan"), float("inf"), -1.0):
+        with pytest.raises(ValueError, match="join_timeout"):
+            TeardownBoundedExecutor(bad)
