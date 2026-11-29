@@ -664,6 +664,78 @@ def test_a_deny_after_an_unknown_one_keeps_the_bridge_reason_end_to_end(bridge, 
     assert specific["permissionDecisionReason"] == bridge._UNKNOWN_DECISION_REASON
 
 
+# --- A decision that ranks up carries its own usable reason, or none -----------------------------
+
+
+@pytest.mark.parametrize(
+    "earlier,extra",
+    [
+        ("allow", {"permissionDecisionReason": None}),
+        ("allow", {}),
+        ("ask", {"permissionDecisionReason": " "}),
+        ("ask", {"permissionDecisionReason": ""}),
+    ],
+    ids=["allow-then-null", "allow-then-absent", "ask-then-blank", "ask-then-empty"],
+)
+def test_a_reasonless_deny_that_ranks_up_never_keeps_the_weaker_reason(bridge, earlier, extra):
+    result: dict = {}
+    bridge.merge_output(
+        result, _permission(earlier, permissionDecisionReason="Auto-approved: read-only")
+    )
+    bridge.merge_output(result, _permission("deny", **extra))
+    assert "permissionDecisionReason" not in result["hookSpecificOutput"]
+    final = bridge._final_pre_tool_use(result)["hookSpecificOutput"]
+    assert final["permissionDecision"] == "deny"
+    assert final["permissionDecisionReason"] == bridge._DENY_REASON
+
+
+def test_a_reasonless_deny_after_an_allow_end_to_end(bridge, tmp_path):
+    allow = _permission("allow", permissionDecisionReason="Auto-approved: read-only")
+    deny = _permission("deny", permissionDecisionReason=None)
+    _write(tmp_path, _pre_tool(_prints(json.dumps(allow)), _prints(json.dumps(deny))))
+    specific = bridge.hook_output(tmp_path, _PRE_TOOL)["hookSpecificOutput"]
+    assert specific["permissionDecision"] == "deny"
+    assert specific["permissionDecisionReason"] == bridge._DENY_REASON
+
+
+@pytest.mark.parametrize("earlier", [None, "", " "], ids=["null", "empty", "blank"])
+def test_on_a_tie_a_later_deny_reason_replaces_an_earlier_unusable_one(bridge, earlier):
+    result: dict = {}
+    bridge.merge_output(result, _permission("deny", permissionDecisionReason=earlier))
+    bridge.merge_output(result, _permission("deny", permissionDecisionReason="use a worktree"))
+    assert result["hookSpecificOutput"]["permissionDecisionReason"] == "use a worktree"
+
+
+@pytest.mark.parametrize("later", [None, "", " ", [1]], ids=["null", "empty", "blank", "list"])
+def test_on_a_tie_an_unusable_later_reason_keeps_the_earlier_one(bridge, later):
+    result: dict = {}
+    bridge.merge_output(result, _permission("deny", permissionDecisionReason="use a worktree"))
+    bridge.merge_output(result, _permission("deny", permissionDecisionReason=later))
+    assert result["hookSpecificOutput"]["permissionDecisionReason"] == "use a worktree"
+
+
+@pytest.mark.parametrize("later", ["", " "], ids=["empty", "blank"])
+def test_a_blank_reason_never_replaces_the_unknown_decision_reason(bridge, later):
+    result: dict = {}
+    bridge.merge_output(result, _permission("block"))
+    bridge.merge_output(result, _permission("deny", permissionDecisionReason=later))
+    assert result["hookSpecificOutput"]["permissionDecisionReason"] == (
+        bridge._UNKNOWN_DECISION_REASON
+    )
+
+
+@pytest.mark.parametrize("reason", [[1], {"x": 1}, 0, False], ids=repr)
+def test_a_non_text_reason_with_a_decision_never_reaches_codex_elsewhere(bridge, tmp_path, reason):
+    """PermissionRequest is not text-checked, so the merge itself must not carry the reason."""
+    stray = json.dumps(_permission("deny", permissionDecisionReason=reason))
+    event = "PermissionRequest"
+    _write(tmp_path, {"hooks": {event: [{"hooks": [_prints(stray)]}]}})
+    payload = {"session_id": "x", "hook_event_name": event, "tool_name": "Bash"}
+    specific = bridge.hook_output(tmp_path, payload)["hookSpecificOutput"]
+    assert specific["permissionDecision"] == "deny"
+    assert "permissionDecisionReason" not in specific
+
+
 # --- The trial merge serialises as main prints ---------------------------------------------------
 
 

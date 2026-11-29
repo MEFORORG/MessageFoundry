@@ -362,9 +362,11 @@ def merge_output(result: dict, update: dict) -> None:
             elif key not in ("permissionDecision", "permissionDecisionReason", "decision"):
                 target[key] = value
         # An unrecognised or malformed decision is emitted as deny, ranked as one, so it fails closed:
-        # Codex does not support ask for PreToolUse. An explicit null ranks as absent, as no decision,
-        # and an explicit null reason is no reason, so it never replaces one. On a tie the earlier
-        # one, and its reason, is kept.
+        # Codex does not support ask for PreToolUse. An explicit null ranks as absent, as no decision.
+        # A reason is carried only if it is usable, a non-blank str, on every event, so a null, blank
+        # or non-text one is no reason and never replaces one. A decision that ranks up carries its
+        # own reason or none, never the weaker decision's. On a tie the earlier one is kept, and so is
+        # its reason unless it had none or had the bridge's own and the later deny has a real one.
         decision = source.get("permissionDecision")
         reason = source.get("permissionDecisionReason")
         if _rank(decision, _PERMISSION_RANKS, unknown=3) > _rank(
@@ -372,17 +374,23 @@ def merge_output(result: dict, update: dict) -> None:
         ):
             known = isinstance(decision, str) and decision in _PERMISSION_RANKS
             target["permissionDecision"] = decision if known else "deny"
-            if reason is not None:
+            if _usable_reason(reason):
                 target["permissionDecisionReason"] = reason
             elif not known:
-                # Never the weaker decision's reason, and never the raw value.
+                # Never the raw value.
                 target["permissionDecisionReason"] = _UNKNOWN_DECISION_REASON
+            else:
+                # Never the weaker decision's reason; a final deny then gets the fixed one.
+                target.pop("permissionDecisionReason", None)
         elif (
             decision == "deny"
-            and target.get("permissionDecisionReason") == _UNKNOWN_DECISION_REASON
-            and reason is not None
+            and _usable_reason(reason)
+            and (
+                not _usable_reason(target.get("permissionDecisionReason"))
+                or target.get("permissionDecisionReason") == _UNKNOWN_DECISION_REASON
+            )
         ):
-            # A real deny's reason tells the model what to do; the bridge's own does not.
+            # A real deny's reason tells the model what to do; none, or the bridge's own, does not.
             target["permissionDecisionReason"] = reason
         # PermissionRequest's decision is an object whose behavior is allow or deny, ranked the same
         # way; a malformed one is passed on, having no neutral value. On a tie the later one wins
@@ -396,6 +404,11 @@ def merge_output(result: dict, update: dict) -> None:
 _PERMISSION_RANKS = {"allow": 1, "ask": 2, "deny": 3}
 _UNKNOWN_DECISION_REASON = "Codex bridge: a hook returned an unrecognised permissionDecision"
 _BEHAVIOR_RANKS = {"allow": 1, "deny": 3}
+
+
+def _usable_reason(reason: object) -> bool:
+    """A reason worth carrying: non-blank text. A null, blank or non-text one is no reason."""
+    return isinstance(reason, str) and bool(reason.strip())
 
 
 def _rank(value: object, ranks: dict[str, int], unknown: int = 2) -> int:
@@ -703,9 +716,7 @@ def _final_pre_tool_use(result: dict) -> dict:
         # Merged from whichever hook wrote it last, so possibly absent or another event's name.
         "hookEventName": "PreToolUse",
         # A deny always carries a text reason; a hook may have given none, or a blank one.
-        "permissionDecisionReason": reason
-        if isinstance(reason, str) and reason.strip()
-        else _DENY_REASON,
+        "permissionDecisionReason": reason if _usable_reason(reason) else _DENY_REASON,
     }
     return final
 

@@ -34,9 +34,13 @@ emitted as a `permissionDecision` deny. A PreToolUse output whose final
 decision is deny keeps only `hookEventName`, set to `PreToolUse`,
 `permissionDecision`, `permissionDecisionReason` and `additionalContext` in
 `hookSpecificOutput`, and only `systemMessage`, `decision` and `reason` beside
-it. Its `permissionDecisionReason` is always text: an explicit null never
-replaces an earlier reason, and a deny left with none, or a blank one, gets a
-fixed reason. Codex's hook documentation accepts `updatedInput` only with allow, and
+it. Its `permissionDecisionReason` is always non-blank text. On every event a
+null or blank reason is no reason, and so is a non-text one except on
+PreToolUse, where it is a malformed output. No reason never replaces one,
+and a decision that outranks an earlier one carries its own reason or none,
+never the earlier one's. On a tie a later deny's reason replaces an earlier
+deny's only when that one had none or the bridge's own, and a deny left with
+no reason gets a fixed one. Codex's hook documentation accepts `updatedInput` only with allow, and
 reports `continue`, `stopReason` and `suppressOutput` on PreToolUse as a failed
 run that lets the tool run, so a losing hook's field does not undo the deny.
 A `continue: false` with no deny is passed on, and so fails open there.
