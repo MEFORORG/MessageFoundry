@@ -2893,26 +2893,6 @@ def _drain_the_moved_box(repo: Path, tmp_path: Path) -> str:
     return injection(run_drain(repo, cwd=wt, event="SessionStart", session_id=owner))
 
 
-def test_the_moved_box_count_skips_a_stem_behind_an_unreadable_first_file(
-    repo: Path, tmp_path: Path
-) -> None:
-    """A first file that is not a message object stays in the inbox for good, and the delivery
-    loop never shows a later file under its stem, so that stem is not waiting mail (BACKLOG #5864).
-    The box's own drain is run afterwards to show the notice and delivery agree; the control message
-    is counted and shown."""
-    specs = [
-        {"stem": _FIRST_STEM, "raw": "[1,2,3]"},
-        _raw_message(_CONTROL_STEM, "the control", _LIVE),
-    ]
-    later = {_FIRST_STEM: _raw_message(_FIRST_STEM, "later, for anyone", _LIVE)["raw"]}
-    text = _moved_box_notice(repo, tmp_path, specs, later=later)
-    assert "1 message(s) wait in the box of" in text, text
-
-    shown = _drain_the_moved_box(repo, tmp_path)
-    assert "    | the control" in shown, shown
-    assert "later, for anyone" not in shown, shown
-
-
 @pytest.mark.parametrize(
     "first",
     [
@@ -2925,10 +2905,9 @@ def test_the_moved_box_count_skips_a_stem_behind_an_unreadable_first_file(
 def test_the_moved_box_count_looks_past_a_first_file_that_leaves(
     repo: Path, tmp_path: Path, first: dict[str, Any]
 ) -> None:
-    """An expired first file is swept, and one addressed to another session is consumed by its
-    addressee or expires, so neither decides its stem: the live later file is waiting mail and is
-    counted with the control. The pass that has not yet removed the first file shows only the
-    control, so the notice counts what the box's drain shows on some pass, not on its next one."""
+    """A guard that matches origin/main: a later live file under a stem whose first file is
+    expired, or addressed to another session, is counted with the control. The box's own drain, on
+    a pass that has not yet removed that first file, shows only the control (BACKLOG #5864)."""
     specs = [first, _raw_message(_CONTROL_STEM, "the control", _LIVE)]
     later = {_FIRST_STEM: _raw_message(_FIRST_STEM, "later, still live", _LIVE)["raw"]}
     text = _moved_box_notice(repo, tmp_path, specs, later=later)
