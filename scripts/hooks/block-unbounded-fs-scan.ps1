@@ -1524,14 +1524,18 @@ try {
         $view = Get-BashHeredocView $cmd $bashMask
         if ($null -eq $view) { return $false }
         # The masks below cost about as much as the earlier views together, so they are built only
-        # when the view leaves visible a line every earlier scan blanked whole.
+        # when the view leaves visible a line no earlier scan read exactly as the view has it. A line
+        # a scan shows only in part, its walk blanked behind a quote the scan misread
+        # (`echo 'done'; find / -name x` after an apostrophe in a body), is not one a scan judged.
         $viewLines = $view.Split([char]10)
         $scanLines = @(foreach ($scan in $scans) { , $scan.Split([char]10) })
         $exposes = $false
         for ($i = 0; $i -lt $viewLines.Count -and -not $exposes; $i++) {
             if (-not $viewLines[$i].Trim()) { continue }
             $exposes = $true
-            foreach ($sl in $scanLines) { if ($i -lt $sl.Count -and $sl[$i].Trim()) { $exposes = $false; break } }
+            foreach ($sl in $scanLines) {
+                if ($i -lt $sl.Count -and $sl[$i] -ceq $viewLines[$i]) { $exposes = $false; break }
+            }
         }
         if (-not $exposes) { return $false }
         $before = $bounds.Count

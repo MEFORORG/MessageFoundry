@@ -1206,6 +1206,12 @@ HEREDOC_BASH_LINES_DENY = [
     pytest.param(
         "echo \\<<Z\ncat <<A <<B\nA\ncat <<C\nB\nfind /proc\nC", id="escaped-angle-before-a-gap"
     ),
+    # An earlier scan shows this walk's line only in part, the walk blanked behind the apostrophe
+    # it misread in the body, so the view must still be judged there.
+    pytest.param(
+        "cat > doc.md <<'EOF'\n    EOF\nDon't do that.\nEOF\necho 'done'; find / -name x",
+        id="walk-a-scan-shows-in-part",
+    ),
     # The line holding a shift is commands under either reading, so it is judged.
     pytest.param(
         "cat <<A <<B\nA\ncat <<C\nB\nfind /proc; echo $((1<<2))\nC", id="walk-on-the-shift-line"
@@ -2072,7 +2078,7 @@ EXPECTED_ROW_COUNTS = {
     "SITE_TEXT_ALLOW": 21,
     "HEREDOC_SUBSTITUTION_DENY": 33,
     "HEREDOC_SUBSTITUTION_ALLOW": 15,
-    "HEREDOC_BASH_LINES_DENY": 23,
+    "HEREDOC_BASH_LINES_DENY": 24,
     "HEREDOC_BASH_LINES_ALLOW": 10,
     "HEREDOC_KNOWN_GAP_ALLOW": 3,
 }
