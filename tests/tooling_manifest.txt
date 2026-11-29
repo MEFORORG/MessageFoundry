@@ -193,6 +193,7 @@ tests/test_ledger_check.py
 tests/test_ledger_check_renames.py
 tests/test_link_resolution.py
 tests/test_lint_scope_parity.py
+tests/test_mail_wake_probe.py
 tests/test_measure_store_access_exit_code.py
 tests/test_merge_gate_controls.py
 tests/test_mypy_tests_scope.py
@@ -235,6 +236,8 @@ tests/test_session_context_presence.py
 tests/test_session_mail_held.py
 tests/test_session_mail.py
 tests/test_session_mail_toplevel.py
+tests/test_session_mail_wake_mode.py
+tests/test_session_mail_watch_prompt_arming.py
 tests/test_session_mail_watch_standdown.py
 tests/test_install_coordination_retired.py
 tests/test_session_registry.py
