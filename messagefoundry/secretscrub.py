@@ -1193,10 +1193,15 @@ _CAMEL_PLAIN_KEY_VALUE, _CAMEL_KEY_VALUE_CLASSES = _narrowed_value(
 #   (``logging_setup.scrub_log_text``), so its fields are the reading before them, while the chain
 #   reads its encoded line with them as it reads any other line.
 #
-# RESIDUALS, at least: a bytes literal whose value holds ":" or "=" prints as before, and so does a
-# quoted scheme token whose padding follows a label word, a token68 followed by anything but
-# whitespace, a quote or the end, a Digest header in a dict repr or JSON, with an unquoted first
-# parameter, an absolute uri or trailing punctuation, and every shape the comparison falls back on.
+# RESIDUALS, at least: a bytes literal whose value holds ":" or "=", or a "\" escape such as
+# ``\x8f``, prints as before, and so does a quoted scheme token whose padding follows a label word,
+# a token68 followed by anything but whitespace, a quote or the end, a Digest header in a dict repr
+# or JSON, with an unquoted first parameter, an absolute uri or trailing punctuation, and every
+# shape the comparison falls back on. Widening the grammar to take any of these needs a comparison
+# that falls back per tail first: each surface keeps the reading without the tails for its WHOLE
+# text when one tail is not mask-only, so a newly taken tail that fails the comparison drops every
+# other tail in that text, and a value the narrower grammar masked prints
+# (``tests/test_secretscrub_masked_tails.py``, ``KNOWN_RESIDUALS``, pins the shapes).
 # A quoted scheme token after an EARLIER label's plain value, as in
 # ``MEFOR_X=a;authorization:"Basic x=="``, prints too: the earlier value runs on over the label and
 # no tail follows it. ``_BEARER`` still takes no braced value (BACKLOG #2966 step 3). A tail

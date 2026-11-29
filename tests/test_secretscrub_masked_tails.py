@@ -6,7 +6,8 @@ passes printed, and which each pass now writes back masked, character for charac
 Each shape below printed its value on all three surfaces before the tails: ``scrub_credentials``,
 ``redact_log_line`` and the filter chain ``_install_phi_filters`` installs. The mask-only invariant,
 the refused shapes and the guard controls are in ``tests/test_log_redaction_secret_domain.py``,
-beside the differential they extend. Every value here is synthetic.
+beside the differential they extend. ``KNOWN_RESIDUALS`` is the exception: shapes that still
+print, pinned so a fix reads red. Every value here is synthetic.
 """
 
 from __future__ import annotations
@@ -250,11 +251,10 @@ def test_the_filter_less_json_formatter_branch_is_mask_only_against_the_phi_pass
 
 
 #: Residual shapes of BACKLOG #5547 and #5548 that ``secretscrub``'s RESIDUALS comment names, with
-#: the value atoms each still prints. Batch 20023 built a widened bytes body and Digest grammar for
-#: them and reverted it after code review: each surface keeps the reading without the tails for the
-#: WHOLE line when one tail is not mask-only, so a widened tail that failed the comparison on a line
-#: holding another tail printed that other tail's value, which origin/main masked. These shapes wait
-#: on a comparison that falls back per tail.
+#: the value atoms each still prints. All but ``5547-colon`` wait on the comparison falling back per
+#: tail, which that comment says why. ``5547-colon`` is refused by the grammar itself: the label-head
+#: guard keeps ":" out of ``_BYTES_CHARS``, and ``test_the_invariant_sees_each_tail_guard_removed``
+#: in ``tests/test_log_redaction_secret_domain.py`` is that guard's positive control.
 KNOWN_RESIDUALS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("5547-padding", "password=b'zqPadVal1=='", ("zqPadVal1",)),
     ("5547-hex-escape", "token=b'zqv1\\x8fzqv2'", ("zqv1", "zqv2")),
@@ -293,6 +293,8 @@ def test_a_known_residual_shape_still_prints(
     """A pin, so a fix shows up here as a red: then move the shape to :data:`RED_SHAPES` and take it
     out of the RESIDUALS comment. A red here means the reading changed, not that a leak opened."""
     name, apply = surface
+    # With no atom both checks below hold whatever the scrub prints, so the pin would prove nothing.
+    assert len(atoms) >= 1
     assert all(atom in line for atom in atoms), (line, atoms)
     out = apply(line)
     assert all(atom in out for atom in atoms), f"{name} no longer prints {atoms}: {out!r}"
