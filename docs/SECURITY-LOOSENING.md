@@ -2702,7 +2702,8 @@ count is above `0` (vault BACKLOG #2613).
   names are the one list in `messagefoundry/engine_secrets.py`: a store key,
   `MEFOR_STORE_ENCRYPTION_KEY` or `MEFOR_STORE_ENCRYPTION_KEYS_RETIRED`, whose way in is the DPAPI
   key file ([`SERVICE.md`](SERVICE.md#protect-the-store-encryption-key-at-rest-wp-11d)) for the
-  active key and, for a retired key, the shell that runs `messagefoundry rotate-key`, and each
+  active key and, for a retired key, the environment of each command that needs it, at least
+  `messagefoundry rotate-key`, and each
   other secret-class setting, whose way in is the secrets directory that `MEFOR_SECRETS_DIRECTORY`
   names, one restricted file per setting
   ([`CONFIGURATION.md`](CONFIGURATION.md#the-secrets-directory-mefor_secrets_directory)). Every
