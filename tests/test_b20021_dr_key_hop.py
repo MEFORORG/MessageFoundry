@@ -36,8 +36,6 @@ from messagefoundry.store.keyprovider import KeyProviderError
 #: How long a blocked fake provider holds on before it gives up by itself, so a run of the old
 #: code ends instead of hanging the suite.
 _BLOCK = 2.0
-#: A caller's timeout well under _BLOCK.
-_TIMEOUT = 0.2
 
 
 class _SlowKeys:
@@ -56,9 +54,13 @@ class _SlowKeys:
         return self._answer
 
 
-async def _times_out_while_the_loop_runs(call: Any, slow: _SlowKeys) -> None:
-    """Await ``call`` under _TIMEOUT beside a ticker: the timeout fires well before ``slow`` would
-    give up, the loop ticks meanwhile, and ``slow`` ran in a daemon thread of its own."""
+async def _give_up_once_entered(
+    call: Any, entered: threading.Event
+) -> tuple[float, int, BaseException]:
+    """Run ``call`` beside a ticker and cancel it, as a caller's timeout would, once the resolve
+    has entered its provider: the seconds that took, the loop's ticks meanwhile, and the error the
+    cancel raised. Waiting for the entry, not a fixed timeout, keeps a thread that a slow runner
+    starts late from being cancelled before it runs."""
     ticks = 0
 
     async def ticker() -> None:
@@ -67,18 +69,29 @@ async def _times_out_while_the_loop_runs(call: Any, slow: _SlowKeys) -> None:
             await asyncio.sleep(0.01)
             ticks += 1
 
-    task = asyncio.create_task(ticker())
+    ticking = asyncio.create_task(ticker())
     start = time.monotonic()
+    task = asyncio.ensure_future(call)
     try:
-        with pytest.raises(TimeoutError):
-            await asyncio.wait_for(call, timeout=_TIMEOUT)
-        elapsed = time.monotonic() - start
-    finally:
+        while not entered.is_set() and time.monotonic() - start < _BLOCK:
+            await asyncio.sleep(0.01)
         task.cancel()
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await task
+        return time.monotonic() - start, ticks, caught.value
+    finally:
+        ticking.cancel()
+
+
+async def _gives_up_while_the_loop_runs(call: Any, slow: _SlowKeys) -> None:
+    """The caller gives up well before ``slow`` would, the loop ticks meanwhile, and ``slow`` ran
+    in a daemon thread of its own."""
+    try:
+        elapsed, ticks, _ = await _give_up_once_entered(call, slow.entered)
+    finally:
         slow.release.set()
     assert elapsed < _BLOCK / 2, elapsed
     assert ticks > 0
-    assert slow.entered.wait(_BLOCK)  # the thread may start after the timeout on a slow runner
     assert slow.threads[0] is not threading.main_thread()
     assert slow.threads[0].daemon
 
@@ -94,7 +107,7 @@ async def test_restore_verify_resolves_a_slow_key_off_the_loop(
         dr_backup, "_verify_archive_blocking", lambda **_kw: dr_backup.VerifyResult("PASS")
     )
     settings = StoreSettings(path=str(tmp_path / "msg.db"), key_provider="vault")
-    await _times_out_while_the_loop_runs(
+    await _gives_up_while_the_loop_runs(
         dr_backup.run_restore_verify(str(tmp_path / "a.mfbak"), store_settings=settings), slow
     )
 
@@ -112,7 +125,7 @@ async def test_a_backup_pass_resolves_a_slow_key_off_the_loop(
         config_dir=None,
         instance="dev",
     )
-    await _times_out_while_the_loop_runs(runner._do_backup(1.0), slow)
+    await _gives_up_while_the_loop_runs(runner._do_backup(1.0), slow)
 
 
 @pytest.mark.parametrize(
@@ -396,8 +409,8 @@ class _Keys(list[bytes]):
 
 
 async def test_a_key_that_lands_after_the_timeout_is_not_kept(tmp_path: Path) -> None:
-    """The key a provider answers after the caller gave up is not reachable from the timeout's
-    exception chain, which keeps the waiting frame, once the resolve's thread has ended."""
+    """The key a provider answers after the caller gave up is not reachable from the error the
+    give-up raised, which keeps the waiting frame, once the resolve's thread has ended."""
     release = threading.Event()
     made: list[weakref.ref[_Keys]] = []
     threads: list[threading.Thread] = []
@@ -414,14 +427,14 @@ async def test_a_key_that_lands_after_the_timeout_is_not_kept(tmp_path: Path) ->
 
     settings = StoreSettings(path=str(tmp_path / "msg.db"), key_provider="vault")
     try:
-        with pytest.raises(TimeoutError) as caught:
-            await asyncio.wait_for(dr_backup._resolve_off_loop(settings, resolve), _TIMEOUT)
+        _, _, error = await _give_up_once_entered(
+            dr_backup._resolve_off_loop(settings, resolve), entered
+        )
     finally:
         release.set()
-    assert entered.wait(_BLOCK)
     threads[0].join(_BLOCK)
     assert not threads[0].is_alive()
     gc.collect()
-    # The chain still holds the frame that waited; the key must not ride on it.
-    assert caught.value.__cause__ is not None
+    # The error still holds the frame that waited; the key must not ride on it.
+    assert error.__traceback__ is not None
     assert made and made[0]() is None
