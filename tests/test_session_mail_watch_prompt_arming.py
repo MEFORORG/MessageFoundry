@@ -17,10 +17,12 @@ event's own drain. The properties pinned here, each with a control where one is 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
 
+import pytest
 from _session_mail_harness import (
     HOOKS,
     SELF_ID,
@@ -32,6 +34,8 @@ from _session_mail_harness import (
     seed,
 )
 
+from tests._session_pin import seed_pin
+
 __all__ = ["repo"]  # re-exported so pytest resolves the fixture in this module
 
 pytestmark = requires_pwsh_on_windows
@@ -40,8 +44,15 @@ WATCH = HOOKS / "mail-watch.ps1"
 OTHER_SESSION = "99999999-8888-7777-6666-555555555555"
 
 
-def _start(repo_path: Path, event: str | None, max_wait: int) -> subprocess.Popen[str]:
-    payload: dict[str, str] = {"cwd": str(repo_path), "session_id": SELF_ID}
+def _start(
+    repo_path: Path,
+    event: str | None,
+    max_wait: int,
+    *,
+    cwd: Path | None = None,
+) -> subprocess.Popen[str]:
+    """``cwd`` is the payload's, where the session is NOW; the process runs in ``repo_path``."""
+    payload: dict[str, str] = {"cwd": str(cwd or repo_path), "session_id": SELF_ID}
     if event:
         payload["hook_event_name"] = event
     proc = subprocess.Popen(
@@ -142,3 +153,60 @@ def test_mail_for_another_session_neither_ends_the_watch_nor_repeats_held_mail(
     assert rc == 2, err
     assert "mine" in err, err
     assert "not for me" not in err and "held from the prompt" not in err, err
+
+
+# --------------------------------------------------------------------------------------------------
+# The box: the watcher keys it exactly as the drain does, on the worktree the session STARTED in.
+# --------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def two_worktrees(repo: Path, tmp_path: Path) -> tuple[Path, Path]:
+    base = Path(os.path.realpath(tmp_path))
+    mine, sibling = base / "mine-wt", base / "sibling-wt"
+    for wt in (mine, sibling):
+        subprocess.run(
+            ["git", "-C", str(repo), "worktree", "add", "-q", "-b", wt.name, str(wt)],
+            check=True,
+            capture_output=True,
+        )
+    return mine, sibling
+
+
+def test_after_a_cd_the_watcher_watches_the_starting_worktrees_box(
+    repo: Path, tmp_path: Path, two_worktrees: tuple[Path, Path]
+) -> None:
+    """A payload cwd in a sibling (EnterWorktree, or a `cd`) must not move the watch there.
+
+    Mail landing in the sibling's box must neither wake the session with that box's mail nor wake it
+    on the drain's moved-box notice alone; mail landing in the starting box still wakes it.
+    """
+    mine, sibling = two_worktrees
+    seed_pin(repo, mine, SELF_ID)
+    proc = _start(repo, "UserPromptSubmit", max_wait=40, cwd=sibling)
+    try:
+        _wait_armed(repo)
+        seed(repo, tmp_path, [{"body": "mail for the sibling"}], box_cwd=sibling)
+        time.sleep(4)
+        assert proc.poll() is None, "the watcher woke on the box of the worktree it moved into"
+        seed(repo, tmp_path, [{"body": "mail for mine"}], box_cwd=mine)
+    finally:
+        rc, err = _finish(proc)
+    assert rc == 2, err
+    assert "mail for mine" in err, err
+    assert "mail for the sibling" not in err and "wait in the box of" not in err, err
+
+
+def test_control_a_session_pinned_in_the_sibling_watches_the_siblings_box(
+    repo: Path, tmp_path: Path, two_worktrees: tuple[Path, Path]
+) -> None:
+    _, sibling = two_worktrees
+    seed_pin(repo, sibling, SELF_ID)
+    proc = _start(repo, "UserPromptSubmit", max_wait=30, cwd=sibling)
+    try:
+        _wait_armed(repo)
+        seed(repo, tmp_path, [{"body": "mail for the sibling"}], box_cwd=sibling)
+    finally:
+        rc, err = _finish(proc)
+    assert rc == 2, err
+    assert "mail for the sibling" in err, err

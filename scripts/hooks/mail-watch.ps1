@@ -78,13 +78,26 @@ param(
 $ErrorActionPreference = 'SilentlyContinue'
 
 try {
-    $stdinRaw = ''
-    if ([Console]::IsInputRedirected) { $stdinRaw = [Console]::In.ReadToEnd() }
-    $hook = $null
-    try { $hook = $stdinRaw | ConvertFrom-Json } catch { }
+    # THE BOX IS KEYED EXACTLY AS THE DRAIN KEYS IT: on the worktree the session STARTED in, read from
+    # its pin by the one helper both hooks use (scripts/hooks/_hookinput.ps1), never on the payload's
+    # `cwd` as it stands. After EnterWorktree or a `cd` that `cwd` names another worktree, whose box is
+    # another session's mail; a watcher keyed there would wake this session with nothing the drain
+    # will show it but the moved-box notice. Read-only, as the drain reads it, and the same input
+    # reader, so a non-ASCII path decodes identically. A Reason means the drain will read no box, so
+    # there is nothing to watch.
+    $hookInput = Join-Path $PSScriptRoot '_hookinput.ps1'
+    if (-not (Test-Path -LiteralPath $hookInput -PathType Leaf)) { exit 0 }
+    . $hookInput
+    $stdinRaw = Read-CcxHookInput
+    $session = Resolve-CcxHookSession -Text $stdinRaw -ReadOnly -AllowOutside
+    if ($session.Reason) {
+        try { [Console]::Error.WriteLine("mail-watch: not watching, the drain would read no box: $($session.Reason)") } catch { }
+        exit 0
+    }
+    $hook = $session.Payload
     if (-not $hook) { exit 0 }
 
-    $cwd = if ($hook.cwd) { [string]$hook.cwd } else { (Get-Location).Path }
+    $cwd = if ($session.Dir) { [string]$session.Dir } else { (Get-Location).Path }
 
     $common = & git -C $cwd rev-parse --path-format=absolute --git-common-dir 2>$null
     if ($LASTEXITCODE -ne 0 -or -not $common) { exit 0 }
