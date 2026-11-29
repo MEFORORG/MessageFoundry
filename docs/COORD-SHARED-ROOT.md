@@ -148,7 +148,7 @@ cross-PC false sharing, or both.
 | `mail/` | SHARED | Cross-account, and now cross-PC, messages. |
 | `claims/` (+ `.history`) | SHARED, exclusive | One item, one holder, fleet-wide. Two PCs claiming one item is the failure to prevent. |
 | `alloc/` | SHARED, exclusive | ADR numbers. The allocator has collided before; a per-PC copy would collide by design. |
-| `locks/` | FOLLOWS ITS RESOURCE | A lock lives on the same root as the thing it guards. `lock.ps1` callers must be sorted one by one. |
+| `locks/` | FOLLOWS ITS RESOURCE | A lock lives on the same root as the thing it guards. `lock.ps1` callers must be sorted one by one. Which lock a release leaves, and how to clear it, is in [WORKTREES.md](WORKTREES.md), *Creating a worktree is serialised*. |
 | `handoffs/` | SHARED | A seat can be resumed from either PC. |
 | `wiki/` (inbox) | SHARED | Korus `scripts/wiki/*.ps1` take `-StateRoot`; point it at the shared root. |
 | `wiki-cycle/` | FOLLOWS ITS RESOURCE | Korus `cycle.ps1` keeps its lock and log beside the inbox it compiles. Only one PC runs the cycle: two compile jobs drop each other's events from the open pull request, and two imports give one memory store the same label. |
@@ -173,8 +173,9 @@ The fix is part of the change, not a follow-up:
    `[Environment]::MachineName`, and its Python twin `coord_root.host()` makes the same call on a
    native Windows Python (an MSYS2 or Cygwin one cuts the DNS label to the NetBIOS form instead).
    Neither reads `$env:COMPUTERNAME`. At least mail's `from.host` still reads that variable.
-   `lock.ps1`'s holder line reads `[Environment]::MachineName`, and falls back to the variable only
-   when that call throws. `seat.ps1` already writes it into its stage log, not into the record.
+   `lock.ps1`'s holder line reads `[Environment]::MachineName`, falls back to the variable when that
+   call throws or returns nothing, and then to `unknown-host`; a release with no matching record
+   compares that name too. `seat.ps1` already writes it into its stage log, not into the record.
 2. A liveness check judges only records whose `host` is this machine. A record from another host
    reads `ON <HOST>, NOT CHECKABLE HERE`, never `GONE`.
 3. A record with no `host` is treated as this machine's, which is true of every record written

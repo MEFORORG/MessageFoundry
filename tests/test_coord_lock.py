@@ -944,3 +944,180 @@ def test_a_cleanup_delete_that_is_blocked_for_a_moment_still_removes_its_own_fil
     assert "simulated disk full on write" in proc.stderr, proc.stderr
     assert "Could not remove" not in proc.stdout + proc.stderr, proc.stdout + proc.stderr
     assert not _lock_file(repo).exists(), "the orphaned lock would wedge every later caller"
+
+
+# --------------------------------------------------------------------------------------------------
+# A release frees a lock this process owns, and never another process's
+# --------------------------------------------------------------------------------------------------
+
+# A machine-name lookup that fails, with no variable to fall back to.
+_NO_HOST = (
+    "function Get-CoordMachineName { throw [InvalidOperationException]::new('simulated') }\n"
+    "$env:COMPUTERNAME = $null\n"
+)
+
+
+def _flat(proc: subprocess.CompletedProcess[str]) -> str:
+    """All output on one line, because the host wraps a long warning."""
+    return " ".join((proc.stdout + proc.stderr).split())
+
+
+def _take_change_release(repo: Path, change: str) -> subprocess.CompletedProcess[str]:
+    """Take the lock as ``$l``, run ``change``, release it, and print whether the file is left."""
+    return _pwsh(
+        f". '{LOCK}'\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}'\n"
+        f"{change}\n"
+        "Exit-CoordLock $l\n"
+        "if (Test-Path -LiteralPath $l) { Write-Output 'LEFT' } else { Write-Output 'RELEASED' }",
+        timeout=60,
+    )
+
+
+def test_a_release_frees_a_lock_this_process_took_again_in_another_scope(
+    repo: Path, tmp_path: Path
+) -> None:
+    """The child releases and retakes the lock, so the parent's record is for a file long gone."""
+    child = tmp_path / "child.ps1"
+    child.write_text(
+        "param($Lock)\n"
+        "Exit-CoordLock $Lock\n"
+        f"$null = Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}'\n"
+        "Write-Output 'RETAKEN'\n",
+        encoding="utf-8",
+    )
+    proc = _take_change_release(repo, f"& '{child}' $l")
+    out = _flat(proc)
+    assert "RETAKEN" in proc.stdout, out
+    assert "RELEASED" in proc.stdout, out
+
+
+@pytest.mark.parametrize(
+    "owner",
+    [
+        "pid=${PID}9 host=$machine",
+        "pid=999999 host=$machine",
+        "pid=$PID host=${machine}9",
+    ],
+    ids=["pid-prefix", "pid-differs", "host-differs"],
+)
+def test_a_release_whose_record_is_stale_keeps_a_lock_whose_pid_or_host_differs(
+    repo: Path, owner: str
+) -> None:
+    """The control: the pid and host must both match in full, so pid=12 is not pid=123."""
+    proc = _take_change_release(
+        repo,
+        "$machine = [Environment]::MachineName\n"
+        f'[IO.File]::WriteAllText($l, "{owner} at=2026-07-29T00:00:00.0000000Z")',
+    )
+    out = _flat(proc)
+    assert "LEFT" in proc.stdout, out
+    assert "left the lock" in out, out
+    assert "only after confirming that pid" in out, out
+    assert _lock_file(repo).read_text(encoding="utf-8").endswith("at=2026-07-29T00:00:00.0000000Z")
+
+
+def test_an_unproven_lock_that_names_this_process_is_never_called_another_holders(
+    repo: Path,
+) -> None:
+    """No record and no host name to match on, so the file stays, but it names this process."""
+    proc = _take_change_release(
+        repo, f'$script:CoordLockWrote = @{{}}\n{_NO_HOST}Write-Output "PID=$PID"'
+    )
+    out = _flat(proc)
+    pid = proc.stdout.split("PID=")[1].split()[0]
+    assert "LEFT" in proc.stdout, out
+    assert "another holder" not in out, out
+    assert f"it names pid {pid} on host" in out, out
+    assert "could not be confirmed as the lock being released" in out, out
+    assert f"only after confirming that pid {pid} is no longer running" in out, out
+
+
+def test_a_release_matches_its_record_when_the_machine_name_is_lost(repo: Path) -> None:
+    """The control for the test above: the recorded text still proves the lock is this caller's."""
+    proc = _take_change_release(repo, _NO_HOST)
+    assert "RELEASED" in proc.stdout, _flat(proc)
+
+
+@pytest.mark.parametrize("change", ["", "$script:CoordLockWrote = @{}\n"], ids=["record", "none"])
+def test_a_release_of_an_emptied_lock_says_how_to_clear_it(repo: Path, change: str) -> None:
+    """An empty file never names a holder, so waiting for one is no remedy. A missing record must
+    not match the empty text."""
+    proc = _take_change_release(repo, f"{change}[IO.File]::WriteAllText($l, '')")
+    out = _flat(proc)
+    assert "LEFT" in proc.stdout, out
+    assert "read but did not match" in out, out
+    assert "only after confirming that no session" in out, out
+    assert "Remove-Item -LiteralPath" in out, out
+    assert "another holder" not in out, out
+
+
+# A read handle without delete sharing, so every delete fails until the test closes it.
+_BLOCK_DELETE = "[IO.File]::Open({path}, 'Open', 'Read', 'ReadWrite')"
+
+
+def test_a_release_retry_deletes_only_the_text_its_first_read_found(repo: Path) -> None:
+    """The first delete is blocked, and then this process's other code takes the lock. The retry
+    must leave that newer lock, as main's one attempt did."""
+    proc = _take_change_release(
+        repo,
+        f"$block = {_BLOCK_DELETE.format(path='$l')}\n"
+        '$newer = "$(Get-CoordLockOwner)at=newer"\n'
+        "function Start-Sleep { [IO.File]::WriteAllText($l, $newer); $block.Dispose() }",
+    )
+    out = _flat(proc)
+    assert "LEFT" in proc.stdout, out
+    assert _lock_file(repo).read_text(encoding="utf-8").endswith("at=newer"), out
+    assert "another holder" not in out, out
+
+
+# Writes NUL bytes in place of the line, as when a file's length reached the disk and its data did
+# not, and then fails.
+_ZERO_FILLING_STREAM = r"""
+Add-Type -TypeDefinition @'
+using System.IO;
+public class B6ZeroFillingStream : FileStream {
+    public B6ZeroFillingStream(string p)
+        : base(p, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite) { }
+    public override void Write(byte[] b, int o, int c) {
+        base.Write(new byte[c], 0, c); base.Flush();
+        throw new IOException("simulated zero-filled write");
+    }
+}
+'@
+"""
+
+
+def test_a_failed_write_cleanup_removes_a_zero_filled_file(repo: Path, shell: str) -> None:
+    """Its bytes are no prefix of the line, but this call made it, so it must not wedge the next."""
+    script = (
+        f". '{LOCK}'; {_ZERO_FILLING_STREAM}\n"
+        "function Open-CoordLockFile([string]$Path) { New-Object B6ZeroFillingStream $Path }\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}'; Write-Output 'ACQUIRED'"
+    )
+    proc = _pwsh(script, shell=shell, timeout=60)
+    assert "ACQUIRED" not in proc.stdout, proc.stdout
+    assert "simulated zero-filled write" in proc.stderr, proc.stderr
+    assert not _lock_file(repo).exists(), "the orphaned lock would wedge every later caller"
+    following = acquire(repo)
+    assert "ACQUIRED" in following.stdout, following.stderr
+
+
+def test_a_failed_write_cleanup_retry_keeps_a_lock_that_took_its_files_place(repo: Path) -> None:
+    """The control: only the first attempt is unchecked. Its delete is blocked, another holder's
+    line then replaces the text, and the retry must leave that lock alone."""
+    lock = _lock_file(repo)
+    script = (
+        f". '{LOCK}'; {_ZERO_FILLING_STREAM}\n"
+        "function Open-CoordLockFile([string]$Path) { "
+        "$s = New-Object B6ZeroFillingStream $Path; "
+        f"$script:block = {_BLOCK_DELETE.format(path='$Path')}; $s }}\n"
+        "function Start-Sleep { "
+        f"[IO.File]::WriteAllText('{lock}', '{_HOLDER}'); $script:block.Dispose() }}\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}'; Write-Output 'ACQUIRED'"
+    )
+    proc = _pwsh(script, timeout=60)
+    out = _flat(proc)
+    assert "ACQUIRED" not in proc.stdout, out
+    assert "Left the 't' lock" in out, out
+    assert lock.read_text(encoding="utf-8") == _HOLDER

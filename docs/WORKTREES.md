@@ -1476,6 +1476,21 @@ in a cross-session mutex ([../scripts/coord/lock.ps1](../scripts/coord/lock.ps1)
 atomic exclusive-create as `claim.ps1`. It **retries and never steals**: on timeout it fails loudly and
 names the holder, because breaking a lock you cannot prove is abandoned re-opens the very race it exists
 to close — and on this host there is no reliable liveness signal to prove it with.
+**A release refuses too.** `Exit-CoordLock` deletes a lock file it can read only when the file holds the
+text that take wrote, or starts with this process's pid and host; where it cannot read the file, its
+first attempt still deletes it. It leaves any other file in place and warns, and a failed take can leave
+one the same way when its first delete did not work. Later takes time out until that file goes. To clear
+it (on any doubt, leave it):
+
+1. Read the file that the warning names, and note its text and `LastWriteTime`.
+2. If it names a pid and a host, run `Get-Process -Id <pid>` on that host. If that finds a process, wait
+   for it to end, even if it is the process that warned. Once no process has that pid, go to step 4.
+3. Otherwise, go on only when no session on any machine that uses this clone is running what the lock
+   guards. For `worktree-add.lock` that is `new.ps1`, which `spawn.ps1` and `rescue.ps1` also run. This
+   is the check for a file that is empty or cannot be read, for a host you cannot check (as with
+   `unknown-host`), and for a process that never ends, because the pid may have been reused.
+4. Read the file again. If its text or `LastWriteTime` has changed, another holder may have it, so start
+   again. Otherwise delete it with `Remove-Item -LiteralPath '<path>'`.
 
 **Cross-session staging guard.** A `PreToolUse` hook in the tracked `.claude/settings.json`
 ([../scripts/hooks/block-blanket-git-stage.ps1](../scripts/hooks/block-blanket-git-stage.ps1)) refuses

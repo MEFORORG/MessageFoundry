@@ -86,25 +86,30 @@ function Test-CoordBytePrefix([byte[]]$Prefix, [byte[]]$Whole) {
     return $true
 }
 
-# What each successful Enter-CoordLock in this scope wrote, by full path, so a release can tell its own
-# lock from one that took its place. Every use is guarded: $script: is dynamic, so a script that did
-# not dot-source this file can be the scope it names.
+# What each successful Enter-CoordLock in this scope wrote, by full path, so a release still knows its
+# own lock when the owner line it computes has changed since, as when the machine-name lookup fails.
+# Every use is guarded: $script: is dynamic, so a script that did not dot-source this file can be the
+# scope it names. So a record can outlive its lock, and one that does not match proves nothing.
 $script:CoordLockWrote = @{}
 
 # Deletes a lock file this process made. Returns 'gone' once no file is at the path, 'other' when the
-# file there is not this caller's and so is left alone, and 'stuck' when it could not be deleted.
+# file there was not shown to be this caller's and so is left, and 'stuck' when it could not be deleted.
 #
 # One failed delete used to leave the lock behind for good, naming a holder that had let go: a delete
 # fails while another process has the file open without delete sharing, such as a scanner, or while
 # the file is read-only. So it retries for 2 s, clearing read-only as Remove-Item -Force did. Before
-# every attempt it reads the file and deletes it only when the read shows it is this caller's.
-# Ownership is the exact text the call wrote ($Wrote), a byte prefix of it for a write that failed
-# part way (-Partial), or, with no $Wrote, a line that names this process.
+# every attempt it reads the file and deletes it only when the read shows it is this caller's, except
+# that the first attempt also deletes a file it cannot read and, under -Partial, any file at all.
+# Ownership is the exact text the call wrote ($Wrote) or a line that names this process, so a lock
+# this process took again elsewhere counts too; once a read has shown it, a retry deletes only that
+# same text. After a write that failed part way (-Partial) it is a byte prefix of $Wrote. A failed
+# write can also leave bytes that are no prefix, such as zeros, which is why the first attempt there
+# is not checked.
 #
-# THIS NARROWS A STEAL, IT DOES NOT PREVENT ONE. At least two ways remain for a lock someone removed
-# by hand and another session then took to be deleted here: the read and the delete are two calls,
-# so a replacement made between them is deleted unread; and a file it cannot read is deleted on the
-# caller's word on the first attempt, as the single attempt always did (it is waited on after that).
+# THIS NARROWS A STEAL, IT DOES NOT PREVENT ONE. At least three ways remain for a lock someone removed
+# by hand and another session then took to be deleted here: a replacement made between the read and
+# the delete, which are two calls, is deleted unread; and each of the two first-attempt exceptions
+# above can delete one, a risk main's single attempt always ran.
 # Off Windows FileShare.None is advisory, so a new holder's file can read as empty or unreadable.
 function Remove-CoordLockFile([string]$Path, [string]$Wrote, [switch]$Partial) {
     # One resolution for the reads, the delete and Test-Path alike.
@@ -113,15 +118,18 @@ function Remove-CoordLockFile([string]$Path, [string]$Wrote, [switch]$Partial) {
     $wroteBytes = [System.Text.Encoding]::UTF8.GetBytes($Wrote)
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $first = $true
+    $judged = $null
     while ($true) {
         if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'gone' }
         $bytes = Read-CoordLockBytes $Path
-        if ($null -ne $bytes) {
+        if ($null -ne $bytes -and -not ($Partial -and $first)) {
             $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+            # $Wrote is tested first because no record arrives as '', which an empty file would match.
             $mine = if ($Partial) { Test-CoordBytePrefix $bytes $wroteBytes }
-            elseif ($Wrote) { $text -ceq $Wrote }
-            else { $text.StartsWith($owner, [System.StringComparison]::Ordinal) }
+            elseif ($null -ne $judged) { $text -ceq $judged }
+            else { ($Wrote -and $text -ceq $Wrote) -or $text.StartsWith($owner, [System.StringComparison]::Ordinal) }
             if (-not $mine) { return 'other' }
+            $judged = $text
         }
         if ($null -ne $bytes -or $first) {
             try { [System.IO.File]::Delete($Path); return 'gone' }
@@ -284,10 +292,10 @@ function Enter-CoordLock {
         } finally {
             if (-not $recorded) {
                 try { $fs.Dispose() } catch { Write-Verbose "lock stream close failed: $_" }
-                # This call's file holds at most a prefix of the line, empty where nothing was written.
                 $removed = Remove-CoordLockFile $lock -Wrote $whoText -Partial
                 if ($removed -eq 'other') {
-                    Write-Warning "Left the '$safe' lock at '$lock' alone: its text is not what this call wrote, so it may be another holder's."
+                    Write-Warning ("Left the '$safe' lock at '$lock' alone: its text is not what this call wrote, " +
+                        "so it may not be this call's. docs/WORKTREES.md, 'Creating a worktree is serialised', says how to clear it.")
                 }
                 elseif ($removed -ne 'gone') {
                     Write-Warning "Could not remove the '$safe' lock this call created. Remove it by hand: $lock"
@@ -326,21 +334,21 @@ function Exit-CoordLock {
     try { $removed = Remove-CoordLockFile $path -Wrote $wrote } catch { $removed = 'stuck' }
     if ($removed -eq 'gone') { return }
     $message = if ($removed -eq 'other') {
-        # Another holder's lock is very likely live, so the advice names it and asks for proof that it
-        # is gone, never for a bare removal.
+        # A lock left alone may be live, so the advice asks for proof that nobody holds it, never for a
+        # bare removal. It never says whose the lock is, because it can be this process's own.
         $line = Read-CoordLockText $path
-        $holder = if ($line -match 'pid=(\S+) host=(\S+)') { "pid $($Matches[1]) on host $($Matches[2])" } else { $null }
-        if ($holder) {
-            "Exit-CoordLock: left the lock at '$path' alone: it names another holder, $holder. Remove it " +
-            "only after confirming that pid $($Matches[1]) is no longer running on host $($Matches[2]): " +
-            "Remove-Item -LiteralPath '$path'"
+        if ($line -match 'pid=(\S+) host=(\S+)') {
+            $why = "it names pid $($Matches[1]) on host $($Matches[2])"
+            $proof = "pid $($Matches[1]) is no longer running on host $($Matches[2])"
         }
         else {
-            $how = if ($null -ne $line) { "its line was read but did not match 'pid=<n> host=<name>'" }
+            $why = if ($null -ne $line) { "its line was read but did not match 'pid=<n> host=<name>'" }
             else { "it could not be read again" }
-            "Exit-CoordLock: left the lock at '$path' alone: it does not name this caller, and $how, so " +
-            "leave it until its holder can be named and confirmed gone."
+            $proof = "no session, on any machine that uses this clone, is running what it guards"
         }
+        "Exit-CoordLock: left the lock at '$path' alone: $why, and it could not be confirmed as the lock " +
+        "being released. Remove it only after confirming that ${proof}: Remove-Item -LiteralPath '$path' " +
+        "(steps: docs/WORKTREES.md, 'Creating a worktree is serialised')"
     }
     else {
         "Exit-CoordLock: could not remove the lock at '$path'. If no session is inside its critical " +
