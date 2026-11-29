@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import copy
 import datetime
 import json
 import os
@@ -28,6 +29,7 @@ import re
 import sys
 import tomllib
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -194,10 +196,11 @@ _OPTIONAL_ORDERED = ("residual", "reviewed_by")
 #: `absence[].pattern`, and their siblings) are free text this tuple does not name. An enumeration
 #: that calls itself complete is the liability SDS-3.6 names.
 #:
-#: ONE guard reads the tuple now: the `anchor_repair` byte-identity check. The banned-glyph scan
+#: NO GUARD READS THE TUPLE NOW. The `anchor_repair` byte-identity check read it until BACKLOG
+#: #5867, and now holds every field a repair does not re-point, a superset of it. The banned-glyph scan
 #: read it until BACKLOG #1884, and before that read `residual` alone (#1333) -- a narrow mouth each
 #: time. It now scans everything the payload writes (`_written_text`), a superset of this tuple, and
-#: no longer skips itself under `anchor_repair`, so narrowing this tuple cannot open the scan.
+#: no longer skips itself under `anchor_repair`, so narrowing this tuple opens neither guard.
 #:
 #: Tests still pin the scan on each of these five, the byte-identity loop, and the membership of
 #: this tuple itself. The tuple needs its own arm because the tests parametrize OVER it: shrink it
@@ -241,6 +244,21 @@ def _held(key: str, payload: dict[str, Any], live: dict[str, Any]) -> bool:
     return _same(payload[key], live.get(key, _ABSENT))
 
 
+def _held_as_written(key: str, payload: dict[str, Any], live: dict[str, Any]) -> bool:
+    """`_held`, except that an ordered field `render` coerces is compared as it is written: `level`
+    through `int()` and the rest of them as strings. `level = "1"` over a record's `1` writes the
+    same bytes, and refusing it is the false refusal the type guard's `_ORDERED` exclusion avoids.
+    The two optional ordered fields are compared exactly, because `render` writes an empty one as
+    nothing and a table as a table."""
+    if key not in payload or key not in live or key not in _ORDERED or key in _OPTIONAL_ORDERED:
+        return _held(key, payload, live)
+    coerce: Callable[[Any], object] = int if key == "level" else str
+    try:
+        return coerce(payload[key]) == coerce(live[key])
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 #: Keys the WRITER CONSUMES AS INSTRUCTIONS rather than storing as record fields (BACKLOG #1369).
 #:
 #: `--allow-retirement` requires the payload to DECLARE what it is retiring, and `:468` reads that
@@ -269,7 +287,7 @@ def _held(key: str, payload: dict[str, Any], live: dict[str, Any]) -> bool:
 #: the next write. Cheap and loud against expensive and silent.
 #:
 #: `anchor_repair` was the one it missed. The same function consumes it as an instruction -- it
-#: relaxes the `reviewed_by` guard for exactly one run -- and nothing reads it back, so it
+#: lets one run omit `reviewed_by` and `residual` -- and nothing reads it back, so it
 #: sat in the record FREEZING the cell: a later ordinary residual correction, authored from the live
 #: cell and therefore carrying the flag forward, is refused with "declared anchor_repair but
 #: 'residual' differs from the record". That is the #1333 freeze shape, reintroduced through a
@@ -965,12 +983,14 @@ def main(argv: list[str] | None = None) -> int:
     live_ids = [x["id"] for x in live_list]
 
     problems: list[str] = []
+    # What a declared repair may change: its anchors, its witness date, and the controls `render`
+    # consumes. Everything else is held to the record (BACKLOG #5867).
+    repointed = {"id", _REPAIR_WITNESS, *_SUBTABLES, *_control_keys()}
     for c in payload:
         live = live_cells.get(c.get("id"), {})
         # An ANCHOR REPAIR re-points citations after the code moved; it must not touch anything else.
         # Declaring it lets the payload omit `reviewed_by` and `residual`, and buys that by holding
-        # every field it does not re-point to the record, so an existing empty `reviewed_by` is
-        # preserved rather than invented. The glyph scan still runs.
+        # every field it does not re-point to the record. The glyph scan still runs.
         anchor_repair = bool(c.get("anchor_repair"))
         if anchor_repair:
             # AN OMITTED OPTIONAL FIELD TAKES THE RECORD'S VALUE HERE, ONCE, SO EVERY CHECK BELOW AND
@@ -978,12 +998,13 @@ def main(argv: list[str] | None = None) -> int:
             # payload alone and writes nothing for an absent one, so the key-set guard refused the
             # omission as field loss, and the `na` rationale check refused an omitted `residual`.
             # Only an absent key is filled: a stated empty value is a change, and is refused as one.
-            # A legacy plain-string `reviewed_by` is left in the record, where its own refusal names it.
+            # A legacy plain-string `reviewed_by` is left in the record, where its own refusal names
+            # it. A copy, so the payload never shares an object with the record it is checked against.
             for f in _OPTIONAL_ORDERED:
                 kept = live.get(f, _ABSENT)
                 legacy = f == "reviewed_by" and isinstance(kept, str) and bool(kept.strip())
                 if f not in c and kept is not _ABSENT and not legacy:
-                    c[f] = kept
+                    c[f] = copy.deepcopy(kept)
         if live.get("anchor_repair"):
             # GATED ON THE RECORD, NOT ON THE PAYLOAD, and that is the whole correction. Gating on
             # both meant the note fired only where the flag was ALSO declared -- the rare path -- and
@@ -1001,47 +1022,25 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     "        The payload ALSO declares it. If that was an echo of the live cell "
                     "rather than a fresh repair, drop it and re-run -- while it is set, every "
-                    "prose field must stay byte-identical or this run refuses."
+                    "field but the anchors and the repair date must match the record or this "
+                    "run refuses."
                 )
         if anchor_repair:
-            # Assert byte-identity on EVERY prose-bearing field. Holding only verdict+residual was
-            # sound by argument -- the writer never rewrites the others -- but an argument is worth
-            # less than a check, and it left the next reader to reconstruct why two were sufficient.
+            # ONE LOOP HOLDS EVERY FIELD A REPAIR DOES NOT RE-POINT (BACKLOG #5867). `repointed`
+            # names what a repair may change, so a key nobody listed is held by default: before
+            # this a repair could move the level or the verification stamps, add a posture, or
+            # close the cell by setting `decision_closed`. A pass that only repairs anchors moves
+            # neither stamp (docs/ASVS-ASSESSMENT-METHOD.md section 3.1). An omitted key is carried,
+            # so it is held; a key the record lacks is a change, an empty string included.
             #
             # The glyph scan below runs here too, and finds nothing on these fields because they
             # equal the record; it is what covers the evidence a repair DOES rewrite (#1884).
-            for f in _PROSE_FIELDS:
-                if c.get(f, live.get(f, "")) != live.get(f, ""):
-                    problems.append(
-                        f"{c.get('id')}: declared anchor_repair but {f!r} differs from the record; "
-                        "that is a rescore, not a repair"
-                    )
-            if c.get("verdict") != live.get("verdict"):
-                problems.append(
-                    f"{c.get('id')}: declared anchor_repair but the verdict differs from the "
-                    "record; that is a rescore, not a repair"
-                )
-            # EVERY OTHER FIELD IS HELD TOO (BACKLOG #5867). The set below names what this loop does
-            # not hold: what a repair re-points or dates, what the checks above already hold, and the
-            # controls `render` consumes. A key nobody listed is held by default: before this a repair
-            # could move the level, add a posture, or close the cell by setting `decision_closed`. An
-            # omitted key is carried by `render`, so it is held; a key the record lacks is a change.
-            not_held_here = {
-                "id",
-                "verdict",
-                "last_verified",
-                "verified_at",
-                _REPAIR_WITNESS,
-                *_PROSE_FIELDS,
-                *_SUBTABLES,
-                *_control_keys(),
-            }
             for key in c:
-                if key not in not_held_here and not _held(key, c, live):
+                if key not in repointed and not _held_as_written(key, c, live):
+                    what = "the verdict" if key == "verdict" else _printable(repr(key))
                     problems.append(
-                        f"{c.get('id')}: declared anchor_repair but {_printable(repr(key))} differs "
-                        "from the record; a repair changes only its anchors, its dates and "
-                        "verified_at"
+                        f"{c.get('id')}: declared anchor_repair but {what} differs from the "
+                        "record; that is a rescore, not a repair"
                     )
         # THE REPAIR WITNESS IS THE PAYLOAD'S, AND IT NEVER MOVES BACKWARDS (BACKLOG #2865). A
         # declared repair must date itself, with a real date, not in the future, and no earlier
