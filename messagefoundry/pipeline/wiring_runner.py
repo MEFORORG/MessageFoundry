@@ -938,11 +938,24 @@ class _EngineCause(Enum):
 
 
 #: How a permanent-refusal line ends, by whether the store wrote the dead-letter (BACKLOG #5724):
-#: a row another writer already settled, or one the epoch fence rolled back, is left as it was. The
-#: second wording never contains the first, so a search for the first finds only rows written.
+#: a row another writer already settled keeps its state, and one whose write the epoch fence rolled
+#: back is re-pended (ADR 0157 D1; best-effort, so a failed re-pend leaves it for recovery). The
+#: not-written wordings never contain the first, so a search for it finds only rows written; a
+#: batch line that counts some members written names them with it.
 _DEAD_LETTERED: Final = "dead-lettered"
-_NOT_DEAD_LETTERED_TAIL: Final = "already settled or not written by this call"
-_NOT_DEAD_LETTERED: Final = f"left as it was: {_NOT_DEAD_LETTERED_TAIL}"
+_NOT_DEAD_LETTERED_TAIL: Final = "already settled or gone, or rolled back by the epoch fence and re-pended for the current leader"
+_NOT_DEAD_LETTERED: Final = f"not written by this call: {_NOT_DEAD_LETTERED_TAIL}"
+
+
+def _batch_dead_letter_tail(written: int, members: int) -> str:
+    """How a batch refusal line ends, by how many of its ``members`` the store wrote. None written
+    takes the not-written wording (BACKLOG #5724). The fence rolls a batch back whole, so when some
+    were written the rest were skipped as settled or gone, never fenced."""
+    if written == members:
+        return _DEAD_LETTERED
+    if written == 0:
+        return f"no member written by this call: {_NOT_DEAD_LETTERED_TAIL}"
+    return f"{written} of them {_DEAD_LETTERED}, the rest already settled or gone"
 
 
 class _RefusalLog:
@@ -12232,13 +12245,15 @@ class RegistryRunner:
                 )
                 self._hold_for_operator(name, "outbound")
                 return _ItemOutcome.STOPPED, None
+            wrote = await self.store.dead_letter_now(item.id, f"internal error: {safe_exc(exc)}")
+            # BACKLOG #5724: the line says what the store wrote, so it follows the write.
             log.warning(
-                "delivery worker %r: internal error delivering %s (%s); dead-lettering",
+                "delivery worker %r: internal error delivering %s (%s); %s",
                 name,
                 item.id,
                 type(exc).__name__,
+                _DEAD_LETTERED if wrote else _NOT_DEAD_LETTERED,
             )
-            await self.store.dead_letter_now(item.id, f"internal error: {safe_exc(exc)}")
         else:
             # #46: a successful delivery means the lane is up — edge-trigger
             # connection_restored if it had been marked down (no-op otherwise). Not for a send
@@ -12668,9 +12683,7 @@ class RegistryRunner:
                     name,
                     len(ids),
                     ids[0],
-                    _DEAD_LETTERED
-                    if written == len(ids)
-                    else f"{written} of them {_DEAD_LETTERED}, the rest left as they were: {_NOT_DEAD_LETTERED_TAIL}",
+                    _batch_dead_letter_tail(written, len(ids)),
                 )
                 if self._config_fault_lane_down(name, connector, exc):  # as the single row
                     self._note_lane_config_fault(name, ids[0], exc)
@@ -12749,16 +12762,17 @@ class RegistryRunner:
                 )
                 self._hold_for_operator(name, "outbound")
                 return _ItemOutcome.STOPPED, None
+            written = await self.store.dead_letter_batch(
+                ids, _member_error(f"internal error: {safe_exc(exc)}", current)
+            )
+            # BACKLOG #5724: as the single row, the line counts what the store wrote.
             log.warning(
-                "delivery worker %r: framing/internal error delivering a batch of %d (%s%s); "
-                "dead-lettering",
+                "delivery worker %r: framing/internal error delivering a batch of %d (%s%s); %s",
                 name,
                 len(ids),
                 type(exc).__name__,
                 member,
-            )
-            await self.store.dead_letter_batch(
-                ids, _member_error(f"internal error: {safe_exc(exc)}", current)
+                _batch_dead_letter_tail(written, len(ids)),
             )
         else:
             if gated:

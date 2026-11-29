@@ -468,3 +468,60 @@ def test_the_table_forgets_only_pairs_that_carry_nothing(
     assert set(refusals._state) == {("a", "AR", False), ("d", "AR", False)}  # b, c held nothing
     refusals.warning("a", _nak("AR"), 1, "refused on %s", "a")
     assert "(5 more row(s) refused with this code" in caplog.records[-1].getMessage()
+
+
+# --- the line says what the store wrote (BACKLOG #5724, review F1, F3 and F6) -------------------
+
+
+def test_the_batch_tail_words_each_outcome() -> None:
+    from messagefoundry.pipeline.wiring_runner import (  # noqa: PLC0415
+        _DEAD_LETTERED,
+        _NOT_DEAD_LETTERED,
+        _batch_dead_letter_tail,
+    )
+
+    assert _batch_dead_letter_tail(3, 3) == _DEAD_LETTERED
+    assert (
+        _batch_dead_letter_tail(2, 3) == "2 of them dead-lettered, the rest already settled or gone"
+    )
+    none = _batch_dead_letter_tail(0, 3)
+    assert none.startswith("no member written by this call") and "re-pended" in none
+    # A search for "dead-lettered" finds only lines that wrote something (review F1).
+    assert _DEAD_LETTERED not in none and _DEAD_LETTERED not in _NOT_DEAD_LETTERED
+    assert "re-pended" in _NOT_DEAD_LETTERED  # a fenced row is not left as it was (review F3)
+
+
+class _Crashes:
+    """A connector whose send fails with an engine-side error, so the internal-error arm runs."""
+
+    async def send(self, payload: str) -> None:
+        raise RuntimeError("synthetic")
+
+    async def aclose(self) -> None:
+        return None
+
+
+@pytest.mark.parametrize("connector", [_Refuses, _Crashes], ids=["permanent", "internal"])
+async def test_a_batch_the_store_wrote_none_of_says_so(
+    store: MessageStore,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    connector: type,
+) -> None:
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    async def writes_none(*_a: object, **_kw: object) -> int:
+        return 0  # every member already settled, or the fence rolled the batch back
+
+    monkeypatch.setattr(store, "dead_letter_batch", writes_none)
+    runner = _batch_runner(store, connector())
+    await _run_one_batch(store, runner, [_adt(n) for n in (1, 2)])
+
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == LOGGER and "a batch of 2" in r.getMessage()
+    ]
+    assert len(lines) == 1, lines
+    assert "no member written by this call" in lines[0] and "dead-lettered" not in lines[0]
+    _assert_no_token(caplog.records)
