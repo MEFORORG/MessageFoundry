@@ -165,6 +165,8 @@ async def test_a_refused_update_keeps_its_own_refusal_when_the_role_list_fails_i
     assert ok.status_code == 400 and refusal in ok.text and "User: intact" in ok.text  # control
     assert r.status_code == 400 and _is_page(r)
     assert refusal in r.text and "stand-in" not in r.text
+    # The refused page, not a detail page with no roles to save.
+    assert "could not be shown" in r.text and "User: intact" not in r.text
 
 
 async def test_a_refused_federated_link_keeps_its_own_refusal_when_the_page_read_is_unavailable(

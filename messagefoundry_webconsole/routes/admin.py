@@ -79,9 +79,9 @@ from ._common import _form_pairs
 
 _log = logging.getLogger(__name__)
 
-#: The text a re-render's page shows for a store refusal from its read, which carries no status of
-#: its own (BACKLOG #5559 added item 7).
-_READ_FAILED = "the account could not be read; try again"
+#: The text a re-render's page shows for a store refusal from one of its reads, the account or the
+#: role list, which carries no status of its own (BACKLOG #5559 added item 7).
+_READ_FAILED = "the account's page could not be read; try again"
 
 register_ui_action(
     r"^/ui/users/new$",
