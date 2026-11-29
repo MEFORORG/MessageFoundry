@@ -3333,13 +3333,9 @@ POWERSHELL_OPERATION_INVENTORY: dict[str, frozenset[str]] = {
     # Fixed-length file names for a session's worktree pin and a notice's throttle stamp, from a
     # session id or a notice key.
     "scripts/hooks/_hookinput.ps1": frozenset({"hash:SHA256"}),
-    # An integrity check on the wake delivery file, not a secret and not a signature. In wake mode
-    # with -WakeOut, the drain writes the delivery text to a file in the session's box and prints
-    # its SHA-256 on stdout, the watcher's own pipe; mail-watch.ps1 hashes the file it reads back
-    # and forwards it only on an exact match, so a file another box writer changed after the write
-    # is not forwarded.
-    # It proves only that the bytes read back are the bytes the drain wrote; whoever can run code as
-    # this session can also run the drain.
+    # SHA-256 of the -WakeOut delivery file, compared by mail-watch.ps1 before it forwards the
+    # file. Not a secret and not a signature; what it does and does not protect is in
+    # mail-drain.ps1's -Wake block.
     "scripts/hooks/mail-drain.ps1": frozenset({"hash:SHA256"}),
     # The other half of the same check: the SHA-256 of the wake file it read back, compared with the
     # one the drain printed.
