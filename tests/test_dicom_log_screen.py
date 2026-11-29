@@ -1900,3 +1900,36 @@ def test_a_screen_that_falls_back_logs_a_constant_line(
     lines = [r.getMessage() for r in caplog.records if r.name == dicom_module.logger.name]
     assert any("a constant stands in" in line for line in lines)  # CONTROL
     assert not any(_UID in line for line in lines)
+
+
+@pytest.mark.parametrize("raised", [RuntimeError, MemoryError])
+def test_a_fallback_whose_log_line_raises_leaks_no_library_exception(
+    raised: type[BaseException], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A host's logging can raise, and the fallback's line is written while the library's exception
+    # is still being handled.
+    monkeypatch.setattr(dicom_module, "_safe_library_exc", _raiser(RuntimeError(_UID)))
+    monkeypatch.setattr(dicom_module.logger, "debug", _raiser(raised(_UID)))
+    with pytest.raises((dicom_module.DicomLibraryError, MemoryError)) as caught:
+        dicom_module._call_screened(_raiser(RuntimeError(_UNPINNED)))
+    assert isinstance(caught.value, raised if raised is MemoryError else Exception)  # CONTROL
+    assert caught.value.__context__ is None
+    assert _UID not in "".join(traceback.format_exception(caught.value))
+
+
+def test_a_delivery_error_whose_scrub_raises_leaks_no_library_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from messagefoundry.transports.base import DeliveryError
+
+    monkeypatch.setattr(dicom_module, "_library_cause_class", _raiser(MemoryError(_UID)))
+
+    def fail() -> None:
+        raise DeliveryError("the peer refused the store") from RuntimeError(_UNPINNED)
+
+    with pytest.raises(DeliveryError) as raised:
+        dicom_module._call_screened(fail)
+    assert "the peer refused the store" in str(raised.value)  # CONTROL: its own engine text
+    assert type(raised.value.__cause__) is dicom_module._LibraryCause
+    assert raised.value.__context__ is None
+    assert _UID not in "".join(traceback.format_exception(raised.value))
