@@ -234,7 +234,8 @@ export function escapesByLink(ws: string | undefined, value: string, win32: bool
   if (ws === undefined) {
     return false;
   }
-  if (win32 && committedRelativePath(ws, value) === undefined) {
+  const rel = committedRelativePath(ws, value);
+  if (win32 && rel === undefined) {
     const opened = win32OpenedSpelling(ws, value);
     if (opened === null) {
       return true;
@@ -245,12 +246,17 @@ export function escapesByLink(ws: string | undefined, value: string, win32: bool
       return climbs(value, win32) || escapesAsSpelled(ws, opened, win32);
     }
   }
-  return escapesAsSpelled(ws, value, win32);
+  return escapesAsSpelled(ws, value, win32, rel);
 }
 
-/** {@link escapesByLink} for `value` read as spelled, with no Win32 alias mapping. */
-function escapesAsSpelled(ws: string, value: string, win32: boolean): boolean {
-  const rel = committedRelativePath(ws, value);
+/** {@link escapesByLink} for `value` read as spelled, with no Win32 alias mapping. `rel` is
+ *  `committedRelativePath(ws, value)` where the caller already has it. */
+function escapesAsSpelled(
+  ws: string,
+  value: string,
+  win32: boolean,
+  rel: string | undefined = committedRelativePath(ws, value),
+): boolean {
   if (rel === undefined) {
     return escapesUnderCaseVariant(ws, value, win32);
   }
@@ -307,10 +313,13 @@ function win32OpenedSpelling(ws: string, value: string): string | null | undefin
   }
   if (normalized) {
     const root = path.win32.parse(spelled).root;
-    const names = spelled.slice(root.length).split("\\");
-    const kept = names.map((name) => (name === "" ? name : dropTrailingDotsAndSpaces(name)));
-    if (kept.some((name, i) => name === "" && names[i] !== "")) {
-      return null;
+    const kept: string[] = [];
+    for (const name of spelled.slice(root.length).split("\\")) {
+      const trimmed = dropTrailingDotsAndSpaces(name);
+      if (trimmed === "" && name !== "") {
+        return null;
+      }
+      kept.push(trimmed);
     }
     spelled = root + kept.join("\\");
   }
@@ -354,7 +363,7 @@ function escapesUnderCaseVariant(ws: string, value: string, win32: boolean): boo
   }
   // The workspace, spelled another way. A `..` is checked on the value as written, since the path
   // rebuilt below has it collapsed.
-  return climbs(value, win32) || escapesByLink(ws, path.join(root, ...variant.rest), win32);
+  return climbs(value, win32) || escapesAsSpelled(ws, path.join(root, ...variant.rest), win32);
 }
 
 /**
