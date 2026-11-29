@@ -280,7 +280,14 @@ class TestPerBoxDirectoriesAreHeld:
     document INSIDE it, so a pointer keyed by its leaf (``HANDOFF.md``) never named the entry. And
     the live-box hold read the box's activity with no worktree and no session, so the transcript
     signal, the one that survives disabled hooks, was never read, and the fence on the box's session
-    never ran. Each refusal is paired with the case that moves.
+    never ran.
+
+    The pointer refusals pair with ``test_and_a_box_nobody_points_into_moves``; the fresh-transcript
+    refusal with ``test_and_it_moves_once_the_transcript_is_as_old_as_the_document``; each
+    no-worktree body with the same body in ``test_and_the_same_box_moves_once_its_transcript_is_old``;
+    the live-session refusal with the dead-session and other-session pairs. The no-session bodies of
+    ``test_a_newer_seat_file_naming_no_session_does_not_empty_the_box_session`` have no per-body
+    pair.
     """
 
     def test_a_pointer_into_a_box_directory_holds_the_box(self, sandbox: Path) -> None:
@@ -355,8 +362,9 @@ class TestPerBoxDirectoriesAreHeld:
 
     @pytest.fixture
     def sleeper(self) -> Iterator[subprocess.Popen[bytes]]:
-        """A process started just now, so a record registered now reads LIVE under any start skew
-        the fence allows (tests/test_seat_worktree_lock.py live_record). Killed after the test."""
+        """A process started just now, so a record registered now reads LIVE under the fence's
+        default start skew (tests/test_seat_worktree_lock.py live_record). No test asserts LIVE: a
+        hold here shows only that the fence returned a vetoing state. Killed after the test."""
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(240)"])
         try:
             yield proc
@@ -403,8 +411,9 @@ class TestPerBoxDirectoriesAreHeld:
         assert (sandbox / "coord" / "handoffs" / "box-aaaa" / "HANDOFF.md").is_file()
 
     def test_and_it_moves_when_the_box_session_is_dead(self, sandbox: Path) -> None:
-        """PAIR: the same session id, registered under a pid no process holds, reads DEAD. A
-        matching record that is not LIVE does not hold the box."""
+        """PAIR: the same session id, registered under a pid no process holds, reads DEAD. A DEAD
+        record does not hold the box. UNVERIFIED and UNREADABLE are not LIVE but do veto, and this
+        case does not test them."""
         put_box(sandbox, "box-aaaa", age_hours=72)
         root = self._live_box(sandbox, transcript_age_hours=72, session_id=self._BOX_SESSION)
         self._register(root, self._BOX_SESSION, never_live_pid())
@@ -416,8 +425,9 @@ class TestPerBoxDirectoriesAreHeld:
     def test_and_it_moves_when_the_live_session_is_another_session(
         self, sandbox: Path, sleeper: subprocess.Popen[bytes]
     ) -> None:
-        """PAIR: the same live registry record, but the box's seat record names another session,
-        so the fence reads no record for it and nothing holds the box."""
+        """PAIR: the box's seat record still names its session, but the live registry record
+        carries another session id, so the fence reads no record for the box's session and nothing
+        holds the box."""
         put_box(sandbox, "box-aaaa", age_hours=72)
         root = self._live_box(sandbox, transcript_age_hours=72, session_id=self._BOX_SESSION)
         self._register(root, "5598bbbb-1111-2222-3333-444444444444", sleeper.pid)
