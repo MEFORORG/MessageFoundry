@@ -699,6 +699,16 @@ _RENEW_MIN_WAIT_S = 1.0
 #: clock after each, so a suspended host renews soon after it resumes rather than a suspend late,
 #: and no wait passes ``threading.TIMEOUT_MAX``, which a long TTL would on Windows.
 _RENEW_SLICE_S = 30.0
+#: The shortest time between two ERROR lines for one kind of renewal failure, in seconds. A
+#: failure that repeats at each retry is logged once in this window; a new kind is logged at once.
+_RENEW_ERROR_INTERVAL_S = 600.0
+#: What a refusal for a lapsed token says.
+_EXPIRED_TEXT = (
+    "the store Vault token has expired; calls are refused until a lookup answers again or the "
+    "store is opened again with a new token"
+)
+#: What the last-resort stderr line says when logging a renewal step's own fault failed.
+_STEP_FAULT_UNLOGGED = "a store Vault token renewal step failed and its error could not be logged"
 #: Whether :func:`build_transit_cipher` starts the renewal thread. The test suite turns it off for
 #: every test (``tests/conftest.py``), because most of its fake clients answer no token endpoint;
 #: the renewal tests drive :meth:`_TokenRenewal.step` themselves or start the thread by hand.
@@ -713,8 +723,9 @@ class StoreVaultTokenExpired(Exception):  # noqa: N818 -- the name is what a ref
     :class:`CipherUnavailableError`, no verdict on the value, and the other paths their own
     refusal. Its text is fixed and names no token."""
 
-    def __init__(self) -> None:
-        super().__init__("the store Vault token has expired; open the store again with a new token")
+    def __init__(self, *args: object) -> None:
+        # Any args are taken, so copy and pickle can rebuild it from its own.
+        super().__init__(*(args or (_EXPIRED_TEXT,)))
 
 
 def _int_field(mapping: object, key: str) -> int | None:
@@ -734,11 +745,6 @@ def _log_error(build: _WarningParts) -> None:
     _warn_quietly(build, stacklevel=3, error=True)
 
 
-def _log_step_fault(name: str) -> None:
-    """Log, by class name alone, a fault a renewal step raised past its own handlers."""
-    _log_error(lambda: ("store Vault token renewal step raised %s; tried again", name))
-
-
 class _TokenRenewal:
     """Keeps the store token a :class:`TransitCipher` holds alive, on a thread of its own (BACKLOG
     #5609).
@@ -756,11 +762,12 @@ class _TokenRenewal:
     TTL does not expire, so the thread ends. A token that is not renewable is logged at WARNING
     with its TTL and looked up again once it should have lapsed. Vault still ends a token at its
     max TTL where it has one, and a renewal that grants less than the one before is logged at
-    WARNING; a periodic token issued with no explicit max TTL has none, so it, and any copy of it,
-    stays valid for as long as the engine keeps renewing it.
+    WARNING. What that does to how long a token stays valid is stated once, in the Transit
+    cipher's row of ``docs/SECURITY.md``.
 
     A failed client build, lookup or renewal is logged at ERROR by its exception class alone, never
-    its text or the reply, so no log line carries the token, and is tried again after
+    its text or the reply, so no log line carries the token, at most once per
+    :data:`_RENEW_ERROR_INTERVAL_S` for one kind of failure, and is tried again after
     :data:`_RENEW_RETRY_S`, or sooner when the token lapses sooner. Once the token's expiry has
     passed, the next step looks it up rather than renewing it; when Vault refuses that lookup with
     its 403, the token is read as lapsed, that is logged at ERROR, and :meth:`check` then refuses
@@ -786,6 +793,24 @@ class _TokenRenewal:
         #: Set by the renewal thread once Vault refused a lookup past the expiry; read by
         #: :meth:`check`.
         self.expired = False
+        #: When each kind of failure was last logged, on the monotonic clock, for :meth:`_error`.
+        self._errors_at: dict[tuple[str, str], float] = {}
+
+    def _error(self, key: tuple[str, str], build: _WarningParts) -> None:
+        """Log ``build`` at ERROR unless ``key`` was logged in the last
+        :data:`_RENEW_ERROR_INTERVAL_S`. Only one thread steps a renewal, so no lock is taken."""
+        now = time.monotonic()
+        last = self._errors_at.get(key)
+        if last is not None and now - last < _RENEW_ERROR_INTERVAL_S:
+            return
+        self._errors_at[key] = now
+        _log_error(build)
+
+    def _step_fault(self, name: str) -> None:
+        """Log, by class name alone, a fault a step raised past its own handlers."""
+        self._error(
+            ("step", name), lambda: ("store Vault token renewal step raised %s; tried again", name)
+        )
 
     def check(self) -> None:
         """Raise :class:`StoreVaultTokenExpired` once the token is read as lapsed, else nothing.
@@ -814,8 +839,10 @@ class _TokenRenewal:
             try:
                 delay = self.step()
             except Exception as exc:  # noqa: BLE001 -- logged by class; the thread keeps going
-                with contextlib.suppress(Exception):  # out of memory or stack while logging it
-                    _log_step_fault(type(exc).__name__)
+                try:
+                    self._step_fault(type(exc).__name__)
+                except Exception:  # noqa: BLE001 -- out of memory or stack: the fixed stderr line
+                    _last_resort(_STEP_FAULT_UNLOGGED)
                 delay = _RENEW_RETRY_S
             if delay is None:
                 return
@@ -828,11 +855,12 @@ class _TokenRenewal:
             client = self._client_factory()
         except Exception as exc:  # noqa: BLE001 -- logged by class; tried again
             kind = type(exc)
-            _log_error(
+            self._error(
+                ("build", kind.__name__),
                 lambda: (
                     "store Vault token renewal could not build a Vault client (%s); tried again",
                     kind.__name__,
-                )
+                ),
             )
             return self._retry_wait(self._clock())
         try:
@@ -859,12 +887,13 @@ class _TokenRenewal:
             if self._expires_at is not None and now >= self._expires_at and is_vault_forbidden(exc):
                 self._lapsed(kind)
             else:
-                _log_error(
+                self._error(
+                    ("lookup", kind.__name__),
                     lambda: (
                         "store Vault token: lookup-self failed (%s), so the engine cannot tell "
                         "when the token expires; tried again",
                         kind.__name__,
-                    )
+                    ),
                 )
             self._lookup_due = True
             return self._retry_wait(now)
@@ -873,11 +902,12 @@ class _TokenRenewal:
         if ttl is None or ttl < 0:
             # Vault reports a token with no expiry as ttl 0, so a reply with no int ttl says
             # nothing; it is looked up again rather than read as never expiring.
-            _log_error(
+            self._error(
+                ("no ttl", ""),
                 lambda: (
                     "store Vault token: lookup-self answered with no ttl, so the engine cannot "
                     "tell when the token expires; tried again",
-                )
+                ),
             )
             self._lookup_due = True
             return self._retry_wait(now)
@@ -900,24 +930,26 @@ class _TokenRenewal:
         except Exception as exc:  # noqa: BLE001 -- logged by class; tried again
             kind = type(exc)
             left = 0 if self._expires_at is None else int(self._expires_at - now)
-            _log_error(
+            self._error(
+                ("renew", kind.__name__),
                 lambda: (
                     "store Vault token renewal failed (%s); tried again, and the token lapses "
                     "in %d s unless a renewal succeeds",
                     kind.__name__,
                     left,
-                )
+                ),
             )
             return self._retry_wait(now)
         auth = response.get("auth") if isinstance(response, Mapping) else None
         lease = _int_field(auth, "lease_duration")
         if lease is None or lease <= 0:
             # A renewal reply with no lease says nothing about when the token ends: look it up.
-            _log_error(
+            self._error(
+                ("no lease", ""),
                 lambda: (
                     "store Vault token renewal answered with no lease, so the engine looks the "
                     "token up again",
-                )
+                ),
             )
             self._lookup_due = True
             return self._retry_wait(now)
@@ -933,7 +965,10 @@ class _TokenRenewal:
                 )
             )
         self._last_lease = lease
-        return self._schedule(now, lease, _renewable(auth))
+        # Renewed, so renewable unless the reply says outright that it no longer is: a reply that
+        # leaves the flag out, as a trimmed body could, does not end the renewal.
+        still = not (isinstance(auth, Mapping) and auth.get("renewable") is False)
+        return self._schedule(now, lease, still)
 
     def _schedule(self, now: float, ttl: int, renewable: bool) -> float:
         """Record a TTL just read, and the wait before the step that acts on it."""
@@ -959,7 +994,8 @@ class _TokenRenewal:
         _log_error(
             lambda: (
                 "store Vault token has expired (lookup-self failed: %s); every Transit call is "
-                "refused until the store is opened again with a new token",
+                "refused until a lookup answers again or the store is opened again with a new "
+                "token",
                 kind.__name__,
             )
         )
@@ -2019,7 +2055,13 @@ def build_transit_cipher(
         token_renewal=renewal,
     )
     if _RENEW_IN_BACKGROUND:
-        renewal.start(cipher)  # its first lookup runs on that thread, not here
+        try:
+            renewal.start(cipher)  # its first lookup runs on that thread, not here
+        except RuntimeError as exc:  # no thread could be made: fail closed, as a build failure
+            raise KeyProviderError(
+                f"[store].cipher_provider={PROVIDER_NAME!r} could not start the store Vault token "
+                f"renewal thread: {type(exc).__name__}."
+            ) from exc
     return cipher
 
 

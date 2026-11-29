@@ -439,13 +439,14 @@ def vault_hop(
                 f"the policy name {_quoted(p)} is not plain printable ASCII, so it cannot be told "
                 "apart from root by reading it; read the policy by hand"
             )
+    # Whether the Transit cipher renews this token, so needs renew-self (BACKLOG #5609).
+    renewed = reading.renewable is True and reading.ttl is not None and reading.ttl > 0
     for path, needed in reading.required.items():
         if path not in reading.capabilities:
             continue  # the probe already reports it as a problem
         got = set(reading.capabilities[path])
         excess = got - needed - {"deny"}  # needed never holds root, so a root grant is excess
         missing = set() if "root" in got else needed - got
-        renewed = reading.renewable is True and reading.ttl is not None and reading.ttl > 0
         if path == _RENEW_SELF_PATH and not renewed:
             missing = set()  # the cipher never renews this token (BACKLOG #5609)
         if excess:

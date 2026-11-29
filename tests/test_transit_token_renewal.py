@@ -28,11 +28,12 @@ import pytest
 from hvac.exceptions import Forbidden  # type: ignore[import-untyped]
 
 from messagefoundry.config.settings import ServiceSettings, StoreSettings
-from messagefoundry.privilege_check import vault_consumers, vault_hop
+from messagefoundry.privilege_check import VaultConsumer, vault_consumers, vault_hop
 from messagefoundry.privilege_probes import VaultTokenReading
 from messagefoundry.store import crypto_transit
 from messagefoundry.store.crypto import CipherError, CipherUnavailableError
 from messagefoundry.store.crypto_transit import StoreVaultTokenExpired, build_transit_cipher
+from messagefoundry.store.keyprovider import KeyProviderError
 from tests.test_crypto_transit import _FakeTransit, _use_fake
 
 #: Text a fake Vault error and reply carry, so a test can show no log record repeats either.
@@ -209,10 +210,64 @@ def test_the_renewal_thread_stops_once_the_cipher_is_collected(
 ) -> None:
     cipher, renewal, _, _ = _cipher(monkeypatch, ttl=100, renewable=True, clock=time.time)
     thread = renewal.start(cipher)
-    del cipher
-    gc.collect()
-    thread.join(timeout=5)
-    assert not thread.is_alive()
+    try:
+        del cipher
+        gc.collect()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+    finally:
+        renewal.stop()
+
+
+def test_build_fails_closed_when_no_renewal_thread_can_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(crypto_transit, "_RENEW_IN_BACKGROUND", True)
+
+    def refuse(self: object, owner: object) -> None:
+        raise RuntimeError("can't create new thread")
+
+    monkeypatch.setattr(crypto_transit._TokenRenewal, "start", refuse)
+    _use_fake(monkeypatch)
+    with pytest.raises(KeyProviderError, match="renewal thread: RuntimeError"):
+        build_transit_cipher(StoreSettings())
+
+
+def test_a_repeated_failure_is_logged_once_per_interval_and_a_new_kind_at_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger=crypto_transit.log.name)
+    _, renewal, token, _ = _cipher(monkeypatch, ttl=10_000, renewable=True)
+    renewal.step()
+    kinds = iter([ConnectionError, ConnectionError, TimeoutError])
+    monkeypatch.setattr(token, "renew_self", lambda: (_ for _ in ()).throw(next(kinds)()))
+    for _ in range(3):
+        token.clock.now += 5_000
+        renewal.step()
+        token.clock.now -= 5_000  # stay before the expiry, so each step renews
+    messages = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(messages) == 2
+    assert "(ConnectionError)" in messages[0] and "(TimeoutError)" in messages[1]
+
+
+def test_a_renewal_reply_that_leaves_out_renewable_keeps_renewing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=True)
+    renewal.step()
+    monkeypatch.setattr(token, "renew_self", lambda: {"auth": {"lease_duration": 100}})
+    token.clock.now += 50
+    assert renewal.step() == 50
+    assert not renewal._lookup_due
+
+
+def test_the_refusal_copies_and_pickles() -> None:
+    import copy
+    import pickle
+
+    refusal = StoreVaultTokenExpired()
+    assert str(copy.copy(refusal)) == str(refusal)
+    assert str(pickle.loads(pickle.dumps(refusal))) == str(refusal)  # noqa: S301 -- own object
 
 
 def test_build_starts_the_renewal_thread_when_it_is_on(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -588,8 +643,9 @@ def test_the_token_own_paths_are_not_a_shared_token_over_grant() -> None:
     """One token serving the Transit cipher and the connector secrets holds renew-self and
     lookup-self for both; the secrets hop does not read them as the cipher's grant leaking to
     it. A Transit path still does."""
-    settings = ServiceSettings.model_validate({"store": {"cipher_provider": "vault_transit"}})
-    (consumer,) = vault_consumers(settings)
+    consumer = VaultConsumer(
+        "vault.secrets", "kv", "connector secrets", "read on kv", ("mefor/ad",)
+    )
     mine = _reading(
         {"kv/data/mefor/ad": frozenset({"read"})},
         {"kv/data/mefor/ad": ("read",)},
