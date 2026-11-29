@@ -167,6 +167,31 @@ def test_a_touched_path_git_would_quote_is_recorded_as_its_real_name(repo: Path)
     assert sorted(declare(repo)["touchedPaths"]) == ["alpha.txt", name]
 
 
+@pytest.fixture
+def no_user_git_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the developer's global and system git config out of every git call, seat.ps1's too.
+
+    Requested before `repo`, so the fixture's own `git init` and commits are isolated as well.
+    """
+    empty = tmp_path / "empty.gitconfig"
+    empty.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(empty))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
+def test_a_touched_path_with_a_soft_hyphen_is_recorded_by_its_exact_name(
+    no_user_git_config: None, repo: Path
+) -> None:
+    """A soft hyphen is two bytes in UTF-8, so a '?' in its place names no file in the tree."""
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(repo, "switch", "-qc", "feature")
+    name = "soft\u00adhyphen.txt"
+    (repo / name).write_text("new\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "touch")
+    assert declare(repo)["touchedPaths"] == [name]
+
+
 def test_a_touched_path_with_a_leading_space_keeps_it(repo: Path) -> None:
     """It sorts first, so a trimmed read would drop its space and name a file that does not exist."""
     git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")

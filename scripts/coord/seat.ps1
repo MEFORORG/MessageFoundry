@@ -618,10 +618,13 @@ function Read-GitStatusZ {
 
 function Split-GitZ {
     # The NUL-separated names a -z read returns. -z stops git escaping control and non-ASCII
-    # characters, and these names are printed into a successor's briefing, so a line or paragraph
-    # separator in one must not become a line of its own, nor a format character reorder the line.
+    # characters, and these names are printed into a successor's briefing, so a control character
+    # in one, a newline above all, becomes '?' rather than a line of its own. Only control
+    # characters: a pathspec '?' matches one byte, and a format or separator character (a soft
+    # hyphen, a zero-width space) is several in UTF-8, so replacing those would record a name no
+    # file has. A C1 control is two bytes and is still replaced, so such a name is not matched.
     param([string]$Text)
-    return @($Text.Split([char]0, [System.StringSplitOptions]::RemoveEmptyEntries) -replace '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]', '?')
+    return @($Text.Split([char]0, [System.StringSplitOptions]::RemoveEmptyEntries) -replace '\p{Cc}', '?')
 }
 
 function Get-GitFacts {
@@ -674,7 +677,8 @@ function Get-GitFacts {
     #
     # NOT THROUGH Invoke-Git, whose Trim would eat the leading space of a first ` M` entry and shift
     # the column-3 slice one character into the path (BACKLOG #5874). -z also gives each path
-    # unquoted, so a space or a non-ASCII letter is recorded as the file's real name.
+    # unquoted, so a space or a non-ASCII letter is recorded as the file's name. A control character
+    # is not: Split-GitZ records it as '?'.
     $st = Read-GitStatusZ -Dir $Wt
     # $null is a failed read and '' is a clean tree. The record keeps them apart, with null counts
     # and statusKnown false (BACKLOG #5875).
