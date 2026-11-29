@@ -344,7 +344,8 @@ def refuse_a_digest_proxy_on_the_token_hop(s: Mapping[str, Any], *, connection: 
     is set. Callers set that flag through
     :func:`~messagefoundry.transports.rest.egress_route_from_settings`, and the
     ``builds_token_hop`` statement in ``proxy_auth_handler_from_settings``'s docstring names them.
-    This refusal runs after that function's own Digest refusal for an ``https`` ``url``.
+    This refusal runs after ``proxy_auth_handler_from_settings``'s own Digest refusal for an
+    ``https`` ``url``.
     So it can fire only where the caller's own ``url`` is not ``https`` and its token
     URL names a host. A token URL that names no host passes here and is refused by the build.
     One that names a host is checked first by the provider constructor's own ``_check_token_url``, so a URL that check refuses is refused for itself.
