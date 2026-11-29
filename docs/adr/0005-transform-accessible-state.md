@@ -163,7 +163,10 @@ runner on for an engine shard, not only for a cluster node. Only Postgres has th
 the engine starts no runner and logs a warning that transform state does not converge across the
 processes sharing the store. SQL Server HA is active-passive, so a promoted standby re-reads its whole
 cache (`reload_state_cache()`) before its workers start; a write the prior leader commits while it winds
-down, after that read, is still missed. Engine shards over SQL Server do not converge at all.
+down, after that read, is still missed. Engine shards over SQL Server would not converge at all, so a
+config with more than one engine shard over any store without the token is refused at start, by
+`Engine.add_registry` and by `supervise` before it spawns (decision d20261129T034300086-774279). A SQL
+Server `state_version` with a real converge would lift that refusal; it is not built.
 
 ## Build plan (separate PR)
 

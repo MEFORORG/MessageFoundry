@@ -749,7 +749,15 @@ def anonymize(msg):
   ([ADR 0005](adr/0005-transform-accessible-state.md)).
 - **SQL Server.** State writes ride the staged `transform_handoff`, which is implemented on the SQL
   Server backend, so the `state` table is **live** (parity with SQLite/Postgres); the read-through
-  cache refreshes post-commit. Cross-node state convergence is N/A (single-node backend).
+  cache refreshes post-commit. SQL Server has no per-namespace `state_version`, so its state cache
+  does not converge between processes: a cluster's promoted standby re-reads it whole before its
+  workers start, and still misses a write the prior leader commits while it winds down.
+- **Engine shards need Postgres (BACKLOG #5984).** Each engine shard holds its own state cache, and
+  only Postgres pulls a sibling's writes into it. So a config with more than one engine shard is
+  **refused at start** over any other store: `supervise` refuses the fleet before it spawns one, and
+  `serve --shard` refuses its graph. The error names the store and the engine shards. To fix it, set
+  `[store].backend = 'postgres'`, or run the config as one engine (no shard tags, or a single shard).
+  The refusal is keyed on the topology, not on whether a Handler uses state, since no load can tell.
 
 `state_get` also resolves in **dry-run** / the IDE Test Bench / `messagefoundry check`: each simulated
 message gets a fresh in-memory view that accumulates that run's own declared writes (so a later handler

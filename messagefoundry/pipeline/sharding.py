@@ -136,6 +136,37 @@ def require_unified_store(store_backend: StoreBackend, ids: Sequence[str]) -> No
         )
 
 
+def require_converging_transform_state(
+    *, converges: bool, store_backend: str, ids: Sequence[str]
+) -> None:
+    """Refuse a ``>1``-engine-shard config over a store that cannot converge transform state.
+
+    Each engine shard is its own process with its own transform-state cache (ADR 0005), so a
+    ``SetState`` one engine shard commits reaches a sibling's ``state_get`` only through the store's
+    ``converge_state_cache`` read-through. Only a store whose ``converges_transform_state`` is true
+    has one (Postgres, with its per-namespace ``state_version``). Over any other store a sibling would
+    serve the state it loaded at its own start, for as long as it runs, so the topology is refused
+    rather than run on stale state (BACKLOG #5984, decision d20261129T034300086-774279). Keyed on
+    the topology, not on whether the graph uses state, since no load can tell that. A single engine
+    shard is one process and is unaffected, as is a cluster, whose standby re-reads the cache on
+    promotion.
+
+    ``converges`` is the store's ``converges_transform_state`` and ``store_backend`` its name for the
+    message. Raises :class:`ValueError`, naming the cause and the remedy; otherwise a no-op."""
+    distinct = sorted(set(ids))
+    if converges or len(distinct) <= 1:
+        return
+    raise ValueError(
+        f"this config runs {len(distinct)} engine shards ({join_shard_names(distinct)}) over the "
+        f"{store_backend!r} store, which cannot share transform state between processes: each "
+        "engine shard holds its own state cache, and this store has no state read-through, so "
+        "a state_get on one engine shard would not see a SetState another engine shard wrote "
+        "until it restarts. Refusing to start rather than run on stale state. Set "
+        "[store].backend = 'postgres', which converges transform state across engine shards, or "
+        "run the config as one engine (no shard tags, or a single shard)."
+    )
+
+
 def owner_shard_of_destination(dest: str, ids: Sequence[str]) -> str:
     """The single shard that owns CLAIMING/DELIVERY for outbound lane ``dest`` (ADR 0073).
 

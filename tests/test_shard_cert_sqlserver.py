@@ -37,6 +37,15 @@ pytestmark = pytest.mark.skipif(
     "N-active shard-certification test",
 )
 
+#: BACKLOG #5984 (decision d20261129T034300086-774279): every ``serve --shard`` over SQL Server is
+#: refused at start until SQL Server carries a ``state_version`` and a real transform-state converge,
+#: so the two certification legs below have no fleet to certify. The refusal itself is pinned live by
+#: tests/test_sqlserver_engine_shard_state_refusal.py. Lift this skip with the converge.
+_FLEET_REFUSED = pytest.mark.skip(
+    reason="engine shards over SQL Server are refused at start until a SQL Server transform-state "
+    "converge is built (BACKLOG #5984)"
+)
+
 
 def _store_env() -> dict[str, str]:
     """The ambient ``MEFOR_STORE_*`` connection env the gated CI/dev shell provides. ``run_shardcert``
@@ -62,6 +71,7 @@ def _assert_certified(report: ShardCertReport) -> None:
     assert len(all_owned) == len(set(all_owned)), "a destination is owned by >1 shard" + detail
 
 
+@_FLEET_REFUSED
 @pytest.mark.timeout(300)
 @pytest.mark.flaky(reruns=1)
 def test_shardcert_baseline_no_loss() -> None:
@@ -86,6 +96,7 @@ def test_shardcert_baseline_no_loss() -> None:
     assert report.ok, "baseline certification failed\n\n" + report.render()
 
 
+@_FLEET_REFUSED
 @pytest.mark.timeout(360)
 @pytest.mark.flaky(reruns=1)
 def test_shardcert_kill_leg_scoped_recovery() -> None:

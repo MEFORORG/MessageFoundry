@@ -108,7 +108,11 @@ from messagefoundry.pipeline.secret_rotation import (
     reconcile_rotation_meta,
     secrets_from_settings_and_stamps,
 )
-from messagefoundry.pipeline.sharding import join_shard_names, owned_destination_set
+from messagefoundry.pipeline.sharding import (
+    join_shard_names,
+    owned_destination_set,
+    require_converging_transform_state,
+)
 from messagefoundry.pipeline.state_convergence import (
     StateConvergenceRunner,
     alert_state_cache_failure,
@@ -1846,6 +1850,20 @@ class Engine:
 
     def add_registry(self, registry: Registry) -> RegistryRunner:
         """Run a code-first Connection/Router/Handler graph (one runner for the whole graph)."""
+        # BACKLOG #5984: an engine shard of a multi-shard config over a store that cannot converge
+        # transform state is refused here, before a runner exists, at the start's load and a first
+        # load. A reload cannot reach a sharded graph another way: it refuses any change to
+        # all_shard_ids, None included. Over SQLite, `serve --shard` refuses earlier through
+        # require_unified_store; this covers the engine whichever way it got the graph.
+        if registry.all_shard_ids is not None:
+            try:
+                require_converging_transform_state(
+                    converges=bool(getattr(self.store, "converges_transform_state", False)),
+                    store_backend=self.store.backend.value,
+                    ids=registry.all_shard_ids,
+                )
+            except ValueError as exc:
+                raise WiringError(str(exc)) from exc
         # ADR 0087 (#197): render [sandbox] into the runner's policy + the (config_dir, env) source a
         # subprocess worker uses to re-load the graph. mode=off (the default) makes _sandbox_for a
         # no-op — byte-identical, no child ever spawned; mode=subprocess or mode=isolated spawns one
@@ -2110,7 +2128,9 @@ class Engine:
         """Spawn the transform-state read-through loop (Track B Step 6b) where another process shares
         the store, and only over a backend whose ``converge_state_cache`` really converges. Elsewhere it
         warns once instead, so no log line announces a convergence the store does not perform (BACKLOG
-        #5984). Reuses the cluster heartbeat interval (owner decision) and the engine's alert sink."""
+        #5984). That warning is a cluster node's: an engine shard over such a store never gets here,
+        since :meth:`add_registry` refuses its graph. Reuses the cluster heartbeat interval (owner
+        decision) and the engine's alert sink."""
         if not self._shares_transform_state():
             return
         if not getattr(self.store, "converges_transform_state", False):

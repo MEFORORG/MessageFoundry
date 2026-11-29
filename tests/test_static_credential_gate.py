@@ -502,6 +502,7 @@ async def _get_posture(
             if sharded:
                 # What filter_registry_for_shard attaches when the config has two or more shards.
                 registry.shard_id, registry.all_shard_ids = "a", ("a", "b")
+                eng.store.converges_transform_state = True  # engine shards need it (BACKLOG #5984)
             eng.add_registry(registry)
         app = create_app(eng, allow_no_auth=True)
         if settings is not None:

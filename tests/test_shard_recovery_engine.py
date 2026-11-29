@@ -155,6 +155,7 @@ async def test_owned_lanes_for_shard_of_two_shard_config(tmp_path: Path) -> None
         egress_settings=EgressSettings(deny_by_default=False),
     )
     try:
+        eng.store.converges_transform_state = True  # engine shards need it (BACKLOG #5984)
         eng.add_registry(reg_a)
         owned = eng._owned_lanes()
         assert owned is not None
@@ -185,6 +186,7 @@ async def test_start_passes_owned_lanes_to_reset_when_sharded(
         registry_filter=_only("a"),
         egress_settings=EgressSettings(deny_by_default=False),
     )
+    eng.store.converges_transform_state = True  # engine shards need it (BACKLOG #5984)
     eng.add_registry(filter_registry_for_shard(full, "a"))
     spy = _ResetSpy(eng.store)
     monkeypatch.setattr(eng.store, "reset_stale_inflight", spy)
@@ -271,6 +273,7 @@ async def test_start_never_dead_letters_a_sibling_shards_lane(tmp_path: Path) ->
     )
     sibling = await eng.store.enqueue_ingress(channel_id="IB_B", raw=_RAW)
     gone = await eng.store.enqueue_ingress(channel_id="IB_GONE", raw=_RAW)
+    eng.store.converges_transform_state = True  # engine shards need it (BACKLOG #5984)
     eng.add_registry(filter_registry_for_shard(full, "a"))
     try:
         await eng.start()
@@ -300,6 +303,7 @@ async def test_reload_refuses_shard_universe_change_and_accepts_same_set(tmp_pat
         registry_filter=_only("a"),
         egress_settings=EgressSettings(deny_by_default=False),
     )
+    eng.store.converges_transform_state = True  # engine shards need it (BACKLOG #5984)
     eng.add_registry(_only("a")(load_config(two)))
     await eng.start()
     try:
@@ -347,6 +351,7 @@ async def test_the_reload_refusal_names_engine_shards_past_the_log_redaction(
         registry_filter=_only(east),
         egress_settings=EgressSettings(deny_by_default=False),
     )
+    eng.store.converges_transform_state = True  # engine shards need it (BACKLOG #5984)
     eng.add_registry(_only(east)(load_config(two)))
     await eng.start()
     try:

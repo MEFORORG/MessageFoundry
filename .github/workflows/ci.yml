@@ -4082,6 +4082,7 @@ jobs:
           pytest -v
           tests/test_shard_recovery_sqlserver.py
           tests/test_shard_cert_sqlserver.py
+          tests/test_sqlserver_engine_shard_state_refusal.py
           tests/test_adr0071_dispatch_wiring_sqlserver.py
           tests/test_adr0071_fused_callables_sqlserver.py
           tests/test_adr0075_batch_sqlserver.py
