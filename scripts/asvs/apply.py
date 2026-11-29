@@ -29,7 +29,6 @@ import re
 import sys
 import tomllib
 from collections import Counter
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -197,12 +196,12 @@ _OPTIONAL_ORDERED = ("residual", "reviewed_by")
 #: that calls itself complete is the liability SDS-3.6 names.
 #:
 #: NO GUARD READS THE TUPLE NOW. The `anchor_repair` byte-identity check read it until BACKLOG
-#: #5867, and now holds every field a repair does not re-point, a superset of it. The banned-glyph scan
+#: #5867, and now holds every top-level field a repair does not re-point, a superset of it. The banned-glyph scan
 #: read it until BACKLOG #1884, and before that read `residual` alone (#1333) -- a narrow mouth each
 #: time. It now scans everything the payload writes (`_written_text`), a superset of this tuple, and
 #: no longer skips itself under `anchor_repair`, so narrowing this tuple opens neither guard.
 #:
-#: Tests still pin the scan on each of these five, the byte-identity loop, and the membership of
+#: Tests still pin the scan on each of these, the repair hold, and the membership of
 #: this tuple itself. The tuple needs its own arm because the tests parametrize OVER it: shrink it
 #: and the parametrized arms shrink with it, reporting fewer passes rather than a failure.
 _PROSE_FIELDS = (
@@ -245,18 +244,23 @@ def _held(key: str, payload: dict[str, Any], live: dict[str, Any]) -> bool:
 
 
 def _held_as_written(key: str, payload: dict[str, Any], live: dict[str, Any]) -> bool:
-    """`_held`, except that an ordered field `render` coerces is compared as it is written: `level`
-    through `int()` and the rest of them as strings. `level = "1"` over a record's `1` writes the
-    same bytes, and refusing it is the false refusal the type guard's `_ORDERED` exclusion avoids.
-    The two optional ordered fields are compared exactly, because `render` writes an empty one as
-    nothing and a table as a table."""
-    if key not in payload or key not in live or key not in _ORDERED or key in _OPTIONAL_ORDERED:
+    """`_held`, except where `render` writes the record's bytes from a value of another form. An
+    integer `level` given as a string of digits, `level = "1"` over a record's `1`, is held; a float
+    or a bool is not, because `int()` would truncate a mistyped level. The other required ordered
+    fields are compared as strings, which is how `render` writes them. An empty optional ordered
+    field over a record that lacks it is held, because `render` writes it as nothing."""
+    if key not in payload or key not in live:
+        value = payload.get(key)
+        empty = key in _OPTIONAL_ORDERED and isinstance(value, (str, dict)) and not value
+        return empty or _held(key, payload, live)
+    if key not in _ORDERED or key in _OPTIONAL_ORDERED:
         return _held(key, payload, live)
-    coerce: Callable[[Any], object] = int if key == "level" else str
-    try:
-        return coerce(payload[key]) == coerce(live[key])
-    except (TypeError, ValueError, OverflowError):
-        return False
+    value = payload[key]
+    if key != "level":
+        return str(value) == str(live[key])
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        value = int(value)
+    return _same(value, live[key])
 
 
 #: Keys the WRITER CONSUMES AS INSTRUCTIONS rather than storing as record fields (BACKLOG #1369).
@@ -303,6 +307,10 @@ _NAMED_CONTROLS = ("anchor_repair",)
 #: which can be older than the repair, and so moved cell 1.2.2's witness back from 2026-10-01 to
 #: 2026-09-28. A declared repair must now give its own date, and no write moves the witness earlier.
 _REPAIR_WITNESS = "anchor_repaired_at"
+
+#: The verification stamps, which name a cell's last full read. A pass that only repairs anchors
+#: moves neither (docs/ASVS-ASSESSMENT-METHOD.md section 3.1), so a declared repair holds both.
+_STAMPS = ("last_verified", "verified_at")
 
 
 def _iso_date(value: object) -> datetime.date | None:
@@ -990,16 +998,18 @@ def main(argv: list[str] | None = None) -> int:
         live = live_cells.get(c.get("id"), {})
         # An ANCHOR REPAIR re-points citations after the code moved; it must not touch anything else.
         # Declaring it lets the payload omit `reviewed_by` and `residual`, and buys that by holding
-        # every field it does not re-point to the record. The glyph scan still runs.
+        # every top-level field it does not re-point to the record. The glyph scan still runs.
         anchor_repair = bool(c.get("anchor_repair"))
         if anchor_repair:
-            # AN OMITTED OPTIONAL FIELD TAKES THE RECORD'S VALUE HERE, ONCE, SO EVERY CHECK BELOW AND
-            # `render` SEE WHAT WILL BE WRITTEN (BACKLOG #5867). `render` reads these two from the
+            # AN OMITTED OPTIONAL FIELD TAKES THE RECORD'S VALUE HERE, ONCE, SO THE CHECKS BELOW AND
+            # `render` READ THE SAME VALUE (BACKLOG #5867). `render` reads these two from the
             # payload alone and writes nothing for an absent one, so the key-set guard refused the
             # omission as field loss, and the `na` rationale check refused an omitted `residual`.
             # Only an absent key is filled: a stated empty value is a change, and is refused as one.
             # A legacy plain-string `reviewed_by` is left in the record, where its own refusal names
             # it. A copy, so the payload never shares an object with the record it is checked against.
+            # A blank record value is still written as nothing, and refused as field loss, as it is
+            # on the ordinary path.
             for f in _OPTIONAL_ORDERED:
                 kept = live.get(f, _ABSENT)
                 legacy = f == "reviewed_by" and isinstance(kept, str) and bool(kept.strip())
@@ -1026,16 +1036,25 @@ def main(argv: list[str] | None = None) -> int:
                     "run refuses."
                 )
         if anchor_repair:
-            # ONE LOOP HOLDS EVERY FIELD A REPAIR DOES NOT RE-POINT (BACKLOG #5867). `repointed`
-            # names what a repair may change, so a key nobody listed is held by default: before
+            # ONE LOOP HOLDS EVERY TOP-LEVEL FIELD A REPAIR DOES NOT RE-POINT (BACKLOG #5867).
+            # `repointed` names what a repair may change, so a key nobody listed is held by default.
+            # The sub-tables are not held at all: a repair can add, drop or rewrite an entry, or a
+            # key inside one, and the retirement and anchor checks are what read them. Before
             # this a repair could move the level or the verification stamps, add a posture, or
             # close the cell by setting `decision_closed`. A pass that only repairs anchors moves
             # neither stamp (docs/ASVS-ASSESSMENT-METHOD.md section 3.1). An omitted key is carried,
-            # so it is held; a key the record lacks is a change, an empty string included.
+            # so it is held; a key the record lacks is a change, an empty string included, except an
+            # empty optional ordered field, which `render` writes as nothing. A stamp the record
+            # does not hold, absent or blank, is not held: the required check makes the payload
+            # state one, so holding it would refuse every repair of that cell.
+            #
+            # A cell the record lacks is not held either. Its refusal is that it is not present.
             #
             # The glyph scan below runs here too, and finds nothing on these fields because they
             # equal the record; it is what covers the evidence a repair DOES rewrite (#1884).
-            for key in c:
+            for key in c if live else ():
+                if key in _STAMPS and not str(live.get(key, "")).strip():
+                    continue
                 if key not in repointed and not _held_as_written(key, c, live):
                     what = "the verdict" if key == "verdict" else _printable(repr(key))
                     problems.append(
@@ -1119,8 +1138,8 @@ def main(argv: list[str] | None = None) -> int:
         # THE LEGACY PLAIN STRING IS REFUSED (BACKLOG #2168). The record is migrated and the loader
         # refuses one, so writing it would land a cell the next verify cannot load. A blank string,
         # empty or whitespace-only, is not the legacy form and is not refused here; outside an
-        # anchor repair it is the "missing" refusal above (BACKLOG #2276), and inside one the prose
-        # byte-identity check refuses any change. The one-way migration guards that stood here went
+        # anchor repair it is the "missing" refusal above (BACKLOG #2276), and inside one the repair
+        # hold refuses any change. The one-way migration guards that stood here went
         # with the form.
         now_rb = c.get("reviewed_by")
         if isinstance(now_rb, str) and now_rb.strip():
@@ -1221,8 +1240,8 @@ def main(argv: list[str] | None = None) -> int:
         # two fields reads as an introduction -- `_introduced_banned`'s promise that a move is
         # writable holds within a surface, not across them.
         #
-        # NO `anchor_repair` SKIP ANY MORE. It rested on the prose byte-identity loop above, which
-        # makes the scan inert on those five fields -- and a repair rewrites `evidence` by
+        # NO `anchor_repair` SKIP ANY MORE. It rested on the repair hold above, which makes the
+        # scan inert on the fields it holds -- and a repair rewrites `evidence` by
         # definition, which that loop never covered. So a repair could introduce a glyph into an
         # anchor unscanned. Running the scan always costs nothing on the prose fields and closes that.
         live_written = _written_text(live)

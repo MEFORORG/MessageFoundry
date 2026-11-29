@@ -3651,7 +3651,7 @@ def test_a_repair_of_an_na_cell_that_omits_its_residual_keeps_the_rationale(
 
 @pytest.mark.parametrize("field", ["residual", "reviewed_by"])
 def test_a_repair_that_states_an_empty_optional_field_is_still_refused(
-    tmp_path: Path, field: str
+    tmp_path: Path, field: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Only an omission is carried. A stated empty value over a non-empty one is a change."""
     rec = _record(tmp_path)
@@ -3659,6 +3659,9 @@ def test_a_repair_that_states_an_empty_optional_field_is_still_refused(
     repair = _repair_111(**{field: ""})
     rc = main([str(_payload(tmp_path, [repair])), "--scorecard", str(rec), "--apply"])
     assert rc == 1
+    assert f"declared anchor_repair but {field!r} differs from the record" in (
+        capsys.readouterr().out
+    )
     assert rec.read_bytes() == before
 
 
@@ -3666,6 +3669,8 @@ def test_a_repair_that_states_an_empty_optional_field_is_still_refused(
     "over",
     [
         {"level": 2},
+        {"level": 1.9},
+        {"level": True},
         {"posture": "a new posture"},
         {"decision_closed": True},
         {"decision_closed_verdict": "na"},
@@ -3676,6 +3681,8 @@ def test_a_repair_that_states_an_empty_optional_field_is_still_refused(
     ],
     ids=[
         "level",
+        "level-float",
+        "level-bool",
         "posture-added",
         "closure-added",
         "closure-key-added",
@@ -3702,7 +3709,7 @@ def test_a_repair_holds_every_field_it_does_not_re_point_to_the_record(
     assert rec.read_bytes() == before
 
 
-@pytest.mark.parametrize("level", ["1", 1.0])
+@pytest.mark.parametrize("level", ["1"])
 def test_a_repair_restating_the_level_in_a_form_render_coerces_still_applies(
     tmp_path: Path, level: object
 ) -> None:
@@ -3730,3 +3737,44 @@ def test_a_repair_does_not_carry_a_legacy_plain_string_reviewed_by(
     assert rc == 1
     assert "the record still carries a legacy plain-string reviewed_by" in out
     assert rec.read_bytes() == before
+
+
+def test_a_repair_that_moves_the_verdict_is_refused_as_a_rescore(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Attributable: the override flag clears the verdict-move refusal, so only the hold is left."""
+    rec = _record(tmp_path)
+    before = rec.read_bytes()
+    repair = _repair_111(verdict="pass")
+    args = [str(_payload(tmp_path, [repair])), "--scorecard", str(rec), "--apply"]
+    rc = main([*args, "--allow-verdict-change"])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "declared anchor_repair but the verdict differs from the record" in out
+    assert rec.read_bytes() == before
+
+
+@pytest.mark.parametrize("field", ["residual", "reviewed_by"])
+def test_a_repair_stating_an_empty_optional_field_the_record_lacks_applies(
+    tmp_path: Path, field: str
+) -> None:
+    """`render` writes an empty optional field as nothing, so this is the record's own bytes."""
+    rec = tmp_path / "asvs-scorecard.toml"
+    line = 'residual = "a control exists but ships off"\n' if field == "residual" else _FIX_LINE
+    rec.write_text(FIXTURE.replace(line, "", 1), encoding="utf-8")
+    assert field not in _cell_after(rec), "the fixture splice did not land"
+    repair = _repair_111(**{field: ""})
+    rc = main([str(_payload(tmp_path, [repair])), "--scorecard", str(rec), "--apply"])
+    assert rc == 0
+    assert field not in _cell_after(rec)
+
+
+def test_a_repair_of_a_cell_with_no_stamp_may_state_one(tmp_path: Path) -> None:
+    """The required check makes every payload state `verified_at`. Held to a record that has none,
+    no repair of that cell could apply."""
+    rec = tmp_path / "asvs-scorecard.toml"
+    sha = 'verified_at = "1111111111111111111111111111111111111111"\n'
+    rec.write_text(FIXTURE.replace(sha, "", 1), encoding="utf-8")
+    assert "verified_at" not in _cell_after(rec), "the fixture splice did not land"
+    rc = main([str(_payload(tmp_path, [_repair_111()])), "--scorecard", str(rec), "--apply"])
+    assert rc == 0
