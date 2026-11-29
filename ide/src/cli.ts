@@ -181,8 +181,9 @@ export function pathSettingLinkEscape(key: PathSettingKey, s: ContainedPathSetti
  * and engine trust's `cert inventory` (BACKLOG #5411, #8237 item 24). A blank value names no file,
  * so nothing is checked; the CLI is handed the blank value. Run only in a trusted window, as
  * {@link writerSetting}'s check is. `ws` is the folder the CLI runs in, by default the workspace's.
- * Open limit: the check reads real paths synchronously, so a link onto an unreachable share holds
- * the extension host for that read.
+ * Open limit: the check reads real paths synchronously, so a link onto an unreachable share, and on
+ * Windows any value on one (escapesByLink places a value spelled outside the folder by real
+ * location), holds the extension host for that read.
  */
 export function readerPathEscapesByLink(s: ContainedPathSetting, ws: string | undefined = workspaceDir()): boolean {
   return s.value.trim() !== "" && !isExecGated() && escapesByLink(ws, s.value);

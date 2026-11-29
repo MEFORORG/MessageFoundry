@@ -46,6 +46,154 @@ function sameFileIdentity(a: string, b: string): boolean | undefined {
   }
 }
 
+/** The file-system reads the link checks make, as fs.lstatSync and a real-path read make them (the
+ *  Security Settings editor passes fs.realpathSync.native; escapesByLink passes this module's
+ *  realpath, which falls back to the JS one where the native one fails for a reason other than
+ *  absence): each throws an error carrying `code` for a path it cannot read. `fileId`, a file's device
+ *  and file id as text, as fs.statSync reads them, places a case-variant spelling of the workspace
+ *  where its real path keeps the spelling's case, and a user-set path spelled outside the workspace
+ *  that reaches it by another spelling; without it both are refused. It throws, as statSync does,
+ *  for a path it cannot read, and with code {@link NO_FILE_ID} for an entry that has no file id. */
+export interface LinkFs {
+  lstat(p: string): { isSymbolicLink(): boolean };
+  realpath(p: string): string;
+  fileId?(p: string): string;
+}
+
+/** The error code {@link LinkFs.fileId} throws for an entry whose file system reports no file id. */
+export const NO_FILE_ID = "ENOFILEID";
+
+/** {@link LinkFs.fileId} as the editor and escapesByLink read it: `p`'s device and file id from fs.statSync, which
+ *  follows links. A file id of 0, which a file system that keeps none can report for every entry,
+ *  throws {@link NO_FILE_ID} rather than match another entry's. */
+export function securityFileId(p: string): string {
+  const st = fs.statSync(p, { bigint: true });
+  if (st.ino === 0n) {
+    throw Object.assign(new Error("no file id"), { code: NO_FILE_ID });
+  }
+  return `${st.dev}:${st.ino}`;
+}
+
+/** Whether `e` says only that the path does not exist, the one lstat error the check passes over. */
+export function missing(e: unknown): boolean {
+  const code = typeof e === "object" && e !== null ? (e as { code?: unknown }).code : undefined;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
+/** `p`'s root (drive, UNC share or `/`) and the segments below it, as `p` spells them, or undefined
+ *  for a spelling the root does not split, at least a `\\?\` or `\\.\` prefix before a drive. A
+ *  one-component prefixed spelling (`\\.\x.toml`) is parsed whole as the root, with no segments. */
+export function rootAndSegments(p: string): { readonly head: string; readonly segments: readonly string[] } | undefined {
+  const head = path.parse(p).root;
+  const segments = segmentsBelow(head, p);
+  return segments === undefined ? undefined : { head, segments };
+}
+
+/** The path `head` and the first `n` of `segments` spell. */
+function prefixOf(head: string, segments: readonly string[], n: number): string {
+  return path.join(head, ...segments.slice(0, n));
+}
+
+/**
+ * Where `target`, spelled outside the workspace folder `root`, reaches that folder by another
+ * spelling (BACKLOG #5411, #8237 item 16): the segments below the workspace folder of the first
+ * folder on `target`, shallowest first and the drive or share root included, that is inside it,
+ * followed by the segments of `target` below that folder; and whether it was placed by file id
+ * (`byId`) rather than by real path. A folder is inside when its real path is inside the folder's,
+ * which was measured to place a junction and a directory symbolic link onto the folder or one below
+ * it (a subst drive is UNMEASURED), or when a folder on its real path has the workspace folder's
+ * {@link LinkFs.fileId}, which was measured to place a UNC loopback admin share: Node keeps a UNC spelling's server and share, so the real path
+ * of `\\localhost\C$\ws` is that spelling and not `C:\ws`, while the device and file id are the same
+ * (measured 2026-11-27 on Windows 11 with standalone Node v24.20.0, not the editor's Electron
+ * runtime, through `\\localhost\D$` and `\\127.0.0.1\D$`). An entry with no file id ({@link NO_FILE_ID}), the workspace folder's own
+ * included, is placed by real path only, so where the workspace folder, or a folder on an alias's
+ * real path, has none, a UNC alias of it is not placed (an open limit below). False when no folder on `target` is inside, the walk
+ * stopping at the first that does not exist; undefined when the workspace folder cannot be read,
+ * a folder on `target` is a dangling link, any other read fails, a spelling cannot be split into
+ * its folders ({@link rootAndSegments}), or there is no `fileId`.
+ *
+ * Open limit: a real path follows every link at once, so an alias whose target passes through a
+ * link the repository holds, at any depth, is placed where that link leads, not in the workspace
+ * folder, and the repository's link is not checked: an alias onto `ws\linked` or onto
+ * `ws\linked\deeper`, where `ws\linked` is the repository's link (measured). Only a walk that
+ * follows each link one hop at a time would see it pass through the folder.
+ */
+export function reachesWorkspace(
+  root: string,
+  target: string,
+  fsx: LinkFs,
+): { readonly rest: string[]; readonly byId: boolean } | false | undefined {
+  if (fsx.fileId === undefined) {
+    return undefined;
+  }
+  // Each id read once: consecutive folders on a path share their real path's ancestors.
+  const ids = new Map<string, string | undefined>();
+  const idOf = (p: string): string | undefined => {
+    if (!ids.has(p)) {
+      try {
+        ids.set(p, fsx.fileId?.(p));
+      } catch (e) {
+        if (typeof e !== "object" || e === null || (e as { code?: unknown }).code !== NO_FILE_ID) {
+          throw e;
+        }
+        ids.set(p, undefined);
+      }
+    }
+    return ids.get(p);
+  };
+  let realRoot: string;
+  let rootId: string | undefined;
+  try {
+    realRoot = fsx.realpath(root);
+    rootId = idOf(root);
+  } catch {
+    return undefined;
+  }
+  const spelled = rootAndSegments(target);
+  if (spelled === undefined) {
+    return undefined;
+  }
+  for (let i = 0; i <= spelled.segments.length; i++) {
+    const prefix = prefixOf(spelled.head, spelled.segments, i);
+    const tail = spelled.segments.slice(i);
+    let real: string;
+    try {
+      real = fsx.realpath(prefix);
+    } catch (e) {
+      if (!missing(e)) {
+        return undefined;
+      }
+      try {
+        fsx.lstat(prefix);
+        return undefined; // the entry exists but its target does not: a dangling link
+      } catch (e2) {
+        return missing(e2) ? false : undefined;
+      }
+    }
+    const below = segmentsBelow(realRoot, real);
+    if (below !== undefined) {
+      return { rest: [...below, ...tail], byId: false };
+    }
+    if (rootId === undefined) {
+      continue;
+    }
+    const onReal = rootAndSegments(real);
+    if (onReal === undefined) {
+      return undefined;
+    }
+    for (let j = 0; j <= onReal.segments.length; j++) {
+      try {
+        if (idOf(prefixOf(onReal.head, onReal.segments, j)) === rootId) {
+          return { rest: [...onReal.segments.slice(j), ...tail], byId: true };
+        }
+      } catch {
+        return undefined; // the folders on an existing real path exist, so any error refuses
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * `p`'s real path: the real path of its nearest existing ancestor, with the missing components
  * appended. `undefined` when that cannot be read, or when a "missing" component is really a dangling
@@ -204,11 +352,15 @@ export type PathSettingKey = "configDir" | "serviceConfig" | "messageSetsDir";
  * item 1). {@link containedPathSetting} compares spellings only, so without this a writer would follow
  * a symlink or junction inside the folder out of it, a dangling one included, or act on a path whose
  * real path cannot be read. The repository supplies the link whichever scope named the path, so the
- * manifest default and a relative user value are checked too. A value spelled outside the folder can
- * only be the operator's own user value, theirs to point anywhere, so it is not checked, and the
- * spelling test runs first, with no I/O. A value spelled outside only by a case outside A-Z that a
- * file system may fold is the exception: the file system is asked whether it names the workspace
- * folder, and if so it is checked (escapesUnderCaseVariant, BACKLOG #5832).
+ * manifest default and a relative user value are checked too. Off Windows, a value spelled outside
+ * the folder is the operator's own user value, theirs to point anywhere, so it is not checked, and the
+ * spelling test runs first, with no I/O, except that a value spelled outside only by a case outside
+ * A-Z that a file system may fold is asked whether it names the workspace folder, and if so it is
+ * checked (escapesUnderCaseVariant, BACKLOG #5832). On a Windows host, a value spelled outside may
+ * still be the workspace folder by another spelling (a Win32 alias), so after those spelling checks
+ * it is placed by real location, and a value with a Win32 device prefix is refused
+ * (escapesByRealLocation, #8339 item 1). That step only adds refusals: every value the spelling
+ * checks refuse is still refused.
  *
  * For a value spelled inside the folder, at least these spellings are refused outright, before any
  * I/O; for a variant value the real-path and file-id reads that place it as the workspace come
@@ -231,6 +383,15 @@ export function escapesByLink(ws: string | undefined, value: string, win32: bool
   if (ws === undefined) {
     return false;
   }
+  // The spelling checks first, unchanged, so every value they refuse is still refused; the real-
+  // location check only adds refusals. It reads the host's path module, so it runs on a Windows
+  // host only.
+  return escapesAsSpelled(ws, value, win32) || (win32 && path.sep === "\\" && escapesByRealLocation(ws, value));
+}
+
+/** {@link escapesByLink}'s checks of `value` as spelled: the link check for a value spelled inside
+ *  `ws`, and the case-variant probe for one spelled outside it. */
+function escapesAsSpelled(ws: string, value: string, win32: boolean): boolean {
   const rel = committedRelativePath(ws, value);
   if (rel === undefined) {
     return escapesUnderCaseVariant(ws, value, win32);
@@ -242,6 +403,77 @@ export function escapesByLink(ws: string | undefined, value: string, win32: bool
     return true;
   }
   return resolveInsideWorkspace(ws, value) === undefined;
+}
+
+/** A Win32 device or NT path prefix, in either separator: `\\?\`, `\\.\` or `\??\`, or one of them
+ *  alone with no separator after it (`\\.`, which Node reads as the drive root). */
+const WIN32_DEVICE_PREFIX = /^(?:[\\/][\\/][?.]|[\\/]\?\?)(?:[\\/]|$)/;
+
+/** The live file-system reads {@link reachesWorkspace} makes for {@link escapesByLink}. Each reads
+ *  `node:fs` when called, not when this module loads. */
+const NODE_LINK_FS: LinkFs = {
+  lstat: (p) => fs.lstatSync(p),
+  realpath: (p) => realpath(p),
+  fileId: (p) => securityFileId(p),
+};
+
+/**
+ * {@link escapesByLink}'s check, on a Windows host, of where `value` really is, for a value the
+ * spelling checks passed (BACKLOG #5404, #8339 item 1). True refuses.
+ *
+ * A value with a device prefix ({@link WIN32_DEVICE_PREFIX}) is refused outright, with no read by
+ * this step: where Win32 and Node take such a path is not modelled from its spelling, and
+ * path.resolve can read one as inside the folder (`\??\UNC\srv\share\cfg`, for a folder at a drive
+ * root) that a Win32 open takes elsewhere. Spelled with its drive letter or share instead, the same
+ * path is placed as below.
+ *
+ * Any other value spelled inside the folder was placed by real path already, by the spelling checks.
+ * One spelled outside it is placed by real location: it is first refused, before this step reads
+ * anything, when a server, share, folder or file name on it ends in a dot or a space or holds a
+ * colon, or a folder or file name on it is a Windows device name, since Node reads such a name as written while a Win32 open may reach
+ * another entry. Then {@link reachesWorkspace} reads each folder on it, shallowest first, by real
+ * path and by device and file id. When one is the workspace folder or inside it, the value is
+ * checked as the same path spelled from the workspace folder, so a link inside the folder that leads
+ * out is refused as it is for the plain spelling. When none is, the value names a place outside the
+ * folder and is not checked further. When the placement cannot be read, at least for a dangling link
+ * on the path, a folder that cannot be read for a reason other than its absence, or a spelling whose
+ * folders cannot be split, it is refused.
+ *
+ * Open limits, at least these. The placement is reachesWorkspace's, with its open limits: an alias
+ * whose real path passes through a link the repository holds is placed where that link leads, and
+ * where the workspace folder reports no file id, an alias only a file id would place is not placed.
+ * Only a junction, a directory symbolic link and a UNC loopback admin share were measured to be
+ * placed (reachesWorkspace says where); other aliases, at least an 8.3 short name and a subst or
+ * mapped drive, are unmeasured. A non-ASCII case variant of the folder is read twice, by the
+ * spelling checks' probe and by this walk. The reads are synchronous, and for a value on a share
+ * they reach that share, so an unreachable one holds the extension host while they wait.
+ */
+function escapesByRealLocation(ws: string, value: string): boolean {
+  if (WIN32_DEVICE_PREFIX.test(value)) {
+    return true;
+  }
+  if (committedRelativePath(ws, value) !== undefined) {
+    return false;
+  }
+  const root = path.resolve(ws);
+  const target = path.resolve(root, value);
+  const spelled = rootAndSegments(target);
+  if (spelled === undefined) {
+    return true;
+  }
+  // A UNC root's server and share names may lose a trailing dot or space in a Win32 open too, so
+  // they get those checks and the colon check; a device name is mapped in folder and file names only.
+  const share = /^[\\/]{2}([^\\/]+)[\\/]([^\\/]+)[\\/]?$/.exec(spelled.head);
+  const names = [...(share === null ? [] : [share[1], share[2]]), ...spelled.segments].join("\\");
+  const below = spelled.segments.join("\\");
+  if (hasTrailingDotOrSpaceName(names, true) || hasColonInName(names, true) || hasReservedDeviceName(below, true)) {
+    return true;
+  }
+  const reached = reachesWorkspace(root, target, NODE_LINK_FS);
+  if (reached === undefined) {
+    return true;
+  }
+  return reached !== false && escapesByLink(ws, path.join(root, ...reached.rest), true);
 }
 
 /** Whether `value` has a `..` component. A backslash separates components on Windows only; on
@@ -293,7 +525,8 @@ function escapesUnderCaseVariant(ws: string, value: string, win32: boolean): boo
 /**
  * The refusal a writer shows when {@link escapesByLink} holds. It names the setting, never the value
  * or the link's target (docs/REVIEW-STANDARDS.md R12). Its first remedy works for every writer. The
- * second, an absolute path in user settings, which {@link escapesByLink} does not check, is named
+ * second, an absolute path in user settings, which {@link escapesByLink} checks only for where it
+ * really is on Windows, is named
  * with the two writers that decline one: the New Route wizard writes only inside the workspace
  * folder, and version-control setup commits no hook for a folder outside it. It also says to remove
  * the workspace value, since a value the workspace sets inside the folder wins over the user's. `fallback` names the
@@ -310,14 +543,17 @@ export function linkEscapeRefusal(key: PathSettingKey, fallback?: string): strin
 /** What {@link linkEscapeRefusal} and {@link readerLinkEscapeNotice} share: the cause and the remedy. */
 function linkEscapeCause(subject: string): string {
   return (
-    `${subject} inside the workspace folder that may ` +
-    "lead out of it, or that Windows may open as another name or a device. At least one of these holds: " +
-    "a symbolic link or junction on the path leads out, the path climbs with '..', a folder or file name " +
-    "on it is a Windows device name such as nul or com1, a folder or file name on it " +
+    `${subject} inside the workspace folder, or on Windows a path that may reach it by another ` +
+    "spelling, that may lead out of it, or that Windows may open as another name or a device. At least " +
+    "one of these holds: a symbolic link or junction on the path leads out, the path climbs with '..', a " +
+    "folder or file name on it is a Windows device name such as nul or com1, it starts with a Windows " +
+    "device prefix such as \\\\?\\, \\\\.\\ or \\??\\, a server, share, folder or file name on it " +
     "ends in a dot or a space or holds a colon, or its real path cannot be read. Remove the link, the " +
     "'..' or the colon, rename the folder or file, correct the setting value, or make the workspace " +
     "folder readable, so the path is a plain " +
-    "folder or file inside the workspace folder. Commands other than New Route and the commit hook " +
+    "folder or file inside the workspace folder. On Windows, a path elsewhere is refused unless it is " +
+    "spelled with no such name or prefix and its real location can be read: spell it with its drive letter " +
+    "or share, and make its folders readable. Commands other than New Route and the commit hook " +
     "also take the target of a link, named with an absolute path in user settings, once any value " +
     "for the setting in workspace settings is removed, since a workspace value wins over a user value."
   );
@@ -343,8 +579,9 @@ export interface PathSettingScopes {
  *
  * A value the workspace's own settings set, which a repository's `.vscode/settings.json` or
  * `.code-workspace` file can, counts only when, as spelled, it is the workspace folder `ws` or lies
- * inside it. One that is absolute elsewhere, climbs out by `..`, is not text, or is set with no
- * folder open, is dropped for the next scope down, as VS Code drops a restricted setting in
+ * inside it, and, on a Windows host, has no Win32 device prefix ({@link deviceSpelled}). One that is
+ * absolute elsewhere, climbs out by `..`, has such a prefix, is not text, or is set with no folder
+ * open, is dropped for the next scope down, as VS Code drops a restricted setting in
  * Restricted Mode: the user's own value, else the manifest default, else `fallback`. That holds in a
  * trusted window too, because trust is granted to run the folder's code, not to let its settings
  * point the extension at files outside it. A file elsewhere is named in user settings. `ws` is the
@@ -374,7 +611,7 @@ export function containedPathSetting(
     return { value: fallback, source: "default", dropped: false };
   }
   const v = seen.workspaceValue;
-  if (typeof v === "string" && ws && isWithin(path.resolve(ws), path.resolve(ws, v))) {
+  if (typeof v === "string" && ws && isWithin(path.resolve(ws), path.resolve(ws, v)) && !deviceSpelled(v)) {
     return { value: v, source: "workspace", dropped: false };
   }
   const u = seen.globalValue;
@@ -385,6 +622,14 @@ export function containedPathSetting(
   const dropped = v !== undefined ? "workspace" : u !== undefined ? "user" : false;
   const value = typeof seen.defaultValue === "string" ? seen.defaultValue : fallback;
   return { value, source: "default", dropped };
+}
+
+/** Whether, on a Windows host, `value` starts with a Win32 device prefix ({@link WIN32_DEVICE_PREFIX}).
+ *  path.resolve reads `\??\UNC\srv\share\cfg` as inside a folder at a drive root, while a Win32 open
+ *  takes it to the share, so {@link containedPathSetting} drops such a workspace value for every
+ *  reader, not only the writers' {@link escapesByLink} (#8339 item 1). Spelling only, with no I/O. */
+function deviceSpelled(value: string): boolean {
+  return path.sep === "\\" && WIN32_DEVICE_PREFIX.test(value);
 }
 
 /** The scope whose value {@link containedPathSetting} dropped: a workspace value that is not inside
@@ -404,7 +649,7 @@ export interface ContainedPathSetting {
 function droppedWhy(key: string, dropped: DroppedScope): string {
   return dropped === "workspace"
     ? `messagefoundry.${key}, set in workspace settings, is not a path inside the workspace folder as ` +
-        `spelled ${CASE_RULE}, is not text, or no folder is open`
+        `spelled ${CASE_RULE}, starts with a Windows device prefix, is not text, or no folder is open`
     : `messagefoundry.${key}, set in user settings, is not text`;
 }
 

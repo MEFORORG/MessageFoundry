@@ -210,6 +210,12 @@ restartSuite("Restart refuses before it stats the service config (BACKLOG #5566)
           resolved.push(String(p));
           return String(p);
         }
+        // On Windows the link check also places a value spelled outside the folder by real location
+        // (#8339 item 1), reading the folder's device and file id; the folder itself is answered.
+        if (process.platform === "win32" && name === "statSync" && path.resolve(String(p)) === path.resolve(ws)) {
+          resolved.push(String(p));
+          return { dev: 1n, ino: 1n } as never;
+        }
         statted.push(`${name} ${String(p)}`);
         if (name === "existsSync") {
           return false;
@@ -258,7 +264,11 @@ restartSuite("Restart refuses before it stats the service config (BACKLOG #5566)
   test("control: the same setting, trusted and local, IS statted and refused as no file", async () => {
     const run = await restart(LOOPBACK);
 
-    assert.deepStrictEqual(run.statted, [`statSync ${path.resolve(ws, UNC_SETTING)}`]);
+    // On Windows the link check first reads the share's root to place the value by real location
+    // (#8339 item 1); the stub answers that it does not exist, so the value is placed outside.
+    const share = "\\\\attacker.invalid\\share\\";
+    const placement = process.platform === "win32" ? [`realpathSync ${share}`, `lstatSync ${share}`] : [];
+    assert.deepStrictEqual(run.statted, [...placement, `statSync ${path.resolve(ws, UNC_SETTING)}`]);
     assert.strictEqual(notices.length, 1, JSON.stringify(notices));
     assert.match(notices[0], /which is not a file in this workspace/);
     assert.strictEqual(run.stopped, false, "the refusal still comes before the stop");
@@ -296,16 +306,25 @@ restartSuite("Restart refuses before it stats the service config (BACKLOG #5566)
     assert.strictEqual(run.started, false);
   });
 
-  test("a command-link value the colon refusal does not stop reaches the no-file refusal, and is not echoed", async () => {
-    // A user value outside the folder on Windows, which the link check does not read, and a plain
-    // name inside it elsewhere, which it reads and passes: neither is stopped by the colon refusal,
-    // so the no-file refusal's own no-echo is still driven on both legs.
+  test("a command-link value outside the folder is not echoed, by either refusal", async () => {
+    // Off Windows, the value is a plain name inside the folder, which the link check reads and
+    // passes, so the no-file refusal's own no-echo is driven. On Windows, the link check now refuses
+    // a colon in any name on a path spelled outside the folder too, before any read (#8339 item 1),
+    // so the link refusal's no-echo is driven there instead.
     stubSetting = "\\\\attacker.invalid\\share\\[x](command:foo)";
     const run = await restart(LOOPBACK);
 
     assert.strictEqual(notices.length, 1, JSON.stringify(notices));
     assert.ok(!notices[0].includes("[x](command:foo)"), notices[0]);
     assert.ok(!notices[0].includes("command:"), notices[0]);
+    if (process.platform === "win32") {
+      assert.match(notices[0], /^MessageFoundry: nothing was written or started\. messagefoundry\.serviceConfig names a path/);
+      assert.ok(notices[0].includes("holds a colon"), notices[0]);
+      assert.deepStrictEqual(run.statted, [], "the colon refusal came after a file-system call");
+      assert.strictEqual(run.stopped, false);
+      assert.strictEqual(run.started, false);
+      return;
+    }
     assert.match(notices[0], /^MessageFoundry: messagefoundry\.serviceConfig names a path which is not a file in this workspace/);
     assert.deepStrictEqual(run.statted, [`statSync ${path.resolve(ws, stubSetting)}`]);
     assert.strictEqual(run.stopped, false);
