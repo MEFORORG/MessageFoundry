@@ -404,7 +404,8 @@ $WIRING = @(
 
     # The urgent tier REVIVED, by owner ruling 2026-11-29 ("Revive it, measure first"; ADR 0161), and
     # armed at BOTH turn boundaries. UserPromptSubmit is the rebuild path docs/SESSION-MAIL.md names. Stop
-    # was added by a Manager decision under that ruling, because the ruling's purpose is the IDLE
+    # was added by Manager decision d20261129T044846600-500d24, under the owner's ruling of 2026-11-29
+    # (Revive it, measure first), because the ruling's purpose is the IDLE
     # window and Stop is where it opens: it re-arms after every turn, a turn started by a wake
     # included, and starts the 900s watch at idle rather than at the prompt. Two arming points do not
     # mean two watchers: the newest watcher for a session wins (mail-watch.ps1), so the Stop watcher

@@ -513,8 +513,8 @@ Two results, and the second is the one that matters:
 > - **The old `Stop` row stays `Retired`**, so a root that still carries the old `Stop` wiring, under
 >   the old marker, has it stripped on its next run, and the revived `Stop` row is never stripped by it.
 > - **The arming events are both turn boundaries.** `UserPromptSubmit` follows the rebuild path
->   recorded in [SESSION-MAIL.md](../SESSION-MAIL.md). `Stop` was added by a Manager decision under
->   this ruling, because the ruling's purpose is the idle window and `Stop` is where it opens: it arms
+>   recorded in [SESSION-MAIL.md](../SESSION-MAIL.md). `Stop` was added by Manager decision
+>   d20261129T044846600-500d24, under the owner's ruling of 2026-11-29 (*Revive it, measure first*), because the ruling's purpose is the idle window and `Stop` is where it opens: it arms
 >   after every turn, a turn started by a wake included, which submits no prompt. The newest watcher
 >   for a session stands the older down, so a session holds one watcher at a time, except one whose
 >   session id is unmarkable: it publishes no claim, so its watchers accumulate.
