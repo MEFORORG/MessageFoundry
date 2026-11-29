@@ -285,15 +285,16 @@ def test_a_linked_config_directory_lists_the_real_directory(tmp_path: Path) -> N
         link.symlink_to(real, target_is_directory=True)
     except (OSError, NotImplementedError) as exc:  # Windows without the symlink privilege
         pytest.skip(f"cannot create a symlink here: {exc}")
-    listed = config_source_trust_paths(link)
+    judged, above = wiring._config_source_trust_lists(link)
+    listed = judged + above
+    assert listed == config_source_trust_paths(link) + above
     assert listed[0] == link
-    assert real.resolve() in listed
-    assert home.resolve() in listed
-    # The folder above the real directory, whose writer could rename it, is listed too, last
-    # (vault BACKLOG #2596 step 4). Before that step it was left off.
+    assert real.resolve() in judged
+    assert home.resolve() in judged
+    # The folder above the real directory, whose writer could rename it, is listed too, on the
+    # second list (vault BACKLOG #2596 step 4). Before that step it was left off.
     assert real.resolve().parent != home.resolve()
-    assert real.resolve().parent in listed
-    assert listed.index(real.resolve().parent) > listed.index(real.resolve())
+    assert real.resolve().parent in above
     # The folders above the config directory as given are not, link or no link (#3106), apart
     # from the one holding its link, which the walk names.
     assert not any(folder in listed for folder in home.absolute().parents)
@@ -494,13 +495,15 @@ def _link_module_under(tmp_path: Path) -> tuple[Path, Path, Path]:
 
 def test_a_linked_module_lists_every_folder_above_its_target_last(tmp_path: Path) -> None:
     cfg, top, target = _link_module_under(tmp_path)
-    listed = config_source_trust_paths(cfg)
-    assert top in listed
+    judged, above = wiring._config_source_trust_lists(cfg)
+    assert top in above and target.parent in judged
+    # The public list holds what the config-source policy judges, and no folder above, so no
+    # caller of it can judge a folder above by that policy.
+    assert config_source_trust_paths(cfg) == judged
+    assert top not in judged
     # The folders above the config directory are left off, as with no link (#3106).
-    assert not any(folder in listed for folder in cfg.resolve().parents)
-    # Listed after every path the link itself names, so a refusal of those is reported first.
-    assert listed.index(top) > listed.index(target.parent)
-    assert len(listed) == len(set(listed))
+    assert not any(folder in judged + above for folder in cfg.resolve().parents)
+    assert len(above) == len(set(above))
 
 
 def test_a_directory_with_no_link_lists_no_folder_above_it(tmp_path: Path) -> None:
@@ -615,13 +618,13 @@ def test_posix_refuses_a_module_whose_target_sits_under_a_group_writable_folder(
     monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
     cfg, top, _target = _link_module_under(tmp_path)
     top.chmod(0o775)
-    with pytest.raises(WiringError, match="group/world-writable path") as excinfo:
+    with pytest.raises(WiringError, match="folder above a link .*group or others") as excinfo:
         load_config(cfg)
     assert str(top) in str(excinfo.value)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits")
-def test_posix_refuses_a_module_whose_target_sits_under_a_sticky_folder(
+def test_posix_loads_a_module_whose_target_sits_under_a_sticky_folder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A folder above is judged by the trust-anchor walk's rule, which passes a sticky folder: only
@@ -639,15 +642,37 @@ def test_posix_refuses_a_folder_above_it_cannot_stat(
 ) -> None:
     monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
     cfg, top, _target = _link_module_under(tmp_path)
-    real_stat = Path.stat
+    real_lstat = Path.lstat
 
-    def stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+    def lstat(self: Path) -> os.stat_result:
         if self == top:
             raise PermissionError(errno.EACCES, "Permission denied", str(self))
-        return real_stat(self, follow_symlinks=follow_symlinks)
+        return real_lstat(self)
 
-    monkeypatch.setattr(Path, "stat", stat)
+    # Path.lstat alone: the walk and the resolve call os.lstat, so they still reach the folder.
+    monkeypatch.setattr(Path, "lstat", lstat)
     with pytest.raises(WiringError, match="could not be read") as excinfo:
+        load_config(cfg)
+    assert str(top) in str(excinfo.value)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symbolic links")
+def test_posix_refuses_a_folder_above_that_is_not_a_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The anchor walk's folder rule reads each folder with lstat, so a folder above that reads as a
+    link, as one replaced since the walk would, is not a directory and refuses."""
+    monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+    cfg, top, _target = _link_module_under(tmp_path)
+    linked = tmp_path / "a-link"
+    linked.symlink_to(top, target_is_directory=True)
+    real_lstat = Path.lstat
+
+    def lstat(self: Path) -> os.stat_result:
+        return real_lstat(linked if self == top else self)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    with pytest.raises(WiringError, match="not a directory") as excinfo:
         load_config(cfg)
     assert str(top) in str(excinfo.value)
 
@@ -703,7 +728,9 @@ _STOCK_PROGRAMDATA = (
         (0x00, _OI_CI, _FULL, _ADMINS),
         (0x00, _OI_CI_IO, _FULL, "S-1-3-0"),
         (0x00, _OI_CI, _RX, _USERS),
-        (0x00, 0x02, 0x00000006, _USERS),
+        # Write data, append data, write attributes and write extended attributes, which
+        # WIN_DIR_MASK does not vet: see docs/SERVICE.md on the case-sensitivity swap.
+        (0x00, 0x02, 0x00000116, _USERS),
     ),
 )
 
@@ -740,8 +767,9 @@ def test_windows_loads_with_a_stock_shaped_folder_above(
     fake_windows_readers: FakeReaders,
 ) -> None:
     """A right only to add a name cannot replace an existing one, and an inherit-only entry grants
-    nothing on the folder itself, so a stock-shaped folder above passes. The config directory's own
-    rule would have refused both (the control below)."""
+    nothing on the folder itself, so a stock-shaped folder above passes the check. That is not a
+    claim it is safe: the rule does not vet write attributes (docs/SERVICE.md). The config
+    directory's own rule would have refused both (the control below)."""
     from messagefoundry.auth.anchor_path import WinSecurity
 
     monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
@@ -782,6 +810,21 @@ def test_windows_refuses_a_folder_above_a_broad_group_can_rename_in(
     with pytest.raises(WiringError, match="folder above a link") as excinfo:
         load_config(cfg)
     assert str(top) in str(excinfo.value) and why in str(excinfo.value)
+
+
+def test_windows_judges_the_folders_above_with_no_other_path(tmp_path: Path) -> None:
+    """The folder-above loop runs where no other path is handed in: no early return skips it."""
+    writable = wiring._WinPathSecurity(
+        owner_sid="S-1-5-21-1-2-3-1001", aces=((0x00, 0x00000040, _AUTH_USERS),)
+    )
+    probes = wiring._WinConfigSourceProbes(
+        self_sid="S-1-5-21-1-2-3-1001",
+        read_path=lambda _path: writable,
+        owner_in_admins=lambda _sid: False,
+    )
+    refused: list[str] = []
+    wiring._enforce_windows_paths([], probes, lead="lead", refuse=refused.append, above=[tmp_path])
+    assert len(refused) == 1 and "folder above a link" in refused[0]
 
 
 def test_windows_refuses_a_folder_above_it_cannot_read(

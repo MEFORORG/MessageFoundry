@@ -1162,8 +1162,15 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
     TrustedInstaller), and no other account may delete or rename an entry in it, rename it, or
     change its permissions or owner. A right only to add a name passes, as a sticky `/tmp` does,
     and on Windows an inherit-only entry grants nothing on the folder itself, so a volume root or
-    `C:\ProgramData` as Windows ships them passes. One whose owner and permissions, or `stat`,
-    cannot be read refuses the load. The dev/test escape downgrades these refusals as it does the
+    `C:\ProgramData` as Windows ships them passes the check. Passing it does not make such a
+    folder safe: the rule (`WIN_DIR_MASK` in `messagefoundry/auth/anchor_path.py`) does not vet the
+    right to write a folder's attributes, and `C:\ProgramData` as Windows ships it lets Users write
+    them on the folder itself. Per-directory case sensitivity is such an attribute, so an account
+    with that right may be able to turn it on and create a folder whose name differs from a link
+    target's only in case, which the link would then reach; this check does not cover that swap.
+    Keep a link's target out of a folder that others can write attributes on. On POSIX the rule
+    reads each folder with `lstat`, so one that is a link, or not a directory, refuses. One whose
+    owner and permissions, or `lstat`, cannot be read refuses the load. The dev/test escape downgrades these refusals as it does the
     rule's others. On POSIX a path on the list that cannot be stat'ed, for any reason but nothing
     being there, refuses the load too (vault BACKLOG #2596 step 4). So the layout also
     depends on at least these, which it does not check: every directory above the config

@@ -850,6 +850,43 @@ class PosixStat:
 POSIX_TRUSTED_FS = frozenset({"ext2", "ext3", "ext4", "xfs", "btrfs", "tmpfs"})
 
 
+def _posix_owner_finding(
+    obj: str, st: PosixStat, kind: str, trusted: frozenset[int]
+) -> ChainFinding | None:
+    """The chain rule's owner finding for one object: it must be owned by root or the engine."""
+    if st.uid in trusted:
+        return None
+    return ChainFinding(
+        obj, kind, True, f"it is owned by uid {st.uid}, not root or the engine", owner=True
+    )
+
+
+def _posix_folder_write_finding(obj: str, st: PosixStat) -> ChainFinding | None:
+    """The chain rule's write finding for one folder: no group or other write bit, unless it is
+    sticky. In a sticky folder only an entry's owner can replace it, so the rule then judges the
+    entry below by its own owner instead (:func:`posix_path_verdict`)."""
+    if st.mode & 0o022 and not st.mode & stat.S_ISVTX:
+        return ChainFinding(obj, DIRECTORY, True, "group or others can write to it", writable=True)
+    return None
+
+
+def posix_folder_findings(path: str, st: PosixStat, *, euid: int) -> list[ChainFinding]:
+    """The chain rule's findings for ``path`` judged as one folder in a chain, from its own
+    ``lstat`` result ``st``: it must be a directory, not a link, owned by root or the engine (only
+    root when the engine runs as root), and carry no group or other write bit unless it is sticky.
+    The rule's other parts are left to the caller: the file system type check, and the owner of the
+    entry below a sticky folder, which the caller vets as an object in its own right. An empty list
+    means the folder passes. :func:`posix_path_verdict` applies the same owner and write tests."""
+    if not stat.S_ISDIR(st.mode):
+        return [ChainFinding(path, DIRECTORY, True, "it is not a directory")]
+    trusted = frozenset({0} if euid == 0 else {0, euid})
+    found = (
+        _posix_owner_finding(path, st, DIRECTORY, trusted),
+        _posix_folder_write_finding(path, st),
+    )
+    return [finding for finding in found if finding is not None]
+
+
 def posix_path_verdict(
     path: str,
     *,
@@ -872,7 +909,7 @@ def posix_path_verdict(
     ``..`` is the parent of the directory already reached, which holds no link, as the kernel does.
     POSIX ACLs need no extra read: with an ACL present, the group bits show the ACL mask. ``cwd``
     is called only for a relative path."""
-    trusted = {0} if euid == 0 else {0, euid}
+    trusted = frozenset({0} if euid == 0 else {0, euid})
     engine = f"uid {euid}"
     if not path.startswith("/"):
         path = posixpath.join(cwd() if callable(cwd) else cwd, path)
@@ -880,16 +917,9 @@ def posix_path_verdict(
     fs_seen: set[str] = set()
 
     def visit(obj: str, st: PosixStat, kind: str) -> None:
-        if st.uid not in trusted:
-            findings.append(
-                ChainFinding(
-                    obj,
-                    kind,
-                    True,
-                    f"it is owned by uid {st.uid}, not root or the engine",
-                    owner=True,
-                )
-            )
+        owned = _posix_owner_finding(obj, st, kind, trusted)
+        if owned is not None:
+            findings.append(owned)
         mounted = fstype_fn(obj)
         if mounted is None:
             if "?" not in fs_seen:
@@ -946,11 +976,9 @@ def posix_path_verdict(
             child_st = lstat_fn(child)
         except OSError as exc:
             missing = exc
-        sticky = bool(cur_st.mode & stat.S_ISVTX)
-        if cur_st.mode & 0o022 and not sticky:
-            findings.append(
-                ChainFinding(cur, DIRECTORY, True, "group or others can write to it", writable=True)
-            )
+        writable = _posix_folder_write_finding(cur, cur_st)
+        if writable is not None:
+            findings.append(writable)
         elif (
             cur_st.mode & 0o022
             and child_st is not None

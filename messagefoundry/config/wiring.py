@@ -10264,14 +10264,19 @@ _BYTECODE_CACHE_DIR = "__pycache__"
 def config_source_trust_paths(
     directory: Path, *, refuse: Callable[[str], None] | None = None
 ) -> list[Path]:
-    """Every path in ``directory`` whose writer could change what a load of it runs or reads.
+    """Every path in ``directory`` whose writer could change what a load of it runs or reads, that
+    the config-source policy judges: the list a caller may hand :func:`_check_trusted_paths` as its
+    ``paths``. The folders above a link's paths are not on it, since another rule judges them;
+    :func:`_config_source_trust_lists` returns them as its second list, and the load's check
+    (:func:`_assert_safe_config_source`) walks both.
 
     The directory and each ``*.py`` (:func:`config_py_files`), and, when they exist, the
     ``__pycache__`` folder and each entry in it, ``connections.toml``, and the ``codesets`` folder
     with each table the loader reads from it. Each of those that is a link (:func:`_is_link`),
     the directory included, is followed by the object it resolves to and, for a file, that file's
-    folder (:func:`_with_link_targets`, which says what ``refuse`` is handed). Both config-source
-    trust checks walk this list (vault BACKLOG #2626 step 3, #2596 step 4).
+    folder (:func:`_with_link_targets`, which says what ``refuse`` is handed). Both arms of the
+    config load's trust check, Windows and POSIX, judge this list (vault BACKLOG #2626 step 3,
+    #2596 step 4).
 
     **The cache folder is on the list although no load reads it.** The loader compiles each module
     from the bytes of its snapshot (:func:`load_config`), so a ``.pyc`` there never runs in place of
@@ -10282,18 +10287,17 @@ def config_source_trust_paths(
 
     **Not on the list:** the value file and the settings file, which sit outside the config
     directory and are checked at ``serve`` start (:func:`assert_trusted_start_paths`), and the
-    folders above ``directory`` as such. Where a path on the list is a link, every folder above
-    each path listed for it, other than those, is listed, last (:func:`_with_link_targets`), and
-    judged by another rule (:func:`_config_source_trust_lists`); a folder holding a link the walk
-    names is listed wherever it lies, above ``directory`` too. A link at ``connections.toml``,
+    folders above ``directory`` as such, and the folders above a link's paths, which
+    :func:`_config_source_trust_lists` lists apart (:func:`_with_link_targets` says which); a
+    folder holding a link the walk names is on this list wherever it lies, above ``directory``
+    too. A link at ``connections.toml``,
     ``codesets`` or a code-set table is listed even when it leads to nothing, so that it is
     refused, as a dangling module link is: a writer of the folder it points into could create the
     missing name before the read. So is a ``__pycache__`` link.
     The directory's own link is followed with no ``refuse``, so one that dangles raises ``OSError``
     rather than a refusal; a lax read (:func:`read_trusted_snapshot`) then lists the directory
     again, and refuses one that is gone as missing."""
-    listed, above = _config_source_trust_lists(directory, refuse=refuse)
-    return listed + above
+    return _config_source_trust_lists(directory, refuse=refuse)[0]
 
 
 def _config_source_trust_lists(
@@ -11561,10 +11565,9 @@ def _enforce_windows_paths(
     no longer exists is not code this load can execute. The POSIX arm also skips this race, inside a
     wider ``except OSError: continue`` that this change leaves as it is.
 
-    Kept free of ctypes so the whole decision is testable on every platform."""
-    if not paths:
-        return
-    if probes.self_sid is None:
+    Kept free of ctypes so the whole decision is testable on every platform. ``above`` is judged
+    even where ``paths`` is empty."""
+    if paths and probes.self_sid is None:
         refuse(
             f"{lead} {paths[0]}: this process's own user SID could not be read, so the owner "
             f"of each path cannot be vetted; see docs/SERVICE.md"
@@ -12132,6 +12135,9 @@ def _check_trusted_paths(
     its access list or owner. A right only to add a name is not refused, since it cannot replace an
     existing one; on Windows an inherit-only entry grants nothing on the folder itself, and on POSIX
     a sticky folder others can write passes, since the folder below it is vetted for its own owner.
+    ``WIN_DIR_MASK`` does not vet the right to write a folder's attributes or extended attributes,
+    so a folder above that passes is not shown safe from a case-sensitivity change followed by a
+    case-variant folder (docs/SERVICE.md).
     A folder above whose owner and access list, or ``stat``, cannot be read is refused, on both
     platforms. Each refusal goes through ``refuse``, so the dev/test escape downgrades it."""
     if sys.platform == "win32":
@@ -12194,24 +12200,26 @@ def _enforce_posix_paths(
                 f"uid {euid} and trusts only an owner that is {owner_rule}; uid {st.st_uid} "
                 "could rewrite what the engine loads (see docs/SERVICE.md)"
             )
+    if above:
+        from messagefoundry.auth.anchor_path import PosixStat, posix_folder_findings
+
     for folder in above:
         try:
-            st = folder.stat()
+            # lstat, as the anchor walk reads each folder: a folder replaced by a link since the
+            # walk is not a directory, and refuses.
+            st = folder.lstat()
         except OSError as exc:
             # A folder above something the walk reached: nothing there is a change since the walk,
             # so it is refused rather than skipped.
             refuse(_posix_unread(lead, folder, exc))
             continue
-        if st.st_uid not in allowed_owners:
+        found = posix_folder_findings(
+            str(folder), PosixStat(uid=st.st_uid, mode=st.st_mode), euid=euid
+        )
+        if found:
             refuse(
-                f"{lead} folder above a link {folder} owned by uid {st.st_uid} -- the engine "
-                f"runs as uid {euid} and trusts only an owner that is {owner_rule}; see "
-                "docs/SERVICE.md"
-            )
-        elif st.st_mode & _GROUP_WORLD_WRITABLE and not st.st_mode & stat.S_ISVTX:
-            refuse(
-                f"{lead} group/world-writable folder above a link {folder} "
-                f"(mode {oct(st.st_mode & 0o777)}); see docs/SERVICE.md for required permissions"
+                f"{lead} folder above a link {folder}: {found[0].reason}; see docs/SERVICE.md "
+                "for required permissions"
             )
 
 
