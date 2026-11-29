@@ -397,29 +397,37 @@ numpy**), lazily imported so a SQLite-only install and a console peek-import sta
   written, so a name carrying a value would be written too.
 
   **An exception that no arm of the SCU classifies leaves it as a `DicomLibraryError`.** That is any
-  `Exception` other than a delivery error or a `MemoryError` raised from the step that builds the SCU's AE
-  through the step that reads the peer's status, on a send and on Test Connection. A `TimeoutError` leaves as
-  `DicomLibraryTimeoutError`, a subclass that is still a `TimeoutError`, so Test Connection reports it with
-  its fixed "timed out" detail, as before the screen. Those steps are mostly the libraries' own, and an engine
-  fault raised there is screened the same way. Its text is the screened one the engine's own log lines carry,
-  so its message is kept only where it is a pinned line or a codec error's text built from its attributes.
-  A withheld message is replaced by the file, line and function of the innermost frame it was raised from; a
-  kept one carries no place. The frames between that one and the screen are not named, and where the text
-  passes through `safe_exc`, its 200-character cut can drop the place from the end, so a reader cannot count
-  on finding it. Its chain holds only the stand-in naming the raised class. If building the text or that
-  stand-in itself raises, that part alone is replaced: the text by the fixed "DICOM library error", the
-  stand-in by one that names no class. A `MemoryError` raised there leaves as the fresh one described below,
-  and so does one raised while the screen calls its own helpers. A delivery error keeps its own text, and its
-  chain is cut to the same stand-in; if that cut itself raises, the delivery error leaves with no chain. It gets none of the raised exception's traceback, so no frame below the screen is on it; its callers' frames, which
-  still hold the object being sent, join it as it propagates, as any exception's do. It is not a delivery
-  error, so the worker treats it as an internal error. The worker's log line, and the alert the STOP policy
-  sends, name `DicomLibraryError`, or `DicomLibraryTimeoutError` for a timeout. At least the row's
-  `last_error`, the worker's fault log and, except for a timeout, Test Connection's result detail with the
-  audit row that records it get the screened text. A `MemoryError` leaves as a fresh `MemoryError` with no
-  message, chain or notes, and none of the frames below the screen; the raised instance is not changed. The
-  limit above for a hostile exception class still applies. Some deploy checks run before that step and are not wrapped, so they keep their own text: at least
-  the `[dicom]` extra's pydicom readers, the pynetdicom import and, on Test Connection, pynetdicom's SOP class
-  import.
+  `Exception` other than a delivery error or a `MemoryError` that reaches the screen from the SCU's library
+  span, on a send and on Test Connection: at least the steps that build the SCU's AE, open the association,
+  send the C-ECHO and read the peer's status. Not every exception raised on the span reaches the screen: an
+  arm may classify it first. At least the C-STORE step's own arm turns any exception raised while it sends,
+  a `TimeoutError` or a `MemoryError` included, into a retryable delivery error, as before the screen. A
+  `TimeoutError` that reaches the screen leaves as `DicomLibraryTimeoutError`, a subclass that is still a
+  `TimeoutError`, so Test Connection reports it with its fixed "timed out" detail, as before the screen.
+  Those steps are mostly the libraries' own, and an engine fault raised there is screened the same way.
+
+  A `DicomLibraryError`'s text is the screened one the engine's own log lines carry, so its message is kept
+  only where it is a pinned line or a codec error's text built from its attributes. A withheld message is
+  replaced by the file, line and function of the innermost frame it was raised from; a kept one carries no
+  place. The frames between that one and the screen are not named, and where the text passes through
+  `safe_exc`, its 200-character cut can drop the place from the end, so a reader cannot count on finding it.
+  Its chain holds only the stand-in naming the raised class. If building the text or that stand-in itself
+  raises, that part alone is replaced: the text by the fixed "DICOM library error", the stand-in by one that
+  names no class. A `DicomLibraryError` gets none of the raised exception's traceback, so no frame below the
+  screen is on it; its callers' frames, which still hold the object being sent, join it as it propagates, as
+  any exception's do. It is not a delivery error, so the worker treats it as an internal error. The worker's
+  log line, and the alert the STOP policy sends, name `DicomLibraryError`, or `DicomLibraryTimeoutError` for
+  a timeout. At least the row's `last_error`, the worker's fault log and, except for a timeout, Test
+  Connection's result detail with the audit row that records it get the screened text.
+
+  A `MemoryError` that reaches the screen, or that the screen raises while it builds its error, leaves as a
+  fresh `MemoryError` with no message, chain or notes, and none of the frames below the screen; the raised
+  instance is not changed. A delivery error that reaches the screen keeps its own text and its own
+  traceback, whose frames below the screen still hold the object and the data set; its chain is cut to the
+  same stand-in, and if that cut itself raises, the delivery error leaves with no chain. The limit above for
+  a hostile exception class still applies. Some deploy checks run before the span and are not wrapped, so
+  they keep their own text: at least the `[dicom]` extra's pydicom readers, the pynetdicom import and, on
+  Test Connection, pynetdicom's SOP class import.
 
   `tests/_dicom_log_census.py` scans both installed libraries' log and `warn_and_log` calls against a pinned
   census, so a call it can read that a library adds or rewords fails a test until it is read: at least a

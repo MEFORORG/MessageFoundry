@@ -1979,9 +1979,39 @@ def test_a_screen_whose_field_call_itself_raises_leaks_no_library_exception(
     if raised is MemoryError:
         assert type(caught.value) is MemoryError and caught.value.args == ()
     else:
-        assert type(caught.value) is dicom_module.DicomLibraryError
+        # Still a timeout: the class is chosen before any call that can fail.
+        assert type(caught.value) is dicom_module.DicomLibraryTimeoutError
         assert str(caught.value) == dicom_module._SCREEN_FALLBACK_TEXT
         assert type(caught.value.__cause__) is dicom_module._LibraryCause
     assert caught.value.__context__ is None
     assert _UNPINNED not in "".join(traceback.format_exception(caught.value))
     assert _UID not in "".join(traceback.format_exception(caught.value))
+
+
+def test_the_fallback_line_is_logged_with_no_library_exception_being_handled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A host handler that fails in emit prints sys.exc_info()'s chain; while the library's
+    # exception is handled, that chain would hold its text.
+    monkeypatch.setattr(dicom_module, "_safe_library_exc", _raiser(RuntimeError(_UID)))
+    handled: list[BaseException | None] = []
+    monkeypatch.setattr(
+        dicom_module.logger, "debug", lambda *a, **k: handled.append(sys.exception())
+    )
+    with pytest.raises(dicom_module.DicomLibraryError):
+        dicom_module._call_screened(_raiser(RuntimeError(_UNPINNED)))
+    assert handled == [None]
+
+
+def test_c_store_scrub_that_raises_leaves_no_library_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from messagefoundry.transports.base import DeliveryError
+    from tests.test_dicom_scu import _scu
+
+    # A parse-step refusal is scrubbed by _c_store alone, and its chain holds the library's error.
+    monkeypatch.setattr(dicom_module, "_drop_library_text_from_chain", _raiser(MemoryError()))
+    with pytest.raises(DeliveryError) as raised:
+        _scu(11112)._c_store(b"not a DICOM object " + _UID.encode())
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert _UID not in "".join(traceback.format_exception(raised.value))

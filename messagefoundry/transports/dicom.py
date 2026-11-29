@@ -930,6 +930,7 @@ def _call_screened(call: Callable[[], None]) -> None:
     instance, and its message would reach ``last_error`` unscreened. Its type is kept, as the
     DICOMweb client keeps it."""
     out_of_memory = False
+    fell_back = False
     try:
         call()
         return
@@ -944,23 +945,46 @@ def _call_screened(call: Callable[[], None]) -> None:
     except MemoryError:
         out_of_memory = True
     except Exception as exc:  # noqa: BLE001 - a failure no arm classified; screened, not dropped
-        # The constants first, which a load of a name sets without allocating.
+        # The constants first, which a load of a name sets without allocating. A fallback is
+        # assumed until every field is built.
         kind: type[DicomLibraryError] = DicomLibraryError
         text = _SCREEN_FALLBACK_TEXT
         cause: type[_LibraryCause] = _LibraryCause
+        fell_back = True
         try:
+            # By its type, as the SCU reads a library class: isinstance can read the exception's
+            # __class__, which runs its class's code. First, so a timeout stays one whatever fails
+            # after it.
+            if issubclass(type(exc), TimeoutError):
+                kind = DicomLibraryTimeoutError
             # Each field falls back to a constant on its own, so a failure building one keeps the
-            # others.
-            kind, failed_kind = _screen_field(_screened_kind, exc, DicomLibraryError)
-            text, failed_text = _screen_field(_safe_library_exc, exc, _SCREEN_FALLBACK_TEXT)
-            cause, failed_cause = _screen_field(_screened_cause, exc, _LibraryCause)
-            out_of_memory = failed_kind or failed_text or failed_cause
+            # other.
+            text, failed_text, oom_text = _screen_field(
+                _safe_library_exc, exc, _SCREEN_FALLBACK_TEXT
+            )
+            cause, failed_cause, oom_cause = _screen_field(_screened_cause, exc, _LibraryCause)
+            out_of_memory = oom_text or oom_cause
+            fell_back = failed_text or failed_cause
         except MemoryError:
             # _screen_field catches its own, so this is the call or its result failing to
             # allocate. Anything raised from here would carry exc as its context.
             out_of_memory = True
         except BaseException:  # noqa: BLE001 - as above, for any other raise
             # A field is bound only once built, so each one keeps its value or its constant.
+            pass
+    # Logged here, once the except has ended: a raise in a handler there would carry exc.
+    if fell_back and not out_of_memory:
+        # Nothing is being handled here, so a host's logging that raises carries nothing of the
+        # library's; it is still dropped, so a log fault cannot replace the screened error. The
+        # line is a constant: what broke the build, its text and even its class, may be the
+        # library's.
+        try:
+            logger.debug(
+                "The DICOM screen could not build its error text or cause; a constant stands in"
+            )
+        except MemoryError:
+            out_of_memory = True
+        except BaseException:  # noqa: BLE001 - a host's logging that raises
             pass
     if out_of_memory:
         # Raised outside the except, so the caller's instance is not set as its context.
@@ -973,38 +997,23 @@ def _call_screened(call: Callable[[], None]) -> None:
 _SCREEN_FALLBACK_TEXT = "DICOM library error"
 
 
-def _screened_kind(exc: BaseException) -> type[DicomLibraryError]:
-    """The screen's class for ``exc``, chosen by its type: ``isinstance`` can read the exception's
-    ``__class__``, which runs its class's code."""
-    return DicomLibraryTimeoutError if issubclass(type(exc), TimeoutError) else DicomLibraryError
-
-
 def _screened_cause(exc: BaseException) -> type[_LibraryCause]:
     """The stand-in class naming ``exc``'s class, read with no library code."""
     return _library_cause_class(_type_name(exc))
 
 
-def _screen_field[A, T](build: Callable[[A], T], arg: A, default: T) -> tuple[T, bool]:
-    """``build(arg)``, or ``default`` if it raises, and whether a :class:`MemoryError` was raised.
-    Nothing raised here leaves it: :func:`_call_screened` calls it while handling the library's
-    exception, so anything raised would carry that exception as its context. A fallback writes a
-    constant line, which names nothing of what broke the build, since its text and even its class
-    may be the library's."""
+def _screen_field[A, T](build: Callable[[A], T], arg: A, default: T) -> tuple[T, bool, bool]:
+    """``build(arg)``, or ``default`` if it raises, then whether it fell back and whether a
+    :class:`MemoryError` was raised. Nothing raised here leaves it: :func:`_call_screened` calls it
+    while handling the library's exception, so anything raised would carry that exception as its
+    context. It logs nothing, for the same reason; :func:`_call_screened` logs a fallback once the
+    exception is no longer handled."""
     try:
-        return build(arg), False
+        return build(arg), False, False
     except MemoryError:
-        return default, True
+        return default, True, True
     except BaseException:  # noqa: BLE001 - nothing of the failed build may carry the library's out
-        pass
-    try:
-        logger.debug(
-            "The DICOM screen could not build its error text or cause; a constant stands in"
-        )
-    except MemoryError:
-        return default, True
-    except BaseException:  # noqa: BLE001 - as above, for a host's logging that raises
-        pass
-    return default, False
+        return default, True, False
 
 
 _TRACEBACK_OF: Any = BaseException.__dict__["__traceback__"]
