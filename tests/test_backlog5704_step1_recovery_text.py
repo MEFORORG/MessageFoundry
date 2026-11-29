@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -29,16 +28,16 @@ from unittest import mock
 
 import pytest
 
-from messagefoundry.config.models import ConnectorType
+from messagefoundry.config.models import ConnectorType, InternalErrorPolicy, RetryPolicy
 from messagefoundry.config.settings import EgressSettings
-from messagefoundry.config.wiring import ConnectionSpec, InboundConnection
+from messagefoundry.config.wiring import ConnectionSpec, InboundConnection, Registry, Send
 from messagefoundry.logging_guard import active_guard
 from messagefoundry.logging_setup import LogFile, configure_logging
 from messagefoundry.pipeline import stage_dispatcher, wiring_runner
 from messagefoundry.pipeline.engine import Engine
 from messagefoundry.pipeline.wiring_runner import RegistryRunner
 from messagefoundry.store import MessageStore
-from messagefoundry.store.store import Stage
+from messagefoundry.store.store import MessageStatus, Stage
 from tests.test_log_write_guard import (  # noqa: F401
     CLAIM_MODES,
     INBOUND,
@@ -47,6 +46,7 @@ from tests.test_log_write_guard import (  # noqa: F401
     _DeadGuard,
     _e2e_registry,
     _e2e_runner,
+    _file_outbound,
     _graph,
     _kill_every_sink,
     _RecordingSink,
@@ -81,10 +81,11 @@ async def test_a_lane_the_lift_keeps_stopped_is_announced_and_a_later_broadcast_
     store: MessageStore,  # noqa: F811
 ) -> None:
     # Section 7: "not re-armed by the lift of the halt, which logs a WARNING. Any later
-    # `notify_work` broadcast re-arms such a lane ... and it can then claim past the unlanded rows;
-    # until one arrives it stays STOPPED."
+    # `notify_work` broadcast re-arms such a lane ... until one arrives it stays STOPPED." The
+    # broadcast also lifts the inbound hold it re-arms. Its "it can then claim past the unlanded
+    # rows" is a may, not run here: stage_dispatcher's T16 branch says a SUPERSEDED end can, and an
+    # EXHAUSTED one re-pends them first. _graph builds a pooled runner.
     runner, _source = _graph(store, _RecordingSink())
-    runner._claim_mode = "pooled"
     dispatcher = _kept_stopped_lane(runner)
 
     with mock.patch.object(wiring_runner.log, "warning") as warning:
@@ -96,9 +97,12 @@ async def test_a_lane_the_lift_keeps_stopped_is_announced_and_a_later_broadcast_
         "the lift kept the lane STOPPED without the WARNING section 7 promises"
     )
 
+    assert ("inbound", INBOUND) in runner._stop_held
+
     runner.notify_work()
 
     assert not dispatcher.stopped(INBOUND), "a later notify_work broadcast left the lane STOPPED"
+    assert ("inbound", INBOUND) not in runner._stop_held, "the broadcast kept the re-armed hold"
 
 
 async def test_a_reload_after_the_lift_re_arms_a_lane_the_lift_kept_stopped(
@@ -113,13 +117,20 @@ async def test_a_reload_after_the_lift_re_arms_a_lane_the_lift_kept_stopped(
     runner = _e2e_runner(store, outdir, logdir, "pooled")
     await runner.start()
     try:
-        dispatcher = _kept_stopped_lane(runner)
+        dispatcher = runner._dispatchers[Stage.ROUTED]
+        # Quiescent first: a claim in flight would end at IDLE over the forced STOPPED, and the
+        # assertion after the reload would then pass with no broadcast.
+        assert await _until(
+            lambda: dispatcher._states[INBOUND].phase is stage_dispatcher._LanePhase.IDLE
+        ), "the lane never went idle"
+        _kept_stopped_lane(runner)
         runner._lift_log_halt(INBOUND)
         assert dispatcher.stopped(INBOUND), "the control failed: the lift did not keep the lane"
 
         await runner.reload(_e2e_registry(outdir))
 
         assert not dispatcher.stopped(INBOUND), "the reload left a lane the lift kept STOPPED"
+        assert ("inbound", INBOUND) not in runner._stop_held, "the reload kept the re-armed hold"
     finally:
         await runner.stop()
 
@@ -176,46 +187,85 @@ async def test_each_operator_door_section_7_names_sends_the_notify_work_broadcas
     assert runner.broadcasts == 1, f"the {door} door queued work and sent no broadcast"
 
 
+def _router_faulting_once_registry(outdir: Path, calls: list[str]) -> Registry:
+    """:func:`_e2e_registry`'s graph with a router that raises on its first message only."""
+
+    def router(message: object) -> list[str]:
+        calls.append("r")
+        if len(calls) == 1:
+            raise ValueError("synthetic router fault")
+        return ["h"]
+
+    reg = Registry()
+    reg.add_outbound(_file_outbound(OUTBOUND, outdir, auto_start=True))
+    reg.add_inbound(
+        InboundConnection(
+            INBOUND,
+            ConnectionSpec(ConnectorType.MLLP, {"host": "127.0.0.1", "port": 0}),
+            router="r",
+        )
+    )
+    reg.add_router("r", router)
+    reg.add_handler("h", lambda m: Send(OUTBOUND, m))
+    return reg
+
+
 @pytest.mark.parametrize("door", ["restart", "reload"])
-async def test_a_per_lane_worker_a_stop_ended_during_the_halt_is_respawned_by_the_lifting_door(
+async def test_a_per_lane_worker_a_content_stop_ended_is_respawned_by_the_lifting_door(
     store: MessageStore,  # noqa: F811
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     door: str,
 ) -> None:
     # Section 7: "Under per_lane, a worker that a content STOP ended during the halt is respawned by
-    # the reload or restart that lifts its inbound's gate, and it retries that STOP's row." The
-    # router worker is ended with its own stage's hold recorded, as a content STOP leaves it, and
-    # the row it would have retried waits PENDING at ingress, as a STOP leaves its row.
+    # the reload or restart that lifts its inbound's gate, and it retries that STOP's row." A real
+    # router STOP (internal_error=STOP) ends the worker, records its hold and leaves its row PENDING
+    # with one attempt spent. The STOP lands before the latch, not during the halt: the respawn is
+    # decided at the door by _ensure_inbound_workers, from the hold and the gate, whenever the STOP
+    # landed, and a mid-halt STOP needs a batch claimed as the latch is set.
     outdir, logdir = tmp_path / "out", tmp_path / "logs"
     outdir.mkdir()
     logdir.mkdir()
-    runner = _e2e_runner(store, outdir, logdir, "per_lane")
+    configure_logging("INFO", log_file=LogFile(path=str(logdir / "engine.log")))
+    calls: list[str] = []
+    runner = RegistryRunner(
+        _router_faulting_once_registry(outdir, calls),
+        store,
+        poll_interval=0.02,
+        claim_mode="per_lane",
+        internal_error_default=InternalErrorPolicy.STOP,
+        delivery_defaults=RetryPolicy(max_attempts=5, backoff_seconds=0.02),
+        egress=EgressSettings(deny_by_default=False),
+    )
     await runner.start()
     try:
-        router = runner._router_workers[INBOUND]
-        router.cancel()
-        with suppress(asyncio.CancelledError):
-            await router
-        runner._hold_for_operator(INBOUND, "inbound", Stage.INGRESS)  # the STOP's hold
         message_id = await store.enqueue_ingress(channel_id=INBOUND, raw=RAW)
+        router = runner._router_workers[INBOUND]
+        assert await _until(router.done), "the router STOP never ended its worker"
+        assert ("inbound", INBOUND) in runner._stop_held, "the STOP recorded no hold"
         _kill_every_sink(logdir, monkeypatch)
         logging.getLogger("t").warning("a record this engine cannot write anywhere")
         assert await _until(lambda: runner._log_write_stopped), "the halt never fired"
         assert await _until(lambda: not runner._log_guard_tasks), "the halt never finished"
         await asyncio.sleep(0.2)
-        assert await store.outbox_for(message_id) == [], "the row moved during the halt"
+        # What the door finds: the worker still ended, its hold still recorded, the row untouched.
+        assert runner._router_workers[INBOUND] is router, "the worker came back during the halt"
+        assert ("inbound", INBOUND) in runner._stop_held, "the hold went during the halt"
+        assert calls == ["r"], "the router ran again during the halt"
+        fetched = await store.get_message(message_id)
+        assert fetched is not None and fetched["status"] == MessageStatus.RECEIVED.value
 
         _revive_every_sink(logdir, monkeypatch)
         if door == "restart":
             await runner.restart_inbound(INBOUND)
         else:
-            await runner.reload(_e2e_registry(outdir))
+            await runner.reload(_router_faulting_once_registry(outdir, calls))
 
         assert INBOUND not in runner._log_halted
         assert runner._router_workers[INBOUND] is not router, "the lifting door left it ended"
         assert ("inbound", INBOUND) not in runner._stop_held, "the lifting door kept the hold"
         assert await _until_outbound_row(store, message_id), "the respawned worker never retried"
+        assert calls == ["r", "r"], "the STOP's row was not the one retried"
         await runner.start_outbound(OUTBOUND)
         assert await _until_processed(store, message_id), "retried but never finalized"
     finally:
@@ -235,7 +285,8 @@ async def test_a_reload_on_a_still_broken_disk_re_arms_no_inbound(
     outdir, logdir = tmp_path / "out", tmp_path / "logs"
     outdir.mkdir()
     logdir.mkdir()
-    runner = _e2e_runner(store, outdir, logdir, claim_mode)
+    sink = _RecordingSink()
+    runner = _e2e_runner(store, outdir, logdir, claim_mode, alert_sink=sink)
     await runner.start()
     try:
         _kill_every_sink(logdir, monkeypatch)
@@ -243,14 +294,26 @@ async def test_a_reload_on_a_still_broken_disk_re_arms_no_inbound(
         assert await _until(lambda: runner._log_write_stopped), "the halt never fired"
         assert await _until(lambda: not runner._log_guard_tasks), "the halt never finished"
         message_id = await store.enqueue_ingress(channel_id=INBOUND, raw=RAW)
+        refusals_before = [f for f in sink.log_failures if f[3] == 0]
 
         await runner.reload(_e2e_registry(outdir))  # deliberately no _revive_every_sink
 
         assert runner._log_write_stopped
         assert INBOUND in runner._log_halted, "the reload re-armed an inbound into a dead log"
         assert INBOUND not in runner._sources, "the reload left intake bound over halted stages"
+        # The reload reached the rebind gate and was refused there, which pages with stopped=0.
+        refusals = [f for f in sink.log_failures if f[3] == 0]
+        assert len(refusals) > len(refusals_before), "the reload never reached the rebind gate"
         await asyncio.sleep(0.3)
         assert await store.outbox_for(message_id) == [], "the row moved on a still-broken disk"
+        fetched = await store.get_message(message_id)
+        assert fetched is not None and fetched["status"] == MessageStatus.RECEIVED.value
+
+        # The refusal is conditioned on the log: the same reload re-arms once the disk is fixed.
+        _revive_every_sink(logdir, monkeypatch)
+        await runner.reload(_e2e_registry(outdir))
+        assert INBOUND not in runner._log_halted and INBOUND in runner._sources
+        assert await _until_outbound_row(store, message_id), "the repaired reload re-armed nothing"
     finally:
         await runner.stop()
 
@@ -274,8 +337,8 @@ async def test_no_start_passes_the_rebind_gate(
     if log_dead:
         _kill_every_sink(logdir, monkeypatch)
         logging.getLogger("t").warning("a record this process cannot write anywhere")
-        guard = active_guard()
-        assert guard is not None and not guard.can_log(), "the rig never broke the log"
+        dead_guard = active_guard()
+        assert dead_guard is not None and not dead_guard.can_log(), "the rig never broke the log"
     runner = RegistryRunner(
         _e2e_registry(outdir),
         store,
@@ -296,11 +359,23 @@ async def test_no_start_passes_the_rebind_gate(
         unbinds.append(None)
         await real_unbind()
 
+    guard = active_guard()
+    assert guard is not None
+    revalidations: list[bool] = []
+    real_revalidate = guard.revalidate
+
+    def revalidate() -> bool:
+        answer = real_revalidate()
+        revalidations.append(answer)
+        return answer
+
     monkeypatch.setattr(runner, "_resume_inbound_processing", gate)
     monkeypatch.setattr(runner, "_unbind_for_log_failure", unbind)
+    monkeypatch.setattr(guard, "revalidate", revalidate)
     await runner.start()
     try:
         assert gate_calls == [], "start passed the rebind gate"
+        assert revalidations == [not log_dead], "start did not re-check the log by revalidation"
         assert len(unbinds) == (1 if log_dead else 0)
         assert (INBOUND in runner._sources) is not log_dead
 
