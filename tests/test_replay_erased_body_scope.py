@@ -17,10 +17,11 @@ statements are:
 - ``replay``'s ``DELETE FROM delivered_keys`` — the re-send branch drops the idempotency-ledger entries
   of the rows it re-pends, so its scope must match the UPDATE's or it disarms the duplicate guard for a
   row that is not being re-delivered;
-- ``replay_dead``'s ``SELECT DISTINCT message_id`` **and** its ``UPDATE``. All three backends compute
-  the affected message set separately from the write. Guarding only the UPDATE flips the message from
-  ``ERROR`` to ``ROUTED`` with nothing re-queued — a NEW false disposition, worse than the original
-  defect, and one that ``rowcount`` alone will not reveal.
+- ``replay_dead``'s ``UPDATE``, and on SQLite its ``SELECT DISTINCT message_id`` too. SQLite computes
+  the affected message set separately from the write, so guarding only the UPDATE there flips the
+  message from ``ERROR`` to ``ROUTED`` with nothing re-queued — a NEW false disposition, worse than
+  the original defect, and one that ``rowcount`` alone will not reveal. Postgres and SQL Server take
+  the set from the UPDATE's own ``RETURNING`` / ``OUTPUT`` (BACKLOG #5731).
 
 **Why this keys on the EMITTED SQL rather than on a name reference**, following the lesson recorded in
 ``tests/test_adr0157_fence_scope.py``: asking "does this method mention the constant?" stays green when
@@ -28,8 +29,8 @@ someone deletes the interpolation but leaves the assignment behind. The predicat
 for in the reconstructed statement text, in the same SQL expression as the write it guards.
 
 **Why AST and not a regex over raw source:** these statements are built from implicitly concatenated
-string literals, f-strings splicing a ``{clause}``, and (on SQLite and SQL Server) a ``clause`` that
-``replay_dead`` shares between its SELECT and its UPDATE. CPython folds implicit concatenation at parse
+string literals, f-strings splicing a ``{clause}``, and (on SQLite and SQL Server) a ``clause`` built
+from a ``where`` list, which SQLite's ``replay_dead`` shares between its SELECT and its UPDATE. CPython folds implicit concatenation at parse
 time, so reconstructing from the AST is what makes the whole statement visible at once.
 
 The gate was made to fail on purpose before it was trusted: deleting the predicate from any one of the
@@ -65,18 +66,12 @@ _GUARDED: dict[tuple[str, str, str], tuple[str, ...]] = {
         "UPDATE queue SET status",
         "DELETE FROM delivered_keys",
     ),
-    ("postgres.py", "PostgresStore", "replay_dead"): (
-        "SELECT DISTINCT message_id",
-        "UPDATE queue SET status",
-    ),
+    ("postgres.py", "PostgresStore", "replay_dead"): ("UPDATE queue SET status",),
     ("sqlserver.py", "SqlServerStore", "replay"): (
         "UPDATE queue SET status",
         "DELETE FROM delivered_keys",
     ),
-    ("sqlserver.py", "SqlServerStore", "replay_dead"): (
-        "SELECT DISTINCT message_id",
-        "UPDATE queue SET status",
-    ),
+    ("sqlserver.py", "SqlServerStore", "replay_dead"): ("UPDATE queue SET status",),
     # Not a replay site but its READER: the console draws one replay button per pair this returns,
     # so a pair replay would skip must not be one (BACKLOG #1743 step 2).
     ("store.py", "MessageStore", "list_replay_targets"): ("SELECT DISTINCT o.channel_id",),
@@ -173,8 +168,8 @@ def _local_strings(fn: ast.AST, constants: dict[str, str]) -> dict[str, str]:
     """Locals a spliced ``{name}`` can resolve to, in three shapes the backends actually use.
 
     ``clause = " AND ".join(where)`` (SQLite and SQL Server) is the one that matters: the predicate
-    sits in the ``where`` LIST literal and reaches both of ``replay_dead``'s statements through that
-    join, so a gate that cannot follow it reports a false miss on two of the six sites.
+    sits in the ``where`` LIST literal and reaches ``replay_dead``'s statements through that join,
+    so a gate that cannot follow it reports a false miss on two of the six sites.
     """
     lists: dict[str, str] = {}
     out: dict[str, str] = {}

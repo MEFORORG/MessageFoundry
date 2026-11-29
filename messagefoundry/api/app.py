@@ -9304,12 +9304,14 @@ def create_app(
             # was filtered, or routed nowhere. Replaying is a no-op there; say so rather than report
             # a misleading 200/requeued=0 (and the store leaves its disposition intact — review M-2).
             # A message whose only Sends went into a pass-through inbound lands here too: its
-            # completion markers are never replayed (BACKLOG #1580), so name that case as well.
+            # completion markers are never replayed (BACKLOG #1580), so name that case as well. So
+            # does a message with a row still in flight and nothing else to re-queue: replay
+            # leaves it to its worker rather than re-send its delivered legs (BACKLOG #5730).
             raise HTTPException(
                 409,
                 f"message {message_id} has no deliveries to replay "
-                "(it errored, was filtered, routed nowhere, or its only sends went into a"
-                " pass-through inbound, which replay never retransmits)",
+                "(it errored, was filtered, routed nowhere, has a row still in flight, or its"
+                " only sends went into a pass-through inbound, which replay never retransmits)",
             )
         return ReplayResult(message_id=message_id, requeued=requeued)
 

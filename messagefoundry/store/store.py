@@ -18525,7 +18525,8 @@ class MessageStore:
         """Re-queue a message for re-processing/re-delivery (attempts reset) — the message-level
         recovery path. **Two modes, by whether anything is stuck:**
 
-        - **Recover** — if the message has any ``dead`` or ``pending`` row, re-queue **only** those.
+        - **Recover** — if the message has any ``dead``, ``pending`` or ``inflight`` row, re-queue
+          **only** the ``dead`` and ``pending`` ones.
           This re-runs a failed delivery, a dead-lettered ingress/routed row (a router/transform code
           error, an undecryptable raw, a removed handler), and kicks a backing-off head to retry now.
           Crucially it **never re-pends a ``done`` sibling** — a Step-B message can hold a delivered
@@ -18553,6 +18554,13 @@ class MessageStore:
         Excluding it would fall through to RE-SEND and re-transmit the message's *delivered* siblings,
         which the operator did not ask for — a worse outcome than doing nothing.
 
+        **An ``inflight`` row counts as stuck too** (BACKLOG #5730), though RECOVER never re-queues
+        it. A message whose sibling a worker holds is still moving: leaving that row out of the count
+        made such a message read as fully delivered, so RE-SEND re-pended its delivered legs while
+        the sibling was still being delivered. With it counted, RECOVER re-queues any ``dead`` or
+        ``pending`` row and leaves the ``inflight`` one to its worker, and a message with nothing else
+        stuck returns 0.
+
         **A pass-through completion marker is never re-queued either** (:data:`_NOT_PT_MARKER`,
         BACKLOG #1580). It is bookkeeping on an inbound-only lane that no delivery worker drains, so a
         re-pended marker held a delivered parent at ``ROUTED`` until the startup sweep flipped it to
@@ -18565,10 +18573,18 @@ class MessageStore:
         replay (BACKLOG #2624, :data:`OperatorAudit`)."""
         audit = require_mutation_audit(audit, "store.replay")  # BACKLOG #5069
         now = time.time() if now is None else now
-        async with AuditedWrite(now) as written, _writer_guard(self._db, self._lock):
+        # BEGIN IMMEDIATE (BACKLOG #5730): the count decides RECOVER or RE-SEND, so a writer in
+        # another process must not change one of the message's rows between it and the UPDATE.
+        # The asyncio lock covers only this process.
+        async with AuditedWrite(now) as written, _writer_txn(self._db, self._lock, immediate=True):
             cur = await self._db.execute(
-                "SELECT COUNT(*) AS n FROM queue WHERE message_id=? AND status IN (?, ?)",
-                (message_id, OutboxStatus.DEAD.value, OutboxStatus.PENDING.value),
+                "SELECT COUNT(*) AS n FROM queue WHERE message_id=? AND status IN (?, ?, ?)",
+                (
+                    message_id,
+                    OutboxStatus.DEAD.value,
+                    OutboxStatus.PENDING.value,
+                    OutboxStatus.INFLIGHT.value,
+                ),
             )
             row = await cur.fetchone()
             stuck = int(row["n"]) if row else 0
@@ -19097,13 +19113,17 @@ class MessageStore:
             where.append("destination_name=?")
             params.append(destination_name)
         clause = " AND ".join(where)
-        async with AuditedWrite(now) as written, _writer_guard(self._db, self._lock):
+        # BEGIN IMMEDIATE (BACKLOG #5731): the SELECT names the messages the status writes and
+        # events go to, so a writer in another process must not change one of the rows it read, at
+        # least by a replay or a retention erase, before the UPDATE. The asyncio lock covers only
+        # this process, and the SELECT used to run before any transaction began.
+        async with AuditedWrite(now) as written, _writer_txn(self._db, self._lock, immediate=True):
             cur = await self._db.execute(
                 f"SELECT DISTINCT message_id FROM queue WHERE {clause}", tuple(params)
             )
             message_ids = [r["message_id"] for r in await cur.fetchall()]
             if not message_ids:
-                await self._commit_operator_noop(written, audit, 0)
+                await self._close_operator_noop_txn(written, audit, 0)
                 return 0
             # All-or-nothing, matching the SQL Server backend's atomicity.
             upd = await self._db.execute(
@@ -19147,7 +19167,10 @@ class MessageStore:
         with the cancel (BACKLOG #2624, :data:`OperatorAudit`)."""
         audit = require_mutation_audit(audit, "store.cancel_queued")  # BACKLOG #5069
         now = time.time() if now is None else now
-        async with AuditedWrite(now) as written, _writer_guard(self._db, self._lock):
+        # BEGIN IMMEDIATE: the SELECT names the rows that get events and finalize, so an engine shard
+        # in another process must not claim one before the UPDATE (BACKLOG #5732). Not ``UPDATE ...
+        # RETURNING``, which needs SQLite 3.35, newer than some system libraries a Linux Python links.
+        async with AuditedWrite(now) as written, _writer_txn(self._db, self._lock, immediate=True):
             # The claim's own lane predicate (stage, destination_name, status), so the head query seeks
             # ix_queue_fifo_out_seq in rowid order; only outbound rows carry a destination_name anyway.
             where = ["stage=?", "destination_name=?", "status=?"]
@@ -19167,25 +19190,38 @@ class MessageStore:
             if top_only:
                 query += " LIMIT 1"
             cur = await self._db.execute(query, tuple(params))
-            rows = await cur.fetchall()
+            rows = list(await cur.fetchall())
             if not rows:
-                await self._commit_operator_noop(written, audit, 0)
+                await self._close_operator_noop_txn(written, audit, 0)
                 return 0
-            ids = [r["id"] for r in rows]
-            placeholders = ",".join("?" * len(ids))
-            await self._db.execute(
-                f"UPDATE queue SET status=?, updated_at=? WHERE id IN ({placeholders})",
-                (OutboxStatus.CANCELLED.value, now, *ids),
+            if top_only:
+                where.append("id=?")
+                params.append(rows[0]["id"])
+            # The lane predicate rather than an id list, so a deep queue cannot exceed SQLite's
+            # bound-variable limit; it carries the PENDING term in both forms.
+            upd = await self._db.execute(
+                f"UPDATE queue SET status=?, updated_at=? WHERE {' AND '.join(where)}",
+                (OutboxStatus.CANCELLED.value, now, *params),
             )
+            cancelled = upd.rowcount
+            if cancelled != len(rows):
+                # The writer lock and BEGIN IMMEDIATE leave no writer that could change a row
+                # between the SELECT and this write, so a different count means the two did not
+                # name the same rows. Raising rolls the cancel back rather than write events and a
+                # finalize for rows it did not cancel.
+                raise RuntimeError(
+                    f"cancel_queued: the guarded write cancelled {cancelled} row(s) where the read"
+                    f" named {len(rows)}; rolling the cancel back"
+                )
             for r in rows:
                 await self._event(
                     r["message_id"], "cancelled", destination_name, "manual purge", now
                 )
             for message_id in {r["message_id"] for r in rows}:
                 await self._maybe_finalize_message(message_id, now)
-            await self._append_operator_audit(written, audit, len(ids))
+            await self._append_operator_audit(written, audit, cancelled)
             await self._commit()
-            return len(ids)
+            return cancelled
 
     # --- read helpers (for API / console / tests) ----------------------------
 
@@ -20366,14 +20402,19 @@ class MessageStore:
         audits = operator_audits(audit, result)
         written.add(audits, await self._append_audits(audits, now=written.now))
 
-    async def _commit_operator_noop[R](
+    async def _close_operator_noop_txn[R](
         self, written: AuditedWrite, audit: OperatorAudit[R], result: R
     ) -> None:
-        """Audit an operator mutation that found nothing to change (BACKLOG #2624). Its row may be
-        the only write, so commit only when there is one: a bare commit would count a transaction."""
-        await self._append_operator_audit(written, audit, result)
-        if self._db.in_transaction:
-            await self._commit()
+        """Audit an operator mutation that found nothing to change (BACKLOG #2624), inside a
+        :func:`_writer_txn` block, whose ``BEGIN`` has already opened the transaction. The audit
+        row, if any, commits in it. With none, it closes without a commit, which would count a
+        transaction that wrote nothing. :meth:`_append_operator_audit`, with that one branch."""
+        audits = operator_audits(audit, result)
+        if not audits:
+            await self._db.rollback()
+            return
+        written.add(audits, await self._append_audits(audits, now=written.now))
+        await self._commit()
 
     @staticmethod
     def _audit_where(
