@@ -1015,7 +1015,7 @@ def _flow_graph(graph: GraphResponse) -> Markup:
         # never silently dropped, so an operator knows the drawn edges may be incomplete for it.
         dynamic_note = el(
             "p",
-            "Some elements route dynamically (computed targets) — their edges may be incomplete: "
+            "Some elements have targets that cannot be read statically — their edges may be incomplete: "
             + ", ".join(sorted(graph.dynamic)),
             class_="muted",
         )

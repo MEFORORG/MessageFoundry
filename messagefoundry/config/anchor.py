@@ -170,7 +170,9 @@ def anchor_settings_store_path(settings: ServiceSettings | None, *, cwd: Path) -
     settings.store.path = anchored_store_path(settings.store.path, root, cwd=cwd)
 
 
-def _iter_settings_values(registry: Registry) -> Iterable[Any]:
+def _iter_settings_values(
+    registry: Registry, *, archive_window_days: int | None = None
+) -> Iterable[Any]:
     """Every settings value across the graph that could hold an :class:`EnvRef` this graph resolves.
 
     Connection ``spec.settings`` (inbound + outbound), the live-lookup connection settings
@@ -180,18 +182,25 @@ def _iter_settings_values(registry: Registry) -> Iterable[Any]:
 
     A ``deployed=False`` connection counts only for the settings its guarded directories come
     from (BACKLOG #5775). It is never built (ADR 0111 AC-1), so counting all of it failed the AC-3
-    check under an explicit root for a connection that is switched off. The ``.processed`` archive
-    sweep's guard still resolves those directory settings on every connection, deployed or not
-    (``RegistryRunner.archive_guard_dirs``), so they still count: with no value file, a missing
-    value there makes the sweep delete nothing, and an ``env(default=...)`` there makes the guard
-    protect the default directory rather than the one the value file would name. Turning the connection on is a config change that takes a reload, and a
-    reload runs the same check again (:func:`explicit_root_value_file_guard`).
+    check under an explicit root for a connection that is switched off. Where a ``.processed``
+    archive sweep could run (:func:`_sweep_may_resolve_guard_dirs`), its guard resolves those
+    directory settings on every connection, deployed or not (``RegistryRunner.archive_guard_dirs``),
+    so they count there: with no value file, a missing value there makes the sweep delete nothing,
+    and an ``env(default=...)`` there makes the guard protect the default directory rather than
+    the one the value file would name. Where no sweep could run they do not count.
+    ``archive_window_days`` is the effective ``[retention].processed_archive_days``, after the
+    auto-bound, of the retention runner that would sweep, ``0`` where none runs; ``None``, a caller
+    that cannot say, counts them, which is the direction that fails closed. Turning the connection
+    on is a config change that takes a reload, and a reload runs the same check again
+    (:func:`explicit_root_value_file_guard`).
     """
     from messagefoundry.transports.base import guard_dir_settings
 
     for _kind, _name, settings, deployed in registry.settings_carriers():
         if deployed:
             yield from _mapping_values(settings)
+    if not _sweep_may_resolve_guard_dirs(registry, archive_window_days):
+        return
     for ic in registry.inbound.values():
         if not ic.deployed:
             yield from _mapping_values(guard_dir_settings(ic.spec.type, ic.spec.settings) or {})
@@ -199,6 +208,26 @@ def _iter_settings_values(registry: Registry) -> Iterable[Any]:
         if not oc.deployed:
             guarded = guard_dir_settings(oc.spec.type, oc.spec.settings, outbound=True)
             yield from _mapping_values(guarded or {})
+
+
+def _sweep_may_resolve_guard_dirs(registry: Registry, archive_window_days: int | None) -> bool:
+    """Whether a ``.processed`` archive sweep could run on this graph and so resolve a switched-off
+    connection's directory settings (``RegistryRunner.archive_guard_dirs``, BACKLOG #5775). The
+    sweep resolves them only on a pass with a window above 0 and a bound inbound that archives,
+    and only a deployed inbound is ever bound. True wherever it cannot tell: an unknown window, or
+    a deployed inbound :func:`~messagefoundry.transports.base.may_archive` cannot rule out, an
+    ``auto_start = false`` or parked one included, since an operator can bind it without a
+    reload."""
+    from messagefoundry.transports.base import may_archive
+
+    if archive_window_days is None:
+        return True
+    if archive_window_days <= 0:
+        return False
+    return any(
+        ic.deployed and may_archive(ic.spec.type, ic.spec.settings)
+        for ic in registry.inbound.values()
+    )
 
 
 def _mapping_values(settings: Mapping[str, Any]) -> Iterable[Any]:
@@ -211,32 +240,39 @@ def _mapping_values(settings: Mapping[str, Any]) -> Iterable[Any]:
             yield value
 
 
-def referenced_env_keys_in_graph(registry: Registry) -> list[str]:
+def referenced_env_keys_in_graph(
+    registry: Registry, *, archive_window_days: int | None = None
+) -> list[str]:
     """The sorted, de-duplicated ``env()`` keys the loaded graph references, on its deployed
-    connections, in a switched-off connection's directory settings, and on every lookup and
-    reference set (:func:`_iter_settings_values`).
+    connections, in a switched-off connection's directory settings where a sweep could read them,
+    and on every lookup and reference set (:func:`_iter_settings_values`).
 
     The graph-wide analogue of :func:`messagefoundry.config.wiring.referenced_env_keys` (which is
     per-settings-dict). Empty ⇒ a zero-``env()`` deployment — the case ADR 0050 AC-3 must never
-    regress to a hard failure.
+    regress to a hard failure. ``archive_window_days`` is :func:`_iter_settings_values`'s.
     """
-    return sorted({v.key for v in _iter_settings_values(registry) if isinstance(v, EnvRef)})
+    values = _iter_settings_values(registry, archive_window_days=archive_window_days)
+    return sorted({v.key for v in values if isinstance(v, EnvRef)})
 
 
-def graph_references_env(registry: Registry) -> bool:
+def graph_references_env(registry: Registry, *, archive_window_days: int | None = None) -> bool:
     """Whether the loaded graph contains at least one ``env()`` reference it resolves, so not one
     on a ``deployed=False`` connection alone (ADR 0050 §2 / AC-3 gate, :func:`_iter_settings_values`).
 
     This is the precondition that — together with an *explicit* project root and an absent
     ``<env>.toml`` — turns a missing value file into a hard startup failure. A graph with **zero**
     ``env()`` uses keeps the shipped silent-empty contract of ``load_environment_values`` and is never
-    failed for a missing file.
+    failed for a missing file. ``archive_window_days`` is :func:`_iter_settings_values`'s.
     """
-    return any(isinstance(v, EnvRef) for v in _iter_settings_values(registry))
+    values = _iter_settings_values(registry, archive_window_days=archive_window_days)
+    return any(isinstance(v, EnvRef) for v in values)
 
 
 def explicit_root_value_file_guard(
-    settings: ServiceSettings | None, provider: Callable[[], Mapping[str, Any]] | None
+    settings: ServiceSettings | None,
+    provider: Callable[[], Mapping[str, Any]] | None,
+    *,
+    archive_window_days: int | Callable[[], int | None] | None = None,
 ) -> Callable[[Registry], None] | None:
     """The AC-3 check as a registry guard, so a reload is judged by it as the start is.
 
@@ -251,7 +287,9 @@ def explicit_root_value_file_guard(
     explicit root, set by ``--project-root`` or the settings file, as ``serve`` reads it. The value
     file is the one ``provider`` reads (:attr:`SnapshotEnvValuesProvider.value_file`). Returns
     ``None``, no check, where there is no explicit root, or no provider naming a value file, as for
-    an embedder that hands the engine its values directly.
+    an embedder that hands the engine its values directly. ``archive_window_days`` is
+    :func:`_iter_settings_values`'s: the window of the retention runner the engine is handed,
+    ``0`` where it is handed none, or a callable read at each check.
 
     The engine runs its guard at the first load and on every reload, a dry run included, over the
     whole graph before an engine shard's filter, so every engine shard reaches one verdict. Where
@@ -268,7 +306,8 @@ def explicit_root_value_file_guard(
         return None
 
     def _refuse_missing_value_file(registry: Registry) -> None:
-        if not graph_references_env(registry):
+        window = archive_window_days() if callable(archive_window_days) else archive_window_days
+        if not graph_references_env(registry, archive_window_days=window):
             return  # zero-env() graph: the silent-empty contract is preserved (AC-3).
         present: bool | None = None
         fault = "unknown fault"

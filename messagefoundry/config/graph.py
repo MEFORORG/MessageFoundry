@@ -43,7 +43,9 @@ element **dynamic** — surfaced explicitly, never silently dropped (AC-3); so d
 Router (its *yielded* values route at runtime) and a Handler ``return`` expression that is not
 provably ``Send``-free (the runtime partitions by ``isinstance``, so a helper-built ``Send`` —
 ``return _mk(msg)`` — still delivers; ``Send`` calls themselves are recognized through
-``import ... as`` aliases). A **literal** target
+``import ... as`` aliases). A connection whose ``reingress_to`` or ``reply_from`` holds a
+non-string (an ``env()`` set on the settings after the load, which refuses one) is marked dynamic
+too, as ``("outbound", name)`` or ``("inbound", name)``. A **literal** target
 that names nothing registered is reported as **dangling** (the ``send-target`` advisory, AC-2). The
 runtime fail-closed path (``transform_one``; a ``Send`` may target an outbound **or** a pass-through
 (PT) inbound) remains the authority — this module is tooling, pure and stdlib-only (no I/O beyond
@@ -119,10 +121,16 @@ class WiringGraph:
     """The whole estate's static wiring: edges + the elements whose targets are not fully static."""
 
     edges: tuple[WiringEdge, ...]
-    # Elements ("router"/"handler", name) with at least one statically-unresolvable target — their
-    # edge list may be incomplete and MUST be rendered with an explicit dynamic marker (AC-3).
+    # Elements ("router"/"handler", name) with at least one statically-unresolvable target, and
+    # connections ("outbound"/"inbound", name) whose reingress_to / reply_from is set to a non-string
+    # — their edge list may be incomplete, and AC-3 says a surface drawing them must mark them. At
+    # least the CLI (`graph --json`, a per-entry `dynamic` flag) and the web console (its note, from
+    # `data_flow_dynamic`) do; the IDE does not yet mark a connection (BACKLOG #5966).
     dynamic: frozenset[tuple[str, str]]
     dangling: tuple[DanglingRef, ...]
+    # The members of `dynamic` marked only for a non-data relation (a non-string reply_from), whose
+    # data-flow edges are complete. A data-flow view leaves them out (`data_flow_dynamic`).
+    name_only_dynamic: frozenset[tuple[str, str]] = frozenset()
     _fwd: dict[tuple[str, str], list[WiringEdge]] = field(
         default_factory=dict, repr=False, compare=False
     )
@@ -142,6 +150,11 @@ class WiringGraph:
     def referrers(self, target_kind: str, target: str) -> list[WiringEdge]:
         """Every edge into ``(target_kind, target)`` — its fan-in (who feeds / sends to it)."""
         return list(self._rev.get((target_kind, target), ()))
+
+    @property
+    def data_flow_dynamic(self) -> frozenset[tuple[str, str]]:
+        """The members of ``dynamic`` whose data-flow edges may be incomplete."""
+        return self.dynamic - self.name_only_dynamic
 
     def is_dynamic(self, kind: str, name: str) -> bool:
         """True when this element has a statically-unresolvable target (edge list may be incomplete)."""
@@ -1239,7 +1252,13 @@ def build_wiring_graph(registry: Registry) -> WiringGraph:
     loopback_names = registry.loopback_inbound_names()
     for oname, oconn in sorted(registry.outbound.items()):
         target = oconn.spec.settings.get("reingress_to")
+        if target is None:
+            continue
         if not isinstance(target, str):
+            # The load refuses an env() here, but the settings dict stays mutable after it, so a
+            # caller holding the registry can still set one. Its target is unknowable
+            # statically, so the edge list is marked incomplete rather than silently short.
+            dynamic.add(("outbound", oname))
             continue
         if target not in loopback_names:
             dangling.append(DanglingRef("outbound", oname, target, "loopback inbound"))
@@ -1252,13 +1271,23 @@ def build_wiring_graph(registry: Registry) -> WiringGraph:
     # caller. Without this edge the outbound's referrer is invisible to the reference index, so a
     # delete-impact report would miss it (BACKLOG #5966). Every engine shard's view shares the whole
     # outbound map, so a name missing from it is a typo; build-check skips a not-deployed inbound.
+    name_dynamic: set[tuple[str, str]] = set()
     for iname, iconn in sorted(registry.inbound.items()):
         target = iconn.spec.settings.get("reply_from")
-        if not isinstance(target, str) or not target:
+        if target is None or target == "":
+            continue  # "" is off to every runtime reader, as None is
+        if not isinstance(target, str):
+            # As for reingress_to above: refused at load, reachable only by a later mutation.
+            name_dynamic.add(("inbound", iname))
             continue
         if target in outbound_names:
             edges.append(WiringEdge("inbound", iname, "outbound", target, "declared", "reply_from"))
         else:
             dangling.append(DanglingRef("inbound", iname, target, "outbound"))
 
-    return WiringGraph(edges=tuple(edges), dynamic=frozenset(dynamic), dangling=tuple(dangling))
+    return WiringGraph(
+        edges=tuple(edges),
+        dynamic=frozenset(dynamic | name_dynamic),
+        dangling=tuple(dangling),
+        name_only_dynamic=frozenset(name_dynamic - dynamic),
+    )

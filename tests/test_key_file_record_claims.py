@@ -16,7 +16,9 @@ import inspect
 import re
 import stat
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -109,6 +111,21 @@ def test_the_posix_owner_rule_names_root_as_allowed() -> None:
     assert "an account other than the engine's own or root owns" in _text("docs/CONFIGURATION.md")
 
 
+def test_the_adr_index_row_for_0214_states_the_amended_link_rule() -> None:
+    # Vault BACKLOG #5656 step 1 (e): ADR 0214's 2026-11-13 amendment made "a link on Windows" read
+    # "a link", and the index row still said the old rule. RED on origin/main.
+    [row] = [
+        line
+        for line in (_REPO / "docs/adr/README.md").read_text(encoding="utf-8").splitlines()
+        if line.startswith("| [0214](")
+    ]
+    assert "a broad one, a link on Windows, a file" not in row
+    assert "a link (on every platform since its 2026-11-13 amendment" in row
+    assert "on POSIX the key-file check also judges the owner of the directory or file" in row
+    assert "`docs/CONFIGURATION.md` states the rule" in row
+    assert "Open: the rest of slice B" not in row  # built in part, 2026-11-24
+
+
 # --- the refusal and remedy text, for an engine that runs as a shared service account -------------
 
 #: Spelled as ``describe_sid`` spells the accounts: two capitalised words in a row are a name run the
@@ -187,3 +204,88 @@ def test_the_generated_key_remedy_names_the_trusted_accounts(
     # covers a broad-group owner too, and not for one about the directory's owner.
     assert "names who owns it" not in remedy
     assert "names who owns the key itself, rather than the directory that holds it" in remedy
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+@pytest.mark.parametrize("backend", ["sqlite", "postgres", "sqlserver"])
+def test_the_generated_key_remedy_names_a_server_stores_mint_folder_for_what_it_is(
+    monkeypatch: pytest.MonkeyPatch, platform: str, backend: str
+) -> None:
+    # Vault BACKLOG #5656 step 1 (c): a PostgreSQL or SQL Server store keeps no data beside
+    # [store].path, but the engine still mints its pair there, so the remedy called that folder
+    # "the store's directory". RED on origin/main: the gate passed no backend to the remedy.
+    from types import SimpleNamespace
+
+    import messagefoundry.__main__ as cli
+    import messagefoundry.api.tls as tls_mod
+    from messagefoundry.config.settings import StoreBackend
+
+    monkeypatch.setattr(cli, "_engine_account_name", lambda: "mefor")
+    monkeypatch.setattr(sys, "platform", platform)
+    key = Path("/srv/mefor/api.key")
+    monkeypatch.setattr(
+        tls_mod,
+        "plan_api_tls_material",
+        lambda _api, *, state_dir: SimpleNamespace(source="generated", key_file=str(key)),
+    )
+    remedies: list[str] = []
+
+    def _gate(_key: Path, *, remedy: str | Callable[[], str], **_kw: Any) -> bool:
+        remedies.append(remedy if isinstance(remedy, str) else remedy())
+        return True
+
+    monkeypatch.setattr(cli, "_key_file_access_gate", _gate)
+    settings: Any = SimpleNamespace(api=None, store=SimpleNamespace(backend=StoreBackend(backend)))
+
+    assert cli._generated_tls_key_gate(settings, key.parent, enforcing=True)
+
+    [remedy] = remedies
+    if backend == "sqlite":
+        assert "that is the store's directory" in remedy
+        assert "[store].path" not in remedy
+    else:
+        assert "the store's directory" not in remedy
+        assert "the folder that holds its store path (--db, or [store].path)" in remedy
+        assert "keep the store" not in remedy and "keep that store path" in remedy
+        assert "(--db, or [store].path), which a PostgreSQL or SQL Server" in remedy
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["passes", "refused"])
+def test_the_generated_key_remedy_reads_the_account_name_only_for_a_refusal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], refused: bool
+) -> None:
+    # Vault BACKLOG #5656 step 1 (f): the POSIX remedy looked the engine's account name up on every
+    # start, a passing one included. RED on origin/main: the lookup ran for the passing key too.
+    from types import SimpleNamespace
+
+    import messagefoundry.__main__ as cli
+    import messagefoundry.api.tls as tls_mod
+    import messagefoundry.restricted_file as restricted_mod
+    from messagefoundry.config.settings import StoreBackend
+
+    looked_up: list[None] = []
+
+    def _account() -> str:
+        looked_up.append(None)
+        return "mefor"
+
+    monkeypatch.setattr(cli, "_engine_account_name", _account)
+    monkeypatch.setattr(sys, "platform", "linux")
+    key = Path("/srv/mefor/api.key")
+    monkeypatch.setattr(
+        tls_mod,
+        "plan_api_tls_material",
+        lambda _api, *, state_dir: SimpleNamespace(source="generated", key_file=str(key)),
+    )
+    monkeypatch.setattr(
+        restricted_mod,
+        "broad_access_problem",
+        lambda _path, **_kw: "a group may write it" if refused else None,
+    )
+    settings: Any = SimpleNamespace(api=None, store=SimpleNamespace(backend=StoreBackend.SQLITE))
+
+    assert cli._generated_tls_key_gate(settings, key.parent, enforcing=True) is not refused
+
+    assert looked_up == ([None] if refused else [])
+    if refused:
+        assert "chown mefor" in capsys.readouterr().err
