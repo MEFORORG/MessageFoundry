@@ -10135,8 +10135,8 @@ class PostgresStore(ServerCipherWalk):
         THE WRITE HOLDS ITS ``users`` ROW WHILE IT WAITS FOR THE AUDIT ADVISORY LOCK. BACKLOG #2222
         reviews that scope for a first sign-in's INSERT only; the directory repoint's UPDATE and
         the administrator's create (BACKLOG #2221) widen it and are not yet in that item. That
-        create no longer runs here: ``create_user`` with roles holds its role rows too, in its own
-        transaction of the same shape (BACKLOG #5968)."""
+        create runs here only when it names no role: ``create_user`` with roles holds its role
+        rows too, in its own transaction of the same shape (BACKLOG #5968)."""
         if not audits:
             await self._execute(sql, *params)
             return
