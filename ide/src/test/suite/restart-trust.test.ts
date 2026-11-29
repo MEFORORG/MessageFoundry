@@ -212,7 +212,7 @@ restartSuite("Restart refuses before it stats the service config (BACKLOG #5566)
         }
         // On Windows the link check also places a value spelled outside the folder by real location
         // (#8339 item 1), reading the folder's device and file id; the folder itself is answered.
-        if (name === "statSync" && path.resolve(String(p)) === path.resolve(ws)) {
+        if (process.platform === "win32" && name === "statSync" && path.resolve(String(p)) === path.resolve(ws)) {
           resolved.push(String(p));
           return { dev: 1n, ino: 1n } as never;
         }

@@ -12,8 +12,11 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 
-import { escapesByLink } from "../../workspaceContainment";
-import { escapesByLink as originMainEscapesByLink } from "../baseline/workspaceContainment.origin-main";
+import { containedPathSetting, escapesByLink } from "../../workspaceContainment";
+import {
+  containedPathSetting as originMainContained,
+  escapesByLink as originMainEscapesByLink,
+} from "../baseline/workspaceContainment.origin-main";
 import { unlinkLinks } from "../unlinkLinks";
 
 const onWindows = process.platform === "win32";
@@ -262,6 +265,63 @@ suite("b20031: a Win32 alias of the workspace folder is placed by real location 
     }
     assert.strictEqual(answer, true);
     assert.ok(calls.length > 0, "the spy saw no read, so it proves nothing");
-    assert.ok(!calls.some((c) => /^[\\/]{2}srv/i.test(c)), calls.join("\n"));
+    // The spelling checks read the local `X:\??\UNC\srv\...`; any other read naming the server, in
+    // whatever spelling, would be the share.
+    assert.ok(!calls.some((c) => /srv/i.test(c) && !/^[A-Za-z]:[\\/]/.test(c)), calls.join("\n"));
+  });
+
+  test("a bare device prefix is refused, for a nested and a drive-root folder", () => {
+    for (const folder of [ws, ws.slice(0, 3)]) {
+      for (const value of ["\\\\.", "\\\\?", "//.", "\\??"]) {
+        assert.strictEqual(escapesByLink(folder, value), true, JSON.stringify([folder, value]));
+      }
+    }
+  });
+
+  test("a workspace value with a device prefix is dropped by the reader containment too", () => {
+    // Read as inside a drive-root folder by path.resolve, while a Win32 open takes it to the share.
+    const root = ws.slice(0, 3);
+    const seen = { workspaceValue: "\\??\\UNC\\srv\\share\\cfg.toml", defaultValue: "messagefoundry.toml" };
+    assert.strictEqual(originMainContained(seen, root, "fb").source, "workspace", "origin/main kept it (the red)");
+    assert.deepStrictEqual(containedPathSetting(seen, root, "fb"), {
+      value: "messagefoundry.toml",
+      source: "default",
+      dropped: "workspace",
+    });
+    // Control: a plain value inside the folder is still kept.
+    assert.strictEqual(containedPathSetting({ workspaceValue: "cfg.toml" }, root, "fb").source, "workspace");
+  });
+
+  test("a device name is checked in folder and file names, not in a UNC server name", () => {
+    // Stubbed reads: every path is its own real path, a plain entry with its own file id, so the
+    // placement finds the workspace nowhere and the spelling checks alone decide.
+    const mod: Record<string, unknown> = require("node:fs");
+    const names = ["realpathSync", "lstatSync", "statSync"];
+    const originals = names.map((n) => mod[n]);
+    const ids = new Map<string, bigint>();
+    const answer = {
+      realpathSync: (p: unknown): string => path.resolve(String(p)),
+      lstatSync: (): { isSymbolicLink(): boolean } => ({ isSymbolicLink: () => false }),
+      statSync: (p: unknown): { dev: bigint; ino: bigint } => {
+        const k = path.resolve(String(p)).toLowerCase();
+        if (!ids.has(k)) {
+          ids.set(k, BigInt(ids.size + 1));
+        }
+        return { dev: 1n, ino: ids.get(k) ?? 0n };
+      },
+    };
+    mod.realpathSync = Object.assign(answer.realpathSync, { native: answer.realpathSync });
+    mod.lstatSync = answer.lstatSync;
+    mod.statSync = answer.statSync;
+    let server: boolean | undefined;
+    let file: boolean | undefined;
+    try {
+      server = escapesByLink(ws, "\\\\aux.example.invalid\\share\\cfg.toml");
+      file = escapesByLink(ws, "\\\\host.example.invalid\\share\\aux.toml");
+    } finally {
+      names.forEach((n, i) => (mod[n] = originals[i]));
+    }
+    assert.strictEqual(server, false);
+    assert.strictEqual(file, true);
   });
 });

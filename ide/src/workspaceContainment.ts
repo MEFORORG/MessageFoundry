@@ -46,8 +46,10 @@ function sameFileIdentity(a: string, b: string): boolean | undefined {
   }
 }
 
-/** The file-system reads the link check makes, as fs.lstatSync and fs.realpathSync.native make
- *  them: each throws an error carrying `code` for a path it cannot read. `fileId`, a file's device
+/** The file-system reads the link checks make, as fs.lstatSync and a real-path read make them (the
+ *  Security Settings editor passes fs.realpathSync.native; escapesByLink passes this module's
+ *  realpath, which falls back to the JS one where the native one fails for a reason other than
+ *  absence): each throws an error carrying `code` for a path it cannot read. `fileId`, a file's device
  *  and file id as text, as fs.statSync reads them, places a case-variant spelling of the workspace
  *  where its real path keeps the spelling's case, and a user-set path spelled outside the workspace
  *  that reaches it by another spelling; without it both are refused. It throws, as statSync does,
@@ -61,7 +63,7 @@ export interface LinkFs {
 /** The error code {@link LinkFs.fileId} throws for an entry whose file system reports no file id. */
 export const NO_FILE_ID = "ENOFILEID";
 
-/** {@link LinkFs.fileId} as the editor reads it: `p`'s device and file id from fs.statSync, which
+/** {@link LinkFs.fileId} as the editor and escapesByLink read it: `p`'s device and file id from fs.statSync, which
  *  follows links. A file id of 0, which a file system that keeps none can report for every entry,
  *  throws {@link NO_FILE_ID} rather than match another entry's. */
 export function securityFileId(p: string): string {
@@ -403,8 +405,9 @@ function escapesAsSpelled(ws: string, value: string, win32: boolean): boolean {
   return resolveInsideWorkspace(ws, value) === undefined;
 }
 
-/** A Win32 device or NT path prefix, in either separator: `\\?\`, `\\.\` or `\??\`. */
-const WIN32_DEVICE_PREFIX = /^(?:[\\/][\\/][?.]|[\\/]\?\?)[\\/]/;
+/** A Win32 device or NT path prefix, in either separator: `\\?\`, `\\.\` or `\??\`, or one of them
+ *  alone with no separator after it (`\\.`, which Node reads as the drive root). */
+const WIN32_DEVICE_PREFIX = /^(?:[\\/][\\/][?.]|[\\/]\?\?)(?:[\\/]|$)/;
 
 /** The live file-system reads {@link reachesWorkspace} makes for {@link escapesByLink}. Each reads
  *  `node:fs` when called, not when this module loads. */
@@ -425,9 +428,9 @@ const NODE_LINK_FS: LinkFs = {
  * path is placed as below.
  *
  * Any other value spelled inside the folder was placed by real path already, by the spelling checks.
- * One spelled outside it is placed by real location: every server, share, folder and file name on
- * it is first refused, before this step reads anything, when it ends in a dot or a space, holds a colon
- * or is a Windows device name, since Node reads such a name as written while a Win32 open may reach
+ * One spelled outside it is placed by real location: it is first refused, before this step reads
+ * anything, when a server, share, folder or file name on it ends in a dot or a space or holds a
+ * colon, or a folder or file name on it is a Windows device name, since Node reads such a name as written while a Win32 open may reach
  * another entry. Then {@link reachesWorkspace} reads each folder on it, shallowest first, by real
  * path and by device and file id. When one is the workspace folder or inside it, the value is
  * checked as the same path spelled from the workspace folder, so a link inside the folder that leads
@@ -458,10 +461,12 @@ function escapesByRealLocation(ws: string, value: string): boolean {
   if (spelled === undefined) {
     return true;
   }
-  // A UNC root's server and share names are names too: a Win32 open may drop a trailing dot there.
+  // A UNC root's server and share names may lose a trailing dot or space in a Win32 open too, so
+  // they get those checks and the colon check; a device name is mapped in folder and file names only.
   const share = /^[\\/]{2}([^\\/]+)[\\/]([^\\/]+)[\\/]?$/.exec(spelled.head);
   const names = [...(share === null ? [] : [share[1], share[2]]), ...spelled.segments].join("\\");
-  if (hasTrailingDotOrSpaceName(names, true) || hasColonInName(names, true) || hasReservedDeviceName(names, true)) {
+  const below = spelled.segments.join("\\");
+  if (hasTrailingDotOrSpaceName(names, true) || hasColonInName(names, true) || hasReservedDeviceName(below, true)) {
     return true;
   }
   const reached = reachesWorkspace(root, target, NODE_LINK_FS);
@@ -574,8 +579,9 @@ export interface PathSettingScopes {
  *
  * A value the workspace's own settings set, which a repository's `.vscode/settings.json` or
  * `.code-workspace` file can, counts only when, as spelled, it is the workspace folder `ws` or lies
- * inside it. One that is absolute elsewhere, climbs out by `..`, is not text, or is set with no
- * folder open, is dropped for the next scope down, as VS Code drops a restricted setting in
+ * inside it, and, on a Windows host, has no Win32 device prefix ({@link deviceSpelled}). One that is
+ * absolute elsewhere, climbs out by `..`, has such a prefix, is not text, or is set with no folder
+ * open, is dropped for the next scope down, as VS Code drops a restricted setting in
  * Restricted Mode: the user's own value, else the manifest default, else `fallback`. That holds in a
  * trusted window too, because trust is granted to run the folder's code, not to let its settings
  * point the extension at files outside it. A file elsewhere is named in user settings. `ws` is the
@@ -605,7 +611,7 @@ export function containedPathSetting(
     return { value: fallback, source: "default", dropped: false };
   }
   const v = seen.workspaceValue;
-  if (typeof v === "string" && ws && isWithin(path.resolve(ws), path.resolve(ws, v))) {
+  if (typeof v === "string" && ws && isWithin(path.resolve(ws), path.resolve(ws, v)) && !deviceSpelled(v)) {
     return { value: v, source: "workspace", dropped: false };
   }
   const u = seen.globalValue;
@@ -616,6 +622,14 @@ export function containedPathSetting(
   const dropped = v !== undefined ? "workspace" : u !== undefined ? "user" : false;
   const value = typeof seen.defaultValue === "string" ? seen.defaultValue : fallback;
   return { value, source: "default", dropped };
+}
+
+/** Whether, on a Windows host, `value` starts with a Win32 device prefix ({@link WIN32_DEVICE_PREFIX}).
+ *  path.resolve reads `\??\UNC\srv\share\cfg` as inside a folder at a drive root, while a Win32 open
+ *  takes it to the share, so {@link containedPathSetting} drops such a workspace value for every
+ *  reader, not only the writers' {@link escapesByLink} (#8339 item 1). Spelling only, with no I/O. */
+function deviceSpelled(value: string): boolean {
+  return path.sep === "\\" && WIN32_DEVICE_PREFIX.test(value);
 }
 
 /** The scope whose value {@link containedPathSetting} dropped: a workspace value that is not inside
@@ -635,7 +649,7 @@ export interface ContainedPathSetting {
 function droppedWhy(key: string, dropped: DroppedScope): string {
   return dropped === "workspace"
     ? `messagefoundry.${key}, set in workspace settings, is not a path inside the workspace folder as ` +
-        `spelled ${CASE_RULE}, is not text, or no folder is open`
+        `spelled ${CASE_RULE}, starts with a Windows device prefix, is not text, or no folder is open`
     : `messagefoundry.${key}, set in user settings, is not text`;
 }
 

@@ -4,13 +4,17 @@
   the offline AI policy, run, even where it reaches the folder by another spelling. The checks of
   the value as spelled are unchanged, so every value they refused is still refused, and on a Windows
   host at least these refusals are added. A value with a Windows device prefix such as `\\?\`,
-  `\??\` or `\\.\` is refused: spell the path with its drive letter or share. A value spelled
-  outside the folder is refused, before the new step reads anything, when a server, share, folder or
-  file name on it ends in a dot or a space, holds a colon, or is a Windows device name. Otherwise it
+  `\??\` or `\\.\` is refused: spell the path with its drive letter or share. Such a value set in
+  workspace settings is also dropped by the containment every reader runs, since path.resolve reads
+  `\??\UNC\srv\share\cfg` as inside a workspace folder at a drive root. A value spelled outside the
+  folder is refused, before the new step reads anything, when a server, share, folder or file name
+  on it ends in a dot or a space or holds a colon, or a folder or file name on it is a Windows
+  device name. Otherwise it
   is read folder by folder, by real path and by device and file id, and when it reaches the folder
   it is checked as the same path spelled from the folder, so a link or junction inside the folder
   that leads out of it is refused there too. A junction onto the folder from outside it and the
-  `X$` admin share of the folder's drive on localhost were measured to be placed. A value spelled
+  `X$` admin share of the folder's drive on localhost were measured to be placed, on Windows 11
+  with standalone Node v24.20.0, not the extension host's own runtime. A value spelled
   outside the folder whose placement cannot be read, at least for a dangling link on it, a folder
   that cannot be read, or a workspace folder that does not exist, is refused, and the refusal names
   the cause and the remedy. These reads are synchronous, so a user value on an unreachable share now
