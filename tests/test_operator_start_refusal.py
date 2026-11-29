@@ -522,9 +522,9 @@ async def test_a_build_the_pool_queued_before_it_failed_to_start_a_thread_is_bui
 async def test_a_refusal_the_fallback_build_raises_does_not_chain_the_executor_fault(
     threads: str,
 ) -> None:
-    """A build made after a refused submit, on a thread of its own or, when no thread can
-    start, on the loop, raises its own refusal with no context, so its traceback never reads
-    as if the executor caused the config refusal."""
+    """A build made after a ``RuntimeError`` at submit, on a thread of its own or, when that
+    thread's start raises, on the loop, raises its own refusal with no context, so its traceback
+    never reads as if the executor caused the config refusal."""
     loop = asyncio.get_running_loop()
 
     def refuse_submit(_executor: Any, _fn: Callable[[], object], *_args: Any) -> Any:

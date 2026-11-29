@@ -15885,13 +15885,14 @@ async def _build_off_loop[T](
     runs in the default executor, except on the fallback below, and always in a copy of the
     caller's context.
 
-    A build the executor never began, because it refused the work at submit (shut down, a broken
-    pool, or no thread it could start) or cancelled or failed it while queued, runs on a daemon
+    A build the executor never began, because it refused the work at submit with a
+    ``RuntimeError`` (shut down, a broken pool, or no thread it could start) or cancelled or
+    failed it with an ``Exception`` while queued, runs on a daemon
     thread of its own instead, so it stays off the loop, with a WARNING naming the cause and where
     it runs (BACKLOG #5747). When that thread's start raises, whether or not the thread began, the
     loop builds it, unless a thread that began has already taken it; that is how every build ran
-    before builds left the loop, and it blocks the loop while it builds. So an ``Exception`` from
-    the executor at this hop never leaves a connector unbuilt (Lander hold 6730392844, item 3).
+    before builds left the loop, and it blocks the loop while it builds. So such a fault from the
+    executor at this hop never leaves a connector unbuilt (Lander hold 6730392844, item 3).
     ``run()`` never began in those cases, and each build has one claim, so of the executor, the
     fallback thread and the loop at most one builds it, even when a thread start raised after its
     thread began, at least a ``MemoryError``, and the loop runs it too (BACKLOG #5747); the caller
@@ -15912,9 +15913,13 @@ async def _build_off_loop[T](
     a reload makes take it through :func:`~messagefoundry.threadhop.to_thread_or_loop`, which
     closes nothing on a cancellation (BACKLOG #5755); docs/SECURITY.md names them, and at least
     one that does not have it. A build still queued
-    behind a busy or hung pool has not been refused, so the caller waits for it. A build the pool
-    queued before it failed to start a thread is cancelled first, or, if a worker already took
-    it, awaited, and its own result or refusal is the answer. A build that began and then failed
+    behind a busy or hung pool has not been refused, so the caller waits for it. When the pool
+    queued the build and then raised a ``RuntimeError`` at submit, failing to start a thread, the
+    build is cancelled first, or, if a worker already took it, awaited, and its own result or
+    refusal is the answer. Any other exception at submit, at least a ``MemoryError`` from the
+    pool's own thread start, fails the hop: no fallback runs and the queued build is not
+    cancelled, so a worker that takes it later may still build it, with nothing left to take or
+    close what it built. A build that began and then failed
     raises its own error. A fault in the WARNING itself, such as a raising log filter, never
     stops or strands the build (Lander hold 6733221092, item 1)."""
 

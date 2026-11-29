@@ -51,8 +51,9 @@ async def to_thread_or_loop[**P, T](
     own, or on the event loop when that thread's start raises a ``RuntimeError``.
     ``what`` names the hop in the WARNING; it comes first so ``kwargs`` stay ``func``'s own.
 
-    The executor never began it when it refused the work at submit, or cancelled or failed it while
-    it was queued, for example in ``shutdown(cancel_futures=True)``. ``func`` then runs as the
+    The executor never began it when it refused the work at submit with a ``RuntimeError``, or
+    cancelled or failed it with an ``Exception`` while it was queued, for example in
+    ``shutdown(cancel_futures=True)``. ``func`` then runs as the
     fallback, with a WARNING naming ``what``, where it runs and the executor's fault, and its own
     result or refusal is the answer. ``func`` never began in those cases, so the fallback never runs
     it twice. A fallback thread whose start raises something other than a ``RuntimeError``, at least
@@ -60,9 +61,12 @@ async def to_thread_or_loop[**P, T](
     ``func`` never run; the hop fails while a thread that began anyway still runs ``func``, so a
     caller that retries it can run it twice; ``func`` never runs and the caller is stranded; or a
     thread that began anyway runs ``func`` and answers the caller. docs/SECURITY.md, at the
-    refused-executor hop list, says when. A pool that queued the work and then failed to start a
-    thread for it raises at submit: the work is cancelled first, so a later dequeue runs nothing,
-    or, if a worker already took it, its own outcome is awaited. Work queued behind a busy or hung
+    refused-executor hop list, says when. When a pool queued the work and then raised a
+    ``RuntimeError`` at submit, failing to start a thread for it, the work is cancelled first, so a
+    later dequeue runs nothing, or, if a worker already took it, its own outcome is awaited. Any
+    other exception at submit, at least a ``MemoryError`` from the pool's own thread start, fails
+    the hop: no fallback runs and the queued work is not cancelled, so a worker that takes it
+    later may still run it, with nothing left to take the result. Work queued behind a busy or hung
     pool has not been refused, so the caller waits for it.
 
     A cancellation of the caller cancels work still queued, so it never runs. Work already

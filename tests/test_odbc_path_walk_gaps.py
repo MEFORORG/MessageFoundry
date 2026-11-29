@@ -1507,9 +1507,9 @@ async def test_hold_an_executor_fault_on_the_connection_test_builds_off_the_loop
 ) -> None:
     """A connection test whose build the executor cancels, or refuses because it was shut down,
     builds on a thread of its own instead, since the build never began, so its folder listing
-    does not hold the event loop, and the test gets its connector. Only when no thread can start
-    does it build on the loop, which is the control. Red (BACKLOG #5747): the build ran on the
-    loop thread whether or not a thread could start. Before that (Lander hold 6730392844, item
+    does not hold the event loop, and the test gets its connector. Only when that thread's start
+    raises does it build on the loop, which is the control. Red (BACKLOG #5747): the build ran on
+    the loop thread whether or not a thread could start. Before that (Lander hold 6730392844, item
     3), the test failed with an executor fault, and (Lander hold 6703229134, item 2) a bare
     RuntimeError escaped as a 500 with no audit row."""
     from messagefoundry.pipeline import wiring_runner

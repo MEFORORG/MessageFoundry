@@ -2981,12 +2981,17 @@ raised by a runner start or swap. A `FileNotFoundError` there is never `not_foun
 for the config directory itself: at least one that is missing, and one moved away between the
 reload's target check and its read of the directory. An executor fault is named by its own type,
 at least when a worker-thread hop with no fallback meets it. The row never
-carries the error's text. A connector build or build check that the executor refused at submit,
-before a worker took it, or cancelled or failed before it began, runs on a thread of its own
-instead, and on the event loop when that thread's start raises, whether or not the thread began,
-unless a thread that began has already taken the build, with a WARNING in the engine log either way,
-so an `Exception` from the executor or from that thread's start does not fail that hop; a bad config
-is still refused (BACKLOG #5747). The refused-executor hop list follows (BACKLOG #5755). At least
+carries the error's text. A connector build or build check that the executor refused at submit
+with a `RuntimeError`, before a worker took it, or cancelled or failed with an `Exception` before
+it began, runs on a thread of its own instead, and on the event loop when that thread's start
+raises, whether or not the thread began, unless a thread that began has already taken the build,
+with a WARNING in the engine log either way. So a `RuntimeError` from the executor at submit, a
+cancellation or an `Exception` from the executor while the build was queued, and an `Exception`
+from that thread's start do not fail that hop; a bad config is still refused (BACKLOG #5747). Any
+other exception from the executor at submit fails the hop, at least a `MemoryError` from the
+pool's own thread start: no fallback runs and the queued build is not cancelled, so a worker that
+takes it later may still build it, with nothing left to take or close what it built. The
+refused-executor hop list follows (BACKLOG #5755). At least
 these hops also fall back, each to a thread of its own rather than the loop, though not quite the
 same way: their fallback counts only a `RuntimeError` from the thread start as no thread, so any
 other fault starting it, at least a `MemoryError`, is not caught there. Where the executor refused
