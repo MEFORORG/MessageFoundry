@@ -1104,7 +1104,9 @@ def _forwarded_kinds(tree: ast.Module) -> tuple[set[str], list[int], set[str]]:
             and not (isinstance(k, ast.Constant) and isinstance(k.value, str))
         ]
         assert not derived, f"{func.name} also emits a kind the walk cannot read: {derived}"
-        rebound = [node.lineno for node in ast.walk(func) if _rebinds(node, param, func)]
+        rebound = [
+            getattr(node, "lineno", 0) for node in ast.walk(func) if _rebinds(node, param, func)
+        ]
         assert not rebound, f"{func.name} rebinds its kind `{param}` at lines {rebound}"
         assert func.name not in forwarders, f"two forwarders named {func.name}; name the one meant"
         forwarders[func.name] = (func, param)
@@ -1313,12 +1315,12 @@ def test_forwarder_walk_reads_literals_and_refuses_anything_else() -> None:
         "        import other\n",
         "        def f(k):\n            pass\n",
     ):
-        probe = (
+        source = (
             "class S:\n    async def _q(self, kind):\n"
             + body
             + "        await self._emit_event(kind)\n"
         )
-        assert _forwarded_kinds(ast.parse(probe)) == (set(), [], {"_q"})
+        assert _forwarded_kinds(ast.parse(source)) == (set(), [], {"_q"})
     for body, match in (
         ("        kind = 'x'\n        await self._emit_event(kind)\n", "rebinds"),
         (
