@@ -123,16 +123,18 @@ class AnchorOutcome:
 #: THE DISCLOSURE RULE, stated once where the type is defined. The ASVS VOCABULARY is public: anchor,
 #: scorecard, verifier, stale. The CONTENT is not. A path-to-requirement map enumerates what is
 #: covered over a closed domain, so publishing it hands out the gaps by subtraction. This module
-#: therefore writes, itself, only: its own fixed text; counts; file paths (the ``--scorecard`` and ``--root``
-#: arguments as given, and each cited path that no longer resolves); the scorecard's sha256 content
-#: digest, cut to 16 hex digits; the engine's HEAD commit SHA, cut to 12, or the word "unresolved";
-#: the ``--changed-since`` argument as given; exception class names; code locations as
+#: therefore writes, itself, only: its own fixed text; counts; file paths (the ``--scorecard`` and
+#: ``--root`` paths, as pathlib renders them, and each cited path that no longer resolves); the
+#: scorecard's sha256 content digest, cut to 16 hex digits; the engine's HEAD commit SHA, cut to
+#: 12, or the word "unresolved"; the ``--changed-since`` argument as given; exception class names;
+#: code locations as
 #: ``file:function:line``, with a count of frames dropped; and argparse's own usage, help and error
 #: text, which can echo a command-line argument. Never a requirement identifier, a verdict, a
 #: coverage figure or an exception message. There is deliberately no flag to opt back in, because
 #: the safe place to read per-row detail is the verifier, run where the record lives. What the
-#: interpreter writes itself is outside this list: at least the traceback of an exception that is
-#: not an ``Exception``, such as ``KeyboardInterrupt``, which escapes the guard in :func:`main`.
+#: interpreter writes itself is outside this list: at least the traceback of an exception raised
+#: before the guard in :func:`main`, as in argument parsing, and of an exception that is not an
+#: ``Exception``, such as ``KeyboardInterrupt``, which escapes that guard.
 #: ``test_every_output_line_is_a_kind_the_disclosure_rule_allows`` pins the report's lines and the
 #: git NOTE line; it does not pin the refusal lines or argparse's text.
 #:
