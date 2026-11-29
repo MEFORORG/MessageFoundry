@@ -2374,7 +2374,12 @@ CA, the file-keyword refusal above still applies to `SSLCA`, and the file is not
 anchor. There is no pin for this file. A missing file or a directory is left to the driver here
 too, and a pipe or device is refused unread. **Each new connection the lane's pool opens takes
 the same check again** (vault BACKLOG #3090, step 7), just before the driver dials, with no audit
-row: a file that now fails it, or that the engine cannot read, refuses that connection. On an outbound
+row: a file that now fails it, or that the engine cannot read, refuses that connection. The
+connection also takes the file-keyword check above again, for at least `SSLCA`, `SSLCAPATH`,
+`SSLCERT` and `SSLKEY`, including on a pool whose `odbc_params` set no `SSLCA`. So a path in any
+of them that the check now refuses, or whose walk it cannot finish, such as one that now leads to
+a share, refuses the connection the same way. The remedy is the one above: point the keyword at a
+local disk of this host whose path the check can walk, then start the lane again. On an outbound
 lane the refusal is a configuration fault, which `credential_fault_policy` handles: by default the
 lane stops with its queue kept. A read fault the next read may not repeat, at least a file caught
 mid-rename or a share lost for a moment, is retried as a transient failure instead; a read the
