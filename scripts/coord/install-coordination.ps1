@@ -408,7 +408,9 @@ $WIRING = @(
     # window and Stop is where it opens: it re-arms after every turn, a turn started by a wake
     # included, and starts the 900s watch at idle rather than at the prompt. Two arming points do not
     # mean two watchers: the newest watcher for a session wins (mail-watch.ps1), so the Stop watcher
-    # stands the prompt's down, and the next prompt's stands the Stop one down. The async pair, the
+    # stands the prompt's down, and the next prompt's stands the Stop one down. EXCEPT for a session
+    # whose id is unmarkable (ConvertTo-SessionKey refuses it): it publishes no claim, so nothing stands
+    # down, and arming at both boundaries doubles what such a session accumulates. The async pair, the
     # `exit $LASTEXITCODE` wake shim and the 1200s timeout carry over from the retired row above for
     # the reasons it records.
     #

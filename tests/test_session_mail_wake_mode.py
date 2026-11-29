@@ -84,6 +84,11 @@ def test_a_wake_shows_only_the_named_arrivals_under_a_wake_frame(
         "a wake marked mail it did not render"
     )
     assert len(box_files(repo, s["key"], "inbox")) == 2, "a wake consumed mail"
+    receipt = json.loads(
+        (mail_root(repo) / "receipts" / f"{named['stem']}.json").read_text(encoding="ascii")
+    )
+    assert receipt["disposition"] == "shown-held", receipt
+    assert receipt["byHookEvent"] == "wake@UserPromptSubmit", "a wake's receipt reads as a drain's"
     # The unnamed message was never shown, so the next prompt's drain shows it.
     nxt = injection(run_drain(repo, event="UserPromptSubmit"))
     assert "waiting before the watch" in nxt and "named arrival" not in nxt, nxt

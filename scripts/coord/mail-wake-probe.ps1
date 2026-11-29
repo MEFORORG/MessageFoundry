@@ -36,9 +36,10 @@
          -ToSessionId scopes the note to the measured session, so another session in that worktree
          cannot show or consume it first. No other mail should reach that box during the run: any
          arrival spends the one-shot watcher.
-      6. Watch the idle session. PASS: it starts a turn on its own, before anyone types, and its
-         output carries the printed token. FAIL: nothing happens until someone types, or the token
-         first appears only after a prompt. Record the result, and on a pass the wake latency, the
+      6. Watch the idle session. PASS: it starts a turn on its own, before anyone types, and the
+         injected wake carries the printed token: read it in the session's transcript, not only in
+         the model's reply, which the mail's reply rule may keep to a line without the token. FAIL:
+         nothing happens until someone types, or the token first appears only after a prompt. Record the result, and on a pass the wake latency, the
          time the session showed the token minus the printed queued time, in ADR 0161.
       7. On a PASS, test re-arming with a second probe: type nothing, wait for the woken turn to end,
          and run step 5 again. A woken turn submits no prompt, so only its own Stop can arm the next
@@ -72,6 +73,9 @@ $ErrorActionPreference = 'Stop'
 if (-not (Test-Path -LiteralPath $To -PathType Container)) {
     throw "mail-wake-probe: -To must be the recipient worktree's directory, and '$To' is not one. Nothing was sent."
 }
+# Passed on as an absolute path, so a relative value such as `all`, naming a folder here, can never
+# reach mail.ps1 as its broadcast keyword.
+$To = (Resolve-Path -LiteralPath $To).ProviderPath
 
 if ($DelaySeconds -gt 0) {
     Write-Host "mail-wake-probe: waiting $DelaySeconds s before sending to $To"
