@@ -245,12 +245,15 @@ def no_retry() -> RetryPolicy:
 
 def _raised_at(error: BaseException) -> str:
     """Where ``error`` was raised, as ``file:line in function``, from its innermost frame. Names
-    code, never a value, so an ERROR line can locate an engine bug without the error's text."""
-    frames = traceback.extract_tb(error.__traceback__)
-    if not frames:
+    code, never a value, so an ERROR line can locate an engine bug without the error's text. Reads
+    no source line, so it opens no file on the event loop."""
+    innermost = None
+    for frame, lineno in traceback.walk_tb(error.__traceback__):
+        innermost = (frame.f_code, lineno)
+    if innermost is None:
         return "an unknown frame"
-    last = frames[-1]
-    return f"{pathlib.PurePath(last.filename).name}:{last.lineno} in {last.name}"
+    code, lineno = innermost
+    return f"{pathlib.PurePath(code.co_filename).name}:{lineno} in {code.co_name}"
 
 
 async def settle_unsettled_claim(
@@ -272,19 +275,23 @@ async def settle_unsettled_claim(
     row's own cell (a :class:`CipherError` that is not a no-verdict fault,
     :func:`is_transient_open_failure`), and its dead-letter path then hit an error in the engine's
     own code (:data:`PROGRAMMING_ERRORS`). Retrying it can only fail the same way, and re-pending
-    it would put it first in every later claim, so ``dead_letter`` writes it DEAD by a second path,
-    the backend's ``mark_failed`` with :func:`no_retry`, which does not run the dead-letter write
-    that may have just failed. Its message is finalized there once its other rows resolve. A row
-    whose tag failed is then reported (:func:`report_queue_tag_failure`) as its dead-letter would
-    have reported it. A row already settled, its dead-letter committed before the error, is left
-    as it is: ``mark_failed`` declines a resolved row, and the report already ran or was refused.
+    it would put it first in every later claim, so ``dead_letter`` writes it DEAD through a second
+    entry point, the backend's ``mark_failed`` with :func:`no_retry`. That rescues a fault in the
+    dead-letter call itself. It is not an independent path: ``mark_failed``'s DEAD branch shares at
+    least the event and finalize writes with ``dead_letter_now``, so a bug there fails both, and the
+    row is then left as below. Its message is finalized once its other rows resolve. A row whose tag
+    failed is then reported (:func:`report_queue_tag_failure`), with an outcome saying whether it
+    was dead-lettered, so a failing fallback does not drop the integrity signal. A row already
+    settled, its dead-letter committed before the error, is left as it is: ``mark_failed``
+    declines a resolved row, and the report is not repeated.
 
-    Every other case is left as it stands, ``inflight`` unless its dead-letter committed, and is
-    never dead-lettered: an engine error in the open itself (which would hit every row, so
-    dead-lettering would drain the lane), any error after a no-verdict fault (BACKLOG #5735: it
-    says nothing about the row), and a store fault. ``reset_stale_inflight`` at the next start
-    re-pends it, and on PostgreSQL so does the claim's lease expiry; a claim that raised left every
-    row of its batch so before.
+    Every other case is left as the claim's writes left it, and is not dead-lettered here. At least
+    these are: an engine error in the open itself on PostgreSQL and SQL Server (it would hit every
+    row, so dead-lettering would drain the lane; the SQLite claim still hands an open error of any
+    type to its unopenable-row path, as before), any error after a no-verdict fault (BACKLOG #5735:
+    it says nothing about the row), and any error that is not an engine error. A row still
+    ``inflight`` is re-pended by ``reset_stale_inflight`` at the next start, and on PostgreSQL by
+    the claim's lease expiry too; a claim that raised left every row of its batch so before.
 
     Each case writes an ERROR line naming the row id, the error's type and where it was raised,
     never its text, which can echo a stored value. The claim itself still raises the first such
@@ -298,8 +305,8 @@ async def settle_unsettled_claim(
     )
     if not poison:
         _log.error(
-            "claimed queue row %s could not be settled (%s at %s); it is left as it stands,"
-            " inflight unless its dead-letter committed, and the rest of the claim is returned",
+            "claimed queue row %s could not be settled (%s at %s); it is left as the claim's"
+            " writes left it, not dead-lettered, and the rest of the claim is returned",
             row_id,
             name,
             _raised_at(error),
@@ -307,7 +314,8 @@ async def settle_unsettled_claim(
         return
     _log.error(
         "claimed queue row %s does not open and its dead-letter hit an engine error (%s at %s);"
-        " dead-lettering it through mark_failed, and the rest of the claim is returned",
+        " settling it through mark_failed (a no-op if it is already dead), and the rest of the"
+        " claim is returned",
         row_id,
         name,
         _raised_at(error),
@@ -318,16 +326,20 @@ async def settle_unsettled_claim(
         )
     except Exception as failed:  # noqa: BLE001 -- the claim's healthy rows must still be returned
         _log.error(
-            "could not dead-letter claimed queue row %s (%s); it is left as it stands, inflight"
-            " unless its dead-letter committed",
+            "could not dead-letter claimed queue row %s (%s); it is left as the claim's writes"
+            " left it",
             row_id,
             type(failed).__name__,
         )
-        return
-    if isinstance(open_error, QueueTagError) and outcome.dead:
+        report_outcome: str | None = "could not be dead-lettered"
+    else:
+        report_outcome = "was dead-lettered" if outcome.dead else None
+    if isinstance(open_error, QueueTagError) and report_outcome is not None:
         try:
-            await report_queue_tag_failure(store, cipher, row, error=open_error)
-        except Exception as failed:  # noqa: BLE001 -- the row is settled; the report is logged
+            await report_queue_tag_failure(
+                store, cipher, row, error=open_error, outcome=report_outcome
+            )
+        except Exception as failed:  # noqa: BLE001 -- the claim must still return; the report is logged
             _log.error(
                 "could not report the tag failure of dead-lettered queue row %s (%s)",
                 row_id,

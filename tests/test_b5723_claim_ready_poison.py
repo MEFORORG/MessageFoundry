@@ -116,6 +116,14 @@ async def test_a_tag_failed_row_settled_here_is_still_reported() -> None:
     assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
 
 
+async def test_a_tag_failed_row_whose_fallback_fails_is_still_reported() -> None:
+    """Round-2 review finding: the integrity signal must not depend on the fallback write."""
+    sink = _Sink(fail_with=TypeError("shared code is broken too"))
+    await _settle(sink, TypeError("bug"), QueueTagError("t"))
+    assert sink.dead_lettered == ["row-1"]
+    assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
+
+
 async def test_a_row_already_dead_is_not_reported_again() -> None:
     sink = _Sink(dead=0)  # mark_failed declined a resolved row
     await _settle(sink, TypeError("bug"), QueueTagError("t"))

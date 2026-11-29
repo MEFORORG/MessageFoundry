@@ -6,9 +6,11 @@
   own cell was refused, and whose dead-letter then hit an error in the engine's own code, is
   dead-lettered through the retry path with no retry, so it never comes back first in a later
   claim; its message goes to `ERROR` once its other rows resolve, and a tag failure is still
-  audited and alerted. Any other row whose open or settling raised is left as it stands and is
-  not dead-lettered, at least an engine error in the open itself and any error after a key
-  service gave no verdict, until the next start or, on PostgreSQL, its lease expiry re-pends it.
+  audited and alerted, even when that fallback write fails too. The fallback shares code with
+  the dead-letter write, so a bug in that shared code leaves the row in place. Any other row
+  whose open or settling raised is left as it stands and is not dead-lettered here, at least an
+  engine error in the open itself on PostgreSQL and SQL Server and any error after a key service
+  gave no verdict, until the next start or, on PostgreSQL, its lease expiry re-pends it.
   Each case writes an ERROR line with the row id, the error's type and where it was raised. The
   claim still raises the first such error when none of its rows opened; when healthy rows come
   back with it, the ERROR line is the only signal. (`BACKLOG #5723`)

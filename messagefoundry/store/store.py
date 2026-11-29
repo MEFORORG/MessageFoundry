@@ -16752,7 +16752,8 @@ class MessageStore:
 
         if _standalone:
             # Inline immediate commit (mirrors the disabled path) — never enrol in the committer.
-            # This is the ONE grouped writer with a second transaction of its own, so routing only
+            # One of two grouped writers with a second transaction of its own (mark_failed has the
+            # other, for claim_ready's fallback, BACKLOG #5723), so routing only
             # _run_grouped would have left this arm with the `except Exception` shape it copied.
             try:
                 async with _writer_txn(self._db, self._lock):

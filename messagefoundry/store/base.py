@@ -652,7 +652,7 @@ class QueueStore(StoreLifecycle, Protocol):
         it never throws away the rows already opened or leaves the rest of the batch ``inflight``. A
         row whose own cell was refused, and whose dead-letter then hit an error in the engine's own
         code, is a poison row: it is dead-lettered through :meth:`mark_failed` with no retry, so it
-        never comes back first in a later claim. Any other such row is left as it stands until
+        does not come back first in a later claim, unless that write fails too. Any other such row is left as it stands until
         :meth:`reset_stale_inflight` or, on PostgreSQL, its lease expiry re-pends it. Each writes an
         ERROR line. The claim returns the rows that opened, and raises the first such error only
         when none did, so an engine error is a log line, not a raise, when healthy rows come back
@@ -686,9 +686,9 @@ class QueueStore(StoreLifecycle, Protocol):
         failed is still alerted, and its audit row attempted. On the server backends, which contain only
         ``CipherError``, any other error propagates and leaves the row ``inflight`` until
         :meth:`reset_stale_inflight` or, on Postgres, its lease expiry re-pends it; the SQLite
-        claims dead-letter it as an unopenable row. :meth:`claim_next_fifo_batch` settles a row the same way. So does :meth:`claim_ready`,
-        except that it contains an error in the open or in that settling to the one row, as its own
-        docstring says.
+        claims dead-letter it as an unopenable row. :meth:`claim_next_fifo_batch` settles a row
+        the same way. So does :meth:`claim_ready`, except that it contains an error in the open or
+        in that settling to the one row, as its own docstring says.
 
         On the Postgres backend (active-passive HA) the claim also reclaims this lane's stranded head —
         a crashed/fenced prior leader's expired-lease ``inflight`` row — in the same transaction before
