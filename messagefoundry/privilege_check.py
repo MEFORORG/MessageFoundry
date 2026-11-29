@@ -267,7 +267,7 @@ def vault_admin_paths(
 #: made with ``-no-default-policy`` needs them granted to read clean.
 _SELF_READ_GRANT = (
     "read on auth/token/lookup-self and update on sys/capabilities-self, for the privilege probe "
-    "serve and this check run; the Transit cipher's token renewal also reads lookup-self"
+    "serve and this check run"
 )
 
 #: A token's own endpoints, which a provider calls on the token it holds (BACKLOG #5609). One token
@@ -307,7 +307,7 @@ def vault_consumers(settings: ServiceSettings) -> list[VaultConsumer]:
                 "read on transit/keys/<data key> and transit/keys/<audit key>; update on "
                 "transit/encrypt/<data key>, transit/decrypt/<data key>, transit/hmac/<audit key> "
                 "and transit/verify/<audit key>; update on auth/token/renew-self, for the token "
-                "renewal (BACKLOG #5609); " + _SELF_READ_GRANT,
+                "renewal (BACKLOG #5609), which also reads lookup-self; " + _SELF_READ_GRANT,
             )
         )
     elif store.key_provider == "vault":

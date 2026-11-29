@@ -621,7 +621,8 @@ def _connection_pools(client: object) -> list[Any]:
                 continue
             for key in keys():
                 pool = container.get(key)
-                if pool is not None:
+                # One adapter can be mounted on several prefixes; each pool is listed once.
+                if pool is not None and all(pool is not seen for seen in pools):
                     pools.append(pool)
     return pools
 
@@ -660,10 +661,12 @@ def _close_idle_connections(client: object) -> None:
                 while True:
                     idle.append(slots.get(block=False))
             for conn in idle:
-                if conn:
-                    _close_one(conn)
-                with contextlib.suppress(queue.Full):  # a request returned its own meanwhile
-                    slots.put(None, block=False)
+                try:
+                    if conn:
+                        _close_one(conn)
+                finally:  # one slot back per item taken, whatever the close did
+                    with contextlib.suppress(queue.Full):  # a request returned its own meanwhile
+                        slots.put(None, block=False)
     except Exception as exc:  # noqa: BLE001 -- a close is best-effort; logged, not raised
         name = type(exc).__name__
         _warn_quietly(lambda: ("closing a Transit client's idle connections raised %s", name))
@@ -709,8 +712,9 @@ class _TokenRenewal:
     remaining TTL has passed. **There is no timer:** an engine that makes no Transit call between
     that point and the token's expiry still lets it lapse. A token with no TTL is not renewed,
     because it does not expire. A token that is not renewable is not renewed either, and that is
-    logged at WARNING with its TTL each time a cipher is built. Vault still ends any token at its
-    max TTL; this does not change that, and a renewal that grants less than the one before is
+    logged at WARNING with its TTL each time a cipher is built. Vault still ends a token at its
+    max TTL where it has one (a periodic token with no explicit max TTL has none, so renewal keeps
+    it valid for as long as the engine renews it); this does not change that, and a renewal that grants less than the one before is
     logged at WARNING.
 
     A renewal runs on whichever thread's call finds it due, with that thread's client, and at most
@@ -752,9 +756,23 @@ class _TokenRenewal:
                 ),
             )
             return
-        self._lookup_pending = False
         data = response.get("data") if isinstance(response, Mapping) else None
-        self._schedule(_int_field(data, "ttl"), _renewable(data))
+        ttl = _int_field(data, "ttl")
+        if ttl is None:
+            # Vault reports a token with no expiry as ttl 0, so a reply with no int ttl says
+            # nothing; it is looked up again later rather than read as never expiring.
+            self._lookup_pending = True
+            self._next_at = self._clock() + _RENEW_RETRY_S
+            _warn_when_due(
+                lambda: ("store Vault token lookup", "no ttl"),
+                lambda: (
+                    "store Vault token: lookup-self answered with no ttl, so the engine cannot "
+                    "yet tell when the token expires; it looks again on a later Transit call",
+                ),
+            )
+            return
+        self._lookup_pending = False
+        self._schedule(ttl, _renewable(data))
 
     def _schedule(self, ttl: int | None, renewable: bool) -> None:
         if ttl is None or ttl <= 0:

@@ -123,6 +123,41 @@ def test_a_renewable_token_is_renewed_so_calls_past_its_first_ttl_succeed(
     assert token.renewals >= 3
 
 
+def test_a_lookup_reply_with_no_ttl_is_looked_up_again_not_read_as_no_expiry(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A lookup-self reply whose ``ttl`` is missing or not an int, as a proxy could answer, is not
+    read as a token that never expires: it is logged and looked up again, and a later good reply
+    schedules the renewal. Mutation: read a missing ttl as no TTL. Red: no second lookup, and the
+    token is never renewed."""
+    with caplog.at_level(logging.WARNING, logger=crypto_transit.__name__):
+        clock = _Clock()
+        token = _Token(clock, ttl=100, renewable=True)
+        real_lookup = token.lookup_self
+        answers = [{"data": {"ttl": "100", "renewable": True}}]
+
+        def lookup_self() -> dict[str, Any]:
+            return answers.pop() if answers else real_lookup()
+
+        token.lookup_self = lookup_self  # type: ignore[method-assign]
+        transit = _ExpiringTransit(token)
+        _use_fake(monkeypatch, transit)
+        monkeypatch.setattr(crypto_transit, "_logged_at", {})
+        monkeypatch.setattr(
+            crypto_transit, "_build_client", lambda addr, token, **_: _Client(transit)
+        )
+        monkeypatch.setattr(
+            crypto_transit, "_TokenRenewal", functools.partial(crypto_transit._TokenRenewal, clock)
+        )
+        cipher = build_transit_cipher(StoreSettings())
+        sealed = cipher.encrypt("value")
+        assert "answered with no ttl" in caplog.text
+        for _ in range(8):  # past the lookup retry, then across the token's first TTL
+            clock.now += 20
+            assert cipher.decrypt(sealed) == "value"
+    assert token.lookups == 1 and token.renewals >= 1
+
+
 def test_a_token_with_no_ttl_is_not_renewed(monkeypatch: pytest.MonkeyPatch) -> None:
     cipher, token, clock = _cipher(monkeypatch, ttl=0, renewable=False)
     clock.now += 10_000
