@@ -27,10 +27,12 @@ signal and asserts the veto lifts.
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -82,15 +84,28 @@ def write_seat_record(sandbox: Path, host: str | None, box: str = "demo-box-0000
     (d / "s1.json").write_text(json.dumps(rec), encoding="utf-8")
 
 
+@functools.cache
 def this_host() -> str:
+    """The host Test-CoordRecordIsHere compares a record's host against."""
     proc = subprocess.run(
-        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", "[Environment]::MachineName"],
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            # Doubled apostrophes: the path sits in a single-quoted pwsh string.
+            f". '{str(COORD / 'coord-root.ps1').replace("'", "''")}'; Get-CoordHost",
+        ],
         capture_output=True,
         text=True,
         timeout=TIMEOUT,
         check=True,
     )
-    return proc.stdout.strip()
+    host = proc.stdout.strip()
+    # An empty host would read as a legacy record, so every "names this PC" control would quietly
+    # test the legacy path instead.
+    assert host, f"Get-CoordHost printed no host\n{proc.stderr}"
+    return host
 
 
 def activity(sandbox: Path, **over: object) -> dict:
@@ -135,6 +150,13 @@ def write_transcript(sandbox: Path, age_hours: float) -> None:
     f = d / "turn.jsonl"
     f.write_text('{"t":1}\n', encoding="utf-8")
     _back_date(f, age_hours)
+
+
+def _now_ms() -> int:
+    """Now, as the registry's `startedAt` writes it: Unix milliseconds."""
+    import time
+
+    return int(time.time() * 1000)
 
 
 def _back_date(path: Path, age_hours: float) -> None:
@@ -378,6 +400,146 @@ class TestTheFailOpenOutcomesThePreFixCodeGave:
         assert a["FenceVeto"] is True, a
         assert a["Veto"] is True, a
         assert a["Signals"] == 3, a  # heartbeat + transcript + worktree; the fence is not counted
+
+
+# The local probes each case sets up: the fence and the transcript alone, then all three. The worktree
+# list alone is the existing `test_a_seat_on_another_pc_with_a_stale_heartbeat_is_not_evaluable`.
+# The shared heartbeat is always present and stale.
+_PROBE_SETS = {
+    "fence": frozenset({"fence"}),
+    "transcript": frozenset({"transcript"}),
+    "all": frozenset({"fence", "transcript", "worktree"}),
+}
+
+
+class TestABoxOnAnotherPcIsNotPairedWithThisPcsProbes:
+    """BACKLOG #5596, the cross-PC half, probe by probe (vault BACKLOG #8240 item 76).
+
+    The heartbeat under `seats/.writer-alive` is on the SHARED root; the session registry, the
+    transcript and the worktree list are this PC's own disk. For a seat on another PC, what a local
+    probe fails to find proves nothing, so pairing it with the shared heartbeat makes two signals
+    from one that can see the seat. `test_a_seat_on_another_pc_with_a_stale_heartbeat_is_not_evaluable`
+    above covers the worktree list only; these cover at least the fence's no-record answer and three
+    of its veto answers (LIVE, UNREADABLE and UNPARSED-REGISTRY), and the transcript, so a fix that
+    stopped counting one of those probes and kept counting another would still fail here.
+
+    Like the class above, they pass only parameters and read only fields Get-BoxActivity had before
+    the fix, so against the pre-fix function each other-PC case fails on the outcome itself. The
+    paired this-PC cases are the control: a function that never counted a local probe would fail
+    them.
+    """
+
+    def _activity(self, sandbox: Path, probe: str) -> dict:
+        probes = _PROBE_SETS[probe]
+        write_heartbeat(sandbox, age_hours=48)
+        over: dict[str, object] = {}
+        if "fence" in probes:
+            sessions = sandbox / "root" / "sessions"
+            sessions.mkdir(parents=True)
+            (sessions / "1.json").write_text(
+                json.dumps({"pid": 1, "sessionId": "ffff0000", "startedAt": 0}), encoding="utf-8"
+            )
+            over["SessionId"] = "abcd1234"
+        if "transcript" in probes:
+            write_transcript(sandbox, age_hours=48)
+        if "worktree" not in probes:
+            # git -C on a missing directory lists nothing, so the worktree probe reads nothing.
+            over["RepoHint"] = str(sandbox / "nope")
+        a = activity(sandbox, **over)
+        # The fence and the transcript really ran, so a case cannot pass on the heartbeat alone after
+        # its setup drifts. The worktree probe has no such field for another PC's seat; the this-PC
+        # control checks it.
+        if "fence" in probes:
+            assert a["FenceState"] == "UNKNOWN", a
+        if "transcript" in probes:
+            assert a["TranscriptAgeH"] is not None, a
+        return a
+
+    @pytest.mark.parametrize("probe", tuple(_PROBE_SETS))
+    def test_a_seat_on_another_pc_counts_only_the_shared_heartbeat(
+        self, sandbox: Path, probe: str
+    ) -> None:
+        """Pre-fix: the stale heartbeat plus this PC's probe read as an evaluable no-veto box."""
+        write_seat_record(sandbox, host="ANOTHER-PC-0001")
+        a = self._activity(sandbox, probe)
+        assert a["Veto"] is False, a
+        assert a["Signals"] == 1, a  # the shared heartbeat only
+        assert a["Evaluable"] is False, a
+
+    @pytest.mark.parametrize("probe", tuple(_PROBE_SETS))
+    def test_a_seat_on_this_pc_counts_the_same_probe(self, sandbox: Path, probe: str) -> None:
+        """The control: the same probes for a seat naming this PC are counted."""
+        write_seat_record(sandbox, host=this_host())
+        a = self._activity(sandbox, probe)
+        assert a["Veto"] is False, a
+        assert a["Signals"] == 1 + len(_PROBE_SETS[probe]), a
+        assert a["Evaluable"] is True, a
+        if "worktree" in _PROBE_SETS[probe]:
+            # The worktree probe ran too; the other-PC case cannot show it, so this one does.
+            assert a["WorktreeExists"] is True, a
+
+    @pytest.mark.parametrize("here", [False, True], ids=["another-pc", "this-pc"])
+    @pytest.mark.parametrize("state", ["LIVE", "UNREADABLE", "UNPARSED-REGISTRY"])
+    def test_a_fence_veto_is_counted_only_for_this_pcs_seat(
+        self, sandbox: Path, state: str, here: bool
+    ) -> None:
+        """Not counting the fence must not stop it vetoing: a record this PC does see is still a
+        reason to leave the box alone, on any host. LIVE and UNREADABLE are counted only for this
+        PC's seat; a fresh half-written record (UNPARSED-REGISTRY) is counted on neither host.
+        Pre-fix: LIVE and UNREADABLE were counted for another PC's seat too (Signals 2), and the
+        half-written record was dropped, so it did not veto on either host."""
+        write_seat_record(sandbox, host=this_host() if here else "ANOTHER-PC-0001")
+        write_heartbeat(sandbox, age_hours=48)
+        sessions = sandbox / "root" / "sessions"
+        sessions.mkdir(parents=True)
+        sleeper: subprocess.Popen[bytes] | None = None
+        try:
+            # UNREADABLE: the record names the session but carries no pid, so the fence cannot be
+            # evaluated. LIVE: a process started just now and registered now, as
+            # tests/test_seat_worktree_lock.py's live_record does; it reads LIVE under the fence's
+            # current default start skew, which Get-BoxActivity does not narrow. UNPARSED-REGISTRY:
+            # a record caught mid-write, which does not parse, written just now.
+            text = json.dumps({"sessionId": "abcd1234", "startedAt": 0})
+            if state == "LIVE":
+                sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(240)"])
+                text = json.dumps(
+                    {"pid": sleeper.pid, "sessionId": "abcd1234", "startedAt": _now_ms()}
+                )
+            elif state == "UNPARSED-REGISTRY":
+                text = '{"pid": 2, "sessionId": "abcd'
+            (sessions / "2.json").write_text(text, encoding="utf-8")
+            a = activity(sandbox, SessionId="abcd1234", RepoHint=str(sandbox / "nope"))
+        finally:
+            if sleeper is not None:
+                sleeper.kill()
+                sleeper.wait()
+        counted = here and state != "UNPARSED-REGISTRY"
+        # The outcome first, so the pre-fix function fails on it rather than on a state name.
+        assert a["FenceVeto"] is True, a
+        assert a["Veto"] is True, a
+        assert a["Signals"] == (2 if counted else 1), a  # the fence counts only when counted
+        assert a["Evaluable"] is counted, a
+        assert a["FenceState"] == state, a
+        why = a["Why"] if isinstance(a["Why"], list) else [a["Why"]]
+        if state == "UNREADABLE":
+            # Exactly the registry's answer. The catch path also reports UNREADABLE, but with a
+            # longer Why line, so this tells the record that was read from an exception.
+            assert "fence=UNREADABLE" in why, a
+        elif state == "UNPARSED-REGISTRY":
+            # The unparsed-record line, which names the count; the catch path writes neither.
+            assert any(str(w).startswith("fence=UNPARSED-REGISTRY (") for w in why), a
+
+    def test_a_fresh_transcript_here_still_vetoes_a_seat_on_another_pc(self, sandbox: Path) -> None:
+        """The same for the transcript: it vetoes, and it is not counted. Pre-fix it was counted
+        with the worktree list, Signals 3."""
+        write_seat_record(sandbox, host="ANOTHER-PC-0001")
+        write_heartbeat(sandbox, age_hours=48)
+        write_transcript(sandbox, age_hours=0.02)
+        a = activity(sandbox)
+        assert a["Veto"] is True, a
+        assert any("transcript" in w for w in a["Why"]), a["Why"]
+        assert a["Signals"] == 1, a  # the shared heartbeat only
+        assert a["Evaluable"] is False, a
 
 
 class TestTheTranscriptSlug:
