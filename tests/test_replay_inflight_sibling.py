@@ -73,7 +73,8 @@ def _postgres_fake(stuck: int, requeued: int) -> tuple[PostgresStore, Any, list[
 
     async def fetch(sql: str, *_args: Any) -> list[Any]:
         calls.append(sql)
-        return []
+        # The first locking read names the stuck rows, so it returns one when there are any.
+        return [{"id": "q1"}] if stuck and "status = ANY" in sql else []
 
     async def fetchrow(sql: str, *args: Any) -> Any:
         calls.append(sql)
@@ -116,13 +117,26 @@ async def test_postgres_locks_rows_then_finalize_before_it_counts() -> None:
     pg, _conn, calls, isolation = _postgres_fake(stuck=1, requeued=1)
     assert await pg.replay("m1", now=5.0, audit=no_operator_audit) == 1
     assert isolation == ["read_committed"]
-    # Every row, a pending one included, so the UPDATE never waits on a row under the finalize lock.
-    assert calls[0] == "SELECT id FROM queue WHERE message_id=$1 ORDER BY seq FOR UPDATE"
+    # The stuck rows, a pending one included, so the UPDATE never waits on a row under the finalize
+    # lock, and no done row, which the purge locks after the message row (PR 3461 hold, item A).
+    assert calls[0] == (
+        "SELECT id FROM queue WHERE message_id=$1 AND status = ANY($2::text[])"
+        " ORDER BY seq FOR UPDATE"
+    )
     assert calls[1] == "finalize-lock ['m1']"
     assert "COUNT(*)" in calls[2]
     status_writes = [c for c in calls if c.startswith("UPDATE messages SET status")]
     assert len(status_writes) == 1
     assert calls.index(status_writes[0]) > 1
+
+
+async def test_postgres_with_nothing_stuck_locks_only_the_rows_resend_requeues() -> None:
+    pg, _conn, calls, _isolation = _postgres_fake(stuck=0, requeued=1)
+    assert await pg.replay("m1", now=5.0, audit=no_operator_audit) == 1
+    assert "status = ANY" in calls[0]
+    assert calls[1].startswith("SELECT id FROM queue WHERE message_id=$1 AND status=$2 AND (")
+    assert calls[1].endswith(" ORDER BY seq FOR UPDATE")
+    assert calls[2] == "finalize-lock ['m1']"
 
 
 async def test_postgres_inflight_only_message_resends_nothing() -> None:
@@ -301,6 +315,48 @@ async def test_sqlserver_replay_raises_another_error_without_a_retry() -> None:
         await ms.replay("m1", now=5.0, audit=no_operator_audit)
     assert calls.count("acquire") == 1
     assert calls[-2:] == ["rollback", "SET DEADLOCK_PRIORITY NORMAL"]
+
+
+class _LosesTheRecoverWrite(_SqlServerCursor):
+    """Attempt 1 counts a stuck row and loses a deadlock on its UPDATE; by attempt 2 the worker
+    has delivered that row, so nothing is stuck."""
+
+    def __init__(self, calls: list[str]) -> None:
+        super().__init__(calls, stuck=1, output=[("q1",)])
+        self.updates = 0
+
+    async def execute(self, sql: str, _params: Any = ()) -> None:
+        await super().execute(sql, _params)
+        if sql.startswith("UPDATE queue"):
+            self.updates += 1
+            if self.updates == 1:
+                self.stuck = 0
+                raise _Deadlock()
+
+
+@pytest.mark.usefixtures("no_backoff")
+async def test_sqlserver_retry_after_a_recover_decision_never_resends() -> None:
+    """PR 3461 hold, item B. A single call on main never switches modes, so once an attempt has
+    chosen recover, a re-run that finds nothing stuck changes nothing and returns 0 with an audit
+    row of 0. At 7daf25e5715 it re-sent: it deleted the delivered keys and re-queued the done
+    rows."""
+    ms, calls = _sqlserver_retry_fake(deadlocks=0)
+    cur = _LosesTheRecoverWrite(calls)
+
+    @asynccontextmanager
+    async def cursor(_conn: Any) -> AsyncIterator[Any]:
+        yield cur
+
+    ms._cursor = cursor  # type: ignore[method-assign,assignment]
+    assert await ms.replay("m1", now=5.0, audit=no_operator_audit) == 0
+    assert calls.count("acquire") == 2
+    second = calls[calls.index("acquire", 1) :]
+    assert not any(c.startswith(("DELETE FROM delivered_keys", "UPDATE queue")) for c in second)
+    assert not any(c.startswith("UPDATE messages") for c in calls)
+    ms._event.assert_not_awaited()  # type: ignore[attr-defined]
+    assert ms._append_operator_audit.await_count == 1  # type: ignore[attr-defined]
+    assert ms._append_operator_audit.await_args.args[3] == 0  # type: ignore[attr-defined]
+    assert calls[-1] == "commit"
 
 
 def test_an_applock_deadlock_victim_reads_as_a_lost_deadlock() -> None:

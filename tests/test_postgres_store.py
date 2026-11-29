@@ -801,6 +801,52 @@ async def test_replay_requeues(store) -> None:
     assert (await store.get_message(mid))["status"] == MessageStatus.ROUTED.value
 
 
+async def _until_waiting_on_advisory(conn: Any) -> None:
+    for _ in range(200):
+        if await conn.fetchval(
+            "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted"
+        ):
+            return
+        await asyncio.sleep(0.025)
+    raise AssertionError("replay never waited on the finalize lock")
+
+
+async def test_replay_of_a_done_and_dead_message_does_not_deadlock_a_purge(store) -> None:
+    """PR 3461 hold, item A (BACKLOG #5730). ``purge_message_bodies`` writes the message row and then
+    its ``done`` rows, with no finalize lock. Replay in recover mode used to lock every queue row of
+    the message, its ``done`` row included, before the message row, so the two took one pair of
+    locks in opposite orders: 40P01, the purge or the replay rolled back. Recover locks only the
+    ``dead``, ``pending`` and ``inflight`` rows, as main's UPDATE did, so both commit.
+
+    The replay is paused on its finalize lock, held here, after it has taken its row locks. The
+    purge then runs to its end; at 7daf25e5715 it waited on the replay's lock on the ``done`` row,
+    and releasing the finalize lock closed the cycle."""
+    mid = await store.enqueue_message(
+        channel_id="IB", raw=RAW, deliveries=[("OB1", "p"), ("OB2", "q")], now=0.0
+    )
+    delivered = (await store.claim_ready(now=0.0, destination_name="OB1"))[0]
+    assert await store.mark_done(delivered.id, now=0.0)
+    failed = (await store.claim_ready(now=0.0, destination_name="OB2"))[0]
+    await store.mark_failed(failed.id, "boom", RetryPolicy(max_attempts=1), now=0.0)
+    async with store._pool.acquire() as blocker, store._pool.acquire() as probe:
+        held = blocker.transaction()
+        await held.start()
+        try:
+            await store._lock_finalize_batch(blocker, [mid])
+            replay = asyncio.create_task(store.replay(mid, now=2000.0, audit=no_operator_audit))
+            await _until_waiting_on_advisory(probe)
+            purge = asyncio.create_task(store.purge_message_bodies(older_than=1000.0, now=2000.0))
+            await asyncio.wait({purge}, timeout=5.0)
+            purged_while_paused = purge.done()
+        finally:
+            await held.rollback()
+        results = await asyncio.gather(replay, purge, return_exceptions=True)
+    assert list(results) == [1, 1]
+    assert purged_while_paused
+    statuses = {r["destination_name"]: r["status"] for r in await store.outbox_for(mid)}
+    assert statuses == {"OB1": OutboxStatus.DONE.value, "OB2": OutboxStatus.PENDING.value}
+
+
 async def _dead(store, channel_id: str, dest: str, *, now: float = 100.0) -> str:
     mid = await store.enqueue_message(
         channel_id=channel_id, raw=RAW, deliveries=[(dest, "p")], now=now

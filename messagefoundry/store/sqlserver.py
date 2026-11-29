@@ -14167,17 +14167,28 @@ class SqlServerStore(ServerCipherWalk):
         BACKLOG #5730: the message's queue rows are locked first under ``UPDLOCK``, one keyed read
         at a time in ``seq`` order, then its finalize applock is taken, and only then is the
         ``stuck`` count read, ``inflight`` included. The reasons, and why a ``pending`` row is
-        locked too, are :meth:`PostgresStore.replay`'s; the order is the one the other writers take
-        (rows, then the applock, then the message row). A row inserted after the plain read is not
-        locked by it, and the UPDATE can still meet one while it holds the applock. That can close
-        a deadlock with a writer holding that row and waiting on the applock, so each attempt runs
-        at ``DEADLOCK_PRIORITY LOW``, making the replay the victim, and a lost deadlock re-runs the
-        whole replay, for at most :data:`_REPLAY_DEADLOCK_ATTEMPTS` attempts in all, before its
-        error is raised. The re-queue count is the UPDATE's OUTPUT rowset, never
-        ``cursor.rowcount``, which ``SET NOCOUNT ON`` would turn to -1, a nonzero count that would
-        flip the status and write a ``replayed`` event for a replay that re-queued nothing."""
+        locked too, are :meth:`PostgresStore.replay`'s. Rows, then the applock, then the message
+        row is the order the finalizing writers take (at least a completion and
+        ``cancel_queued``). :meth:`purge_message_bodies` is not one of them: it takes no finalize
+        applock, and its statements write the message row before its ``done`` and ``cancelled``
+        rows, the reverse of this order for a ``done`` row this locks, so the two can deadlock.
+        A row inserted after the plain read is not locked by it, and the UPDATE can still meet one
+        while it holds the applock. That can close a deadlock with a writer holding that row and
+        waiting on the applock, so each attempt runs at ``DEADLOCK_PRIORITY LOW``, making the
+        replay the victim, and a lost deadlock re-runs the whole replay, for at most
+        :data:`_REPLAY_DEADLOCK_ATTEMPTS` attempts in all, before its error is raised. Once an
+        attempt has counted a stuck row, no later attempt re-sends (PR 3461 hold, item B): one
+        that then finds nothing stuck changes nothing and returns 0, with an audit row of 0, since
+        a single call on main never switched from recover to re-send. The re-queue count is the
+        UPDATE's OUTPUT rowset, never ``cursor.rowcount``, which ``SET NOCOUNT ON`` would turn to
+        -1, a nonzero count that would flip the status and write a ``replayed`` event for a replay
+        that re-queued nothing."""
         audit = require_mutation_audit(audit, "store.replay")  # BACKLOG #5069
         now = time.time() if now is None else now
+        # Set by an attempt that counted a stuck row, and kept across a lost deadlock, so a re-run
+        # that then finds the message all delivered does not re-send what the operator asked to
+        # recover.
+        saw_stuck = False
 
         for attempt in range(1, _REPLAY_DEADLOCK_ATTEMPTS + 1):
             # One attempt, in one transaction at low deadlock priority.
@@ -14213,12 +14224,16 @@ class SqlServerStore(ServerCipherWalk):
                             )
                             row = await cur.fetchone()
                             stuck = int(row[0]) if row and row[0] is not None else 0
-                            replay_from = (
+                            saw_stuck = saw_stuck or stuck > 0
+                            replay_from: tuple[str, ...] = (
                                 (OutboxStatus.DEAD.value, OutboxStatus.PENDING.value)
                                 if stuck
                                 else (OutboxStatus.DONE.value,)
                             )
-                            if not stuck:
+                            if not stuck and saw_stuck:
+                                # Recover was chosen once; nothing is stuck now, so nothing to do.
+                                replay_from = ()
+                            elif not stuck:
                                 # RE-SEND branch (H2): drop the idempotency-ledger entries of THIS message's DONE rows
                                 # (the exact set re-pended below) so a deliberate re-send is NOT skip-and-completed as
                                 # a crash-re-run duplicate. Scoped to this message only.
@@ -14228,15 +14243,24 @@ class SqlServerStore(ServerCipherWalk):
                                     f" AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER})",
                                     (message_id, OutboxStatus.DONE.value),
                                 )
-                            placeholders = ",".join("?" * len(replay_from))
-                            await cur.execute(
-                                "UPDATE queue SET status=?, attempts=0, worker_deaths=0, next_attempt_at=?,"
-                                " last_error=NULL, updated_at=? OUTPUT inserted.id WHERE message_id=?"
-                                f" AND status IN ({placeholders})"
-                                f" AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER}",
-                                (OutboxStatus.PENDING.value, now, now, message_id, *replay_from),
-                            )
-                            count = len(await cur.fetchall())
+                            count = 0
+                            if replay_from:
+                                placeholders = ",".join("?" * len(replay_from))
+                                await cur.execute(
+                                    "UPDATE queue SET status=?, attempts=0, worker_deaths=0,"
+                                    " next_attempt_at=?, last_error=NULL, updated_at=?"
+                                    " OUTPUT inserted.id WHERE message_id=?"
+                                    f" AND status IN ({placeholders})"
+                                    f" AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER}",
+                                    (
+                                        OutboxStatus.PENDING.value,
+                                        now,
+                                        now,
+                                        message_id,
+                                        *replay_from,
+                                    ),
+                                )
+                                count = len(await cur.fetchall())
                             if count:  # no rows => errored/filtered/unrouted: don't falsify it or strand it (M-2)
                                 # RECEIVED only for a pending INGRESS row; a re-pended routed row is ROUTED, or the
                                 # finalizer could never settle it (vault BACKLOG #2723; MessageStore.replay says why).
@@ -14786,7 +14810,10 @@ class SqlServerStore(ServerCipherWalk):
         replay or a retention erase) is neither re-queued nor counted, and its message is not
         reverted. The count is that rowset too, never ``cursor.rowcount``, which ``SET NOCOUNT ON``
         would turn to -1. The row locks come first, through the UPDATE, then the finalize applocks in
-        canonical order, then each message's status, the order the other writers take them. Under
+        canonical order, then each message's status, the order the finalizing writers take them (at
+        least a completion and ``cancel_queued``). :meth:`purge_message_bodies` takes no finalize
+        applock and writes the message row before its ``done`` and ``cancelled`` rows; this locks
+        only ``dead`` outbound rows, which the purge does not write. Under
         the applock no finalizer that read the queue before this commit can write a terminal status
         over the ``routed`` written here. The UPDATE locks its rows in scan order, not ``seq`` order,
         so a writer that locks several of the same rows in another order can deadlock it, and SQL

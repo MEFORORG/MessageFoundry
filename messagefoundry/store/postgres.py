@@ -8994,18 +8994,32 @@ class PostgresStore(ServerCipherWalk):
         A pass-through completion marker is skipped the same way (:data:`_NOT_PT_MARKER`, #1580).
         ``audit``'s row commits with the replay (BACKLOG #2624).
 
-        BACKLOG #5730: the message's queue rows are locked first, in ``seq`` order, then its
-        finalize lock is taken, and only then is the ``stuck`` count read, ``inflight`` included. A
-        locked ``inflight`` row cannot finish and a locked ``done`` row cannot be re-pended before
-        the write, and no finalizer that read the queue before this commit can write a terminal
-        status over the one written here. The order is the one the other writers take: rows, then
-        the finalize lock, then the message row. A ``pending`` row is locked too: left unlocked,
-        the UPDATE would lock it while holding the finalize lock, and a cancel or completion
-        holding that row and waiting on the finalize lock would deadlock it. The cost is that a ``SKIP LOCKED`` claim passes over a locked
-        pending head for the whole transaction. A row inserted after the locking read is not locked
-        by it. The transaction is pinned to READ COMMITTED, as the finalizer's is, because its
-        statements wait on those locks and each must then read what committed meanwhile (BACKLOG
-        #5674)."""
+        BACKLOG #5730: the message's ``dead``, ``pending`` and ``inflight`` rows are locked first,
+        in ``seq`` order, and only when it has none of those are its ``done`` rows locked instead,
+        the ones re-send re-queues. Then its finalize lock is taken, and only then is the ``stuck``
+        count read, ``inflight`` included. A locked ``inflight`` row cannot finish and a locked
+        ``done`` row cannot be re-pended before the write, and no finalizer that read the queue
+        before this commit can write a terminal status over the one written here. Rows, then the
+        finalize lock, then the message row is the order the finalizing writers take (at least a
+        completion and ``cancel_queued``). A ``pending`` row is locked too: left unlocked, the UPDATE
+        would lock it while holding the finalize lock, and a cancel or completion holding that row
+        and waiting on the finalize lock would deadlock it. Recover mode locks no ``done`` or
+        ``cancelled`` row, which :meth:`purge_message_bodies` takes after the message row and with
+        no finalize lock, so a replay of a message with a ``dead`` row does not deadlock a purge
+        (PR 3461 hold, item A). Re-send locks ``done`` rows before the message row, the reverse of
+        the purge's order, as the re-send UPDATE always did, so a re-send can still deadlock a
+        purge, and Postgres then rolls one of the two back. An ``inflight`` row is locked, which at
+        least :meth:`reclaim_expired_leases` also updates, several rows in one statement and in its
+        scan's order rather than ``seq``, so a message with two expired-lease ``inflight`` rows can
+        deadlock such a sweep too, with the same outcome.
+
+        A ``SKIP LOCKED`` claim passes over a locked pending head until this transaction ends. A
+        per-row claim that takes the next row, :meth:`claim_next_fifo` (at least the per-lane
+        workers and the batch top-up), can then deliver the row behind that head first, message
+        N+1 before N, while :meth:`claim_fifo_heads` claims nothing on that lane until the commit.
+        A row inserted after the locking read is not locked by it. The transaction is pinned to
+        READ COMMITTED, as the finalizer's is, because its statements wait on those locks and each
+        must then read what committed meanwhile (BACKLOG #5674)."""
         audit = require_mutation_audit(audit, "store.replay")  # BACKLOG #5069
         now = time.time() if now is None else now
         async with (
@@ -9013,14 +9027,31 @@ class PostgresStore(ServerCipherWalk):
             self._timed_acquire() as conn,
             conn.transaction(isolation=_FINALIZE_ISOLATION),
         ):
-            await conn.fetch(
-                "SELECT id FROM queue WHERE message_id=$1 ORDER BY seq FOR UPDATE", message_id
+            stuck_statuses = [
+                OutboxStatus.DEAD.value,
+                OutboxStatus.PENDING.value,
+                OutboxStatus.INFLIGHT.value,
+            ]
+            locked = await conn.fetch(
+                "SELECT id FROM queue WHERE message_id=$1 AND status = ANY($2::text[])"
+                " ORDER BY seq FOR UPDATE",
+                message_id,
+                stuck_statuses,
             )
+            if not locked:
+                # Nothing stuck: the rows re-send would re-queue, and only those, as its UPDATE
+                # locks them on main.
+                await conn.fetch(
+                    "SELECT id FROM queue WHERE message_id=$1 AND status=$2"
+                    f" AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER} ORDER BY seq FOR UPDATE",
+                    message_id,
+                    OutboxStatus.DONE.value,
+                )
             await self._lock_finalize_batch(conn, (message_id,))
             stuck_row = await conn.fetchrow(
                 "SELECT COUNT(*) AS n FROM queue WHERE message_id=$1 AND status = ANY($2::text[])",
                 message_id,
-                [OutboxStatus.DEAD.value, OutboxStatus.PENDING.value, OutboxStatus.INFLIGHT.value],
+                stuck_statuses,
             )
             stuck = int(stuck_row["n"]) if stuck_row else 0
             replay_from = (
@@ -9466,7 +9497,11 @@ class PostgresStore(ServerCipherWalk):
         are the ones its ``RETURNING`` names, so a row another writer changed after the pick read it
         (at least another replay or a retention erase) is neither re-queued nor counted, and its
         message is not reverted. The row locks are taken in ``seq`` order, then the finalize locks in
-        canonical order, then each message's status, the order the other writers take them. Under the
+        canonical order, then each message's status, the order the finalizing writers take them (at
+        least a completion and ``cancel_queued``). :meth:`purge_message_bodies` takes no finalize
+        lock and writes the message row before its ``done`` and ``cancelled`` rows; this locks only
+        ``dead`` outbound rows, which the purge does not write, so the two share no row lock to take
+        in opposite orders. Under the
         finalize lock no finalizer that read the queue before this commit can write a terminal status
         over the ``routed`` written here. Pinned to READ COMMITTED, as the finalizer's is, because the
         locked read re-checks each row a concurrent writer committed and the later statements wait on
