@@ -1272,8 +1272,8 @@ def driver_file_rule(keyword: str, value: object, verdicts: FileVerdicts) -> str
 #: check spends listing it. A serving engine builds a connector, and runs the lane check, in a
 #: worker thread (``pipeline.wiring_runner``; engine PR 2815, hold F2), and builds on the event loop
 #: only a connector the executor never began, where the bound also bounds the loop's stall. A
-#: CA folder holds a few hundred at most (one file and one link per CA), and each entry that is not
-#: a link costs one ``lstat`` (:func:`_capath_entry_clear`).
+#: CA folder holds a few hundred at most (one file and one link per CA), and a plain entry costs
+#: one ``lstat`` (:func:`_capath_entry_clear`).
 _MAX_CAPATH_ENTRIES = 4096
 
 
@@ -1286,14 +1286,13 @@ def _capath_entries_leave_host(value: object, verdicts: FileVerdicts) -> bool:
     did not.
 
     Each spelling :func:`driver_file_spellings` gives that is a folder is listed, and every entry
-    in it, not only the hash-named ones, is judged by :func:`_capath_entry_clear`. There one
-    ``lstat`` clears a plain file or folder whose name the walk does not end on. Any other entry
-    takes :func:`_path_verdict`. ``True`` or ``None`` for any one refuses, as for the trimmed
-    spelling of a file keyword. So does a folder that cannot be listed, whether at open or partway
-    through, or one holding more than :data:`_MAX_CAPATH_ENTRIES`. A spelling that names no folder,
-    or a file, is left to the driver, as a missing file is. Entries are not walked into: the driver
-    reads none below the folder. ``False`` where only the spelling is checked
-    (:data:`_WALKS_BEYOND_SPELLING`), with nothing listed. Like the rest of the check, it judges
+    in it, not only the hash-named ones, is judged by :func:`_capath_entry_clear`, and one it does
+    not clear refuses, as the trimmed spelling of a file keyword does. So does a folder that cannot
+    be listed, whether at open or partway through, or one holding more than
+    :data:`_MAX_CAPATH_ENTRIES`. A spelling that names no folder, or a file, is left to the driver,
+    as a missing file is. Entries are not walked into: the driver reads none below the folder.
+    ``False`` where only the spelling is checked (:data:`_WALKS_BEYOND_SPELLING`), with nothing
+    listed. Like the rest of the check, it judges
     where an entry leads, not who can write it, and an entry added after the check is not judged
     (``docs/CONNECTIONS.md``, Generic ODBC)."""
     if names_another_host(value, verdicts):
@@ -1304,8 +1303,9 @@ def _capath_entries_leave_host(value: object, verdicts: FileVerdicts) -> bool:
 
 
 def _capath_folder_clear(folder: str) -> bool:
-    """Whether no entry of ``folder`` leads off the host or is a path the walk cannot clear, for
-    :func:`_capath_entries_leave_host`. A reason it is not is logged as the walk logs one
+    """Whether ``folder`` is clear for :func:`_capath_entries_leave_host`: missing or not a folder
+    at the open, or listed within :data:`_MAX_CAPATH_ENTRIES` with each entry cleared by
+    :func:`_capath_entry_clear`. A reason it is not is logged as the walk logs one
     (:func:`_not_cleared`)."""
     try:
         # Not found and not a folder are tolerated at the open only. Raised while the folder is
@@ -1350,11 +1350,9 @@ def _why(exc: Exception) -> str:
 
 def _capath_entry_clear(path: str, name: str) -> bool:
     """Whether the ``sslcapath`` entry ``name``, at ``path`` in a folder whose own walk cleared it,
-    is clear. An entry the probe reads as a plain file or folder is: the walk of its full path
-    would pass the folder's own chain, then end at this probe with no cause. Anything else takes
-    that full walk (:func:`_path_verdict`): a link, an entry the probe cannot read, and a name the
-    walk ends on (a stream, or a trailing space or dot). So one ``lstat`` judges a plain entry,
-    not a walk from the volume root, and no entry the walk would refuse is cleared."""
+    is clear. A link, an entry the probe cannot read, a name holding a ``:`` and one ending in a
+    space or a dot take the full walk (:func:`_path_verdict`). Any other entry is cleared by one
+    ``lstat`` rather than a walk from the volume root, so the walk's checks do not run on it."""
     if ":" not in name and not name.endswith((" ", ".")):
         try:
             kind, _target = _win_probe(path)
