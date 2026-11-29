@@ -74,6 +74,7 @@ import logging
 import threading
 import weakref
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from messagefoundry.store.crypto import (
     _GCM_RESERVE_BLOCK,
@@ -92,6 +93,7 @@ __all__ = [
     "counts_under_dek",
     "idle_checkpoint_total",
     "reserve_invocations_ahead",
+    "track_off_loop_burst",
 ]
 
 log = logging.getLogger(__name__)
@@ -162,6 +164,58 @@ def _pass_lock(bound: AesGcmCipher) -> asyncio.Lock:
         return lock
 
 
+#: Off-loop encrypt bursts still running, per bounded cipher (BACKLOG #5688). A burst spends a
+#: reservation made before it started, outside every lock, so nothing else orders it against a
+#: settlement. A settlement squares the persisted total with what was spent so far and refunds the
+#: rest of the reserve; one that ran mid-burst would refund invocations the burst then spends, and
+#: the persisted total would trail them: an under-count. So a settlement waits for every burst
+#: tracked here on its own loop first. A burst on another loop is not waited for, the same residual
+#: the pass locks carry. Weak on the cipher, as the pass locks are; each future leaves its set when
+#: it finishes.
+_BURSTS: weakref.WeakKeyDictionary[AesGcmCipher, set[asyncio.Future[Any]]] = (
+    weakref.WeakKeyDictionary()
+)
+_BURSTS_GUARD = threading.Lock()
+
+
+def track_off_loop_burst(cipher: object, work: asyncio.Future[Any]) -> None:
+    """Make a settlement on ``cipher`` wait for ``work``, an off-loop encrypt burst (BACKLOG #5688).
+
+    No-op for a cipher this store does not bound. Call it as soon as the burst is scheduled, before
+    the caller awaits it, so a cancellation of the caller cannot leave the burst untracked."""
+    bound = cipher if isinstance(cipher, AesGcmCipher) else None
+    if bound is None or work.done():
+        return
+    with _BURSTS_GUARD:
+        running = _BURSTS.get(bound)
+        if running is None:
+            running = _BURSTS[bound] = set()
+        running.add(work)
+
+    def forget(done: asyncio.Future[Any]) -> None:
+        with _BURSTS_GUARD:
+            left = _BURSTS.get(bound)
+            if left is not None:
+                left.discard(done)
+
+    work.add_done_callback(forget)
+
+
+def _has_off_loop_bursts(bound: AesGcmCipher) -> bool:
+    with _BURSTS_GUARD:
+        return any(not w.done() for w in _BURSTS.get(bound, ()))
+
+
+async def _await_off_loop_bursts(bound: AesGcmCipher) -> None:
+    """Wait for every burst :func:`track_off_loop_burst` holds for ``bound`` on this loop."""
+    loop = asyncio.get_running_loop()
+    with _BURSTS_GUARD:
+        running = [w for w in _BURSTS.get(bound, ()) if not w.done() and w.get_loop() is loop]
+    if running:
+        # `wait`, not `gather`: a burst's own failure is its caller's to read, not the settlement's.
+        await asyncio.wait(running)
+
+
 def _pass_need(bound: AesGcmCipher, *, settle: bool) -> int:
     """What a checkpoint pass would charge: the exact settlement, or the reserve's shortfall."""
     return bound.invocation_settlement() if settle else bound.invocation_reserve_shortfall()
@@ -178,6 +232,8 @@ def idle_checkpoint_total(cipher: Cipher | None, *, settle: bool = False) -> int
         return None
     if _pass_need(bound, settle=settle):
         return None
+    if settle and _has_off_loop_bursts(bound):
+        return None  # square only once they end (BACKLOG #5688)
     return bound.cumulative_invocations()
 
 
@@ -292,6 +348,8 @@ async def checkpoint_invocations(
     further. So ``rotate-key``'s millions of re-encrypts are accounted even where they outran the refill
     cadence, while a short-lived CLI process that encrypted a handful of values does not permanently burn
     a whole 2**16 block of the key's budget. Idempotent: a second settle finds nothing to correct.
+    A settlement first waits for the off-loop bursts :func:`track_off_loop_burst` holds on this
+    cipher, so it never squares the total while one is still spending (BACKLOG #5688).
 
     ``strict=True`` (a store open's first pass) raises on any failed add, so an open never proceeds on
     a figure another store handle left in the cipher (:func:`_account`).
@@ -305,6 +363,8 @@ async def checkpoint_invocations(
     bound = bounded_cipher(cipher)
     if bound is None:
         return None
+    if settle:
+        await _await_off_loop_bursts(bound)
     async with _pass_lock(bound):
         if settle and not bound.invocation_bound_enabled:
             # Nothing was reserved, so nothing is owed; enabling here would leave a bound that has

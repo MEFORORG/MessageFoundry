@@ -80,6 +80,7 @@ from messagefoundry.store.crypto import (
 from messagefoundry.store.crypto import (
     TransitSealRefused as TransitSealRefused,
 )
+from messagefoundry.store.gcm_bound import track_off_loop_burst
 from messagefoundry.subject_checksum import shorten_with_checksum
 
 log = logging.getLogger(__name__)
@@ -850,11 +851,14 @@ async def cipher_bulk_off_loop[T](cipher: object, call: Callable[[], T]) -> T:
     caller waits for the worker to end before the cancellation propagates, because the worker
     keeps encrypting: returning at once would let a store close settle the bound while invocations
     are still being spent, which under-counts them. The cost is that a stop waits out the whole
-    burst, every Transit round trip in it included. A second cancellation stops that wait. A
-    failure the worker raises after the cancellation is logged by class, never dropped."""
+    burst, every Transit round trip in it included. A second cancellation stops that wait, so the
+    burst is also tracked for the bound's settlement, which waits for it whatever happens to this
+    caller (:func:`~messagefoundry.store.gcm_bound.track_off_loop_burst`). A failure the worker
+    raises after the cancellation is logged by class, never dropped."""
     work = asyncio.ensure_future(
         _in_transit_bulk_pool(call) if cipher_blocks_on_io(cipher) else asyncio.to_thread(call)
     )
+    track_off_loop_burst(cipher, work)
     try:
         return await asyncio.shield(work)
     except asyncio.CancelledError:

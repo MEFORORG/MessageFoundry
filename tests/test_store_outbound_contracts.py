@@ -131,6 +131,9 @@ def test_every_backend_dedups_and_reserves_before_it_seals(cls: Any) -> None:
     three steps on every leg. The dedup read and the reservation both come before the seal."""
     src = inspect.getsource(cls.put_attachment)
     dedup = src.index('"SELECT 1 FROM attachment WHERE id=')
-    reserve = src.index("reserve_invocations_ahead(")
+    # SQLite reserves through _reserve_burst_ahead, which keeps its writer-then-pass lock order
+    # (BACKLOG #5688); the server backends call reserve_invocations_ahead directly.
+    token = "_reserve_burst_ahead(" if cls is MessageStore else "reserve_invocations_ahead("
+    reserve = src.index(token)
     seal = src.index("asyncio.to_thread(_seal, ")
     assert dedup < reserve < seal, cls.__name__

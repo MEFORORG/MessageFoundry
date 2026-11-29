@@ -176,6 +176,7 @@ from messagefoundry.store.gcm_bound import (
     counts_under_dek,
     idle_checkpoint_total,
     reserve_invocations_ahead,
+    track_off_loop_burst,
 )
 from messagefoundry.store.keyprovider import KeyProviderError
 from messagefoundry.store.metadata import (
@@ -15004,11 +15005,14 @@ class MessageStore:
             if await cur.fetchone() is not None:
                 return ref
         # BACKLOG #5753: reserve the whole burst in the persisted bound (ASVS 11.3.4) before the first
-        # seal, so the persisted total leads every chunk's invocation as the bound requires.
-        await reserve_invocations_ahead(
-            self._cipher, self.add_cipher_invocations, len(plaintext_chunks)
-        )
-        sealed = await asyncio.to_thread(_seal, ref, plaintext_chunks)
+        # seal, so the persisted total leads every chunk's invocation as the bound requires. Through
+        # _reserve_burst_ahead, in the store's lock order: handing reserve_invocations_ahead
+        # add_cipher_invocations took the pass lock first and the writer lock second, which could
+        # deadlock against a checkpoint (BACKLOG #5688).
+        await self._reserve_burst_ahead(len(plaintext_chunks))
+        seal = asyncio.ensure_future(asyncio.to_thread(_seal, ref, plaintext_chunks))
+        track_off_loop_burst(self._cipher, seal)  # the settlement at close waits for it
+        sealed = await seal
         del plaintext_chunks
         now = time.time()
         async with _writer_guard(self._db, self._lock):
@@ -15675,26 +15679,12 @@ class MessageStore:
         (build-new-then-flip), so it is idempotent on a re-run with the same rows.
 
         BACKLOG #5688: first the snapshot's AES-GCM invocations are reserved ahead in the persisted
-        bound (ASVS 11.3.4), in a writer transaction of their own, unless the reserve already covers
-        the burst. The writer lock is taken before the bound's pass lock, the order
-        :meth:`checkpoint_cipher_invocations` takes them in (BACKLOG #5608). The reserve is shared,
-        not earmarked, so a burst that overlaps this one can still spend past it. Then the encoding,
-        the at-rest encrypts and the read cache's seal run off the loop, outside the writer lock: on
-        the Transit bulk pool under a cipher that blocks on I/O, else in a worker thread."""
+        bound (ASVS 11.3.4) by :meth:`_reserve_burst_ahead`, which keeps the store's lock order.
+        Then the encoding, the at-rest encrypts and the read cache's seal run off the loop, outside
+        the writer lock: on the Transit bulk pool under a cipher that blocks on I/O, else in a worker
+        thread. The bound's settlement at close waits for that burst."""
         items = list(rows.items())  # read on the loop, so the worker never iterates a live mapping
-        bound = bounded_cipher(self._cipher)
-        if bound is not None and (
-            not bound.invocation_bound_enabled or bound.invocation_reserve_shortfall(len(items))
-        ):
-
-            async def add(key_id: str, count: int) -> int:
-                try:
-                    return await self._add_cipher_invocations_locked(key_id, count)
-                except BaseException as exc:
-                    await _unwind_and_raise(self._db, exc, role="writer")
-
-            async with _writer_guard(self._db, self._lock):
-                await reserve_invocations_ahead(self._cipher, add, len(items))
+        await self._reserve_burst_ahead(len(items))
         cipher = self._cipher
 
         def build() -> tuple[SealedDict[str], list[tuple[str, str, str, str]]]:
@@ -20802,6 +20792,19 @@ class MessageStore:
         return cur.rowcount > 0
 
     # --- per-key AES-GCM invocation bound (ASVS 11.3.4) ----------------------
+    #
+    # LOCK ORDER (BACKLOG #5608, #5688), the one statement of it. Two asyncio locks guard the bound
+    # on this store: the writer lock ``self._lock``, and the bound's per-cipher pass lock, which
+    # every gcm_bound pass (``checkpoint_invocations``, ``reserve_invocations_ahead``) holds while it
+    # awaits its add. A path that holds both takes the WRITER LOCK FIRST and the pass lock second.
+    # So a pass on this store runs with the writer lock already held and charges through
+    # ``_add_cipher_invocations_locked``; it is never handed ``add_cipher_invocations``, which would
+    # take the writer lock under the pass lock. A path that took the pass lock and then queued on the
+    # writer lock behind one holding the writer lock and waiting on the pass lock would wedge both,
+    # and with them every later writer on the store. The paths that take both:
+    # ``checkpoint_cipher_invocations`` and ``_reserve_burst_ahead`` (which ``put_attachment`` and
+    # ``write_reference_snapshot`` call) enter through ``_writer_guard``; ``_seal_surface`` and
+    # ``_charge_bound_batch`` run with the writer lock held by their caller.
 
     async def add_cipher_invocations(self, key_id: str, count: int) -> int:
         """Atomically add ``count`` invocations to ``key_id``'s persisted total; return the new total.
@@ -21001,14 +21004,36 @@ class MessageStore:
         if bounded_cipher(self._cipher) is None:
             return None
 
-        async def add(key_id: str, count: int) -> int:
-            try:
-                return await self._add_cipher_invocations_locked(key_id, count)
-            except BaseException as exc:
-                await _unwind_and_raise(self._db, exc, role="writer")
-
         async with _writer_guard(self._db, self._lock):
-            return await checkpoint_invocations(self._cipher, add, settle=settle, strict=strict)
+            return await checkpoint_invocations(
+                self._cipher, self._add_cipher_invocations_unwinding, settle=settle, strict=strict
+            )
+
+    async def _add_cipher_invocations_unwinding(self, key_id: str, count: int) -> int:
+        """:meth:`_add_cipher_invocations_locked`, rolling the writer back on any failure, so a
+        gcm_bound pass run inside :func:`_writer_guard` leaves no transaction open for the guard to
+        refuse; the bound's own contract then decides what the failure means."""
+        try:
+            return await self._add_cipher_invocations_locked(key_id, count)
+        except BaseException as exc:
+            await _unwind_and_raise(self._db, exc, role="writer")
+
+    async def _reserve_burst_ahead(self, count: int) -> None:
+        """Reserve ``count`` encrypts ahead in the persisted bound before a burst spends them (ASVS
+        11.3.4), in the store's lock order: the writer lock, then the pass lock (the LOCK ORDER
+        comment above :meth:`add_cipher_invocations`). A reservation on SQLite commits the one
+        writer connection, so it runs in a writer transaction of its own, before the burst's own
+        write. Skips both locks when the reserve already covers the burst. The reserve is shared,
+        not earmarked, so a burst that overlaps this one can still spend past it."""
+        bound = bounded_cipher(self._cipher)
+        if bound is None or count <= 0:
+            return
+        if bound.invocation_bound_enabled and not bound.invocation_reserve_shortfall(count):
+            return
+        async with _writer_guard(self._db, self._lock):
+            await reserve_invocations_ahead(
+                self._cipher, self._add_cipher_invocations_unwinding, count
+            )
 
     async def reserve_upload_quota(
         self,
