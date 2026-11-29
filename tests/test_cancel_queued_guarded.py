@@ -49,9 +49,12 @@ def _intercept_lane_select(store: MessageStore, after_select: Any) -> None:
     store._db.execute = execute  # type: ignore[method-assign,assignment]
 
 
-async def test_sqlite_row_claimed_after_the_select_stays_claimed_and_is_not_counted(
+async def test_sqlite_write_that_names_other_rows_than_the_read_rolls_back(
     store: MessageStore,
 ) -> None:
+    """The writer lock and BEGIN IMMEDIATE leave no real writer that could do this, so the change
+    is made inside the cancel's own transaction: the guarded write then cancels fewer rows than the
+    read named, and the cancel refuses rather than write events for a row it did not cancel."""
     first = await store.enqueue_message(channel_id="c", raw="a", deliveries=[("d", "p")], now=1.0)
     second = await store.enqueue_message(channel_id="c", raw="b", deliveries=[("d", "q")], now=2.0)
     claimed_id = (await store.outbox_for(first))[0]["id"]
@@ -62,9 +65,12 @@ async def test_sqlite_row_claimed_after_the_select_stays_claimed_and_is_not_coun
         )
 
     _intercept_lane_select(store, claim)
-    assert await store.cancel_queued(None, "d", now=3.0, audit=no_purge_audit) == 1
-    assert await _status(store, first) == OutboxStatus.INFLIGHT.value
-    assert await _status(store, second) == OutboxStatus.CANCELLED.value
+    with pytest.raises(RuntimeError, match="cancelled 1 row"):
+        await store.cancel_queued(None, "d", now=3.0, audit=no_purge_audit)
+    assert await _status(store, first) == OutboxStatus.PENDING.value
+    assert await _status(store, second) == OutboxStatus.PENDING.value
+    events = [e["event"] for m in (first, second) for e in await store.events_for(m)]
+    assert "cancelled" not in events
 
 
 async def test_sqlite_another_process_cannot_claim_between_select_and_update(

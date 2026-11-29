@@ -19023,7 +19023,7 @@ class MessageStore:
             )
             message_ids = [r["message_id"] for r in await cur.fetchall()]
             if not message_ids:
-                await self._close_operator_noop_txn(written, audit, 0, now)
+                await self._close_operator_noop_txn(written, audit, 0)
                 return 0
             # All-or-nothing, matching the SQL Server backend's atomicity.
             upd = await self._db.execute(
@@ -19092,7 +19092,7 @@ class MessageStore:
             cur = await self._db.execute(query, tuple(params))
             rows = list(await cur.fetchall())
             if not rows:
-                await self._close_operator_noop_txn(written, audit, 0, now)
+                await self._close_operator_noop_txn(written, audit, 0)
                 return 0
             if top_only:
                 where.append("id=?")
@@ -19104,6 +19104,15 @@ class MessageStore:
                 (OutboxStatus.CANCELLED.value, now, *params),
             )
             cancelled = upd.rowcount
+            if cancelled != len(rows):
+                # The writer lock and BEGIN IMMEDIATE leave no writer that could change a row
+                # between the SELECT and this write, so a different count means the two did not
+                # name the same rows. Raising rolls the cancel back rather than write events and a
+                # finalize for rows it did not cancel.
+                raise RuntimeError(
+                    f"cancel_queued: the guarded write cancelled {cancelled} row(s) where the read"
+                    f" named {len(rows)}; rolling the cancel back"
+                )
             for r in rows:
                 await self._event(
                     r["message_id"], "cancelled", destination_name, "manual purge", now
@@ -20294,26 +20303,18 @@ class MessageStore:
         written.add(audits, await self._append_audits(audits, now=written.now))
 
     async def _close_operator_noop_txn[R](
-        self, written: AuditedWrite, audit: OperatorAudit[R], result: R, now: float
-    ) -> None:
-        """:meth:`_commit_operator_noop` for a block inside :func:`_writer_txn`, whose ``BEGIN`` has
-        already opened the transaction. The audit row, if any, commits in it. With none, it closes
-        without a commit, which would count a transaction that wrote nothing."""
-        noop_audits = operator_audits(audit, result)
-        if noop_audits:
-            written.add(noop_audits, await self._append_audits(noop_audits, now=now))
-            await self._commit()
-        else:
-            await self._db.rollback()
-
-    async def _commit_operator_noop[R](
         self, written: AuditedWrite, audit: OperatorAudit[R], result: R
     ) -> None:
-        """Audit an operator mutation that found nothing to change (BACKLOG #2624). Its row may be
-        the only write, so commit only when there is one: a bare commit would count a transaction."""
-        await self._append_operator_audit(written, audit, result)
-        if self._db.in_transaction:
-            await self._commit()
+        """Audit an operator mutation that found nothing to change (BACKLOG #2624), inside a
+        :func:`_writer_txn` block, whose ``BEGIN`` has already opened the transaction. The audit
+        row, if any, commits in it. With none, it closes without a commit, which would count a
+        transaction that wrote nothing. :meth:`_append_operator_audit`, with that one branch."""
+        audits = operator_audits(audit, result)
+        if not audits:
+            await self._db.rollback()
+            return
+        written.add(audits, await self._append_audits(audits, now=written.now))
+        await self._commit()
 
     @staticmethod
     def _audit_where(
