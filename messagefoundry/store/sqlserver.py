@@ -1128,6 +1128,29 @@ _SQL_INSERT_MESSAGE_ATTACHMENT: Final[str] = (
 _SQL_INCREF_ATTACHMENT: Final[str] = (
     "UPDATE attachment SET refcount = refcount + ? OUTPUT inserted.id WHERE id=?"
 )
+# The idempotency claim resend_to and reingress take under their per-key applock: it makes the
+# key's resend_log row only when none exists. It reports through OUTPUT, which a session-wide
+# SET NOCOUNT ON cannot hide: there cursor.rowcount reads -1 for the zero-row insert, which the
+# old `if not cur.rowcount` gate read as a claim, so a repeat minted again instead of answering
+# duplicate or a key conflict (BACKLOG #5676, #5691). Params: key, message id, target, from, now,
+# key; read it with _claim_resend_key.
+_SQL_CLAIM_RESEND_KEY: Final[str] = (
+    "INSERT INTO resend_log (resend_key, message_id, to_destination, from_destination, outbox_id,"
+    " created_at) OUTPUT inserted.resend_key"
+    " SELECT ?,?,?,?,NULL,? WHERE NOT EXISTS (SELECT 1 FROM resend_log WHERE resend_key=?)"
+)
+
+
+async def _claim_resend_key(
+    cur: Any, key: str, message_id: str, target: str, from_: str, now: float
+) -> bool:
+    """Whether this call made ``key``'s ``resend_log`` row, read from the claim's ``OUTPUT``
+    rowset, never ``cursor.rowcount`` (:data:`_SQL_CLAIM_RESEND_KEY`). The caller holds the key's
+    applock, so no other writer of the key runs between the check and the insert."""
+    await cur.execute(_SQL_CLAIM_RESEND_KEY, (key, message_id, target, from_, now, key))
+    return bool(await cur.fetchall())
+
+
 # The channel rides along because the metadata cell is bound to it (BACKLOG #2593).
 _SQL_SELECT_METADATA: Final[str] = "SELECT channel_id, metadata FROM messages WHERE id=?"
 _SQL_UPDATE_METADATA: Final[str] = (
@@ -14100,9 +14123,9 @@ class SqlServerStore(ServerCipherWalk):
         Server leg is the authoritative gate.
 
         Idempotency: a per-key ``sp_getapplock`` serializes same-key inserts, then the ``resend_log``
-        ``INSERT … WHERE NOT EXISTS`` + ``rowcount`` is the atomic gate; the outbound row is created only
-        when it made a row (ADR 0090 §4). ``audit``'s row commits with the resend, a duplicate included
-        (BACKLOG #2624)."""
+        ``INSERT … WHERE NOT EXISTS`` and its ``OUTPUT`` row are the atomic gate
+        (:func:`_claim_resend_key`); the outbound row is created only when it made a row (ADR 0090
+        §4). ``audit``'s row commits with the resend, a duplicate included (BACKLOG #2624)."""
         audit = require_mutation_audit(audit, "store.resend_to")  # BACKLOG #5069
         now = time.time() if now is None else now
         async with AuditedWrite(now) as written, self._acquire() as conn:
@@ -14110,14 +14133,9 @@ class SqlServerStore(ServerCipherWalk):
                 async with self._cursor(conn) as cur:
                     # Serialize concurrent same-key resends so the NOT-EXISTS gate is race-free (must-fix #5).
                     await self._applock(cur, f"mefor:resend:{idempotency_key}")
-                    await cur.execute(
-                        "INSERT INTO resend_log (resend_key, message_id, to_destination,"
-                        " from_destination, outbox_id, created_at)"
-                        " SELECT ?,?,?,?,NULL,? WHERE NOT EXISTS"
-                        " (SELECT 1 FROM resend_log WHERE resend_key=?)",
-                        (idempotency_key, message_id, to, from_ or "", now, idempotency_key),
-                    )
-                    if not cur.rowcount:
+                    if not await _claim_resend_key(
+                        cur, idempotency_key, message_id, to, from_ or "", now
+                    ):
                         # Bind the key to its (message_id, to) request — a key reused for a DIFFERENT
                         # message/target is a conflict (raise -> 409), never a silent no-op (ADR 0090 §4,
                         # review #123-4).
@@ -14370,9 +14388,10 @@ class SqlServerStore(ServerCipherWalk):
         fresh, correlated ``RECEIVED`` child message at the origin channel's ingress stage; the origin
         row is READ (channel + correlation metadata), never written. Idempotency: a per-key
         ``sp_getapplock`` serializes same-key inserts, then the ``resend_log`` ``INSERT … WHERE NOT
-        EXISTS`` + ``rowcount`` gate (keyed to ``(origin, "@reingress:<channel>")``) admits exactly one;
-        the deterministic content-addressed child id is the partial-rollback defense. ``audit``'s row
-        commits with the resubmit, a duplicate included (BACKLOG #2624)."""
+        EXISTS`` + ``OUTPUT`` gate (:func:`_claim_resend_key`, keyed to ``(origin,
+        "@reingress:<channel>")``) admits exactly one; the deterministic content-addressed child id
+        is the partial-rollback defense. ``audit``'s row commits with the resubmit, a duplicate
+        included (BACKLOG #2624)."""
         audit = require_mutation_audit(audit, "store.reingress")  # BACKLOG #5069
         now = time.time() if now is None else now
         async with AuditedWrite(now) as written, self._acquire() as conn:
@@ -14391,14 +14410,9 @@ class SqlServerStore(ServerCipherWalk):
                     source_type, message_type, metadata_ciphertext = orow[1], orow[2], orow[3]
                     target = f"{REINGRESS_TARGET_PREFIX}{channel_id}"
                     await self._applock(cur, f"mefor:resend:{idempotency_key}")
-                    await cur.execute(
-                        "INSERT INTO resend_log (resend_key, message_id, to_destination,"
-                        " from_destination, outbox_id, created_at)"
-                        " SELECT ?,?,?,'',NULL,? WHERE NOT EXISTS"
-                        " (SELECT 1 FROM resend_log WHERE resend_key=?)",
-                        (idempotency_key, origin_message_id, target, now, idempotency_key),
-                    )
-                    if not cur.rowcount:
+                    if not await _claim_resend_key(
+                        cur, idempotency_key, origin_message_id, target, "", now
+                    ):
                         await cur.execute(
                             "SELECT message_id, to_destination, outbox_id FROM resend_log WHERE resend_key=?",
                             (idempotency_key,),

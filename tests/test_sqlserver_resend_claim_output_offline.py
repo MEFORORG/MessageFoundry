@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""SQL Server resend_to and reingress read their idempotency claim from OUTPUT (BACKLOG #5676,
+#5691), with no live server.
+
+Both took the key's ``resend_log`` row with ``INSERT ... WHERE NOT EXISTS`` and gated on
+``if not cur.rowcount``. Under a session-wide ``SET NOCOUNT ON`` the driver reports ``-1`` for the
+zero-row insert, which is truthy, so a repeated key went on to mint a second resend, or a child for
+another message, instead of answering ``duplicate`` or raising :class:`ResendKeyConflict`. The
+cursor below always reports ``-1``, the NOCOUNT reading; each test was red before the fix."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from messagefoundry.store import sqlserver as sqlserver_module
+from messagefoundry.store.base import ResendKeyConflict
+from tests.test_sqlserver_store_batch609_unit import _NocountCursor, _store
+
+
+def _no_audit(_outcome: Any) -> None:
+    return None
+
+
+async def _nothing(*_a: Any, **_kw: Any) -> None:
+    return None
+
+
+def _resend_store(cur: _NocountCursor) -> Any:
+    store, _commits = _store(cur)
+    store._append_operator_audit = _nothing  # the audit row is not what these tests read
+    store._rollback_or_discard = _nothing
+    return store
+
+
+def _claims(cur: _NocountCursor) -> list[str]:
+    return [s for s in cur.executed if s == sqlserver_module._SQL_CLAIM_RESEND_KEY]
+
+
+async def test_a_repeated_resend_key_answers_duplicate_under_nocount() -> None:
+    # Rowsets: the applock's return code, the claim's empty OUTPUT, the key's existing row.
+    cur = _NocountCursor([[(0,)], [], [("m-1", "OB_B", "OB_A", "ob-1")]])
+    outcome = await _resend_store(cur).resend_to(
+        message_id="m-1", to="OB_B", idempotency_key="k-1", from_="OB_A", audit=_no_audit
+    )
+    assert outcome.status == "duplicate" and outcome.outbox_id == "ob-1", outcome
+    assert len(_claims(cur)) == 1, cur.executed
+    assert "OUTPUT inserted.resend_key" in sqlserver_module._SQL_CLAIM_RESEND_KEY
+    assert not any("INSERT INTO queue" in s for s in cur.executed), "nothing was resent"
+
+
+async def test_a_resend_key_reused_for_another_message_conflicts_under_nocount() -> None:
+    cur = _NocountCursor([[(0,)], [], [("m-other", "OB_B", "", "ob-1")]])
+    with pytest.raises(ResendKeyConflict):
+        await _resend_store(cur).resend_to(
+            message_id="m-1", to="OB_B", idempotency_key="k-1", audit=_no_audit
+        )
+    assert not any("INSERT INTO queue" in s for s in cur.executed), "nothing was resent"
+
+
+async def test_a_repeated_reingress_key_answers_duplicate_under_nocount() -> None:
+    # Rowsets: the origin read, the applock, the claim's empty OUTPUT, the key's existing row.
+    target = f"{sqlserver_module.REINGRESS_TARGET_PREFIX}IB_A"
+    cur = _NocountCursor(
+        [[("IB_A", "mllp", "ADT^A01", None)], [(0,)], [], [("m-1", target, "child-1")]]
+    )
+    outcome = await _resend_store(cur).reingress(
+        origin_message_id="m-1", raw="MSH|^~\\&|", idempotency_key="k-2", audit=_no_audit
+    )
+    assert outcome.status == "duplicate" and outcome.new_message_id == "child-1", outcome
+    assert len(_claims(cur)) == 1, cur.executed
+    assert not any("INSERT INTO messages" in s for s in cur.executed), "no child was minted"
+
+
+async def test_a_reingress_key_reused_for_another_origin_conflicts_under_nocount() -> None:
+    cur = _NocountCursor(
+        [[("IB_A", "mllp", "ADT^A01", None)], [(0,)], [], [("m-other", "@reingress:IB_A", "")]]
+    )
+    with pytest.raises(ResendKeyConflict):
+        await _resend_store(cur).reingress(
+            origin_message_id="m-1", raw="MSH|^~\\&|", idempotency_key="k-2", audit=_no_audit
+        )
+    assert not any("INSERT INTO messages" in s for s in cur.executed), "no child was minted"
+
+
+async def test_the_claim_reads_its_output_row() -> None:
+    """The control: the claim's one OUTPUT row is a claim, and an empty rowset is none, whatever
+    ``rowcount`` says."""
+    made = _NocountCursor([[("k",)]])
+    assert await sqlserver_module._claim_resend_key(made, "k", "m", "OB", "", 1.0) is True
+    taken = _NocountCursor([[]])
+    assert await sqlserver_module._claim_resend_key(taken, "k", "m", "OB", "", 1.0) is False
