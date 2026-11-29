@@ -16607,7 +16607,12 @@ class MessageStore:
         every lane with >=1 PENDING row at ``stage``, paired with its HEAD row's (rowid-min pending
         row's) ``next_attempt_at`` — head-of-line-aware by construction. ``DISTINCT`` + per-lane head
         sub-select under the write lock (the universe is registry-bounded); no writes, no commit
-        needed (mirrors the single claim's read-only early return)."""
+        needed (mirrors the single claim's read-only early return).
+
+        ONE statement, the head read correlated per lane (BACKLOG #5673 item 1): it was a lane
+        SELECT plus one head SELECT per lane, up to 4,097 round trips holding the writer lock.
+        It stays on the writer connection: a pooled reader's borrow has no timeout, and the
+        dispatcher's liveness backstop must not wait on one."""
         lane_col = (
             "channel_id"
             if stage in (Stage.INGRESS.value, Stage.ROUTED.value, Stage.RESPONSE.value)
@@ -16618,24 +16623,18 @@ class MessageStore:
         if after is not None:
             where += f" AND {lane_col} > ?"  # resume-after-lane cursor (ascending lane order)
             params.append(after)
-        out: list[tuple[str, float]] = []
         async with self._lock:
+            # The head sub-select's binds come first: SQLite numbers `?` in text order.
             cur = await self._db.execute(
-                f"SELECT DISTINCT {lane_col} AS lane FROM queue WHERE {where}"
-                " ORDER BY lane LIMIT ?",
-                (*params, limit),
+                "SELECT d.lane, (SELECT h.next_attempt_at FROM queue h"
+                f" WHERE h.stage=? AND h.{lane_col}=d.lane AND h.status=?"
+                " ORDER BY h.rowid LIMIT 1) AS head"
+                f" FROM (SELECT DISTINCT {lane_col} AS lane FROM queue WHERE {where}"
+                " ORDER BY lane LIMIT ?) d ORDER BY d.lane",
+                (stage, OutboxStatus.PENDING.value, *params, limit),
             )
-            lane_rows = await cur.fetchall()
-            for lr in lane_rows:
-                cur = await self._db.execute(
-                    f"SELECT next_attempt_at FROM queue WHERE stage=? AND {lane_col}=? AND status=?"
-                    " ORDER BY rowid LIMIT 1",
-                    (stage, lr["lane"], OutboxStatus.PENDING.value),
-                )
-                head = await cur.fetchone()
-                if head is not None:
-                    out.append((lr["lane"], head["next_attempt_at"]))
-        return out
+            rows = await cur.fetchall()
+        return [(r["lane"], r["head"]) for r in rows if r["head"] is not None]
 
     async def release_claimed(self, ids: Sequence[str], now: float | None = None) -> None:
         """Return never-dispatched INFLIGHT rows to ``pending``, undoing exactly the claim's

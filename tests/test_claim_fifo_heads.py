@@ -508,6 +508,31 @@ async def test_list_fifo_lanes_pagination_and_stage_scoping(store: Any) -> None:
     assert [lane for lane, _ in out_lanes] == ["OB_L1"]
 
 
+async def test_sqlite_lane_discovery_is_one_statement(tmp_path: Path) -> None:
+    """BACKLOG #5673 item 1: SQLite lane discovery is one statement under the writer lock, not a
+    lane SELECT plus one head SELECT per lane. The heads are still each lane's oldest pending row,
+    and the stage, the cursor and the limit still bind where they did. Red before the fix: three
+    listed lanes took four statements."""
+    store = await _open_sqlite(tmp_path)
+    try:
+        for i, lane in enumerate(("IB_A", "IB_B", "IB_C", "IB_D")):
+            await _seed_ingress(
+                store, lane, [200.0 + i, 100.0]
+            )  # the head is the first in, not the soonest due
+        await store.enqueue_message(channel_id="IB", raw=RAW, deliveries=[("OB_A", "p")], now=1.0)
+        seen: list[str] = []
+        await store._db.set_trace_callback(seen.append)
+        try:
+            listed = await store.list_fifo_lanes(Stage.INGRESS.value, limit=3, after="IB_A")
+        finally:
+            await store._db.set_trace_callback(None)
+        assert [s for s in seen if s.lstrip().upper().startswith("SELECT")] == seen, seen
+        assert len(seen) == 1, seen
+        assert listed == [("IB_B", 201.0), ("IB_C", 202.0), ("IB_D", 203.0)], listed
+    finally:
+        await store.close()
+
+
 async def test_case_variant_lanes_are_listed_and_claimed_apart(store: Any) -> None:
     """BACKLOG #5721: two lanes whose names differ only in case are two lanes to discovery and to
     the claim, on every backend. SQLite and Postgres compare exactly; the SQL Server case is what
