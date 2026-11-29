@@ -5678,8 +5678,9 @@ def rotation_reseal(
 ) -> UserChange:
     """``rotate-key``'s change to one user record (BACKLOG #2592): the TOTP secret re-encrypted under
     the active key when it is not already, and the record re-sealed under the active key. The seal
-    covers the secret's bytes, so the generic re-encrypt loops leave ``users.totp_secret`` to this
-    pass, which re-encrypts it and re-seals in one write after the old seal has been checked.
+    covers the secret's bytes, so the generic re-encrypt loops leave a sealed account's
+    ``users.totp_secret`` to this pass, which re-encrypts it and re-seals in one write after the old
+    seal has been checked; they rotate only an unsealed account's secret (BACKLOG #5611).
     ``None`` (nothing written) for a record already sealed under the active key over an active-key
     secret."""
 
@@ -5737,8 +5738,8 @@ RESEALED_SEAL_COLUMNS: Final = (
 
 def unheld_seal_refusal(outcome: ResealOutcome, *, before_writes: bool) -> CipherError:
     """The refusal ``reencrypt_to_active`` raises when a user, role, open approval or directory-map
-    seal names a key this run does not hold (vault BACKLOG #5635). Going on would re-encrypt such a
-    user's TOTP secret, which the user's seal covers, and leave the record verifying under no key.
+    seal names a key this run does not hold (vault BACKLOG #5635). Going on would report a finished
+    rotation while such a record stays sealed under that key, which dropping would strand.
     A ``CipherError``, as a cell no supplied key opens is, so ``rotate-key`` aborts with exit 1,
     rolls no audit range, writes no stamp and leaves its rotation record open.
 
@@ -5787,8 +5788,9 @@ def report_user_reseal(resealed: int, refused: int) -> None:
         log.info("re-sealed %d user record(s) under the active key (rotation)", resealed)
     if refused:
         log.warning(
-            "%d user record(s) failed their integrity seal and were left as they are; each is"
-            " refused on every read (BACKLOG #2592)",
+            "%d user record(s) failed their integrity seal and were left as they are, any TOTP"
+            " secret included, under whatever key or none it was stored with; each is refused on"
+            " every read (BACKLOG #2592, #5611)",
             refused,
         )
 
@@ -13754,13 +13756,18 @@ class MessageStore:
     async def reencrypt_to_active(self, *, batch: int = 500) -> int:
         """Re-encrypt every cipher-covered value under the **active** key — the key-rotation re-encrypt
         path (ASVS 11.2.2), run offline via ``messagefoundry rotate-key``. Since BACKLOG #1169 an unmarked
-        value on a sealed surface is REFUSED here, so a planted row aborts the rotation naming its cell
-        instead of being laundered into ciphertext; the open that precedes it has already sealed every
-        unsealed surface. Rewrites values that are
+        value on a sealed surface is REFUSED here, so a planted row the passes read aborts the rotation
+        naming its cell instead of being laundered into ciphertext; the open that precedes it has
+        already sealed every unsealed surface. A refused account's TOTP secret is not read, so a
+        planted value there, or one under a key nobody supplied, is skipped rather than aborting the
+        run (BACKLOG #5611). Rewrites values that are
         plaintext or under a *retired* key; skips values already under the active key (idempotent) and
         NULL/blank ones. A value no configured key can decrypt raises (rotation needs the prior key
-        supplied via ``MEFOR_STORE_ENCRYPTION_KEYS_RETIRED``) — it never silently drops PHI. Returns the
-        number of values rewritten."""
+        supplied via ``MEFOR_STORE_ENCRYPTION_KEYS_RETIRED``) — it never silently drops PHI. At least
+        one kind of value is left as it is stored, never read, so it raises nothing even under a key
+        nobody supplied: the TOTP secret of an account whose seal the user re-seal pass refused,
+        which ``report_user_reseal`` logs (BACKLOG #5611). Returns the number of
+        values rewritten."""
         cipher = self._cipher
         self._reseal_outcome = ResealOutcome()  # this run's alone (vault BACKLOG #5635)
         self._refused_by_pass = None
@@ -13793,8 +13800,9 @@ class MessageStore:
         active_like = f"{cipher.active_marker_prefix}%"
         # BACKLOG #2592: first, each sealed account's TOTP secret re-encrypted and the account
         # re-sealed under the active key in one write (rotation_reseal), so the loop below finds those
-        # secrets already under the active key. The loop then rotates the rest, which are accounts
-        # whose record has no seal or fails it and is refused anyway.
+        # secrets already under the active key. The loop then rotates only the secrets of accounts
+        # with no seal (BACKLOG #5611): an account whose seal the pass refused is left as it is, its
+        # secret included, and report_user_reseal logs it.
         # Vault BACKLOG #5635: a pre-flight read before any pass writes, so a refusal for a seal
         # under a key this run does not hold leaves the store as this method found it.
         preflight = classify_unrotated(self._row_sealer, await self._unrotated_seals())
@@ -13829,12 +13837,16 @@ class MessageStore:
                         aad_of=functools.partial(row_tag_aad, table, column),
                     )
                     continue
+                # A sealed account's secret is the user pass's alone, above (BACKLOG #5611).
+                unsealed = (
+                    " AND (authz_seal IS NULL OR authz_seal = '')" if table == "users" else ""
+                )
                 while True:
                     # Anything not already under the active key (plaintext or a retired-key blob),
                     # excluding NULL/blank. Rewritten rows match active_like next round, so this ends.
                     cur = await self._db.execute(
                         f"SELECT id, {column} FROM {table}"
-                        f" WHERE {self._rotation_scan(column)} LIMIT ?",
+                        f" WHERE {self._rotation_scan(column)}{unsealed} LIMIT ?",
                         (active_like, batch),
                     )
                     rows = list(await cur.fetchall())
@@ -13997,20 +14009,30 @@ class MessageStore:
         self, cipher: AesGcmCipher, active_like: str, batch: int
     ) -> int:
         """Re-seal the ``attachment_chunk`` table's ``ciphertext`` under the active key (#149, ADR 0105;
-        caller holds ``self._lock``). Mirrors :meth:`_reencrypt_shared_body_to_active` but keys on the
-        composite PK ``(attachment_id, seq)``. Decrypt (via the keyring) → encrypt (active), one chunk at
+        caller holds ``self._lock``). Like :meth:`_reencrypt_shared_body_to_active`, but keyed on the
+        composite PK ``(attachment_id, seq)``, paged by that key and capped at 16 rows a batch, where
+        that pass rescans from the start at the full batch. Decrypt (via the keyring) → encrypt (active), one chunk at
         a time so the whole document is never materialized to re-seal it; the content-address ``id`` is
-        over the PLAINTEXT, so a re-seal never changes it (rotation-stable)."""
+        over the PLAINTEXT, so a re-seal never changes it (rotation-stable). At most 16 rows a
+        batch, as on postgres.py and sqlserver.py: a chunk is about 1.33 MiB sealed, so the 500-row
+        batch of the other passes would hold about 650 MiB of ciphertext at once (BACKLOG #5611).
+        Pages by the primary key, so a small batch does not rescan the chunks already rotated; every
+        selected row is rewritten or the pass raises, so no page skips a row it left behind."""
+        batch = min(batch, 16)
         rotated = 0
+        after: tuple[Any, Any] | None = None
         while True:
+            page = "" if after is None else " AND (attachment_id, seq) > (?3, ?4)"
             cur = await self._db.execute(
                 "SELECT attachment_id, seq, ciphertext FROM attachment_chunk"
-                f" WHERE {self._rotation_scan('ciphertext')} LIMIT ?",
-                (active_like, batch),
+                f" WHERE {self._rotation_scan('ciphertext')}{page}"
+                " ORDER BY attachment_id, seq LIMIT ?2",
+                (active_like, batch, *(after or ())),
             )
             rows = list(await cur.fetchall())
             if not rows:
                 break
+            after = (rows[-1]["attachment_id"], rows[-1]["seq"])
             updates = [
                 (
                     self._reencrypt_value(
@@ -21407,12 +21429,13 @@ class MessageStore:
                 continue
             if written is not None:
                 resealed += 1
-                # Each re-encrypted TOTP secret is an AES-GCM invocation under the active key (ASVS
-                # 11.3.4), charged after each committed record, so an interrupted pass leaves at
-                # most the one record in flight to the reserve-ahead (BACKLOG #5738). Through the
-                # public checkpoint, which takes the writer lock its commit needs and unwinds a
-                # failed add.
-                await self.checkpoint_cipher_invocations()
+            # Each re-encrypted TOTP secret is an AES-GCM invocation under the active key (ASVS
+            # 11.3.4), charged after each record, so an interrupted pass leaves at most the one
+            # record in flight to the reserve-ahead (BACKLOG #5738). Charged when the write was not
+            # made too: a compare-and-set that lost had already spent the re-encrypt. Through the
+            # public checkpoint, which takes the writer lock its commit needs and unwinds a failed
+            # add.
+            await self.checkpoint_cipher_invocations()
         return resealed, refused
 
     async def count_unsealed_users(self) -> int:

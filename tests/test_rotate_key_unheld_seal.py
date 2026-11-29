@@ -7,8 +7,8 @@ check as it is, and only logged a count. So a run that left a role sealed under 
 nobody supplied printed OK and exited 0, and an operator who then dropped that key stranded the
 role. Such a run now stops short: the store pass refuses before it re-encrypts any cell, so the
 command exits 1, rolls nothing, writes no stamp and leaves the rotation record open. It refuses
-rather than going on, because the cell pass would re-encrypt such a user's TOTP secret, which the
-user's seal covers, and leave the record verifying under no key.
+rather than going on, because going on would report a finished rotation while such a record stays
+sealed under that key, which dropping would strand.
 
 A record whose seal fails under a key the run holds, or is malformed, is the control. No key
 re-seals it, so failing on it would fail every later run too (the BACKLOG #3181 precedent); the
