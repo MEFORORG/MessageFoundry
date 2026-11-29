@@ -1075,9 +1075,8 @@ def _forwarded_kinds(tree: ast.Module) -> tuple[set[str], list[int], set[str]]:
     kind that is not a string literal, a call through a receiver other than ``self`` or ``cls``, a
     def under another decorator, a reference that is not a direct call (an alias, a
     ``functools.partial``) and a string spelling the forwarder's name (``getattr``). A forwarder
-    that rebinds the parameter by assignment or a nested parameter, or also passes ``_emit_event``
-    a kind that is neither that parameter nor a literal, fails here rather than being read. Other
-    rebindings (``except ... as``, a ``match`` capture, an import) are not seen.
+    that rebinds the parameter (:func:`_rebinds` says how), or also passes ``_emit_event`` a kind
+    that is neither that parameter nor a literal, fails here rather than being read.
     """
     methods = {
         id(node)
@@ -1106,10 +1105,7 @@ def _forwarded_kinds(tree: ast.Module) -> tuple[set[str], list[int], set[str]]:
         ]
         assert not derived, f"{func.name} also emits a kind the walk cannot read: {derived}"
         rebound = [
-            node.lineno
-            for node in ast.walk(func)
-            if (isinstance(node, ast.Name) and node.id == param and isinstance(node.ctx, ast.Store))
-            or (isinstance(node, ast.arg) and node.arg == param and node not in _own_args(func))
+            getattr(node, "lineno", 0) for node in ast.walk(func) if _rebinds(node, param, func)
         ]
         assert not rebound, f"{func.name} rebinds its kind `{param}` at lines {rebound}"
         assert func.name not in forwarders, f"two forwarders named {func.name}; name the one meant"
@@ -1156,6 +1152,30 @@ def _forwarded_kinds(tree: ast.Module) -> tuple[set[str], list[int], set[str]]:
         ):
             unread.append(node.lineno)
     return kinds, sorted(unread), set(forwarders)
+
+
+def _rebinds(node: ast.AST, param: str, func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """Whether ``node``, inside ``func``, binds or unbinds the name ``param`` (BACKLOG #5717 step
+    15), so a later ``_emit_event(param)`` may not pass what the caller did: at least an assignment
+    target of any form, a ``del``, a nested parameter, ``except ... as``, a ``match`` capture, an
+    import, a nested ``def`` or ``class`` of that name, and a ``global`` or ``nonlocal``
+    declaration. A rebinding reached only by ``exec``, ``locals()`` or a frame is not seen."""
+    match node:
+        case ast.Name(id=name, ctx=ast.Store() | ast.Del()):
+            return name == param
+        case ast.arg(arg=name):
+            return name == param and node not in _own_args(func)
+        case ast.ExceptHandler(name=name) | ast.MatchAs(name=name) | ast.MatchStar(name=name):
+            return name == param
+        case ast.MatchMapping(rest=name):
+            return name == param
+        case ast.alias(name=name, asname=asname):
+            return (asname or name.partition(".")[0]) == param
+        case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
+            return name == param and node is not func
+        case ast.Global(names=names) | ast.Nonlocal(names=names):
+            return param in names
+    return False
 
 
 def _own_args(func: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.arg]:
@@ -1261,6 +1281,46 @@ def test_forwarder_walk_reads_literals_and_refuses_anything_else() -> None:
         [],
         set(),
     )
+    rebindings = (
+        "        kind = 'x'\n",
+        "        kind += 'x'\n",
+        "        for kind in ('x',):\n            pass\n",
+        "        with open(p) as kind:\n            pass\n",
+        "        (kind := 'x')\n",
+        "        del kind\n",
+        "        try:\n            pass\n        except OSError as kind:\n            pass\n",
+        "        match p:\n            case str(kind):\n                pass\n",
+        "        match p:\n            case [*kind]:\n                pass\n",
+        "        match p:\n            case {**kind}:\n                pass\n",
+        "        import kind\n",
+        "        from m import x as kind\n",
+        "        import kind.sub\n",
+        "        def kind():\n            pass\n",
+        "        class kind:\n            pass\n",
+        "        nonlocal kind\n",
+        "        lambda kind: kind\n",
+    )
+    for rebinding in rebindings:
+        with pytest.raises(AssertionError, match="rebinds"):
+            _forwarded_kinds(
+                ast.parse(
+                    "class S:\n    async def _q(self, kind):\n"
+                    + rebinding
+                    + "        await self._emit_event(kind)\n"
+                )
+            )
+    # Control: a read of the parameter, or a binding of another name, is not a rebinding.
+    for body in (
+        "        x = kind\n",
+        "        import other\n",
+        "        def f(k):\n            pass\n",
+    ):
+        source = (
+            "class S:\n    async def _q(self, kind):\n"
+            + body
+            + "        await self._emit_event(kind)\n"
+        )
+        assert _forwarded_kinds(ast.parse(source)) == (set(), [], {"_q"})
     for body, match in (
         ("        kind = 'x'\n        await self._emit_event(kind)\n", "rebinds"),
         (
