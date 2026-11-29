@@ -25,7 +25,7 @@ import os
 import sqlite3
 import sys
 import threading
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from typing import Any
 
 import pytest
@@ -619,6 +619,7 @@ async def test_the_scan_reads_candidates_in_bounded_keyset_batches(
 
     assert (result.messages_stripped, result.documents_stripped) == (5, 5)
     # Five eligible rows and the keep-forever row pass the loose scan bound; the in-flight row never.
+    # PostgreSQL returns the keep-forever row with no body (BACKLOG #5651 step 11), still a row.
     assert batches and max(batches) <= 2 and sum(batches) == 6
     for mid in eligible:
         assert binary.is_document_tombstone((await _get(store, mid))["raw"])
@@ -1180,54 +1181,447 @@ async def test_a_failed_batch_read_logs_its_traceback_at_debug(
 _LOCK_ROW = {"id": "M-LOCK", "channel_id": "IB", "raw": MFB64_BODY, "received_at": 0.0}
 
 
-async def test_the_postgres_write_is_only_guarded_updates_inside_one_transaction() -> None:
-    """BACKLOG #5651: the Postgres write takes no row locks; it is the guarded UPDATEs alone, all in
-    one transaction with no savepoint, so a failure rolls back the whole batch. Each UPDATE carries
-    the compare-and-swap guard. No server runs here, so a recording connection stands in for one."""
+class _RecordingPgConn:
+    """A stand-in asyncpg connection for the Postgres strip write: it records each statement with
+    how deep in a transaction it ran and the timeout it was given. It answers each lock statement
+    with the ids ``locked`` picks from that statement's id array, and each guarded UPDATE with the
+    ids ``landed`` picks from its own."""
+
+    def __init__(
+        self,
+        landed: Callable[[list[str]], list[str]] | None = None,
+        locked: Callable[[list[str]], list[str]] | None = None,
+    ) -> None:
+        self.calls: list[tuple[str, int, tuple[Any, ...], float | None]] = []
+        self.depth = 0
+        self.max_depth = 0
+        self.isolations: list[str | None] = []
+        self._landed = landed or (lambda ids: ids)
+        self._locked = locked or (lambda ids: ids)
+
+    def transaction(self, *, isolation: str | None = None) -> Any:
+        conn = self
+        self.isolations.append(isolation)
+
+        class Txn:
+            async def __aenter__(self) -> None:
+                conn.depth += 1
+                conn.max_depth = max(conn.max_depth, conn.depth)
+
+            async def __aexit__(self, *_exc: object) -> None:
+                conn.depth -= 1
+
+        return Txn()
+
+    async def execute(self, sql: str, *args: Any, timeout: float | None = None) -> str:
+        self.calls.append((sql, self.depth, args, timeout))
+        return "SELECT 1"
+
+    async def fetch(self, sql: str, *args: Any, timeout: float | None = None) -> list[Any]:
+        self.calls.append((sql, self.depth, args, timeout))
+        if "FOR NO KEY UPDATE" in sql:
+            return [{"id": i} for i in self._locked(list(args[0]))]
+        return [{"id": i} for i in self._landed(list(args[1]))]
+
+    def updates(self) -> list[list[str]]:
+        return [list(args[1]) for sql, _, args, _ in self.calls if sql.startswith("UPDATE")]
+
+
+def _recording_pg_store(conn: _RecordingPgConn, pages: list[list[Any]]) -> Any:
+    from types import SimpleNamespace
+
     from messagefoundry.store.postgres import PostgresStore
 
-    calls: list[tuple[str, int]] = []
-    depth = {"n": 0, "max": 0}
-
-    class Txn:
-        async def __aenter__(self) -> None:
-            depth["n"] += 1
-            depth["max"] = max(depth["max"], depth["n"])
-
-        async def __aexit__(self, *_exc: object) -> None:
-            depth["n"] -= 1
-
-    class Conn:
-        def transaction(self) -> Txn:
-            return Txn()
-
-        async def execute(self, sql: str, *_args: Any) -> str:
-            calls.append((sql, depth["n"]))
-            return "UPDATE 1"
-
     @contextlib.asynccontextmanager
-    async def acquire(**_kwargs: Any) -> AsyncIterator[Conn]:
-        yield Conn()
-
-    pages = [[_LOCK_ROW], []]
+    async def acquire(**_kwargs: Any) -> AsyncIterator[_RecordingPgConn]:
+        yield conn
 
     async def fetchall(_sql: str, *_args: Any) -> list[Any]:
-        return pages.pop(0)
+        return pages.pop(0) if pages else []
 
     store: Any = object.__new__(PostgresStore)
     store._cipher = IdentityCipher()
+    store._settings = SimpleNamespace(command_timeout=30.0)
     store._timed_acquire = acquire
     store._fetchall = fetchall
+    return store
+
+
+async def test_the_postgres_write_locks_in_keyset_order_then_runs_guarded_updates() -> None:
+    """BACKLOG #5651 step 12: the Postgres write locks a run of the batch's rows in keyset order,
+    then writes the run with one guarded UPDATE rather than one per row, all in one READ COMMITTED
+    transaction with no savepoint, so a failure rolls back the whole batch. Only the rows the
+    UPDATE returns are counted. The comparand is the SHA-256 of the stored cell, so the statement
+    does not also carry the stored cell. Each statement gets one command timeout per row. No server
+    runs here, so a recording connection stands in for one."""
+    import hashlib
+
+    from messagefoundry.store.postgres import _PG_STRIP_LOCK_SQL
+
+    # The guard refuses the second row, as a concurrent writer's change would make it.
+    conn = _RecordingPgConn(landed=lambda ids: ids[:1])
+    second = {**_LOCK_ROW, "id": "M-LOCK-2"}
+    store = _recording_pg_store(conn, [[_LOCK_ROW, second], []])
 
     result = await store.strip_embedded_documents(
         older_than=float("-inf"), now=PRUNED_AT, connection_cutoffs={"IB": 4 * DAY}
     )
 
     assert result.messages_stripped == 1
-    [(sql, in_txn)] = calls
-    assert sql.startswith("UPDATE messages") and in_txn == 1 and depth["max"] == 1
-    for part in ("documents_pruned IS NULL", "raw=$4", "NOT EXISTS (SELECT 1 FROM queue"):
+    assert conn.isolations == ["read_committed"] and conn.max_depth == 1
+    [(lock_sql, lock_depth, lock_args, lock_to), (sql, in_txn, args, to)] = conn.calls
+    assert lock_sql == _PG_STRIP_LOCK_SQL
+    for part in ("ORDER BY m.received_at, m.id FOR NO KEY UPDATE", "m.documents_pruned IS NULL"):
+        assert part in lock_sql
+    assert lock_depth == 1 and in_txn == 1 and (lock_to, to) == (30.0, 60.0)
+    assert lock_args == (["M-LOCK", "M-LOCK-2"], ["pending", "inflight"])
+    assert sql.startswith("UPDATE messages")
+    for part in (
+        "documents_pruned IS NULL",
+        "pg_catalog.sha256(pg_catalog.convert_to(m.raw, 'UTF8')) = u.digest",
+        "NOT EXISTS (SELECT 1 FROM queue",
+        "RETURNING m.id",
+    ):
         assert part in sql
+    digest = hashlib.sha256(MFB64_BODY.encode("utf-8")).digest()
+    assert args[1] == ["M-LOCK", "M-LOCK-2"] and args[3] == [digest, digest]
+    # Neither array carries the stored cell; the digest stands in for it.
+    assert all(MFB64_BODY not in a for a in args if isinstance(a, list))
+
+
+async def test_the_postgres_scan_applies_each_connections_own_cutoff() -> None:
+    """BACKLOG #5651 step 11: the Postgres batch read applies each row's own connection cutoff in
+    SQL, as the body purge does, to decide whether it returns the body, so a keep-forever
+    connection's rows, and a tighter connection's rows not yet due, come back without one. It is a
+    column rather than a filter, so a statement still returns at most a batch of rows."""
+    reads: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetchall(sql: str, *args: Any) -> list[Any]:
+        reads.append((sql, args))
+        return []
+
+    store = _recording_pg_store(_RecordingPgConn(), [])
+    store._fetchall = fetchall
+
+    await store.strip_embedded_documents(
+        older_than=4 * DAY,
+        now=PRUNED_AT,
+        connection_cutoffs={"IB_KEEP": float("-inf"), "IB_SHORT": DAY},
+    )
+    [(sql, args)] = reads
+    assert (
+        "CASE WHEN m.received_at < (CASE m.channel_id WHEN $6 THEN $7::double precision"
+        " WHEN $8 THEN $9::double precision ELSE $10::double precision END) THEN m.raw END AS raw"
+    ) in sql
+    assert sql.index("AS raw") < sql.index(" FROM messages m")
+    keep_floor = args[6]
+    assert args[5:] == ("IB_KEEP", keep_floor, "IB_SHORT", DAY, 4 * DAY)
+    assert keep_floor != float("-inf") and keep_floor < 0
+
+    # No override: the one global cutoff, with no CASE.
+    reads.clear()
+    await store.strip_embedded_documents(older_than=4 * DAY, now=PRUNED_AT)
+    [(sql, args)] = reads
+    assert "CASE WHEN m.received_at < $6 THEN m.raw END AS raw" in sql and args[5:] == (4 * DAY,)
+
+
+async def test_the_postgres_write_splits_a_batch_by_size_in_one_transaction() -> None:
+    """BACKLOG #5651: a batch of large bodies is written in several runs, each a lock and a guarded
+    UPDATE under the size cap on stored and new cells, all in the batch's one transaction, so no
+    statement nears PostgreSQL's 1 GiB limit on an array or a message, or hashes an unbounded
+    amount within one timeout. A row over the cap still goes alone."""
+    rows = [{**_LOCK_ROW, "id": f"M-{i}"} for i in range(5)]
+
+    # Measure one row's stored and new cells, then cap a run at room for two rows, not three.
+    probe = _RecordingPgConn()
+    await _recording_pg_store(probe, [[rows[0]]]).strip_embedded_documents(
+        older_than=float("-inf"), now=PRUNED_AT, connection_cutoffs={"IB": 4 * DAY}
+    )
+    one = len(MFB64_BODY) + len(probe.calls[1][2][2][0])
+
+    conn = _RecordingPgConn()
+    store = _recording_pg_store(conn, [list(rows)])
+    store._STRIP_WRITE_CHARS = int(2.5 * one)
+    result = await store.strip_embedded_documents(
+        older_than=float("-inf"), now=PRUNED_AT, connection_cutoffs={"IB": 4 * DAY}
+    )
+
+    assert result.messages_stripped == 5
+    assert conn.updates() == [["M-0", "M-1"], ["M-2", "M-3"], ["M-4"]]
+    assert all(depth == 1 for _, depth, _, _ in conn.calls) and conn.isolations == [
+        "read_committed"
+    ]
+    # Each run is locked right before its UPDATE, with the same ids, in the batch's order.
+    kinds = ["lock" if "FOR NO KEY UPDATE" in sql else "update" for sql, *_ in conn.calls]
+    assert kinds == ["lock", "update"] * 3
+    assert [list(c[2][0]) for c in conn.calls[::2]] == conn.updates()
+    # The lock waits within one command timeout; the UPDATE gets one per row it writes.
+    assert [c[3] for c in conn.calls] == [30.0, 60.0, 30.0, 60.0, 30.0, 30.0]
+
+    # A cap smaller than one row: each row is still written, alone, and none is dropped.
+    conn = _RecordingPgConn()
+    store = _recording_pg_store(conn, [list(rows)])
+    store._STRIP_WRITE_CHARS = 1
+    result = await store.strip_embedded_documents(
+        older_than=float("-inf"), now=PRUNED_AT, connection_cutoffs={"IB": 4 * DAY}
+    )
+    assert result.messages_stripped == 5
+    assert conn.updates() == [[f"M-{i}"] for i in range(5)]
+
+
+async def test_the_postgres_write_updates_only_the_rows_its_lock_returned() -> None:
+    """BACKLOG #5651: the guarded UPDATE takes only the ids the run's lock statement returned, so a
+    row the lock skipped is not written, and no row outside the locked set can make the UPDATE
+    wait. A run whose rows the lock all skipped issues no UPDATE."""
+    rows = [{**_LOCK_ROW, "id": f"M-{i}"} for i in range(3)]
+
+    conn = _RecordingPgConn(locked=lambda ids: [i for i in ids if i != "M-1"])
+    store = _recording_pg_store(conn, [list(rows)])
+    result = await store.strip_embedded_documents(
+        older_than=float("-inf"), now=PRUNED_AT, connection_cutoffs={"IB": 4 * DAY}
+    )
+    assert result.messages_stripped == 2
+    assert conn.updates() == [["M-0", "M-2"]]
+    [(_, _, args, to)] = [c for c in conn.calls if c[0].startswith("UPDATE")]
+    assert len(args[2]) == len(args[3]) == 2 and to == 60.0
+
+    conn = _RecordingPgConn(locked=lambda _ids: [])
+    store = _recording_pg_store(conn, [list(rows)])
+    result = await store.strip_embedded_documents(
+        older_than=float("-inf"), now=PRUNED_AT, connection_cutoffs={"IB": 4 * DAY}
+    )
+    assert result.messages_stripped == 0
+    assert conn.updates() == [] and len(conn.calls) == 1
+
+
+# --- live PostgreSQL only: the plan, the lock order and the replay window (BACKLOG #5651) --------
+
+
+@pytest.fixture
+async def pg_store(tmp_path: Any) -> AsyncIterator[Any]:
+    if not os.getenv("MEFOR_TEST_POSTGRES"):
+        pytest.skip("set MEFOR_TEST_POSTGRES=1 (+ MEFOR_STORE_* env) to run the live Postgres case")
+    s = await _open_postgres(tmp_path)
+    yield s
+    await s.close()
+
+
+def _plan_nodes(plan: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    yield plan
+    for child in plan.get("Plans", []):
+        yield from _plan_nodes(child)
+
+
+def _ordered_by_keyset(node: dict[str, Any]) -> bool:
+    """Whether a plan node hands its rows on in ``(received_at, id)`` order: a Sort on those keys,
+    or a forward scan of ``ix_messages_received``."""
+    if node["Node Type"] == "Sort":
+        return [k.split(".")[-1] for k in node["Sort Key"]] == ["received_at", "id"]
+    return (
+        node["Node Type"] in ("Index Scan", "Index Only Scan")
+        and node.get("Index Name") == "ix_messages_received"
+        and node.get("Scan Direction") == "Forward"
+    )
+
+
+async def test_the_postgres_scan_and_lock_stay_in_keyset_order(
+    pg_store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5651: the read must come off ``ix_messages_received`` in key order with no Sort,
+    whatever the connection cutoffs: a plan on a ``channel_id`` index sorts each batch, and then
+    every batch re-reads all the remaining rows of those connections. The write's lock statement
+    must feed its rows to the lock in ``(received_at, id)`` order. Read with EXPLAIN on a live
+    server, over sparse rows on a connection given a finite cutoff among keep-forever rows, as a
+    custom plan and as the generic plan a cached prepared statement may switch to. The rows and
+    their statistics are removed after, so later cases on the shared database do not plan on them."""
+    from messagefoundry.store.postgres import _PG_STRIP_LOCK_SQL
+
+    reads: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def no_rows(sql: str, *args: Any) -> list[Any]:
+        reads.append((sql, args))
+        return []
+
+    monkeypatch.setattr(pg_store, "_fetchall", no_rows)
+    for older_than, cutoffs in (
+        (float("-inf"), {"IB_DOCS": 1e12}),
+        (float("-inf"), {"IB_DOCS": 1e12, "IB_KEEP": float("-inf")}),
+        (1e12, {"IB_KEEP": float("-inf")}),
+    ):
+        await pg_store.strip_embedded_documents(
+            older_than=older_than, now=PRUNED_AT, connection_cutoffs=cutoffs
+        )
+    assert len(reads) == 3
+
+    plans: list[dict[str, Any]] = []
+    locks: list[dict[str, Any]] = []
+    async with pg_store._pool.acquire() as conn:
+        try:
+            await conn.execute(
+                "INSERT INTO messages(id, channel_id, received_at, raw, status)"
+                " SELECT 'P' || lpad(g::text, 7, '0'),"
+                " CASE WHEN g % 200 = 0 THEN 'IB_DOCS' ELSE 'IB_KEEP' END, g::float8,"
+                " repeat('x', 200), 'processed' FROM generate_series(1, 100000) g"
+            )
+            await conn.execute("ANALYZE messages")
+            await conn.execute("ANALYZE queue")
+            ids = [r["id"] for r in await conn.fetch("SELECT id FROM messages LIMIT 200")]
+            # A cached prepared statement may switch to a generic plan, made with its parameters
+            # unknown; force_generic_plan makes EXECUTE use that plan whatever values it is given.
+            for sql, args in [*reads, (_PG_STRIP_LOCK_SQL, (ids, [_PENDING]))]:
+                into = locks if sql == _PG_STRIP_LOCK_SQL else plans
+                async with conn.transaction():
+                    explained = await conn.fetchval(f"EXPLAIN (FORMAT JSON) {sql}", *args)
+                    into.append(json.loads(explained)[0]["Plan"])
+                    await conn.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+                    await conn.execute(f"PREPARE strip_plan_5651 AS {sql}")
+                    try:
+                        nulls = ", ".join(["NULL"] * len(args))
+                        explained = await conn.fetchval(
+                            f"EXPLAIN (FORMAT JSON) EXECUTE strip_plan_5651({nulls})"
+                        )
+                    finally:
+                        await conn.execute("DEALLOCATE strip_plan_5651")
+                    into.append(json.loads(explained)[0]["Plan"])
+        finally:
+            await conn.execute("DELETE FROM messages WHERE id LIKE 'P%'")
+            await conn.execute("ANALYZE messages")
+
+    assert len(plans) == 6 and len(locks) == 2
+    for plan in plans:
+        nodes = list(_plan_nodes(plan))
+        assert not [n for n in nodes if n["Node Type"] == "Sort"], plan
+        assert any(_ordered_by_keyset(n) for n in nodes), plan
+    for top in locks:
+        assert top["Node Type"] == "LockRows"
+        [feed] = top["Plans"]
+        assert _ordered_by_keyset(feed), top
+
+
+async def test_a_replay_holding_the_row_when_the_postgres_write_starts_wins(
+    pg_store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5651: a replay that has re-pended a message's queue row, and holds the message row,
+    when the strip comes to write that row back must win once it commits. A guarded UPDATE that
+    began before the replay committed re-checks only the row it waited for, not the queue, so it
+    would strip the body the replay is about to re-process. The write locks first, so its UPDATE
+    starts after the replay commits and its in-flight check sees the pending row. The strip's
+    transform waits for the replay to hold the row, so the interleaving is forced."""
+    store = pg_store
+    mid = await _delivered(store, channel_id="IB", raw=MFB64_BODY, now=0.0, control="C-REPLAY")
+    loop = asyncio.get_running_loop()
+    read_done = asyncio.Event()
+    replay_holds = threading.Event()
+    real = document_strip.transform_strip_batch
+
+    def after_read(cipher: Any, rows: Any, **kwargs: Any) -> Any:
+        loop.call_soon_threadsafe(read_done.set)
+        if not replay_holds.wait(30):
+            pytest.fail("the replay never took the message row")
+        return real(cipher, rows, **kwargs)
+
+    monkeypatch.setattr(document_strip, "transform_strip_batch", after_read)
+    strip = asyncio.create_task(
+        store.strip_embedded_documents(
+            older_than=float("-inf"), now=PRUNED_AT, connection_cutoffs={"IB": 4 * DAY}
+        )
+    )
+    try:
+        await asyncio.wait_for(read_done.wait(), 30)
+        async with store._pool.acquire() as replay, store._pool.acquire() as probe:
+            tx = replay.transaction()
+            await tx.start()
+            try:
+                # The replay's own order: the queue row first, then the message row.
+                await replay.execute(
+                    "UPDATE queue SET status=$1 WHERE message_id=$2", _PENDING, mid
+                )
+                await replay.execute("UPDATE messages SET status='routed' WHERE id=$1", mid)
+                holder = await replay.fetchval("SELECT pg_backend_pid()")
+                replay_holds.set()
+                # Only the strip's own write waiting on the replay's session counts.
+                waiting = 0
+                for _ in range(600):
+                    waiting = await probe.fetchval(
+                        "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'"
+                        " AND $1 = ANY(pg_blocking_pids(pid)) AND query LIKE '%messages%'",
+                        holder,
+                    )
+                    if waiting or strip.done():
+                        break
+                    await asyncio.sleep(0.05)
+                assert waiting, "the strip's write never waited on the row the replay holds"
+            except BaseException:
+                await tx.rollback()
+                raise
+            await tx.commit()
+        result = await asyncio.wait_for(strip, 30)
+    finally:
+        replay_holds.set()
+        if not strip.done():
+            strip.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await strip
+
+    assert result.messages_stripped == 0
+    rec = await _get(store, mid)
+    assert rec["raw"] == MFB64_BODY and rec["documents_pruned"] is None
+    [row] = await store.outbox_for(mid)
+    assert row["status"] == _PENDING
+
+
+async def test_a_row_the_postgres_lock_skipped_is_not_written(
+    pg_store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5651: a row the write's lock statement skips is not written by the run's UPDATE,
+    even when it could be by the time the UPDATE runs. One row's queue row is in flight, committed,
+    when the lock runs, so the lock skips it; it is settled again, committed, before the UPDATE.
+    An UPDATE that took every id in the run would strip it unlocked; this one leaves it."""
+    from messagefoundry.store.postgres import _PG_STRIP_LOCK_SQL
+
+    store = pg_store
+    skipped = await _delivered(store, channel_id="IB", raw=MFB64_BODY, now=0.0, control="C-SKIP")
+    kept = await _delivered(store, channel_id="IB", raw=MFB64_BODY, now=1.0, control="C-LOCKED")
+    [before] = await store.outbox_for(skipped)
+    settled = before["status"]
+    real_acquire = store._timed_acquire
+
+    async def set_status(status: str) -> None:
+        async with store._pool.acquire() as other:
+            await other.execute("UPDATE queue SET status=$1 WHERE message_id=$2", status, skipped)
+
+    class Conn:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        async def fetch(self, sql: str, *args: Any, **kwargs: Any) -> list[Any]:
+            if sql != _PG_STRIP_LOCK_SQL:
+                return list(await self._inner.fetch(sql, *args, **kwargs))
+            await set_status(OutboxStatus.INFLIGHT.value)
+            try:
+                return list(await self._inner.fetch(sql, *args, **kwargs))
+            finally:
+                await set_status(settled)
+
+    @contextlib.asynccontextmanager
+    async def acquire(**kwargs: Any) -> AsyncIterator[Any]:
+        async with real_acquire(**kwargs) as conn:
+            yield Conn(conn)
+
+    monkeypatch.setattr(store, "_timed_acquire", acquire)
+    result = await store.strip_embedded_documents(
+        older_than=float("-inf"), now=PRUNED_AT, connection_cutoffs={"IB": 4 * DAY}
+    )
+
+    assert result.messages_stripped == 1
+    rec = await _get(store, skipped)
+    assert rec["raw"] == MFB64_BODY and rec["documents_pruned"] is None
+    [row] = await store.outbox_for(skipped)
+    assert row["status"] == settled
+    assert (await _get(store, kept))["documents_pruned"] == PRUNED_AT
 
 
 async def test_the_sqlserver_write_rolls_back_the_whole_batch_on_a_failure() -> None:
