@@ -9,11 +9,12 @@ queue and task; a full one refuses the alert for that transport only, counted an
 from __future__ import annotations
 
 import asyncio
+import gc
 from typing import Any
 
 import pytest
 
-from messagefoundry.pipeline.alert_sinks import NotifierAlertSink
+from messagefoundry.pipeline.alert_sinks import NotifierAlertSink, _textless
 
 
 class _Recording:
@@ -349,8 +350,8 @@ async def test_a_start_during_a_close_fails_loudly() -> None:
             sink.start()
         assert sink._task is None
     finally:
-        release.set()
-    await asyncio.wait_for(close, 5.0)
+        release.set()  # whatever failed, so the close ends and is awaited here
+        await asyncio.wait_for(close, 5.0)
     assert [e["connection"] for e in slow.events] == ["OB_S0"]
     sink.start()  # once the close has ended, a start works again
     sink.connection_stopped("OB_S1", detail="probe")
@@ -378,6 +379,78 @@ async def test_a_close_raises_a_transport_task_exception_without_its_text(
     exc = raised.value
     assert "SECRET-PATIENT-TEXT" not in str(exc)
     assert "ValueError" in str(exc)
-    assert exc.__cause__ is None and exc.__suppress_context__
+    assert exc.__cause__ is None and exc.__context__ is None
     assert "alert transport email's queue task ended with ValueError" in caplog.text
     assert "SECRET-PATIENT-TEXT" not in caplog.text
+
+
+async def test_a_start_over_a_task_that_ended_with_an_exception_logs_its_type_only(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """start() reads the ended task's exception before replacing it, so asyncio never logs it as
+    unretrieved with its text and traceback; the sink logs its type only."""
+    good = _Recording("email")
+    sink = NotifierAlertSink([good])
+    real_send = sink._send
+
+    async def _boom(transport: Any, item: Any) -> None:
+        raise ValueError("SECRET-PATIENT-TEXT")
+
+    sink._send = _boom  # type: ignore[method-assign]
+    sink.start()
+    sink.connection_stopped("OB_X0", detail="probe")
+    old = sink._lanes[0].task
+    assert old is not None
+    await asyncio.wait([old])
+    sink._send = real_send  # type: ignore[method-assign]
+    sink.start()
+    del old
+    gc.collect()
+    sink.connection_stopped("OB_X1", detail="probe")
+    await asyncio.wait_for(sink.aclose(), 5.0)
+    assert [e["connection"] for e in good.events] == ["OB_X1"]
+    assert "alert transport email's queue task had ended with ValueError" in caplog.text
+    assert "never retrieved" not in caplog.text
+    assert "SECRET-PATIENT-TEXT" not in caplog.text
+
+
+async def test_a_start_while_a_cancelled_drain_cuts_its_transports_fails_loudly() -> None:
+    """A start() in the cancelled drain's cut window would make transport tasks the dying drain
+    never cuts; it raises instead, and a start once the drain has ended works."""
+    release = asyncio.Event()
+
+    class _Stubborn(_Hung):
+        async def send(self, event: dict[str, Any], **_kw: Any) -> None:
+            self.entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await release.wait()  # holds the drain's cut open until released
+
+    stubborn = _Stubborn("webhook")
+    sink = NotifierAlertSink([stubborn])
+    sink.start()
+    drain = sink._task
+    assert drain is not None
+    sink.connection_stopped("OB_C0", detail="probe")
+    await asyncio.wait_for(stubborn.entered.wait(), 5.0)
+    drain.cancel()
+    try:
+        await _wait_for(lambda: sink._drain_cutting)
+        with pytest.raises(RuntimeError, match="cancelled drain"):
+            sink.start()
+    finally:
+        release.set()
+    await asyncio.wait_for(asyncio.gather(drain, return_exceptions=True), 5.0)
+    sink.start()
+    assert sink._task is not None and sink._task is not drain
+    await asyncio.wait_for(sink.aclose(), 5.0)
+
+
+def test_textless_keeps_a_clean_system_exit_clean() -> None:
+    """sys.exit() means status 0; the textless copy must not turn it into a failure."""
+    assert _textless(SystemExit()).code is None  # type: ignore[attr-defined]
+    assert _textless(SystemExit(3)).code == 3  # type: ignore[attr-defined]
+    assert _textless(SystemExit("SECRET-TEXT")).code == 1  # type: ignore[attr-defined]
+    assert isinstance(_textless(KeyboardInterrupt("x")), KeyboardInterrupt)
+    assert "SECRET" not in str(_textless(ValueError("SECRET")))

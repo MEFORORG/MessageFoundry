@@ -1396,10 +1396,11 @@ def _take_queued(queue: asyncio.Queue[Any]) -> int:
 def _textless(exc: BaseException) -> BaseException:
     """A fresh exception standing for ``exc`` with none of its text, for a close to raise where
     ``exc``'s message or chain can carry alert content (CLAUDE.md section 9). A ``SystemExit``
-    keeps an int code, a ``KeyboardInterrupt`` stays one, and anything else becomes a
+    keeps an int or ``None`` code, a ``KeyboardInterrupt`` stays one, and anything else becomes a
     ``RuntimeError`` naming only the type."""
     if isinstance(exc, SystemExit):
-        return SystemExit(exc.code if isinstance(exc.code, int) else 1)
+        code = exc.code
+        return SystemExit(code if code is None or isinstance(code, int) else 1)
     if isinstance(exc, KeyboardInterrupt):
         return KeyboardInterrupt()
     return RuntimeError(f"an alert transport's queue task ended with {type(exc).__name__}")
@@ -1505,6 +1506,8 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         # inside one (a start there left the alerts emitted during the close where nothing sent
         # them).
         self._closes_running = 0
+        # Set while a cancelled shared drain cuts the transports' tasks (_run), for start().
+        self._drain_cutting = False
         # BACKLOG #5909: set by stop_control, so a rule firing after the shutdown clear logs why.
         self._control_stopped = False
         # Vault BACKLOG #3849: told (transport name, event) after each send that returned without
@@ -2912,20 +2915,41 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
     def start(self) -> None:
         """Start the shared drain and each transport's own task (BACKLOG #5907 step 1).
 
-        A task that has ended, cancelled from elsewhere, is started again, the shared drain
-        included, so nothing emitted after this start sits on a queue no task drains. Raises
-        ``RuntimeError`` while :meth:`aclose` runs: the close would take the alerts a start
-        there routed, or leave them on a transport queue with no task."""
+        A task that has ended, at least one cancelled from elsewhere, is started again, the
+        shared drain included, so nothing emitted after this start sits on a queue no task
+        drains; an exception the ended task held is logged by type only and not raised. Raises
+        ``RuntimeError`` while :meth:`aclose` runs, or while a cancelled shared drain still cuts
+        the transports' tasks: the close or the cut would take the alerts a start there routed,
+        or leave them on a transport queue with no task."""
         if self._closes_running:
             raise RuntimeError("NotifierAlertSink.start() called while its aclose() is running")
+        if self._drain_cutting:
+            raise RuntimeError(
+                "NotifierAlertSink.start() called while its cancelled drain still cuts its "
+                "transports' tasks"
+            )
         if self._task is not None and self._task.done():
+            self._retire(self._task, "the alert notifier's drain")
             self._task = None
         super().start()
         for lane in self._lanes:
-            if lane.task is None or lane.task.done():
+            if lane.task is not None and lane.task.done():
+                self._retire(lane.task, f"alert transport {lane.transport.name}'s queue task")
+                lane.task = None
+            if lane.task is None:
                 lane.task = asyncio.create_task(
                     self._run_lane(lane), name=f"alert transport lane {lane.transport.name}"
                 )
+
+    @staticmethod
+    def _retire(task: asyncio.Task[None], what: str) -> None:
+        """Read an ended task's outcome before :meth:`start` replaces it, so asyncio never logs
+        its exception as unretrieved, text and traceback included; logged here by type only,
+        since its text or chain can carry alert content (CLAUDE.md section 9)."""
+        if task.cancelled():
+            return
+        if (exc := task.exception()) is not None:
+            log.warning("%s had ended with %s; started again", what, type(exc).__name__)
 
     async def _run(self) -> None:
         """The shared drain. A cancel of it reaches every transport's task too (BACKLOG #5907 step
@@ -2936,10 +2960,16 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         try:
             await super()._run()
         except asyncio.CancelledError:
+            # start() refuses while this is set: _cut_lanes clears each lane's task before it
+            # waits, and a lane started in that wait would outlive this drain.
+            self._drain_cutting = True
             try:
                 await self._cut_lanes()
             finally:
-                self._log_left()
+                try:
+                    self._log_left()
+                finally:
+                    self._drain_cutting = False
             raise
 
     async def _close_lanes(self) -> None:
@@ -2975,7 +3005,8 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
                 if escaped is None:
                     escaped = _textless(exc)
         if escaped is not None:
-            raise escaped from None
+            # Raised outside any handler, so it carries no context; a fresh one has no cause.
+            raise escaped
 
     @staticmethod
     async def _close_lane(lane: _Lane, task: asyncio.Task[None]) -> None:

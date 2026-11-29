@@ -5116,7 +5116,8 @@ queue is at-least-once, so an in-flight row left by a crash is recovered on star
 (`reset_stale_inflight`), never leaked. The alert notifier bounds its own memory with
 **1000-item** queues that **drop with a warning** rather than growing: its shared queue, and one
 queue per alert transport, webhook and SMTP (BACKLOG #5907 step 1), so it can hold up to **3000**
-queued alerts, plus one send in flight per transport (and the per-user security-event notifier
+queued alerts, plus the sends in flight: one per transport, and any send a cut left running to
+its own timeout (and the per-user security-event notifier
 has a second, 1000-item queue of its own).
 
 **Thread inventory — the resource class the requirement names by example.** The engine runs off-loop
