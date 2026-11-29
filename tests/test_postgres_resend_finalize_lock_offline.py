@@ -133,3 +133,20 @@ async def test_a_setmeta_handoff_writes_the_metadata_after_the_finalizer() -> No
     assert done is True
     meta = next(i for i, s in enumerate(log) if s.startswith("UPDATE messages SET metadata"))
     assert log.index("finalize m-1") < meta, log
+
+
+async def test_a_preset_upsert_holds_the_owner_account_row_first() -> None:
+    """BACKLOG #5671: the preset upsert takes its owner's account row FOR SHARE before it reads or
+    writes the preset, so a delete_user holding that row waits for it and then deletes the preset.
+    Red before: the first statement read search_presets."""
+    log: list[str] = []
+    store = _store(log)
+
+    async def seal(value: str, **_kw: Any) -> str:
+        return value
+
+    store._aenc = seal
+    await store.upsert_search_preset(
+        preset_id="p-1", owner_user_id="u-1", name="n", criteria='{"q": 1}'
+    )
+    assert log[0] == "SELECT 1 FROM users WHERE id=$1 FOR SHARE", log

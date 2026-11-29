@@ -2130,6 +2130,19 @@ def row_security_hides_rows(
     return not (owned is True and forced is False)
 
 
+async def _share_account_row_pg(conn: Any, user_id: str) -> None:
+    """Hold the account's ``users`` row ``FOR SHARE`` to the commit, before a write of a row keyed
+    to it (BACKLOG #5671). ``_delete_user_rows`` holds the row ``FOR NO KEY UPDATE`` before it
+    deletes those rows, and that conflicts with ``FOR SHARE``, so such a write waits for a delete in
+    progress, or the delete waits for it. Without it a sign-in address insert took only the
+    foreign key's ``FOR KEY SHARE``, which the delete's lock admits, so one committed between the
+    delete's address DELETE and its users DELETE failed the delete on the key; a preset, which has
+    no key, was left with no owner. Shared, as ``create_session``'s unguarded read is, so parallel
+    sign-ins of one account do not wait on each other; nothing that takes it writes the account
+    row, so no two holders can each wait to convert it."""
+    await conn.execute("SELECT 1 FROM users WHERE id=$1 FOR SHARE", user_id)
+
+
 class PostgresStore(ServerCipherWalk):
     """PostgreSQL-backed durable queue (the :class:`Store` protocol). Open with :meth:`open`."""
 
@@ -7386,6 +7399,10 @@ class PostgresStore(ServerCipherWalk):
         require_preset_criteria(criteria)  # BACKLOG #5523: a read refuses a blank cell
         now = time.time() if now is None else now
         async with self._timed_acquire() as conn, conn.transaction():
+            # BACKLOG #5671: the owner's account row first, so a delete_user that holds it waits
+            # for this write and then deletes the preset, rather than missing one committed after
+            # its preset DELETE. An owner with no row is not refused here.
+            await _share_account_row_pg(conn, owner_user_id)
             existing = await conn.fetchval(
                 "SELECT id FROM search_presets WHERE owner_user_id=$1 AND name=$2",
                 owner_user_id,
@@ -11663,8 +11680,10 @@ class PostgresStore(ServerCipherWalk):
         return [str(r["address"]) for r in rows]
 
     async def remember_login_address(self, user_id: str, address: str, *, now: float) -> None:
-        """See :meth:`messagefoundry.store.base.AuthStore.remember_login_address`."""
-        async with self._timed_acquire() as conn:
+        """See :meth:`messagefoundry.store.base.AuthStore.remember_login_address`. The account row
+        is held first, as :func:`_share_account_row_pg` says."""
+        async with self._timed_acquire() as conn, conn.transaction():
+            await _share_account_row_pg(conn, user_id)
             await conn.execute(
                 "INSERT INTO known_login_addresses (user_id, address, first_seen, last_seen)"
                 " VALUES ($1, $2, $3, $3)"
@@ -11685,8 +11704,10 @@ class PostgresStore(ServerCipherWalk):
         )
 
     async def reset_login_addresses(self, user_id: str) -> None:
-        """See :meth:`messagefoundry.store.base.AuthStore.reset_login_addresses`."""
+        """See :meth:`messagefoundry.store.base.AuthStore.reset_login_addresses`. The account row
+        is held first, as :func:`_share_account_row_pg` says."""
         async with self._timed_acquire() as conn, conn.transaction():
+            await _share_account_row_pg(conn, user_id)
             await conn.execute("DELETE FROM known_login_addresses WHERE user_id=$1", user_id)
             # DO NOTHING: a concurrent reset of the account may have committed its marker after
             # this DELETE's snapshot, and the record is then already what this one writes.
@@ -11805,15 +11826,16 @@ class PostgresStore(ServerCipherWalk):
             return AdminGrant.ACCOUNT_CHANGED
         return AdminGrant.GRANTED
 
-    @staticmethod
-    async def _delete_user_rows(conn: Any, user_id: str) -> None:
+    async def _delete_user_rows(self, conn: Any, user_id: str) -> None:
         """Delete the account and every row keyed to it, inside the caller's transaction."""
         # BACKLOG #2738: hold the account row first, as SQL Server's twin does (#2733). A bind, an
         # unbind and revoke_user_sessions lock this row FOR UPDATE and then the account's sessions,
         # so a delete that took the sessions first could deadlock against any of them. NO KEY
         # UPDATE still waits on their FOR UPDATE, but not on the FOR KEY SHARE a child row's
         # foreign-key insert takes. FOR UPDATE would deadlock with reset_login_addresses, which
-        # deletes child rows and then inserts one.
+        # deletes child rows and then inserts one. NO KEY UPDATE does block FOR SHARE, which at least
+        # the sign-in address writes and the preset upsert take first (_share_account_row_pg,
+        # BACKLOG #5671).
         await conn.execute("SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE", user_id)
         await conn.execute("DELETE FROM user_roles WHERE user_id=$1", user_id)
         await conn.execute("DELETE FROM sessions WHERE user_id=$1", user_id)
@@ -11825,6 +11847,14 @@ class PostgresStore(ServerCipherWalk):
         # account carrying PHI-shaped `criteria` (ADR 0136) that no owner can reach or purge.
         # This leg is CI-only, so a divergence between the three backends surfaces first in CI.
         await conn.execute("DELETE FROM search_presets WHERE owner_user_id=$1", user_id)
+        # BACKLOG #5671 (S05-93): only this uploader's next reserve sweeps its stale rows, so a
+        # removed account's rows would otherwise stay. A reserve checks no account, so an upload
+        # already past authentication can still add one. The reserve's sweep also deletes several
+        # of these rows, so take its per-uploader lock: two multi-row deletes must not cross. This
+        # waits for that lock holding the account row, so no holder of the lock may wait on the
+        # account row; the reserve and release take no account row.
+        await self._advisory_lock(conn, _LOCK_CLASS_UPLOAD_QUOTA, f"upload_quota:{user_id}")
+        await conn.execute("DELETE FROM upload_reservation WHERE uploader_id=$1", user_id)
         await conn.execute("DELETE FROM users WHERE id=$1", user_id)
 
     async def record_login_success(

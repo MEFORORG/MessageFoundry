@@ -9315,6 +9315,11 @@ class SqlServerStore(ServerCipherWalk):
         now = time.time() if now is None else now
         async with self._acquire() as conn, self._cursor(conn) as cur:
             try:
+                # BACKLOG #5671: the owner's account row first, shared, as the sign-in address
+                # writes take it (_share_account_row), so a delete_user that holds it under XLOCK
+                # waits for this write and then deletes the preset, rather than missing one
+                # committed after its preset DELETE. An owner with no row is not refused here.
+                await self._share_account_row(cur, owner_user_id)
                 await cur.execute(
                     "SELECT id FROM search_presets WHERE owner_user_id=? AND name=?",
                     (owner_user_id, name),
@@ -17223,8 +17228,7 @@ class SqlServerStore(ServerCipherWalk):
                 raise
         return AdminGrant.GRANTED
 
-    @staticmethod
-    async def _delete_user_rows(cur: Any, user_id: str) -> None:
+    async def _delete_user_rows(self, cur: Any, user_id: str) -> None:
         """Delete the account and every row keyed to it, inside the caller's transaction."""
         # BACKLOG #2733: hold the account row first, before any row keyed to it, so no write can
         # add a child row between the deletes below and the users delete, whose key checks would
@@ -17250,6 +17254,15 @@ class SqlServerStore(ServerCipherWalk):
         # reach or purge. This leg is CI-only, so an asymmetry between the three backends
         # surfaces first in CI rather than here.
         await cur.execute("DELETE FROM search_presets WHERE owner_user_id=?", (user_id,))
+        # BACKLOG #5671 (S05-93): only this uploader's next reserve sweeps its stale rows, so a
+        # removed account's rows would otherwise stay. A reserve checks no account, so an upload
+        # already past authentication can still add one. This delete reaches a row through the
+        # uploader index and a release through the clustered key, the opposite order, so it takes
+        # the applock they both take (vault BACKLOG #3180). Unlike them it asks while holding row
+        # locks, the account's among them, so no holder of this applock may wait on those rows;
+        # the reserve and release take no account row.
+        await self._applock(cur, _upload_quota_lock(user_id))
+        await cur.execute("DELETE FROM upload_reservation WHERE uploader_id=?", (user_id,))
         await cur.execute("DELETE FROM users WHERE id=?", (user_id,))
 
     async def record_login_success(

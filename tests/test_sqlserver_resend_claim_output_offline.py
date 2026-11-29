@@ -162,3 +162,22 @@ async def test_a_setmeta_handoff_writes_the_metadata_after_the_finalizer() -> No
     assert done is True
     meta = cur.executed.index(sqlserver_module._SQL_UPDATE_METADATA)
     assert cur.executed.index("finalize m-1") < meta, cur.executed
+
+
+async def test_a_preset_upsert_holds_the_owner_account_row_first() -> None:
+    """BACKLOG #5671: the preset upsert takes its owner's account row, shared, before it reads or
+    writes the preset, as the sign-in address writes do, so a delete_user holding that row under
+    XLOCK waits for it and then deletes the preset. Red before: the first statement read
+    search_presets."""
+    cur = _NocountCursor([[], []])  # the account row read, then no existing preset
+    store = _resend_store(cur)
+
+    async def seal(value: str, **_kw: Any) -> str:
+        return value
+
+    store._aenc = seal
+    await store.upsert_search_preset(
+        preset_id="p-1", owner_user_id="u-1", name="n", criteria='{"q": 1}'
+    )
+    first = cur.executed[0]
+    assert first == "SELECT id FROM users WITH (HOLDLOCK, ROWLOCK) WHERE id=?", cur.executed
