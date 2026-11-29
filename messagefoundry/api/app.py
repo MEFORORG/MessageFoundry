@@ -43,6 +43,7 @@ import os
 import re
 import shutil
 import time
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -66,7 +67,7 @@ from fastapi import (
 )
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.telemetry import TelemetryConfig
 from pydantic import PrivateAttr, TypeAdapter, ValidationError
 from starlette.datastructures import MutableHeaders
@@ -310,8 +311,9 @@ from messagefoundry.audit_write import AUDIT_WRITE_DEFECTS, write_audit_soft
 # NOTE: the web console (messagefoundry_webconsole) is deliberately NOT imported at module scope
 # (ADR 0065 / Option B). It is a GUARDED import inside create_app's serve_ui tail (mounted via
 # mount_ui), so the engine imports + boots + serves the JSON API with the console ABSENT. serve_ui-on
-# behavior is preserved via three seams the console installs: app.state.ui_csp,
-# app.state.ui_ws_authorize, app.state.ui_connections_render (read by the always-on middleware/routes).
+# behavior is preserved via seams the console installs, at least app.state.ui_csp,
+# app.state.ui_ws_authorize, app.state.ui_connections_render and app.state.ui_interrupted_render
+# (read by the always-on middleware, routes and handlers).
 from messagefoundry.auth import Identity, Permission, Role
 from messagefoundry.auth.audit_visibility import reads_audit_copies_in_the_log
 from messagefoundry.auth.reconcile import (
@@ -549,6 +551,7 @@ from messagefoundry.store.base import (
 from messagefoundry.store.cell_tag import (
     BlankCellError,
     CellTagError,
+    KeylessSealedCellError,
     NonTextCellError,
     SealedBlankCellError,
 )
@@ -567,7 +570,11 @@ from messagefoundry.store.content_search import (
 from messagefoundry.store.crypto import CipherError, CipherUnavailableError, audit_body_digests
 from messagefoundry.store.metadata import MetadataTooDeepError, user_metadata
 from messagefoundry.store.privilege import run_store_privilege_preflight
-from messagefoundry.store.row_seal import TransitSealUnavailableError, probe_row_sealer_at_start
+from messagefoundry.store.row_seal import (
+    SealFailureThrottle,
+    TransitSealUnavailableError,
+    probe_row_sealer_at_start,
+)
 from messagefoundry.store.store import (
     VIEWED_EVENT,
     AuditAppend,
@@ -1162,6 +1169,7 @@ _ALERT_EVENT_SIDE: Final[Mapping[str, str]] = MappingProxyType(
                 "peer_refused_burst",
                 "remote_debug_refused",
                 "store_restored",
+                "cert_monitor_stalled",
             ),
             "none",
         ),
@@ -1582,6 +1590,10 @@ _UPLOAD_CREATE_OPERATION: Final = "upload.create audit"
 #: this keeps one alive until it ends.
 _left_running: set[asyncio.Future[object]] = set()
 
+#: Steps :func:`_await_step` cut at their bound, so a reader can tell that cut from a cancel of the
+#: step's task from elsewhere. Weak, so a step that ended is not kept alive by it.
+_cut_at_bound: weakref.WeakSet[asyncio.Future[object]] = weakref.WeakSet()
+
 
 @dataclass(frozen=True)
 class _TeardownStep:
@@ -1617,7 +1629,9 @@ async def _await_step(work: asyncio.Future[object], bound: float | None, label: 
     A cancel of the caller is noted once and does not reach the step: the step finishes, or is cut
     at its bound, as it would have been with no cancel. At the bound the step is cancelled and gets
     :data:`_CUT_GRACE_SECONDS` to unwind; one still running then is left to end on its own. Returns
-    whether the step ended on its own, so its outcome is the caller's to read.
+    whether the step ended on its own, so its outcome is the caller's to read. A step cut at its
+    bound is added to :data:`_cut_at_bound` before it is cancelled, so a reader can tell that cut
+    from a cancel of the step's task from elsewhere (BACKLOG #5907).
 
     The wait is asyncio.wait, never asyncio.shield: once the caller is cancelled, shield reports a
     later failure of the step to the loop's exception handler as well, so it would be logged twice
@@ -1640,6 +1654,7 @@ async def _await_step(work: asyncio.Future[object], bound: float | None, label: 
                 return False
             _log.error("shutdown: %s did not finish within %.2fs; cutting it", label, bound)
             cut = True
+            _cut_at_bound.add(work)
             work.cancel()
             give_up = loop.time() + _CUT_GRACE_SECONDS
             continue
@@ -1930,69 +1945,85 @@ def _managed_teardown_steps(
     return steps
 
 
-async def _unwind_failed_start(store: Store, notifier: NotifierAlertSink | None) -> None:
+async def _unwind_failed_start(
+    store: Store | None, notifier: NotifierAlertSink | None, engine: Engine | None = None
+) -> None:
     """Close what the managed lifespan opened before its startup failed, ahead of engine.start()
     (BACKLOG #5907). The engine never started, so it is not stopped: the store is closed directly.
+    ``store`` is None when the store's open is what failed; the notifier is then drained under the
+    same bounds, so a hung alert host cannot hold the failed start open either.
     The security signals are not removed here: their install is the guarded span's last statement,
     so no failure the guard catches comes after it. The alert control callback is not cleared
     either: it is wired only after engine.start(), so no failure this unwinds comes after it.
 
     Each part is a :func:`_run_teardown` step, so a cancel that arrives during the unwind, or one
-    re-delivered on every await as an anyio cancel scope does, reaches no step and the store still
-    closes. The notifier is started before it is drained, as the open_store failure path does, so
-    an alert raised before it would normally have started (the reason the start failed) is sent.
-    Its alert-state writes are then given a bounded drain, as engine.stop() gives them, so the
-    alert that explains the refusal is recorded before the store closes.
+    re-delivered on every await as an anyio cancel scope does, reaches no step and the store, when
+    there is one, still closes; the cancel is raised once the steps have run, so it waits for the
+    bounded drains below rather than cutting them. The notifier is started before it is drained,
+    so an alert raised before it would normally have started (the reason the start failed) is
+    sent. With a store, its alert-state writes are then given a bounded drain, as engine.stop()
+    gives them, so the alert that explains the refusal is recorded before the store closes.
 
     The delivery drain is bounded, so a blackholed webhook or SMTP host cannot hold the store open
-    past NSSM's stop window (#1257). Its bound is the unwind's budget less the alert-state drain's
-    floor, not the shutdown teardown's notifier floor. A crash loop pages on every attempt (#2597),
-    and a tight cut would drop the page that explains this refusal. The test that pins #2597,
-    test_the_alert_fires_even_when_the_start_then_fails, fails at or after engine.start(), so it
-    runs the managed teardown, not this. The drain's own wait ends at _INNER_SHARE of its bound,
-    before the teardown would cut it. It then logs one ERROR with the count not confirmed delivered
-    when that count is not zero, or when the cut reached a send still running
-    (NotifierAlertSink.sends_cut), even at a zero count, which a send cut beside a sibling that took
-    the alert leaves. A cut that reached no running send and left nothing counted logs
-    nothing, as a drain that ends in time with nothing counted does. NotifierAlertSink._handle says
-    what that count holds, the same rule on a cut as on a drain that ends in time.
-    A blackholed webhook does not hold the alert being sent from a healthy email relay, though an
-    alert queued behind it is still lost to the cut (NotifierAlertSink's docstring). A send still
-    running at the cut is named by transport in NotifierAlertSink._cut_sends's WARNING. The cut
-    does not end every send: NotifierAlertSink._cut_sends and the _BackgroundDispatcher docstring
-    say which run on."""
+    past NSSM's stop window (#1257). With a store, its bound is the unwind's budget less the
+    alert-state drain's floor; with none, the state drain is left out and its bound is the whole
+    budget. Either way it is not the shutdown teardown's notifier floor. A crash loop pages on
+    every attempt (#2597), and a tight cut would drop the page that explains this refusal. The test
+    that pins #2597, test_the_alert_fires_even_when_the_start_then_fails, fails at or after
+    engine.start(), so it runs the managed teardown, not this. The drain's own wait ends at
+    _INNER_SHARE of its bound, before the teardown would cut it. Once _run_teardown returns or
+    raises, and after the lease release below, it logs the ERROR :func:`_log_unwind_undelivered`
+    describes, for the alerts not confirmed delivered, with what it can tell of what ended the
+    close. A failure to read the counts or to log is itself logged, and never replaces an
+    exception the unwind is raising. Logged there rather than in the step, so a loop stall that
+    lets the teardown cut the step before its own wait ends cannot lose it. A step the teardown
+    left running past its cut grace may still change the count after it is read.
+    NotifierAlertSink._handle says what that count holds, the same rule on a cut as on a drain that
+    ends in time. A send slower than the drain's own wait, from a relay that is slow rather than
+    blackholed, is cut the same way, so the alert that explains the refusal can be lost to that
+    cut, under the same counting rule. A blackholed webhook does not hold the alert being sent from
+    a healthy email relay, though an alert queued behind it is still lost to the cut
+    (NotifierAlertSink's docstring). A send still running at the cut is named by transport in
+    NotifierAlertSink._cut_sends's WARNING. The cut does not end every send:
+    NotifierAlertSink._cut_sends and the _BackgroundDispatcher docstring say which run on.
+
+    On every way out, once the steps have run, an engine built before the failure releases its
+    lease on the Transit pools, with no wait for their running calls (BACKLOG #3929); only the
+    count's ERROR above comes after it."""
     budget = _SHUTDOWN_BUDGET_SECONDS - _ENGINE_STOP_RESERVE_SECONDS
     steps: list[_TeardownStep] = []
+    close = _UnwindNotifierClose()
     if notifier is not None:
 
         async def _close_notifier(bound: float) -> None:
             notifier.start()
-            sends_cut_before = notifier.sends_cut
-            wait = bound * _INNER_SHARE
-            was_cut = False
+            close.step = asyncio.current_task()
+            close.bound = bound
+            close.wait = bound * _INNER_SHARE
+            # Read in the step, before its first await, so the count below covers a send the
+            # teardown's own cut reached. Guarded, so a sink whose read raises is still drained and
+            # the steps after this one still run; the count then names the cut sends as unknown
+            # whenever the close did not finish.
             try:
-                async with asyncio.timeout(wait) as deadline:
+                close.sends_cut_before = notifier.sends_cut
+            except Exception:
+                close.read_failed = True
+                _log.exception(
+                    "startup unwind: the alert notifier's cut-send count could not be read"
+                )
+            try:
+                async with asyncio.timeout(close.wait) as deadline:
                     await notifier.aclose()
             except TimeoutError:
                 if not deadline.expired():
+                    close.failed = True
                     raise
-                was_cut = True
-            # BACKLOG #5907: a cut that reached a running send is logged at a zero count too,
-            # since a send cut beside one that took the alert leaves no count. Counts only: an
-            # alert's content can carry a partner's text (docs/PHI.md).
-            sends_cut = notifier.sends_cut - sends_cut_before if was_cut else 0
-            if sends_cut or notifier.undelivered:
-                cut = (
-                    f"the alert notifier did not drain within {wait:.2f}s, "
-                    f"cutting {sends_cut} running send(s); "
-                    if was_cut
-                    else ""
-                )
-                _log.error(
-                    "startup unwind: %s%d alert(s) not confirmed delivered",
-                    cut,
-                    notifier.undelivered,
-                )
+                close.own_cut = True
+            except Exception:
+                close.failed = True
+                raise
+            else:
+                close.finished = True
 
         steps.append(
             _TeardownStep(
@@ -2001,6 +2032,9 @@ async def _unwind_failed_start(store: Store, notifier: NotifierAlertSink | None)
                 _close_notifier,
             )
         )
+    if notifier is not None and store is not None:
+        # Left out with no store: the sink was never given one, so it has no state write to drain,
+        # and the delivery drain keeps the floor.
         steps.append(
             _TeardownStep(
                 "the alert-state drain",
@@ -2008,9 +2042,104 @@ async def _unwind_failed_start(store: Store, notifier: NotifierAlertSink | None)
                 lambda b: notifier.drain_state(b * _INNER_SHARE),
             )
         )
-    # Never cut: a store left open keeps aiosqlite's non-daemon worker alive (#1257).
-    steps.append(_TeardownStep("the store's close", 0.0, lambda _b: store.close(), bounded=False))
-    await _run_teardown(steps, budget)
+    if store is not None:
+        # Never cut: a store left open keeps aiosqlite's non-daemon worker alive (#1257).
+        steps.append(
+            _TeardownStep("the store's close", 0.0, lambda _b: store.close(), bounded=False)
+        )
+    try:
+        await _run_teardown(steps, budget)
+    finally:
+        try:
+            if engine is not None:
+                await engine.release_transit_pools(0.0)
+        finally:
+            # After the release, so a reporting failure cannot cost the lease. Guarded, so it
+            # cannot replace an exception the unwind is raising, a cancel included.
+            if notifier is not None:
+                try:
+                    _log_unwind_undelivered(notifier, close)
+                except Exception:
+                    _log.exception(
+                        "startup unwind: the undelivered alert count could not be read or logged"
+                    )
+
+
+@dataclass
+class _UnwindNotifierClose:
+    """What the startup unwind's notifier step saw, read after the teardown (BACKLOG #5907)."""
+
+    #: The step's task, once it runs, read against the steps the teardown cut at their bound.
+    step: asyncio.Task[Any] | None = None
+    bound: float = 0.0
+    wait: float = 0.0
+    #: None until the step reads it; a sink whose read raised leaves it None, and sets read_failed.
+    sends_cut_before: int | None = None
+    read_failed: bool = False
+    own_cut: bool = False
+    #: Whether the close returned before the drain's own wait ended.
+    finished: bool = False
+    #: Whether the close raised an Exception other than its own wait's timeout.
+    failed: bool = False
+
+
+def _log_unwind_undelivered(notifier: NotifierAlertSink, close: _UnwindNotifierClose) -> None:
+    """The startup unwind's one ERROR for alerts not confirmed delivered (BACKLOG #5907 item 6).
+
+    Logged at least when that count is not zero; when a drain cancel reached a running send
+    (NotifierAlertSink.sends_cut) at a zero count, since a send cut beside one that took the alert
+    leaves no count; and when the cut sends are unknown and the close did not finish. Only a drain
+    cancel adds to ``sends_cut``, so its rise is read whether or not the step saw its cut: a step
+    the teardown cut and left running past its grace has not seen it yet. The reasons it names for
+    what ended the close include at least the drain's own wait, with that wait, and the teardown's
+    cut, with the step's bound. The teardown's cut is read from where :func:`_await_step` records
+    it, so a cancel of the step's task or of the drain from elsewhere is not called a cut. When
+    ``sends_cut`` could not be read, before the close or here, the cut sends are named as an
+    unknown number, never as zero; no shipped sink's read raises. A close that raised an Exception
+    is named as failed, with its cut sends unknown, and a step that never took its count is named
+    as not started, never as having ended sends.
+    Counts only: an alert's content can carry a partner's text (docs/PHI.md)."""
+    before = close.sends_cut_before
+    read_failed = close.read_failed
+    sends_cut = 0
+    if before is not None:
+        try:
+            sends_cut = notifier.sends_cut - before
+        except Exception:
+            _log.exception("startup unwind: the alert notifier's cut-send count could not be read")
+            read_failed = True
+    teardown_cut = close.step is not None and close.step in _cut_at_bound
+    # With the cut sends unknown, a close that did not finish may have cut a running send, so it is
+    # logged even at a zero count rather than read as having cut none.
+    unknown_cut = read_failed and not close.finished
+    if not (sends_cut or notifier.undelivered or unknown_cut):
+        return
+    cut_sends = "an unknown number of" if read_failed else str(sends_cut)
+    reason = ""
+    if teardown_cut:
+        reason = (
+            f"the teardown cut the alert notifier's close at its {close.bound:.2f}s bound, "
+            f"cutting {cut_sends} running send(s); "
+        )
+    elif close.own_cut:
+        reason = (
+            f"the alert notifier did not drain within {close.wait:.2f}s, "
+            f"cutting {cut_sends} running send(s); "
+        )
+    elif sends_cut:
+        reason = f"the alert notifier's drain was cancelled, ending {sends_cut} running send(s); "
+    elif unknown_cut and close.failed:
+        reason = "the alert notifier's close failed, so the number of sends it cut is unknown; "
+    elif unknown_cut:
+        reason = (
+            "the alert notifier's close did not finish, ending an unknown number of running "
+            "send(s); "
+        )
+    elif before is None and not read_failed:
+        reason = "the alert notifier's close did not start, so no cut-send count was taken; "
+    _log.error(
+        "startup unwind: %s%d alert(s) not confirmed delivered", reason, notifier.undelivered
+    )
 
 
 @asynccontextmanager
@@ -5267,25 +5396,23 @@ def create_app(
         return JSONResponse({"detail": "internal error"}, status_code=500, headers=headers)
 
     @app.exception_handler(OperationInterrupted)
-    async def _operation_interrupted(request: Request, exc: OperationInterrupted) -> JSONResponse:
-        # BACKLOG #5903: an outliving operation cancelled while its request still waited. Not
-        # "retry": it may have landed. When it ran as an approval's release, that approval is now
-        # 'interrupted', to be resolved rather than approved again. The label only is logged and
-        # answered.
+    async def _operation_interrupted(request: Request, exc: OperationInterrupted) -> Response:
+        # BACKLOG #5903: an outliving operation cancelled while its request still waited. The
+        # label and fixed text only are logged and answered. Every label the approval gate's
+        # shielded writes use carries the approval id; only the release sentence of
+        # operator_detail is limited to a release. A /ui path gets the console's page when the
+        # console installed one, so no /ui route has to catch it to keep the browser off raw JSON.
         _log.warning(
             "%s %s: %s",
             scrub_log_argument(request.method),
             scrub_log_argument(request.url.path),
-            exc,
+            scrub_log_argument(str(exc)),
         )
-        return JSONResponse(
-            {
-                "detail": f"{exc}. Check the audit log and the state it changes before running it "
-                "again. If it ran as an approval's release, that approval is now interrupted; "
-                "resolve it rather than approving it again."
-            },
-            status_code=503,
-        )
+        path = request.url.path
+        render = getattr(request.app.state, "ui_interrupted_render", None)
+        if render is not None and (path == "/ui" or path.startswith("/ui/")):
+            return HTMLResponse(render(exc.operator_detail), status_code=503)
+        return JSONResponse({"detail": exc.operator_detail}, status_code=503)
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -10576,22 +10703,10 @@ def create_app(
         return SearchPresetDeleteResult(id=preset_id, deleted=True)
 
     # BACKLOG #5523: when the layered search last logged each (preset, cause) refusal. One record per
-    # pair per interval, as the store's tag-failure WARNING is; the route's audit row is written for
-    # each refusal, best effort. Touched on the event loop only.
-    _layered_refusals_logged: dict[tuple[str, str], float] = {}
-    _LAYERED_REFUSAL_LOG_INTERVAL_S = 3600.0
-    _LAYERED_REFUSAL_LOG_MAX = 4096
-
-    def _first_layered_refusal(preset_id: str, cause: str) -> bool:
-        key, now = (preset_id, cause), time.monotonic()
-        last = _layered_refusals_logged.pop(key, None)
-        if last is not None and now - last < _LAYERED_REFUSAL_LOG_INTERVAL_S:
-            _layered_refusals_logged[key] = last
-            return False
-        _layered_refusals_logged[key] = now
-        while len(_layered_refusals_logged) > _LAYERED_REFUSAL_LOG_MAX:
-            _layered_refusals_logged.pop(next(iter(_layered_refusals_logged)))
-        return True
+    # pair per hour, as the store's tag-failure WARNING is; the route's audit row is written for
+    # each refusal, best effort. The shared throttle, not a copy of it (item 27). Touched on the
+    # event loop only.
+    _layered_refusal_log = SealFailureThrottle(interval=3600.0, track_max=4096)
 
     @app.get("/search/layered", response_model=MessageSearchResults)
     async def layered_search(
@@ -10658,7 +10773,7 @@ def create_app(
                 failed = f"defect {type(exc).__name__}"
             else:
                 return refusal
-            if _first_layered_refusal(preset_id, f"audit:{cause}:{failed}"):
+            if _layered_refusal_log.due((preset_id, f"audit:{cause}:{failed}")):
                 _log.error(
                     "layered search could not audit its refusal of preset %s (%s %s; %s)",
                     preset_id,
@@ -10709,7 +10824,7 @@ def create_app(
                 # Once per preset and reason per interval, as the other arms log: an outage fails
                 # every recall, and a changed reason is logged again (BACKLOG #5523).
                 cause = type(exc).__name__
-                if _first_layered_refusal(preset_id, f"{cause}:{exc}"):
+                if _layered_refusal_log.due((preset_id, f"{cause}:{exc}")):
                     _log.warning(
                         "layered search answered 503 on preset %s: %s", preset_id, str(exc)
                     )
@@ -10730,13 +10845,28 @@ def create_app(
                 # a cell planted across owners is a CellTagError above (BACKLOG #5650). The outage
                 # above is a WARNING: it says nothing about the cell.
                 cause = type(exc).__name__
-                if _first_layered_refusal(preset_id, cause):
-                    _log.error("layered search refused preset %s: %s", preset_id, cause)
+                keyless = isinstance(exc, KeylessSealedCellError)
+                if _layered_refusal_log.due((preset_id, cause)):
+                    # A keyless open is most likely a store-wide setting: the log names the
+                    # store's key configuration, not one key source, since the cell may be a
+                    # Transit one or a plant (BACKLOG #5523 item 7).
+                    _log.error(
+                        "layered search refused preset %s: %s",
+                        preset_id,
+                        f"{cause}; the store opened with no encryption key, so configure the "
+                        "[store] key that sealed it, or treat the cell as written outside the store"
+                        if keyless
+                        else cause,
+                    )
                 refusal = HTTPException(
                     423,
-                    f"preset {preset_id} cannot be opened with the store's keys and cannot be used;"
-                    " a retired key that is not supplied, or a value written outside the store,"
-                    " can cause this",
+                    f"preset {preset_id} is sealed, but this engine's store opened with no"
+                    " encryption key, so it cannot be used; a store key that is not configured,"
+                    " or a value written outside the store, can cause this"
+                    if keyless
+                    else f"preset {preset_id} cannot be opened with the store's keys and cannot be"
+                    " used; a retired key that is not supplied, or a value written outside the"
+                    " store, can cause this",
                 )
             if refusal is not None:
                 # Raised after the handler, so the refusal chains nothing (BACKLOG #1796): `from
@@ -10757,7 +10887,7 @@ def create_app(
             if refused is not None or not isinstance(criteria, dict):
                 # BACKLOG #5523: the store writes criteria as a JSON object, so this was written
                 # outside it. Logged, once per preset per interval, and audited each time.
-                if _first_layered_refusal(preset_id, "malformed"):
+                if _layered_refusal_log.due((preset_id, "malformed")):
                     _log.warning(
                         "layered search refused preset %s: its criteria are malformed", preset_id
                     )
@@ -11017,7 +11147,8 @@ def create_app(
             ],
             dynamic=sorted(
                 f"{kind}:{name}"
-                for kind, name in graph.dynamic
+                # The data-flow view drops reply_from edges, so it drops what only they mark.
+                for kind, name in graph.data_flow_dynamic
                 if identity.allowed_channels is None or (kind, name) in nodes
             ),
         )
@@ -12243,7 +12374,7 @@ def create_app(
     # Registered ONLY when [api].serve_ui is on (a JSON-only deployment is byte-identical otherwise).
     # The web console — its /ui routes, rendering, the mf_session cookie auth (which the JSON API never
     # reads; the cookie is set at Path=/ so the /ws/stats browser handshake carries it), and the write-
-    # action registry — lives in the separately-versioned messagefoundry_webconsole package, mounted
+    # action registry — lives in the separately released messagefoundry_webconsole package, mounted
     # same-origin in-process via one mount_ui(app, deps) call (Option B, ADR 0065). The /ui routes are
     # CLIENTS of the JSON handlers above — mount_ui wires them to the reused handlers through the typed
     # UiDeps bundle, so the single audited PHI path + per-channel RBAC + view_summary redaction are
@@ -13682,14 +13813,18 @@ def create_managed_app(
         except BaseException:
             if notifier is not None:
                 # The open failed before the notifier would normally start. Start and drain it, or
-                # an alert raised during the open (the reason the open failed) is never sent.
-                notifier.start()
-                await notifier.aclose()
+                # an alert raised during the open (the reason the open failed) is never sent. Under
+                # the unwind's bounds (BACKLOG #5907), so a hung alert host cannot hold the failed
+                # start open past them; a cancel arriving here waits for those bounded steps, then
+                # propagates.
+                await _unwind_failed_start(None, notifier)
             raise
         # BACKLOG #5907: the startup guard. ONE guard over everything from here down to the
         # teardown's try below, so a raise or cancel anywhere in it closes the notifier and the
         # store; left open, aiosqlite's non-daemon worker holds the process at exit (#1257). The
         # engine has not started anywhere in this span, so the unwind never calls engine.stop().
+        # Bound before the span, so the unwind can release the engine's Transit pool lease.
+        unwind_engine: Engine | None = None
         try:
             # Offline uploaded-logs store (BACKLOG #125/#126, ADR 0134), on the LIVE store's cipher instance.
             # DISABLED (None) unless [store].uploads_dir is set, so no PHI-at-rest surface exists unless an
@@ -13819,7 +13954,7 @@ def create_managed_app(
             # #145: thread the alert notifier so a leadership transition (HA failover / election) pages via
             # leadership_acquired/lost. None → the coordinator's default LoggingAlertSink logs the transition.
             coordinator = build_coordinator(store, cluster_settings, alert_sink=notifier)
-            engine = Engine(
+            engine = unwind_engine = Engine(
                 store,
                 poll_interval=poll_interval,
                 max_correlation_depth=max_correlation_depth,
@@ -13909,9 +14044,19 @@ def create_managed_app(
                 # BACKLOG #5775: the ADR 0050 AC-3 value-file check, so a reload that turns on a
                 # connection whose env() a start did not count is refused as that start would have
                 # been. First, so a guard that reads env() values never judges the ones a missing
-                # value file leaves. None, no check, without an explicit root.
+                # value file leaves. None, no check, without an explicit root. The window is the
+                # retention runner's, read at each check as the runner reads it at each pass, 0
+                # with no runner (anchor._iter_settings_values says what it decides).
                 registry_guard=_chain_registry_guards(
-                    explicit_root_value_file_guard(static_credential_settings, env_values_provider),
+                    explicit_root_value_file_guard(
+                        static_credential_settings,
+                        env_values_provider,
+                        archive_window_days=lambda: (
+                            retention_settings.processed_archive_days
+                            if retention_settings is not None
+                            else 0
+                        ),
+                    ),
                     registry_guard,
                 ),
                 # BACKLOG #1188: the settings the engine is not otherwise handed, read only for the
@@ -14142,7 +14287,7 @@ def create_managed_app(
                 engine, notifier or LoggingAlertSink(), alerts_settings, cluster_settings, app.state
             )
         except BaseException:
-            await _unwind_failed_start(store, notifier)
+            await _unwind_failed_start(store, notifier, unwind_engine)
             raise
         # The teardown guards this ENTIRE span, not just the yield. Everything started below --
         # the engine, both notifiers, the retention runner, the tasks -- was otherwise
@@ -14496,9 +14641,14 @@ def create_managed_app(
             yield
         finally:
             # This lifespan's own seal page registration, and no other (ADR 0217, decision
-            # d20261109T200352805-599b24 item 5).
+            # d20261109T200352805-599b24 item 5). An Exception raised here is logged, as a step's
+            # is, so it cannot skip the steps below that stop the engine and close the store
+            # (BACKLOG #5907). A BaseException from it is not caught, so one would still skip them.
             if disarm_seal_page is not None:
-                disarm_seal_page()
+                try:
+                    disarm_seal_page()
+                except Exception:
+                    _log.exception("shutdown: the seal page disarm failed; continuing the teardown")
             # BACKLOG #2087, #3191: every step after the yield runs whatever the steps before it
             # did. A step that raises, overruns its bound or is cut by a cancel is logged and the
             # next one runs, so a cancel delivered mid-teardown still drains, stops the engine and

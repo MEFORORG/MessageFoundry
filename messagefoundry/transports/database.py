@@ -1274,8 +1274,8 @@ def driver_file_rule(keyword: str, value: object, verdicts: FileVerdicts) -> str
 #: check spends listing it. A serving engine builds a connector, and runs the lane check, in a
 #: worker thread (``pipeline.wiring_runner``; engine PR 2815, hold F2), and builds on the event loop
 #: only a connector the executor never began, where the bound also bounds the loop's stall. A
-#: CA folder holds a few hundred at most (one file and one link per CA), and each entry that is not
-#: a link costs one ``lstat`` (:func:`_capath_entry_clear`).
+#: CA folder holds a few hundred at most (one file and one link per CA), and a plain entry costs
+#: one ``lstat`` (:func:`_capath_entry_clear`).
 _MAX_CAPATH_ENTRIES = 4096
 
 
@@ -1288,14 +1288,13 @@ def _capath_entries_leave_host(value: object, verdicts: FileVerdicts) -> bool:
     did not.
 
     Each spelling :func:`driver_file_spellings` gives that is a folder is listed, and every entry
-    in it, not only the hash-named ones, is judged by :func:`_capath_entry_clear`. There one
-    ``lstat`` clears a plain file or folder whose name the walk does not end on. Any other entry
-    takes :func:`_path_verdict`. ``True`` or ``None`` for any one refuses, as for the trimmed
-    spelling of a file keyword. So does a folder that cannot be listed, whether at open or partway
-    through, or one holding more than :data:`_MAX_CAPATH_ENTRIES`. A spelling that names no folder,
-    or a file, is left to the driver, as a missing file is. Entries are not walked into: the driver
-    reads none below the folder. ``False`` where only the spelling is checked
-    (:data:`_WALKS_BEYOND_SPELLING`), with nothing listed. Like the rest of the check, it judges
+    in it, not only the hash-named ones, is judged by :func:`_capath_entry_clear`, and one it does
+    not clear refuses, as the trimmed spelling of a file keyword does. So does a folder that cannot
+    be listed, whether at open or partway through, or one holding more than
+    :data:`_MAX_CAPATH_ENTRIES`. A spelling that names no folder, or a file, is left to the driver,
+    as a missing file is. Entries are not walked into: the driver reads none below the folder.
+    ``False`` where only the spelling is checked (:data:`_WALKS_BEYOND_SPELLING`), with nothing
+    listed. Like the rest of the check, it judges
     where an entry leads, not who can write it, and an entry added after the check is not judged
     (``docs/CONNECTIONS.md``, Generic ODBC)."""
     if names_another_host(value, verdicts):
@@ -1306,8 +1305,9 @@ def _capath_entries_leave_host(value: object, verdicts: FileVerdicts) -> bool:
 
 
 def _capath_folder_clear(folder: str) -> bool:
-    """Whether no entry of ``folder`` leads off the host or is a path the walk cannot clear, for
-    :func:`_capath_entries_leave_host`. A reason it is not is logged as the walk logs one
+    """Whether ``folder`` is clear for :func:`_capath_entries_leave_host`: missing or not a folder
+    at the open, or listed within :data:`_MAX_CAPATH_ENTRIES` with each entry cleared by
+    :func:`_capath_entry_clear`. A reason it is not is logged as the walk logs one
     (:func:`_not_cleared`).
 
     A folder whose own last name is a DOS device name is refused unlisted: the folder's walk read
@@ -4182,9 +4182,11 @@ async def _close_and_release(pool: Any, conn: Any, cur: Any, *, discard: bool = 
     :func:`_return_when_settled` at once. Until the running call returns,
     the connection keeps its pool slot, and counts as held back, so a close of the pool stops
     waiting for it at a bound (:func:`_close_pool_bounded`). The connection's
-    ``statement_timeout`` bounds that time, unless it is ``0`` or the pool set none (BACKLOG
-    #5756; a ``DatabaseRef`` sync's pool sets one since BACKLOG #5891; ADR 0159, amendment of
-    2026-10-30, recorded the connector before it had one).
+    ``statement_timeout`` bounds that time, unless at least it is ``0``, the pool set none, or
+    the driver connection carries no timeout, where nothing bounds it (BACKLOG #5756; a
+    ``DatabaseRef`` sync's pool sets one since BACKLOG #5891, and that sync's wall-clock deadline
+    abandons such a call rather than bounding it; ADR 0159, amendment of 2026-10-30, recorded the
+    connector before it had one).
 
     **The cancel paths the gate itself closes (BACKLOG #2394).** A cancellation during
     ``conn.cursor()`` reaches this function with no cursor. On a gated connection the rollback
@@ -4386,7 +4388,8 @@ async def _close_pool_bounded(pool: Any, what: str, *, bound: float | None = Non
     of each tick of :data:`_POOL_CLOSE_TIMEOUT_S`: a close that starts with one held back waits one
     tick, and one held back mid-wait ends the wait at the end of its tick. Such a connection goes back only once its
     cancelled call returns, which only the connection's ``statement_timeout`` bounds, and nothing
-    when that is ``0`` or its pool set none (BACKLOG #5756; ADR 0159, amendment of 2026-10-30), so
+    at least when that is ``0``, its pool set none, or its driver connection carries no timeout
+    (BACKLOG #5756, #5891; ADR 0159, amendment of 2026-10-30), so
     a stop or a reload
     would otherwise wait as long as that call runs. With no connection held back, an
     in-flight call is an ordinary one, and the close waits for it as it did before #2394, however
@@ -4518,7 +4521,31 @@ async def _connect(get_pool: Callable[[], Any], timeout: float) -> tuple[Any, An
 _QUERY_TIMEOUT_REFUSED_STATES = frozenset({"HYC00", "HY092"})
 
 
-def _cursor_refused(exc: Exception, pool: Any) -> DeliveryError | None:
+def _carries_query_timeout(conn: Any) -> bool:
+    """Whether ``conn``'s driver handle holds a non-zero query timeout, the one pyodbc hands each
+    cursor it makes. A handle with none, or one whose read raises (logged), holds none to refuse."""
+    try:
+        return bool(getattr(getattr(conn, "_conn", None), "timeout", 0))
+    except Exception as exc:  # noqa: BLE001 - a driver's own error class too; read as "none set"
+        logger.warning("DATABASE: a driver timeout read raised %s", type(exc).__name__)
+        return False
+
+
+def _cursor_refused_the_timeout(state: str | None, pool: Any, conn: Any) -> bool:
+    """Whether a ``conn.cursor()`` that failed with ``state`` is the driver refusing the query
+    timeout (BACKLOG #5756, #5891): a refused state, on a pool that set a non-zero
+    ``statement_timeout``, on a handle that holds one. With no timeout on the handle, none reached
+    the cursor for the driver to refuse. The one reading, for the connector and the ``DatabaseRef``
+    sync alike."""
+    if state not in _QUERY_TIMEOUT_REFUSED_STATES:
+        return False
+    seconds = _tracked(_STATEMENT_TIMEOUTS, pool)
+    return bool(seconds) and _carries_query_timeout(conn)
+
+
+def _cursor_refused(
+    exc: Exception, pool: Any, conn: Any, *, refused_timeout: bool | None = None
+) -> DeliveryError | None:
     """The classified error for a ``conn.cursor()`` that raised ``exc``, or ``None`` when ``exc``
     is no driver error, which the caller re-raises unchanged (BACKLOG #5749).
 
@@ -4526,13 +4553,19 @@ def _cursor_refused(exc: Exception, pool: Any) -> DeliveryError | None:
     it is classified as a connect failure is: retried, or a stopped lane, never a dead-lettered
     message. pyodbc sets the connection's query timeout on each cursor as it makes it, so a driver
     that refuses that attribute refuses every cursor; that is a ``config_fault`` naming the
-    setting, not a retry."""
+    setting, not a retry, read by :func:`_cursor_refused_the_timeout`, or given as
+    ``refused_timeout`` by a caller that has already read it, so it is read once.
+
+    The same states on a pool that set a timeout, from a handle that holds none, are still static,
+    so they stop the lane too (BACKLOG #5891), but as a ``config_fault`` that does not blame the
+    timeout: none reached that cursor. Neither is retried or discarded."""
     state = _log_sqlstate(exc)  # never a codec name read as a SQLSTATE, as _connect reads it
     if state is None:
         return None
-    seconds = _tracked(_STATEMENT_TIMEOUTS, pool)
     shown = _shown_state(state, exc)
-    if state in _QUERY_TIMEOUT_REFUSED_STATES and seconds:
+    if refused_timeout is None:
+        refused_timeout = _cursor_refused_the_timeout(state, pool, conn)
+    if refused_timeout:
         return NegativeAckError(
             f"database driver refused a cursor [{shown or 'SQLSTATE withheld'}]; if it cannot take "
             "the ODBC query timeout, set statement_timeout = 0 on this connection",
@@ -4540,6 +4573,17 @@ def _cursor_refused(exc: Exception, pool: Any) -> DeliveryError | None:
             permanent=True,
             config_fault=True,
         )
+    if state in _QUERY_TIMEOUT_REFUSED_STATES:
+        seconds = _tracked(_STATEMENT_TIMEOUTS, pool)
+        if seconds:
+            return NegativeAckError(
+                f"database driver refused a cursor [{shown or 'SQLSTATE withheld'}] as an "
+                "unsupported feature or attribute; no query timeout reached it, so check the "
+                "ODBC driver and its version",
+                code=shown or "db",
+                permanent=True,
+                config_fault=True,
+            )
     return _classify_db_error(state, str(exc), connecting=True, shown=shown)
 
 
@@ -4571,7 +4615,7 @@ async def _probe_db(
             cur = await conn.cursor()
         except Exception as exc:
             refused = _cursor_refused(
-                exc, pool
+                exc, pool, conn
             )  # classified as send() classifies it (BACKLOG #5749)
             if refused is None:
                 raise
@@ -4782,7 +4826,7 @@ class DatabaseDestination(DestinationConnector):
             try:
                 cur = await conn.cursor()
             except Exception as exc:
-                refused = _cursor_refused(exc, pool)
+                refused = _cursor_refused(exc, pool, conn)
                 if refused is None:
                     raise  # not a DB driver error, so an internal/code error, as below
                 # BACKLOG #5749: a handle that cannot make a cursor is not lent again, whatever
@@ -5563,7 +5607,7 @@ class DatabaseSource(SourceConnector):
             try:
                 cur = await conn.cursor()
             except Exception as exc:
-                refused = _cursor_refused(exc, pool)  # BACKLOG #5749, as send() reads it
+                refused = _cursor_refused(exc, pool, conn)  # BACKLOG #5749, as send() reads it
                 if refused is None:
                     raise
                 discard = _cursor_refusal_discards(refused)
@@ -5712,7 +5756,7 @@ class DatabaseSource(SourceConnector):
             try:
                 cur = await conn.cursor()
             except Exception as exc:
-                refused = _cursor_refused(exc, pool)  # BACKLOG #5749, as send() reads it
+                refused = _cursor_refused(exc, pool, conn)  # BACKLOG #5749, as send() reads it
                 if refused is None:
                     raise
                 discard = _cursor_refusal_discards(refused)
@@ -6035,7 +6079,7 @@ async def _read_login_roles(pool: Any, acquire_timeout: float) -> LoginRoleReadi
         try:
             cur = await conn.cursor()
         except Exception as exc:
-            refused = _cursor_refused(exc, pool)
+            refused = _cursor_refused(exc, pool, conn)
             # BACKLOG #5749: a handle that cannot make a cursor is not lent to the next borrower.
             lost = refused is not None and _cursor_refusal_discards(refused)
             raise
@@ -6233,7 +6277,7 @@ class DatabaseLookupExecutor:
             try:
                 cur = await conn.cursor()
             except Exception as exc:
-                refused = _cursor_refused(exc, pool)  # BACKLOG #5749, as send() reads it
+                refused = _cursor_refused(exc, pool, conn)  # BACKLOG #5749, as send() reads it
                 if refused is None:
                     raise
                 discard = _cursor_refusal_discards(refused)

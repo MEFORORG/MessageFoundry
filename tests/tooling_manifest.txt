@@ -115,6 +115,7 @@ tests/test_gate_ci_mirror_parity.py
 tests/test_hook_payload_cwd.py
 tests/test_hook_prose_folding.py
 tests/test_hook_prose_folding_push_ledger.py
+tests/test_hook_runbook_done_prompt.py
 tests/test_claude_section_citations.py
 tests/test_claude_settings_contract.py
 tests/test_cloud_batch.py
@@ -179,6 +180,7 @@ tests/test_freethread_smoke_liveness.py
 tests/test_gate_installed_parity.py
 tests/test_gate_liveness.py
 tests/test_gate_rule_scan_agreement.py
+tests/test_generated_tls_files_stay_ignored.py
 tests/test_held_pr_turns.py
 tests/test_ide_licence_packaging.py
 tests/test_incomplete_run_banner.py
@@ -217,6 +219,7 @@ tests/test_required_workflow_state.py
 tests/test_rescue_ref_provenance.py
 tests/test_review_standards.py
 tests/test_role_cards.py
+tests/test_runbook_take_prompt_hook.py
 tests/test_scan_forbidden_loaded_set.py
 tests/test_scan_path_mode_location_5446.py
 tests/test_sbom_finalize.py

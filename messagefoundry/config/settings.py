@@ -922,6 +922,13 @@ class StoreSettings(_Section):
     # secret.
     vault_revocation_attested: bool = False
     vault_revocation_attested_reason: str | None = None
+    # Threads in the Transit BULK pool (BACKLOG #3929). Under `vault_transit`, a call that makes many
+    # round trips in one go (an audit chain walk, a reference cache decode, SQL Server's state cache
+    # load, an at-open seal batch) runs there, apart from the row seal pool the auth path's seal
+    # checks use, so a walk cannot queue them. Read each time the Transit cipher is built; ignored
+    # under `aesgcm`. The bounds are store/row_seal.py's TRANSIT_BULK_WORKERS_DEFAULT and _MAX, and
+    # the default is a judgement, not a measurement. Not a secret.
+    transit_bulk_workers: int = Field(default=2, ge=1, le=64)
 
     # --- Offline uploaded-logs (BACKLOG #125/#126, ADR 0134) ----------------
     # Directory holding operator-uploaded diagnostic message files (browsed offline, decoupled from any
@@ -6168,6 +6175,10 @@ _ALERT_EVENT_TYPES = frozenset(
         # edited on disk with no reload. Keyed by the inbound's name, once per refusal. Not in
         # _ALERT_CONTROL_EVENT_TYPES: a restart reloads nothing, so it cannot clear the cause.
         "sandbox_worker_refused",
+        # vault BACKLOG #5885: a cert-expiry scan pass ran past its stall threshold, so no expiry
+        # alert is raised until a blocked read returns. Keyed `cert_monitor:scan`, which no
+        # connection can be named. An event, with no inverse.
+        "cert_monitor_stalled",
         # BACKLOG #2614: the first start on a store `restore` placed revoked every session. Keyed
         # `store:restored`, which no connection can be named. An event, with no inverse.
         "store_restored",
@@ -11725,8 +11736,9 @@ def security_loosenings(
             )
         )
     # Vault BACKLOG #2302: the cleartext-archive escape. Named whenever it is set, with or without
-    # a store key, because it relaxes a refusal in both cases: the write-side one with no key, and
-    # the restore-verify downgrade one with a key. No instance is refused for setting it (a Manager
+    # a store key. It relaxes the write-side refusal with no key; with a key it relaxes nothing,
+    # since no verify or restore reads it (BACKLOG #5818), and it is named there too so the flag is
+    # on record before the key is ever removed. No instance is refused for setting it (a Manager
     # decision recorded on engine PR 2183), so this entry and the `dr_backup` audit row are its
     # records. The name carries its section because [security] has an `allow_unencrypted_phi`.
     if backup.allow_unencrypted:
@@ -11736,8 +11748,7 @@ def security_loosenings(
                 "with no store key the backup runner writes its archive in CLEARTEXT "
                 "(.mfbak.plain) instead of refusing -- on a SQLite store that archive holds a "
                 "full snapshot, message bodies included, so it can hold PHI. With a store key the "
-                "archive is still sealed, but the restore-verify accepts a plaintext archive it "
-                "would otherwise refuse as a possible downgrade. Nothing refuses this flag, under "
+                "archive is still sealed. Nothing refuses this flag, under "
                 "enforcement = enforce or otherwise",
             )
         )

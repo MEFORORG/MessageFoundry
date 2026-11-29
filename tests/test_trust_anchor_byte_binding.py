@@ -590,6 +590,28 @@ def _trusted(pem: bytes) -> bytes:
             _Refused(["evil-ca", "good-ca"], "trusted-certificate"),
             id="line start, TRUSTED block",
         ),
+        # vault BACKLOG #5518, lone-CR shapes. The first puts a TRUSTED BEGIN mid-line behind a lone
+        # CR, and the second ends every line of a TRUSTED block in a lone CR. Both are refused by
+        # anchor_cadata's whole-file TRUSTED check before its line scan runs, so they hold that
+        # check, not the scan. The third ends every line of a plain block in a lone CR, which
+        # cafile= hides and cadata= must not show; it does reach the scan. All three also held
+        # under the old splitlines scan, so none of them guards the LF-only splitter: the row
+        # "non-ASCII, lone CR" above is the one that does.
+        pytest.param(
+            lambda a, b: a + b"x\r" + _trusted(b),
+            _Refused(["good-ca"], "trusted-certificate"),
+            id="short, lone CR, TRUSTED block",
+        ),
+        pytest.param(
+            lambda a, b: a + _trusted(b).replace(b"\n", b"\r"),
+            _Refused(["good-ca"], "trusted-certificate"),
+            id="TRUSTED block, every line ended by a lone CR",
+        ),
+        pytest.param(
+            lambda a, b: a + b.replace(b"\n", b"\r"),
+            ["good-ca"],
+            id="block, every line ended by a lone CR",
+        ),
         pytest.param(lambda a, b: a + _LONG + b, ["evil-ca", "good-ca"], id="long, ASCII"),
         pytest.param(
             lambda a, b: a + _LONG + b + _E_ACUTE + b"\n",

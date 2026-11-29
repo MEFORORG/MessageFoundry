@@ -51,6 +51,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import logging
+import queue
 import threading
 import time
 import weakref
@@ -104,7 +105,7 @@ from messagefoundry.store.keyprovider_vault import (
     transit_key_name_setting,
     vault_failure_text,
 )
-from messagefoundry.store.row_seal import transit_mac_version
+from messagefoundry.store.row_seal import configure_transit_bulk_workers, transit_mac_version
 
 if TYPE_CHECKING:
     from messagefoundry.config.settings import StoreSettings
@@ -598,6 +599,79 @@ def _close_client(client: object, owner: int) -> None:
         _warn_quietly(lambda: ("closing a Transit client's connections raised %s", name))
 
 
+def _connection_pools(client: object) -> list[Any]:
+    """The urllib3 connection pools behind an hvac client's requests session, read without
+    closing anything: each mounted adapter's pool manager and proxy managers. Reading a pool marks
+    it recently used in its manager. A client that is not built that way, such as a test's fake or
+    a client from a requests or urllib3 release laid out otherwise, has none."""
+    session = getattr(getattr(client, "adapter", None), "session", None)
+    mounted = getattr(session, "adapters", None)
+    if not isinstance(mounted, Mapping):
+        return []
+    pools: list[Any] = []
+    for http_adapter in list(mounted.values()):
+        proxies = getattr(http_adapter, "proxy_manager", None)
+        managers = [getattr(http_adapter, "poolmanager", None)]
+        if isinstance(proxies, Mapping):
+            managers.extend(proxies.values())
+        for manager in managers:
+            container: Any = getattr(manager, "pools", None)
+            keys = getattr(container, "keys", None)
+            if not callable(keys):
+                continue
+            for key in keys():
+                pool = container.get(key)
+                # One adapter can be mounted on several prefixes; each pool is listed once.
+                if pool is not None and all(pool is not seen for seen in pools):
+                    pools.append(pool)
+    return pools
+
+
+def _close_one(conn: Any) -> None:
+    """Close one idle pooled connection, a close that raises logged by its type alone."""
+    try:
+        conn.close()
+    except OSError as exc:  # ssl.SSLError included; a close is best-effort, logged, not raised
+        name = type(exc).__name__
+        _warn_quietly(lambda: ("closing an idle Transit connection raised %s", name))
+
+
+def _close_idle_connections(client: object) -> None:
+    """Close the connections idle in an hvac client's pools, from any thread (BACKLOG #5963,
+    #8288 item 1), best effort, without closing the client, its session or its pools.
+
+    An idle connection sits in its pool's queue and no thread is using it, and urllib3 takes
+    and returns connections through that queue, which is thread-safe. Each idle connection is taken
+    out and closed, and an empty slot is put back so the pool keeps its size. A connection checked
+    out by a request in flight is not in the queue, so it is never touched: it returns to its pool
+    when its request ends, and stays open until its own thread releases the client. A request
+    that asks its pool for a connection while the queue is drained opens a new one, which urllib3
+    may then close as surplus when it is returned. A close that raises ``OSError`` is logged by its
+    type alone, and the drain goes on; any other failure ends this client's drain and is logged
+    the same way."""
+    try:
+        for pool in _connection_pools(client):
+            slots = getattr(pool, "pool", None)
+            if slots is None:  # a pool already closed
+                continue
+            # Drained whole before any slot goes back: the queue is LIFO, so a slot put back at
+            # once would be the next one taken.
+            idle: list[Any] = []
+            with contextlib.suppress(queue.Empty):
+                while True:
+                    idle.append(slots.get(block=False))
+            for conn in idle:
+                try:
+                    if conn:
+                        _close_one(conn)
+                finally:  # one slot back per item taken, whatever the close did
+                    with contextlib.suppress(queue.Full):  # a request returned its own meanwhile
+                        slots.put(None, block=False)
+    except Exception as exc:  # noqa: BLE001 -- a close is best-effort; logged, not raised
+        name = type(exc).__name__
+        _warn_quietly(lambda: ("closing a Transit client's idle connections raised %s", name))
+
+
 class _ThreadClient:
     """One thread's own hvac client (BACKLOG #5963). :attr:`release` closes it only when it runs
     on that thread. Run on any other thread, as when the cipher is collected there, it leaves the
@@ -617,7 +691,8 @@ class TransitCipher(_UnmarkedPolicy):
 
     encrypts = True
     #: Every call is a Transit HTTP round trip, so :func:`~messagefoundry.store.row_seal.cipher_call`
-    #: runs it on the row-seal Transit pool rather than inline (BACKLOG #3929).
+    #: runs it on the row-seal Transit pool rather than inline, and ``cipher_bulk_call`` on the
+    #: Transit bulk pool (BACKLOG #3929).
     blocks_on_io = True
     #: This cipher cannot name the keys it holds, and its UnauthenticatedCipherError is Vault's
     #: AEAD refusal of the value itself, never a key it lacks, so
@@ -649,6 +724,10 @@ class TransitCipher(_UnmarkedPolicy):
         self._thread_clients = threading.local()
         #: Bumped by :meth:`close_connections`; a thread holding an older one replaces its client.
         self._generation = 0
+        #: Every thread's held client, so :meth:`close_connections` can close the connections idle
+        #: in another thread's pools without touching that thread's client (BACKLOG #5963).
+        self._all_held: weakref.WeakSet[_ThreadClient] = weakref.WeakSet()
+        self._all_held_lock = threading.Lock()
         if client_factory is not None:
             self._hold(client, 0)
         self._key = key_name
@@ -691,7 +770,10 @@ class TransitCipher(_UnmarkedPolicy):
 
     def _hold(self, client: Any, generation: int) -> Any:
         """Keep ``client`` as the calling thread's own; this cipher closes it only on this thread."""
-        self._thread_clients.held = _ThreadClient(client, generation)
+        held = _ThreadClient(client, generation)
+        self._thread_clients.held = held
+        with self._all_held_lock:
+            self._all_held.add(held)
         return client
 
     def _drop_held(self, held: _ThreadClient) -> None:
@@ -699,22 +781,33 @@ class TransitCipher(_UnmarkedPolicy):
         finalizer recorded. The close is called directly rather than through the finalizer,
         which does nothing once weakref's exit hook has run."""
         del self._thread_clients.held
+        with self._all_held_lock:
+            self._all_held.discard(held)
         if (parts := held.release.detach()) is not None:
             _close_client(*parts[2])
 
     def close_connections(self) -> None:
-        """Close the calling thread's client and mark every other thread's stale (BACKLOG #5963).
+        """Close the calling thread's client, close the idle connections of every other thread's,
+        and mark those clients stale (BACKLOG #5963).
 
-        This cipher never closes a thread's client from another thread. Each other thread releases
-        its own at least on its next Transit request, which builds a fresh client, or when it ends
-        before interpreter shutdown. The cipher stays usable, since stores can share it. Without a
+        This cipher never closes a thread's client from another thread. It does close, best
+        effort, from the calling thread, the connections idle in every other thread's pools then
+        (:func:`_close_idle_connections`, #8288 item 1), which no thread is using; a connection a
+        request has checked out is left alone. Each other thread releases its own client at least
+        on its next Transit request, which builds a fresh client, or when it ends before
+        interpreter shutdown. The cipher stays usable, since stores can share it. Without a
         factory, the one shared client is left open."""
         if self._client_factory is None:
             return
-        self._generation += 1
         held: _ThreadClient | None = getattr(self._thread_clients, "held", None)
+        with self._all_held_lock:
+            self._generation += 1
+            # The clients alone, so a thread that ends meanwhile still releases its own on exit.
+            others = [entry.client for entry in self._all_held if entry is not held]
         if held is not None:
             self._drop_held(held)
+        for client in others:
+            _close_idle_connections(client)
 
     @property
     def transit_key_name(self) -> str:
@@ -1617,6 +1710,9 @@ def build_transit_cipher(
             f"[store].cipher_provider={PROVIDER_NAME!r} could not reach a Vault transit key "
             f"(data={key_name!r}, audit={audit_key!r}, extra {_EXTRA!r}): {vault_failure_text(exc)}."
         ) from exc
+    # The bulk pool is process-wide, so this sizes it for every Transit store in the process; the
+    # last build's value wins for the next pool built (BACKLOG #3929).
+    configure_transit_bulk_workers(settings.transit_bulk_workers)
     return TransitCipher(
         client,
         key_name,

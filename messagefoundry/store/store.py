@@ -224,9 +224,11 @@ from messagefoundry.store.row_seal import (
     RowSealKeyRetiredError,
     SealPager,
     TransitSealUnavailableError,
+    cipher_bulk_call,
     cipher_call,
     classify_unrotated,
     require_seal_for_write,
+    reseal_pass_refusals,
     revoke_seal_refusals,
     row_sealer_for_cipher,
     seal_bytes,
@@ -5767,10 +5769,8 @@ def unheld_seal_refusal(outcome: ResealOutcome, *, before_writes: bool) -> Ciphe
 
 def unrotated_seal_queries(placeholder: str, *, collate: str = "") -> tuple[tuple[str, str], ...]:
     """``(table, SELECT)`` for each of :data:`RESEALED_SEAL_COLUMNS`: its seals that are not blank
-    and do not name the active key, whose ``LIKE`` pattern the one ``placeholder`` takes. Each
-    backend runs these after its re-seal passes and hands the rows to ``classify_unrotated``.
-    ``collate`` is SQL Server's binary collation. The filter only saves work, and does not
-    mirror each pass's own: ``classify_unrotated`` decides what counts."""
+    and do not name the active key, whose ``LIKE`` pattern the one ``placeholder`` takes.
+    ``collate`` is SQL Server's binary collation."""
     return tuple(
         (
             table,
@@ -8890,7 +8890,7 @@ async def roll_audit_key_range(host: AuditRangeHost) -> tuple[bool, str]:
     # different chain from the one the verify passed. The no-op below verifies too: its OK is read
     # as "the rotation is done", so it must not stand over a chain audit-verify fails (#1945).
     rows = await host._audit_rows()
-    ok, msg = await cipher_call(
+    ok, msg = await cipher_bulk_call(
         host._audit_mac_fn,
         verify_audit_rows,
         rows,
@@ -9736,27 +9736,59 @@ def _entries_the_one_list_keeps(sddl: str) -> tuple[list[str], list[str]] | None
     return denies, ([] if all_full and not denies else owner_rights)
 
 
+#: How long one icacls rewrite in this module may run (vault BACKLOG #5901, step 2). A local
+#: rewrite answers in well under a second, and with no bound a stalled icacls held its caller
+#: forever. Running out is logged, as a non-zero exit is, but the ACL's state is then unknown: the
+#: killed run may already have written some or all of its change.
+#:
+#: It bounds the icacls run only, and not fully. At least these stay unbounded: the in-process
+#: I/O each caller does on the same file or directory before icacls runs, so a stalled share
+#: stalls that first; and ``subprocess.run`` killing the child on the timeout, then waiting for it
+#: to exit, and on Windows for its pipes, with no bound.
+_ICACLS_TIMEOUT_S = 30.0
+
+
+def _timed_out_output(exc: subprocess.TimeoutExpired) -> str:
+    """What a killed icacls printed before it was stopped, for the warning: the evidence of how far
+    its change got. ``run`` collects it after the kill; text mode makes it ``str``, but the type
+    allows bytes, which are decoded the way the run decodes its output."""
+    out = exc.stderr or exc.stdout or ""
+    if isinstance(out, bytes):
+        out = out.decode("oem", errors="replace")
+    return out.strip()
+
+
 def _icacls_grant_keeping_explicit_entries(path: Path, sid: str) -> None:
     """:func:`_secure_file`'s ``keep_explicit_entries`` rewrite. Windows only; logs, never raises
-    except ``OSError``, which the caller logs."""
+    except ``OSError``, which the caller logs. A run that outlasts :data:`_ICACLS_TIMEOUT_S` is
+    logged, as a non-zero exit is, with the ACL's state named unknown."""
     # icacls is pinned to its absolute System32 path and invoked without a shell; the principal is
     # a single argv token in icacls's ``*S-...`` form, never a shell word, so it can't inject a
     # flag (low-27/STORE-5). The pin is what makes "fixed system tool" true: CreateProcess resolves
-    # an unqualified name through a search path that reaches the caller's working directory, and
-    # because this call only logs on a non-zero exit, a planted icacls.exe that exits 0 would leave
-    # this PHI-adjacent file its inherited (possibly broad) ACL while reporting nothing (#1769).
-    result = subprocess.run(  # nosec B603 B607
-        [_system_exe("icacls.exe"), str(path), "/inheritance:r", "/grant:r", f"*{sid}:F"],
-        check=False,
-        env=system_tool_environment(),  # the platform's start-up names only (#2716)
-        capture_output=True,
-        text=True,
-        # icacls echoes the path in the OEM code page. Neither the cp1252 locale default nor
-        # UTF-8 decodes every OEM byte (cp437 0x81, u-umlaut, is undefined in both), and a
-        # failed decode loses the output this warning logs. Only logged, so replace.
-        encoding="oem",
-        errors="replace",
-    )
+    # an unqualified name through a search path that reaches the caller's working directory.
+    try:
+        result = subprocess.run(  # nosec B603 B607
+            [_system_exe("icacls.exe"), str(path), "/inheritance:r", "/grant:r", f"*{sid}:F"],
+            check=False,
+            env=system_tool_environment(),  # the platform's start-up names only (#2716)
+            capture_output=True,
+            text=True,
+            # icacls echoes the path in the OEM code page. Neither the cp1252 locale default nor
+            # UTF-8 decodes every OEM byte (cp437 0x81, u-umlaut, is undefined in both), and a
+            # failed decode loses the output this warning logs. Only logged, so replace.
+            encoding="oem",
+            errors="replace",
+            timeout=_ICACLS_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired as exc:
+        log.warning(
+            "icacls did not finish restricting %s within %g seconds; its access "
+            "list may be unchanged, restricted or partly rewritten, so its state is unknown: %s",
+            path,
+            _ICACLS_TIMEOUT_S,
+            _timed_out_output(exc),
+        )
+        return
     if result.returncode != 0:
         log.warning(
             "icacls could not restrict %s (exit %s): %s",
@@ -9790,7 +9822,17 @@ def _grant_read(path: Path, principal: str) -> None:
             # failed decode loses the output this warning logs. Only logged, so replace.
             encoding="oem",
             errors="replace",
+            timeout=_ICACLS_TIMEOUT_S,
         )
+    except subprocess.TimeoutExpired as exc:
+        log.warning(
+            "icacls did not finish granting read on %s within %g seconds; "
+            "whether the grant was written is unknown: %s",
+            path,
+            _ICACLS_TIMEOUT_S,
+            _timed_out_output(exc),
+        )
+        return
     except OSError as exc:
         log.warning("could not grant read on %s: %s", path, exc)
         return
@@ -12550,6 +12592,8 @@ class MessageStore:
     backend = StoreBackend.SQLITE
     # Vault BACKLOG #5635: reencrypt_to_active's side result; frozen, so the shared default is safe.
     _reseal_outcome: ResealOutcome = ResealOutcome()
+    # What each re-seal pass of the last reencrypt_to_active refused (vault BACKLOG #5635).
+    _refused_by_pass: Mapping[str, int] | None = None
 
     def __init__(
         self,
@@ -13719,6 +13763,7 @@ class MessageStore:
         number of values rewritten."""
         cipher = self._cipher
         self._reseal_outcome = ResealOutcome()  # this run's alone (vault BACKLOG #5635)
+        self._refused_by_pass = None
         if not isinstance(cipher, AesGcmCipher):
             # BACKLOG #1165 (ASVS 11.2.2). Two very different cases used to share this return,
             # and the comment named only the harmless one. IdentityCipher means NO key is
@@ -13756,10 +13801,16 @@ class MessageStore:
         if preflight.unheld:
             self._reseal_outcome = preflight
             raise unheld_seal_refusal(preflight, before_writes=True)
-        report_user_reseal(*await self.reseal_user_records())
-        report_role_reseal(*await self.reseal_role_records())
-        report_approval_reseal(*await self.reseal_approval_records())
-        # Vault BACKLOG #5635: what the passes left under another key, for the command to read.
+        users = await self.reseal_user_records()
+        report_user_reseal(*users)
+        roles = await self.reseal_role_records()
+        report_role_reseal(*roles)
+        approvals = await self.reseal_approval_records()
+        report_approval_reseal(*approvals)
+        self._refused_by_pass = reseal_pass_refusals(users=users, roles=roles, approvals=approvals)
+        # Vault BACKLOG #5635: what the passes left under another key, for the command to read,
+        # with what each pass refused, so a seal written during the run is told apart. Read again
+        # at the end, below, for a seal written during the cell passes.
         self._reseal_outcome = classify_unrotated(self._row_sealer, await self._unrotated_seals())
         if self._reseal_outcome.unheld:  # only a writer running alongside can make one now
             raise unheld_seal_refusal(self._reseal_outcome, before_writes=False)
@@ -13850,6 +13901,7 @@ class MessageStore:
             log.info("re-encrypted %d value(s) under the active key (rotation)", total)
         if ended:
             log.info("ended %d session(s): a store key rotation signs every operator out", ended)
+        await self.recheck_reseal_outcome()
         return total
 
     def _rotation_scan(self, column: str) -> str:
@@ -14855,8 +14907,10 @@ class MessageStore:
 
         Inserts the ``attachment`` header (``refcount=0``) + its chunks in one transaction; the caller
         increfs (Phase 1, in the same transaction as the referencing skeleton/delivery row). A fresh
-        attachment therefore sits at ``refcount=0`` until increffed — reclaimable by the **next** startup
-        sweep, never mid-run (the sweep is startup-only, like ``reset_stale_inflight``)."""
+        attachment therefore sits at ``refcount=0`` until increffed — reclaimable by a later startup
+        sweep, never mid-run (the sweep is startup-only, like ``reset_stale_inflight``). On a store
+        another engine process shares, that sweep takes it only once it is older than the engine's
+        grace window (BACKLOG #5615)."""
         self._require_streaming_attachments()
 
         def _hash() -> tuple[str, int, list[str]]:
@@ -15117,7 +15171,7 @@ class MessageStore:
             await self._release_message_attachments("message_id = ?", (message_id,))
             await self._commit()
 
-    async def sweep_orphan_attachments(self) -> int:
+    async def sweep_orphan_attachments(self, *, older_than: float | None = None) -> int:
         """Reclaim orphaned attachment storage at startup so **no PHI chunk accumulates at rest** (#149,
         ADR 0105). Called once at startup where :meth:`reset_stale_inflight` runs. Two disjoint classes:
 
@@ -15128,8 +15182,11 @@ class MessageStore:
           the header-less chunks are deleted.
 
         Returns the number of attachments reclaimed (refcount-0 headers + distinct header-less chunk
-        groups). Idempotent: a second run finds nothing."""
+        groups). Idempotent: a second run finds nothing. ``older_than`` limits the refcount-0 class to
+        attachments created before it (see :meth:`~messagefoundry.store.base.Store.sweep_orphan_attachments`)."""
         self._require_streaming_attachments()
+        aged = "" if older_than is None else " AND created_at<?"
+        aged_args: tuple[float, ...] = () if older_than is None else (older_than,)
         async with _writer_guard(self._db, self._lock):
             # Count header-less chunk groups BEFORE any delete (while refcount-0 headers still exist,
             # so their chunks don't miscount as orphans — those are reclaimed as the refcount-0 class).
@@ -15139,12 +15196,12 @@ class MessageStore:
             )
             row = await cur.fetchone()
             incomplete = int(row["n"]) if row is not None else 0
-            # Reclaim refcount-0 attachments: chunks (gated on the header's refcount) then the header.
-            await self._db.execute(
-                "DELETE FROM attachment_chunk WHERE attachment_id IN"
-                " (SELECT id FROM attachment WHERE refcount<=0)"
+            # Reclaim refcount-0 headers first; their chunks are then header-less and go below. One
+            # statement per class, so an incref landing between them finds no header and fails
+            # loud, rather than keeping a live header whose chunks are gone (BACKLOG #5615).
+            cur = await self._db.execute(
+                f"DELETE FROM attachment WHERE refcount<=0{aged}", aged_args
             )
-            cur = await self._db.execute("DELETE FROM attachment WHERE refcount<=0")
             headers = cur.rowcount
             # Reclaim any header-less orphan chunks (incomplete writes).
             await self._db.execute(
@@ -19209,44 +19266,49 @@ class MessageStore:
         no PHI until a message is opened + audited). ``allowed_channels`` restricts to a per-channel
         RBAC scope (None = all)."""
         where, params = self._dead_filter(channel_id, destination_name, allowed_channels)
-        async with self._read() as db:
-            cur = await db.execute(
-                "SELECT o.id AS outbox_id, o.message_id, o.channel_id, o.destination_name,"
-                " o.attempts, o.last_error, o.updated_at,"
-                " m.control_id, m.message_type, m.received_at, m.summary,"
-                " m.channel_id AS message_channel_id"
-                f" FROM queue o JOIN messages m ON m.id = o.message_id{where}"
-                " ORDER BY o.updated_at DESC, o.id DESC LIMIT ? OFFSET ?",
-                (*params, limit, offset),
-            )
-            # Mixed-table join: `last_error` is queue's (keyed by o.id, aliased outbox_id), `summary` is
-            # the joined messages row's (keyed by message_id and bound to the message's own channel,
-            # BACKLOG #2593) — each binds to its own cell (ASVS 11.3.3).
-            failures: list[CellTagError] = []
-            out: list[dict[str, Any]] = []
-            for r in await cur.fetchall():
-                d = dict(r)
-                # BACKLOG #5970: only a last_error under a key the store does not hold is withheld.
-                d["last_error"] = await cipher_call(
-                    self._cipher,
-                    open_listed_cell,
-                    self._cipher,
-                    d["last_error"],
-                    cell_aad("queue", "last_error", r["outbox_id"]),
-                    table="queue",
+        failures: list[CellTagError] = []
+        out: list[dict[str, Any]] = []
+        try:
+            async with self._read() as db:
+                cur = await db.execute(
+                    "SELECT o.id AS outbox_id, o.message_id, o.channel_id, o.destination_name,"
+                    " o.attempts, o.last_error, o.updated_at,"
+                    " m.control_id, m.message_type, m.received_at, m.summary,"
+                    " m.channel_id AS message_channel_id"
+                    f" FROM queue o JOIN messages m ON m.id = o.message_id{where}"
+                    " ORDER BY o.updated_at DESC, o.id DESC LIMIT ? OFFSET ?",
+                    (*params, limit, offset),
                 )
-                await cipher_call(
-                    self._cipher,
-                    withhold_message_cells,
-                    self._cipher,
-                    d,
-                    ("summary",),
-                    message_id=r["message_id"],
-                    channel_id=d.pop("message_channel_id"),
-                    failures=failures,
-                )
-                out.append(d)
-        await report_cell_tag_failures(self, failures)
+                # Mixed-table join: `last_error` is queue's (keyed by o.id, aliased outbox_id),
+                # `summary` is the joined messages row's (keyed by message_id and bound to the
+                # message's own channel, BACKLOG #2593) — each binds to its own cell (ASVS 11.3.3).
+                for r in await cur.fetchall():
+                    d = dict(r)
+                    # BACKLOG #5970: only a last_error under a key the store does not hold is
+                    # withheld.
+                    d["last_error"] = await cipher_call(
+                        self._cipher,
+                        open_listed_cell,
+                        self._cipher,
+                        d["last_error"],
+                        cell_aad("queue", "last_error", r["outbox_id"]),
+                        table="queue",
+                    )
+                    await cipher_call(
+                        self._cipher,
+                        withhold_message_cells,
+                        self._cipher,
+                        d,
+                        ("summary",),
+                        message_id=r["message_id"],
+                        channel_id=d.pop("message_channel_id"),
+                        failures=failures,
+                    )
+                    out.append(d)
+        finally:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5650).
+            # Outside the read block: the audit write takes the writer lock.
+            await report_cell_tag_failures(self, failures)
         return out
 
     async def count_dead(
@@ -20974,7 +21036,7 @@ class MessageStore:
         ``verify``, which Vault makes with Go's constant-time ``hmac.Equal``, BACKLOG #2720.)"""
         # The walk itself is `verify_audit_rows`, shared by all three backends (BACKLOG #1904): each
         # keyed row is checked under the key of its OWN range, so a rotation no longer reads as tampering.
-        return await cipher_call(
+        return await cipher_bulk_call(
             self._audit_mac_fn,
             verify_audit_rows,
             await self._audit_rows(),
@@ -21203,6 +21265,29 @@ class MessageStore:
         """What the last :meth:`reencrypt_to_active` left sealed under a key other than the active
         one (vault BACKLOG #5635); empty before one has run."""
         return self._reseal_outcome
+
+    async def recheck_reseal_outcome(self) -> ResealOutcome:
+        """Read the re-sealed tables again against what the last :meth:`reencrypt_to_active`'s
+        re-seal passes refused, record it as :meth:`reseal_outcome` and return it (vault BACKLOG
+        #5635). ``reencrypt_to_active`` runs it last, and ``rotate-key`` again right before its
+        audit roll."""
+        if self._refused_by_pass is not None:
+            self._reseal_outcome = classify_unrotated(
+                self._row_sealer,
+                await self._unrotated_seals(),
+                pass_refused=self._refused_by_pass,
+            )
+        return self._reseal_outcome
+
+    async def stray_directory_map_seals(self) -> list[tuple[object, str]]:
+        """``(name, seal)`` for each ``authority_set_seal`` row with a seal under a name outside
+        :data:`AD_MAPS`, which no re-seal pass reaches (vault BACKLOG #5635). Unchecked and
+        unfiltered by key."""
+        async with self._read() as db:
+            cur = await db.execute("SELECT name, seal FROM authority_set_seal WHERE seal <> ''")
+            rows = await cur.fetchall()
+        # The name as stored: NULL, or a non-text value, can be one (vault BACKLOG #5635).
+        return [(r[0], str(r[1])) for r in rows if r[0] not in AD_MAPS]
 
     async def _unrotated_seals(self) -> list[tuple[str, object]]:
         """``(table, seal)`` for every seal :func:`unrotated_seal_queries` selects, read after the

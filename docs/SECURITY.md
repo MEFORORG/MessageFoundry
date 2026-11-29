@@ -1778,7 +1778,7 @@ The [Permission catalogue](#permission-catalogue-29) counts these routes apart.
 | `GET` | `/users/{user_id}/federated-identity` | `users:manage` | `require` (a read on the `users:manage` tier, like `GET /users/{user_id}/channel-scope`). The account's stored `issuer`/`subject`, the issuer a bind would use, and whether the account carries its directory id: the pair the console's federated-identity screen shows, for a JSON caller to send back as `expected_issuer`/`expected_subject` (BACKLOG #2331). No step-up, so it spends no grant. Audited as every satisfied route is, by its `auth.permission_granted` row, as the channel-scope read is. The console page of the same pair asks for the step-up window, because it also offers the link and unlink forms. 404 for an unknown user. The account is read with its record checked against its integrity seal (BACKLOG #5520): 423 when the record fails it, with nothing of the row answered. What the 423 reports, and when a row read mid-write is not refused: *What an admin user read reports* below this table |
 | `PUT` | `/users/{user_id}/federated-identity` | `users:manage` | `require_step_up_action` (action `admin_federated_identity`). Binds the account to an IdP `sub` under the configured `[auth].oidc_issuer`, or rebinds it; either one revokes every live session of the account, in the same transaction as the write (vault BACKLOG #2609). **The only path that creates a federated binding** (ADR 0184, BACKLOG #1143): a federated login never binds, and an unbound one is refused. Directory (AD) accounts only, and only one that carries its immutable directory id (`users.directory_object_id`, the `objectGUID`): 400 `directory_object_id_missing` otherwise, audited as `auth.federated_bind_refused` (BACKLOG #1143 slice C). A local account is refused 400 too, audited with reason `not_a_directory_account` (BACKLOG #3174). 409 when another account holds the identity, audited with reason `federated_subject_held` (BACKLOG #3174), and 409 `federated_binding_changed` when the account no longer holds the body's required `expected_issuer`/`expected_subject`, the pair the caller saw (BACKLOG #2026), also audited as `auth.federated_bind_refused`, with reason `federated_binding_changed`, the expected pair (BACKLOG #2331), and the pair the row held as `held_issuer`/`held_subject` wherever the refusal read it (BACKLOG #3174). 404 for an unknown user, including one deleted while the bind ran (BACKLOG #2331). A rebind is still a clear then a separate set: if another bind lands between them the rebind is refused 409 without that code, and its clear has already removed the old binding, audited as `auth.federated_subject_unbound`. The refusal itself is audited as `auth.federated_bind_refused` with reason `account_bound_concurrently`; that row and the `federated_subject_held` one carry `previous_binding_removed`, which says whether this request's clear had removed a binding first (BACKLOG #3174). **A bound account is refused Windows SSO from then on**, whether or not `oidc_enabled` is on (vault BACKLOG #2609; [Federated sign-in](#federated-sign-in-oidc-browser-only--adr-0142) has the limits) |
 | `DELETE` | `/users/{user_id}/federated-identity` | `users:manage` | `require_step_up_action` (action `admin_federated_identity`). Removes the binding and revokes the account's sessions (BACKLOG #1474's service method); its next federated login is refused until it is bound again. The body's required `expected_issuer`/`expected_subject` is the pair the caller saw: a stored pair that differs is refused 409 `federated_binding_changed` with nothing changed, compared under the clear's row lock (BACKLOG #2026). That refusal writes an `auth.federated_unbind_refused` audit row naming the actor, with reason `federated_binding_changed` and the expected pair (BACKLOG #2331) |
-| `POST` | `/users/{user_id}/reset-mfa` | `users:manage` | `require_step_up_action` (action `admin_reset_mfa`); **refuses (400) when `user_id` is the caller's own** — use the self-service MFA settings instead. Targeting yourself here was a third route to zero factors that skipped the last-factor refusal both self-service paths make (BACKLOG #1022). Cross-user reset is untouched: it is the always-available recovery for a locked-out passkey user (ADR 0068 §2) |
+| `POST` | `/users/{user_id}/reset-mfa` | `users:manage` | `require_step_up_action` (action `admin_reset_mfa`); **refuses (400) when `user_id` is the caller's own** — use the self-service MFA settings instead. Targeting yourself here was a third route to zero factors that skipped the last-factor refusal both self-service paths make (BACKLOG #1022). Beyond this self-target refusal and the gate, the route checks nothing about the actor: cross-user reset is the recovery for a locked-out passkey user (ADR 0068 §2). The account is read with its record checked against its integrity seal (BACKLOG #5520): 423 when the record fails it, with nothing of the row answered. What the 423 reports, and when a row read mid-write is not refused: *What an admin user read reports* below this table; 404 for an unknown user |
 | `POST` | `/users/{user_id}/enrolment-code` | `users:manage` | `require_step_up_action` (action `admin_enrolment_code_issue`). Issues a directory account's single-use enrolment code, returned once and `no-store` ([Directory-account enrolment codes](#directory-account-enrolment-codes-adr-0207), ADR 0207). **Refuses (400) the caller's own account**, a local account, an account holding a factor and a disabled account; 404 for an unknown one |
 | `DELETE` | `/users/{user_id}/enrolment-code` | `users:manage` | `require_step_up_action` (action `admin_enrolment_code_revoke`). Clears an outstanding code; `revoked` says whether one was. Refuses (400) the caller's own account; 404 for an unknown one |
 | `GET` | `/users/{user_id}/channel-scope` | `users:manage` | `require` (a read on the `users:manage` tier, not `users:read`). The account is read with its record checked against its integrity seal (BACKLOG #5520): 423 when the record fails it, with nothing of the row answered. What the 423 reports, and when a row read mid-write is not refused: *What an admin user read reports* below this table; 404 for an unknown user |
@@ -1791,6 +1791,7 @@ The [Permission catalogue](#permission-catalogue-29) counts these routes apart.
 **What an admin user read reports (BACKLOG #5520).** At least these read each account with its whole
 record checked against its integrity seal: `GET /users`, `GET /users/{user_id}/permissions`,
 `PATCH /users/{user_id}`, `PUT /users/{user_id}/roles`, `POST /users/{user_id}/reset-password`,
+`POST /users/{user_id}/reset-mfa`,
 `GET /users/{user_id}/federated-identity`, `GET /users/{user_id}/channel-scope` and
 `PUT /users/{user_id}/channel-scope`;
 and in the web console (BACKLOG #5559) at least these. `GET /ui/users` answers 200 and lists a
@@ -1844,8 +1845,8 @@ proof, as the console's `POST /ui/users/{user_id}/update` does after its own gat
 for a changed display name the name rule refuses (BACKLOG #5784), which the route checks against
 the stored name after that read. `POST /users/{user_id}/reset-password` reads the account after
 its gate has spent the single-use `admin_reset_password` grant, so its 423, its 404 and the 503 its
-checked read answers for a Vault transit outage cost that proof too. Where it is
-off, the gate checks the step-up session window instead and spends nothing, so none of these
+checked read answers for a Vault transit outage cost that proof too, as the same answers from
+`POST /users/{user_id}/reset-mfa` cost its single-use `admin_reset_mfa` grant. Where it is off, the gate checks the step-up session window instead and spends nothing, so none of these
 answers costs a proof. On a `vault_transit` store (ADR 0217), a record Vault transit cannot verify is
 answered the same way as a failing record, but reported under
 `integrity.authority_seal_unverifiable` and paged under its own capped subject, on an interval of
@@ -3039,19 +3040,33 @@ before the runner's second read, below, the reload itself refuses, and the appro
 marked failed and answers 422, as every refused release does. If it goes false after that second
 read, the release is not refused and runs on this node, as an inline reload would. A release on
 the leader, or on this node once its graph has stopped, is not refused for the lease. A dry run
-there is not refused for the lease: it swaps nothing and never asks for it. The runner reads the
-flag twice: once it holds the reload lock, which is after `Engine.reload_detail` has loaded the
-config and run its preflights, and again before the reload stops any listener. Each read is point
-in time, so what they guarantee is at least this: a reload is refused when the flag reads false
-at either read, and a flag that goes false after the second read is not refused. That reload then
+there is not refused for the lease: it swaps nothing and never asks for it. An inline reload
+reads the flag first in `Engine.reload_detail`, before its target check. When it reads false the
+target check still runs, so a directory outside the reload roots is still refused as denied, and
+the reload is then refused before the settings preflight and the config load. A flag that goes
+false during the target check is left to the runner's reads. A released reload skips that first read, so its refusal still follows its digest
+check. The runner then reads the flag twice: once it holds the reload lock, and again before the
+reload stops any listener. Each read is point in time, so what they guarantee is at least this: a
+reload is refused when the flag reads false at any read, and a flag that goes false after the
+runner's second read is not refused. That reload then
 binds listeners and resumes lanes on the node, and `Engine._stop_graph` takes them down only once
 the reload ends, since it waits on the same lock. A cluster convergence pass on such a node is
 refused the same way, before it loads the config, and retried each interval; the first pass of
 such a run logs at INFO with no traceback, the rest at DEBUG. A DR activation's reload would be
 refused too, and its `dr_activation_aborted` row names the lease. Only an embedder that skips the
-settings check reaches that, since the service settings refuse `[dr]` together with `[cluster]`;
-there the refusal comes at the activation's profile step, after its store recovery, its seed
-marker and any takeover hook have run.
+settings check reaches that, since the service settings refuse `[dr]` together with `[cluster]`.
+There the activation reads the lease after its archive confinement, again before its store
+recovery and again before any takeover hook, and aborts with kind `lease` (**503**) at the first
+read that finds the flag false or finds this node a cluster follower. The read before the hook
+comes after the store recovery and the seed marker, and its reason says so. A lease lost after
+the last of those reads, once any takeover hook has run, is refused at the profile step with kind
+`profile` in at least these cases: when the engine's read before the preflight finds it; when
+the runner's two reads of a reload find it, after the preflight has read the anchors and written
+their rows; and when the graph stopped during the step, as a demotion's teardown stops it, which
+the runner reads once its reload holds the lock every teardown also holds. At least this is still
+not refused: a lease lost after the runner's second read while the graph keeps running, whose
+reload binds and resumes lanes, so the activation is recorded active though the teardown then
+takes them down once the reload releases the lock.
 
 **The same store fault would not read as a refused anchor on an operator start or on a connection
 test (vault BACKLOG #3746).** A start or restart whose CA check the store stopped would answer
@@ -3145,8 +3160,9 @@ neither refusal. A
 folder holding a link is judged by the rule the file's own folder is, so a link that sits directly
 in `C:\` or `C:\ProgramData`, as Windows ships them, is refused. The file or folder vetted, or a
 name along the links it follows, that cannot be stat'ed, for any reason but nothing being there,
-is refused rather than skipped; on POSIX the policy's own read of each path still skips one that
-stops answering after that stat. On Windows a name in the path or in a link's target that holds a
+is refused rather than skipped, and on POSIX so is one whose `stat` by the policy's own read
+fails after that, past the dev/test escape too ([SERVICE.md](SERVICE.md), *A path the check
+cannot read*). On Windows a name in the path or in a link's target that holds a
 colon, or ends in a dot or a space, is refused, as `anchor_path.windows_chain` refuses it: there
 the open can reach another object than the walk would vet. The walk stats each name from the
 root, so on Windows a value or settings file is refused where the engine's account may traverse a folder above it but not read
@@ -3430,7 +3446,7 @@ the row to one of three outcomes. Each move carries its own audit row, after the
 |---|---|---|
 | `approved` | The operation ran and returned | `approval.approved` |
 | `failed` | The operation raised, or the release was cancelled before it started. It did not complete | `approval.failed` |
-| `interrupted` | The release was cancelled while the operation ran, for example by the request timeout. Or the shutdown drain cancelled the released operation while the approve still waited; the approve then answers 503 (BACKLOG #5903). Or the engine process that claimed it restarted before it recorded an outcome. Or an operator interrupted a release stranded in `executing`. It may have done none, some or all of its work | `approval.interrupted` (against `system`, with `reason` `engine_restart`, when a restart finds it; against the operator, with `reason` `operator_interrupt`, when an operator interrupts it) |
+| `interrupted` | The release was cancelled while the operation ran, for example by the request timeout. Or the released operation was cancelled while the approve itself was not, at least by the shutdown drain or by a cancel of a task the executor awaited; the approve then answers 503 (BACKLOG #5903). Or the engine process that claimed it restarted before it recorded an outcome. Or an operator interrupted a release stranded in `executing`. It may have done none, some or all of its work | `approval.interrupted` (against `system`, with `reason` `engine_restart`, when a restart finds it; against the operator, with `reason` `operator_interrupt`, when an operator interrupts it) |
 | `resolved_applied` | An operator checked an `interrupted` release and recorded that its effects were applied | `approval.resolved` (against the resolver) |
 | `resolved_not_applied` | An operator checked an `interrupted` release and recorded that its effects were not applied | `approval.resolved` (against the resolver) |
 
@@ -3999,8 +4015,17 @@ at the re-read is refused `reason=factor_unverified`. That covers a TOTP secret 
 enrolment, its stamp or its cell, moved during the check and that then does not open, which is
 also logged, and a passkey set that fails its seal. A re-read that finds the stored TOTP enrolment
 unmoved opens nothing (BACKLOG #5781): the request opens the secret once, before the check, and
-checks the code against that open. A TOTP secret that does not open there is refused the same way,
-before any code is read, so no recovery code is spent and nothing is charged. **A correct code whose TOTP factor is
+checks the code against that open. Where the TOTP secret does not open there, only the recovery
+codes are checked (BACKLOG #5783, owner ruling 2026-11-28), and a valid recovery code still signs
+in. A TOTP code cannot be judged then, so a code of digits alone is refused
+`reason=factor_unverified` before the check and charged nothing on this leg; the combined sign-in
+still reads it as a wrong code and charges it. On this path only, a matched recovery code is asked
+about the session, the account, its lock and its stored enrolment again right before its spend.
+At least a lost session or a lock answers as itself, and a TOTP factor turned off, enrolled again
+or otherwise moved from the one read before the check is refused with `reason=factor_removed`,
+`reason=factor_replaced` or `reason=factor_unverified`; in each the code is neither spent nor
+charged. A change landing after that read can still leave the code spent and then refused. On a
+cell that opened, no such read runs before the spend. **A correct code whose TOTP factor is
 turned off or enrolled again during the check charges no lockout** (BACKLOG #3780 item 1). Either
 change can leave the check nothing to spend, so the code fails its spend. Only a code that
 MATCHED the factor is asked further: the session, the account and its lock are read again, as
@@ -4008,8 +4033,8 @@ before a factor write. A session revoked or an account disabled or gone meanwhil
 `reason=session_lost`, and a lock answers locked, both charged nothing. Otherwise a factor turned
 off or replaced since the check began is refused with `reason=factor_removed` or
 `reason=factor_replaced` and charged nothing. A code that matched nothing is a wrong code and is
-charged unread, whatever lands meanwhile. A matched code is still charged when the secret does not
-open, when the re-read raises, or when the factor is unchanged, as for a replayed code: none proves a
+charged unread, whatever lands meanwhile. A matched code whose spend failed is still charged when
+the secret does not open, when the re-read raises, or when the factor is unchanged, as for a replayed code: none proves a
 change. When the re-read answers, the charge and its `auth.mfa_failed` row name the account as it
 found it, so a rename during the check is charged under the new name; when the re-read raises, they
 name the account as the check began. The
@@ -4029,14 +4054,26 @@ queue. A lock answers as the leg's locked refusal, audited `reason=locked`. By t
 spent: the code leg has consumed the TOTP step or the single-use recovery code, with no refund.
 On the passkey leg the challenge is spent, and the sign count has moved, because the passkey did
 sign that challenge, except where the compare-and-set missed.
-**A window remains, and it is accepted.** It runs from the re-read through the factor stamp (and
-on the code leg the window stamp) to `record_login_success`, which clears both lockout counters
-unconditionally. A change landing there is not seen: for example, a run of wrong codes on another
-session of the same account can set the second-step lock there, and the passkey leg, which takes
-no account queue, would then clear it. The re-read does not check the session's expiry either;
-the rotation that follows refuses an expired session, but only after the counters are cleared.
-Closing the window would take store writes conditional on the state the re-read saw, which
-neither factor leg makes. The re-read narrows it from the whole proof check to those writes.
+**A window remains on the passkey leg, and it is accepted.** It runs from the re-read through the
+factor stamp to `record_login_success`, which clears both lockout counters unconditionally. A
+change landing there is not seen: for example, a run of wrong codes on another session of the same
+account can set the second-step lock there, and the passkey leg, which takes no account queue,
+would then clear it. The re-read does not check the session's expiry either; the rotation that
+follows refuses an expired session, but only after the counters are cleared. Closing the window
+would take a store write conditional on the state the re-read saw, which the passkey leg does not
+make. The re-read narrows it from the whole proof check to those writes.
+**The code leg makes that write (BACKLOG #5782).** Its clear and its `auth.mfa_verified` row come
+after the rotation, so a session revoked before the rotation, or lost at it, records no success
+and clears nothing. The clear is a compare-and-set on the row the re-read returned: a failure or
+a lock committed since, at least during the rotation's wait for the account's re-proof lock, is
+kept, and the success row is still written; an account disabled, re-bound or gone since, or an
+account whose session epoch moved, revokes the rotated session, best effort, and never hands back
+its token; the row's `revokes_landed` says whether the revoke landed. Any exception at the clear
+or the row also revokes the rotated session, best effort. At least an account change, a store
+refusal, a Transit Outage, a refused success row and an account record failing its seal are then
+recorded as `auth.session_rotation_failed` with `after_rotation` set, and the caller signs in
+again; at least a cancel and a code defect are re-raised after the revoke, with no such row. A
+revoke landing after the rotation and before the clear is not seen.
 
 **The password re-auth leg's lockout clear is a compare-and-set (BACKLOG #5900).** The re-proof
 decides whether a clear is due: the account holds lockout state, no lock is live, and the session
@@ -4632,7 +4669,8 @@ write races.
   names an account whose only way past it was.
 - Without the `[webauthn]` extra no passkey is a way past: the gates and the census do not count
   one, and the sign-in treats an assertion as absent. `POST /users/{id}/reset-mfa` clears passkeys alongside TOTP — the
-always-available recovery, because passkeys mint **no recovery codes by design** (codes are phishable
+recovery for another user's account whose record passes its integrity seal (a failing one is
+refused 423, and the caller's own account 400, as its table row says), because passkeys mint **no recovery codes by design** (codes are phishable
 knowledge secrets that would undercut the phishing-resistant tier). A covered local account that has TOTP
 keeps it beside its passkeys, since it cannot remove it, so TOTP is its fallback. On any other
 account, enroll a second passkey or keep TOTP.
@@ -4709,7 +4747,7 @@ before anyone enrolls a passkey. Credentials are pinned to their mint-time `rp_i
 
 ### Off-loopback browser console (L5b, ADR 0068 §8)
 
-> The `/ui` browser console is now served by the separately-versioned **`messagefoundry-webconsole`**
+> The `/ui` browser console is now served by the separately released **`messagefoundry-webconsole`**
 > package (Option B, [ADR 0065](adr/0065-web-ops-dashboard.md)), which the engine **mounts same-origin,
 > in-process** — it was previously the in-engine `messagefoundry/api/webui/` tree. The **same-origin
 > security model is unchanged by that move**: the whole security core (the console's
@@ -5088,7 +5126,12 @@ the composed layers writes no such row. A refusal row has `refused` in its detai
 from a search that ran. A NULL, empty or non-text criteria cell, and a sealed one that opens to an
 empty string, are refused by the store itself, which logs a WARNING and writes the
 `integrity.preset_tag_failed` row on every store, and on a keyed store raises the
-`integrity_drift` alert, as for a moved preset. The store rate-limits its WARNING, alert and
+`integrity_drift` alert, as for a moved preset. A sealed criteria cell that a store opened with no
+key reads is refused too, as a cell the store's keys cannot open: a 423, with no store row or
+alert. The route tries to write its refusal row, and it is written only where the audit chain
+accepts it, for example on a store that was always keyless. On a store a key wrote and that is
+reopened with no key, the keyed audit chain refuses that row, so the only records are the
+route's rate-limited ERROR lines: the refusal and that it could not audit it. The store rate-limits its WARNING, alert and
 `integrity.preset_tag_failed` row for a repeated refusal, and the route rate-limits some of its
 refusal logs, including the failed-write ERROR. These limits are best effort and held in memory per
 engine process, and the AlertSink's per-subject re-alert cooldown applies on top, so the operator
@@ -7325,7 +7368,7 @@ connection sets `intake_auth` to something other than its default `none`; MLLP i
 `tls_client_subjects` (unset by default) with `tls` and `tls_ca_file`.
 
 **A second gate applies to the three browser legs.** `POST /ui/login`, `GET /ui/sso` and the three
-`/ui/oidc/*` routes are registered by the separately versioned web-console wheel, which is mounted
+`/ui/oidc/*` routes are registered by the separately released web-console wheel, which is mounted
 only when `[security].serve_web_console` is on (default on, but `serve` flips it off **in place** when
 the console package is absent, and again when a non-explicit console would be exposed off-loopback).
 Local and Kerberos survive that on their JSON routes (`POST /auth/login`, `POST /auth/negotiate`), so
@@ -7772,7 +7815,9 @@ lock, and only once that lock has lapsed. Control 1 refuses a password-only sign
 credential is verified, so a sign-in reaches the successful-login write under a live sign-in lock
 only as a combined sign-in with both factors right. A session holder reaches it too, with a good
 TOTP or recovery code (`verify_mfa`) or a good passkey assertion (`finish_webauthn_assertion`),
-because the sign-in lock refuses neither leg and each success makes that write. Nothing reaches the
+because the sign-in lock refuses neither leg. Each success makes that write, the code leg's
+(BACKLOG #5782, from `_mfa_verified_after_rotation`) only while the row still holds what its
+re-read saw before the stamp, so a lock or failure committed since is kept. Nothing reaches the
 successful-login write under a live second-step lock, which refuses every sign-in and both of those
 legs. A good password re-proof or IdP step-up clears neither lock: the re-auth leg's clear is
 decided only with neither lock live and written only while the row still holds what the proof

@@ -92,7 +92,9 @@ Edit = Callable[[Callable[[Path], None]], object]
 def _security(tmp_path: Path) -> tuple[Path, Edit]:
     path = tmp_path / "messagefoundry.toml"
     path.write_text(SETTINGS_TOML, encoding="utf-8")
-    return path, lambda v: security_edit.set_security(path, {"require_mfa": False}, validate=v)
+    return path, lambda v: security_edit.set_security(
+        path, {"require_mfa": False}, validate=v, check_resets=lambda _k: None
+    )
 
 
 def _alerts(tmp_path: Path) -> tuple[Path, Edit]:
@@ -263,6 +265,107 @@ def test_a_code_set_table_linked_inside_its_folder_is_refused(tmp_path: Path) ->
 
     assert (folder / "diets.csv").is_symlink()
     assert target.read_bytes() == before
+
+
+def _fail_one_lstat(monkeypatch: pytest.MonkeyPatch, path: Path, exc: OSError) -> None:
+    """Make ``os.lstat`` of ``path`` alone raise ``exc``."""
+    real_lstat = os.lstat
+
+    def _lstat(p: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if Path(p) == path:
+            raise exc
+        return real_lstat(p, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", _lstat)
+
+
+def test_a_config_file_whose_status_cannot_be_read_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Vault BACKLOG #5619: the link check passed a status read that failed for any reason but a
+    missing name, and the owner read then restricted the file to the editing account, so the edit
+    went on knowing neither whether the file was a link nor whose it was. It is refused now, and
+    the live file is left as it was."""
+    path = tmp_path / "connections.toml"
+    path.write_text(CONNECTIONS_TOML, encoding="utf-8")
+    before = path.read_bytes()
+    _fail_one_lstat(monkeypatch, path, PermissionError(errno.EACCES, "Permission denied"))
+
+    with pytest.raises(WiringError, match="could not be read") as refused:
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=WiringError)
+    assert "Permission denied (EACCES)" in str(refused.value)
+
+    with pytest.raises(PermissionError):
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop)
+
+    monkeypatch.undo()
+    assert path.read_bytes() == before
+    assert _leftovers(tmp_path) == []
+
+
+def test_a_config_file_on_a_path_windows_cannot_reach_is_refused_not_read_as_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows raises FileNotFoundError, ERROR_BAD_NETPATH, for a share it cannot reach: a file
+    # nobody examined, not a missing one, so the edit may not treat it as a new file. The rule reads
+    # only the error's winerror, so it is modelled on every platform.
+    path = tmp_path / "connections.toml"
+    path.write_text(CONNECTIONS_TOML, encoding="utf-8")
+    before = path.read_bytes()
+    unreachable = FileNotFoundError(errno.ENOENT, "The network path was not found")
+    unreachable.winerror = 53  # type: ignore[attr-defined,misc,unused-ignore]
+    _fail_one_lstat(monkeypatch, path, unreachable)
+
+    with pytest.raises(WiringError, match="could not be read"):
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=WiringError)
+    # With no refusal type the error is the one the stat raised, its winerror kept. It is still a
+    # FileNotFoundError, so a caller must read the winerror (path_reach.is_absent) to tell it apart.
+    with pytest.raises(FileNotFoundError) as raw:
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop)
+    assert raw.value is unreachable
+
+    monkeypatch.undo()
+    assert path.read_bytes() == before
+    assert _leftovers(tmp_path) == []
+
+
+def test_a_path_holding_a_nul_is_refused(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    with (
+        caplog.at_level("WARNING", logger=atomic_edit.__name__),
+        pytest.raises(WiringError, match="holds a NUL") as refused,
+    ):
+        atomic_edit.replace_validated(
+            tmp_path / "conn\x00.toml", b"x = 1\n", _noop, refused_error=WiringError
+        )
+    # The raw name holds the NUL, so the refusal names no file; the log records it, scrubbed.
+    assert "conn" not in str(refused.value) and "\x00" not in str(refused.value)
+    assert any("refused an edit" in r.getMessage() for r in caplog.records)
+    assert all("\x00" not in r.getMessage() for r in caplog.records)
+    assert _leftovers(tmp_path) == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows' own path length limit")
+def test_a_path_too_long_for_windows_is_refused_without_claiming_a_nul(tmp_path: Path) -> None:
+    # os.lstat raises ValueError for a path over Windows' limit, which holds no NUL.
+    path = tmp_path / ("a" * 33000) / "connections.toml"
+    with pytest.raises(WiringError, match="cannot be checked") as refused:
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=WiringError)
+    assert "NUL" not in str(refused.value)
+
+
+def test_a_name_no_file_can_have_reads_as_no_file_to_lose(tmp_path: Path) -> None:
+    # The rule is is_file's: a folder on the path that is a file leaves nothing to lose, so the
+    # status step passes and the edit's own later steps answer for the path.
+    folder = tmp_path / "not-a-folder"
+    folder.write_text("", encoding="utf-8")
+    assert atomic_edit._status_or_refuse(folder / "connections.toml", WiringError) is None
+
+
+def test_a_config_file_the_edit_creates_is_still_written(tmp_path: Path) -> None:
+    # The control for the refusals above: a missing name is the one status failure that goes on.
+    path = tmp_path / "new.toml"
+    atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=WiringError)
+    assert path.read_bytes() == b"x = 1\n"
 
 
 def _a_file_root_does_not_own(tmp_path: Path) -> tuple[Path, os.stat_result]:
@@ -536,7 +639,7 @@ def test_a_foreign_owners_file_can_be_edited_again_on_windows(
         monkeypatch.setattr(store_mod, "_current_user_sid", lambda: _EDITOR_SID)
     else:
         engine = _SERVICE_SID
-        monkeypatch.setattr(atomic_edit, "_foreign_windows_owner", lambda _path: _SERVICE_SID)
+        monkeypatch.setattr(atomic_edit, "_foreign_windows_owner", lambda _owner: _SERVICE_SID)
 
     for text in (b"x = 1\n", b"x = 2\n"):
         atomic_edit.replace_validated(path, text, _noop)
@@ -792,7 +895,6 @@ def test_a_failed_list_write_still_restricts_the_file_on_windows(
         ("SY", _EDITOR_SID, True, "S-1-5-18"),
         ("BU", _EDITOR_SID, False, None),
         ("WD", _EDITOR_SID, False, None),
-        ("SY", None, False, None),
     ],
     ids=[
         "alias-is-self",
@@ -801,7 +903,6 @@ def test_a_failed_list_write_still_restricts_the_file_on_windows(
         "system",
         "users-is-never-granted",
         "everyone-is-never-granted",
-        "no-token",
     ],
 )
 def test_who_counts_as_another_owner(
@@ -822,7 +923,113 @@ def test_who_counts_as_another_owner(
     monkeypatch.setattr(store_mod, "_current_user_sid", lambda: editor)
     monkeypatch.setattr(restricted_mod, "administrators_enabled", lambda: admins)
 
-    assert atomic_edit._foreign_windows_owner(tmp_path / "x.toml") == foreign
+    path = tmp_path / "x.toml"
+    read = atomic_edit._owner_of(path)
+    assert read is not None
+    assert atomic_edit._foreign_windows_owner(read) == foreign
+
+
+@windows_only
+@pytest.mark.parametrize("unread", ["token", "token-broad-owner", "groups"])
+@pytest.mark.parametrize("refusal", [WiringError, None], ids=["refusal-type", "os-error"])
+def test_an_owner_the_edit_cannot_judge_is_refused_on_windows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unread: str,
+    refusal: type[Exception] | None,
+) -> None:
+    # With this process's token, or for an Administrators owner its groups, unread, the edit cannot
+    # tell whether another account owns the file, so it must not make the owner-only rewrite
+    # (vault BACKLOG #5619). RED at f74bea82c4a: the unread token or groups read as this account's
+    # own file, and the edit replaced it.
+    import messagefoundry.restricted_file as restricted_mod
+    import messagefoundry.store.store as store_mod
+
+    path = tmp_path / "connections.toml"
+    path.write_text(CONNECTIONS_TOML, encoding="utf-8")
+    before = path.read_bytes()
+    real_read = store_mod._read_dacl_sddl
+
+    def _administrators_own_it(target: Path, *, owner: bool = False) -> str | None:
+        return "O:BAD:P" if owner and target == path else real_read(target, owner=owner)
+
+    def _groups_unread() -> bool:
+        raise restricted_mod.RestrictedFileError("refused for the test")
+
+    def _users_own_it(target: Path, *, owner: bool = False) -> str | None:
+        return "O:BUD:P" if owner and target == path else real_read(target, owner=owner)
+
+    if unread.startswith("token"):
+        # A broad owner too: with no token the file could not be restricted to this account.
+        monkeypatch.setattr(store_mod, "_current_user_sid", lambda: None)
+        if unread == "token-broad-owner":
+            monkeypatch.setattr(store_mod, "_read_dacl_sddl", _users_own_it)
+    else:
+        monkeypatch.setattr(store_mod, "_read_dacl_sddl", _administrators_own_it)
+        monkeypatch.setattr(store_mod, "_current_user_sid", lambda: _EDITOR_SID)
+        monkeypatch.setattr(restricted_mod, "administrators_enabled", _groups_unread)
+    secured: list[Path] = []
+    monkeypatch.setattr(atomic_edit, "_secure_file", lambda target, **_kw: secured.append(target))
+
+    expected: type[Exception] = refusal if refusal is not None else OSError
+    with pytest.raises(
+        expected, match="was not changed: this process.s .* could not be read"
+    ) as caught:
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=refusal)
+
+    if refusal is None:
+        assert isinstance(caught.value, OSError) and caught.value.errno == errno.EACCES
+    assert path.read_bytes() == before
+    assert secured == []
+    assert _leftovers(path.parent) == []
+
+
+@windows_only
+@pytest.mark.parametrize("descriptor", [None, "D:P"], ids=["unreadable", "no-owner"])
+@pytest.mark.parametrize("refusal", [WiringError, None], ids=["refusal-type", "os-error"])
+def test_an_owner_that_cannot_be_read_is_refused_on_windows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    descriptor: str | None,
+    refusal: type[Exception] | None,
+) -> None:
+    # The edit cannot tell whether another account owns the file, so it must not make the
+    # owner-only rewrite, which would drop that account's grant (vault BACKLOG #5619). RED on
+    # origin/main: an unread owner read as this account's own, and the edit replaced the file.
+    import messagefoundry.store.store as store_mod
+
+    path = tmp_path / "connections.toml"
+    path.write_text(CONNECTIONS_TOML, encoding="utf-8")
+    before = path.read_bytes()
+    real_read = store_mod._read_dacl_sddl
+
+    def _owner_unread(target: Path, *, owner: bool = False) -> str | None:
+        return descriptor if owner and target == path else real_read(target, owner=owner)
+
+    monkeypatch.setattr(store_mod, "_read_dacl_sddl", _owner_unread)
+    secured: list[Path] = []
+    monkeypatch.setattr(atomic_edit, "_secure_file", lambda target, **_kw: secured.append(target))
+
+    expected: type[Exception] = refusal if refusal is not None else OSError
+    # A descriptor read with no owner in it is a volume that keeps none: its remedy is the volume.
+    match = (
+        "could not read which account owns it"
+        if descriptor is None
+        else "keeps no owner for its files.*on a volume that keeps owners and access lists, "
+        "such as NTFS"
+    )
+    with pytest.raises(expected, match=match) as caught:
+        atomic_edit.replace_validated(path, b"x = 1\n", _noop, refused_error=refusal)
+
+    if refusal is None:
+        assert isinstance(caught.value, OSError) and caught.value.errno == errno.EACCES
+        text = caught.value.strerror or ""
+    else:
+        text = str(caught.value)
+    assert path.name in text and str(path.parent) not in text
+    assert path.read_bytes() == before
+    assert secured == []
+    assert _leftovers(path.parent) == []
 
 
 @EDITORS
@@ -852,7 +1059,9 @@ def test_validation_reads_a_candidate_while_the_live_file_is_unchanged(
 def test_a_refused_new_file_is_never_created(tmp_path: Path) -> None:
     path = tmp_path / "messagefoundry.toml"
     with pytest.raises(security_edit.SecurityEditError):
-        security_edit.set_security(path, {"require_mfa": True}, validate=_refuse)
+        security_edit.set_security(
+            path, {"require_mfa": True}, validate=_refuse, check_resets=lambda _k: None
+        )
     assert not path.exists()
     assert _leftovers(tmp_path) == []
 
@@ -1070,7 +1279,9 @@ def test_a_mixed_ending_file_is_written_back_lf(tmp_path: Path) -> None:
     """One stray CRLF line does not reflow the whole file to CRLF."""
     path = tmp_path / "messagefoundry.toml"
     path.write_bytes(b"# keep me\r\n[security]\nrequire_mfa = true\n")
-    security_edit.set_security(path, {"require_mfa": False}, validate=_noop)
+    security_edit.set_security(
+        path, {"require_mfa": False}, validate=_noop, check_resets=lambda _k: None
+    )
     assert b"\r\n" not in path.read_bytes()
 
 
@@ -1078,7 +1289,9 @@ def test_a_mixed_ending_file_is_written_back_lf(tmp_path: Path) -> None:
 def test_an_edit_keeps_the_files_line_endings(tmp_path: Path, ending: bytes) -> None:
     path = tmp_path / "messagefoundry.toml"
     path.write_bytes(SETTINGS_TOML.encode("utf-8").replace(b"\n", ending))
-    security_edit.set_security(path, {"require_mfa": False}, validate=_noop)
+    security_edit.set_security(
+        path, {"require_mfa": False}, validate=_noop, check_resets=lambda _k: None
+    )
     data = path.read_bytes()
     assert b"require_mfa = false" in data
     assert data.count(ending) == data.count(b"\n")  # every line ends the same way
@@ -1118,7 +1331,9 @@ def test_a_stale_candidate_is_removed_and_a_fresh_one_kept(tmp_path: Path) -> No
     os.utime(stale, (long_ago, long_ago))
     os.utime(other, (long_ago, long_ago))
     os.utime(sibling, (long_ago, long_ago))
-    security_edit.set_security(path, {"require_mfa": False}, validate=_noop)
+    security_edit.set_security(
+        path, {"require_mfa": False}, validate=_noop, check_resets=lambda _k: None
+    )
     assert not stale.exists()
     assert fresh.is_dir(), "a young candidate may be a live edit"
     assert other.is_dir(), "another file's candidate is that file's editor's to clear"
@@ -1135,7 +1350,9 @@ def test_the_candidate_name_rule_matches_the_real_mkdtemp(tmp_path: Path) -> Non
     def check(candidate: Path) -> None:
         seen.append(candidate.parent.name)
 
-    security_edit.set_security(path, {"require_mfa": False}, validate=check)
+    security_edit.set_security(
+        path, {"require_mfa": False}, validate=check, check_resets=lambda _k: None
+    )
     assert len(seen) == 1
     assert atomic_edit.is_candidate_dir_name(seen[0], of=path.name)
     assert not atomic_edit.is_candidate_dir_name(seen[0], of="connections.toml")

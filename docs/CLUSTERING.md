@@ -161,7 +161,7 @@ cluster coordinates the parts that must not double-run or interleave:
   unaffected (the guard only ever *rejects* a stale claim, never reorders a valid one). This is a
   **server-DB-only** safeguard (Postgres / SQL Server); SQLite is a single active node, so its
   `set_leader_epoch` is a no-op and the claim is byte-identical. **Scope:** the guard is attached to the
-  claim and to nothing else — it stops a superseded ex-leader *claiming*, not *writing*. Disposition
+  claim — it stops a superseded ex-leader *claiming*, not *writing*. Disposition
   writes (done / failed / dead-letter) resolve their row by id with no epoch check, so an ex-leader that
   is still finishing a send can still record that row's outcome. The migration that adds the column is
   additive (`ADD COLUMN IF NOT EXISTS` / a guarded `ALTER`, run under the DDL lock), so an in-place

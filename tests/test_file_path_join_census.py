@@ -506,6 +506,11 @@ SITES: dict[str, Site] = {
     "messagefoundry/api/tls.py::_generated_pair_lock": Site(
         1, INTERNAL, "A fixed name in the engine's state directory."
     ),
+    "messagefoundry/api/tls.py::_replaced_files": Site(
+        2,
+        INTERNAL,
+        "A fixed suffix on the generated pair's fixed names in the engine's state directory.",
+    ),
     "messagefoundry/api/tls.py::_staged_files": Site(
         3, OPERATOR, "A fixed suffix on the certificate paths the operator configured."
     ),
@@ -557,9 +562,6 @@ SITES: dict[str, Site] = {
     ),
     "messagefoundry/config/code_sets.py::_policy_sidecar_path": Site(
         1, OPERATOR, "A fixed suffix on a code-set file found in the config directory."
-    ),
-    "messagefoundry/config/code_sets.py::is_policy_sidecar": Site(
-        2, REVIEWED, "A listed file's own stem, tested for a companion's existence."
     ),
     "messagefoundry/config/codeset_edit.py::_codesets_dir": Site(1, OPERATOR, _CODESETS),
     "messagefoundry/config/codeset_edit.py::_existing_path_or_none": Site(
@@ -663,7 +665,13 @@ SITES: dict[str, Site] = {
         "joined name and reads its link target; no file's contents are read or written through "
         "any of the three (vault BACKLOG #2596, #6654).",
     ),
-    "messagefoundry/config/wiring.py::config_source_trust_paths": Site(
+    "messagefoundry/config/wiring.py::_folded_as_opened": Site(
+        1,
+        REVIEWED,
+        "Each name of the operator's own config path joined back on after a '..' is folded, to "
+        "name which folders are above the config directory; nothing is opened through it.",
+    ),
+    "messagefoundry/config/wiring.py::_config_source_trust_lists": Site(
         3,
         REVIEWED,
         "Fixed names under the operator's config directory, built only to list, stat or read the "
@@ -1239,12 +1247,15 @@ IDE_SITES: dict[str, Site] = {
     ),
     "ide/src/promote.ts": Site(1, OPERATOR, _IDE_WORKSPACE),
     "ide/src/securityEditorModel.ts": Site(
-        4,
+        5,
         OPERATOR,
         "Every join runs only after securityConfigTarget has refused an untrusted workspace, so each "
         "part is the workspace folder, the messagefoundry.serviceConfig setting from user settings "
         "or from a workspace the operator has trusted, or a component of the path those two "
         "resolve to, a user value spelled with a non-ASCII case variant of the folder included. "
+        "The folders on a user-set path outside the workspace folder, and on their real paths, are "
+        "joined one at a time to read their real path and file id, and nothing is opened through "
+        "them (BACKLOG #8237 item 16). "
         "Not guarded: the containment and link checks run on the joined path. "
         "The rules are in the securityConfigTarget docblock (BACKLOG #5411).",
     ),

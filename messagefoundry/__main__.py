@@ -110,6 +110,7 @@ if TYPE_CHECKING:
     from messagefoundry.pipeline.security_notify import NoticeAuditSink, SecurityEventNotifier
     from messagefoundry.store.base import AdminStore, Store
     from messagefoundry.store.custody_host import MintedCustody
+    from messagefoundry.store.row_seal import ResealOutcome
     from messagefoundry.store.store import UserRecord
 
 
@@ -1205,7 +1206,11 @@ def _build_parser() -> tuple[argparse.ArgumentParser, Dispatch]:
         "connection, an unreadable row or the key service), 2 could not start, 3 NOT_COVERED (a "
         "PostgreSQL or SQL Server store whose catalog does not show this login a table or column "
         "the cipher inventory expects, at least through a missing grant, so those cells were not "
-        "read), 4 KEY_MISMATCH. Run it with the service's own key: a shell "
+        "read; at least also a PostgreSQL table whose row-level security may hide rows from this "
+        "login, or whose row-security catalog read failed, so its rows may not all have been "
+        "read), 4 KEY_MISMATCH. With --json, row_filtered lists those tables, and is null where "
+        "no row filter was read, at least on SQLite, on SQL Server, and on a PostgreSQL open "
+        "refused as keyless before any catalog read. Run it with the service's own key: a shell "
         "without it resolves keyless and reports KEY_MISMATCH. Under [store].cipher_provider = "
         "'vault_transit' values go to Transit in batches of up to 128 values and 524,288 "
         "characters of them, and a value past that bound alone (BACKLOG #1719, #6706)",
@@ -1521,7 +1526,9 @@ def _resolve_offline_anchor(
     :func:`_offline_env_values` runs it from the settings it loads, so the check and the value read
     name one file, and falls back to this settings-free check when those settings do not load (vault
     BACKLOG #5554). ``check`` and ``graph`` keep it here, so ``graph`` exits 2 in every case it did
-    before ``--env`` read values, a settings file that does not load included.
+    before ``--env`` read values, a settings file that does not load included, except a
+    switched-off connection's directory ``env()`` no archive sweep would read
+    (:func:`_offline_archive_window`, BACKLOG #5775).
     """
     from messagefoundry.config.anchor import anchor_under_root, resolve_project_root
 
@@ -1529,7 +1536,7 @@ def _resolve_offline_anchor(
     # --project-root is the explicit anchor; absent it, an explicit --service-config may still carry a
     # [environments].base_dir, but the paths here anchor only against the explicit flag, with no
     # settings load (check's settings legs load settings later; the other three commands load them
-    # in _offline_env_values when given --env).
+    # in _offline_env_values when given --env). The AC-3 check below loads them for its window only.
     root = resolve_project_root(args.project_root, cwd=cwd)
     config_dir = anchor_under_root(args.config, root, cwd=cwd)
     assert config_dir is not None  # args.config always has a string default
@@ -1565,10 +1572,65 @@ def _resolve_offline_anchor(
         and not deferred
     ):
         env_dir = _env_dir_name(service_config)
-        rc = _check_env_file_present(config_dir, root, args.env, env_dir)
+        rc = _check_env_file_present(
+            config_dir,
+            root,
+            args.env,
+            env_dir,
+            archive_window_days=_offline_archive_window(args, service_config),
+        )
         if rc is not None:
             return rc
     return config_dir, service_config
+
+
+def _offline_cli(args: argparse.Namespace) -> dict[str, dict[str, object]]:
+    """The settings overrides serve applies for these flags: ``--env`` as ``[ai].environment``,
+    ``--project-root`` as ``[environments].base_dir``."""
+    cli: dict[str, dict[str, object]] = {"ai": {"environment": args.env}}
+    if args.project_root is not None:
+        cli["environments"] = {"base_dir": args.project_root}
+    return cli
+
+
+#: The environment variables that can set the archive window serve judges by, which an offline
+#: command cannot see in serve's own environment (BACKLOG #5775).
+_WINDOW_ENV_PREFIX = "MEFOR_RETENTION_"
+_WINDOW_ENV_NAMES = frozenset({"MEFOR_SECURITY_ALLOW_KEEPING_PHI_INDEFINITELY"})
+
+
+def _offline_archive_window(args: argparse.Namespace, service_config: str | None) -> int | None:
+    """The ``[retention].processed_archive_days`` serve's retention gate would leave, for the AC-3
+    check (BACKLOG #5775), or None, which counts every setting the archive sweep could read.
+
+    It is read only from an explicit ``--service-config``, which serve given the same flag anchors
+    as :func:`_resolve_offline_anchor` does, loaded with no default file (``default_file=False``,
+    as ``check``'s settings legs load, vault BACKLOG #2355) and with this shell's ``MEFOR_RETENTION_*``
+    and ``MEFOR_SECURITY_ALLOW_KEEPING_PHI_INDEFINITELY`` variables left out, since serve's own
+    environment may differ. Without ``--service-config``, and where the file does not load, it is
+    None. What it still does not see includes at least serve's own environment: a service whose
+    environment sets the window differently from the file is judged here by the file alone."""
+    import os
+
+    from pydantic import ValidationError
+
+    from messagefoundry.config.retention_classification import effective_window_days
+    from messagefoundry.config.settings import load_settings
+
+    if args.service_config is None or service_config is None:
+        return None
+    environ = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.upper().startswith(_WINDOW_ENV_PREFIX) and name.upper() not in _WINDOW_ENV_NAMES
+    }
+    try:
+        settings = load_settings(
+            config_path=service_config, cli=_offline_cli(args), environ=environ, default_file=False
+        )
+    except (FileNotFoundError, ValueError, ValidationError, OSError, RecursionError):
+        return None  # the command's own load reports the fault; here it only means "unknown"
+    return effective_window_days(settings, "processed_archive_days")
 
 
 def _offline_env_values(
@@ -1608,11 +1670,8 @@ def _offline_env_values(
 
     if args.env is None:
         return None
-    cli: dict[str, dict[str, object]] = {"ai": {"environment": args.env}}  # as serve --env
-    if args.project_root is not None:
-        cli["environments"] = {"base_dir": args.project_root}  # as serve applies the flag
     # The detail is not printed here: see the refusal below.
-    settings, _ = _load_service_settings(service_config, cli=cli)
+    settings, _ = _load_service_settings(service_config, cli=_offline_cli(args))
     if settings is None:
         # Settings that do not load name no value dir, so under an explicit --project-root the
         # settings-free pre-check runs first: a graph with env() and no value file still exits 2,
@@ -1648,6 +1707,8 @@ def _offline_env_values(
             root,
             args.env,
             dir_name,
+            # The window serve's retention gate would leave on these settings (BACKLOG #5775).
+            archive_window_days=_offline_archive_window(args, service_config),
             anchor=(
                 "the explicit --project-root"
                 if args.project_root is not None
@@ -1733,11 +1794,14 @@ def _check_env_file_present(
     *,
     anchor: str = "the explicit --project-root",
     remedy: str = "--project-root",
+    archive_window_days: int | None = None,
 ) -> int | None:
     """Hard-fail (return exit 2) if the graph references ``env()`` but ``<root>/<env_dir>/<env>.toml``
     is absent; otherwise ``None``. ``env_dir`` is ``[environments].dir`` (default ``environments``),
     read from the resolved service config so a custom value-dir name is honored, not false-failed.
-    ``anchor`` names where ``root`` came from, and ``remedy`` what to drop, in the message."""
+    ``anchor`` names where ``root`` came from, and ``remedy`` what to drop, in the message.
+    ``archive_window_days`` is :func:`~messagefoundry.config.anchor.graph_references_env`'s; the
+    default, ``None``, counts every setting the archive sweep could read (BACKLOG #5775)."""
     from messagefoundry.config.anchor import graph_references_env
     from messagefoundry.config.wiring import WiringError, load_config
 
@@ -1749,7 +1813,7 @@ def _check_env_file_present(
         # (e.g. an unreadable codesets dir) is swallowed best-effort, matching _graph_references_env_safe
         # — the subcommand's own load reports the real error, this pre-check must never raise a traceback.
         return None
-    if not graph_references_env(reg):
+    if not graph_references_env(reg, archive_window_days=archive_window_days):
         return None  # zero-env() deployment: the silent-empty contract is preserved (AC-3).
     # The one rule serve's load uses, so a dir or --env that leaves the root is refused here too
     # rather than stated outside it (BACKLOG #5322).
@@ -1767,20 +1831,23 @@ def _check_env_file_present(
     return None
 
 
-def _graph_references_env_safe(config_dir: str) -> tuple[bool, Registry | None]:
+def _graph_references_env_safe(
+    config_dir: str, *, archive_window_days: int | None = None
+) -> tuple[bool, Registry | None]:
     """Whether the loaded graph references ``env()`` — best-effort, never raises. A config that doesn't
     load returns ``False`` (the engine's own load reports the real error); used only to gate the ADR
     0050 advisory/fail-loud diagnostics, so a load hiccup must not abort serve here.
 
     Also returns the graph it loaded, ``None`` where none loaded. ``load_config`` executes the
     operator's config modules, so ``serve`` hands that graph to the API lifespan's first load rather
-    than have the modules run a second time on one boot (BACKLOG #5391, S19-75)."""
+    than have the modules run a second time on one boot (BACKLOG #5391, S19-75).
+    ``archive_window_days`` is :func:`~messagefoundry.config.anchor.graph_references_env`'s."""
     from messagefoundry.config.anchor import graph_references_env
     from messagefoundry.config.wiring import WiringError, load_config
 
     try:
         registry = load_config(config_dir)
-        return graph_references_env(registry), registry
+        return graph_references_env(registry, archive_window_days=archive_window_days), registry
     except (WiringError, FileNotFoundError, OSError):
         return False, None
 
@@ -1808,6 +1875,7 @@ def _emit_anchor_diagnostics(
     service_config: str | None,
     store_path: str,
     env_values_empty: bool,
+    archive_window_days: int | None = None,
 ) -> tuple[int | None, Registry | None]:
     """The three ADR 0050 §2 startup diagnostics (paths only, PHI-safe; once at boot, not per reload).
 
@@ -1818,7 +1886,8 @@ def _emit_anchor_diagnostics(
 
     * **AC-3 (ERROR / exit 2):** an EXPLICIT root is set, the graph references ``env()``, and the
       resolved ``<env>.toml`` is absent. The only new hard failure — scoped so a zero-``env()`` graph or
-      a no-root launch keeps the shipped silent-empty contract.
+      a no-root launch keeps the shipped silent-empty contract. ``archive_window_days`` is the
+      effective ``[retention].processed_archive_days`` (:func:`_graph_references_env_safe`).
     * **AC-4 (WARNING):** a root is set and CWD ≠ the resolved root — name the four members so an
       operator can confirm they agree (the wrong-DB / wrong-root footgun made visible, not refused).
     * **AC-5 (WARNING):** NO root, the launch dir is detectably not a config root, and the resolved
@@ -1830,7 +1899,9 @@ def _emit_anchor_diagnostics(
         loaded: Registry | None = None
         references_env = False
         if not env_file.is_file():
-            references_env, loaded = _graph_references_env_safe(config_dir)
+            references_env, loaded = _graph_references_env_safe(
+                config_dir, archive_window_days=archive_window_days
+            )
         if references_env:
             print(
                 f"error: the graph references env() but no value file was found at {env_file} under "
@@ -5332,6 +5403,9 @@ def _serve(args: argparse.Namespace) -> int:
         service_config=service_config,
         store_path=settings.store.path,
         env_values_empty=env_values_empty,
+        # BACKLOG #5775: the window the retention gate above left, which create_managed_app hands
+        # the retention runner (anchor._iter_settings_values says what it decides).
+        archive_window_days=settings.retention.processed_archive_days,
     )
     if rc is not None:
         return rc
@@ -6444,6 +6518,10 @@ def _graph(args: argparse.Namespace) -> int:
                 "receives_from": in_names("inbound", name, "handler"),
                 # Non-empty only for a Loopback inbound — the outbounds whose reingress_to names it.
                 "reingressed_from": in_names("inbound", name, "outbound", "reingress_to"),
+                # True when a reply_from set to a non-string leaves this inbound's edges incomplete.
+                # Never true on a graph load_config returned, which refuses one; only a registry
+                # changed after the load can set it.
+                "dynamic": graph.is_dynamic("inbound", name),
             }
             for name, c in reg.inbound.items()
         ],
@@ -6461,6 +6539,9 @@ def _graph(args: argparse.Namespace) -> int:
                 "edges": edges_out("outbound", name),
                 # The Http inbounds whose reply_from names this outbound (ADR 0154 D4).
                 "replies_to": in_names("outbound", name, "inbound", "reply_from"),
+                # True when a reingress_to set to a non-string leaves this outbound's edges incomplete.
+                # Never true on a loaded graph either, as for the inbound flag above.
+                "dynamic": graph.is_dynamic("outbound", name),
             }
             for name, c in reg.outbound.items()
         ],
@@ -8921,7 +9002,7 @@ def _key_file_access_gate(
     path: str,
     *,
     what: str,
-    remedy: str,
+    remedy: str | Callable[[], str],
     enforcing: bool,
     absent_ok: bool = False,
     engine_owned: bool = False,
@@ -8932,7 +9013,8 @@ def _key_file_access_gate(
     preflight for connection key files applies too (BACKLOG #3402). Under
     ``[security].enforcement = enforce`` a problem is an error and the answer is ``False``; under
     ``warn`` it is a warning and the start goes on. ``what`` names the file for the operator and
-    ``remedy`` says what to do about it. With ``absent_ok`` a missing file passes, for the loader
+    ``remedy`` says what to do about it, or is called for that text only when a problem is
+    reported, under ``warn`` as under ``enforce``. With ``absent_ok`` a missing file passes, for the loader
     to fail on. ``engine_owned`` is :func:`key_file_problem`'s, for a file only the engine writes."""
     from messagefoundry.config.key_file_access import key_file_problem
 
@@ -8993,12 +9075,29 @@ def _engine_account_name() -> str:
         return str(uid)
 
 
-def _generated_tls_key_remedy(state_dir: Path) -> str:
+def _generated_tls_key_remedy(state_dir: Path, *, file_backed_store: bool = True) -> str:
     """What :func:`_generated_tls_key_gate` tells the operator to do. It also covers the store
     directory the key sits in, which the check judges on every platform (vault BACKLOG #5636,
     #5657): on POSIX with the commands to fix its mode and owner, the path shell-quoted so they can
-    be pasted as printed, and on Windows in words, since a new pair would land in it again."""
+    be pasted as printed, and on Windows in words, since a new pair would land in it again.
+
+    ``file_backed_store`` is ``False`` for a PostgreSQL or SQL Server store, which keeps no data
+    in that directory: the pair is still minted beside ``[store].path``, unused for data there, so
+    the remedy says which directory that is rather than calling it the store's (vault BACKLOG
+    #5656)."""
     import shlex
+
+    if file_backed_store:
+        holder, place = "that is the store's directory", "the store"
+    else:
+        # The folder that holds the store path, as --db or [store].path names it, though such a
+        # store keeps no data there (api.tls.generated_state_dir).
+        holder = (
+            "that is the directory the engine mints its own pair in, the folder that holds its "
+            "store path (--db, or [store].path), which a PostgreSQL or SQL Server store keeps no "
+            "data in"
+        )
+        place = "that store path"
 
     remedy = (
         "Where the refusal names who owns the key itself, rather than the directory that "
@@ -9010,11 +9109,11 @@ def _generated_tls_key_remedy(state_dir: Path) -> str:
     if sys.platform != "win32":
         directory = shlex.quote(str(state_dir))
         remedy += (
-            "Where the refusal names the directory that holds it, that is the store's directory. "
+            f"Where the refusal names the directory that holds it, {holder}. "
             f"Where it names the directory's mode, remove the write bits: chmod go-w {directory}. "
             "Where it names the directory's owner, give it to the account the engine runs as: "
             f"chown {shlex.quote(_engine_account_name())} {directory}. "
-            "Where it names a link on its path, keep the store where no link above it, or folder "
+            f"Where it names a link on its path, keep {place} where no link above it, or folder "
             "holding or above one, is owned by an account other than root or the engine's own "
             "or may be written by a group or other without the sticky bit, since a new pair would be "
             "minted in the same place. Where it names a mount type, a part of the key's path is on that "
@@ -9023,11 +9122,11 @@ def _generated_tls_key_remedy(state_dir: Path) -> str:
         )
     else:
         remedy += (
-            "Where the refusal names the directory that holds it, that is the store's directory: "
-            "remove a broad group's right to delete files in it or change its access list, and "
+            f"Where the refusal names the directory that holds it, {holder}. In that "
+            "directory, remove a broad group's right to delete files in it or change its access list, and "
             "give it an owner that is not such a group. Where it names a folder, junction or link "
-            "on its path, keep "
-            "the store where no junction or link above it, or folder holding or above one, can be "
+            f"on its path, keep {place} "
+            "where no junction or link above it, or folder holding or above one, can be "
             "changed by an account the check does not trust (it trusts at least SYSTEM and "
             "Administrators, and the engine's own account unless it is Local service or Network "
             "service, or cannot be read). A new pair would be minted in the same place again. "
@@ -9045,6 +9144,7 @@ def _generated_tls_key_gate(settings: ServiceSettings, state_dir: Path, *, enfor
     or re-granted since. Only the generated pair, as the plan names it: an operator's own
     ``[api].tls_key_file`` is judged by :func:`_operator_tls_key_gate`."""
     from messagefoundry.api.tls import plan_api_tls_material
+    from messagefoundry.config.settings import StoreBackend
 
     plan = plan_api_tls_material(settings.api, state_dir=state_dir)
     if plan.source != "generated" or plan.key_file is None:
@@ -9052,7 +9152,11 @@ def _generated_tls_key_gate(settings: ServiceSettings, state_dir: Path, *, enfor
     return _key_file_access_gate(
         plan.key_file,
         what=f"the generated TLS private key {plan.key_file}",
-        remedy=_generated_tls_key_remedy(state_dir),
+        # Built only for a refusal: the POSIX remedy reads the engine's account name, which a
+        # passing start need not look up (vault BACKLOG #5656).
+        remedy=lambda: _generated_tls_key_remedy(
+            state_dir, file_backed_store=settings.store.backend == StoreBackend.SQLITE
+        ),
         enforcing=enforcing,
         engine_owned=True,  # only the engine mints this key, so its owner is vetted
     )
@@ -10711,7 +10815,6 @@ def _provision_admin(args: argparse.Namespace) -> int:
     from messagefoundry.api.auth_models import _NAME_MAX
     from messagefoundry.auth.policy import BreachCorpusUnavailable, PasswordPolicy
     from messagefoundry.auth.service import (
-        _BLANK_USERNAME_REFUSAL,
         HOLDER_NOTICE_DISPATCHED,
         HOLDER_NOTICE_NO_CHANNEL,
         HOLDER_NOTICE_NO_PRIOR_ADDRESS,
@@ -10721,6 +10824,7 @@ def _provision_admin(args: argparse.Namespace) -> int:
         _is_integrity_refusal,
         provision_notify_email,
     )
+    from messagefoundry.auth.usernames import BLANK_USERNAME_REFUSAL
     from messagefoundry.config.anchor import anchor_settings_store_path
     from messagefoundry.config.settings import (
         KEYLESS_REFUSED_BY_UNREAD_KEY,
@@ -10749,7 +10853,7 @@ def _provision_admin(args: argparse.Namespace) -> int:
     # /users/directory` and an AD sign-in that creates its mirror row do not apply it either.
     username = args.username.strip()
     if not username:
-        return _emit_error(_BLANK_USERNAME_REFUSAL, as_json=args.json)
+        return _emit_error(BLANK_USERNAME_REFUSAL, as_json=args.json)
     if len(username) > _NAME_MAX:
         return _emit_error(f"the username is longer than {_NAME_MAX} characters", as_json=args.json)
     # Read before the strip, as the console's bound reads the raw request body: stripped first, a
@@ -13135,6 +13239,27 @@ class _UploadsRootLost(Exception):
     (BACKLOG #4940). Raised before the audit roll, so the run stops short of it."""
 
 
+class _StrayDirectoryMapSeals(Exception):
+    """``rotate-key``'s open found ``authority_set_seal`` rows under names no re-seal pass reaches,
+    with a seal that is not under the active key (vault BACKLOG #5635, owner ruling 2026-11-28).
+    Raised from the open's ``before_first_write`` hook, so before the rotation record opens."""
+
+    def __init__(self, names: list[object]) -> None:
+        super().__init__(len(names))
+        self.names = names
+
+
+class _SealsAppeared(Exception):
+    """``rotate-key`` read more user, role, open approval or directory-map seals under another key
+    than its re-seal passes refused (vault BACKLOG #5635, :attr:`ResealOutcome.appeared`), after
+    the store pass or right before the audit roll. Raised before the roll, so the run stops short
+    of it, as for :class:`_UploadsRootLost`."""
+
+    def __init__(self, outcome: ResealOutcome) -> None:
+        super().__init__(outcome.appeared)
+        self.outcome = outcome
+
+
 def _uploads_root_refusal(uploads_dir: str) -> str | None:
     """Why ``rotate-key`` refuses the configured uploads directory, or ``None`` (BACKLOG #4940).
     Checked before anything is written, so a refusal costs nothing, the audit roll included. Why a
@@ -13255,7 +13380,7 @@ def _rotate_key(args: argparse.Namespace) -> int:
     from messagefoundry.last_resort import run_guarded
     from messagefoundry.store.base import StoreNotFoundError, open_store, resolve_active_key
     from messagefoundry.store.crypto import CipherError
-    from messagefoundry.store.row_seal import ResealOutcome
+    from messagefoundry.store.row_seal import RowSealer
     from messagefoundry.store.store import audit_roll_refused_for_good
     from messagefoundry.uploads import ResealResult, UploadStore
 
@@ -13405,6 +13530,16 @@ def _rotate_key(args: argparse.Namespace) -> int:
             # so a kill after it, the open's own writes and either data pass
             # included, leaves any record it opened open until a run closes it.
             nonlocal record_named
+            # Vault BACKLOG #5635, owner ruling 2026-11-28 ("Refuse at pre-flight"): a directory-map
+            # row no re-seal pass reaches, with a seal not under the active key, stops the run
+            # here, before the rotation record opens.
+            sealer_of = getattr(opening, "row_sealer", None)
+            strays_of = getattr(opening, "stray_directory_map_seals", None)
+            sealer = sealer_of() if callable(sealer_of) else None
+            if isinstance(sealer, RowSealer) and callable(strays_of):
+                stray = [name for name, seal in await strays_of() if not sealer.is_active(seal)]
+                if stray:
+                    raise _StrayDirectoryMapSeals(stray)
             # Every backend's store has cipher_info(); the hook is typed for any of them.
             info = getattr(opening, "cipher_info", None)
             key = info().active_key_id if callable(info) else None
@@ -13420,6 +13555,10 @@ def _rotate_key(args: argparse.Namespace) -> int:
             # Vault BACKLOG #5635: what the store pass left under a key it holds and could not
             # re-seal, for the note below. A record under a key it does not hold aborted the pass.
             seals = store.reseal_outcome()
+            if seals.appeared:
+                # One written during the run may be sound and under the prior key: stop before
+                # the one-way audit roll, so nothing is rolled, stamped or closed.
+                raise _SealsAppeared(seals)
             # BACKLOG #1169: the uploaded-file store is the OTHER surface this cipher covers, and it
             # had no rotation of any kind — a rotation re-sealed every database cell and left every
             # uploaded file under the retired key, so the operator's next step (dropping that key)
@@ -13439,8 +13578,14 @@ def _rotate_key(args: argparse.Namespace) -> int:
                 # BACKLOG #4940: stop before the one-way audit roll, as a listing error the pass let
                 # escape did before the pass caught it. The owner ruling of 2026-10-30 rolls on a
                 # skip, and this is not one: the pass reached no upload at all. Nothing below runs,
-                # so the chain stays on the prior key, nothing is stamped and the record stays open.
+                # so the chain stays on the prior key, nothing is stamped and a record this run
+                # opened stays open.
                 raise _UploadsRootLost
+            # Vault BACKLOG #5635: read the seals again, so one written during the uploads pass
+            # also stops the run before the roll.
+            seals = await store.recheck_reseal_outcome()
+            if seals.appeared:
+                raise _SealsAppeared(seals)
             # BACKLOG #1904: the audit chain is the third surface the key covers. Its rows are never
             # re-MAC'd (the off-box tee and every recorded anchor hold those values); instead the chain
             # gets a range under the NEW key, whose first row commits to a digest of the old range, so
@@ -13540,7 +13685,8 @@ def _rotate_key(args: argparse.Namespace) -> int:
         return 2
     except _UploadsRootLost:
         # BACKLOG #4940. Exit 1, not 2: the store pass has already re-encrypted under the active key
-        # and the rotation record is open, so this run changed things. See ResealResult.root_missing.
+        # and any rotation record it opened stays open, so this run changed things. See
+        # ResealResult.root_missing.
         print(
             f"error: rotation aborted -- the uploads directory {uploads_shown} "
             "([store].uploads_dir) could be listed when this run started and could not be by its "
@@ -13549,9 +13695,54 @@ def _rotate_key(args: argparse.Namespace) -> int:
             "an empty one. The causes include at least a volume that went offline or was "
             "unmounted, a directory that was moved and a right to list it that was taken away. "
             "The run stopped before its audit chain step, so the audit chain did not roll, the "
-            "key's rotation date was not stamped, and the rotation stays open. Fix the cause and "
+            "key's rotation date was not stamped, and a rotation record this run opened stays open. "
+            "Fix the cause and "
             "re-run rotate-key BEFORE retiring any prior key "
             "(MEFOR_STORE_ENCRYPTION_KEYS_RETIRED).",
+            file=sys.stderr,
+        )
+        return 1
+    except _SealsAppeared as exc:
+        # Vault BACKLOG #5635. Exit 1, as above: the store pass has re-encrypted under the active
+        # key. A seal its re-seal passes refused is not counted, so a re-run with nothing else
+        # writing does not meet this again on its account.
+        found = exc.outcome
+        unheld = (
+            f" {found.unheld} of them name a seal key this run does not hold (seal key id(s) "
+            f"{', '.join(found.unheld_key_ids)} in {', '.join(found.unheld_tables)}): supply "
+            "that key in MEFOR_STORE_ENCRYPTION_KEYS_RETIRED for the re-run, or, where no key you "
+            "hold opens the record, recreate or remove it."
+            if found.unheld
+            else ""
+        )
+        print(
+            f"error: rotation aborted -- {found.appeared} user, role, open approval or "
+            "directory-map record(s) were found sealed under a key other than the active one, "
+            "more than the store pass's re-seal passes refused; each may still be sealed "
+            "under a prior key." + unheld + " The run stopped before its audit chain step, so "
+            "the audit chain did not roll and the key's rotation date was not stamped; uploaded "
+            "files may not have been re-sealed, and a rotation record this run opened stays "
+            "open. Stop every engine using this store and re-run rotate-key BEFORE retiring any "
+            "prior key (MEFOR_STORE_ENCRYPTION_KEYS_RETIRED).",
+            file=sys.stderr,
+        )
+        return 1
+    except _StrayDirectoryMapSeals as exc:
+        # Vault BACKLOG #5635, owner ruling 2026-11-28. Names are stored values, so each is shown
+        # through repr, which escapes any control character.
+        texts = [name for name in exc.names if isinstance(name, str)]
+        others = [
+            "NULL" if name is None else type(name).__name__
+            for name in exc.names
+            if not isinstance(name, str)
+        ]
+        shown = ", ".join([repr(name) for name in texts] + [f"a {kind} name" for kind in others])
+        print(
+            f"error: rotation refused -- the authority_set_seal table holds {len(exc.names)} "
+            f"directory-map row(s) under a name no re-seal pass reaches (name {shown}), with a "
+            "seal that is malformed or under a key other than the active one. rotate-key cannot "
+            "re-seal such a row. Remove each such row from the authority_set_seal table with "
+            "every engine stopped. Then re-run rotate-key.",
             file=sys.stderr,
         )
         return 1
@@ -13660,8 +13851,8 @@ def _rotate_key(args: argparse.Namespace) -> int:
             "as they are: their seal names a key this run holds other than the active one, or is "
             "malformed. The causes include at least a change made outside the store and, if an "
             "engine was still running, a write it made during this run. A record changed outside "
-            "the store is refused on every read and no key re-seals it, so it does not hold this "
-            "rotation open; recreate or remove it. A write an engine made during this run may be "
+            "the store is refused on every read and no key re-seals it; recreate or remove it. "
+            "A write an engine made during this run may be "
             "sound and still under the prior key: stop every engine using this store and re-run "
             "before dropping that key. A re-run may count such a record again; do not remove an "
             "account on this count alone."
@@ -13953,11 +14144,21 @@ def _cipher_audit(args: argparse.Namespace) -> int:
 
     A server store's schema is the build's, so every cell of the inventory asked for must be
     visible in its catalog read. One that is not, a table or a column, was not read, at least
-    because the login lacks a grant on it: that is NOT_COVERED, never a PASS over the rest.
+    because the login lacks a grant on it: that is NOT_COVERED, never a PASS over the rest. So is
+    at least a PostgreSQL table whose row-level security may hide rows from the login, or one
+    whose row-security catalog read failed; it is read, and may not be read whole (BACKLOG #1719
+    item 35). ``--json`` names those tables in ``row_filtered``: a list where the row filter was
+    read, empty when none applies, and ``null`` where no row filter was read, at least on SQLite,
+    on SQL Server, whose security policies are not read, and on an open refused before any
+    catalog read. ``hidden`` lists the cells the catalog did not show.
 
-    Exit 0 PASS, 1 FAIL, 2 could not start, 3 NOT_COVERED (a server store whose catalog hides an
-    expected cell), 4 KEY_MISMATCH (a sealed value and no key resolved, the usual cause being a
-    shell without the service's key). A FAIL or KEY_MISMATCH the visible cells earn leads 3."""
+    Exit 0 PASS, 1 FAIL, 2 could not start, 3 NOT_COVERED (at least a server store whose catalog
+    hides an expected cell, or whose rows a row filter may hide), 4 KEY_MISMATCH (a sealed value and
+    no key resolved, the usual cause being a shell without the service's key). A FAIL or
+    KEY_MISMATCH the visible cells earn leads 3. A keyless open of a server store whose audit log
+    is empty is refused as one that would start a keyless audit chain; where a read-only probe
+    then finds the store holds keyed cells, that is KEY_MISMATCH, as on SQLite, and otherwise the
+    refusal is could not start."""
     from messagefoundry.config.settings import StoreBackend, keyless_opt_out_refusal
     from messagefoundry.last_resort import run_guarded
     from messagefoundry.redaction import safe_exc
@@ -13967,6 +14168,7 @@ def _cipher_audit(args: argparse.Namespace) -> int:
         audit_chain_read_errors,
         build_store_cipher,
         is_store_shape_error,
+        open_cipher_walk_probe,
         open_store,
     )
     from messagefoundry.store.cipher_cells import (
@@ -13982,10 +14184,11 @@ def _cipher_audit(args: argparse.Namespace) -> int:
         cell_present,
         connect_readonly,
         server_cell_present,
+        server_row_filtered,
         server_walk_tables,
         store_tables,
     )
-    from messagefoundry.store.crypto import CipherError, StoreKeylessError
+    from messagefoundry.store.crypto import CipherError, IdentityCipher, StoreKeylessError
 
     as_json = bool(args.json)
     cli: dict[str, dict[str, object]] = {}
@@ -14036,8 +14239,6 @@ def _cipher_audit(args: argparse.Namespace) -> int:
     # A VACUUM or other schema change stopped the SQLite walk, so a rowid locator may have moved.
     interrupted = False
     audit = CipherAudit()
-    # A server store's cells, and its `keyed_surface`, that its catalog read did not show this login.
-    hidden: list[str] = []
     server = store.backend != StoreBackend.SQLITE
     # How a cell the walk did not read is named: a server schema is the build's own, so one there is
     # hidden from this login rather than missing (see NOT_COVERED below).
@@ -14079,7 +14280,36 @@ def _cipher_audit(args: argparse.Namespace) -> int:
         label = _store_label(store)
         walk_errors = audit_chain_read_errors()
 
-        async def run_server() -> tuple[bool, CipherAudit, str | None, list[str]] | None:
+        async def keyed_behind_the_refusal(
+            posture: HopPosture | None, refusal: KeylessAuditChainRefused
+        ) -> CipherAudit | None:
+            # A read-only walk under the identity cipher, on the probe handle, which writes
+            # nothing and starts no chain (`open_cipher_walk_probe`): its audit when its
+            # `keyed_surface` row or first sealed value found the key mismatch, with the cells
+            # and tables its catalog read could not cover, or None. A probe that fails before
+            # finding one says nothing, so the refusal is reported as it is. A close that fails
+            # after the walk found one keeps it, as `check-privileges` keeps an observed grant.
+            found: CipherAudit | None = None
+            try:
+                async with open_cipher_walk_probe(store, posture=posture) as probe:
+                    found = await audit_server_cipher_cells(
+                        probe, IdentityCipher(), cells=cells, chunk_rows=chunk_rows
+                    )
+            except Exception as exc:  # noqa: BLE001 -- the probe only names why; never exit 1
+                # Whatever it is, a link, a refusal or a defect, the refusal stands as exit 2,
+                # the probe's one other answer, and the class is logged for whoever looks.
+                logging.getLogger(__name__).warning(
+                    "cipher-audit: could not read whether the refused store holds keyed cells (%s)",
+                    type(exc).__name__,
+                )
+            if found is None or found.key_mismatch is None:
+                return None
+            found.key_mismatch = _keyed_refusal_mismatch(
+                found.key_mismatch, key_named=refusal.key_named
+            )
+            return found
+
+        async def run_server() -> tuple[bool, CipherAudit, str | None] | None:
             _warn_on_an_unrevoked_store_hop(settings)  # serve's WARNING at warn (#2532)
             # Bound, as `audit-verify` binds it, so the posture census reads the name it passes.
             posture = _command_hop_posture(settings)
@@ -14100,13 +14330,19 @@ def _cipher_audit(args: argparse.Namespace) -> int:
             except StoreKeylessError as exc:
                 # A keyless open of a keyed store refused by the open itself: the key, not the
                 # store, so KEY_MISMATCH as the SQLite branch and the full restore-verify say it.
-                return False, CipherAudit(key_mismatch=safe_exc(exc)), None, []
+                return False, CipherAudit(key_mismatch=safe_exc(exc)), None
+            except KeylessAuditChainRefused as refusal:
+                # The #1916 guard refused, and stands. Only why is asked: a store holding keyed
+                # cells is the key's mistake, KEY_MISMATCH as SQLite says it, and a fresh one
+                # stays could not start (BACKLOG #1719 item 22).
+                keyed_audit = await keyed_behind_the_refusal(posture, refusal)
+                if keyed_audit is None:
+                    raise
+                return False, keyed_audit, None
             except (RuntimeError, ValueError) as exc:
                 # Nothing was read, so never the FAIL a dispatch floor's exit 1 would read as: at
                 # least a missing driver extra, or an engine refusal of this open. Could not start.
-                if isinstance(
-                    exc, (_StoreOpenRefused, KeylessAuditChainRefused, StoreNotFoundError)
-                ):
+                if isinstance(exc, (_StoreOpenRefused, StoreNotFoundError)):
                     raise
                 raise _StoreUnreachable() from exc
             try:
@@ -14118,16 +14354,12 @@ def _cipher_audit(args: argparse.Namespace) -> int:
                     raise _StoreUnreachable() from exc
                 if not any(server_cell_present(c, columns) for c in cells):
                     return None
-                # The inventory's names, never the catalog's: what this login's catalog read did
-                # not show. `keyed_surface` too, since without it a keyed surface reads as never
-                # sealed and a keyless shell's key mismatch is not seen.
-                hidden = [
-                    f"{c.table}.{c.column}" for c in cells if not server_cell_present(c, columns)
-                ]
-                if "keyed_surface" not in columns:
-                    hidden.append("keyed_surface")
-                # Filled in place, so a walk that raises part way keeps what it had tallied and a
-                # failure found before the stop is still reported (BACKLOG #1719 item 1).
+                # After the visible-table check, so a store with nothing to audit says so. A read
+                # that fails names every table, so the run can still end NOT_COVERED, never PASS.
+                filtered = await server_row_filtered(source, cells, columns)
+                # Filled in place, so a walk that raises part way keeps what it had tallied, and
+                # the cells its catalog read hid (`CipherAudit.hidden`), and a failure found
+                # before the stop is still reported (BACKLOG #1719 items 1 and 9).
                 found = CipherAudit()
                 try:
                     await audit_server_cipher_cells(
@@ -14136,14 +14368,15 @@ def _cipher_audit(args: argparse.Namespace) -> int:
                         cells=cells,
                         chunk_rows=chunk_rows,
                         columns=columns,
+                        row_filtered=filtered,
                         into=found,
                     )
                 except walk_errors as exc:
                     error: Exception = exc
                 except key_service_down as exc:
-                    return server_cipher.encrypts, found, stopped_by_key_service(exc), hidden
+                    return server_cipher.encrypts, found, stopped_by_key_service(exc)
                 else:
-                    return server_cipher.encrypts, found, None, hidden
+                    return server_cipher.encrypts, found, None
                 if is_store_shape_error(error) and failing_value(found) is None:
                     # A table, column or grant the read needs, as `audit-verify` splits it:
                     # nothing about a row, so could not start rather than FAIL.
@@ -14151,7 +14384,7 @@ def _cipher_audit(args: argparse.Namespace) -> int:
                 # Part way: a lost connection, a timeout, a value the driver cannot read, or a
                 # grant the walk met after it had found a failing value. The rendering is the
                 # error's class and SQLSTATE, never a row's content.
-                return server_cipher.encrypts, found, _store_error_text(error), hidden
+                return server_cipher.encrypts, found, _store_error_text(error)
             finally:
                 await _close_store_quietly(handle)
 
@@ -14176,7 +14409,7 @@ def _cipher_audit(args: argparse.Namespace) -> int:
                 as_json=as_json,
             )
             return 2
-        keyed, audit, stopped, hidden = outcome
+        keyed, audit, stopped = outcome
     else:
         path = store.path
         if not Path(path).is_file():
@@ -14252,11 +14485,8 @@ def _cipher_audit(args: argparse.Namespace) -> int:
     elif failing is not None:
         status, code = "FAIL", 1
         reason = failing[0]
-    elif hidden:
-        # A server schema is the build's own, so an expected cell the catalog read did not show
-        # was hidden from this login (at least a missing grant) rather than never created. Its
-        # values were not read, so the store is not audited whole and cannot PASS. The names come
-        # from the inventory, never from a row.
+    elif audit.not_whole:
+        # Not audited whole, so never a PASS: `CipherAudit.hidden` and `.row_filtered` say why.
         status, code = "NOT_COVERED", 3
         reason = (
             f"{audit.opened} sealed value(s) in the visible cells decrypted and authenticated, but "
@@ -14285,15 +14515,46 @@ def _cipher_audit(args: argparse.Namespace) -> int:
             )
         if audit.absent and not server:
             reason += f"; {unread}, so not read: {', '.join(audit.absent)}"
-    if hidden:
-        # On every verdict, so a key or a lost connection fixed first does not hide a grant gap
-        # until a second run.
+    if audit.hidden:
+        # On every verdict whose run read the catalog, so a key or a lost connection fixed first
+        # does not hide a grant gap until a second run. An open the store refused as keyless
+        # read no catalog, so that KEY_MISMATCH names none; the probe behind the keyless-chain
+        # refusal read one, so its KEY_MISMATCH names what it saw.
         reason += (
-            f"; {len(hidden)} expected cipher table(s) or cell(s) are not visible in the catalog "
-            f"of {_store_label(store)} and were not read: {', '.join(hidden)}. At least a missing "
-            "grant on the table, or a schema behind this build, hides one: grant the login read "
-            "on it, or let the service's open migrate the store, and run again"
+            f"; {len(audit.hidden)} expected cipher table(s) or cell(s) are not visible in the "
+            f"catalog of {_store_label(store)} and were not read: {', '.join(audit.hidden)}. At "
+            "least a missing grant on the table or one of its columns, or a schema behind this "
+            "build, hides one: grant the login read on it, or let the service's open migrate the store, and run again"
         )
+    if audit.row_filtered and audit.row_filter == "failed":
+        # Beside the hidden cells, on every verdict whose run read the catalog, for the same
+        # reason. The read failed, so no role flag was learned: BYPASSRLS is not the fix.
+        reason += (
+            f"; the row-security catalog read of {_store_label(store)} failed, so every one of "
+            f"its {len(audit.row_filtered)} visible table(s) may hide rows from this login, and "
+            f"values in them may not have been read: {', '.join(audit.row_filtered)}. Grant the "
+            "login read on pg_catalog.pg_class and pg_catalog.pg_roles, check the link to the "
+            "store, and run again"
+        )
+    else:
+        # Named by the read, on every verdict whose run read the catalog: by the row-security
+        # rule, which a role can clear, or as unseen, which no role clears. Both where both.
+        by_rule = [t for t in audit.row_filtered if t not in audit.row_unseen]
+        if by_rule:
+            reason += (
+                f"; {len(by_rule)} table(s) of {_store_label(store)} may hide rows from this "
+                "login through row-level security, so values in them may not have been read: "
+                f"{', '.join(by_rule)}. Run it as a role that reads every row: a role with "
+                "BYPASSRLS, or the role that directly owns the table where the table does not "
+                "force row-level security; a superuser also does, but is not needed"
+            )
+        if audit.row_unseen:
+            reason += (
+                f"; {len(audit.row_unseen)} name(s) in {_store_label(store)} are a view, a "
+                "foreign table or another relation that is not an ordinary table, or have no "
+                "catalog row, so cipher-audit cannot see whether every row of them is read: "
+                f"{', '.join(audit.row_unseen)}. Audit the underlying tables instead"
+            )
 
     # A walk that stopped, on an error or on the key mismatch, prints no counts: what it counted
     # before the stop would read as the whole store's.
@@ -14310,6 +14571,12 @@ def _cipher_audit(args: argparse.Namespace) -> int:
                 "blob": audit.blob if counted else None,
                 "unmarked": audit.unmarked if counted else None,
                 "legacy": audit.legacy if counted else None,
+                # What the run could not cover, by name, so a script need not parse the reason.
+                "hidden": list(audit.hidden),
+                # null where no row filter was read, so an empty list always means "read, none".
+                "row_filtered": (
+                    None if audit.row_filter == "unread" else list(audit.row_filtered)
+                ),
                 "cells": [
                     {
                         "cell": t.name,
@@ -14595,10 +14862,10 @@ def _restore(args: argparse.Namespace) -> int:
     anchor_settings_store_path(settings, cwd=Path.cwd())
 
     try:
-        # `run_restore` carries no `allow_unencrypted` knob at all (unlike `run_restore_verify`): the
-        # downgrade guard (a plaintext archive on a box that has a store key) stays at its strictest on
-        # the one path that writes bytes to disk. It used to carry one this call withheld, and the
-        # refusal then prescribed a setting this path never read.
+        # `run_restore` carries no `allow_unencrypted` knob at all, nor since #5818 does
+        # `run_restore_verify`: the downgrade guard (a plaintext archive on a box that has a store
+        # key) has no opt-out. It used to carry one this call withheld, and the refusal then
+        # prescribed a setting this path never read.
         result = run_guarded(
             run_restore(
                 args.archive,
@@ -15327,7 +15594,6 @@ def _security(args: argparse.Namespace) -> int:
 
     from messagefoundry.config import security_edit
     from messagefoundry.config.settings import (
-        _REMOVED_KEYS,
         _SECURITY_PASSTHROUGH,
         AuthSettings,
         SecuritySettings,
@@ -15335,9 +15601,6 @@ def _security(args: argparse.Namespace) -> int:
         _auth_default,
         _auth_limit_loosenings,
         _env_overrides,
-        _removed_key_message,
-        _unknown_key_report,
-        _unknown_keys,
         security_loosenings,
     )
 
@@ -15596,39 +15859,6 @@ def _security(args: argparse.Namespace) -> int:
             )
         # Precise per-field error before we touch the file: validate the merged [security] view.
         merged = dict(security_edit.read_security(path))
-        # BACKLOG #5327: a null reset of a key [security] does not define, and the file does not
-        # carry, would change nothing, so reporting it as set would leave the loosening the
-        # operator meant to reset in place. A non-null unknown key is refused by the whole-file
-        # load; a null one never reaches it. One the file does carry may be reset, since removing
-        # it is the repair for a file the load refuses.
-        unknown = list(
-            _unknown_keys(
-                "security",
-                SecuritySettings,
-                {k: v for k, v in updates.items() if v is None and k not in merged},
-            )
-        )
-        if unknown:
-            # A removed key is named with the loader's own refusal for it, never a nearest
-            # spelling: for require_sign_in that would be require_mfa, another switch. It is
-            # built directly from the arguments, so the refusal names no environment variable.
-            removed = [
-                _removed_key_message(table, key, _REMOVED_KEYS[(table, key)], built_directly=True)
-                for table, key, _near in unknown
-                if (table, key) in _REMOVED_KEYS
-            ]
-            typos = [item for item in unknown if (item[0], item[1]) not in _REMOVED_KEYS]
-            parts = [
-                "refused, nothing written: a null value resets a [security] key, and resetting a "
-                "key that is neither a [security] key nor set in the file would change nothing."
-            ]
-            if typos:
-                parts.append(
-                    f"Not a [security] key: {_unknown_key_report(typos)}. Check the spelling "
-                    "against docs/CONFIGURATION.md."
-                )
-            parts.extend(removed)
-            return _emit_error(" ".join(parts), as_json=args.json)
         for key, value in updates.items():
             if value is None:
                 merged.pop(key, None)
@@ -15638,7 +15868,9 @@ def _security(args: argparse.Namespace) -> int:
             sec = SecuritySettings.model_validate(merged)
         except ValidationError as exc:
             return _emit_error(f"invalid [security] value: {exc}", as_json=args.json)
-        result = security_edit.set_security(path, updates, validate=validate)
+        result = security_edit.set_security(
+            path, updates, validate=validate, check_resets=_refuse_unknown_security_resets
+        )
         # The candidate the write validated, so the preview reports the posture the edit left.
         view = saved_sec[-1] if saved_sec else sec
         degraded = reread_failed[-1] if reread_failed else None
@@ -15649,6 +15881,43 @@ def _security(args: argparse.Namespace) -> int:
         return _emit_error(str(exc), as_json=args.json)
     _print_json(result, compact=args.json)
     return 0
+
+
+def _refuse_unknown_security_resets(keys: list[str]) -> None:
+    """The ``check_resets`` the ``security set`` CLI gives :func:`security_edit.set_security`: refuse
+    a null reset of a key [security] does not define (BACKLOG #5327). The editor calls it with the
+    null-reset keys the file does not carry, before its edit lock and again under it, so another
+    edit taking the same lock cannot let a misspelled reset through as unchanged. Such a reset would change nothing, and reporting
+    it as done would leave the loosening the operator meant to reset in place. A non-null unknown
+    key is refused by the whole-file load; a null one never reaches it."""
+    from messagefoundry.config.security_edit import SecurityEditError
+    from messagefoundry.config.settings import (
+        SecuritySettings,
+        _removed_keys_for,
+        _unknown_key_report,
+        _unknown_keys,
+    )
+
+    unknown = list(_unknown_keys("security", SecuritySettings, dict.fromkeys(keys)))
+    if not unknown:
+        return
+    # A removed key is named with the loader's own refusal for it, never a nearest spelling: for
+    # require_sign_in that would be require_mfa, another switch. It is built directly from the
+    # arguments, so the refusal names no environment variable.
+    refusals = _removed_keys_for(SecuritySettings)
+    removed = [refusals[key] for _table, key, _near in unknown if key in refusals]
+    typos = [item for item in unknown if item[1] not in refusals]
+    parts = [
+        "refused, nothing written: a null value resets a [security] key, and resetting a key "
+        "that is neither a [security] key nor set in the file would change nothing."
+    ]
+    if typos:
+        parts.append(
+            f"Not a [security] key: {_unknown_key_report(typos)}. Check the spelling against "
+            "docs/CONFIGURATION.md."
+        )
+    parts.extend(removed)
+    raise SecurityEditError(" ".join(parts))
 
 
 def _key_unresolved() -> tuple[type[Exception], ...]:
@@ -15968,6 +16237,23 @@ def _revoke_link_lost(exc: BaseException, *, network: bool) -> bool:
         # Setting a cause, by `raise ... from` or by assignment, also suppresses the context.
         link = None if link.__suppress_context__ else link.__context__
     return False
+
+
+def _keyed_refusal_mismatch(mismatch: str, *, key_named: bool) -> str:
+    """``cipher-audit``'s KEY_MISMATCH line behind the keyless-chain refusal (BACKLOG #1719 item
+    22): the refusal's configured-key cause first where it named one, then ``mismatch``'s own
+    line with what the refusal saw, an empty audit log, attached to it, and then any failure
+    line :func:`~messagefoundry.store.cipher_cells.with_first_failure` added after it."""
+    from messagefoundry.store.base import KEY_NAMED_UNRESOLVED
+    from messagefoundry.store.cipher_cells import FIRST_FAILURE_SEPARATOR
+
+    head, sep, tail = mismatch.partition(FIRST_FAILURE_SEPARATOR)
+    cause = f"{KEY_NAMED_UNRESOLVED}: " if key_named else ""
+    return (
+        f"{cause}{head}. The store's audit log also reads as empty to this login, though a keyed "
+        "store's holds at least its genesis row: the log may have been emptied, or its rows "
+        f"hidden from this login{sep}{tail}"
+    )
 
 
 def _emit_store_open_error(

@@ -186,7 +186,7 @@ def first_unconfirmed_signature(
 
     ``finding`` is what a context build could not confirm about the signatures of the CRLs in the
     file: one state per CRL, or a note that the judgment itself failed, or, since vault BACKLOG
-    #5896, a leaf hop's note of a verified CRL from a CA without ``cRLSign``. ``harden_crl_check``
+    #5896, a leaf hop's note of a verified or uncheckable CRL from a CA without ``cRLSign``. ``harden_crl_check``
     asks only once its build has succeeded, and logs only when this is True. It runs once per TLS
     context, and the Postgres store builds a context per connection, so a line per call would
     repeat for as long as the engine runs. This keeps the findings of one version of the file, the

@@ -909,3 +909,170 @@ def test_a_table_of_lists_iterated_by_key_is_rewritten(tmp_path: Path) -> None:
     assert plan.unresolved == ()
     apply_rename(plan)
     assert 'ROUTES = {"adt": ["OB_NEW", "OB_A"]}' in _text(config_dir)
+
+
+@pytest.mark.parametrize(
+    ("module", "body"),
+    [
+        # A module constant read through a builtin.
+        ('TARGET = "OB_OLD"\n', "    return Send(str(TARGET), msg)\n"),
+        # ... through a local lambda, and through a nested def.
+        ('TARGET = "OB_OLD"\n', "    pick = lambda: TARGET\n    return Send(pick(), msg)\n"),
+        (
+            'TARGET = "OB_OLD"\n',
+            "    def pick():\n        return TARGET\n    return Send(pick(), msg)\n",
+        ),
+        # A module-level lambda called bare.
+        ('PICK = lambda: "OB_OLD"\n', "    return Send(PICK(), msg)\n"),
+        # A followed helper whose own return goes through a builtin, a nested def or a lambda.
+        ('def _dest():\n    return str("OB_OLD")\n', "    return Send(_dest(), msg)\n"),
+        (
+            'def _dest():\n    def inner():\n        return "OB_OLD"\n    return inner()\n',
+            "    return Send(_dest(), msg)\n",
+        ),
+        (
+            'def _dest():\n    pick = lambda: "OB_OLD"\n    return pick()\n',
+            "    return Send(_dest(), msg)\n",
+        ),
+    ],
+)
+def test_a_name_read_through_a_call_the_scan_does_not_follow_reports_the_referrer(
+    tmp_path: Path, module: str, body: str
+) -> None:
+    """A role that takes the return of a builtin, a local lambda, a nested def or a module lambda
+    carries a value the scan never sees. The plan left ``"OB_OLD"`` in place and reported nothing,
+    so ``--apply`` renamed the outbound and the handler kept sending to the old name."""
+    config_dir = _write(
+        tmp_path,
+        {"mod.py": _HEAD + module + "\n" + _WIRE + '@handler("h_p")\ndef h_p(msg):\n' + body},
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == (_H_P,)
+
+
+def test_a_router_returning_a_name_through_a_builtin_reports_the_router(tmp_path: Path) -> None:
+    """The router variant: ``return [str(TARGET)]`` routes to the handler the constant names."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _HEAD + 'TARGET = "h_p"\n\n'
+            'inbound("IB_P", MLLP(port=2941), router="r_b")\n'
+            'outbound("OB_A", MLLP(host="127.0.0.1", port=6941))\n\n\n'
+            '@router("r_b")\ndef r_b(msg):\n    return [str(TARGET)]\n\n\n'
+            '@handler("h_p")\ndef h_p(msg):\n    return Send("OB_A", msg)\n'
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "handler", "h_p", "h_new")
+    assert plan.unresolved == (Reference("router", "r_b", "handler", "h_p"),)
+
+
+def test_a_table_name_read_through_a_builtin_reports_the_handler(tmp_path: Path) -> None:
+    """The table variant: ``code_set(str(TABLE))`` reads the table the constant names. Already
+    reported before the unfollowed-call rule; pinned so that rule's narrowing cannot lose it."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _HEAD + 'TABLE = "diets"\n\n' + _WIRE + '@handler("h_p")\ndef h_p(msg):\n'
+            "    code_set(str(TABLE)).get(str(msg))\n"
+            '    return Send("OB_A", msg)\n',
+            "codesets/diets.csv": "code,value\nA,Apple\n",
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "code_set", "diets", "meals")
+    assert plan.unresolved == (Reference("handler", "h_p", "code_set", "diets"),)
+
+
+def test_an_empty_collector_built_by_a_builtin_keeps_the_rename_resolved(tmp_path: Path) -> None:
+    """The control: ``set()`` and ``list()`` build an empty collector, which carries no name, so a
+    router and a handler that fill one with literals still rename cleanly."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _HEAD + 'inbound("IB_P", MLLP(port=2943), router="r_s")\n'
+            'outbound("OB_A", MLLP(host="127.0.0.1", port=6943))\n\n\n'
+            '@router("r_s")\ndef r_s(msg):\n    out = set()\n    out.add("h_p")\n    return out\n\n\n'
+            '@handler("h_p")\ndef h_p(msg):\n    dests = list()\n    dests.append("OB_A")\n'
+            "    return [Send(d, msg) for d in dests]\n"
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "handler", "h_p", "h_new")
+    assert plan.unresolved == ()
+    apply_rename(plan)
+    assert 'out.add("h_new")' in _text(config_dir)
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_A", "OB_B")
+    assert plan.unresolved == ()
+
+
+def test_a_router_iterating_an_unfollowed_call_reports_the_router(tmp_path: Path) -> None:
+    """The elements variant: ``filter(None, NAMES)`` hands back elements the scan does not follow."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _HEAD + 'NAMES = ["h_p"]\n\n'
+            'inbound("IB_P", MLLP(port=2945), router="r_f")\n'
+            'outbound("OB_A", MLLP(host="127.0.0.1", port=6945))\n\n\n'
+            '@router("r_f")\ndef r_f(msg):\n    return filter(None, NAMES)\n\n\n'
+            '@handler("h_p")\ndef h_p(msg):\n    return Send("OB_A", msg)\n'
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "handler", "h_p", "h_new")
+    assert plan.unresolved == (Reference("router", "r_f", "handler", "h_p"),)
+
+
+def test_a_config_function_named_like_an_empty_constructor_is_followed(tmp_path: Path) -> None:
+    """A config helper called ``list`` is a helper, not the builtin: its returned name is
+    rewritten, as it was before the empty-constructor rule."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _HEAD + 'def list():\n    return ["OB_OLD"]\n\n' + _WIRE + '@handler("h_p")\n'
+            "def h_p(msg):\n    return [Send(d, msg) for d in list()]\n"
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "outbound", "OB_OLD", "OB_NEW")
+    assert plan.unresolved == ()
+    apply_rename(plan)
+    assert 'return ["OB_NEW"]' in _text(config_dir)
+
+
+@pytest.mark.parametrize("empty", ["set()", "list()"])
+def test_a_router_filtering_with_an_empty_constructor_keeps_the_rename_resolved(
+    tmp_path: Path, empty: str
+) -> None:
+    """A router with no edge to the handler, which reads a label table holding its name only in a
+    truth test and filters with ``return set()``, is no referrer, as with ``return []``."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _HEAD
+            + 'LABELS = {"h_p": "Primary"}\n\n'
+            + _WIRE
+            + 'inbound("IB_X", MLLP(port=2947), router="r_x")\n\n\n'
+            '@router("r_x")\ndef r_x(msg):\n    if LABELS:\n        return ' + empty + "\n"
+            "    return " + empty + "\n\n\n"
+            '@handler("h_p")\ndef h_p(msg):\n    return Send("OB_A", msg)\n'
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "handler", "h_p", "h_new")
+    assert plan.unresolved == ()
+
+
+def test_a_router_returning_an_empty_dict_on_one_branch_keeps_the_rename_resolved(
+    tmp_path: Path,
+) -> None:
+    """``return dict()`` is iterated for its elements like ``return {}``: it names no handler, so
+    a router returning ``["h_p"]`` on its other branch renames cleanly, as on main."""
+    config_dir = _write(
+        tmp_path,
+        {
+            "mod.py": _HEAD + 'inbound("IB_P", MLLP(port=2949), router="r_d")\n'
+            'outbound("OB_A", MLLP(host="127.0.0.1", port=6949))\n\n\n'
+            '@router("r_d")\ndef r_d(msg):\n    if msg is None:\n        return dict()\n'
+            '    return ["h_p"]\n\n\n'
+            '@handler("h_p")\ndef h_p(msg):\n    return Send("OB_A", msg)\n'
+        },
+    )
+    plan = plan_rename(load_config(config_dir), config_dir, "handler", "h_p", "h_new")
+    assert plan.unresolved == ()
+    apply_rename(plan)
+    assert 'return ["h_new"]' in _text(config_dir)

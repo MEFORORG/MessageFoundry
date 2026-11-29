@@ -33,10 +33,12 @@
     WHAT GETS WIRED
       SessionStart                          -> scripts/worktree/session-context.ps1  (who is live, what they build)
       PreToolUse Edit|Write|MultiEdit|Notebook -> scripts/hooks/collision_gate.ps1   (refuse a file a live session is changing)
+      Stop                                  -> scripts/hooks/runbook-done-prompt.ps1 (this turn opened a batch PR and ran no --done: block once with the command)
       UserPromptSubmit                      -> scripts/hooks/announce-session.ps1    (tell the peers you exist, and what you intend)
       SessionStart, Stop                    -> scripts/hooks/mail-drain.ps1          (deliver session mail)
       Stop                                  -> scripts/hooks/seat-record.ps1         (record this seat's episode)
       Stop                                  -> scripts/hooks/wiki-write-prompt.ps1   (after real work, ask for one fleet wiki note)
+      SessionStart, UserPromptSubmit        -> scripts/hooks/runbook-take-prompt.ps1 (a held batch the runbook reads FREE: give the session the --take command)
 
     RETIRED, STRIPPED ON EVERY RUN AND NEVER ADDED
       Stop (async rewake)                   -> scripts/hooks/mail-watch.ps1          (the urgent mail tier; ADR 0161)
@@ -155,12 +157,28 @@ $WAKE_MARKER = "mefor-wake"
 # (-Only Stop -Uninstall) without disarming the mail drain, which shares the Stop event.
 $SEAT_MARKER = "mefor-seat"
 
+# A marker for the runbook done prompt (scripts/hooks/runbook-done-prompt.ps1), deliberately not
+# numbered, so a sibling marker added on another branch merges beside it. Same pairwise rule:
+#   mefor-coord / mefor-announce / mefor-mail / mefor-wake / mefor-seat / mefor-wiki /
+#   mefor-batch-done, and mefor-runbook (the take prompt's, on its own branch)
+# No one of them contains another in either direction. Separate from the other Stop rows, so the
+# prompt can be removed (-Script runbook-done-prompt -Uninstall) and they stay.
+$BATCH_DONE_MARKER = "mefor-batch-done"
+
 # A SIXTH marker, for the fleet wiki write prompt (scripts/hooks/wiki-write-prompt.ps1). Same pairwise
 # rule, re-checked rather than assumed:
 #   mefor-coord / mefor-announce / mefor-mail / mefor-wake / mefor-seat / mefor-wiki
 # No one of the six contains another in either direction. Separate from mefor-seat, although both sit
 # on Stop, so the prompt can be removed (-Script wiki-write-prompt -Uninstall) and the recorder stays.
 $WIKI_MARKER = "mefor-wiki"
+
+# A SEVENTH marker, for the runbook take prompt (scripts/hooks/runbook-take-prompt.ps1). Same pairwise
+# rule, re-checked rather than assumed:
+#   mefor-coord / mefor-announce / mefor-mail / mefor-wake / mefor-seat / mefor-wiki / mefor-runbook
+# No one of the seven contains another in either direction. Separate, so the prompt can be removed
+# (-Script runbook-take-prompt -Uninstall) without touching the other SessionStart and
+# UserPromptSubmit rows. It is on no Stop row, so -Only Stop does not reach it.
+$RUNBOOK_MARKER = "mefor-runbook"
 
 # The shim. No installed copy: it locates the script in a checkout and runs it, so a `git pull` updates
 # the hook everywhere with nothing to fall stale. Silent and exit-0 outside a repo, because this file is
@@ -291,6 +309,12 @@ function New-NoticeShimCommand([string]$RelativeScript, [string]$Marker, [string
 $WIRING = @(
     @{ Event = "SessionStart"; Matcher = $null; Script = "scripts/worktree/session-context.ps1"; Timeout = 30; Msg = "Session coordination"; Marker = $MARKER; Shim = "std" }
     @{ Event = "PreToolUse"; Matcher = "Edit|Write|MultiEdit|NotebookEdit"; Script = "scripts/hooks/collision_gate.ps1"; Timeout = 20; Msg = "Checking for a colliding session"; Marker = $MARKER; Shim = "std" }
+    # The runbook done prompt (owner instruction and owner decision "Stop, block once", 2026-11-28).
+    # One check per turn: it blocks the Stop once per batch when this turn opened a batch PR and ran
+    # no read_batch.py --done for it, only in an attended session and never while stop_hook_active
+    # is set. Timeout 25 sits above the script's own bound on its helper ($HelperTimeoutMs there).
+    @{ Event = "Stop"; Matcher = $null; Script = "scripts/hooks/runbook-done-prompt.ps1"; Timeout = 25; Msg = "Checking for an unrecorded runbook batch PR"; Marker = $BATCH_DONE_MARKER; Shim = "notice"
+        Notice = "[runbook] scripts/hooks/runbook-done-prompt.ps1 is missing from this checkout -- the runbook done prompt is wired but resolving nothing." }
     @{ Event = "UserPromptSubmit"; Matcher = $null; Script = "scripts/hooks/announce-session.ps1"; Timeout = 15; Msg = "Announcing to sessions in this repo"; Marker = $ANNOUNCE_MARKER; Shim = "announce" }
     # The async mail drain, on TWO events and deliberately not on PreToolUse.
     #   SessionStart -- mail that was waiting before you arrived.
@@ -311,6 +335,14 @@ $WIRING = @(
     # prompts, and never while stop_hook_active is set. Timeout 25: the script caps its transcript read so it ends well inside that.
     @{ Event = "Stop"; Matcher = $null; Script = "scripts/hooks/wiki-write-prompt.ps1"; Timeout = 25; Msg = "Checking for a fleet wiki note"; Marker = $WIKI_MARKER; Shim = "notice"
         Notice = "[wiki] scripts/hooks/wiki-write-prompt.ps1 is missing from this checkout -- the fleet wiki write prompt is wired but resolving nothing." }
+    # The runbook take prompt (owner decision 2026-11-27, "Stop hook + Lander"). It never blocks: its
+    # only output is additionalContext naming the read_batch.py --take command for a batch this seat's
+    # claims hold while the workbook reads FREE or names someone else. On SessionStart and
+    # UserPromptSubmit, not Stop, because those are the events whose exit-0 output reaches the model;
+    # the script's header says why. Timeout 20 sits above the script's own bound on its openpyxl
+    # helper ($HelperTimeoutMs in the script).
+    @{ Event = "SessionStart"; Matcher = $null; Script = "scripts/hooks/runbook-take-prompt.ps1"; Timeout = 20; Msg = "Checking the runbook for a held batch"; Marker = $RUNBOOK_MARKER; Shim = "std" }
+    @{ Event = "UserPromptSubmit"; Matcher = $null; Script = "scripts/hooks/runbook-take-prompt.ps1"; Timeout = 20; Msg = "Checking the runbook for a held batch"; Marker = $RUNBOOK_MARKER; Shim = "std" }
 
     # The URGENT tier: mail-watch.ps1, armed at Stop, which is the moment the session goes IDLE.
     #

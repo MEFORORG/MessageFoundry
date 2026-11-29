@@ -453,7 +453,11 @@ def _run_one(
     from messagefoundry.config.db_lookup import DbLookupError
     from messagefoundry.config.fhir_lookup import FhirLookupError
     from messagefoundry.config.run_context import run_contexts
-    from messagefoundry.config.wiring import accepts_verdict, handler_result_items
+    from messagefoundry.config.wiring import (
+        accepts_verdict,
+        check_router_names,
+        handler_result_items,
+    )
     from messagefoundry.pipeline._sandbox_codec import SandboxError
 
     phase = req.phase
@@ -535,13 +539,17 @@ def _run_one(
                 # The same for a generator Router: iterate it here, inside the run context and the
                 # arms below, so a raise or a sys.exit() in its body is this Router's error rather
                 # than an escape from the codec's list() in `_respond` that ends the worker (vault
-                # BACKLOG #3134). A non-iterable is left for the codec to refuse with its own text.
-                try:
-                    names = iter(result)
-                except TypeError:
-                    pass
-                else:
-                    result = list(names)
+                # BACKLOG #3134). A non-iterable raises here as ``list()`` raises it at mode=off.
+                # A return holding a non-``str`` name, which the codec cannot describe, is refused by
+                # route_only's own rule, check_router_names, so the refusal's text is mode=off's,
+                # inside the SandboxError the parent raises (BACKLOG #5780 item B). ``type()`` is
+                # read, never ``__class__``, so no user code runs in that scan. An all-``str`` return
+                # goes back as it is, for the parent's route_only to refuse an unknown name
+                # unwrapped, as it always has. A set's order follows the hash seed, so which unknown
+                # name is named first can differ between the processes.
+                result = list(result)
+                if any(not issubclass(type(h), str) for h in result):
+                    check_router_names(registry.handlers, name, result)
     except (DbLookupError, FhirLookupError) as exc:
         if broker is not None:
             # mode=isolated: the lookup ran, or was refused, through the parent, so its error is the
@@ -577,27 +585,19 @@ def _run_one(
 
 def _encode_sends(result: object) -> object:
     """``result`` with every :class:`Send` carrying its message as an exact ``str``, encoded here
-    so its user code runs inside the caller's run context and exception arms (BACKLOG #5890).
+    so its user code runs inside the caller's run context and exception arms (BACKLOG #5890), by
+    ``wiring.send_text``.
 
     A list stays a list and a single item a single item. An exact ``str`` copy also stops a ``str``
     subclass's own methods running later in the codec. A result holding an inadmissible item is
     left as it is, so the codec refuses it before any ``encode()`` runs, in ``_partition``'s order."""
-    from messagefoundry.config.wiring import Send, handler_item_fault
+    from messagefoundry.config.wiring import Send, exact_send, handler_item_fault
 
     items = result if isinstance(result, list) else [result]
     if any(handler_item_fault(item) is not None for item in items):
         return result
 
-    def encoded(item: object) -> object:
-        if not isinstance(item, Send) or type(item.message) is str:
-            return item
-        message = item.message
-        text = message if isinstance(message, str) else message.encode()
-        if not isinstance(text, str):
-            raise TypeError(f"Send message encoded to {type(text).__name__}, expected a str")
-        return Send(item.to, str.__str__(text))
-
-    encoded_items = [encoded(item) for item in items]
+    encoded_items = [exact_send(item) if isinstance(item, Send) else item for item in items]
     return encoded_items if isinstance(result, list) else encoded_items[0]
 
 
@@ -660,8 +660,8 @@ def _respond(registry: Any, req: Any, code_sets: Any, broker: _Broker | None = N
         except MemoryError:
             raise  # main() answers it and recycles the worker
         except (Exception, SystemExit) as exc:  # noqa: BLE001 — user code met while describing
-            # A value's own methods can still run here, outside _run_one's arms: a str subclass in a
-            # SetMeta or SetState value, say. Report it as that Handler's error rather than end the
+            # A value's own methods can still run here, outside _run_one's arms: a dict subclass's
+            # items() in a SetState value, say. Report it as that Handler's error rather than end the
             # worker (BACKLOG #5890), with a sys.exit() in mode=off's words.
             from messagefoundry.pipeline.wiring_runner import UserCodeCalledSysExit
 

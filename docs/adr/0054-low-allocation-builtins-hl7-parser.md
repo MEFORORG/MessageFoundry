@@ -340,3 +340,12 @@ What that costs, stated so nobody reads the record as more than it is:
 - `phi_log_silencer.py` is deleted. It silenced python-hl7's loggers, which wrote whole field values
   at `ERROR`. The built-in parser logs no field value, which `tests/test_logging.py` pins.
 - The strict tier is unchanged. `validate()` still builds an hl7apy tree (AC-7).
+
+## Amendment (2026-11-28) — group-scoped occurrence methods (BACKLOG #5917)
+
+`SegmentGroup` has gained methods since this ADR was accepted. They are new API with no python-hl7
+counterpart, so they are not part of the preserved contract above. They include at least
+`repetitions`, `set`, `set_data` and `add_repetition`, each numbering `occurrence` within the
+group. A group's `ordinal` counts a fieldless bare boundary line such as `OBR` alone, and a
+`Message` occurrence does not, so a `Message` read or write at `occurrence=group.ordinal` can
+silently reach another order, or raise `KeyError`. Use the group's own method instead.

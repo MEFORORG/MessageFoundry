@@ -579,7 +579,7 @@ def test_a_name_that_only_looks_like_a_device_name_is_still_walked(path: str) ->
     assert cause is None
 
 
-_DEVICE_NAME_KIND = "a name in the path is a DOS device name, which Windows opens as the device"
+_DEVICE_NAME_KIND = "a name in the path is a DOS device name, which Windows may open as the device"
 
 
 @pytest.mark.parametrize(

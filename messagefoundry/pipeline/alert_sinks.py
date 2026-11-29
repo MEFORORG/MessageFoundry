@@ -70,6 +70,7 @@ from messagefoundry.controlchars import has_control_char, has_lone_surrogate
 from messagefoundry.keyed_lock import KeyedLock, hold_keyed_lock
 from messagefoundry.pipeline.alerts import (
     UNREACHED_ROLLUP_SOURCE,
+    cert_monitor_stalled_detail,
     config_changed_detail,
     crl_expiry_detail,
     crl_reload_refused_detail,
@@ -392,12 +393,12 @@ class _BackgroundDispatcher(abc.ABC, Generic[_T]):  # noqa: UP046
         self._queue: asyncio.Queue[_T | None] = asyncio.Queue(maxsize=max_queue)
         self._task: asyncio.Task[None] | None = None
         # Queued, in flight, or handled without being delivered (BACKLOG #5907 step 4). api.app's
-        # startup unwind (_unwind_failed_start) logs an alert notifier's count after its close; it
-        # is handed no security notifier. At least api.app's managed shutdown, its open_store
-        # failure path and __main__'s offline alert feed close an alert notifier without reading
-        # the count. CORRECTED 2026-11-23 (BACKLOG #8350 item 2): this read "Read at least by
-        # api.app's startup unwind, which logs it after its close", which did not say that other
-        # closes leave it unread.
+        # startup unwind (_unwind_failed_start) logs an alert notifier's count after its close,
+        # its open_store failure path included since BACKLOG #5907 routed it there; it is handed
+        # no security notifier. At least api.app's managed shutdown and __main__'s offline alert
+        # feed close an alert notifier without reading the count. CORRECTED 2026-11-23 (BACKLOG
+        # #8350 item 2): this read "Read at least by api.app's startup unwind, which logs it after
+        # its close", which did not say that other closes leave it unread.
         self._undelivered = 0
 
     def _enqueue(self, item: _T, *, dropped: str | None) -> bool:
@@ -1600,6 +1601,19 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
                 "path": path,
                 "not_after": not_after,
                 "days_remaining": days_remaining,
+            }
+        )
+
+    def cert_monitor_stalled(self, name: str, *, seconds: float) -> None:
+        # Vault BACKLOG #5885: a cert-expiry scan pass ran past `seconds`. `cert_monitor:scan`,
+        # with any process suffix, stands in for "connection". The blocked file's path is not
+        # passed in. `detail` is what the instance's reason column shows.
+        self._emit(
+            {
+                "type": "cert_monitor_stalled",
+                "connection": name,
+                "seconds": seconds,
+                "detail": cert_monitor_stalled_detail(seconds=seconds),
             }
         )
 

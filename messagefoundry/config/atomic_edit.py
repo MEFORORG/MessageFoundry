@@ -46,13 +46,18 @@ elsewhere it is refused and the file is left as it was. An edit by the file's ow
 elevated administrator of a file Administrators owns, makes the owner-only rewrite: on Windows the one entry it leaves grants
 the editing account, not SYSTEM, Administrators or another reader. That holds only when this
 process's account can be read from its token and the list can be written. When the token cannot be
-read, no list is written, the edit logs it, and the file keeps what its staging directory gave it.
+read, an edit of an existing file is refused before anything is written, since the edit could not
+tell whose the file is (vault BACKLOG #5619); for a file the edit creates, no list is written, the
+edit logs it, and the file keeps what its staging directory gave it.
 When only the write fails, ``store._secure_file`` runs; its docstring states what it leaves,
 including the entries it carries over and the cases where it runs the kept icacls rewrite, which
 keeps every explicit entry. Where it fails too, the file keeps the candidate's or staging
 directory's list, which can hold more entries.
 A config file that is itself a link is refused rather than replaced: the rename would put a detached
-regular file where the link was and leave its target unedited.
+regular file where the link was and leave its target unedited. So is one whose status cannot be
+read for any reason but there being no file to lose, since the edit could not tell whether it is
+a link, and on Windows one whose owner cannot be read from its security descriptor, since the edit
+could not tell whether another account owns it and so must keep its grant.
 
 The candidate keeps the live file's NAME because the loaders read meaning from it: a code set's name is
 its file stem and its format is its suffix, and ``connections.toml`` is found by name. ``companions``
@@ -94,6 +99,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NoReturn
 
 from messagefoundry.config.key_file_access import _UNREACHABLE_WINERRORS
 from messagefoundry.config.snapshot import is_missing_directory
@@ -176,8 +182,19 @@ _STAT_STEP = "stat it"
 _WINDOWS = sys.platform == "win32"
 
 #: The bit of a reparse tag that marks a name surrogate: a symbolic link, a junction or another
-#: link-like reparse point such as a WSL symlink. The value ``uploads._NAME_SURROGATE_TAG`` holds.
+#: link-like reparse point such as a WSL symlink (``IO_REPARSE_TAG_NAME_SURROGATE``). A cloud-files,
+#: dedup or tiering placeholder lacks it and names no other path.
 _NAME_SURROGATE_TAG = 0x20000000
+
+
+def _names_a_link(info: os.stat_result) -> bool:
+    """Whether an ``lstat`` result is a symbolic link or a name-surrogate reparse point. The one
+    test this module and ``uploads.py`` share (BACKLOG #5552 item 8)."""
+    reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    return stat.S_ISLNK(info.st_mode) or bool(
+        reparse and getattr(info, "st_reparse_tag", 0) & _NAME_SURROGATE_TAG
+    )
+
 
 #: Text-mode translation would rewrite every ``\n`` as ``\r\n`` on Windows; the bytes go out verbatim.
 _O_BINARY = getattr(os, "O_BINARY", 0)
@@ -390,8 +407,13 @@ def replace_validated(
     ``path`` and re-restricted to its owner, which stays the live file's owner (vault BACKLOG #5619,
     as the module docstring says). A ``path`` that is itself a link is refused before anything is
     written, as ``refused_error(message)``, or with no ``refused_error`` as an ``OSError``
-    (``ELOOP``). The private directory is removed either way, and a
-    stale one a killed editor of ``path`` left behind is removed first.
+    (``ELOOP``). A ``path`` whose status cannot be read for any reason but there being no file to
+    lose is refused too, as ``refused_error(message)``, or with no ``refused_error`` as the error
+    the status read raised (:func:`_status_or_refuse`). On Windows a regular file whose owner
+    the edit cannot read or judge is refused as well, as :func:`_live_security` says. The private directory is removed either way. A
+    stale one a killed editor of ``path`` left behind is removed before this edit's candidate is
+    made, so an edit refused before that point, such as for a link, a status that cannot be read
+    or an owner that cannot be read or judged, leaves a stale one where it is.
 
     On Windows the replace rides out a momentary hold on either file, such as a virus scanner reading
     the new candidate. With ``refused_error`` set, a refusal building the candidate or making the
@@ -403,8 +425,9 @@ def replace_validated(
     # Here, not at module top, so importing the config layer does not import the auth package.
     from messagefoundry.restricted_file import replace_generated
 
-    _refuse_a_link(path, refused_error)
-    live = _live_security(path)
+    status = _status_or_refuse(path, refused_error)
+    _refuse_a_link(path, status, refused_error)
+    live = _live_security(path, status, refused_error)
     _remove_stale_candidates(path)
     with refused_as(path, refused_error, "create its edit candidate"):
         private = Path(
@@ -505,46 +528,131 @@ def _give_candidate_the_owner(
         ) from exc
 
 
-def _refuse_a_link(path: Path, refused_error: Callable[[str], Exception] | None) -> None:
-    """Refuse an edit of ``path`` when ``path`` itself is a link: ``os.replace`` replaces the link,
-    not its target, so the edit would land in a detached regular file and leave the target as it
-    was (vault BACKLOG #5619). A folder above it that is a link is followed, as every reader does."""
+def _status_or_refuse(
+    path: Path, refused_error: Callable[[str], Exception] | None
+) -> os.stat_result | None:
+    """The ``lstat`` of ``path``, or ``None`` when no file is there to lose, by the rule
+    :func:`is_file` uses (:func:`_nothing_there`), so the edit creates it.
+
+    A path the stat rejects with ``ValueError``, at least one holding a NUL and on Windows one too
+    long for it, is refused here and logged, although ``is_file`` reads it as no file, since no file
+    can be written by it; the message says which of the two only from whether the path holds a NUL,
+    and names neither the path nor the file. The link check and, on POSIX, the owner read both judge this one read
+    (vault BACKLOG #5619).
+    On Windows the owner is read again from the file's security descriptor, and an owner that
+    cannot be read there is refused (:func:`_live_security`).
+    Any other failure is refused, as ``refused_error(message)`` (:func:`_refusal`, which logs the
+    full error) or with no ``refused_error`` as the ``OSError`` itself, since the edit could not
+    tell whether the file is a link. That includes a share Windows says it cannot reach
+    (``_UNREACHABLE_WINERRORS``), which names a file nobody examined, not a missing one."""
     try:
-        info = os.lstat(path)
-    except OSError:
-        return  # nothing there, or a stat the editors' own gates already answered for
-    reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    surrogate = reparse and getattr(info, "st_reparse_tag", 0) & _NAME_SURROGATE_TAG
-    if not (stat.S_ISLNK(info.st_mode) or surrogate):
+        return os.lstat(path)
+    except ValueError as exc:  # a path the system cannot take: no file is written by it
+        # The raw name may hold the NUL itself, so the message names no file, and the log scrubs it.
+        cause = (
+            "it holds a NUL, which no file name can"
+            if "\x00" in os.fspath(path)
+            else "it cannot be checked, for example because it is too long for this platform"
+        )
+        message = f"The edited file was not changed: its path is not one a file can have: {cause}"
+        _log.warning(
+            "refused an edit of %s: %s (%s)",
+            scrub_log_argument(str(path)),
+            cause,
+            scrub_log_argument(str(exc)),
+        )
+        if refused_error is None:
+            raise
+        raise refused_error(message) from exc
+    except OSError as exc:
+        if _nothing_there(path, exc):
+            return None
+        if refused_error is None:
+            raise
+        raise refused_error(
+            f"{path.name} was not changed. {_refusal(path, exc, _STAT_STEP)}"
+        ) from exc
+
+
+def _refuse_a_link(
+    path: Path, status: os.stat_result | None, refused_error: Callable[[str], Exception] | None
+) -> None:
+    """Refuse an edit of ``path`` when ``status``, its ``lstat``, is a link: ``os.replace``
+    replaces the link, not its target, so the edit would land in a detached regular file and leave
+    the target as it was (vault BACKLOG #5619). A folder above it that is a link is followed, as
+    every reader does."""
+    if status is None or not _names_a_link(status):
         return
     message = (
         f"{path.name} was not changed: it is a link, and an edit would replace the link with a "
         "copy rather than change the file it points to. Edit the file it points to, in its own "
         "folder, or replace the link with that file"
     )
+    _refuse(path, errno.ELOOP, message, refused_error)
+
+
+def _refuse(
+    path: Path, code: int, message: str, refused_error: Callable[[str], Exception] | None
+) -> NoReturn:
+    """Raise ``refused_error(message)``, or with no ``refused_error`` an ``OSError`` (``code``)."""
     if refused_error is None:
-        raise OSError(errno.ELOOP, message, str(path))
+        raise OSError(code, message, str(path))
     raise refused_error(message)
 
 
-def _live_security(path: Path) -> _LiveSecurity:
-    """Whose the live file is, where the edit must keep it so; see :class:`_LiveSecurity`."""
-    try:
-        st = os.stat(path, follow_symlinks=False)
-    except FileNotFoundError:
-        return _LiveSecurity()  # a file the edit creates
-    except OSError as exc:
-        _log.warning(
-            "could not read who owns %s; the edit restricts it to this account: %s", path, exc
-        )
-        return _LiveSecurity()
-    if not stat.S_ISREG(st.st_mode):
+def _live_security(
+    path: Path, status: os.stat_result | None, refused_error: Callable[[str], Exception] | None
+) -> _LiveSecurity:
+    """Whose the live file is, where the edit must keep it so; see :class:`_LiveSecurity`.
+    ``status`` is its ``lstat``, ``None`` for a file the edit creates.
+
+    On Windows a regular file whose owner cannot be read from its security descriptor is refused,
+    and so is one whose owner :func:`_foreign_windows_owner` cannot judge (``_OwnerUndecided``),
+    as ``refused_error(message)`` or with no ``refused_error`` as an ``OSError`` (``EACCES``),
+    before anything is written (vault BACKLOG #5619): the edit could not tell whether another
+    account owns it, and the owner-only rewrite would drop that account's grant."""
+    if status is None or not stat.S_ISREG(status.st_mode):
         return _LiveSecurity()
     if sys.platform == "win32":
-        return _LiveSecurity(windows_owner=_foreign_windows_owner(path))
+        from messagefoundry.store.store import _SDDL_OWNER, _read_dacl_sddl
+
+        sddl = _read_dacl_sddl(path, owner=True)
+        match = _SDDL_OWNER.search(sddl) if sddl is not None else None
+        owner = _canonical_sid(match.group(1)) if match is not None else None
+        if owner is None:
+            _log.warning(
+                "refused an edit of %s: its owner could not be read from its security descriptor",
+                scrub_log_argument(str(path)),
+            )
+            if sddl is not None and match is None:
+                # Read, but with no owner in it: a volume that keeps no owner, such as FAT or
+                # exFAT, or a share that reports none. Fail-closed: no edit can keep one there.
+                cause = (
+                    "the volume or share that holds it keeps no owner for its files, so the edit "
+                    "could not tell whether another account owns it. Keep the config on a volume "
+                    "that keeps owners and access lists, such as NTFS"
+                )
+            else:
+                cause = (
+                    "this account could not read which account owns it, so the edit could not keep "
+                    "that account's access to it. Give this account the right to read the file's "
+                    "permissions, or edit it as the account that owns it"
+                )
+            _refuse(path, errno.EACCES, f"{path.name} was not changed: {cause}", refused_error)
+        try:
+            foreign = _foreign_windows_owner(owner)
+        except _OwnerUndecided as exc:
+            _log.warning(
+                "refused an edit of %s: %s (%s)",
+                scrub_log_argument(str(path)),
+                exc,
+                exc.__cause__ or "no further detail",
+            )
+            _refuse(path, errno.EACCES, f"{path.name} was not changed: {exc}", refused_error)
+        return _LiveSecurity(windows_owner=foreign)
     euid = os.geteuid()
-    if euid == 0 and (st.st_uid, st.st_gid) != (euid, os.getegid()):
-        return _LiveSecurity(posix_owner=(st.st_uid, st.st_gid))
+    if euid == 0 and (status.st_uid, status.st_gid) != (euid, os.getegid()):
+        return _LiveSecurity(posix_owner=(status.st_uid, status.st_gid))
     return _LiveSecurity()
 
 
@@ -577,12 +685,18 @@ def _owner_of(path: Path) -> str | None:
     return _canonical_sid(match.group(1)) if match is not None else None
 
 
-def _foreign_windows_owner(path: Path) -> str | None:
-    """The SID of the account that owns ``path`` when that is not this process's account, else
-    ``None``. ``None`` too when the owner, the token or the token's groups cannot be read, and for
-    an owner many accounts hold, such as Users; the edit then makes the owner-only rewrite, which
-    grants the editing account alone where the token can be read (the module docstring says what
-    happens where it cannot).
+class _OwnerUndecided(Exception):
+    """:func:`_foreign_windows_owner` could not tell whether the owner is this account; its text
+    says what could not be read and what to do."""
+
+
+def _foreign_windows_owner(owner: str) -> str | None:
+    """``owner``, the SID that owns the edited file, when that is not this
+    process's account, else ``None``. ``None`` too for an owner many accounts hold, such as Users;
+    the edit then makes the owner-only rewrite, which grants the editing account alone. Raises
+    :class:`_OwnerUndecided` when this process's token cannot be read, whatever the owner, or, for
+    an Administrators owner, when its groups cannot be read, since the answer then rests on what
+    could not be read (vault BACKLOG #5619).
 
     Administrators as the owner is this account's own when its token holds Administrators enabled:
     that is the default owner of an elevated administrator's files on Windows Server, and such a
@@ -596,20 +710,37 @@ def _foreign_windows_owner(path: Path) -> str | None:
     )
     from messagefoundry.store.store import _current_user_sid
 
-    owner = _owner_of(path)
     editor = _current_user_sid()
-    if owner is None or editor is None or owner == editor:
-        return None
+    if editor is None:
+        # Before the broad-owner check: with no token the edit could not restrict the file to
+        # this account either, so even a broad owner's file would keep the staging list.
+        raise _OwnerUndecided(
+            "this process's account could not be read from its own access token, so the edit "
+            "could neither restrict the file to it nor tell whether another account owns the file "
+            "and must keep its access to it. The cause is this process's own token, not the file: "
+            "check that the process runs as an ordinary signed-in or service account rather than "
+            "a restricted or impersonated one, and the warning this edit logged; run the edit "
+            "again in a new session of that account"
+        )
     # An owner many accounts hold is never granted the file: the owner-only rewrite drops it.
     if _is_broad_group(owner) or _is_package_sid(owner):
+        return None
+    if owner == editor:
         return None
     if owner == ADMINISTRATORS_SID:
         try:
             if administrators_enabled():
                 return None
         except RestrictedFileError as exc:
-            _log.warning("could not read this process's groups for %s: %s", path, exc)
-            return None
+            # The caller logs the refusal, with this cause.
+            raise _OwnerUndecided(
+                "this process's groups could not be read from its own access token, so the "
+                "edit could not tell whether the Administrators group that owns the file is this "
+                "account's own and must keep its access to it. The cause is this process's own "
+                "token, not the file: check the warning this edit logged, and run the edit again "
+                "in a new session; or, as an administrator, take ownership of the file for the "
+                "account the engine runs as, so no group's membership has to be read"
+            ) from exc
     return owner
 
 

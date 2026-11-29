@@ -9,14 +9,17 @@ connection-decoupled, and **AES-256-GCM-encrypted at rest** through the *same* `
 cipher the message store uses (identity/plaintext-on-disk only when no key is configured — the same
 at-rest tier as the File-connector spill dirs, documented in ``docs/PHI.md`` §2).
 
-This is a **leaf** module: it imports only the pure ``store.crypto`` cipher seam + the pure
-``parsing.split``/``parsing.peek`` HL7 library, and ``config.atomic_edit``'s cross-process file lock
-(:func:`_pair_lock`). It never imports the store instance, a transport, a
-connection, ``api/``, or ``pipeline/`` — the offline viewer is not wired into the graph. The
-cross-process quota ledger (ASVS 2.3.4) does not change that: the store handle arrives as a
+This is a **leaf** module. From this package it imports the pure ``store.crypto`` cipher seam and
+``store.content_search`` row matcher, the pure ``parsing.split``/``parsing.peek``/``parsing.sniff``
+HL7 library, ``config.atomic_edit``'s cross-process lock primitives (``edit_lock``,
+``lock_path_for`` and ``LOCK_FILE_NAME``, which :func:`_pair_lock` here builds on), its link test
+and its ``_REFUSED`` errno set, and the leaf helpers ``controlchars``, ``path_reach`` and
+``redaction``. The import block is the list of record. It never imports the store instance, a
+transport, a connection, ``api/``, or ``pipeline/`` — the offline viewer is not wired into the graph.
+The cross-process quota ledger (ASVS 2.3.4) does not change that: the store handle arrives as a
 constructor argument typed against the narrow :class:`UploadQuotaLedger` protocol declared HERE, so
-no store module is imported. All disk + crypto + split work runs **off the event loop**
-(``asyncio.to_thread``).
+no store module beyond the two pure ones above is imported. All disk + crypto + split work runs
+**off the event loop** (``asyncio.to_thread``).
 
 **PHI.** An uploaded file is real HL7 PHI at rest. Bodies are never logged at INFO+; every access is
 gated + audited by the API layer. The on-disk **identity** is a random 32-hex ``file_id`` — the
@@ -48,10 +51,16 @@ from concurrent.futures import Executor, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from enum import Enum, auto
 from pathlib import Path
-from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISLNK, S_ISREG
+from stat import S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any, BinaryIO, Literal, NamedTuple, Protocol, TypeGuard
 
-from messagefoundry.config.atomic_edit import _REFUSED, LOCK_FILE_NAME, edit_lock, lock_path_for
+from messagefoundry.config.atomic_edit import (
+    _REFUSED,
+    LOCK_FILE_NAME,
+    _names_a_link,
+    edit_lock,
+    lock_path_for,
+)
 from messagefoundry.controlchars import (
     has_lone_surrogate,
     scrub_log_argument,
@@ -321,6 +330,21 @@ def _plain_refusal(info: os.stat_result) -> str | None:
     return None
 
 
+def _known_absent(path: Path) -> bool:
+    """Whether an ``lstat`` shows the name ``path`` is not there
+    (:func:`~messagefoundry.path_reach.is_name_absent`, whose limits apply to a ``True``).
+    ``False`` when something is there, and when the ``lstat`` fails for any other reason, such as
+    a share that cannot be reached or, on Windows, a missing folder or drive above the name, which
+    is logged (BACKLOG #5388). A ``ValueError``, as for a name with a NUL, is such a failure too."""
+    try:
+        os.lstat(path)
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, OSError) and is_name_absent(exc):
+            return True
+        _log.warning("uploaded-file part %s could not be checked: %s", path.name, exc)
+    return False
+
+
 def _sidecar_is_absent(sidecar: Path) -> bool:
     """Whether an ``lstat`` reports ``sidecar`` as not there, by
     :func:`~messagefoundry.path_reach.is_name_absent`, whose limits apply to a ``True``. ``False``
@@ -335,25 +359,122 @@ def _sidecar_is_absent(sidecar: Path) -> bool:
     return False
 
 
-def _root_fault(root: Path) -> str | None:
-    """The reason the uploads root's own ``stat`` failed, or ``None`` when it answers. A failure
-    is read as the root being lost, which an entry's own error cannot show: a dangling link can
-    raise the codes a lost share does. An answer proves nothing about the entries under it: a POSIX
-    mount that dropped leaves a mount point that still answers. Text and not the exception, whose
-    traceback would hold the sweep's frame, and so its whole listing, until a cyclic collection."""
+def _root_fault(
+    root: Path, pinned: os.stat_result, memo: _OncePerInterval | None = None
+) -> str | None:
+    """Why the uploads root does not read as the folder the sweep pinned, whose ``stat`` was
+    ``pinned``, taken before the listing, or ``None`` when it does. Its own ``stat`` failed,
+    which is read as the root being lost, since an entry's own error cannot show that: a dangling
+    link can raise the codes a lost share does. Or it answers with another identity
+    (``os.path.samestat``), as a share remounted, or a folder swapped in, under the root's name does
+    when that lands after the pin and before this call (BACKLOG #8341 item 2). It sees nothing that
+    lands at another time, at least before the pin or after this call. An answer proves nothing
+    about the entries under it. A file system that reports no stable identity, such as one that
+    answers every ``st_ino`` as 0, cannot show a swap that keeps the same ``st_dev``.
+
+    A read that answers both ``st_ino`` and ``st_dev`` as 0, as a Windows ``stat`` that falls back
+    to reading the parent's directory entry can, carries no identity. When exactly one of the pin
+    and this read does, the two cannot be compared, and this call returns
+    :data:`_ROOT_UNCOMPARED`, which stops the pass as a swap does, so a folder swapped in whose
+    attributes the service account cannot read does not pass. When both do, this call cannot tell
+    a swap from the same folder and returns ``None``, logging a DEBUG line at most once per
+    interval of ``memo`` when one is given, so the removal proceeds: that is a residual. A file
+    system that mints an identity on the client, at least a CIFS mount with ``noserverino`` or a
+    FUSE mount without stable inode numbers, can stop a sound pass, which then removes nothing
+    more, and can do so pass after pass, leaving orphans past retention; so can a one-sided
+    identity of 0 that recurs. Text and not the exception, whose traceback would hold the sweep's
+    frame, and so its whole listing, until a cyclic collection."""
     try:
-        root.stat()
+        now = root.stat()
     except OSError as exc:
-        return exc.strerror or type(exc).__name__
+        return f"stopped answering ({exc.strerror or type(exc).__name__})"
+    now_none, pinned_none = _no_identity(now), _no_identity(pinned)
+    if now_none and pinned_none:
+        # Neither read carries an identity, so there is nothing to compare: the residual.
+        if memo is not None and memo.first("orphan sweep root identity 0"):
+            _log.debug(
+                "uploaded-logs orphan sweep: both reads of the uploads root answered a file "
+                "identity of 0, so its identity check gives no swap verdict"
+            )
+        return None
+    if now_none or pinned_none:
+        # samestat would be False even for the same folder, so this is no proven swap; but it
+        # cannot show the root is the folder pinned either, so the pass stops under a true reason.
+        return _ROOT_UNCOMPARED
+    if not os.path.samestat(now, pinned):
+        return _ROOT_SWAPPED
     return None
 
 
-def _names_a_link(info: os.stat_result) -> bool:
-    """Whether an ``lstat`` result is a symbolic link or a name-surrogate reparse point."""
-    reparse = getattr(info, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT
-    return S_ISLNK(info.st_mode) or bool(
-        reparse and getattr(info, "st_reparse_tag", 0) & _NAME_SURROGATE_TAG
-    )
+def _no_identity(st: os.stat_result) -> bool:
+    """Whether a ``stat`` answered no file identity: ``st_ino`` and ``st_dev`` both 0."""
+    return st.st_ino == 0 and st.st_dev == 0
+
+
+#: :func:`_root_fault`'s reason for a root whose identity is not the one pinned. It names the pin,
+#: the ``stat`` taken before the listing, and not the listing: a swap between the two leaves the
+#: root answering as the folder listed, which is still not the folder pinned. It says identity, not
+#: folder, because ``samestat`` proves no more: the root may now be a file, or a mount that mints
+#: identities on the client may answer the same folder under a new one.
+_ROOT_SWAPPED = (
+    "now answers with a different file identity than the one the sweep read before its listing"
+)
+
+#: :func:`_root_fault`'s reason for a root whose identity could not be compared on this read:
+#: exactly one of the pin and the check answered ``st_ino`` and ``st_dev`` as 0. It claims no swap,
+#: only that the check could not show the root is still the folder pinned.
+_ROOT_UNCOMPARED = (
+    "could not have its file identity compared on this read, because exactly one of this read "
+    "and the one before the listing answered no identity (st_ino and st_dev 0)"
+)
+
+
+def _root_never_made(root: Path) -> bool:
+    """Whether an uploads root whose pinning ``stat`` answered absence reads as one no save has
+    made yet: its name is not there, and the nearest folder above it that answers is a folder.
+    ``False`` when the root's own name is there, as a link, junction or mount point whose target is
+    lost is; when an ancestor's name is there but does not answer, as a dangling link; when none
+    answers, as above a drive letter that is no longer mapped; when one answers as something else;
+    or when an ancestor's ``stat`` fails for any other cause. The sweep then raises rather than
+    reports a clean pass, unless the root answers as a folder by the time it checks again, which
+    :meth:`UploadStore._sweep_orphans_sync` reads as a save having just made it (BACKLOG #8341
+    item 4). ``False`` too when the ``lstat`` of the root, or of an ancestor whose ``stat`` read as
+    absence, fails for a cause :func:`~messagefoundry.path_reach.is_absent` does not read as
+    absence, as on a flapping share (:func:`_name_absent`). It reads only the file system, so at
+    least these still read as a root never made: a root deleted after a save made it; a root under
+    a POSIX mount point whose share dropped; and a name whose ``lstat`` wrongly answers absence, as
+    a stale client cache can. The sweep asks it only for a root its store has not seen."""
+    if not _name_absent(root):
+        return False
+    for parent in root.absolute().parents:
+        try:
+            info = parent.stat()
+        except OSError as exc:
+            if is_absent(exc) and _name_absent(parent):
+                continue
+            return False
+        return S_ISDIR(info.st_mode)
+    return False
+
+
+def _name_absent(path: Path) -> bool:
+    """Whether an ``lstat`` of ``path`` fails with an error
+    :func:`~messagefoundry.path_reach.is_absent` reads as absence. ``False`` when it succeeds, and
+    when it fails for any other cause, so a fault is never read as no name there (BACKLOG #8341
+    item 4); ``os.path.lexists`` answers no for every ``lstat`` failure. That other cause is
+    logged at WARNING, since the error the sweep then raises is the pin's absence and would hide
+    it."""
+    try:
+        os.lstat(path)
+    except OSError as exc:
+        if is_absent(exc):
+            return True
+        _log.warning(
+            "uploaded-logs orphan sweep could not check whether %s is there: %s",
+            path.name,
+            exc.strerror or type(exc).__name__,
+        )
+    return False
 
 
 #: The reparse tags of Windows files that ``lstat`` reports as regular by ``st_mode`` but that an
@@ -422,27 +543,31 @@ def _open_plain(path: Path) -> tuple[BinaryIO, os.stat_result]:
     (``os.path.samestat``), so this function returns no handle to, and nothing is read from, the
     link's target. A regular file put in its place, as an atomic replace does, is read.
 
-    An open the filesystem refuses is a :class:`_NotPlainError` too when a fresh ``lstat`` shows
-    the name is now a link or not a regular file (BACKLOG #5388 added item 3), as at least a
-    dangling link Windows followed, which answers ``FileNotFoundError``, a Windows folder, which
-    answers ``PermissionError``, and a socket, which Windows answers with ``EINVAL``, are. Any other
+    An open the filesystem refuses is a :class:`_NotPlainError` too when a fresh ``lstat`` shows the
+    name is now a link or not a regular file (BACKLOG #5388 added item 3), as at least a dangling
+    link Windows followed, which answers ``FileNotFoundError``, a Windows folder, which answers
+    ``PermissionError``, and a socket, which Windows answers with ``EINVAL``, are. Any other
     ``EINVAL``, as on a Windows reparse point ``_UNOPENABLE_REPARSE_TAGS`` does not list, is
     re-raised: the Windows CRT answers EINVAL for every Win32 error it does not map, so it may be a
-    sound file whose filter is not running. A refused open whose name is gone by that ``lstat``
+    sound file whose filter is not running. A refused open whose path is gone by that ``lstat``,
+    read with ``is_absent`` so that a missing folder or drive above the name counts as gone too,
     raises ``FileNotFoundError``, whatever the open met, so the race answers the same on every
-    platform; one whose share cannot be reached (``messagefoundry.path_reach``) raises :class:`_UnreachableError`, never ``FileNotFoundError``. Raises :class:`_NotPlainError`
-    for a refusal, and any other ``OSError`` the filesystem gives, ``FileNotFoundError`` and
+    platform; one whose share cannot be reached (``messagefoundry.path_reach``) raises
+    :class:`_UnreachableError`, never ``FileNotFoundError``. Raises :class:`_NotPlainError` for a
+    refusal, and any other ``OSError`` the filesystem gives, ``FileNotFoundError`` and
     ``PermissionError`` included. An error of the open itself carries the re-check's verdict for
     :func:`_refused_read`."""
     unreached: str | None = None
     try:
         before = path.lstat()
-    except FileNotFoundError as exc:
-        if is_absent(exc):
+    except OSError as exc:
+        # Whatever class it arrives as: a FileNotFoundError on Windows, and at least the ESTALE of
+        # a stale NFS handle, which was re-raised and answered a server error (BACKLOG #5388).
+        unreached = _unreachable_fault(exc)
+        if unreached is None:
             raise
-        unreached = codec_safe_str(exc)
     if unreached is not None:
-        raise _UnreachableError(errno.ENOENT, f"{path.name} could not be reached: {unreached}")
+        raise _unreached(path, unreached)
     refused = _plain_refusal(before)
     if refused is not None:
         raise _RefusedBeforeOpen(f"{path.name} is not a plain file", refused)
@@ -460,7 +585,12 @@ def _open_plain(path: Path) -> tuple[BinaryIO, os.stat_result]:
         # A refusal is converted when the name is now not plain, is gone and the open met
         # something other than absence, or cannot be reached; anything else is re-raised.
         absent = is_absent(exc)
-        if seen != "unplain" and isinstance(exc, FileNotFoundError) and not absent:
+        # An open's FileNotFoundError is absence only when a fresh lstat agrees the path is gone.
+        # That lstat is read with is_absent, so a missing folder or drive above the name counts as
+        # gone too, on Windows as on POSIX. Windows maps a dropped share to ENOENT with no winerror
+        # on an open, so a share that came back for the lstat, or one the lstat could not check,
+        # would otherwise read as an upload that is gone (BACKLOG #5388).
+        if isinstance(exc, FileNotFoundError) and seen not in ("gone", "unplain"):
             seen = "unreachable"
         if seen not in ("unplain", "unreachable") and not (seen == "gone" and not absent):
             # The caller classes it; it reads this verdict rather than checking, and logging a
@@ -478,8 +608,10 @@ def _open_plain(path: Path) -> tuple[BinaryIO, os.stat_result]:
                 errno.ENOENT, f"{path.name} went after it was checked: {text}", str(path)
             )
         if seen == "unreachable":
-            raise _UnreachableError(errno.ENOENT, f"{path.name} could not be reached: {text}")
+            raise _unreached(path, text)
         raise _NotPlainError(f"{path.name} changed after it was checked: {text}")
+    # Each step after the open classes a share that went away as the open does, so no caller
+    # re-raises it as a server error (BACKLOG #5388).
     try:
         # Before the fdopen, which answers a directory swapped in after the lstat with its own
         # IsADirectoryError, naming the descriptor rather than the path (BACKLOG #5388 added
@@ -489,9 +621,13 @@ def _open_plain(path: Path) -> tuple[BinaryIO, os.stat_result]:
         if not S_ISREG(after.st_mode):
             raise _NotPlainError(f"{path.name} changed after it was checked")
         handle = os.fdopen(fd, "rb")
-    except BaseException:
+    except BaseException as exc:
         os.close(fd)
-        raise
+        unreached = _unreachable_fault(exc)
+        if unreached is None:
+            raise
+    if unreached is not None:
+        raise _unreached(path, unreached)
     try:
         if not _O_NOFOLLOW:
             again = path.lstat()
@@ -501,9 +637,13 @@ def _open_plain(path: Path) -> tuple[BinaryIO, os.stat_result]:
             # A regular file, so a blocking read is safe, and some filesystems would otherwise
             # answer a read with EAGAIN.
             os.set_blocking(handle.fileno(), True)
-    except BaseException:
+    except BaseException as exc:
         handle.close()
-        raise
+        unreached = _outage_fault(exc)
+        if unreached is None:
+            raise
+    if unreached is not None:
+        raise _unreached(path, unreached)
     return handle, after
 
 
@@ -511,22 +651,31 @@ def _read_plain_text(path: Path, limit: int | None = None) -> str:
     """The text of the regular file ``path``, opened by :func:`_open_plain`, with no more than
     ``limit`` bytes read when one is given (BACKLOG #5387 added item 1). Raises what that raises,
     :class:`_OversizedFileError` for a file over ``limit``, and ``UnicodeDecodeError`` for one
-    that is not UTF-8."""
+    that is not UTF-8. A read that meets the share going away raises :class:`_UnreachableError`,
+    as the open does (BACKLOG #5388)."""
     handle, info = _open_plain(path)
     with handle:
-        if limit is None:
-            data = handle.read()
-        else:
-            if info.st_size > limit:
-                raise _OversizedFileError(limit)
-            # Sized by the file, not the limit, so a small file costs a small buffer. A file
-            # that grew since the fstat is read on, up to one byte past the limit, so it is
-            # either read whole or refused, never cut short.
-            data = handle.read(info.st_size + 1)
-            if info.st_size < len(data) <= limit:
-                data += handle.read(limit + 1 - len(data))
-            if len(data) > limit:
-                raise _OversizedFileError(limit)
+        if limit is not None and info.st_size > limit:
+            raise _OversizedFileError(limit)
+        unreached: str | None = None
+        try:
+            if limit is None:
+                data = handle.read()
+            else:
+                # Sized by the file, not the limit, so a small file costs a small buffer. A file
+                # that grew since the fstat is read on, up to one byte past the limit, so it is
+                # either read whole or refused, never cut short.
+                data = handle.read(info.st_size + 1)
+                if info.st_size < len(data) <= limit:
+                    data += handle.read(limit + 1 - len(data))
+        except OSError as exc:
+            unreached = _read_fault(path, exc)
+            if unreached is None:
+                raise
+        if unreached is not None:
+            raise _unreached(path, unreached)
+        if limit is not None and len(data) > limit:
+            raise _OversizedFileError(limit)
     return data.decode("utf-8")
 
 
@@ -598,6 +747,55 @@ class _UnreachableError(OSError):
     """A part whose share or directory could not be reached, so nothing is known about it
     (BACKLOG #5388 added item 3). Never a ``FileNotFoundError``, so no caller reads it as an upload
     that is gone; the by-id reads and the delete answer it as :class:`UploadStorageUnreachableError`."""
+
+
+def _unreached(path: Path, fault: str) -> _UnreachableError:
+    """The :class:`_UnreachableError` for part ``path``, whose access met ``fault``, already
+    rendered. ENOENT, not the errno met, so no caller classes it by errno; its type says what it
+    is."""
+    return _UnreachableError(errno.ENOENT, f"{path.name} could not be reached: {fault}")
+
+
+def _unreachable_fault(exc: BaseException) -> str | None:
+    """``exc`` rendered when it is an ``OSError`` saying a part's share cannot be reached
+    (:func:`~messagefoundry.path_reach.is_unreachable`), whatever its class, else ``None``
+    (BACKLOG #5388). The one test each step of a part's read applies, so the caller raises
+    :func:`_unreached` after its handler."""
+    if isinstance(exc, OSError) and is_unreachable(exc):
+        return codec_safe_str(exc)
+    return None
+
+
+def _outage_fault(exc: BaseException) -> str | None:
+    """:func:`_unreachable_fault`, for a check of a name that was just there: a
+    ``FileNotFoundError`` :func:`~messagefoundry.path_reach.is_name_absent` does not read as the
+    name missing, such as a Windows missing folder (3) or drive (15) above it, is an outage too,
+    so on Windows only a missing final name reads as gone; on POSIX a missing folder above it reads
+    as the name missing too (BACKLOG #5388)."""
+    fault = _unreachable_fault(exc)
+    if fault is None and isinstance(exc, FileNotFoundError) and not is_name_absent(exc):
+        return codec_safe_str(exc)
+    return fault
+
+
+def _read_fault(path: Path, exc: OSError) -> str | None:
+    """``exc`` rendered when the read of the open part ``path`` failed because its share could not
+    be reached, else ``None`` (BACKLOG #5388). A read's error names no path, and on Windows it
+    carries no ``winerror`` either, so :func:`_unreachable_fault` alone misses a dropped share
+    there: the name is checked again (:func:`_recheck`). A ``FileNotFoundError`` is never absence,
+    since the file was open; Windows maps a dropped share to ``ENOENT``. Any other verdict is set
+    on ``exc`` as :func:`_open_plain` sets one, so :func:`_refused_read` reads it rather than
+    checking a read's error, which names no path, as ``"unnamed"``."""
+    fault = _unreachable_fault(exc)
+    if fault is None and isinstance(exc, FileNotFoundError):
+        fault = codec_safe_str(exc)
+    if fault is not None:
+        return fault
+    seen = _recheck(path, exc)
+    if seen == "unreachable":
+        return codec_safe_str(exc)
+    setattr(exc, _RECHECKED, seen)
+    return None
 
 
 def _recheck(name: object, cause: OSError) -> _Recheck:
@@ -713,7 +911,7 @@ def _unlink_retrying(path: Path) -> bool:
         if unreached is not None:
             # After the handler, so the error is on no chain. ENOENT, not the errno met, so no
             # caller classes it by errno; its type says what it is.
-            raise _UnreachableError(errno.ENOENT, f"{path.name} could not be reached: {unreached}")
+            raise _unreached(path, unreached)
         time.sleep(pause)
         pause *= 2
     return False  # unreachable: the last try returned or raised
@@ -908,6 +1106,13 @@ _REFUSED_NOT_UNSEALABLE = "the uploaded file's metadata is refused under the con
 _DAMAGED = "the uploaded file's {part} is damaged or is not this upload's, so it was not read"
 
 _STORAGE_UNREACHABLE = "the uploads directory could not be reached, so nothing was read or changed"
+
+#: :meth:`UploadStore._ensure_root`'s refusal for a root the store has seen that is now lost. It
+#: names no file and no path.
+_ROOT_LOST_ON_SAVE = (
+    "the uploads directory this engine was using no longer answers as a folder, so the upload was "
+    "not stored and the directory was not made again"
+)
 
 _STORAGE_UNCONFIRMED = (
     "the uploads directory could not be reached during the delete, so whether the file's content "
@@ -1689,6 +1894,12 @@ class UploadStore:
         # interval, so a lasting fault can log on every scheduled pass, and a key pushed out past
         # _REPORTED_MAX logs again sooner.
         self._link_logged = _OncePerInterval()
+        # Whether this store has seen its root as a folder: a pin of it succeeded, or a save's
+        # _ensure_root made or found it. After that a pin that answers absence is a lost root,
+        # never one no save has made, and a save does not make it again (BACKLOG #8341 item 4,
+        # #6575). Per store instance, so another instance over the same folder, and any instance
+        # after a restart, has not seen it.
+        self._root_seen = False
 
     def wake_retention(self) -> bool:
         """Ask the running :class:`UploadRetentionRunner` over this store to sweep now, and return
@@ -1735,8 +1946,25 @@ class UploadStore:
 
     def _ensure_root(self) -> Path:
         """Create the uploads dir best-effort (owner-only where the OS honours it) and return its
-        canonical path. Directory ACL hardening is operator-owned (docs/PHI.md §10)."""
+        canonical path. Directory ACL hardening is operator-owned (docs/PHI.md §10).
+
+        A root this store instance has seen as a folder is not made again: while its name no
+        longer answers as a folder, this raises :class:`UploadStorageUnreachableError` and makes
+        nothing, so a save is refused rather than making the root again, as on the local disk
+        under a POSIX mount point whose share dropped (BACKLOG #6575). The refusal holds only while
+        the root is not a folder. At least a root that is itself a POSIX mount point whose share
+        dropped, and a root an unseen sibling or a restarted instance has already made again on
+        the local disk, still answer as a folder and are still written to."""
+        if self._root_seen:
+            try:
+                info = self._root.stat()
+            except OSError as exc:
+                raise UploadStorageUnreachableError(_ROOT_LOST_ON_SAVE) from exc
+            if not S_ISDIR(info.st_mode):
+                raise UploadStorageUnreachableError(_ROOT_LOST_ON_SAVE)
+            return self._root.resolve()
         self._root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._root_seen = True
         return self._root.resolve()
 
     def _paths(self, file_id: str) -> tuple[Path, Path]:
@@ -2095,7 +2323,11 @@ class UploadStore:
             modified = sidecar.lstat().st_mtime
             try:
                 body = blob_path.lstat()
-            except FileNotFoundError:
+            except FileNotFoundError as exc:
+                # Only a body that is absent is size 0. One whose share cannot be reached raises
+                # to the handler below, so the pair waits for the next pass (BACKLOG #5388).
+                if not is_absent(exc):
+                    raise
                 size = 0
             else:
                 modified = max(modified, body.st_mtime)
@@ -2134,9 +2366,12 @@ class UploadStore:
         check is not opened at all."""
         try:
             before = blob.lstat()
-        except FileNotFoundError:
-            return 0
         except OSError as exc:
+            # Only an absent body is a lost one. A share that cannot be reached raises a
+            # FileNotFoundError too on Windows, and that body is not known to be lost (BACKLOG
+            # #5388), so it waits as an unread one does.
+            if is_absent(exc):
+                return 0
             self._body_unread(blob, exc)
             return None
         if _names_a_link(before) or not _is_regular(before):
@@ -2452,10 +2687,11 @@ class UploadStore:
         try:
             # Under the pair lock, so a rotate-key re-seal cannot put either back (BACKLOG #3181).
             with _pair_lock(meta_path):
-                blob_path.unlink(missing_ok=True)
-                try:
-                    meta_path.unlink()
-                except FileNotFoundError:
+                # An absent part is already gone; a share that cannot be reached raises
+                # _UnreachableError to the handler below, so it is logged as not removed rather
+                # than read as gone (BACKLOG #5388).
+                _unlink_retrying(blob_path)
+                if not _unlink_retrying(meta_path):
                     return False
         except OSError as exc:
             _log.error(
@@ -2832,7 +3068,9 @@ class UploadStore:
         may have by then at shutdown. Reading ``entry.flagged`` from this thread races the loop
         setting it, so a removal that lands just as it is named may leave the ERROR standing."""
         self._discard_cancelled_sync(entry.file_id)
-        gone = not any(path.exists() for path in self._paths(entry.file_id))
+        # Not Path.exists, which answers False for any OSError, so a share that cannot be reached
+        # would read as a pair removed and withdraw the ERROR (BACKLOG #5388).
+        gone = all(_known_absent(path) for path in self._paths(entry.file_id))
         if gone and entry.flagged:
             _log.warning(
                 "upload %s: its removal finished after it was named at ERROR, so the earlier "
@@ -3291,11 +3529,15 @@ class UploadStore:
                             raise UploadNotFoundError(file_id) from exc
                         unreached = codec_safe_str(exc)
                     except OSError as exc:
-                        refused = _refused_read(exc)
-                        if refused is None:
-                            raise
-                        kind = refused
-                        defect = codec_safe_str(exc)
+                        # A share that went away is unreachable, as the read above answers it,
+                        # never a server error (BACKLOG #5388).
+                        unreached = _unreachable_fault(exc)
+                        if unreached is None:
+                            refused = _refused_read(exc)
+                            if refused is None:
+                                raise
+                            kind = refused
+                            defect = codec_safe_str(exc)
                     if unreached is not None:
                         raise _unreachable(file_id, unreached)
                     if defect is not None:
@@ -3732,18 +3974,41 @@ class UploadStore:
                 # Checked before the body's outcome is weighed, because every reader refuses it
                 # before decrypting (_read_sidecar), so it is a skip over any body, a lost one too.
                 return self._refused_meta(fid, "it is plaintext too long to seal")
-        except (OSError, UnicodeDecodeError) as exc:
-            if kind == "body" and isinstance(exc, FileNotFoundError | UnicodeDecodeError):
-                # BACKLOG #3181: the body is missing or is not text, so no key reads it and no
-                # re-run changes that. It holds nothing under the OLD key, so it is not a skip;
-                # counting one would fail every later run for good. The sidecar is still handled,
-                # as the unsealable kind when it is plaintext.
+        except OSError as exc:
+            # Only an absent body is missing, and only when a fresh lstat says its final name is
+            # gone (_known_absent): a share that cannot be reached raises a FileNotFoundError too
+            # on Windows, with no winerror on a read, as does a Windows missing folder or drive
+            # above the name, and that body may still be under the OLD key, so it is a skip below,
+            # never a lost one a re-run would not count. On POSIX a missing folder above the name
+            # reads as the name missing, so the body half is lost there and its pair counts as a
+            # skip only because its sidecar is unreadable too (BACKLOG #5388).
+            if kind == "body" and is_absent(exc) and _known_absent(path):
+                # BACKLOG #3181: the body is missing (or, in the arm below, not text), so no key
+                # reads it and no re-run changes that. It holds nothing under the OLD key, so it is
+                # not a skip; counting one would fail every later run for good. The sidecar is
+                # still handled, as the unsealable kind when it is plaintext.
                 _log.warning(
                     "uploaded file %s (body): missing or not text; no key can read it", fid
                 )
                 return _Half.LOST
             # An unreadable file. Counted and named, never silent: this file may still be under
             # the OLD key and the operator must not retire it yet.
+            _log.warning(
+                "uploaded file %s (%s): skipped, unreadable: %s", fid, kind, codec_safe_str(exc)
+            )
+            return _Half.SKIPPED
+        except UnicodeDecodeError as exc:
+            # Only a body reaches this arm today, since a sidecar that is not UTF-8 is refused
+            # above, and it is lost for the BACKLOG #3181 reason in the arm above. The arm is its
+            # own because tests/test_unicode_error_log_paths.py refused is_absent(exc) when the
+            # two arms were one, since it cannot see the isinstance guard that kept a decode
+            # error from is_absent. What that scan catches is its own docstring's to say, not this
+            # comment's. Here the error reaches codec_safe_str alone.
+            if kind == "body":
+                _log.warning(
+                    "uploaded file %s (body): missing or not text; no key can read it", fid
+                )
+                return _Half.LOST
             _log.warning(
                 "uploaded file %s (%s): skipped, unreadable: %s", fid, kind, codec_safe_str(exc)
             )
@@ -4172,19 +4437,36 @@ class UploadStore:
             # so the orphan sweep never sees a pair mid-prune. A body already gone was removed,
             # and reported, by an earlier or overlapping pass (the save-time sweep and the runner
             # can overlap), so only its leftover sidecar is cleared, with no second report.
+            removed_before = False
             try:
                 blob_path.unlink()
-            except FileNotFoundError:
-                with contextlib.suppress(OSError):
-                    meta_path.unlink(missing_ok=True)
-                return False
             except OSError as exc:
-                _log.warning("uploaded-logs prune left %s for the next pass: %s", meta.file_id, exc)
+                # Only an absent body was removed before. One whose share cannot be reached raises
+                # a FileNotFoundError too on Windows, and its sidecar is kept (BACKLOG #5388).
+                if not is_absent(exc):
+                    _log.warning(
+                        "uploaded-logs prune left %s for the next pass: %s", meta.file_id, exc
+                    )
+                    return False
+                removed_before = True
+            if removed_before:
+                try:
+                    _unlink_retrying(meta_path)
+                except OSError as exc:
+                    # Logged, never swallowed; the next pass finds the body gone again.
+                    _log.warning(
+                        "uploaded-logs prune could not clear the leftover sidecar of %s; the next "
+                        "pass will try again: %s",
+                        meta.file_id,
+                        exc,
+                    )
                 return False
             # A refused sidecar unlink leaves a sidecar with no body. The next pass finds the
             # body gone and clears the sidecar without reporting the pair again.
             try:
-                meta_path.unlink(missing_ok=True)
+                # An absent sidecar is fine; one whose share cannot be reached is logged here
+                # rather than read as gone (BACKLOG #5388).
+                _unlink_retrying(meta_path)
             except OSError as exc:
                 _log.warning(
                     "uploaded-logs prune removed the body of %s but not its sidecar; the next "
@@ -4298,18 +4580,48 @@ class UploadStore:
         rotated-away key can no more destroy data here than it can in the age pass.
 
         **A fault whose code does not mean a missing name keeps the body (BACKLOG #6575).** The root
-        is listed once, whole, before anything is removed. A listing error
-        :func:`~messagefoundry.path_reach.is_absent` reads as no root is an empty pass, and any
-        other raises with nothing removed. A body the listing shows with no sidecar goes only once
-        it is past the floor and :func:`_sidecar_is_absent`, asked right before the unlink, reports
-        the sidecar not there.
+        is listed once, whole, before anything is removed, and its ``stat``, the pin, is taken
+        first. A pin error :func:`~messagefoundry.path_reach.is_absent` reads as absence is an
+        empty pass, returning 0 with no log, only while this store has not seen the root as a
+        folder before its pin (no pin of it has succeeded as one, and no save through this store
+        instance has made or found it), and
+        then in exactly two cases: :func:`_root_never_made` reads
+        the root as one no save has made yet, under a folder that answers (BACKLOG #8341 item 4),
+        or ``Path.is_dir`` then reads the root as a folder, as when a save makes it between the pin
+        and that check, which a root that flaps back as a folder in that gap passes too. Any other
+        pin error raises with nothing removed, and :meth:`prune_expired` logs it, so at least a
+        drive letter that is no longer mapped, and a linked root whose target is lost, are not a
+        clean pass while they stay lost. At least these still are: the roots
+        :func:`_root_never_made` names, and a lost root whose pin still answers, such as a root that
+        is itself a POSIX mount point whose share dropped, whose empty listing is a pass that
+        removes nothing and logs nothing. Once the pin has succeeded, every listing error raises,
+        absence included. A temp or body goes only
+        once it is past the floor and the root, checked right before its unlink, answers with the
+        identity the pin read before the listing (:func:`_root_fault`, BACKLOG #8341 item 2), with
+        one exception: when both the pin and that check answer no identity, ``st_ino`` and
+        ``st_dev`` both 0, the check cannot tell a swap from the same folder and the unlink
+        proceeds. That is a residual, one of at least those named below. When only one of the two
+        answers no identity, the pass stops. A
+        body the listing shows with no sidecar goes only once :func:`_sidecar_is_absent`, asked just
+        before that check, also reports the sidecar not there.
 
         **That report is the file system's answer, not proof that no sidecar exists.**
         :func:`~messagefoundry.path_reach.is_name_absent` states its limits, at least a POSIX
-        missing parent, a stale client cache and the unmeasured Access-Based Enumeration case. Any
-        of them can send a body whose sidecar still exists to the unlink. The check narrows the
-        race with a sidecar landing after the listing and does not close it: one can land between
-        that check and the unlink. Neither that check nor the unlink holds :func:`_pair_lock`.
+        missing parent, a stale client cache and the unmeasured Access-Based Enumeration case. The
+        root's identity check covers only a root that answers with another identity at the moment
+        it is checked, after the sidecar check, so it catches a share remounted under its name only
+        when the remount lands after the pin and before that check, while a temp leftover or a body
+        whose sidecar reads as absent, past the floor, is still to come, or before the root check
+        that follows an entry's own ``stat``, sidecar check or unlink raising. At least these are
+        not caught: a remount before the pass, which the pin reads as the root; one during the pass
+        with no such entry left to check; one between that check and the unlink; and one that
+        flaps back before that check. A stale cache, a hidden
+        name, or a share that answers the same identity can still send a body whose sidecar exists
+        to the unlink, which writes no audit row, only the WARNING below. The check narrows the race
+        with a sidecar landing after the listing and does not close it: one can land between that
+        check and the unlink, and the root ``stat`` :func:`_root_fault` takes between the two widens
+        that window by as long as that ``stat`` takes. Neither that check nor the unlink holds
+        :func:`_pair_lock`.
 
         **The floor reads an mtime, which proves less than "abandoned".** ``stat`` follows a link,
         so a new link to an old file is past the floor the moment it appears, as is a body restored
@@ -4317,8 +4629,14 @@ class UploadStore:
         the stamp the file system recorded, and it is compared with this host's clock. Which clock
         stamped it can differ by file system and is not asserted here.
 
-        A fault on one entry leaves that entry for the next pass. If the root then fails a ``stat``
-        too, the pass stops and returns what it removed, logged at ERROR with the root's own error.
+        A fault on one entry leaves that entry for the next pass. The pass stops and returns what
+        it removed, logged with the reason, at ERROR when :func:`_root_fault` reports the root lost
+        or swapped and at WARNING when it reports the root's identity could not be compared, at
+        either of two points: right before an entry's unlink, or after an
+        entry's own ``stat``, sidecar check or unlink raised. An entry skipped before
+        that, as a live write, inside the floor, or with a sidecar that reads as there, triggers
+        no root check. A fault on the
+        pin or the listing raises instead, as above.
         :class:`_OncePerInterval` damps only a repeat inside its interval, and the default pass
         interval is as long, so a lasting fault can log on every scheduled pass.
 
@@ -4342,9 +4660,10 @@ class UploadStore:
         success for an upload with no body. ``max_bytes``, 25 MiB by default, bounds a write's size
         and not how long it can stall, so an hour is a margin against this and not a bar to it.
 
-        ``abort`` is :meth:`prune_expired`'s. It is checked before the listing and before each entry
-        once the listing has been read, so a slow sweep over a large dir does not hold a stop past
-        its bound while it removes files (BACKLOG #2264). It is not seen during the listing:
+        ``abort`` is :meth:`prune_expired`'s. It is checked before the pin, again between the pin
+        and the listing, so a stop set while a slow pin ``stat`` hangs skips the listing, and before
+        each entry once the listing has been read, so a slow sweep over a large dir does not hold a
+        stop past its bound while it removes files (BACKLOG #2264). It is not seen during the listing:
         ``Path.iterdir`` reads the whole directory before it returns on this Python, so a stop set
         meanwhile takes effect when that read ends. The pass's audit rows are already written when
         this runs (BACKLOG #3184). An aborted sweep returns what it removed so far; the next one
@@ -4354,18 +4673,52 @@ class UploadStore:
         if stop.is_set():
             return 0
         cutoff = now - _ORPHAN_MIN_AGE_SECONDS
-        # The one listing, read whole before anything goes, so a failure at any point removes
-        # nothing. An error is_absent reads as no root ends the pass at 0, and any other raises;
-        # prune_expired logs that and keeps its result (BACKLOG #6575).
+        # The root's identity is pinned first, so a file goes only while the root is still this
+        # folder. A pin error is_absent reads as no root ends the pass at 0 only when the root
+        # reads as never made, or is a folder by now; any other raises, and prune_expired logs
+        # that and keeps its result (BACKLOG #6575, #8341 item 4). A root this store has seen is
+        # lost, not never made, so its pin error always raises. Read before the pin, since a save
+        # racing this pass sets it when it makes a root never made: the is_dir() case below.
+        seen = self._root_seen
         try:
-            entries = list(root.iterdir())
+            pinned = root.stat()
         except OSError as exc:
-            if is_absent(exc):
-                return 0  # read as no root yet, as a lost drive or parent also is
+            # A save may make the root between the failed pin and this check, so a root that is
+            # now a folder is an empty pass too, and the next one lists it.
+            if not seen and is_absent(exc) and (_root_never_made(root) or root.is_dir()):
+                return 0  # no root answered the pin, and none was there or a save just made it
             raise
+        if S_ISDIR(pinned.st_mode):
+            self._root_seen = True
+        if stop.is_set():
+            return 0  # a stop set while the pin hung; the listing could take as long again
+        # The one listing, read whole before anything goes, so a failure at any point removes
+        # nothing. The pin proved a root answered, so any error here, absence included, raises.
+        entries = list(root.iterdir())
         # A sidecar is the listing key, so an id with one is reachable and this pass is not about it.
         names = {entry.name for entry in entries}
         removed = 0
+
+        def _root_lost(name: str) -> bool:
+            """Whether the root no longer reads as the folder pinned, logging the stop if so."""
+            why = _root_fault(root, pinned, self._link_logged)
+            if why is None:
+                return False
+            # One memo key per cause, so a swap after a lost root inside the interval still logs.
+            cause = {_ROOT_SWAPPED: "swapped", _ROOT_UNCOMPARED: "uncompared"}.get(why, "lost")
+            # An uncompared root is no proven fault, so it is a WARNING rather than an ERROR.
+            level = logging.WARNING if why == _ROOT_UNCOMPARED else logging.ERROR
+            _log.log(
+                level
+                if self._link_logged.first(f"orphan sweep stopped {cause}")
+                else logging.DEBUG,
+                "uploaded-logs orphan sweep stopped at %s: the uploads root %s; no further file "
+                "was removed and the next pass retries",
+                name,
+                why,
+            )
+            return True
+
         for entry in entries:
             if stop.is_set():
                 break
@@ -4388,21 +4741,17 @@ class UploadStore:
                 if entry.stat().st_mtime > cutoff:
                     continue  # inside the floor; being past it does not prove it abandoned
                 # The listing is a snapshot and a share can return a short one with no error, so
-                # ask again, last, before the unlink.
+                # ask again, just before the root check and the unlink.
                 if sidecar is not None and not _sidecar_is_absent(sidecar):
                     continue
+                # The unlink acts on a name in whatever folder answers for the root now, and an
+                # absent sidecar answer is about a name there too, so a temp or a body goes only
+                # while that is the folder pinned (BACKLOG #8341 item 2).
+                if _root_lost(name):
+                    break
                 entry.unlink()
             except OSError as exc:
-                if (root_fault := _root_fault(root)) is not None:
-                    _log.log(
-                        logging.ERROR
-                        if self._link_logged.first("orphan sweep stopped")
-                        else logging.DEBUG,
-                        "uploaded-logs orphan sweep stopped at %s: the uploads root stopped "
-                        "answering (%s); no further file was removed and the next pass retries",
-                        name,
-                        root_fault,
-                    )
+                if _root_lost(name):
                     break
                 # Already gone (a sibling shard's sweep), held open by another process, or not a file
                 # at all. Never fatal — the next pass retries. The NAME is safe to log: a file_id and
@@ -5110,12 +5459,6 @@ def _pair_lock(path: Path, *, for_reseal: bool = False) -> Iterator[None]:
         yield
 
 
-#: The reparse-tag bit of a Windows reparse point that names another path, such as a symbolic
-#: link or a junction (``IO_REPARSE_TAG_NAME_SURROGATE``), as ``pipeline/dr_backup.py`` tests it. A
-#: cloud-files, dedup or tiering placeholder lacks it and names no other path.
-_NAME_SURROGATE_TAG = 0x20000000
-
-
 def _refuse_a_planted_link(lock: Path) -> None:
     """Refuse the pair lock file ``lock`` before ``edit_lock`` opens it when it is a symbolic link
     or a name-surrogate reparse point: raises :class:`_PairLockBusy` chained from an
@@ -5164,10 +5507,22 @@ def _replace_if_unchanged(tmp: Path, path: Path, seen: os.stat_result) -> None:
     plain replace creates ``path`` when it is gone, which re-created a pair an engine deleted while
     ``rotate-key`` ran (BACKLOG #3181 item 5)."""
     with _pair_lock(path, for_reseal=True):
+        unreached: str | None = None
         try:
             now = path.lstat()
-        except FileNotFoundError as exc:
-            raise _ChangedUnderReseal(gone=True) from exc
+        except OSError as exc:
+            # On Windows only a missing final name was removed; on POSIX a missing folder above it
+            # reads as the name missing too. One whose share cannot be reached, whatever class it
+            # arrives as, or a Windows missing folder or drive above it, raises _UnreachableError,
+            # so the caller skips it, never counts a body as lost, and never logs it as the uploads
+            # directory gone (BACKLOG #5388).
+            if is_name_absent(exc):
+                raise _ChangedUnderReseal(gone=True) from exc
+            unreached = _outage_fault(exc)
+            if unreached is None:
+                raise
+        if unreached is not None:
+            raise _unreached(path, unreached)
         if not _same_file(now, seen):
             raise _ChangedUnderReseal(gone=False)
         os.replace(tmp, path)

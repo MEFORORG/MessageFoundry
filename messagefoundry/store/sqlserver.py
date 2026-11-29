@@ -214,8 +214,10 @@ from messagefoundry.store.row_seal import (
     RevokedRowSealError,
     RowSealError,
     SealPager,
+    cipher_bulk_call,
     cipher_call,
     classify_unrotated,
+    reseal_pass_refusals,
     row_sealer_for_cipher,
     seal_chunks,
 )
@@ -1013,6 +1015,14 @@ _MSSQL_AD_MAP_SQL: Final[Mapping[str, AdMapSql]] = MappingProxyType(
             insert="INSERT INTO ad_group_scope_map (ad_group, channel) VALUES (?,?)",
         ),
     }
+)
+#: The ``authority_set_seal`` rows no map read above reaches (vault BACKLOG #5635): the name is
+#: compared as those reads' ``WHERE name=?`` compares it, under the column's collation, so a case
+#: or trailing-space variant of a map's name, which they read as that map, is not stray. One
+#: placeholder per :data:`AD_MAPS` name, bound in its order.
+_MSSQL_STRAY_MAP_SEALS_SQL: Final = (
+    "SELECT name, seal FROM authority_set_seal WHERE seal <> ''"
+    " AND name NOT IN (" + ", ".join("?" for _ in AD_MAPS) + ")"
 )
 #: The passkey deletes, each counted from ``OUTPUT`` for the same reason.
 _MSSQL_WEBAUTHN_DELETE_ONE: Final = (
@@ -3742,6 +3752,8 @@ class SqlServerStore(ServerCipherWalk):
     backend = StoreBackend.SQLSERVER
     # Vault BACKLOG #5635: reencrypt_to_active's side result; frozen, so the shared default is safe.
     _reseal_outcome: ResealOutcome = ResealOutcome()
+    # What each re-seal pass of the last reencrypt_to_active refused (vault BACKLOG #5635).
+    _refused_by_pass: Mapping[str, int] | None = None
     # H1 fence state (ADR 0157). Class defaults so a store built via object.__new__ (several offline
     # suites) reads as unfenced, and its SQL stays character-identical, instead of raising.
     _leader_epoch: int | None = None
@@ -4975,6 +4987,13 @@ class SqlServerStore(ServerCipherWalk):
             found.setdefault(str(r["table_name"]), set()).add(str(r["column_name"]))
         return {t: frozenset(c) for t, c in found.items()}
 
+    async def cipher_walk_row_filtered(self, tables: Sequence[str]) -> frozenset[str] | None:
+        """``None``: this backend's row filter, a SQL Server security policy, is not read yet, so
+        a walk under one is not reported as not audited whole, and ``cipher-audit --json`` prints
+        ``row_filtered`` as null. Its PostgreSQL twin reads row-level security (BACKLOG #1719
+        item 35); reading security policies here is a follow-up, unfiled."""
+        return None
+
     async def cipher_walk_keyed_surface(self) -> tuple[str, str] | None:
         """The first ``keyed_surface`` row, by name, or ``None``. The caller checks the table exists."""
         row = await self._fetchone(
@@ -6167,6 +6186,14 @@ class SqlServerStore(ServerCipherWalk):
                 await conn.rollback()
                 raise
         return found
+
+    @classmethod
+    def cipher_walk_probe(
+        cls, settings: StoreSettings, *, posture: HopPosture | None
+    ) -> AbstractAsyncContextManager[SqlServerStore]:
+        """The one-connection store, for ``base.open_cipher_walk_probe``, which says what
+        it is for and what it never does (BACKLOG #1719 item 22)."""
+        return cls._one_connection_store(settings, posture=posture)
 
     @classmethod
     async def probe_privileges(
@@ -10399,7 +10426,7 @@ class SqlServerStore(ServerCipherWalk):
 
     async def _load_state_cache(self) -> None:
         """Warm the transform-state read-through cache from the ``state`` table at open (ADR 0005)."""
-        self._state_cache = await cipher_call(
+        self._state_cache = await cipher_bulk_call(
             self._cipher,
             self._decode_state_rows,
             await self._fetchall("SELECT namespace, [key], value FROM state"),
@@ -10462,7 +10489,7 @@ class SqlServerStore(ServerCipherWalk):
         ``reference_version`` (the authoritative active-version list) LEFT JOIN ``reference`` so a set
         synced to ZERO rows is still a present empty ``{}``. Returns
         ``({name: {key: value}}, {name: version})``."""
-        return await cipher_call(
+        return await cipher_bulk_call(
             self._cipher, self._decode_reference_rows, await self._reference_rows()
         )
 
@@ -10479,7 +10506,7 @@ class SqlServerStore(ServerCipherWalk):
         self, rows: Sequence[Mapping[str, Any]]
     ) -> tuple[dict[str, MutableMapping[str, Any]], dict[str, str]]:
         """The decrypt half of :meth:`_read_active_reference_snapshots`. Synchronous, so the
-        whole read decrypts in one :func:`cipher_call` (BACKLOG #3929)."""
+        whole read decrypts in one :func:`cipher_bulk_call` (BACKLOG #3929)."""
         cache: dict[str, MutableMapping[str, Any]] = {}
         versions: dict[str, str] = {}
         for r in rows:
@@ -10634,7 +10661,7 @@ class SqlServerStore(ServerCipherWalk):
         # next converge to compare again.
         held = dict(self._reference_versions)
         rows = await self._reference_rows()
-        cache, versions = await cipher_call(self._cipher, self._decode_reference_rows, rows)
+        cache, versions = await cipher_bulk_call(self._cipher, self._decode_reference_rows, rows)
         refreshed: list[str] = []
         for name, version in versions.items():
             current = self._reference_versions.get(name)
@@ -10825,6 +10852,7 @@ class SqlServerStore(ServerCipherWalk):
         UPDATE (all-or-nothing; PHI never dropped). Skips rows already under the active key and
         blank/purged values."""
         self._reseal_outcome = ResealOutcome()  # this run's alone (vault BACKLOG #5635)
+        self._refused_by_pass = None
         cipher = self._cipher
         if not isinstance(cipher, AesGcmCipher):
             # BACKLOG #1165 (ASVS 11.2.2). Two very different cases used to share this return,
@@ -10859,10 +10887,15 @@ class SqlServerStore(ServerCipherWalk):
         if preflight.unheld:
             self._reseal_outcome = preflight
             raise unheld_seal_refusal(preflight, before_writes=True)
-        report_user_reseal(*await self.reseal_user_records())
-        report_role_reseal(*await self.reseal_role_records())
-        report_approval_reseal(*await self.reseal_approval_records())
-        # Vault BACKLOG #5635: what the passes left under another key; store.py's twin says why.
+        users = await self.reseal_user_records()
+        report_user_reseal(*users)
+        roles = await self.reseal_role_records()
+        report_role_reseal(*roles)
+        approvals = await self.reseal_approval_records()
+        report_approval_reseal(*approvals)
+        self._refused_by_pass = reseal_pass_refusals(users=users, roles=roles, approvals=approvals)
+        # Vault BACKLOG #5635: what the passes left under another key, read again at the end;
+        # store.py's twin says why.
         self._reseal_outcome = classify_unrotated(self._row_sealer, await self._unrotated_seals())
         if self._reseal_outcome.unheld:  # only a writer running alongside can make one now
             raise unheld_seal_refusal(self._reseal_outcome, before_writes=False)
@@ -11101,6 +11134,7 @@ class SqlServerStore(ServerCipherWalk):
         ended = len(await self._execute_output("DELETE FROM sessions OUTPUT deleted.token_hash"))
         if ended:
             log.info("ended %d session(s): a store key rotation signs every operator out", ended)
+        await self.recheck_reseal_outcome()
         return total
 
     def _rotation_scan(self, column: str) -> str:
@@ -13636,11 +13670,16 @@ class SqlServerStore(ServerCipherWalk):
                 await conn.rollback()
                 raise
 
-    async def sweep_orphan_attachments(self) -> int:
+    async def sweep_orphan_attachments(self, *, older_than: float | None = None) -> int:
         """Reclaim orphaned attachment storage at startup so **no PHI chunk accumulates at rest** (#149,
         ADR 0105). Two disjoint classes: refcount-0 attachments (header + chunks deleted) and header-less
         incomplete-write chunk groups (a future incremental writer that crashed before finalizing the
-        header). Returns the number of attachments reclaimed. Idempotent: a second run finds nothing."""
+        header). Returns the number of attachments reclaimed. Idempotent: a second run finds nothing.
+        ``older_than`` limits the refcount-0 class to attachments created before it (see
+        :meth:`~messagefoundry.store.base.Store.sweep_orphan_attachments`)."""
+        aged = "" if older_than is None else " AND created_at<?"
+        # No params argument at all on the unaged sweep, as before this parameter.
+        aged_args: tuple[tuple[float], ...] = () if older_than is None else ((older_than,),)
         async with self._acquire() as conn, self._cursor(conn) as cur:
             try:
                 # Count header-less chunk groups BEFORE any delete (while refcount-0 headers still exist,
@@ -13651,12 +13690,10 @@ class SqlServerStore(ServerCipherWalk):
                 )
                 row = await cur.fetchone()
                 incomplete = int(row[0]) if row is not None else 0
-                # Reclaim refcount-0 attachments: chunks (gated on the header's refcount) then the header.
-                await cur.execute(
-                    "DELETE FROM attachment_chunk WHERE attachment_id IN"
-                    " (SELECT id FROM attachment WHERE refcount<=0)"
-                )
-                await cur.execute("DELETE FROM attachment WHERE refcount<=0")
+                # Reclaim refcount-0 headers first; their chunks are then header-less and go below. One
+                # statement per class, so an incref landing between them finds no header and fails
+                # loud, rather than keeping a live header whose chunks are gone (BACKLOG #5615).
+                await cur.execute(f"DELETE FROM attachment WHERE refcount<=0{aged}", *aged_args)
                 headers = cur.rowcount or 0
                 if headers < 0:
                     headers = 0
@@ -14788,30 +14825,33 @@ class SqlServerStore(ServerCipherWalk):
             (*params, offset, limit),
         )
         failures: list[CellTagError] = []
-        for r in rows:
-            # Mixed-table join: last_error is queue's (o.id → outbox_id), summary is the messages
-            # row's (keyed by message_id and bound to the message's own channel, BACKLOG #2593) —
-            # each binds to its own cell (ASVS 11.3.3).
-            # BACKLOG #5970: only a last_error under a key the store does not hold is withheld.
-            r["last_error"] = await cipher_call(
-                self._cipher,
-                open_listed_cell,
-                self._cipher,
-                r["last_error"],
-                cell_aad("queue", "last_error", r["outbox_id"]),
-                table="queue",
-            )
-            await cipher_call(
-                self._cipher,
-                withhold_message_cells,
-                self._cipher,
-                r,
-                ("summary",),
-                message_id=r["message_id"],
-                channel_id=r.pop("message_channel_id"),
-                failures=failures,
-            )
-        await report_cell_tag_failures(self, failures)
+        try:
+            for r in rows:
+                # Mixed-table join: last_error is queue's (o.id → outbox_id), summary is the
+                # messages row's (keyed by message_id and bound to the message's own channel,
+                # BACKLOG #2593) — each binds to its own cell (ASVS 11.3.3).
+                # BACKLOG #5970: only a last_error under a key the store does not hold is withheld.
+                r["last_error"] = await cipher_call(
+                    self._cipher,
+                    open_listed_cell,
+                    self._cipher,
+                    r["last_error"],
+                    cell_aad("queue", "last_error", r["outbox_id"]),
+                    table="queue",
+                )
+                await cipher_call(
+                    self._cipher,
+                    withhold_message_cells,
+                    self._cipher,
+                    r,
+                    ("summary",),
+                    message_id=r["message_id"],
+                    channel_id=r.pop("message_channel_id"),
+                    failures=failures,
+                )
+        finally:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5650).
+            await report_cell_tag_failures(self, failures)
         return rows
 
     async def count_dead(
@@ -15477,7 +15517,7 @@ class SqlServerStore(ServerCipherWalk):
         :func:`hmac.compare_digest` over :func:`~messagefoundry.store.store.audit_mac_bytes`."""
         # The walk is `verify_audit_rows`, shared by all three backends (BACKLOG #1904): each keyed row
         # is checked under the key of its OWN range, so a rotation no longer reads as tampering.
-        return await cipher_call(
+        return await cipher_bulk_call(
             self._audit_mac_fn,
             verify_audit_rows,
             await self._audit_rows(),
@@ -16345,9 +16385,27 @@ class SqlServerStore(ServerCipherWalk):
         2)."""
         await _hold_account_row(cur, user_id, "UPDLOCK, ROWLOCK")
 
+    async def recheck_reseal_outcome(self) -> ResealOutcome:
+        """store.py's ``MessageStore.recheck_reseal_outcome`` states the contract (vault
+        BACKLOG #5635)."""
+        if self._refused_by_pass is not None:
+            self._reseal_outcome = classify_unrotated(
+                self._row_sealer,
+                await self._unrotated_seals(),
+                pass_refused=self._refused_by_pass,
+            )
+        return self._reseal_outcome
+
     def reseal_outcome(self) -> ResealOutcome:
         """store.py's ``MessageStore.reseal_outcome`` states the contract (vault BACKLOG #5635)."""
         return self._reseal_outcome
+
+    async def stray_directory_map_seals(self) -> list[tuple[object, str]]:
+        """store.py's ``MessageStore.stray_directory_map_seals`` states the contract (vault
+        BACKLOG #5635). The names are compared in SQL under the column's own collation, as the
+        role pass's ``WHERE name=?`` reads a map, so a row that pass reaches is never stray."""
+        rows = await self._fetchall(_MSSQL_STRAY_MAP_SEALS_SQL, tuple(AD_MAPS))
+        return [(r["name"], str(r["seal"])) for r in rows]
 
     async def _unrotated_seals(self) -> list[tuple[str, object]]:
         """store.py's ``MessageStore._unrotated_seals`` states the contract (vault BACKLOG #5635)."""
@@ -17807,8 +17865,11 @@ class SqlServerStore(ServerCipherWalk):
         sealer = self._row_sealer
         if sealer is None:
             return 0, 0
+        # The binary collation the read after the passes uses, so a seal that read selects is one
+        # this pass selected and either re-sealed or counted (vault BACKLOG #5635).
         rows = await self._fetchall(
-            "SELECT id FROM roles WHERE seal <> '' AND seal NOT LIKE ? ORDER BY id",
+            "SELECT id FROM roles WHERE seal <> ''"
+            " AND seal COLLATE Latin1_General_100_BIN2 NOT LIKE ? ORDER BY id",
             (f"{SEAL_PREFIX}{sealer.key_id}:%",),
         )
         resealed = refused = 0

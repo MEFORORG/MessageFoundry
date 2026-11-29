@@ -779,8 +779,9 @@ async def test_a_config_dir_holding_the_data_dir_does_not_bundle_the_staging(
 async def test_a_failed_build_names_its_leftover_in_the_audited_error(
     tmp_path, monkeypatch
 ) -> None:
-    """When the build fails AND its teardown leaves plaintext, the error the audit row records names
-    the directory first, so the 200-character cut of the failure record cannot drop it."""
+    """When the build fails AND its teardown leaves plaintext, the error leads with the directory,
+    and the audit row records it whole in its own field, so the 200-character cut of the row's
+    `error` cannot drop it (vault BACKLOG #5887)."""
     import json
 
     data_dir = tmp_path / "data"
@@ -807,7 +808,10 @@ async def test_a_failed_build_names_its_leftover_in_the_audited_error(
     assert caught.value.kind == "write"
     assert str(caught.value).startswith(leftover)
     (row,) = rows
-    assert "SYNTHETIC-DIR" in json.loads(row["detail"])["error"]
+    # Whole in its own field (vault BACKLOG #5887), so the cut of `error` keeps the cause.
+    detail = json.loads(row["detail"])
+    assert detail["staging_leftover"] == leftover
+    assert "SYNTHETIC-DIR" not in detail["error"]
 
 
 async def test_a_refused_config_only_build_names_its_leftover_too(tmp_path, monkeypatch) -> None:
@@ -841,7 +845,10 @@ async def test_a_refused_config_only_build_names_its_leftover_too(tmp_path, monk
     assert str(caught.value).startswith(leftover)
     assert "added no regular file" in str(caught.value)
     (row,) = rows
-    assert "SYNTHETIC-DIR" in json.loads(row["detail"])["error"]
+    # Whole in its own field (vault BACKLOG #5887), so the cut of `error` keeps the cause.
+    detail = json.loads(row["detail"])
+    assert detail["staging_leftover"] == leftover
+    assert "SYNTHETIC-DIR" not in detail["error"]
 
 
 async def test_a_staging_leftover_after_a_good_build_is_alerted_and_audited(
@@ -1108,6 +1115,46 @@ def test_a_secured_staging_directory_is_private(tmp_path) -> None:
         assert dr_backup._staging_is_private(work.path)
     finally:
         work.release()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits")
+def test_a_staging_root_the_run_creates_has_no_group_or_other_write_bit(tmp_path) -> None:
+    # Vault BACKLOG #5656 step 1 (a): a restore's --to directory is made here, and the engine then
+    # mints its TLS key into it; under a umask of 002 it came out 0775, and the key-file check
+    # refused that key on the next start. RED on origin/main: 0o775.
+    root = tmp_path / "store"
+    old = os.umask(0o002)
+    try:
+        work = dr_backup._open_staging(root, dr_backup._RESTORE_STAGING_PREFIX, secure=True)
+    finally:
+        os.umask(old)
+    try:
+        assert stat.S_IMODE(root.stat().st_mode) == 0o755
+    finally:
+        work.release()
+
+
+@pytest.mark.parametrize(("platform", "mode"), [("linux", 0o755), ("win32", None)])
+def test_the_staging_root_asks_for_no_group_or_other_write_on_posix_only(
+    tmp_path, monkeypatch, platform: str, mode: int | None
+) -> None:
+    """The seam on every platform, as ``api.tls._make_state_dir``'s test pins it: POSIX asks for
+    0755, and Windows passes no mode, so the directory inherits its parent's access list."""
+    import sys
+
+    seen: list[object] = []
+    real_mkdir = Path.mkdir
+
+    def record(self: Path, *args: object, **kwargs: object) -> None:
+        seen.append(kwargs.pop("mode", args[0] if args else None))
+        assert kwargs == {"parents": True, "exist_ok": True}
+        real_mkdir(self, parents=True, exist_ok=True)
+
+    monkeypatch.setattr(Path, "mkdir", record)
+    monkeypatch.setattr(sys, "platform", platform)
+    dr_backup._make_staging_root(tmp_path / "store")
+    monkeypatch.undo()
+    assert seen == [mode] and (tmp_path / "store").is_dir()
 
 
 def test_a_directory_others_can_open_is_not_private(tmp_path) -> None:

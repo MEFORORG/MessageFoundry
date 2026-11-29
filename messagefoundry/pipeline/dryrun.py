@@ -40,8 +40,12 @@ from messagefoundry.config.wiring import (
     SetState,
     StateValue,
     accepts_verdict,
+    check_router_names,
+    exact_send,
+    exact_set_meta,
     handler_item_fault,
     handler_result_items,
+    send_text,
 )
 from messagefoundry.parsing import (
     HL7PeekError,
@@ -485,7 +489,10 @@ def route_only(
     ``mode=off`` the Router runs in-process byte-identically (and the ``tracer`` composes); with
     ``mode=subprocess`` the call is marshalled to the persistent worker (``run_context`` is marshalled
     with it) and a forbidden op / resource-cap / crash raises :class:`SandboxError` — the fail-closed
-    handler-name validation below still runs **engine-side** on the returned result.
+    handler-name validation below still runs **engine-side** on the returned result. The child also
+    applies :func:`~messagefoundry.config.wiring.check_router_names` to a return holding a
+    non-``str`` name, for the error text
+    only (BACKLOG #5780); the engine-side check stays the control.
     """
     route = registry.routers[ic.router]
     # ADR 0087: only when WE derived the payload from `raw` may the sandbox child rebuild it from
@@ -519,9 +526,7 @@ def route_only(
             route(payload) if tracer is None else tracer.trace_router(route, ic.router, payload)
         )
     names = _handler_names(raw_result)
-    for hname in names:
-        if hname not in registry.handlers:
-            raise ValueError(f"router {ic.router!r} returned unknown handler {hname!r}")
+    check_router_names(registry.handlers, ic.router, names)
     # ADR 0084: give each selected handler that declared an `accepts=` predicate the chance to decline
     # BEFORE its routed row exists. Filtering HERE — in the shared routing core — rather than in the
     # router worker is what makes the seam total: all four consumers of route_only (the async live
@@ -570,6 +575,9 @@ def transform_one(
     exactly as ADR 0084's ``accepts=`` seam (:func:`_accepted`) covers all four consumers of the router
     half. It is keyed on the **registry flag** — a property of the graph, never of live runner state —
     because at-least-once (ADR 0001) requires a crash re-run to re-derive an *identical* delivery set.
+    A declined ``Send``'s message is still encoded first, as the sandbox worker encodes it, so an
+    ``encode()`` that raises or returns ``bytes`` fails the Handler whatever the target's flag
+    (vault BACKLOG #5890).
 
     A Handler may also return :class:`~messagefoundry.config.wiring.SetState` ops (ADR 0005); they are
     split out (``state_ops``) and applied exactly-once by the store inside the transform handoff (the
@@ -616,6 +624,10 @@ def transform_one(
             handle(payload) if tracer is None else tracer.trace_handler(handle, hname, payload)
         )
     sends, ops, meta = _partition(raw_result, hname)
+    # Every Send encoded first, whatever its target, as the sandbox worker does (wiring.send_text).
+    # Only a Send and a SetMeta are made exact text here; a SetState keeps a str subclass.
+    sends = [exact_send(send) for send in sends]
+    meta = [exact_set_meta(m) for m in meta]
     # Cap the handler's metadata contribution (ADR 0081): a runaway bag would bloat the encrypted
     # column. Over-cap is a transform-time code error → the transform worker dead-letters the row.
     if len(meta) > META_MAX_KEYS:
@@ -657,8 +669,9 @@ def transform_one(
             # buildup-alert on an intentional state). Recorded in `declined`, never silently dropped.
             declined.append(send.to)
             continue
-        out_payload = send.message if isinstance(send.message, str) else send.message.encode()
-        deliveries.append(DeliveryPreview(to=send.to, payload=out_payload, is_passthrough=is_pt))
+        deliveries.append(
+            DeliveryPreview(to=send.to, payload=send_text(send.message), is_passthrough=is_pt)
+        )
     state_ops = [StateOpPreview(namespace=op.namespace, key=op.key, value=op.value) for op in ops]
     meta_ops = [MetaOpPreview(key=m.key, value=m.value) for m in meta]
     return TransformOutcome(deliveries, state_ops, meta_ops, declined)

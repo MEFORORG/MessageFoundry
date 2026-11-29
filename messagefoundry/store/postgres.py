@@ -71,7 +71,7 @@ from collections.abc import (
     Sequence,
 )
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import replace
 from time import perf_counter
 from types import MappingProxyType
@@ -218,8 +218,10 @@ from messagefoundry.store.row_seal import (
     RevokedRowSealError,
     RowSealError,
     SealPager,
+    cipher_bulk_call,
     cipher_call,
     classify_unrotated,
+    reseal_pass_refusals,
     row_sealer_for_cipher,
     seal_chunks,
 )
@@ -2093,6 +2095,36 @@ def _refuse_store_revocation(
     ).enforce_construction()
 
 
+def row_security_hides_rows(
+    *,
+    enabled: object,
+    forced: object,
+    owned: object,
+    superuser: object,
+    bypass: object,
+) -> bool:
+    """Whether PostgreSQL row-level security may hide some of a table's rows from the reading
+    role (BACKLOG #1719 item 35). ``enabled`` and ``forced`` are the table's ``relrowsecurity`` and
+    ``relforcerowsecurity``; ``owned`` whether the role owns it; ``superuser`` and ``bypass`` its
+    ``rolsuper`` and ``rolbypassrls``.
+
+    Row security is off for a table that has not enabled it. Where it is on, a superuser and a role
+    with BYPASSRLS read every row, and so does the owner unless the table forces row security on
+    its owner too. Only ``True`` or ``False`` counts as a reading: any other value, a NULL from the
+    catalog read among them, is a doubt, and a doubt answers ``True``, so a table is never read as
+    covered on a flag nobody read."""
+
+    if enabled is False:
+        return False
+    if enabled is not True:
+        return True
+    if superuser is True or bypass is True:
+        return False  # either alone exempts, whatever the other reads
+    if superuser is not False or bypass is not False:
+        return True
+    return not (owned is True and forced is False)
+
+
 class PostgresStore(ServerCipherWalk):
     """PostgreSQL-backed durable queue (the :class:`Store` protocol). Open with :meth:`open`."""
 
@@ -2157,6 +2189,8 @@ class PostgresStore(ServerCipherWalk):
     backend = StoreBackend.POSTGRES
     # Vault BACKLOG #5635: reencrypt_to_active's side result; frozen, so the shared default is safe.
     _reseal_outcome: ResealOutcome = ResealOutcome()
+    # What each re-seal pass of the last reencrypt_to_active refused (vault BACKLOG #5635).
+    _refused_by_pass: Mapping[str, int] | None = None
 
     #: Every (table, column) the store cipher covers — raw bodies plus the PHI-bearing nullable text
     #: columns (error/last_error/detail), and summary/metadata (MRN + patient name) added in EF-3.
@@ -2541,6 +2575,14 @@ class PostgresStore(ServerCipherWalk):
         if row is None or row["found"] is None:
             return None
         return bool(row["found"])
+
+    @classmethod
+    def cipher_walk_probe(
+        cls, settings: StoreSettings, *, posture: HopPosture | None
+    ) -> AbstractAsyncContextManager[PostgresStore]:
+        """The one-connection store, for ``base.open_cipher_walk_probe``, which says what
+        it is for and what it never does (BACKLOG #1719 item 22)."""
+        return cls._one_connection_store(settings, posture=posture)
 
     @classmethod
     async def probe_privileges(
@@ -3585,7 +3627,7 @@ class PostgresStore(ServerCipherWalk):
         active-version list) LEFT JOIN ``reference`` so a set synced to ZERO rows is still a present
         empty ``{}``. Returns ``({name: {key: value}}, {name: version})``, each set sealed (BACKLOG
         #1174)."""
-        return await cipher_call(
+        return await cipher_bulk_call(
             self._cipher, self._decode_reference_rows, await self._reference_rows()
         )
 
@@ -3602,7 +3644,7 @@ class PostgresStore(ServerCipherWalk):
         self, rows: Sequence[Mapping[str, Any]]
     ) -> tuple[dict[str, MutableMapping[str, Any]], dict[str, str]]:
         """The decrypt half of :meth:`_read_active_reference_snapshots`. Synchronous, so the
-        whole read decrypts in one :func:`cipher_call` (BACKLOG #3929)."""
+        whole read decrypts in one :func:`cipher_bulk_call` (BACKLOG #3929)."""
         cache: dict[str, MutableMapping[str, Any]] = {}
         versions: dict[str, str] = {}
         for r in rows:
@@ -3638,7 +3680,7 @@ class PostgresStore(ServerCipherWalk):
         # next converge to compare again.
         held = dict(self._reference_versions)
         rows = await self._reference_rows()
-        cache, versions = await cipher_call(self._cipher, self._decode_reference_rows, rows)
+        cache, versions = await cipher_bulk_call(self._cipher, self._decode_reference_rows, rows)
         refreshed: list[str] = []
         for name, version in versions.items():
             current = self._reference_versions.get(name)
@@ -4064,8 +4106,54 @@ class PostgresStore(ServerCipherWalk):
             found.setdefault(str(r["table_name"]), set()).add(str(r["column_name"]))
         return {t: frozenset(c) for t, c in found.items()}
 
+    async def cipher_walk_row_filtered(self, tables: Sequence[str]) -> frozenset[str]:
+        """Those of ``tables`` whose rows row-level security may hide from this login (BACKLOG
+        #1719 item 35): :func:`row_security_hides_rows` over ``pg_class`` and ``pg_roles``, read in
+        the schema :meth:`cipher_walk_columns` reads. A table with no row there, a relation that
+        is not an ordinary or partitioned table (a view or a foreign table can filter rows that
+        no row-security flag shows), or a flag read as NULL, is named: a doubt reads as not
+        audited whole, never as covered.
+
+        A member of the owning role is read as not the owner, though PostgreSQL exempts one that
+        inherits the role's privileges: that errs toward naming the table. A failed read is
+        raised, for ``cipher_cells.server_row_filtered`` to judge."""
+        from messagefoundry.store.cipher_cells import RowFilterAnswer
+
+        names = list(dict.fromkeys(tables))
+        if not names:
+            return frozenset()
+        rows = await self._fetchall(
+            "SELECT t.name AS table_name, c.relkind::text AS relkind, c.relrowsecurity,"
+            " c.relforcerowsecurity,"
+            " (c.relowner = r.oid) AS owned, r.rolsuper, r.rolbypassrls"
+            " FROM unnest($1::text[]) AS t(name)"
+            " LEFT JOIN pg_catalog.pg_class c ON c.relname::text = t.name"
+            " AND c.relnamespace = (SELECT n.oid FROM pg_catalog.pg_namespace n"
+            " WHERE n.nspname = current_schema())"
+            " LEFT JOIN pg_catalog.pg_roles r ON r.rolname = current_user",
+            names,
+        )
+        # pg_class is unique on name and schema, so each table has at most one row. Only an
+        # ordinary ('r') or partitioned ('p') table is read by its flags; any other relation, or
+        # a name with no catalog row (a NULL relkind, or no row at all), is named as unseen.
+        kinds = {str(r["table_name"]): r["relkind"] for r in rows}
+        unseen = {t for t in names if kinds.get(t) not in ("r", "p")}
+        by_rule = {
+            str(r["table_name"])
+            for r in rows
+            if row_security_hides_rows(
+                enabled=r["relrowsecurity"],
+                forced=r["relforcerowsecurity"],
+                owned=r["owned"],
+                superuser=r["rolsuper"],
+                bypass=r["rolbypassrls"],
+            )
+        }
+        return RowFilterAnswer(unseen | (by_rule & set(names)), unseen)
+
     async def cipher_walk_keyed_surface(self) -> tuple[str, str] | None:
-        """The first ``keyed_surface`` row, by name, or ``None``. The caller checks the table exists."""
+        """The first ``keyed_surface`` row, by name, or ``None``. The caller checks the catalog
+        shows the table with both columns this reads."""
         row = await self._fetchone(
             "SELECT surface_table, surface_column FROM keyed_surface ORDER BY 1, 2 LIMIT 1"
         )
@@ -4172,6 +4260,7 @@ class PostgresStore(ServerCipherWalk):
         ones. A value no configured key can decrypt raises before any UPDATE (PHI is never dropped).
         Returns the number of values rewritten. Ported, not stubbed — Postgres supports rotation."""
         self._reseal_outcome = ResealOutcome()  # this run's alone (vault BACKLOG #5635)
+        self._refused_by_pass = None
         cipher = self._cipher
         if not isinstance(cipher, AesGcmCipher):
             # BACKLOG #1165 (ASVS 11.2.2). Two very different cases used to share this return,
@@ -4206,10 +4295,15 @@ class PostgresStore(ServerCipherWalk):
         if preflight.unheld:
             self._reseal_outcome = preflight
             raise unheld_seal_refusal(preflight, before_writes=True)
-        report_user_reseal(*await self.reseal_user_records())
-        report_role_reseal(*await self.reseal_role_records())
-        report_approval_reseal(*await self.reseal_approval_records())
-        # Vault BACKLOG #5635: what the passes left under another key; store.py's twin says why.
+        users = await self.reseal_user_records()
+        report_user_reseal(*users)
+        roles = await self.reseal_role_records()
+        report_role_reseal(*roles)
+        approvals = await self.reseal_approval_records()
+        report_approval_reseal(*approvals)
+        self._refused_by_pass = reseal_pass_refusals(users=users, roles=roles, approvals=approvals)
+        # Vault BACKLOG #5635: what the passes left under another key, read again at the end;
+        # store.py's twin says why.
         self._reseal_outcome = classify_unrotated(self._row_sealer, await self._unrotated_seals())
         if self._reseal_outcome.unheld:  # only a writer running alongside can make one now
             raise unheld_seal_refusal(self._reseal_outcome, before_writes=False)
@@ -4327,6 +4421,7 @@ class PostgresStore(ServerCipherWalk):
         ended = await self._execute("DELETE FROM sessions")
         if ended:
             log.info("ended %d session(s): a store key rotation signs every operator out", ended)
+        await self.recheck_reseal_outcome()
         return total
 
     async def _reencrypt_composite(
@@ -8471,11 +8566,15 @@ class PostgresStore(ServerCipherWalk):
         async with self._timed_acquire() as conn, conn.transaction():
             await self._release_message_attachments(conn, "message_id = $1", [message_id])
 
-    async def sweep_orphan_attachments(self) -> int:
+    async def sweep_orphan_attachments(self, *, older_than: float | None = None) -> int:
         """Reclaim orphaned attachment storage at startup so **no PHI chunk accumulates at rest** (#149,
         ADR 0105). Two disjoint classes: refcount-0 attachments (header + chunks deleted) and header-less
         incomplete-write chunk groups (a future incremental writer that crashed before finalizing the
-        header). Returns the number of attachments reclaimed. Idempotent: a second run finds nothing."""
+        header). Returns the number of attachments reclaimed. Idempotent: a second run finds nothing.
+        ``older_than`` limits the refcount-0 class to attachments created before it (see
+        :meth:`~messagefoundry.store.base.Store.sweep_orphan_attachments`)."""
+        aged = "" if older_than is None else " AND created_at<$1"
+        aged_args: tuple[float, ...] = () if older_than is None else (older_than,)
         async with self._timed_acquire() as conn:  # noqa: SIM117
             async with conn.transaction():
                 # Count header-less chunk groups BEFORE any delete (while refcount-0 headers still exist,
@@ -8487,12 +8586,14 @@ class PostgresStore(ServerCipherWalk):
                     )
                     or 0
                 )
-                # Reclaim refcount-0 attachments: chunks (gated on the header's refcount) then the header.
-                await conn.execute(
-                    "DELETE FROM attachment_chunk WHERE attachment_id IN"
-                    " (SELECT id FROM attachment WHERE refcount<=0)"
+                # Reclaim refcount-0 headers first; their chunks are then header-less and go below. One
+                # statement per class, so an incref landing between them finds no header and fails
+                # loud, rather than keeping a live header whose chunks are gone (BACKLOG #5615).
+                headers = _rowcount(
+                    await conn.execute(
+                        f"DELETE FROM attachment WHERE refcount<=0{aged}", *aged_args
+                    )
                 )
-                headers = _rowcount(await conn.execute("DELETE FROM attachment WHERE refcount<=0"))
                 # Reclaim any header-less orphan chunks (incomplete writes).
                 await conn.execute(
                     "DELETE FROM attachment_chunk WHERE attachment_id NOT IN (SELECT id FROM attachment)"
@@ -8576,17 +8677,34 @@ class PostgresStore(ServerCipherWalk):
         NOT re-pending it risks a row stranded ``inflight`` under a one-shot lease with no owner left to
         resolve it, which the count-and-log invariant forbids. This errs the way the invariant allows.
         The shipping SQL Server on-promotion ``reset_stale_inflight`` makes the same trade, less
-        precisely — it is owner-blind where this is owner-scoped. Returns the number of rows re-pended."""
+        precisely — it is owner-blind where this is owner-scoped. Returns the number of rows re-pended.
+
+        **Fenced on the held epoch, fail-closed, like a claim (BACKLOG #5759).** The caller's gate is
+        an in-memory leader check, so a node that stalled between it and this write could re-pend a
+        successor's live rows. With an epoch armed the write carries ``_EPOCH_GUARD_CLAIM`` and
+        matches nothing once a successor's acquire has bumped ``leader_lease.leader_epoch``; a
+        declined write returns 0. The successor runs this recovery on its own promotion, and the
+        lease-gated ``reclaim_expired_leases`` sweep re-pends what is left, so a decline costs
+        latency. The guard is read in this statement's snapshot, so a write already executing when
+        the acquire commits is not fenced. This guard's departure from the letter of ADR 0157 C1
+        awaits an owner ruling."""
         now = time.time() if now is None else now
+        args: list[object] = [
+            OutboxStatus.PENDING.value,
+            now,
+            OutboxStatus.INFLIGHT.value,
+            self._owner,
+        ]
+        epoch_guard = ""
+        if self._leader_epoch is not None:
+            epoch_guard = _EPOCH_GUARD_CLAIM.format(k=5, h=6)
+            args.extend([self._lease_key, self._leader_epoch])
         async with self._timed_acquire() as conn, conn.transaction():
             result = await conn.execute(
                 "UPDATE queue SET status=$1, owner=NULL, lease_expires_at=NULL,"
                 " next_attempt_at=$2, updated_at=$2"
-                " WHERE status=$3 AND owner IS DISTINCT FROM $4",
-                OutboxStatus.PENDING.value,
-                now,
-                OutboxStatus.INFLIGHT.value,
-                self._owner,
+                f" WHERE status=$3 AND owner IS DISTINCT FROM $4{epoch_guard}",
+                *args,
             )
         return _rowcount(result)
 
@@ -9545,29 +9663,32 @@ class PostgresStore(ServerCipherWalk):
         # — each binds to its own cell (ASVS 11.3.3).
         failures: list[CellTagError] = []
         out: list[dict[str, Any]] = []
-        for r in rows:
-            d = dict(r)
-            # BACKLOG #5970: only a last_error under a key the store does not hold is withheld.
-            d["last_error"] = await cipher_call(
-                self._cipher,
-                open_listed_cell,
-                self._cipher,
-                d["last_error"],
-                cell_aad("queue", "last_error", r["outbox_id"]),
-                table="queue",
-            )
-            await cipher_call(
-                self._cipher,
-                withhold_message_cells,
-                self._cipher,
-                d,
-                ("summary",),
-                message_id=r["message_id"],
-                channel_id=d.pop("message_channel_id"),
-                failures=failures,
-            )
-            out.append(d)
-        await report_cell_tag_failures(self, failures)
+        try:
+            for r in rows:
+                d = dict(r)
+                # BACKLOG #5970: only a last_error under a key the store does not hold is withheld.
+                d["last_error"] = await cipher_call(
+                    self._cipher,
+                    open_listed_cell,
+                    self._cipher,
+                    d["last_error"],
+                    cell_aad("queue", "last_error", r["outbox_id"]),
+                    table="queue",
+                )
+                await cipher_call(
+                    self._cipher,
+                    withhold_message_cells,
+                    self._cipher,
+                    d,
+                    ("summary",),
+                    message_id=r["message_id"],
+                    channel_id=d.pop("message_channel_id"),
+                    failures=failures,
+                )
+                out.append(d)
+        finally:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5650).
+            await report_cell_tag_failures(self, failures)
         return out
 
     async def count_dead(
@@ -10671,7 +10792,7 @@ class PostgresStore(ServerCipherWalk):
         :func:`~messagefoundry.store.store.audit_mac_bytes`."""
         # The walk is `verify_audit_rows`, shared by all three backends (BACKLOG #1904): each keyed row
         # is checked under the key of its OWN range, so a rotation no longer reads as tampering.
-        return await cipher_call(
+        return await cipher_bulk_call(
             self._audit_mac_fn,
             verify_audit_rows,
             await self._audit_rows(),
@@ -10840,9 +10961,26 @@ class PostgresStore(ServerCipherWalk):
         2)."""
         await conn.fetchval("SELECT 1 FROM users WHERE id=$1 FOR UPDATE", user_id)
 
+    async def recheck_reseal_outcome(self) -> ResealOutcome:
+        """store.py's ``MessageStore.recheck_reseal_outcome`` states the contract (vault
+        BACKLOG #5635)."""
+        if self._refused_by_pass is not None:
+            self._reseal_outcome = classify_unrotated(
+                self._row_sealer,
+                await self._unrotated_seals(),
+                pass_refused=self._refused_by_pass,
+            )
+        return self._reseal_outcome
+
     def reseal_outcome(self) -> ResealOutcome:
         """store.py's ``MessageStore.reseal_outcome`` states the contract (vault BACKLOG #5635)."""
         return self._reseal_outcome
+
+    async def stray_directory_map_seals(self) -> list[tuple[object, str]]:
+        """store.py's ``MessageStore.stray_directory_map_seals`` states the contract (vault
+        BACKLOG #5635)."""
+        rows = await self._fetchall("SELECT name, seal FROM authority_set_seal WHERE seal <> ''")
+        return [(r["name"], str(r["seal"])) for r in rows if r["name"] not in AD_MAPS]
 
     async def _unrotated_seals(self) -> list[tuple[str, object]]:
         """store.py's ``MessageStore._unrotated_seals`` states the contract (vault BACKLOG #5635)."""

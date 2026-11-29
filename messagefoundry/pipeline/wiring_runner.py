@@ -130,6 +130,7 @@ from messagefoundry.config.wiring import (
     refuse_capture_conflicts,
     refuse_raw_declarations,
     refuse_resolved_verify_off,
+    refuse_unnamed_connection_refs,
     refuse_unresolved_hop_flags,
     resolve_env_settings,
     resolve_listener_binding,
@@ -7076,9 +7077,13 @@ class RegistryRunner:
 
     def _resume_inbound_processing(self, name: str) -> bool:
         """Lift the #122 claim gate (ADR 0162) for one inbound whose listener is being bound, the
-        rebind gate every start, restart and reload passes. Returns whether the inbound may run.
+        rebind gate an inbound start, restart or reload passes once the runner is running. No
+        :meth:`start` comes here: it re-checks the log through the guard's revalidation and takes
+        intake down through :meth:`_unbind_for_log_failure` instead. Returns whether the inbound
+        may run.
 
-        The recovery path the ADR promises — fix the disk, restart the connection, the backlog drains.
+        The inbound half of the recovery ADR 0162 section 4 describes (BACKLOG #5704): fix the
+        disk and restart the connection, and its router, transform and response backlog drains.
         Per-inbound, so restarting A leaves B halted until B is restarted too. A no-op when the
         inbound is not gated (:meth:`_inbound_log_halted`).
 
@@ -9928,6 +9933,7 @@ class RegistryRunner:
         env_values: Mapping[str, Any] | None = None,
         *,
         fhir_lookup_anchors: FhirLookupAnchorPass | None = None,
+        require_running: bool = False,
     ) -> tuple[tuple[str, str], ...]:
         """Atomically swap to ``new_registry`` on the running graph (whole-config swap).
 
@@ -9977,17 +9983,31 @@ class RegistryRunner:
 
         On a running graph that :attr:`lease_lost` reads as lease-lost, it raises
         :class:`RunnerLeaseLostError` with no lane changed (BACKLOG #5906). The coordinator's
-        ``is_leader()`` is read twice: once this method holds the reload lock, which is after
-        ``Engine.reload_detail`` has loaded the config and run its preflights, and again just
-        before step 1. Each read is point in time: leadership lost after the second read is not
-        refused, and steps 1 to 3a then run on this node until ``Engine._stop_graph``, which waits
-        on the same lock, takes them down.
+        ``is_leader()`` is read twice here: once this method holds the reload lock, and again just
+        before step 1. The engine reads it first for an ungated reload (``Engine.reload_detail``)
+        and a DR activation's profile step, before their preflights; a released reload reaches
+        this lock after its preflights and the load. Each read is point in time: leadership lost
+        after the second read is not refused, and steps 1 to 3a then run on this node until
+        ``Engine._stop_graph``, which waits on the same lock, takes them down.
+
+        ``require_running`` refuses, with :class:`RunnerNotRunningError` and nothing changed, a
+        graph that is not running once this method holds the lock, rather than applying the graph
+        to a stopped runner and binding nothing. A DR activation passes it when its graph ran as
+        its profile step began, so a demotion that stopped the graph meanwhile is refused (BACKLOG
+        #5906). Every teardown holds the same lock, so the graph cannot stop between this read and
+        step 1; it can stop once this reload releases the lock.
         """
         async with self._reload_lock:
             # BACKLOG #5906: refused at once too, so a lease-lost node does not hold the lock its
             # own demotion teardown waits on through the build check and the anchor reads below.
             if self.lease_lost:
                 raise RunnerLeaseLostError.for_reload()
+            if require_running and not self._running:
+                raise RunnerNotRunningError(
+                    "",
+                    "this engine's graph is not running (stopped, or a demoted node), so this "
+                    "reload applies nothing",
+                )
             if new_registry is None:
                 new_registry = self.registry
             # ``env_values`` go live with the graph, under the same lock. A refused or rolled-back
@@ -15586,13 +15606,16 @@ def check_intake_budgets(source: Source, name: str, written: Mapping[str, Any]) 
         _intake_budget(source.settings, knob, name, written)
 
 
-def _refuse_declared_settings(settings: Mapping[str, Any], where: str) -> None:
+def _refuse_declared_settings(
+    settings: Mapping[str, Any], where: str, *, direction: Literal["inbound", "outbound"]
+) -> None:
     """What a connection's declaration refuses in its transport settings, run again at its build on
     the settings as declared (vault BACKLOG #8253 item 2; :func:`refuse_bool_literals` says why).
     The raw declaration keys first, as at declaration, so such a key is named as misplaced rather
     than as a bad value."""
     refuse_raw_declarations(settings, where)
     refuse_bool_literals(settings, where)
+    refuse_unnamed_connection_refs(settings, where, direction=direction)
 
 
 def _source_config(
@@ -15601,7 +15624,9 @@ def _source_config(
     env_values: Mapping[str, Any],
     trust_anchor_policy: TrustAnchorPolicy | None = None,
 ) -> Source:
-    _refuse_declared_settings(ic.spec.settings, f"inbound connection {ic.name!r}")
+    _refuse_declared_settings(
+        ic.spec.settings, f"inbound connection {ic.name!r}", direction="inbound"
+    )
     # Then resolve any env() references (a missing value raises WiringError here, before bind).
     settings = resolve_env_settings(
         ic.spec.settings, env_values, connection=inbound_record_name(ic.name)
@@ -15759,7 +15784,9 @@ def _dest_config(
     # all three. `messagefoundry dryrun` builds no connector, so it never reaches here.
     # A raw declaration key is refused, not stripped by the mirror below, which would drop the
     # author's declaration with no word (vault BACKLOG #8253 item 2).
-    _refuse_declared_settings(oc.spec.settings, f"outbound connection {oc.name!r}")
+    _refuse_declared_settings(
+        oc.spec.settings, f"outbound connection {oc.name!r}", direction="outbound"
+    )
     settings = resolve_env_settings(oc.spec.settings, env_values, connection=oc.name)
     # Owner ruling 2026-09-24: the hop attestation is the outbound's typed field, never a transport
     # setting. Refuse a raw attestation pair, then mirror a declared one for the settings-driven
@@ -16925,6 +16952,9 @@ def check_http_sync_reply(
     a ref with no default as missing.
     """
     settings = ic.spec.settings
+    # Before the lookup, whose refusal quotes the target: an env() set after the declaration would
+    # otherwise reach it as its repr, key and default included (BACKLOG #5966).
+    refuse_unnamed_connection_refs(settings, f"inbound connection {ic.name!r}", direction="inbound")
     reply_from = settings.get("reply_from")
     if not reply_from:
         return

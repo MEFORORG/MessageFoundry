@@ -6,7 +6,8 @@ passes printed, and which each pass now writes back masked, character for charac
 Each shape below printed its value on all three surfaces before the tails: ``scrub_credentials``,
 ``redact_log_line`` and the filter chain ``_install_phi_filters`` installs. The mask-only invariant,
 the refused shapes and the guard controls are in ``tests/test_log_redaction_secret_domain.py``,
-beside the differential they extend. Every value here is synthetic.
+beside the differential they extend. ``KNOWN_RESIDUALS`` is the exception: shapes that still
+print, pinned so a fix reads red. Every value here is synthetic.
 """
 
 from __future__ import annotations
@@ -247,6 +248,55 @@ def test_the_filter_less_json_formatter_branch_is_mask_only_against_the_phi_pass
     assert record.exc_info is not None and record.exc_info[0] is not None
     base = redact_untrusted(formatter.formatException(record.exc_info))
     assert scrub_mod._mask_only(base, shipped), (base[-60:], shipped[-60:])
+
+
+#: Residual shapes of BACKLOG #5547 and #5548 that ``secretscrub``'s RESIDUALS comment names, with
+#: the value atoms each still prints. All but ``5547-colon`` wait on the comparison falling back per
+#: tail, which that comment says why. ``5547-colon`` is refused by the grammar itself: the label-head
+#: guard keeps ":" out of ``_BYTES_CHARS``.
+KNOWN_RESIDUALS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("5547-padding", "password=b'zqPadVal1=='", ("zqPadVal1",)),
+    ("5547-hex-escape", "token=b'zqv1\\x8fzqv2'", ("zqv1", "zqv2")),
+    ("5547-colon", "password=b'zqv1:zqv2'", ("zqv1", "zqv2")),
+    (
+        "5548-dict-repr",
+        "{'Authorization': 'Digest username=\"zqUserMf\", response=\"zq0d1e2a3d4b5e6e7f8a9\"'}",
+        ("zqUserMf", "zq0d1e2a3d4b5e6e7f8a9"),
+    ),
+    (
+        "5548-unquoted-first",
+        'Authorization: Digest username=zqUserMf, response="zq0d1e2a3d4b5e6e7f8a9"',
+        ("zq0d1e2a3d4b5e6e7f8a9",),
+    ),
+    (
+        "5548-absolute-uri",
+        'Authorization: Digest username="zqUserMf", uri="https://h.example.invalid/zq", '
+        'response="zq0d1e2a3d4b5e6e7f8a9"',
+        ("zqUserMf", "zq0d1e2a3d4b5e6e7f8a9"),
+    ),
+    (
+        "5548-trailing-punctuation",
+        'Authorization: Digest username="zqUserMf", response="zq0d1e2a3d4b5e6e7f8a9".',
+        ("zqUserMf", "zq0d1e2a3d4b5e6e7f8a9"),
+    ),
+)
+
+
+@pytest.mark.parametrize("surface", SURFACES, ids=[name for name, _ in SURFACES])
+@pytest.mark.parametrize(
+    ("line", "atoms"), [s[1:] for s in KNOWN_RESIDUALS], ids=[s[0] for s in KNOWN_RESIDUALS]
+)
+def test_a_known_residual_shape_still_prints(
+    line: str, atoms: tuple[str, ...], surface: tuple[str, Callable[[str], str]]
+) -> None:
+    """A pin, so a fix shows up here as a red: then move the shape to :data:`RED_SHAPES` and take it
+    out of the RESIDUALS comment. A red here means the reading changed, not that a leak opened."""
+    name, apply = surface
+    # With no atom both checks below hold whatever the scrub prints, so the pin would prove nothing.
+    assert len(atoms) >= 1
+    assert all(atom in line for atom in atoms), (line, atoms)
+    out = apply(line)
+    assert all(atom in out for atom in atoms), f"{name} no longer prints {atoms}: {out!r}"
 
 
 def test_the_query_filter_registers_its_tails_for_the_strip_check() -> None:

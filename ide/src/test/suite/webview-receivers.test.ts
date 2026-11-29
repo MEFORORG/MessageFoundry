@@ -18,11 +18,12 @@ import { ELEMENT_KINDS, type Graph } from "../../graphModel";
 import { homeScript } from "../../homeWebview";
 import { FIELDS, securityEditorScript } from "../../securityEditorWebview";
 import { sourceControlScript } from "../../sourceControlWebview";
+import { STEPS_RECEIVER_SOURCE, stepsReceiverBody, stepsReceiverScript } from "./steps-receiver-page";
 import { CHANNEL_FIELD, SHAPE_HELPERS } from "../../webviewMessaging";
 import { MAP_PROVENANCES, wiringMapPayload } from "../../wiringMapModel";
 import { wiringMapScript } from "../../wiringMapWebview";
 
-// ASVS 3.5.5 (BACKLOG #1123), the syntax half at the seven receivers other than Test Bench.
+// ASVS 3.5.5 (BACKLOG #1123), the syntax half at the eight receivers other than Test Bench.
 //
 // mfTrusted() decides WHO sent a message. This suite pins the next step at each receiver: a message
 // that is correctly stamped and carries a known discriminator, but whose payload is missing a
@@ -376,6 +377,14 @@ const SCHEMA: ConnectionSchema = {
  *  over a record that exercises an env reference, a literal, and a key the schema does not know. */
 const FIELDS_OK = {
   command: "fields",
+  // The id of the request answered, echoed with the transport and direction the groups were built
+  // for (fieldsReply). The page under test switches its direction to outbound on load, so its
+  // first request (id 1) is the one in flight. Its per-load page id is fixed by the load's stubbed
+  // random source (the connection receiver's load).
+  seq: 1,
+  page: "00005eed00005eed",
+  transport: "mllp",
+  direction: "outbound",
   groups: buildForm(SCHEMA, "mllp", "outbound", {
     host: { env: "PEER_HOST", cast: "str", default: "localhost" },
     port: 6661,
@@ -396,8 +405,13 @@ const FIELDS_BARE = variant(FIELDS_OK, (c) => {
 const connection: Receiver = {
   panel: "connection editor",
   key: "command",
-  load: () =>
-    page(
+  // The page draws a fields reply, or takes an error naming a request, only for the request in
+  // flight, so the load leaves one in flight: id 1, for mllp outbound.
+  load: () => {
+    const p = page(
+      // The page draws its per-load page id from crypto.getRandomValues; fixed here, so a fixture can
+      // name it. Every word is 0x5eed, which the page id writes as 00005eed00005eed.
+      "window.crypto.getRandomValues = (a) => a.fill(0x5eed);" +
       connectionEditorScript(TOKEN, {
         initial: undefined,
         routers: ["route_adt"],
@@ -418,11 +432,37 @@ const connection: Receiver = {
          <input id="maxAttempts" /></div>
        <div id="error">${SENTINEL}</div>
        <button id="save"></button><button id="cancel"></button><button id="delete"></button>`,
-    ),
-  wellFormed: { error: [ERROR_OK], fields: [FIELDS_OK, FIELDS_BARE] },
+    );
+    const direction = p.window.document.getElementById("direction");
+    direction.value = "outbound";
+    direction.dispatchEvent(new p.window.Event("change"));
+    const asked = p.posted.filter((m) => m.command === "fields");
+    assert.deepStrictEqual(
+      asked.map((m) => [m.seq, m.page, m.transport, m.direction]),
+      [[1, FIELDS_OK.page, "mllp", "outbound"]],
+      "the load left no fields request in flight",
+    );
+    return p;
+  },
+  // An error answering a fields request the host could not rebuild carries that request's page id
+  // and request id, both or neither.
+  wellFormed: { error: [ERROR_OK, { ...ERROR_OK, seq: 1, page: FIELDS_OK.page }], fields: [FIELDS_OK, FIELDS_BARE] },
   malformed: {
-    error: badMessages(ERROR_OK),
+    error: [
+      ...badMessages(ERROR_OK),
+      ["seq is a string", { ...ERROR_OK, seq: "1" }],
+      ["page is a number", { ...ERROR_OK, seq: 1, page: 5 }],
+      ["seq with no page", { ...ERROR_OK, seq: 1 }],
+      ["page with no seq", { ...ERROR_OK, page: FIELDS_OK.page }],
+      ["seq is a fraction", { ...ERROR_OK, seq: 0.5 }],
+    ],
     fields: [
+      ["no seq", variant(FIELDS_OK, (c) => delete c.seq)],
+      ["no page", variant(FIELDS_OK, (c) => delete c.page)],
+      ["page is a number", variant(FIELDS_OK, (c) => (c.page = 5))],
+      ["seq is a string", variant(FIELDS_OK, (c) => (c.seq = "1"))],
+      ["no transport", variant(FIELDS_OK, (c) => delete c.transport)],
+      ["a direction outside inbound and outbound", variant(FIELDS_OK, (c) => (c.direction = "both"))],
       ["no groups", variant(FIELDS_OK, (c) => delete c.groups)],
       ["groups is an object", variant(FIELDS_OK, (c) => (c.groups = { 0: c.groups[0] }))],
       ["a group has no title", variant(FIELDS_OK, (c) => delete c.groups[0].title)],
@@ -785,7 +825,45 @@ const wiringMap: Receiver = {
   },
 };
 
-const RECEIVERS: Receiver[] = [alertRules, codeSet, connection, home, security, sourceControl, wiringMap];
+// --- Steps ---------------------------------------------------------------------------------------
+
+/** What stepsView.ts posts after a typed write the page already shows (BACKLOG #5943): the record
+ *  QueuedEditRebaser.record() returns, for the row the page renders at line 2 of projection 1. */
+const ROW_SOURCE_OK: Payload = {
+  command: "rowSource",
+  projection: 1,
+  handler: "h",
+  lineStart: 2,
+  lineEnd: 2,
+  from: STEPS_RECEIVER_SOURCE.split("\n")[1],
+  to: '    msg.set_field("PID-3", "B")',
+  version: 4,
+};
+
+const steps: Receiver = {
+  panel: "Steps",
+  key: "command",
+  load: () => page(stepsReceiverScript(TOKEN), stepsReceiverBody()),
+  wellFormed: { rowSource: [ROW_SOURCE_OK] },
+  malformed: {
+    rowSource: [
+      ["no projection", variant(ROW_SOURCE_OK, (c) => delete c.projection)],
+      ["projection is a string", variant(ROW_SOURCE_OK, (c) => (c.projection = "1"))],
+      ["projection is a fraction", variant(ROW_SOURCE_OK, (c) => (c.projection = 1.5))],
+      ["no handler", variant(ROW_SOURCE_OK, (c) => delete c.handler)],
+      ["handler is a number", variant(ROW_SOURCE_OK, (c) => (c.handler = 1))],
+      ["lineStart is a string", variant(ROW_SOURCE_OK, (c) => (c.lineStart = "2"))],
+      ["no lineEnd", variant(ROW_SOURCE_OK, (c) => delete c.lineEnd)],
+      ["from is null", variant(ROW_SOURCE_OK, (c) => (c.from = null))],
+      ["no to", variant(ROW_SOURCE_OK, (c) => delete c.to)],
+      ["to is an array", variant(ROW_SOURCE_OK, (c) => (c.to = ["x"]))],
+      ["version is a string", variant(ROW_SOURCE_OK, (c) => (c.version = "4"))],
+      ["no version", variant(ROW_SOURCE_OK, (c) => delete c.version)],
+    ],
+  },
+};
+
+const RECEIVERS: Receiver[] = [alertRules, codeSet, connection, home, security, sourceControl, steps, wiringMap];
 
 // Discriminants no receiver handles. Each is message text, so a discard warning reports it with a
 // fixed phrase and never echoes it (BACKLOG #1123). The hostile one would show quoting or markup if
@@ -806,9 +884,9 @@ const RULES_WARNING = discardWarning(alertRules.panel);
 suite("webview receivers discard a malformed payload and render a well-formed one", () => {
   teardown(closeWindows);
 
-  test("the suite covers seven receivers, and each covers every type it has a fixture for", () => {
-    // Test Bench is the eighth receiver and has its own suite (test-bench-webview.test.ts).
-    assert.strictEqual(RECEIVERS.length, 7);
+  test("the suite covers eight receivers, and each covers every type it has a fixture for", () => {
+    // Test Bench is the ninth receiver and has its own suite (test-bench-webview.test.ts).
+    assert.strictEqual(RECEIVERS.length, 8);
     for (const r of RECEIVERS) {
       assert.deepStrictEqual(
         Object.keys(r.malformed).sort(),

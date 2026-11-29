@@ -35,7 +35,7 @@ from tests.test_sandbox import RAW, _deliveries, _session
 _GRAPH = """
 import sys
 
-from messagefoundry import inbound, outbound, router, handler, File, Send, SetMeta
+from messagefoundry import inbound, outbound, router, handler, File, Send, SetMeta, SetState
 
 inbound("IB_OK", File(directory={inbox_ok!r}, poll_seconds=0.05), router="r_ok")
 inbound("IB_GEN", File(directory={inbox_gen!r}, poll_seconds=0.05), router="r_gen_raise")
@@ -105,6 +105,22 @@ def h_bad_order(msg):
 @handler("h_meta_loud")
 def h_meta_loud(msg):
     return [Send("OB", "DELIVERED"), SetMeta("k", _LoudLen("v"))]
+
+
+@handler("h_state_loud")
+def h_state_loud(msg):
+    return [Send("OB", "DELIVERED"), SetState("ns", "k", _LoudLen("v"))]
+
+
+class _LoudItems(dict):
+    # Empty, so SetState's json check passes, but the codec's walk calls items().
+    def items(self):
+        raise RuntimeError("items failed")
+
+
+@handler("h_state_items")
+def h_state_items(msg):
+    return [Send("OB", "DELIVERED"), SetState("ns", "k", _LoudItems())]
 
 
 @handler("h_loud_text")
@@ -273,11 +289,19 @@ def test_an_encode_raise_in_the_worker_is_reported_and_the_worker_survives(
             _deliveries(registry, "h_bad_order", sandbox=session, run_context=RunContext())
         assert _worker_pid(session) == pid
 
-        # User code the describe step still meets (a str subclass's own __len__ in a SetMeta value)
-        # is this Handler's error, and the worker survives it.
-        with pytest.raises(SandboxError, match="sandbox failed transform 'h_meta_loud'") as meta:
-            _deliveries(registry, "h_meta_loud", sandbox=session, run_context=RunContext())
-        assert str(meta.value).endswith("RuntimeError: len failed")
+        # The codec copies a str slot to exact text, so a str subclass's own __len__ in a SetMeta
+        # or SetState value never runs there (tests/test_b20021_5890_sandbox_mode_parity.py).
+        for name in ("h_meta_loud", "h_state_loud"):
+            assert _deliveries(registry, name, sandbox=session, run_context=RunContext()) == [
+                ("OB", "DELIVERED")
+            ]
+            assert _worker_pid(session) == pid
+
+        # User code the describe step still meets (a dict subclass's own items() in a SetState
+        # value) is this Handler's error, and the worker survives it.
+        with pytest.raises(SandboxError, match="sandbox failed transform 'h_state_items'") as items:
+            _deliveries(registry, "h_state_items", sandbox=session, run_context=RunContext())
+        assert str(items.value).endswith("RuntimeError: items failed")
         assert _worker_pid(session) == pid
 
         # A str subclass, returned by encode() or carried directly, crosses as its exact text.

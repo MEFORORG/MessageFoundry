@@ -2,17 +2,19 @@
 
 # The web console package (`messagefoundry-webconsole`)
 
-The browser ops console served under `/ui` is a **separately-versioned second distribution** —
+The browser ops console served under `/ui` is a **separately released second distribution** —
 `messagefoundry-webconsole` (import `messagefoundry_webconsole`) — that the engine **mounts in-process,
 same-origin**, rather than an in-tree part of the engine wheel. This is "Option B" of
 [ADR 0065](adr/0065-web-ops-dashboard.md): the console's routes, rendering, and write-action registry
-became independently *developable / testable / releasable* without editing engine core or bumping the
-engine version, while keeping the proven same-origin security model (the console was previously the
-in-engine `messagefoundry/api/webui/` tree).
+became independently *developable / testable* without editing engine core, and build as their own
+wheel, while keeping the proven same-origin security model (the console was previously the
+in-engine `messagefoundry/api/webui/` tree). It is not released on its own schedule: every engine
+release has a console release at the same version ([section 1](#1-architecture) states the rule).
 
 This is the authoritative doc for that package: its architecture, the injection **seam** the engine and
-package agree on, the **version-skew gate** that keeps the two in lockstep of *meaning* (not version),
-how to develop and test it, and its **honest scope** (what the extraction does and does not decouple).
+package agree on, the **version-skew gate** that keeps the two in lockstep of *meaning* (a shared
+version number does not guarantee it), how to develop and test it, and its **honest scope** (what
+the extraction does and does not decouple).
 
 > **The wheel is published; the engine-side extra is still not wired.** The distribution name
 > `messagefoundry-webconsole` was registered on PyPI on 2026-07-29 by the first `webconsole-v*` release,
@@ -34,13 +36,27 @@ how to develop and test it, and its **honest scope** (what the extraction does a
   same mechanic that keeps `harness/` out of the engine wheel — so a plain `pip install messagefoundry`
   stays byte-identical. The console is on by default for a loopback bind (ADR 0143); with it absent,
   the engine serves the JSON API only and prints a warning at startup.
-- **Independent version root.** Unlike `messagefoundry-harness` (deliberately lockstep — it reads the
-  engine's `__version__`), the console has its **own** `__version__`, tag, changelog, and PyPI cadence.
+- **The console carries the engine's version, and every release includes it.** This is the one
+  statement of the version rule; other documents link here. The engine, the web console, the
+  toolkit and the harness carry one version number (owner ruling 2026-11-28). Every release ships
+  each of them at that number, the console included when it did not change, and a console-only fix
+  ships as a patch release of all four, never as a `.postN` release. So console 0.5.3 pairs with
+  engine 0.5.3. Each package still reaches PyPI only through its own publish job and gate; the
+  harness's upload, for one, waits on `PUBLISH_HARNESS` (release.yml's header). **Nothing tags the
+  console for you.** The engine tag does not build or publish it:
+  a maintainer pushes `webconsole-v<version>` once the engine release is on PyPI
+  ([`RELEASE.md`](../packaging/messagefoundry-webconsole/RELEASE.md) step 6), and no job checks that
+  the engine is there first. The console still keeps its **own** `__version__` in
+  `messagefoundry_webconsole/__init__.py`, set by hand in the engine version bump rather than read
+  from the engine as `messagefoundry-harness` does, and its own `webconsole-v*` tag, changelog and
+  release job. `tests/test_packaging.py::test_each_lockstep_distribution_ships_at_the_engine_version`
+  fails while the console's `__version__` differs from the engine's.
   It depends on the engine through a PEP 508 **floor with no ceiling** (`messagefoundry>=X`), not
-  lockstep; [the next section](#the-engine-requirement-is-a-floor-with-no-ceiling) says why. **The
-  floor is raised at each console release, not as the engine moves.** Console 0.4.0 set the first
+  an exact pin; [the next section](#the-engine-requirement-is-a-floor-with-no-ceiling) says why. **The
+  floor moves only when the seam does.** X is the first engine release that carries the console's
+  seam, so a release that leaves the seam where it was leaves the floor too. Console 0.4.0 set the first
   one, `messagefoundry>=0.5.0`, console 0.5.0 raised it to `messagefoundry>=0.5.2`, and console
-  0.6.0 raised it to `messagefoundry>=0.5.3`; 0.3.0 and earlier declared a bare `messagefoundry`
+  0.5.3 raised it to `messagefoundry>=0.5.3`; 0.3.0 and earlier declared a bare `messagefoundry`
   dependency. Step 2
   of [`RELEASE.md`](../packaging/messagefoundry-webconsole/RELEASE.md) sets it, and the
   `release-webconsole` job refuses a console wheel whose engine requirement has no lower bound.
@@ -183,7 +199,7 @@ moves the seam) and is captured by the snapshot gate.
 
 ### The `app.state` hooks
 
-`mount_ui` installs three always-on couplings as `app.state` hooks so the engine boots with the console
+`mount_ui` installs at least these always-on couplings as `app.state` hooks so the engine boots with the console
 absent and the default deployment stays byte-identical:
 
 | `app.state` hook | Installed value | Read by (engine) | Absent behaviour |
@@ -191,19 +207,22 @@ absent and the default deployment stays byte-identical:
 | `ui_csp` | the package-provided `UI_CSP` string (co-versioned with `app.js`/`app.css`) | the security-headers middleware, applied only when present | no `/ui` CSP (the `/ui` branch matches nothing) |
 | `ui_ws_authorize` | `authorize_ui_ws` (browser cookie/CSWSH auth) | `/ws/stats` handshake | native `Authorization`-header path |
 | `ui_connections_render` | `pages.connections_fragment` (server-rendered enrichment) | `/ws/stats` push | counts-only push |
+| `ui_interrupted_render` | `pages.operation_interrupted` (the "Operation interrupted" page) | the `OperationInterrupted` 503 handler, for a `/ui` path (BACKLOG #5903) | the JSON 503 |
 
-Because CSP moves with the client assets it governs, a package-only CSP tweak for a new `app.js`
-source ships **package-only**.
+Because CSP moves with the client assets it governs, a CSP tweak for a new `app.js` source is a
+**package-only** change: it edits no engine code. It still ships in a release of every package
+([section 1](#1-architecture)).
 
 ---
 
 ## 3. The version-skew gate
 
-Independent versioning is exactly what makes runtime skew possible, so the engine repo carries a
-**contract-snapshot gate**. Its purpose: a silent, incompatible change to the injected contract — a
-renamed handler field, a re-signatured `api.security` dep or `AuthService` method, or a renamed field on
-a **DTO the console renders** (which breaks render, not import, so `mypy` alone misses it) — must fail
-CI until `ENGINE_UI_SEAM` is regenerated.
+Two separately installed wheels are exactly what makes runtime skew possible, matching version
+numbers or not, so the engine repo carries a **contract-snapshot gate**. Its purpose: a silent,
+incompatible change to the injected contract — a renamed handler field, a re-signatured
+`api.security` dep or `AuthService` method, or a renamed field on a **DTO the console renders**
+(which breaks render, not import, so `mypy` alone misses it) — must fail CI until `ENGINE_UI_SEAM`
+is regenerated.
 
 **The surface is DISCOVERED, not enumerated** (BACKLOG #1220). It used to be five hand-maintained
 tuples in the generator, and three of them had drifted: a list like that cannot detect its own
@@ -362,16 +381,19 @@ python -m pytest packaging/messagefoundry-webconsole/tests -q
 
 ## 5. Honest scope — what this does and does not decouple
 
-Option B decouples **development, test, and release**. It does **not** buy deploy independence.
+Option B decouples **development and test**. It does **not** buy release or deploy independence:
+the console is released with every engine release, at its version ([section 1](#1-architecture)).
 
 **Genuine wins**
 
 - The route paths and the WebAuthn ceremony JSON contract are now co-versioned with `app.js` (all in the
   package), resolving the previous latent JS-vs-endpoint split.
 - The `/ui` CSP is co-versioned with the `app.js`/`app.css` it governs (via the `ui_csp` hook), so a
-  client-asset CSP change ships package-only.
-- Console-internal changes — presentation, client JS, `app.js` CSP tweaks — ship as a
-  **package-only** release. Since BACKLOG #2709 at least these do not: a change that adds a console
+  client-asset CSP change is a package-only change.
+- Console-internal changes — presentation, client JS, `app.js` CSP tweaks — are **package-only**
+  changes: they edit no engine code and leave the seam where it was. They still ship in the next
+  release of every package ([section 1](#1-architecture)). Since BACKLOG #2709 at least these are
+  not package-only: a change that adds a console
   route or changes a route's gate, and an edit to a console function a gate reaches by plain
   name, such as an `_auth` helper it calls, or to a middleware argument or the WebSocket
   authorizer. The seam digest records each of those, so the change moves the seam and needs an

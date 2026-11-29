@@ -80,6 +80,7 @@ from messagefoundry.pipeline.config_convergence import ConfigConvergenceRunner
 from messagefoundry.pipeline.crl_reload import CrlReloadRunner
 from messagefoundry.pipeline.dr import (
     DrCoordinator,
+    DrProfileGraphStopped,
     DrProfileNotLeading,
     warn_unset_pass_environment,
 )
@@ -117,6 +118,7 @@ from messagefoundry.pipeline.wiring_runner import (
     FhirLookupAnchorPass,
     RegistryRunner,
     RunnerLeaseLostError,
+    RunnerNotRunningError,
     TeardownReason,
     check_pt_backend_supported,
     check_reference_backend_supported,
@@ -126,7 +128,7 @@ from messagefoundry.redaction import safe_exc
 from messagefoundry.store import MessageStore, SecretRotationMetaStore, Store
 from messagefoundry.store.base import sealed_read_errors, store_connect_errors
 from messagefoundry.store.crypto import Cipher
-from messagefoundry.store.row_seal import probe_row_sealer_at_start
+from messagefoundry.store.row_seal import TransitPoolLease, probe_row_sealer_at_start
 from messagefoundry.store.store import (
     REINGRESS_TARGET_PREFIX,
     AuditAnchorError,
@@ -195,13 +197,22 @@ _STOP_WAIT_SHARE_SECONDS = 0.3
 #: Under a stop budget: what is kept back for the store's close, which no budget cuts, since a
 #: store left open keeps a non-daemon worker thread alive (BACKLOG #2087). An estimate, not a bound.
 _STOP_CLOSE_ALLOWANCE_SECONDS = 0.5
+#: How long stop waits, after the store closes, for Transit calls still running on the seal and
+#: bulk pools (BACKLOG #3929). Under a stop budget it gets what is left, at least the floor. A call
+#: still running then is left to finish, so the stop does not wait out a whole bulk walk.
+_TRANSIT_POOL_DRAIN_SECONDS = 2.0
+#: Where another engine process shares the store, the startup attachment sweep reclaims only a
+#: refcount-0 attachment older than this, by its writer's clock (BACKLOG #5615). An ingest's put and
+#: its incref commit take seconds; the margin also covers clock skew between nodes.
+_SHARED_STORE_SWEEP_GRACE_SECONDS = 3600.0
 
 
 class _StopBudget:
     """What each of :meth:`Engine.stop`'s budgeted waits may spend (BACKLOG #3191).
 
     The budgeted waits are the retention runner's stop (BACKLOG #6526), the CRL reload runner's
-    stop, the remote-debug refusal watch's stop and the alert-state drain. With no budget each
+    stop, the remote-debug refusal watch's stop, the alert-state drain and, after the store closes,
+    the Transit pools' drain (BACKLOG #3929). With no budget each
     keeps its fixed bound. Under one, a wait gets the shorter of its fixed bound and what is left
     of the budget once the time kept for the steps after it is taken out, and never less than
     :data:`_STOP_WAIT_FLOOR_SECONDS` unless its fixed bound is less. So a wait is shortened only
@@ -462,6 +473,14 @@ class ReloadStepFailure:
 
     step: str
     detail: str
+
+
+def _dr_profile_not_leading() -> DrProfileNotLeading:
+    """The DR profile step's lease refusal (BACKLOG #5906), in its own words: a follower's graph
+    has already stopped, and a DR activation is not a reload to retry on the leader."""
+    return DrProfileNotLeading(
+        "this node does not hold the cluster lease, so the DR profile step applied nothing"
+    )
 
 
 def _outbound_close_failure(close_failures: Sequence[tuple[str, str]]) -> ReloadStepFailure:
@@ -1022,6 +1041,10 @@ class Engine:
         # vault BACKLOG #3109: the shared version whose stored initiator's digest was last logged
         # as unreadable, so a version the runner retries every tick logs it once.
         self._initiator_digest_warned: int | None = None
+        # This engine's hold on the process-wide Transit pools (BACKLOG #3929), released once the
+        # stop reaches the store's close. Taken last, so a constructor that raises leaks none.
+        self._store_close_reached = False
+        self._transit_pool_lease = TransitPoolLease()
 
     def _engine_owned_dirs(self) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
         """The engine's own directories and trees for the ``.processed`` sweep's guard (BACKLOG
@@ -1264,8 +1287,21 @@ class Engine:
                 alert_sink=self._alert_sink,
                 owned_lanes=self._owned_lanes,  # ADR 0073: scoped activation recovery when sharded
                 hop_posture=self._hop_posture,
+                not_leading=self._dr_not_leading,
             )
         return self._dr_coordinator
+
+    def _lease_lost(self) -> bool:
+        """Whether the runner reads this node as lease-lost (BACKLOG #5906), read at each call
+        since the engine's runner is set only once its graph is first added."""
+        rr = self._registry_runner
+        return rr is not None and rr.lease_lost
+
+    def _dr_not_leading(self) -> bool:
+        """Whether a DR activation must refuse here (BACKLOG #5906): the runner reads this node as
+        lease-lost, or it is a cluster follower, whose graph is down and whose store recovery
+        would re-pend the leader's in-flight rows. A single node always leads."""
+        return self._lease_lost() or not self._coordinator.is_leader()
 
     async def _dr_config_fingerprint(self) -> str | None:
         """The config digest a DR activation's seed marker records, or ``None`` when there is none.
@@ -1329,6 +1365,9 @@ class Engine:
         # What an operator had bound before this call, which a failed activation does not unbind.
         # It does not bind again one the attempt's own reload had parked.
         listening = rr.listening_inbounds() if rr is not None else frozenset()
+        # Whether the graph ran when the profile step began, so the reload refuses one that has
+        # stopped since, rather than binding nothing on a box recorded active (BACKLOG #5906).
+        was_running = rr is not None and rr.running
         # Re-apply the graph the runner holds in memory, not a config dir read from disk. The running
         # graph is what the operator last applied, through whatever approval that reload needed, so
         # an activation must not swap in bytes edited since then with no second person, nor the
@@ -1344,6 +1383,12 @@ class Engine:
         # lock, so an operator reload that lands first is re-evaluated rather than reverted. A local
         # DR decision is never a cluster-wide config bump.
         close_failures: tuple[tuple[str, str], ...] = ()
+        if self._dr_not_leading():
+            # BACKLOG #5906: before the preflight reads the anchors and writes their rows, as
+            # reload_detail refuses first. The coordinator's test, not the runner's alone: a node
+            # demoted during the takeover hook has a stopped runner, whose reload would answer
+            # with nothing bound. Nothing is changed yet, so nothing is rolled back.
+            raise _dr_profile_not_leading()
         try:
             lookups: FhirLookupAnchorPass | None = None
             if rr is not None:
@@ -1354,7 +1399,12 @@ class Engine:
                 # (vault BACKLOG #3094, #3582), unless a reload landed first and changed the graph.
                 # The reload's build check and executor build still load each lookup CA file,
                 # with no bound, as a lane's build loads its own.
-                close_failures = await rr.reload(fhir_lookup_anchors=lookups)
+                # require_running: a demotion whose Engine._stop_graph finishes during the
+                # preflight, or while the reload waits on its lock, leaves the graph stopped. The
+                # runner refuses that under its lock, before it changes anything (BACKLOG #5906).
+                close_failures = await rr.reload(
+                    fhir_lookup_anchors=lookups, require_running=was_running
+                )
         except BaseException as exc:
             # A refused reload (BACKLOG #2034: a settings trust anchor, say) applied no DR profile,
             # so the latch and the runner's threshold go back too. Left set, the next operator
@@ -1362,6 +1412,9 @@ class Engine:
             # as not active. BaseException, not Exception (vault BACKLOG #2751): a cancelled reload
             # rolls its intake back to the previous graph (RegistryRunner.reload), so the latch has
             # to follow it there too.
+            # BACKLOG #5906: read before the awaits below, so a lease regained or lost while they
+            # run does not change which refusal the abort names.
+            not_leading = isinstance(exc, RunnerNotRunningError) and self._dr_not_leading()
             self._set_dr_active(was_active)
             standby = self._dr_standby_threshold()
             if rr is not None and standby is not None:
@@ -1387,10 +1440,16 @@ class Engine:
                         "DR activation failed, and closing the outbound sessions it had opened "
                         "failed too; POST /config/reload closes them"
                     )
-            if isinstance(exc, RunnerLeaseLostError):
+            if isinstance(exc, RunnerLeaseLostError) or not_leading:
                 # BACKLOG #5906: the DR coordinator's own type, so its abort row can name the
                 # lease without importing the runner.
-                raise DrProfileNotLeading(str(exc)) from exc
+                raise _dr_profile_not_leading() from exc
+            if isinstance(exc, RunnerNotRunningError):
+                # A graph stopped on a node that still leads: its own DR type, for the same
+                # reason, so the abort does not say a bind failed (BACKLOG #5906).
+                raise DrProfileGraphStopped(
+                    "this engine's graph is not running, so the DR profile step applied nothing"
+                ) from exc
             raise
         # Only now may a backup pass run: the latch flipped before the reload, which can still
         # fail and roll it back (vault BACKLOG #5712).
@@ -1713,20 +1772,22 @@ class Engine:
             new_ids = join_shard_names(new) if new else "<single>"
             raise WiringError(
                 f"reload changes the engine-shard set ({old_ids} -> {new_ids}) — outbound-lane "
-                "ownership (ADR 0073) is pinned to the shard universe, so a shard-set change "
-                "requires a coordinated full-fleet restart (stop supervise, apply the config, "
-                "start), not a per-shard reload"
+                "ownership (ADR 0073) is pinned to the engine-shard universe, so an engine-shard "
+                "set change requires a coordinated full-fleet restart (stop supervise, apply the "
+                "config, start), not a per-engine-shard reload"
             )
 
     async def _first_load(self, registry: Registry, env_values: dict[str, Any]) -> RegistryRunner:
         """Install and start the runner for ``registry`` on an engine with none, for
-        :meth:`reload_detail`, which holds ``_first_load_lock`` across this call."""
+        :meth:`reload_detail`, which holds ``_first_load_lock`` across this call. On a cluster it
+        starts only on the leader, under the graph supervisor (BACKLOG #5743)."""
         if self._stopping:
             raise RuntimeError("the engine is stopping, so the first load started no runner")
         # Bad connector -> WiringError (422), before any start. The check awaits a worker thread,
         # so it runs on a runner that is not installed yet: installed first, a concurrent reload
-        # could take it, unstarted, as the live runner in that window. Nothing yields between
-        # add_registry below and the start taking the runner's reload lock.
+        # could take it, unstarted, as the live runner in that window. On a single node nothing
+        # yields between add_registry below and the start taking the runner's reload lock. On a
+        # cluster the leader's bring-up yields first, so _start_graph reads the stop again.
         checker = self._check_runner(registry, lane_anchor_check=self._lane_anchor_check)
         # Vault BACKLOG #3582: a lookup its CA check fails is isolated, as at a start, and a CA
         # the build could not load is met as a trust anchor first. The
@@ -1743,12 +1804,36 @@ class Engine:
         if self._stopping:
             raise RuntimeError("the engine is stopping, so the first load started no runner")
         previous_env_values, self._env_values = self._env_values, env_values
+        runner: RegistryRunner | None = None
         try:
             runner = self.add_registry(registry)
             # That check warned for this graph, so this start does not (vault BACKLOG #2910),
             # except for a lookup it left out, which the start warns for (vault BACKLOG #3582).
-            await runner.start(warn_query_credentials=False, fhir_lookup_refused=refused)
+            if self._coordinator.is_clustered():
+                # BACKLOG #5743: only the leader runs the graph, through the same gating, epoch
+                # push and supervisor a clustered start with a graph gets. A standby keeps the
+                # runner installed and unstarted until it is promoted.
+                await self._supervise_graph(
+                    warn_query_credentials=False, fhir_lookup_refused=refused
+                )
+                if self._stopping and not (runner.running or runner.has_residual_state):
+                    raise RuntimeError(
+                        "the engine is stopping, so the first load started no runner"
+                    )
+            else:
+                await runner.start(warn_query_credentials=False, fhir_lookup_refused=refused)
         except Exception:
+            if (
+                self._coordinator.is_clustered()
+                and runner is not None
+                and (runner.running or runner.has_residual_state)
+            ):
+                # A demotion teardown mid-bring-up can raise with listeners still bound (ADR
+                # 0157 D7). Cleared, they would be out of engine.stop()'s reach, so the runner
+                # stays installed, under the supervisor, whose residual-state branch tears a
+                # standby's graph down (BACKLOG #5743).
+                self._spawn_graph_supervisor_loop()
+                raise
             # Don't leave a half-started runner: a later reload would take the "runner exists"
             # path and no-op the start, wedging intake. Clear it so a retry re-enters cleanly.
             # Exception only: RegistryRunner.start() does not tear itself down on a cancellation,
@@ -2298,6 +2383,10 @@ class Engine:
         # before its restore and auth service touch an authority row; this one covers an engine
         # started without that lifespan.
         await probe_row_sealer_at_start(self.store.row_sealer())
+        # BACKLOG #5615: an expired store key, or an opted-in secret the graph held at start, is
+        # refused here, before recovery, before leadership is contended and before any listener
+        # binds, on every node. A graph a later first load brings is not checked here.
+        await self._reconcile_and_refuse_secret_expiry()
         # All-stages recovery: returns any row a crash left `inflight` — ingress rows mid-route and
         # outbound rows mid-delivery alike — to `pending` so the staged workers re-claim them
         # (staged pipeline, ADR 0001). The handoff/delivery transactions make the re-run idempotent.
@@ -2310,9 +2399,9 @@ class Engine:
             recovered = await self.store.reset_stale_inflight(owned=owned)
             if owned is not None:
                 log.info(
-                    "sharded startup recovery: %d in-flight row(s) re-pended across %d owned "
-                    "channel lane(s) + %d owned destination lane(s); rows outside this shard's "
-                    "lanes were deliberately left for their owning shard",
+                    "engine shard startup recovery: %d in-flight row(s) re-pended across %d "
+                    "owned channel lane(s) + %d owned destination lane(s); rows outside this "
+                    "engine shard's lanes were deliberately left for their owning engine shard",
                     recovered,
                     len(owned.channels),
                     len(owned.destinations),
@@ -2322,12 +2411,20 @@ class Engine:
         # live sibling's in-flight rows, so it must NOT run here.
         # #149 / ADR 0105 Phase 0: reclaim orphaned streaming-attachment storage (refcount-0 + header-less
         # incomplete-write chunks) so no detached-document PHI accumulates at rest. Runs alongside the
-        # startup crash recovery above, guarded by the capability flag (SQLite-only in Phase 0; the
-        # server backends' stub would raise). Content-addressed + refcount-scoped, not lane-scoped, so it
-        # is safe on any node — and a no-op until Phase 1 wires the detach (the tables are empty today).
+        # startup crash recovery above, guarded by the capability flag. Content-addressed and
+        # refcount-scoped, not lane-scoped.
+        # BACKLOG #5615: an ingest puts its attachment at refcount 0 and increfs it only in its later
+        # ingress commit, so where another engine process shares the store (a cluster node, or an
+        # engine shard) a refcount-0 attachment may be a sibling's mid-ingest one. There the sweep
+        # takes only those created more than _SHARED_STORE_SWEEP_GRACE_SECONDS ago.
         if getattr(self.store, "supports_streaming_attachments", False):
             try:
-                reclaimed = await self.store.sweep_orphan_attachments()
+                if self._shares_transform_state() or self.filters_its_graph:
+                    reclaimed = await self.store.sweep_orphan_attachments(
+                        older_than=time.time() - _SHARED_STORE_SWEEP_GRACE_SECONDS
+                    )
+                else:
+                    reclaimed = await self.store.sweep_orphan_attachments()
                 if reclaimed:
                     log.info(
                         "startup attachment sweep reclaimed %d orphaned attachment(s)", reclaimed
@@ -2575,75 +2672,6 @@ class Engine:
         # no-op when warn_days=0 or nothing is tracked. NOT leader-gated: it reads node-local config +
         # fingerprints and the per-secret realert throttle bounds any alert spam, so each node may run it.
         if self._secret_rotation_settings is not None:
-            # Reconcile the NON-SECRET fingerprint/tracked-since stamps once at start (ASVS 13.3.4): the
-            # DEK is tracked live-by-default off a persisted key-id stamp; each held connector/AD/SMTP/
-            # Vault/OIDC secret is fingerprinted with a keyed MAC sealed as a store-cipher cell
-            # (BACKLOG #3472) so a change auto-detects a rotation; and the ENFORCE escalation fires
-            # here (at restart) for a DEK past max_age + grace.
-            # The upserts are idempotent (keyed-MAC + dates only, never a value). All three shipped
-            # backends (SQLite, SQL Server, Postgres) implement the narrow SecretRotationMetaStore
-            # (#1186), so this isinstance gate engages on each and the reconcile + ENFORCE escalation
-            # runs; a backend that did NOT would degrade to the operator-configured dates without
-            # persistence — never an error.
-            if isinstance(self.store, SecretRotationMetaStore):
-                try:
-                    self._secret_rotation_stamps = await reconcile_rotation_meta(
-                        self.store,
-                        self._secret_rotation_settings,
-                        dek_key_id=self.store.cipher_info().active_key_id,
-                        enforcement=self._security_enforcement,
-                        alert_sink=self._alert_sink,
-                        # Per-Connection env() connector credentials resolved from the live graph, so
-                        # they ride the SAME keyed-MAC fingerprint mechanism as the fixed MEFOR_* classes
-                        # (ASVS 13.3.4). Read transiently to be MAC'd — never persisted or logged.
-                        extra_values=self._connector_secret_env_values(),
-                        # BACKLOG #4942: a changed key the keyed audit chain has not rolled to is
-                        # held, not stamped. The open already settled the chain; no I/O here.
-                        audit_rolled=audit_chain_rolled(self.store),
-                    )
-                except SecretsDirectoryError:
-                    # Vault BACKLOG #2595: not a reconcile fault but a secrets directory or file the
-                    # engine must not use. Refused as what it is, naming the file: logged and stepped
-                    # over by the arm below, it would leave the stamps empty and resurface as an
-                    # undetermined DEK age under ENFORCE, pointing the operator at the wrong key.
-                    raise
-                except Exception:
-                    # A reconcile failure must never take the engine down — the runner still works off the
-                    # operator-configured dates (empty stamps). Logged, not raised.
-                    log.exception(
-                        "secret-rotation stamp reconcile failed; continuing with config dates"
-                    )
-                # ASVS 13.3.4 / BACKLOG #1004 — the DEK's CALENDAR expiry refusal, and its placement is
-                # the control. It sits OUTSIDE the `except Exception` directly above ON PURPOSE: that
-                # handler's entire body is a log call, so a refusal raised beneath it would be logged
-                # and stepped over, and the engine would start normally on an expired key. A gate a
-                # handler swallows is a traceback, not a control. From here it propagates out of
-                # Engine.start() and aborts the ASGI lifespan.
-                #
-                # It also covers the SECOND-ORDER swallow: when the reconcile above fails, the stamps
-                # stay empty, so a gate written to read them would silently not fire. An undetermined
-                # age REFUSES rather than reading as a young one (the item's ruling). `cipher_info()`
-                # is re-read rather than hoisted so the reconcile's own guarded call keeps its
-                # behaviour; if it were to fail here the engine refuses to start, which is the
-                # fail-closed direction.
-                enforce_store_key_expiry(
-                    self._secret_rotation_settings,
-                    self._secret_rotation_stamps,
-                    enforcement=self._security_enforcement,
-                    dek_key_id=self.store.cipher_info().active_key_id,
-                    alert_sink=self._alert_sink,
-                )
-                # BACKLOG #1932 — the same refusal for the NON-DEK classes the operator opted into
-                # [secret_rotation].enforce_secret_expiry_classes, sited here for the same reason. It is a
-                # no-op on the shipped default (an empty opt-in), and `_expiry_enforced_held_ids`
-                # computes nothing in that case, so a default config's start is unchanged.
-                enforce_secret_expiry(
-                    self._secret_rotation_settings,
-                    self._secret_rotation_stamps,
-                    enforcement=self._security_enforcement,
-                    held=await self._expiry_enforced_held_ids(),
-                    alert_sink=self._alert_sink,
-                )
             self._secret_rotation_runner = SecretRotationRunner(
                 self._tracked_secrets,
                 self._secret_rotation_settings,
@@ -2724,33 +2752,55 @@ class Engine:
         # row is independently prevented by the store's per-row leases (see __init__). Single-node
         # never spawns it (the graph is already running, brought up directly above).
         if self._coordinator.is_clustered() and self._registry_runner is not None:
-            ttl = self._cluster_settings.leader_lease_ttl_seconds
-            fence = self._cluster_settings.leader_fence_timeout_seconds
-            # Stay comfortably inside the (ttl - fence) margin and never slower than ~1s.
-            self._graph_reconcile_interval = max(0.1, min(1.0, (ttl - fence) / 3.0))
-            self._graph_stop.clear()
-            self._graph_wake.clear()
-            # ADR 0157 Inc 5: register the demotion edge-trigger if this coordinator supports it.
-            # An isinstance gate rather than hasattr, and a test pins that BOTH shipped coordinators
-            # satisfy the Protocol — otherwise the capability degrades to the poll path SILENTLY,
-            # which is the defect class the ADR itself criticises elsewhere.
-            if isinstance(self._coordinator, _SupportsDemoteHook):
-                self._coordinator.set_on_demote(self._on_demote_edge)
-            else:
-                log.info(
-                    "engine: coordinator has no demotion edge-trigger; graph teardown follows the "
-                    "%.2fs poll instead",
-                    self._graph_reconcile_interval,
-                )
-            # Reconcile ONCE synchronously before the loop: if this node is already the leader (it
-            # acquired the lease on coordinator.start()'s first tick, or in tests a stand-in reports
-            # leader immediately), the graph comes up during start() rather than a poll-interval later.
-            # A real DbCoordinator is usually not-yet-leader here (the lease is acquired asynchronously),
-            # so this is a no-op and the supervisor brings the graph up on promotion.
-            await self._reconcile_graph()
-            self._graph_supervisor = asyncio.create_task(self._graph_supervisor_loop())
+            await self._supervise_graph()
 
     # --- active-passive graph gating (Workstream A1/A3/A4) -------------------
+
+    async def _supervise_graph(
+        self,
+        *,
+        warn_query_credentials: bool = True,
+        fhir_lookup_refused: Mapping[str, Exception] | None = None,
+    ) -> None:
+        """Put a clustered engine's installed runner under leader gating: arm the supervisor, bring
+        the graph up now if this node leads, and spawn the supervisor loop. From :meth:`start`, and
+        from a clustered first load (BACKLOG #5743), which before this started its runner directly
+        on every node. The two keywords reach the runner's start, as :meth:`_start_graph` says."""
+        ttl = self._cluster_settings.leader_lease_ttl_seconds
+        fence = self._cluster_settings.leader_fence_timeout_seconds
+        # Stay comfortably inside the (ttl - fence) margin and never slower than ~1s.
+        self._graph_reconcile_interval = max(0.1, min(1.0, (ttl - fence) / 3.0))
+        self._graph_stop.clear()
+        self._graph_wake.clear()
+        # ADR 0157 Inc 5: register the demotion edge-trigger if this coordinator supports it.
+        # An isinstance gate rather than hasattr, and a test pins that BOTH shipped coordinators
+        # satisfy the Protocol — otherwise the capability degrades to the poll path SILENTLY,
+        # which is the defect class the ADR itself criticises elsewhere.
+        if isinstance(self._coordinator, _SupportsDemoteHook):
+            self._coordinator.set_on_demote(self._on_demote_edge)
+        else:
+            log.info(
+                "engine: coordinator has no demotion edge-trigger; graph teardown follows the "
+                "%.2fs poll instead",
+                self._graph_reconcile_interval,
+            )
+        # Reconcile ONCE synchronously before the loop: if this node is already the leader (it
+        # acquired the lease on coordinator.start()'s first tick, or in tests a stand-in reports
+        # leader immediately), the graph comes up during start() rather than a poll-interval later.
+        # A real DbCoordinator is usually not-yet-leader here (the lease is acquired asynchronously),
+        # so this is a no-op and the supervisor brings the graph up on promotion.
+        await self._reconcile_graph(
+            warn_query_credentials=warn_query_credentials,
+            fhir_lookup_refused=fhir_lookup_refused,
+        )
+        self._spawn_graph_supervisor_loop()
+
+    def _spawn_graph_supervisor_loop(self) -> None:
+        """Spawn the supervisor loop, at most one. Not once a stop has begun: that stop has passed
+        its supervisor step, so a task spawned now would outlive it."""
+        if self._stopping or self._graph_supervisor is not None:
+            return
+        self._graph_supervisor = asyncio.create_task(self._graph_supervisor_loop())
 
     def _check_pt_backend_supported(self) -> None:
         """Gate the start-time graph through the SINGLE source of truth for the PT-backend allow-list
@@ -2776,12 +2826,94 @@ class Engine:
             return
         check_reference_backend_supported(self._registry_runner.registry, self.store)
 
-    async def _start_graph(self) -> None:
+    async def _reconcile_and_refuse_secret_expiry(self) -> None:
+        """Reconcile the [secret_rotation] stamps and run the expiry refusals. :meth:`start` calls it
+        before the coordinator starts and before any listener binds (BACKLOG #5615); run after the
+        graph, a refused start had already accepted traffic. A no-op without ``[secret_rotation]``
+        or on a store that does not keep the stamps."""
+        if self._secret_rotation_settings is None or not isinstance(
+            self.store, SecretRotationMetaStore
+        ):
+            return
+        # Reconcile the NON-SECRET fingerprint/tracked-since stamps once at start (ASVS 13.3.4): the
+        # DEK is tracked live-by-default off a persisted key-id stamp; each held connector/AD/SMTP/
+        # Vault/OIDC secret is fingerprinted with a keyed MAC sealed as a store-cipher cell
+        # (BACKLOG #3472) so a change auto-detects a rotation; and the ENFORCE escalation fires
+        # here (at restart) for a DEK past max_age + grace.
+        # The upserts are idempotent (keyed-MAC + dates only, never a value). All three shipped
+        # backends (SQLite, SQL Server, Postgres) implement the narrow SecretRotationMetaStore
+        # (#1186), so this isinstance gate engages on each and the reconcile + ENFORCE escalation
+        # runs; a backend that did NOT would degrade to the operator-configured dates without
+        # persistence — never an error.
+        try:
+            self._secret_rotation_stamps = await reconcile_rotation_meta(
+                self.store,
+                self._secret_rotation_settings,
+                dek_key_id=self.store.cipher_info().active_key_id,
+                enforcement=self._security_enforcement,
+                alert_sink=self._alert_sink,
+                # Per-Connection env() connector credentials resolved from the live graph, so
+                # they ride the SAME keyed-MAC fingerprint mechanism as the fixed MEFOR_* classes
+                # (ASVS 13.3.4). Read transiently to be MAC'd — never persisted or logged.
+                extra_values=self._connector_secret_env_values(),
+                # BACKLOG #4942: a changed key the keyed audit chain has not rolled to is
+                # held, not stamped. The open already settled the chain; no I/O here.
+                audit_rolled=audit_chain_rolled(self.store),
+            )
+        except SecretsDirectoryError:
+            # Vault BACKLOG #2595: not a reconcile fault but a secrets directory or file the
+            # engine must not use. Refused as what it is, naming the file: logged and stepped
+            # over by the arm below, it would leave the stamps empty and resurface as an
+            # undetermined DEK age under ENFORCE, pointing the operator at the wrong key.
+            raise
+        except Exception:
+            # A reconcile failure must never take the engine down — the runner still works off the
+            # operator-configured dates (empty stamps). Logged, not raised.
+            log.exception("secret-rotation stamp reconcile failed; continuing with config dates")
+        # ASVS 13.3.4 / BACKLOG #1004 — the DEK's CALENDAR expiry refusal, and its placement is
+        # the control. It sits OUTSIDE the `except Exception` directly above ON PURPOSE: that
+        # handler's entire body is a log call, so a refusal raised beneath it would be logged
+        # and stepped over, and the engine would start normally on an expired key. A gate a
+        # handler swallows is a traceback, not a control. From here it propagates out of
+        # Engine.start() and aborts the ASGI lifespan.
+        #
+        # It also covers the SECOND-ORDER swallow: when the reconcile above fails, the stamps
+        # stay empty, so a gate written to read them would silently not fire. An undetermined
+        # age REFUSES rather than reading as a young one (the item's ruling). `cipher_info()`
+        # is re-read rather than hoisted so the reconcile's own guarded call keeps its
+        # behaviour; if it were to fail here the engine refuses to start, which is the
+        # fail-closed direction.
+        enforce_store_key_expiry(
+            self._secret_rotation_settings,
+            self._secret_rotation_stamps,
+            enforcement=self._security_enforcement,
+            dek_key_id=self.store.cipher_info().active_key_id,
+            alert_sink=self._alert_sink,
+        )
+        # BACKLOG #1932 — the same refusal for the NON-DEK classes the operator opted into
+        # [secret_rotation].enforce_secret_expiry_classes, sited here for the same reason. It is a
+        # no-op on the shipped default (an empty opt-in), and `_expiry_enforced_held_ids`
+        # computes nothing in that case, so a default config's start is unchanged.
+        enforce_secret_expiry(
+            self._secret_rotation_settings,
+            self._secret_rotation_stamps,
+            enforcement=self._security_enforcement,
+            held=await self._expiry_enforced_held_ids(),
+            alert_sink=self._alert_sink,
+        )
+
+    async def _start_graph(
+        self,
+        *,
+        warn_query_credentials: bool = True,
+        fhir_lookup_refused: Mapping[str, Exception] | None = None,
+    ) -> None:
         """Bring the wired graph up: (A4) recover the prior leader's stranded in-flight rows + lane
         leases on promotion, (A3) dead-letter rows whose outbound/handler left the config, materialize
         reference sets, then start the listeners + workers. In a cluster this runs ONLY on the leader and
         is (re)invoked on each leadership acquire; single-node runs it once at startup. Idempotent
-        against the runner's own ``running`` guard."""
+        against the runner's own ``running`` guard. The two keywords go to
+        :meth:`RegistryRunner.start`, for a first load that has run the build check already."""
         if self._registry_runner is None:
             return
         # H1 FENCING TOKEN. Push THIS node's held leader epoch (+ the lease row to validate it against)
@@ -2891,7 +3023,14 @@ class Engine:
         # before the workers start — the delivery burst it actually targets. Fire-and-forget so it never
         # blocks bring-up; a no-op on SQLite or when [store].warm_pool is off.
         await self._fire_pool_warm()
-        await self._registry_runner.start()
+        if self._stopping:
+            # A stop that began during the bring-up above may already have stopped this runner,
+            # so it must not start now (BACKLOG #5743). Nothing yields from here to the start.
+            raise RuntimeError("the engine is stopping, so the graph was not started")
+        await self._registry_runner.start(
+            warn_query_credentials=warn_query_credentials,
+            fhir_lookup_refused=fhir_lookup_refused,
+        )
         log.info("engine graph started — this node is processing")
 
     async def _fire_pool_warm(self) -> None:
@@ -2956,15 +3095,24 @@ class Engine:
         # tests/test_cluster_graph_gating.py, which asserts no (None, None) push ever happens.
         log.info("engine graph stopped — this node is now standby")
 
-    async def _reconcile_graph(self) -> None:
+    async def _reconcile_graph(
+        self,
+        *,
+        warn_query_credentials: bool = True,
+        fhir_lookup_refused: Mapping[str, Exception] | None = None,
+    ) -> None:
         """Align the running graph with this node's leadership: start it on becoming leader, stop it on
-        losing leadership. Serialized by ``_graph_lock`` so overlapping triggers can't double act."""
+        losing leadership. Serialized by ``_graph_lock`` so overlapping triggers can't double act.
+        The two keywords reach :meth:`_start_graph`."""
         if self._registry_runner is None:
             return
         async with self._graph_lock:
             running = self._registry_runner.running
             if self._coordinator.is_leader() and not running:
-                await self._start_graph()
+                await self._start_graph(
+                    warn_query_credentials=warn_query_credentials,
+                    fhir_lookup_refused=fhir_lookup_refused,
+                )
                 # Leadership can be lost DURING the (potentially slow) bring-up — a fence mid-start. If
                 # so, tear straight back down within the same lock so a demoted node never keeps the
                 # graph running for a whole extra poll cycle.
@@ -3068,11 +3216,9 @@ class Engine:
         shared row; read after the reload, a refresh could have moved the cache to a later bump."""
         initiator_digest = self._initiator_digest(version)
         try:
-            rr = self._registry_runner
-            if rr is not None and rr.lease_lost:
-                # BACKLOG #5906: the runner would refuse this reload once it holds its lock. Refused
-                # here, before the load runs the config modules and the preflights read the
-                # anchors, since the convergence runner retries it every interval.
+            if self._lease_lost():
+                # BACKLOG #5906: refused before reload_detail, which would refuse it too but only
+                # after its target check, since this pass is retried every interval.
                 raise RunnerLeaseLostError.for_reload()
             outcome = await self.reload_detail(propagate=False)
         except Exception as exc:
@@ -3781,7 +3927,8 @@ class Engine:
         (no digest to check) or ``WiringError`` (invalid / empty config / unresolved env value / a
         config directory or environment value file this reload could not read), or the runner's
         ``RunnerLeaseLostError`` (a cluster node that lost its lease while its graph runs, BACKLOG
-        #5906) — the caller maps these to HTTP errors.
+        #5906; an ungated non-dry-run reload refuses it right after the target check, before the
+        preflights and the load) — the caller maps these to HTTP errors.
         Every one of them is raised BEFORE the swap, so a raise from this method always means the
         live graph is the one that was already running. A reload applies the environment values it
         re-read only with the swap, a refused or rolled-back swap puts the old ones back, and a dry
@@ -3796,6 +3943,16 @@ class Engine:
         """
         failures: list[ReloadStepFailure] = []
         restart_required: tuple[str, ...] = ()
+        if not dry_run and approval is None and self._lease_lost():
+            # BACKLOG #5906: the runner would refuse this reload once it holds its lock. Refused
+            # here, before the settings preflight reads the anchors and the load runs the config
+            # modules, for the inline route; convergence refuses before it calls this method, and
+            # this read backs that one. The target check still runs first, so
+            # a directory outside the reload roots is still refused and audited as denied. A dry
+            # run swaps nothing, so it still runs. A released reload is left to the gate's
+            # before-claim check and the runner's, so its refusal still follows its digest check.
+            await self._existing_reload_target(config_dir)
+            raise RunnerLeaseLostError.for_reload()
         try:
             if not dry_run:
                 # First, so every reload route refuses a bad settings anchor at the point the
@@ -4374,10 +4531,47 @@ class Engine:
 
         A tight budget can cut those waits to :data:`_STOP_WAIT_FLOOR_SECONDS` and lose the work
         they wait for (the owner ruled on 2026-11-22 that the budget wins).
-        docs/SERVICE.md, *Start / stop / status*, says what each cut loses."""
+        docs/SERVICE.md, *Start / stop / status*, says what each cut loses.
+
+        Last, once the store's close has run or raised, this engine's lease on the Transit pools
+        is released, once (BACKLOG #3929). A stop that raises before it reaches the close keeps the
+        lease, since the store and the graph may still be using the pools; a later stop that
+        reaches the close releases it. It waits for the pools' running calls only when the steps
+        ended or raised an ordinary error; a cancel, KeyboardInterrupt or SystemExit gets no
+        wait."""
+        budget = _StopBudget(budget_seconds)
+        waits = False
+        try:
+            await self._stop_steps(budget)
+            waits = True
+        except Exception:
+            waits = True
+            raise
+        finally:
+            if self._store_close_reached:
+                drain = budget.wait(_TRANSIT_POOL_DRAIN_SECONDS, kept=0.0) if waits else 0.0
+                await self.release_transit_pools(drain)
+
+    async def release_transit_pools(self, timeout: float) -> None:
+        """Release this engine's lease on the Transit pools, once; later calls do nothing. Where it
+        was the last lease, the pools are shut down and their running calls waited for up to
+        ``timeout`` seconds, after which they are left to finish (BACKLOG #3929). The failed-start
+        unwind, which never stops the engine, calls this too."""
+        try:
+            drained = await self._transit_pool_lease.release(timeout)
+        except RuntimeError:  # a join thread that could not start; logged, the stop goes on
+            log.exception("the Transit call pools did not shut down cleanly")
+            return
+        if not drained and timeout > 0:
+            log.warning(
+                "Transit calls were still running when the engine stopped; the process exit "
+                "waits for them to finish"
+            )
+
+    async def _stop_steps(self, budget: _StopBudget) -> None:
+        """:meth:`stop`'s steps, up to and including the store's close."""
         log.info("engine stopping")
         self._stopping = True
-        budget = _StopBudget(budget_seconds)
         # Kept back, at each budgeted wait, for the waits after it and the store's close: each
         # later budgeted wait its share, the watch's cancel wait its floor, and the config-write
         # drain the bound it will use, or nothing when the gate is closed and no write runs.
@@ -4533,6 +4727,7 @@ class Engine:
             cancelled = True
         except BaseException as exc:  # noqa: BLE001 - held until the store closes, then re-raised
             failure = exc
+        self._store_close_reached = True  # stop() releases the Transit pool lease from here on
         try:
             await self.store.close()
         except Exception as exc:

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -841,19 +842,46 @@ def test_rename_refuses_a_table_whose_extension_differs_only_in_case(tmp_path: P
     assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml", "meals.CSV"]
 
 
-@pytest.mark.parametrize("variant", ["meals.TOML", "meals.CSV"])
-def test_upsert_refuses_a_table_whose_extension_differs_only_in_case(
-    tmp_path: Path, variant: str
-) -> None:
-    """An edit beside ``meals.TOML``, or beside ``meals.CSV`` as a second file, would write a
-    duplicate stem the loader refuses."""
+def test_upsert_refuses_a_table_whose_extension_differs_only_in_case(tmp_path: Path) -> None:
+    """An edit beside ``meals.TOML`` would write ``meals.csv``, a duplicate stem the loader
+    refuses. A lone ``meals.CSV`` is no such case: the edit overwrites it (see
+    ``test_edit_of_a_lone_upper_case_table_on_a_case_sensitive_system_overwrites_it``)."""
     cs_dir = _codesets_on(tmp_path, case_sensitive=True)
-    _table_files(cs_dir, variant)
+    _table_files(cs_dir, "meals.TOML")
     with pytest.raises(WiringError, match=r"duplicate code set name 'meals'"):
         codeset_edit.upsert_code_set(
             tmp_path, "meals", ["code", "value"], [["B", "Banana"]], validate=_validate
         )
-    assert sorted(os.listdir(cs_dir)) == [variant]
+    assert sorted(os.listdir(cs_dir)) == ["meals.TOML"]
+
+
+def test_upsert_refuses_a_case_variant_csv_beside_the_csv_edited(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``meals.CSV`` beside ``meals.csv`` is a second table of stem ``meals``, which the loader
+    refuses, so an edit of ``meals.csv`` refuses rather than write it. Only a case-sensitive file
+    system holds both; elsewhere the listing is made to show ``meals.CSV`` too, which is what such
+    a file system lists, so the test discriminates on Windows as well."""
+    cs_dir = _codesets(tmp_path)
+    cs_dir.mkdir()
+    if _case_sensitive(cs_dir):
+        _table_files(cs_dir, "meals.csv", "meals.CSV")
+    else:
+        _table_files(cs_dir, "meals.csv")
+        real_iterdir = Path.iterdir
+
+        def listing(self: Path) -> Iterator[Path]:
+            yield from real_iterdir(self)
+            if self == cs_dir:
+                yield self / "meals.CSV"
+
+        monkeypatch.setattr(Path, "iterdir", listing)
+    before = (cs_dir / "meals.csv").read_bytes()
+    with pytest.raises(WiringError, match=r"duplicate code set name 'meals'"):
+        codeset_edit.upsert_code_set(
+            tmp_path, "meals", ["code", "value"], [["B", "Banana"]], validate=_validate
+        )
+    assert (cs_dir / "meals.csv").read_bytes() == before
 
 
 @pytest.mark.parametrize("survivor", ["diets.TOML", "diets.CSV"])
@@ -892,6 +920,52 @@ def test_edit_of_a_lone_upper_case_table_overwrites_it(tmp_path: Path) -> None:
     assert [name.lower() for name in listed] == ["meals.csv"]
     table = load_code_sets(cs_dir)["meals"]
     assert list(table) == ["B"] and table["B"] == "Banana"
+
+
+def _probe_by_listed_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the editor's file probe answer as a case-sensitive file system does: a name is a file
+    only when its directory lists it under that exact spelling, so ``diets.csv`` does not open
+    ``diets.CSV``. On a case-sensitive file system this changes nothing."""
+    from collections.abc import Callable
+
+    from messagefoundry.config import atomic_edit
+
+    real = atomic_edit.is_file
+
+    def exact(path: Path, *, refused_error: Callable[[str], Exception] | None) -> bool:
+        return real(path, refused_error=refused_error) and path.name in os.listdir(path.parent)
+
+    monkeypatch.setattr(atomic_edit, "is_file", exact)
+
+
+def test_show_finds_a_lone_table_whose_extension_is_upper_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5776 step 9: the loader reads ``diets.CSV`` as table ``diets``, but the editor
+    probed only ``diets.csv`` and ``diets.toml``, so on a case-sensitive file system show, rename
+    and remove said there was no such code set."""
+    cs_dir = _codesets(tmp_path)
+    cs_dir.mkdir()
+    _table_files(cs_dir, "diets.CSV")
+    _probe_by_listed_name(monkeypatch)
+    shown = codeset_edit.show_code_set(tmp_path, "diets")
+    assert shown["format"] == "csv" and shown["rows"] == [["A", "Apple"]]
+
+
+def test_rename_and_remove_find_a_lone_table_whose_extension_is_upper_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5776 step 9: rename keeps the table's own extension, and its sidecar goes with
+    it; remove then deletes both."""
+    cs_dir = _codesets(tmp_path)
+    cs_dir.mkdir()
+    _table_files(cs_dir, "diets.CSV")
+    (cs_dir / "diets.policy.toml").write_text('kind = "passthrough"\n', encoding="utf-8")
+    _probe_by_listed_name(monkeypatch)
+    codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    assert sorted(os.listdir(cs_dir)) == ["meals.CSV", "meals.policy.toml"]
+    codeset_edit.remove_code_set(tmp_path, "meals", validate=_validate)
+    assert os.listdir(cs_dir) == []
 
 
 def _refuse_back(
@@ -1039,6 +1113,43 @@ def test_rename_write_with_an_unrestored_reference_keeps_the_code_set_under_it(
     assert str(tmp_path) not in message
 
 
+def test_rename_write_with_an_unrestored_reference_names_an_unreadable_one_as_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reference left byte-identical whose read returns ``None`` after the failed write is not
+    known to have changed: the refusal says it changed otherwise or could not be read."""
+    from messagefoundry.config import impact
+
+    cs_dir = _with_referrers(tmp_path)
+    real_read = impact._read_or_none
+    failed: list[bool] = []
+
+    def fail(prepared: impact.PreparedRename) -> list[object]:
+        (file,) = [f for f, _raw, _new in prepared.files if f.endswith("mod_a.py")]
+        Path(file).write_bytes(next(new for f, _raw, new in prepared.files if f == file))
+        failed.append(True)
+        raise impact.RenameWriteError(f"writing {file} failed", [file])
+
+    def unreadable_b(file: str) -> bytes | None:
+        if failed and file.endswith("mod_b.py"):
+            return None
+        return real_read(file)
+
+    monkeypatch.setattr(impact, "write_rename", fail)
+    monkeypatch.setattr(impact, "_read_or_none", unreadable_b)
+    before = (tmp_path / "mod_b.py").read_bytes()
+    with pytest.raises(WiringError) as err:
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    monkeypatch.undo()
+    assert (tmp_path / "mod_b.py").read_bytes() == before, "control: mod_b.py is unchanged"
+    assert sorted(os.listdir(cs_dir)) == ["meals.csv", "meals.policy.toml"]
+    message = str(err.value)
+    assert "may still name 'meals': mod_a.py." in message
+    assert "these changed otherwise or could not be read and may name either table: mod_b.py" in (
+        message
+    )
+
+
 def test_rename_write_with_an_unrestored_but_unchanged_reference_moves_the_code_set_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1082,6 +1193,7 @@ def test_rename_interrupted_while_rereading_an_unrestored_reference_logs_and_kee
         raise KeyboardInterrupt
 
     monkeypatch.setattr(impact, "rewritten_files", interrupt)
+    monkeypatch.setattr(impact, "file_states", interrupt)
     with (
         caplog.at_level("ERROR", logger="messagefoundry.config.codeset_edit"),
         pytest.raises(KeyboardInterrupt),
@@ -1091,6 +1203,229 @@ def test_rename_interrupted_while_rereading_an_unrestored_reference_logs_and_kee
     assert "stays as codesets/meals.csv and codesets/meals.policy.toml" in caplog.text
     assert "may name 'meals': mod_a.py; these name 'diets': mod_b.py" in caplog.text
     assert str(tmp_path) not in caplog.text
+
+
+def _cut_once(
+    monkeypatch: pytest.MonkeyPatch, owner: object, attr: str, cs_dir: Path
+) -> list[list[str]]:
+    """Make ``owner.attr`` raise ``KeyboardInterrupt`` on its first call, then behave as before.
+    Returns the codesets listing seen at the cut, so a test can show the table had moved."""
+    real = getattr(owner, attr)
+    seen: list[list[str]] = []
+
+    def once(*args: object, **kwargs: object) -> object:
+        if not seen:
+            seen.append(sorted(os.listdir(cs_dir)))
+            raise KeyboardInterrupt
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(owner, attr, once)
+    return seen
+
+
+def test_rename_interrupted_while_rereading_moves_the_table_back_once_a_read_tells(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5776 step 2: an interrupt during the re-read of an unrestored reference used to
+    keep the table under the new name, even when every reference still named the old one. The
+    references are read once more, and none is rewritten, so the pair moves back."""
+    from messagefoundry.config import impact
+
+    cs_dir = _with_referrers(tmp_path)
+    _unrestored_write(monkeypatch, rewrite=False)
+    seen = _cut_once(monkeypatch, impact, "rewritten_files", cs_dir)
+    with pytest.raises(KeyboardInterrupt):
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    assert seen == [["meals.csv", "meals.policy.toml"]], "control: the cut came after the move"
+    assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml"]
+
+
+def test_rename_interrupted_while_building_the_error_still_settles_the_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5776 step 1: an interrupt after the re-read, while the error names the files, used
+    to leave the table under the new name with nothing logged, though every reference read the old
+    name. It now settles as an interrupt in the write does: the pair moves back."""
+    cs_dir = _with_referrers(tmp_path)
+    _unrestored_write(monkeypatch, rewrite=False)
+    seen = _cut_once(monkeypatch, codeset_edit, "_reference_split", cs_dir)
+    with pytest.raises(KeyboardInterrupt):
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    assert seen == [["meals.csv", "meals.policy.toml"]], "control: the cut came after the move"
+    assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml"]
+
+
+def test_rename_cut_off_by_an_error_logs_it_as_one_not_as_an_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """BACKLOG #5776 step 3: an unexpected error in the reference write was logged as
+    "interrupted". It is logged as a failure, by its type, with the table kept under the new name
+    a rewritten reference reads."""
+    from messagefoundry.config import impact
+
+    cs_dir = _with_referrers(tmp_path)
+
+    def fail(prepared: impact.PreparedRename) -> list[object]:
+        (file,) = [f for f, _raw, _new in prepared.files if f.endswith("mod_a.py")]
+        Path(file).write_bytes(next(new for f, _raw, new in prepared.files if f == file))
+        raise RuntimeError(f"synthetic failure at {file}")
+
+    monkeypatch.setattr(impact, "write_rename", fail)
+    with (
+        caplog.at_level("ERROR", logger="messagefoundry.config.codeset_edit"),
+        pytest.raises(RuntimeError),
+    ):
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    assert sorted(os.listdir(cs_dir)) == ["meals.csv", "meals.policy.toml"]
+    assert "code set rename failed (RuntimeError), so the code set stays as" in caplog.text
+    assert "rewritten to name 'meals': mod_a.py;" in caplog.text
+    assert "interrupted" not in caplog.text
+    assert str(tmp_path) not in caplog.text
+
+
+def test_rename_restored_write_error_names_the_files_config_relative(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5776 step 4: on the path where every file was restored, the error carried the
+    write's own text, which names each reference by its host path. The path is config-relative."""
+    from messagefoundry.config import impact
+
+    cs_dir = _with_referrers(tmp_path)
+
+    def fail(prepared: impact.PreparedRename) -> list[object]:
+        (file,) = [f for f, _raw, _new in prepared.files if f.endswith("mod_a.py")]
+        raise impact.RenameWriteError(
+            f"cannot apply the rename of code_set 'diets': writing {file} failed "
+            "(PermissionError), so the files already written were restored",
+            [],
+        )
+
+    monkeypatch.setattr(impact, "write_rename", fail)
+    with pytest.raises(WiringError) as err:
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    message = str(err.value)
+    assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml"]
+    assert "writing mod_a.py failed (PermissionError)" in message
+    assert str(tmp_path) not in message
+
+
+def test_rename_cut_twice_after_a_fully_restored_write_still_moves_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A write that restored every file and said so leaves the references naming the old table,
+    so a cut while its error is built, then another in the re-read, still moves the pair back."""
+    from messagefoundry.config import impact
+
+    cs_dir = _with_policy(tmp_path, "diets").parent
+    _fail_referent_write(monkeypatch)
+    seen = _cut_once(monkeypatch, codeset_edit._RenameUndo, "_relative", cs_dir)
+
+    def reread(_prepared: object) -> list[str]:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(impact, "rewritten_files", reread)
+    monkeypatch.setattr(impact, "file_states", reread)
+    with (
+        caplog.at_level("ERROR", logger="messagefoundry.config.codeset_edit"),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    assert seen == [["meals.csv", "meals.policy.toml"]]
+    assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml"]
+    assert "the failed write reported no file left rewritten" in caplog.text
+    assert "the write had restored every file" not in caplog.text
+
+
+def test_rename_restored_write_error_drops_a_repr_rendered_config_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An OSError's text renders a path by ``repr``; that form of the config dir goes too."""
+    from messagefoundry.config import impact
+
+    _with_policy(tmp_path, "diets")
+    lock = tmp_path / "sub" / ".mefor-edit.lock"
+
+    def fail(_prepared: object) -> list[object]:
+        raise impact.RenameWriteError(
+            f"cannot take the config edit lock for the rename ({OSError(28, 'full', str(lock))})",
+            [],
+        )
+
+    monkeypatch.setattr(impact, "write_rename", fail)
+    with pytest.raises(WiringError) as err:
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    assert str(tmp_path) not in str(err.value)
+    assert repr(str(tmp_path))[1:-1] not in str(err.value)
+
+
+def test_a_case_variant_table_linked_out_of_the_folder_is_not_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``diets.CSV`` as a link to a table outside ``codesets/`` is refused as ``diets.csv`` is."""
+    cs_dir = _codesets(tmp_path)
+    cs_dir.mkdir()
+    outside = tmp_path / "outside.csv"
+    outside.write_text("code,value\nA,Apple\n", encoding="utf-8")
+    try:
+        (cs_dir / "diets.CSV").symlink_to(outside)
+    except OSError:
+        pytest.skip("this host cannot create a symbolic link")
+    _probe_by_listed_name(monkeypatch)
+    with pytest.raises(WiringError, match="escapes the codesets directory"):
+        codeset_edit.show_code_set(tmp_path, "diets")
+
+
+def test_rename_restored_write_error_drops_the_config_dir_from_other_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lock refusal's text names the lock file, which is no referencing file, by its host path;
+    that path goes relative too."""
+    from messagefoundry.config import impact
+
+    _with_policy(tmp_path, "diets")
+    lock = tmp_path / "sub" / ".mefor-edit.lock"
+
+    def fail(_prepared: object) -> list[object]:
+        raise impact.RenameWriteError(
+            f"cannot take the config edit lock for the rename (it holds {lock}). Nothing was "
+            "written",
+            [],
+        )
+
+    monkeypatch.setattr(impact, "write_rename", fail)
+    with pytest.raises(WiringError) as err:
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    message = str(err.value)
+    assert str(tmp_path) not in message
+    assert f"it holds sub{os.sep}.mefor-edit.lock" in message
+
+
+def test_rename_refuses_a_folder_at_an_upper_case_target(tmp_path: Path) -> None:
+    """A source spelled ``diets.CSV`` renames to ``meals.CSV``; a folder of that name refuses
+    the rename before anything moves, naming it config-relative. Only a case-sensitive file
+    system discriminates: elsewhere the ``meals.csv`` check already finds the folder."""
+    cs_dir = _codesets_on(tmp_path, case_sensitive=True)
+    _table_files(cs_dir, "diets.CSV")
+    (cs_dir / "meals.CSV").mkdir()
+    with pytest.raises(WiringError, match=r"codesets/meals\.CSV already exists and is not a code"):
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    assert sorted(os.listdir(cs_dir)) == ["diets.CSV", "meals.CSV"]
+
+
+def test_edit_of_a_lone_upper_case_table_on_a_case_sensitive_system_overwrites_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once show finds ``diets.CSV``, a save of it must write that file, not refuse it as a
+    duplicate of the ``diets.csv`` it would otherwise write beside it."""
+    cs_dir = _codesets(tmp_path)
+    cs_dir.mkdir()
+    _table_files(cs_dir, "diets.CSV")
+    _probe_by_listed_name(monkeypatch)
+    codeset_edit.upsert_code_set(
+        tmp_path, "diets", ["code", "value"], [["B", "Banana"]], validate=_validate
+    )
+    assert os.listdir(cs_dir) == ["diets.CSV"]
+    assert codeset_edit.show_code_set(tmp_path, "diets")["rows"] == [["B", "Banana"]]
 
 
 def test_rename_move_back_names_the_sidecar_too(
@@ -1668,3 +2003,172 @@ def test_cli_list_empty(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
     rc, out = _run(["codeset", "list", "--config", str(tmp_path), "--json"], capsys)
     assert rc == 0
     assert json.loads(out) == []
+
+
+# --- BACKLOG #5776 step 4, and PR 3135's "another editor's change counts as rewritten" ----------
+
+
+def test_rename_with_an_unrestored_reference_names_the_write_that_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 4: the rebuilt refusal said only "a reference write failed". Through the real write,
+    the second reference's write fails and the first one's restore fails too: the refusal names
+    the reference whose write failed, config-relative."""
+    from messagefoundry.config import atomic_edit
+
+    cs_dir = _with_referrers(tmp_path)
+    real_replace = atomic_edit.replace_validated
+    writes: list[str] = []
+
+    def second_write_and_first_restore_fail(
+        path: Path, data: bytes, *args: object, **kw: object
+    ) -> None:
+        writes.append(path.name)
+        if len(writes) in (2, 3):
+            raise PermissionError(13, "denied")
+        real_replace(path, data, *args, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(atomic_edit, "replace_validated", second_write_and_first_restore_fail)
+    with pytest.raises(WiringError) as err:
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    monkeypatch.undo()
+    first, second = writes[0], writes[1]
+    assert writes[2] == first, "control: the third write is the first file's restore"
+    message = str(err.value)
+    assert f"writing the reference {second} failed (PermissionError)" in message
+    assert f"may still name 'meals': {first}." in message
+    assert sorted(os.listdir(cs_dir)) == ["meals.csv", "meals.policy.toml"]
+    assert str(tmp_path) not in message
+
+
+def test_rename_moved_back_after_an_unrestored_report_names_the_write_that_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 4, the move-back branch: a reported-unrestored file that reads as the plan read it
+    moves the pair back, and the error names which reference's write failed."""
+    from messagefoundry.config import impact
+
+    cs_dir = _with_referrers(tmp_path)
+
+    def fail(prepared: impact.PreparedRename) -> list[object]:
+        (a,) = [f for f, _raw, _new in prepared.files if f.endswith("mod_a.py")]
+        (b,) = [f for f, _raw, _new in prepared.files if f.endswith("mod_b.py")]
+        raise impact.RenameWriteError(f"writing {b} failed", [a], b)
+
+    monkeypatch.setattr(impact, "write_rename", fail)
+    with pytest.raises(WiringError) as err:
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    message = str(err.value)
+    assert "writing the reference mod_b.py failed (RenameWriteError)" in message
+    assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml"]
+    assert str(tmp_path) not in message
+
+
+def test_rename_interrupted_after_another_editor_changed_a_reference_does_not_say_it_was_rewritten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Another editor changes ``mod_a.py`` after the plan, then Ctrl-C lands before any reference
+    is written. The one left-rewritten rule keeps the table under the new name, but the log said
+    ``mod_a.py`` was "left naming 'meals'", which nothing wrote: it says the file may name it."""
+    from messagefoundry.config import impact
+
+    cs_dir = _with_referrers(tmp_path)
+    mod_a = tmp_path / "mod_a.py"
+
+    def edited_then_interrupted(_files: object) -> Iterator[None]:
+        mod_a.write_text(mod_a.read_text(encoding="utf-8") + "# another editor\n", "utf-8")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(impact, "_rename_locks", edited_then_interrupted)
+    with (
+        caplog.at_level("ERROR", logger="messagefoundry.config.codeset_edit"),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    assert 'code_set("diets")' in mod_a.read_text(encoding="utf-8"), "control: nothing rewrote it"
+    assert sorted(os.listdir(cs_dir)) == ["meals.csv", "meals.policy.toml"]
+    assert "left naming" not in caplog.text
+    assert "rewritten to name 'meals': none;" in caplog.text
+    assert "changed otherwise or unreadable, and may name either table: mod_a.py;" in caplog.text
+    assert "these still name 'diets': mod_b.py" in caplog.text
+    assert str(tmp_path) not in caplog.text
+
+
+@pytest.mark.parametrize("cut_from_read", [2, 3])
+def test_rename_cut_again_while_reading_the_references_keeps_the_first_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    cut_from_read: int,
+) -> None:
+    """A second cut while settle reads the references, from the ``cut_from_read``-th file read on,
+    neither replaces the error that cut the rename nor logs a "rewritten ... none" group the read
+    never made. Settle reads each reference once (two reads here), so a third read, where a
+    separate split read used to land, is never reached."""
+    from messagefoundry.config import impact
+
+    cs_dir = _with_referrers(tmp_path)
+    real_read = impact._read_or_none
+    reads: list[str] = []
+
+    def fail(prepared: impact.PreparedRename) -> list[object]:
+        (file,) = [f for f, _raw, _new in prepared.files if f.endswith("mod_a.py")]
+        Path(file).write_bytes(next(new for f, _raw, new in prepared.files if f == file))
+        reads.clear()
+        reads.append("armed")
+        raise RuntimeError("synthetic failure")
+
+    def read(file: str) -> bytes | None:
+        if reads:
+            reads.append(file)
+            if len(reads) - 1 >= cut_from_read:
+                raise KeyboardInterrupt
+        return real_read(file)
+
+    monkeypatch.setattr(impact, "write_rename", fail)
+    monkeypatch.setattr(impact, "_read_or_none", read)
+    with (
+        caplog.at_level("ERROR", logger="messagefoundry.config.codeset_edit"),
+        pytest.raises(RuntimeError, match="synthetic failure"),
+    ):
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    assert sorted(os.listdir(cs_dir)) == ["meals.csv", "meals.policy.toml"]
+    assert "rewritten to name 'meals': none" not in caplog.text
+    assert "mod_a.py" in caplog.text
+    # Positive controls: settle read the references, the cut fired in that read when it was in
+    # reach, and a third read was never made.
+    assert len(reads) - 1 == min(cut_from_read, 2)
+    cut_off = "reading its references again was cut off (interrupted)" in caplog.text
+    assert cut_off is (cut_from_read == 2)
+
+
+def test_rename_whose_failed_write_restored_everything_names_it_as_the_other_branches_do(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Step 4: through the real write, the second reference's write is refused and the first is
+    restored. The move-back error names the reference whose write failed, config-relative, and
+    the OS error under the refusal, as the unrestored branches do."""
+    from messagefoundry.config import atomic_edit
+
+    cs_dir = _with_referrers(tmp_path)
+    real_replace = atomic_edit.replace_validated
+    writes: list[str] = []
+
+    def second_write_fails(path: Path, data: bytes, *args: object, **kw: object) -> None:
+        writes.append(path.name)
+        if len(writes) == 2:
+            raise PermissionError(13, "denied")
+        real_replace(path, data, *args, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(atomic_edit, "replace_validated", second_write_fails)
+    with pytest.raises(WiringError) as err:
+        codeset_edit.rename_code_set(tmp_path, "diets", "meals", validate=_validate)
+    monkeypatch.undo()
+    message = str(err.value)
+    assert (
+        f"writing the reference {writes[1]} failed (PermissionError), and any reference written "
+        "before it was restored"
+    ) in message
+    assert message.endswith("moved back to codesets/diets.csv and codesets/diets.policy.toml")
+    assert sorted(os.listdir(cs_dir)) == ["diets.csv", "diets.policy.toml"]
+    assert str(tmp_path) not in message

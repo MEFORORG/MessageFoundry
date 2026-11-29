@@ -51,8 +51,28 @@ __all__ = [
     "flow_and_trends",
     "flow_and_trends_fragment",
     "integrity_result",
+    "operation_interrupted",
     "status",
 ]
+
+
+def operation_interrupted(detail: str) -> Markup:
+    """The page for any ``/ui`` request whose long operation was cut off before it answered, at
+    least by the engine's shutdown drain (BACKLOG #5903). Not a refusal. The page asserts nothing
+    of its own about what ran: ``detail``, the engine's ``OperationInterrupted.operator_detail``,
+    is the explanation, because only the engine knows whether the operation had finished. The
+    engine's app installs it as ``app.state.ui_interrupted_render`` through ``mount_ui``.
+    ``detail`` is rendered escaped."""
+    headline = "Operation interrupted"
+    body = el(
+        "div",
+        el("h1", headline),
+        el("p", detail),
+        el("p", "Engine status 503.", class_="muted"),
+        el("p", el("a", "Back to the console", href="/ui")),
+        class_="card detail-card",
+    )
+    return page(headline, body)
 
 
 def _post_button(action: str, label: str) -> Markup:
@@ -995,7 +1015,7 @@ def _flow_graph(graph: GraphResponse) -> Markup:
         # never silently dropped, so an operator knows the drawn edges may be incomplete for it.
         dynamic_note = el(
             "p",
-            "Some elements route dynamically (computed targets) — their edges may be incomplete: "
+            "Some elements have targets that cannot be read statically — their edges may be incomplete: "
             + ", ".join(sorted(graph.dynamic)),
             class_="muted",
         )
