@@ -710,6 +710,26 @@ def _is_transient_write_conflict(exc: BaseException) -> bool:
     return "HYT00" in s or f"({_DEADLOCK_NATIVE_ERROR})" in s
 
 
+#: :meth:`SqlServerStore.replay` runs at low deadlock priority, so a deadlock it meets with a delivery
+#: write picks the replay as the victim (BACKLOG #5730). ``SET DEADLOCK_PRIORITY`` is session-scoped and
+#: survives the commit and a rollback, so the pooled connection is put back to the default after.
+_DEADLOCK_PRIORITY_LOW: Final = "SET DEADLOCK_PRIORITY LOW"
+_DEADLOCK_PRIORITY_RESET: Final = "SET DEADLOCK_PRIORITY NORMAL"
+#: How often :meth:`SqlServerStore.replay` runs when it is the deadlock victim, and its backoff in
+#: seconds per 1-based attempt. A victim's transaction is rolled back whole, so a re-run is safe.
+_REPLAY_DEADLOCK_ATTEMPTS = 3
+_REPLAY_DEADLOCK_BACKOFF = 0.05
+
+
+def _is_deadlock_victim(exc: BaseException) -> bool:
+    """True iff ``exc`` says this transaction lost a deadlock: native error 1205 on a statement, or
+    the refusal :func:`_applock_result` raises for ``sp_getapplock`` return code -3."""
+    s = str(exc)
+    return f"({_DEADLOCK_NATIVE_ERROR})" in s or (
+        type(exc) is RuntimeError and s.startswith("sp_getapplock(") and s.endswith(" rc=-3")
+    )
+
+
 # add_cipher_invocations bounds: a HOLDLOCK-serialized burst of concurrent increments on ONE key can
 # make a waiter give up (HYT00) or be a deadlock victim (1205) on a slow/contended server — the very
 # engine-shard fleet the method promises to survive. Both roll back with no committed effect, so a
@@ -5927,6 +5947,25 @@ class SqlServerStore(ServerCipherWalk):
             )
             # Its future is deliberately not awaited, as in _rollback_or_discard.
             _detach_connection(conn)
+
+    async def _reset_deadlock_priority(self, conn: Any) -> None:
+        """After a failed :meth:`replay` attempt has rolled back, put the session's deadlock
+        priority back to the default, so the pooled connection does not keep LOW. A failed reset
+        is logged, not raised, so it cannot mask the replay's own error, and the connection is
+        discarded rather than pooled."""
+        try:
+            async with self._cursor(conn) as cur:
+                await cur.execute(_DEADLOCK_PRIORITY_RESET)
+        except Exception as exc:  # noqa: BLE001 - a reset failure must not mask the real outcome
+            # Its future is deliberately not awaited, as in _rollback_or_discard. Class only at
+            # WARNING, as there: the traceback chains the replay's own error.
+            _detach_connection(conn)
+            log.warning(
+                "sqlserver: could not reset DEADLOCK_PRIORITY after a failed replay (%s);"
+                " discarding the connection",
+                type(exc).__name__,
+            )
+            log.debug("sqlserver: the failed reset's traceback", exc_info=True)
 
     async def _verify_schema_external(self, expected: str) -> None:
         """External mode's whole open-time schema step (#305): reads only, no DDL, no applock.
@@ -14124,87 +14163,121 @@ class SqlServerStore(ServerCipherWalk):
         ``stuck`` count read, ``inflight`` included. The reasons, and why a ``pending`` row is
         locked too, are :meth:`PostgresStore.replay`'s; the order is the one the other writers take
         (rows, then the applock, then the message row). A row inserted after the plain read is not
-        locked by it, and the UPDATE can still meet one while it holds the applock. The re-queue count is the UPDATE's OUTPUT rowset, never
+        locked by it, and the UPDATE can still meet one while it holds the applock. That can close
+        a deadlock with a writer holding that row and waiting on the applock, so each attempt runs
+        at ``DEADLOCK_PRIORITY LOW``, making the replay the victim, and a lost deadlock re-runs the
+        whole replay, for at most :data:`_REPLAY_DEADLOCK_ATTEMPTS` attempts in all, before its
+        error is raised. The re-queue count is the UPDATE's OUTPUT rowset, never
         ``cursor.rowcount``, which ``SET NOCOUNT ON`` would turn to -1, a nonzero count that would
         flip the status and write a ``replayed`` event for a replay that re-queued nothing."""
         audit = require_mutation_audit(audit, "store.replay")  # BACKLOG #5069
         now = time.time() if now is None else now
-        async with AuditedWrite(now) as written, self._acquire() as conn:
+
+        for attempt in range(1, _REPLAY_DEADLOCK_ATTEMPTS + 1):
+            # One attempt, in one transaction at low deadlock priority.
             try:
-                async with self._cursor(conn) as cur:
-                    # A plain read names the rows (it takes no lock under RCSI); each is then
-                    # locked by id in seq order, the order a FIFO lane's batch locks them in.
-                    await cur.execute("SELECT id, seq FROM queue WHERE message_id=?", (message_id,))
-                    for row_id, _seq in sorted(await cur.fetchall(), key=lambda r: r[1]):
-                        await cur.execute(
-                            "SELECT id FROM queue WITH (UPDLOCK, ROWLOCK) WHERE id=?", (row_id,)
-                        )
-                        await cur.fetchall()
-                    await self._lock_finalize_batch(cur, (message_id,))
-                    await cur.execute(
-                        "SELECT COUNT(*) FROM queue WHERE message_id=? AND status IN (?, ?, ?)",
-                        (
-                            message_id,
-                            OutboxStatus.DEAD.value,
-                            OutboxStatus.PENDING.value,
-                            OutboxStatus.INFLIGHT.value,
-                        ),
-                    )
-                    row = await cur.fetchone()
-                    stuck = int(row[0]) if row and row[0] is not None else 0
-                    replay_from = (
-                        (OutboxStatus.DEAD.value, OutboxStatus.PENDING.value)
-                        if stuck
-                        else (OutboxStatus.DONE.value,)
-                    )
-                    if not stuck:
-                        # RE-SEND branch (H2): drop the idempotency-ledger entries of THIS message's DONE rows
-                        # (the exact set re-pended below) so a deliberate re-send is NOT skip-and-completed as
-                        # a crash-re-run duplicate. Scoped to this message only.
-                        await cur.execute(
-                            "DELETE FROM delivered_keys WHERE outbox_id IN"
-                            " (SELECT id FROM queue WHERE message_id=? AND status=?"
-                            f" AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER})",
-                            (message_id, OutboxStatus.DONE.value),
-                        )
-                    placeholders = ",".join("?" * len(replay_from))
-                    await cur.execute(
-                        "UPDATE queue SET status=?, attempts=0, worker_deaths=0, next_attempt_at=?,"
-                        " last_error=NULL, updated_at=? OUTPUT inserted.id WHERE message_id=?"
-                        f" AND status IN ({placeholders})"
-                        f" AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER}",
-                        (OutboxStatus.PENDING.value, now, now, message_id, *replay_from),
-                    )
-                    count = len(await cur.fetchall())
-                    if (
-                        count
-                    ):  # no rows => errored/filtered/unrouted: don't falsify it or strand it (M-2)
-                        # RECEIVED only for a pending INGRESS row; a re-pended routed row is ROUTED, or the
-                        # finalizer could never settle it (vault BACKLOG #2723; MessageStore.replay says why).
-                        await cur.execute(
-                            "SELECT 1 FROM queue WHERE message_id=? AND stage=? AND status=?",
-                            (message_id, Stage.INGRESS.value, OutboxStatus.PENDING.value),
-                        )
-                        new_status = (
-                            MessageStatus.RECEIVED.value
-                            if await cur.fetchone()
-                            else MessageStatus.ROUTED.value
-                        )
-                        await cur.execute(
-                            "UPDATE messages SET status=?, error=NULL WHERE id=?",
-                            (new_status, message_id),
-                        )
-                        await self._event(
-                            cur, message_id, "replayed", None, f"{count} destination(s)", now
-                        )
-                    await self._append_operator_audit(cur, written, audit, count)
-                    await self._commit(conn)
-            except Exception:
-                # BACKLOG #2624: the transaction may hold the audit applock and an
-                # audit row. After the cursor closes, so a detached close cannot race it.
-                await self._rollback_or_discard(conn)
-                raise
-        return count
+                lowered = False
+                async with AuditedWrite(now) as written, self._acquire() as conn:
+                    try:
+                        async with self._cursor(conn) as cur:
+                            # Raised first: a SET the server applied whose round trip then
+                            # failed must still be reset.
+                            lowered = True
+                            await cur.execute(_DEADLOCK_PRIORITY_LOW)
+                            # A plain read names the rows (it takes no lock under RCSI); each is then
+                            # locked by id in seq order, the order a FIFO lane's batch locks them in.
+                            await cur.execute(
+                                "SELECT id, seq FROM queue WHERE message_id=?", (message_id,)
+                            )
+                            for row_id, _seq in sorted(await cur.fetchall(), key=lambda r: r[1]):
+                                await cur.execute(
+                                    "SELECT id FROM queue WITH (UPDLOCK, ROWLOCK) WHERE id=?",
+                                    (row_id,),
+                                )
+                                await cur.fetchall()
+                            await self._lock_finalize_batch(cur, (message_id,))
+                            await cur.execute(
+                                "SELECT COUNT(*) FROM queue WHERE message_id=? AND status IN (?, ?, ?)",
+                                (
+                                    message_id,
+                                    OutboxStatus.DEAD.value,
+                                    OutboxStatus.PENDING.value,
+                                    OutboxStatus.INFLIGHT.value,
+                                ),
+                            )
+                            row = await cur.fetchone()
+                            stuck = int(row[0]) if row and row[0] is not None else 0
+                            replay_from = (
+                                (OutboxStatus.DEAD.value, OutboxStatus.PENDING.value)
+                                if stuck
+                                else (OutboxStatus.DONE.value,)
+                            )
+                            if not stuck:
+                                # RE-SEND branch (H2): drop the idempotency-ledger entries of THIS message's DONE rows
+                                # (the exact set re-pended below) so a deliberate re-send is NOT skip-and-completed as
+                                # a crash-re-run duplicate. Scoped to this message only.
+                                await cur.execute(
+                                    "DELETE FROM delivered_keys WHERE outbox_id IN"
+                                    " (SELECT id FROM queue WHERE message_id=? AND status=?"
+                                    f" AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER})",
+                                    (message_id, OutboxStatus.DONE.value),
+                                )
+                            placeholders = ",".join("?" * len(replay_from))
+                            await cur.execute(
+                                "UPDATE queue SET status=?, attempts=0, worker_deaths=0, next_attempt_at=?,"
+                                " last_error=NULL, updated_at=? OUTPUT inserted.id WHERE message_id=?"
+                                f" AND status IN ({placeholders})"
+                                f" AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER}",
+                                (OutboxStatus.PENDING.value, now, now, message_id, *replay_from),
+                            )
+                            count = len(await cur.fetchall())
+                            if count:  # no rows => errored/filtered/unrouted: don't falsify it or strand it (M-2)
+                                # RECEIVED only for a pending INGRESS row; a re-pended routed row is ROUTED, or the
+                                # finalizer could never settle it (vault BACKLOG #2723; MessageStore.replay says why).
+                                await cur.execute(
+                                    "SELECT 1 FROM queue WHERE message_id=? AND stage=? AND status=?",
+                                    (message_id, Stage.INGRESS.value, OutboxStatus.PENDING.value),
+                                )
+                                new_status = (
+                                    MessageStatus.RECEIVED.value
+                                    if await cur.fetchone()
+                                    else MessageStatus.ROUTED.value
+                                )
+                                await cur.execute(
+                                    "UPDATE messages SET status=?, error=NULL WHERE id=?",
+                                    (new_status, message_id),
+                                )
+                                await self._event(
+                                    cur,
+                                    message_id,
+                                    "replayed",
+                                    None,
+                                    f"{count} destination(s)",
+                                    now,
+                                )
+                            await self._append_operator_audit(cur, written, audit, count)
+                            await cur.execute(_DEADLOCK_PRIORITY_RESET)
+                            lowered = False
+                            await self._commit(conn)
+                    except Exception:
+                        # BACKLOG #2624: the transaction may hold the audit applock and an
+                        # audit row. After the cursor closes, so a detached close cannot race it.
+                        await self._rollback_or_discard(conn)
+                        # A connection that discard took out of the pool closes with its session.
+                        if lowered and not getattr(conn, "closed", False):
+                            await self._reset_deadlock_priority(conn)
+                        raise
+                return count
+            except Exception as exc:
+                if not _is_deadlock_victim(exc) or attempt == _REPLAY_DEADLOCK_ATTEMPTS:
+                    raise
+                log.debug(
+                    "replay lost a deadlock, attempt %d of %d; retrying",
+                    attempt,
+                    _REPLAY_DEADLOCK_ATTEMPTS,
+                )
+            await asyncio.sleep(_REPLAY_DEADLOCK_BACKOFF * attempt)
+        raise AssertionError("unreachable: the last attempt returns or raises")
 
     async def get_resend_record(self, resend_key: str) -> ResendKeyRecord | None:
         """The ``resend_log`` row an idempotency key claimed, or ``None`` when the key is unused.

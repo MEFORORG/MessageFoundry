@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from messagefoundry.store import MessageStatus, MessageStore, OutboxStatus
+from messagefoundry.store import sqlserver as sqlserver_mod
 from messagefoundry.store.postgres import PostgresStore
 from messagefoundry.store.sqlserver import SqlServerStore
 from tests._store_audit import no_operator_audit
@@ -194,8 +195,118 @@ async def test_sqlserver_minus_one_rowcount_is_not_a_replay() -> None:
 async def test_sqlserver_locks_rows_in_seq_order_then_finalize_before_it_counts() -> None:
     ms, calls = _sqlserver_fake(stuck=1, output=[("q1",)])
     assert await ms.replay("m1", now=5.0, audit=no_operator_audit) == 1
-    assert calls[1:4] == ["lock q1", "lock q2", "finalize-lock ['m1']"]
-    assert "COUNT(*)" in calls[4] and "IN (?, ?, ?)" in calls[4]
+    assert calls[2:5] == ["lock q1", "lock q2", "finalize-lock ['m1']"]
+    assert "COUNT(*)" in calls[5] and "IN (?, ?, ?)" in calls[5]
     update = next(c for c in calls if c.startswith("UPDATE queue"))
     assert " OUTPUT inserted.id WHERE " in update
     assert any(c.startswith("UPDATE messages SET status") for c in calls)
+
+
+class _Deadlock(Exception):
+    """Stands in for the pyodbc error SQL Server raises on its deadlock victim."""
+
+    def __init__(self) -> None:
+        super().__init__("40001", "[40001] Transaction was deadlocked (1205) (SQLExecDirectW)")
+
+
+class _Conn:
+    """A pooled connection whose rollback is recorded."""
+
+    def __init__(self, calls: list[str]) -> None:
+        self.calls = calls
+        self.closed = False
+
+    async def rollback(self) -> None:
+        self.calls.append("rollback")
+
+
+def _sqlserver_retry_fake(*, deadlocks: int) -> tuple[SqlServerStore, list[str]]:
+    """The fake above, with a 1205 on the finalize applock for the first ``deadlocks`` attempts."""
+    ms, calls = _sqlserver_fake(stuck=1, output=[("q1",)])
+    conn = _Conn(calls)
+    lost = 0
+
+    @asynccontextmanager
+    async def acquire() -> AsyncIterator[Any]:
+        calls.append("acquire")
+        yield conn
+
+    async def lock(_cur: Any, ids: Any) -> None:
+        nonlocal lost
+        calls.append(f"finalize-lock {sorted(ids)}")
+        if lost < deadlocks:
+            lost += 1
+            raise _Deadlock()
+
+    async def commit(_conn: Any) -> None:
+        calls.append("commit")
+
+    ms._acquire = acquire  # type: ignore[method-assign]
+    ms._lock_finalize_batch = lock  # type: ignore[method-assign,assignment]
+    ms._commit = commit  # type: ignore[method-assign,assignment]
+
+    async def rollback_or_discard(c: Any) -> None:
+        await c.rollback()
+
+    ms._rollback_or_discard = rollback_or_discard  # type: ignore[method-assign,assignment]
+    return ms, calls
+
+
+@pytest.fixture
+def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sqlserver_mod, "_REPLAY_DEADLOCK_BACKOFF", 0.0, raising=False)
+
+
+async def test_sqlserver_replay_runs_at_low_deadlock_priority_and_restores_it() -> None:
+    ms, calls = _sqlserver_retry_fake(deadlocks=0)
+    assert await ms.replay("m1", now=5.0, audit=no_operator_audit) == 1
+    assert calls[1] == "SET DEADLOCK_PRIORITY LOW"
+    # Put back after the last statement and before the commit, so the pooled session keeps NORMAL.
+    assert calls[-2:] == ["SET DEADLOCK_PRIORITY NORMAL", "commit"]
+
+
+@pytest.mark.usefixtures("no_backoff")
+async def test_sqlserver_replay_lost_deadlock_is_retried_and_returns_the_rerun() -> None:
+    ms, calls = _sqlserver_retry_fake(deadlocks=1)
+    assert await ms.replay("m1", now=5.0, audit=no_operator_audit) == 1
+    assert calls.count("acquire") == 2
+    first = calls[: calls.index("acquire", 1)]
+    # The lost attempt rolled back, then put the priority back on its own connection.
+    assert first[-2:] == ["rollback", "SET DEADLOCK_PRIORITY NORMAL"]
+    assert "commit" not in first
+    assert calls.count("commit") == 1
+    assert ms._append_operator_audit.await_count == 1  # type: ignore[attr-defined]
+
+
+@pytest.mark.usefixtures("no_backoff")
+async def test_sqlserver_replay_raises_once_its_deadlock_retries_run_out() -> None:
+    attempts = sqlserver_mod._REPLAY_DEADLOCK_ATTEMPTS
+    ms, calls = _sqlserver_retry_fake(deadlocks=attempts)
+    with pytest.raises(_Deadlock):
+        await ms.replay("m1", now=5.0, audit=no_operator_audit)
+    assert calls.count("acquire") == attempts
+    assert "commit" not in calls
+    assert calls[-2:] == ["rollback", "SET DEADLOCK_PRIORITY NORMAL"]
+
+
+@pytest.mark.usefixtures("no_backoff")
+async def test_sqlserver_replay_raises_another_error_without_a_retry() -> None:
+    ms, calls = _sqlserver_retry_fake(deadlocks=0)
+
+    async def refused(_cur: Any, _ids: Any) -> None:
+        raise RuntimeError("08S01 communication link failure")
+
+    ms._lock_finalize_batch = refused  # type: ignore[method-assign,assignment]
+    with pytest.raises(RuntimeError, match="08S01"):
+        await ms.replay("m1", now=5.0, audit=no_operator_audit)
+    assert calls.count("acquire") == 1
+    assert calls[-2:] == ["rollback", "SET DEADLOCK_PRIORITY NORMAL"]
+
+
+def test_an_applock_deadlock_victim_reads_as_a_lost_deadlock() -> None:
+    with pytest.raises(RuntimeError) as lost:
+        sqlserver_mod._applock_result((-3,), "mefor:finalize:m1")
+    assert sqlserver_mod._is_deadlock_victim(lost.value)
+    with pytest.raises(RuntimeError) as cancelled:
+        sqlserver_mod._applock_result((-2,), "mefor:finalize:m1")
+    assert not sqlserver_mod._is_deadlock_victim(cancelled.value)
