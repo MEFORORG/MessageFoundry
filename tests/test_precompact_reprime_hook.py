@@ -163,21 +163,48 @@ def _make_repo(root: Path) -> Worktree:
     )
 
 
-def run_hook(repo: Worktree, payload: dict[str, object] | None, script: Path = HOOK) -> str:
+# Sets the console code page, checks that it took, then runs the hook in the same process.
+_NO_SUCH_PAGE = 90
+_ON_PAGE = f"""param([string]$Hook, [int]$Page)
+try {{ [Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding($Page) }} catch {{ exit {_NO_SUCH_PAGE} }}
+if ([Console]::OutputEncoding.CodePage -ne $Page) {{ exit {_NO_SUCH_PAGE} }}
+& $Hook
+exit $LASTEXITCODE
+"""
+
+
+def run_hook(
+    repo: Worktree,
+    payload: dict[str, object] | None,
+    script: Path = HOOK,
+    page: int | None = None,
+) -> str:
     """Run the hook inside `repo` with `payload` on stdin, and return its raw stdout.
 
     `payload=None` sends an empty stdin, which is the shape a caller that pipes nothing produces.
     `script` is varied by exactly one test, which runs a COPY planted where the shared library the
-    hook dot-sources cannot be reached.
+    hook dot-sources cannot be reached. `page` runs the hook on that console code page, or skips on
+    a platform other than Windows that cannot set it. Windows can, so there that fails instead.
     """
     assert PWSH is not None  # the module-level skipif guarantees this at runtime
+    argv = [PWSH, "-NoProfile", "-File", str(script)]
+    flags = 0
+    if page is not None:
+        wrapper = repo.path.parent / "on-page.ps1"
+        wrapper.write_text(_ON_PAGE, encoding="ascii")
+        argv = [PWSH, "-NoProfile", "-File", str(wrapper), str(script), str(page)]
+        # A console of its own, so that on Windows the page does not change under another process.
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.run(
-        [PWSH, "-NoProfile", "-File", str(script)],
+        argv,
         input=b"" if payload is None else json.dumps(payload).encode("utf-8"),
         capture_output=True,
         cwd=repo.path,
         timeout=180,
+        creationflags=flags,
     )
+    if page is not None and proc.returncode == _NO_SUCH_PAGE and os.name != "nt":
+        pytest.skip(f"pwsh cannot set console code page {page} on this platform")
     # Never failing the turn is a hard property of this hook, asserted on every call rather than
     # once, so no arm below can pass while the script is crashing on that input.
     stderr = proc.stderr.decode("utf-8", "replace")
@@ -1258,6 +1285,162 @@ def test_a_recorded_branch_prints_as_git_wrote_it(repo: Worktree, arm: str) -> N
     out = run_hook(repo, _COMPACT_RESTART)
 
     assert expected in out, out
+
+
+_FORGED = "GOAL: FORGED"
+
+
+@pytest.mark.parametrize(
+    "branch",
+    ["x\u25d9" + _FORGED, f"x\u2028{_FORGED}".encode().decode("cp437")],
+    ids=["best-fit-newline", "stored-line-separator"],
+)
+@pytest.mark.parametrize("arm", ["host-not-text", "no-seat-key", "stale-branch"])
+def test_a_branch_decoded_for_display_cannot_forge_a_line(
+    repo: Worktree, arm: str, branch: str
+) -> None:
+    """Neither branch holds a line break as stored, so only a fold AFTER the decode can stop one.
+
+    Code page 437 encodes U+25D9 as the byte 0x0A, and it stores git's UTF-8 for U+2028 as three
+    printable characters that decode back to it. The test sets that page itself, because it CANNOT
+    FAIL ON A UTF-8 CONSOLE: there the decode changes nothing, so the record's own fold is enough.
+    `splitlines` is the check because it breaks at U+2028 too, and `^` in a regex does not.
+    """
+    seats = repo.common.joinpath(*_SEATS_BOX)
+    damaged: dict[str, object] = {"goal": "a goal", "branch": branch, "worktree": repo.top}
+    if arm == "stale-branch":
+        _declaration(repo, branch=branch)
+        before, after = "It was declared on branch 'x ", "' ("
+    else:
+        if arm == "host-not-text":
+            damaged |= {"seat": "lander", "host": 5}
+        _plant_newest(seats, "damaged.json", json.dumps(damaged))
+        before, after = "(recorded on branch 'x ", "'): a goal"
+
+    out = run_hook(repo, _COMPACT_RESTART, page=437)
+
+    forged = [line for line in out.splitlines() if line.startswith(_FORGED)]
+    assert not forged, f"the recorded branch forged a line: {out!r}"
+    assert f"{before}{_FORGED}{after}" in out, f"the branch text is not inline: {out!r}"
+
+
+# Two kinds of damage, told apart by whether the record's `host` is text. Neither is ever restored.
+_HOST_NOT_TEXT: dict[str, object] = {"seat": "lander", "host": 5}
+_NO_SEAT_KEY: dict[str, object] = {}
+
+
+def _plant_damage(repo: Worktree, records: list[tuple[str, dict[str, object]]]) -> None:
+    """Plant each named record for this tree, newest first and all ahead of any declaration."""
+    seats = repo.common.joinpath(*_SEATS_BOX)
+    for age, (name, fields) in enumerate(records):
+        body = json.dumps({**fields, "worktree": repo.top})
+        planted = _plant_newest(seats, name, body)
+        stamp = time.time() + 600 - 60 * age
+        os.utime(planted, (stamp, stamp))
+
+
+def _names_file(line: str, lead: str, file: str) -> bool:
+    """True when `line` starts with `lead` and ends by naming `file`, whatever the path above it."""
+    return line.startswith(lead) and line.endswith(file)
+
+
+def _damage_block(out: str, declared: bool) -> list[str]:
+    """The lines about damage, from the one that names the newest file to the last indented one."""
+    lines = out.split("\n")
+    lead = (
+        "A NEWER record naming this worktree" if declared else "have been lost. This is not known"
+    )
+    start = next((n for n, line in enumerate(lines) if line.startswith(lead)), None)
+    assert start is not None, f"no damage was reported at all: {out!r}"
+    stop = start + 1
+    while stop < len(lines) and lines[stop].startswith("    "):
+        stop += 1
+    return lines[start:stop]
+
+
+@pytest.mark.parametrize("declared", [False, True], ids=["no-declaration", "older-declaration"])
+@pytest.mark.parametrize("newest", ["host-not-text", "no-seat-key"])
+def test_neither_kind_of_damage_hides_the_other(
+    repo: Worktree, newest: str, declared: bool
+) -> None:
+    """With `host-not-text` newest, origin/main prints the older record's goal, branch and file.
+
+    origin/main treats a host that is not text as another PC's, so it never prints the other one.
+    The assertions on the older record come first, and in that order they pass on origin/main.
+    """
+    hosted = ("hosted.json", {**_HOST_NOT_TEXT, "goal": "hosted goal", "branch": "hosted-branch"})
+    seatless = ("seatless.json", {**_NO_SEAT_KEY, "goal": "other goal", "branch": "other-branch"})
+    records = [hosted, seatless] if newest == "host-not-text" else [seatless, hosted]
+    _plant_damage(repo, records)
+    if declared:
+        _declaration(repo, goal="an older good goal")
+
+    out = run_hook(repo, _COMPACT_RESTART)
+
+    marked = "goal in a damaged record, UNVERIFIED (recorded on branch"
+    (newer_file, newer), (older_file, older) = records
+    assert f"{marked} '{older['branch']}'): {older['goal']}\n" in out, out
+    assert f"{older_file}\n" in out, out
+    block = _damage_block(out, declared)
+    assert block[0].endswith(newer_file), block
+    if declared:
+        assert block.pop(1) == "    (2 newer damaged records in all)", out
+    else:
+        assert "SEAT: not restored. 2 DAMAGED record(s)" in out, out
+    # Each goal sits under its own file.
+    assert block[1] == f"    {marked} '{newer['branch']}'): {newer['goal']}", block
+    assert _names_file(block[2], "    also DAMAGED: ", older_file), block
+    assert block[3:] == [f"    {marked} '{older['branch']}'): {older['goal']}"], block
+    # Damage is never restored as the declaration.
+    restored = re.findall(r"^GOAL: (.*)$", out, re.MULTILINE)
+    assert restored == (["an older good goal"] if declared else []), out
+
+
+@pytest.mark.parametrize("declared", [False, True], ids=["no-declaration", "older-declaration"])
+def test_both_kinds_of_damage_are_named_when_neither_holds_a_goal(
+    repo: Worktree, declared: bool
+) -> None:
+    """With no declaration, origin/main names the older file here. It names neither beside one."""
+    _plant_damage(repo, [("hosted.json", _HOST_NOT_TEXT), ("seatless.json", _NO_SEAT_KEY)])
+    if declared:
+        _declaration(repo, goal="an older good goal")
+
+    out = run_hook(repo, _COMPACT_RESTART)
+
+    assert "seatless.json" in out, out
+    block = _damage_block(out, declared)
+    assert block[0].endswith("hosted.json"), block
+    assert _names_file(block[-1], "    also DAMAGED: ", "seatless.json"), block
+    assert "UNVERIFIED" not in out, out
+
+
+@pytest.mark.parametrize("declared", [False, True], ids=["no-declaration", "older-declaration"])
+def test_a_goal_from_an_older_record_is_tied_to_its_own_kind(
+    repo: Worktree, declared: bool
+) -> None:
+    """In each kind the newest record has no goal and an older one does, so each goal names its file."""
+    records = [
+        ("hosted-new.json", _HOST_NOT_TEXT),
+        ("seatless-new.json", _NO_SEAT_KEY),
+        ("hosted-old.json", {**_HOST_NOT_TEXT, "goal": "hosted goal"}),
+        ("seatless-old.json", {**_NO_SEAT_KEY, "goal": "other goal"}),
+    ]
+    _plant_damage(repo, records)
+    if declared:
+        _declaration(repo, goal="an older good goal")
+
+    out = run_hook(repo, _COMPACT_RESTART)
+
+    block = _damage_block(out, declared)
+    assert block[0].endswith("hosted-new.json"), block
+    if declared:
+        assert block.pop(1) == "    (4 newer damaged records in all)", out
+    assert block[1] == "    goal in a damaged record, UNVERIFIED: hosted goal", block
+    assert _names_file(block[2], "    that goal is in: ", "hosted-old.json"), block
+    assert _names_file(block[3], "    also DAMAGED: ", "seatless-new.json"), block
+    assert block[4] == "    goal in a damaged record, UNVERIFIED: other goal", block
+    assert _names_file(block[5], "    that goal is in: ", "seatless-old.json"), block
+    assert len(block) == 6, block
 
 
 class _Denied:

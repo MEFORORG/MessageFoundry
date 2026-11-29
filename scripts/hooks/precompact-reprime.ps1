@@ -233,6 +233,24 @@ function Get-PassedOverLines {
     }
 }
 
+function Get-DamagedLines {
+    # What each kind of damage holds, as lines, newest kind first. The caller's own line names the first
+    # kind's newest file, so only the other kind's is named here, and each goal follows its own file.
+    param($Kinds)
+    $named = $true
+    foreach ($kind in $Kinds) {
+        if (-not $named) { "    also DAMAGED: $($kind.File)" }
+        $named = $false
+        if (-not $kind.Goal) { continue }
+        # seat.ps1 stores `branch` from git, decoded in the console's page, like this process's own read.
+        # Converting it back can make a line break the record's own fold never saw, so it is folded again.
+        $onBranch = if ($kind.Branch) { " (recorded on branch '$(ConvertTo-OneLine (ConvertFrom-ConsoleDecoded $kind.Branch))')" } else { '' }
+        "    goal in a damaged record, UNVERIFIED$onBranch`: $($kind.Goal)"
+        # The kind's newest record may hold no goal, so its goal can come from an older one.
+        if ($kind.GoalFile -ne $kind.File) { "    that goal is in: $($kind.GoalFile)" }
+    }
+}
+
 function Get-LedgerLines {
     # The held-number block, built in one place so the normal path and the catch print the same text.
     param([string[]]$Held, [string[]]$Unreadable, [int]$Unattributed, [string]$AllocDir, [string[]]$Hostless, [string]$ListFault = '')
@@ -397,12 +415,14 @@ try {
     $declared = $null
     $declaredGoal = ''
     # Records for this tree that were rejected as damaged, so that "none usable" is not reported as
-    # "never declared". The newest goal among them is still shown, labelled as unverified.
+    # "never declared". The newest goal of each kind is still shown, labelled as unverified. The kinds
+    # are a host that can be read and one that is not text. They are kept apart so that neither can
+    # hide the other's newest file or goal.
     $damagedCount = 0
-    $damagedFile = ''
-    $damagedGoal = ''
-    $damagedGoalFile = ''
-    $damagedBranch = ''
+    $damagedHostRead = @{ File = ''; Goal = ''; GoalFile = ''; Branch = '' }
+    $damagedHostUnread = @{ File = ''; Goal = ''; GoalFile = ''; Branch = '' }
+    # The kinds that hold a record, in the order the loop met them, so the newest file's kind is first.
+    $damagedKinds = @()
     $seatUnattributed = 0
     # Records for this tree NEWER than the declaration that carry no goal: a later session that never
     # declared, or `seat.ps1 -Declare -Seat` with no -Goal. Either way the older goal may not be
@@ -459,24 +479,19 @@ try {
                 continue
             }
             $damagedCount++
-            if (-not $damagedFile) { $damagedFile = ConvertTo-OneLine $f.FullName }
-            if (-not $damagedGoal) {
-                $damagedGoal = if ($goalText) { $goalText } else { (Get-RecordText $j 'goal').Trim() }
-                if ($damagedGoal) {
-                    $damagedBranch = Get-RecordText $j 'branch'
-                    $damagedGoalFile = ConvertTo-OneLine $f.FullName
+            $kind = if ($hostUnreadable) { $damagedHostUnread } else { $damagedHostRead }
+            if (-not $kind.File) {
+                $kind.File = ConvertTo-OneLine $f.FullName
+                $damagedKinds += $kind
+            }
+            if (-not $kind.Goal) {
+                $kind.Goal = if ($goalText) { $goalText } else { (Get-RecordText $j 'goal').Trim() }
+                if ($kind.Goal) {
+                    $kind.Branch = Get-RecordText $j 'branch'
+                    $kind.GoalFile = ConvertTo-OneLine $f.FullName
                 }
             }
         }
-    }
-
-    $damagedGoalLine = ''
-    if ($damagedGoal) {
-        # seat.ps1 stores `branch` from git, decoded in the console's page, like this process's own read.
-        $onBranch = if ($damagedBranch) { " (recorded on branch '$(ConvertFrom-ConsoleDecoded $damagedBranch)')" } else { '' }
-        $damagedGoalLine = "    goal in a damaged record, UNVERIFIED$onBranch`: $damagedGoal"
-        # The newest damaged record may hold no goal, so the goal can come from an older one.
-        if ($damagedGoalFile -ne $damagedFile) { $damagedGoalLine += "`n    that goal is in: $damagedGoalFile" }
     }
 
     if ($declared) {
@@ -514,7 +529,7 @@ try {
 
         if ($stale) {
             $lines += "SEAT: a declaration exists for this DIRECTORY but it is probably NOT YOURS."
-            $lines += "It was declared on branch '$(ConvertFrom-ConsoleDecoded $declBranch)'$age; this session is on '$(ConvertFrom-ConsoleDecoded $branchNow)'."
+            $lines += "It was declared on branch '$(ConvertTo-OneLine (ConvertFrom-ConsoleDecoded $declBranch))'$age; this session is on '$(ConvertFrom-ConsoleDecoded $branchNow)'."
             $lines += "Worktrees get re-used, so treat the following as a previous occupant's intent"
             $lines += "and re-declare rather than adopting it:"
             $lines += "    seat: $declSeat"
@@ -529,16 +544,16 @@ try {
         }
         # Every damaged record seen here is NEWER than the declaration, so its goal may supersede it.
         if ($damagedCount -gt 0) {
-            $lines += "A NEWER record naming this worktree is DAMAGED and may supersede this: $damagedFile"
+            $lines += "A NEWER record naming this worktree is DAMAGED and may supersede this: $($damagedKinds[0].File)"
             if ($damagedCount -gt 1) { $lines += "    ($damagedCount newer damaged records in all)" }
-            if ($damagedGoalLine) { $lines += $damagedGoalLine }
+            $lines += @(Get-DamagedLines $damagedKinds)
         }
         # The loop stops at the declaration, so the counts below hold only records NEWER than it.
         $lines += @(Get-PassedOverLines $seatUnattributed $seatUnattributedFile $goallessCount $goallessFile $goallessSeat -Newer)
     } elseif ($damagedCount -gt 0) {
         $lines += "SEAT: not restored. $damagedCount DAMAGED record(s) name this worktree, so a declaration may"
-        $lines += "have been lost. This is not known to be the never-declared case. Newest: $damagedFile"
-        if ($damagedGoalLine) { $lines += $damagedGoalLine }
+        $lines += "have been lost. This is not known to be the never-declared case. Newest: $($damagedKinds[0].File)"
+        $lines += @(Get-DamagedLines $damagedKinds)
         $lines += @(Get-PassedOverLines $seatUnattributed $seatUnattributedFile $goallessCount $goallessFile $goallessSeat)
         $lines += 'Check it, then declare again:'
         $lines += $declareCmd
