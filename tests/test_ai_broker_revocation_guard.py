@@ -21,6 +21,7 @@ import datetime
 import json
 import re
 import ssl
+import urllib.parse
 import urllib.request
 import weakref
 from collections.abc import AsyncIterator, Iterator
@@ -57,6 +58,7 @@ from messagefoundry.config.settings import (
 from messagefoundry.config.tls_policy import (
     TLS_REVOCATION_ATTESTED_ENV,
     HopPosture,
+    TrustAnchorMode,
     TrustAnchorPolicy,
 )
 from messagefoundry.pipeline import Engine
@@ -69,6 +71,12 @@ from messagefoundry.transports.ai_broker import (
     ai_broker_from_settings,
 )
 from messagefoundry.transports.rest import _shared_no_redirect_opener, opener_tls_context
+from tests._crl_pki import crl_listing, empty_crl
+from tests.test_hop_refusal_revocation import (
+    _crl_coverage_ca,
+    _crl_coverage_server,
+    _handshake,
+)
 from tests.test_revocation_guard_remaining_hops import _guard_log
 
 _ENDPOINT = "https://ai.internal/v1/messages"
@@ -1068,3 +1076,140 @@ async def test_the_posture_entry_claims_no_crl_check_where_crl_file_does_not_rea
     assert "unless [tls].crl_file is set" not in risk
     assert "check no CRL whatever [tls].crl_file says" in risk
     assert names_the_path in risk
+
+
+# --- a real handshake through the broker's own context (BACKLOG #5527 item 8) --------------------
+#
+# The tests above read the opener's context (its roots, its flags). These drive a TLS handshake,
+# in memory, against that same context, the one the broker dials ``[ai].endpoint`` with, so what
+# the [tls] policy does to a peer is measured rather than inferred from a flag. The endpoint host
+# is _ENDPOINT's, which does not read as loopback, so both [tls] files reach the hop.
+
+_AI_HOST = urllib.parse.urlsplit(_ENDPOINT).hostname or ""
+
+
+def _pem(path: Path, *items: x509.Certificate | x509.CertificateRevocationList) -> str:
+    path.write_bytes(b"".join(item.public_bytes(serialization.Encoding.PEM) for item in items))
+    return str(path)
+
+
+def _endpoint_server(
+    ca_key: ec.EllipticCurvePrivateKey, ca: x509.Certificate, directory: Path
+) -> tuple[ssl.SSLContext, int]:
+    """A server context presenting a leaf for :data:`_AI_HOST` under ``ca``, and that leaf's
+    serial. ``directory`` is the leaf's own, since the helper names its files by host."""
+    directory.mkdir()
+    server = _crl_coverage_server(ca_key, ca, _AI_HOST, directory)
+    leaf = x509.load_pem_x509_certificate((directory / f"{_AI_HOST}.crt").read_bytes())
+    return server, leaf.serial_number
+
+
+def _os_roots(monkeypatch: pytest.MonkeyPatch, path: Path, *roots: x509.Certificate) -> None:
+    """Trust ``roots`` as stand-in OS roots for this test, through ``SSL_CERT_FILE``, which the
+    default context's root load reads. On Linux OpenSSL that file replaces the default bundle file,
+    but the default certificate directory is still read, so real roots linked there may stay
+    trusted; on Windows the default load also reads the system store. rest.py's shared opener is
+    emptied for the test too, so one built while the stand-in roots are set is dropped at teardown
+    rather than reused."""
+    monkeypatch.setenv("SSL_CERT_FILE", _pem(path, *roots))
+    monkeypatch.setattr(rest, "_shared_opener", None)
+
+
+@pytest.mark.parametrize("mode", ["pinned", "augment", "system"])
+def test_a_tls_crl_that_lists_the_endpoint_leaf_refuses_the_handshake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: TrustAnchorMode
+) -> None:
+    """The row's claim, measured on a handshake in each mode: with ``[tls].crl_file`` listing the
+    endpoint's leaf, the context the broker dials with refuses it, so the key is never sent.
+    ``pinned`` trusts the CA as ``[tls].internal_ca_file``; ``augment`` takes it from that file
+    too, but this test also trusts the CA as a stand-in OS root in every mode, so adding it to the
+    real OS roots under ``augment`` is not exercised here; ``system`` trusts it only as that root, the CRL-only shape a public-CA endpoint would take.
+    ``pinned`` and the other two build their contexts on different branches. The control is a
+    leaf the CRL does not list, which completes, so the refusal is the CRL's and not a context
+    that refuses everything. The broker is built on warn, so a context with no CRL still reaches
+    the handshake rather than being refused at construction. Mutation: skip
+    ``_harden_outbound_crl`` in ``build_verifying_client_context``. Red, measured: the pinned
+    arm's revoked leaf is accepted (and the missing-issuer test's uncovered leaf too). Skip it in
+    ``build_anchored_https_handler``'s OS-roots branch instead: the augment and system arms go red."""
+    ca_key, ca = _crl_coverage_ca(f"mefor-5527-item8-{mode}-ca")
+    revoked, revoked_serial = _endpoint_server(ca_key, ca, tmp_path / "revoked")
+    good, _ = _endpoint_server(ca_key, ca, tmp_path / "good")
+    _os_roots(monkeypatch, tmp_path / "os_roots.pem", ca)
+    policy = TrustAnchorPolicy(
+        internal_ca_file=None if mode == "system" else _pem(tmp_path / "ca.pem", ca),
+        mode=mode,
+        crl_file=_pem(tmp_path / "ca.crl.pem", crl_listing(ca_key, ca, revoked_serial)),
+    )
+    ctx = _context(_broker(posture=_WARN, policy=policy))
+    assert _handshake(ctx, good, _AI_HOST) == "accepted"
+    assert _handshake(ctx, revoked, _AI_HOST) == "certificate revoked"
+
+
+def test_a_revoked_leaf_is_accepted_where_no_tls_crl_is_set(tmp_path: Path) -> None:
+    """The gap the row names, measured: with no ``[tls].crl_file`` the context checks no CRL, so a
+    revoked, unexpired leaf completes the handshake. That is why such a hop is refused under
+    enforce unless it is attested, and crosses on warn (the guard tests above). The control, in
+    this test, is the same leaf against the same CA with the CRL that lists it set, which
+    refuses it, so the acceptance is the missing CRL and not a harness that accepts all."""
+    ca_key, ca = _crl_coverage_ca("mefor-5527-item8-no-crl-ca")
+    server, serial = _endpoint_server(ca_key, ca, tmp_path / "leaf")
+    ca_file = _pem(tmp_path / "ca.pem", ca)
+    crl_file = _pem(tmp_path / "ca.crl.pem", crl_listing(ca_key, ca, serial))
+    unchecked = _context(
+        _broker(posture=_WARN, policy=TrustAnchorPolicy(internal_ca_file=ca_file, mode="pinned"))
+    )
+    checked = _context(
+        _broker(
+            posture=_WARN,
+            policy=TrustAnchorPolicy(internal_ca_file=ca_file, mode="pinned", crl_file=crl_file),
+        )
+    )
+    assert not unchecked.verify_flags & ssl.VERIFY_CRL_CHECK_LEAF
+    assert _handshake(unchecked, server, _AI_HOST) == "accepted"
+    assert _handshake(checked, server, _AI_HOST) == "certificate revoked"
+
+
+def test_a_tls_crl_that_misses_the_endpoint_issuer_fails_the_handshake_closed(
+    tmp_path: Path,
+) -> None:
+    """Item 2's cost, measured: ``[tls].crl_file`` is instance-wide, so an endpoint whose issuer has
+    no CRL in that file fails its handshake rather than crossing unchecked, even where the hop is
+    attested. Both CAs are trusted, and the control is a leaf under the CA the CRL covers, which
+    completes through the same context, so the failure is the missing CRL for this issuer.
+    Mutation: issue the CRL from a third CA. Red, measured: the control leaf is refused too."""
+    listed_key, listed = _crl_coverage_ca("mefor-5527-item2-listed-ca")
+    other_key, other = _crl_coverage_ca("mefor-5527-item2-unlisted-ca")
+    covered, _ = _endpoint_server(listed_key, listed, tmp_path / "covered")
+    uncovered, _ = _endpoint_server(other_key, other, tmp_path / "uncovered")
+    policy = TrustAnchorPolicy(
+        internal_ca_file=_pem(tmp_path / "both.pem", listed, other),
+        mode="pinned",
+        crl_file=_pem(tmp_path / "listed.crl.pem", empty_crl(listed_key, listed)),
+    )
+    ctx = _context(_broker(posture=_ENFORCING, attested=True, reason=_REASON, policy=policy))
+    assert _handshake(ctx, covered, _AI_HOST) == "accepted"
+    assert _handshake(ctx, uncovered, _AI_HOST) == "unable to get certificate CRL"
+
+
+@pytest.mark.parametrize(
+    ("mode", "verdict"),
+    [("augment", "accepted"), ("pinned", "unable to get local issuer certificate")],
+    ids=["augment-control", "pinned"],
+)
+def test_a_pinned_internal_ca_refuses_an_endpoint_under_an_os_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: TrustAnchorMode, verdict: str
+) -> None:
+    """Item 1, measured: the AI hop has no CA override of its own, so under ``pinned`` an endpoint
+    under an OS-trusted root, the stand-in for a public CA, fails its handshake. The ``augment``
+    arm is the control: the same endpoint completes there, so the stand-in really is an OS root,
+    and only ``pinned`` drops it. A leaf under the pinned CA completes in both modes.
+    Mutation: load the OS roots under ``pinned`` too. Red, measured: the pinned arm accepts."""
+    pinned_key, pinned = _crl_coverage_ca("mefor-5527-item1-pinned-ca")
+    os_key, os_root = _crl_coverage_ca("mefor-5527-item1-os-root")
+    under_pinned, _ = _endpoint_server(pinned_key, pinned, tmp_path / "pinned")
+    under_os_root, _ = _endpoint_server(os_key, os_root, tmp_path / "os")
+    _os_roots(monkeypatch, tmp_path / "os_roots.pem", os_root)
+    policy = TrustAnchorPolicy(internal_ca_file=_pem(tmp_path / "ca.pem", pinned), mode=mode)
+    ctx = _context(_broker(posture=_WARN, policy=policy))
+    assert _handshake(ctx, under_pinned, _AI_HOST) == "accepted"
+    assert _handshake(ctx, under_os_root, _AI_HOST) == verdict

@@ -12,6 +12,7 @@ against a browser request. Synthetic data only."""
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -178,3 +179,60 @@ async def test_an_interrupted_target_in_a_bulk_control_reads_outcome_unknown(
     assert r.status_code == 200, r.text
     assert "outcome unknown: connection stop was interrupted before it answered" in r.text
     assert ">error<" not in r.text
+
+
+async def test_a_cut_claim_503_on_the_ui_approve_does_not_say_nothing_ran(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review round-ca2a83dd98 finding 1: the cut-claim 503 was drawn with the refusal page's 503
+    guidance, which says nothing ran. A concurrent approve may have run the operation, so the page
+    now says the outcome is unknown."""
+    from messagefoundry.api.approvals import ApprovalError
+    from messagefoundry.store.store import MessageStore
+    from tests._pending_approval_store_contract import _APPROVER, _APPROVER_ID, _gate, _request
+
+    async def _cut_short(*_a: Any, **_k: Any) -> None:
+        raise asyncio.CancelledError
+
+    async def _execute(_p: Any) -> dict[str, Any]:
+        return {"ran": True}
+
+    # The engine's own text, so the page's prefix match is pinned against it.
+    store = await MessageStore.open(":memory:")
+    try:
+        real = _gate(store, _execute)
+        approval = await _request(real)
+        monkeypatch.setattr(real._store, "decide_pending_approval", _cut_short)
+        with pytest.raises(ApprovalError) as info:
+            await real.approve(approval, approver=_APPROVER, approver_user_id=_APPROVER_ID)
+    finally:
+        await store.close()
+    detail = info.value.detail
+    monkeypatch.undo()
+
+    async def _cut(self: Any, *_a: Any, **_k: Any) -> Any:
+        raise ApprovalError(503, detail)
+
+    service, _maker, _checker = await _two_approvers(engine)
+    async with _client(engine, service, _ON) as maker, _client(engine, service, _ON) as checker:
+        await cookie_login(maker, "maker")
+        await cookie_login(checker, "checker")
+        approval_id = await _hold(maker)
+        monkeypatch.setattr(ApprovalGate, "approve", _cut)
+        r = await checker.post(f"/ui/approvals/{approval_id}/approve", headers=SAME_ORIGIN)
+    assert r.status_code == 503, r.text
+    assert "nothing ran" not in r.text
+    assert "Outcome unknown" in r.text
+    assert "a concurrent approve of the same request may have" in r.text
+
+
+def test_the_interrupted_page_escapes_the_engine_text() -> None:
+    """The Lander's open finding on PR 3415: no test pinned the page's escaping. The engine's text
+    carries an operation label, so markup in it must reach the browser as text."""
+    from messagefoundry_webconsole.pages import operation_interrupted
+
+    text = str(operation_interrupted('<script>alert("x")</script> & <b>bold</b>'))
+    assert "<script>alert(" not in text
+    assert "<b>bold</b>" not in text
+    assert "&lt;script&gt;" in text
+    assert "&lt;/script&gt; &amp; &lt;b&gt;bold&lt;/b&gt;" in text

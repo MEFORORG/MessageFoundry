@@ -2140,12 +2140,19 @@ class FhirLookupExecutor:
             smart = smart_auth_configured(s)
             # BACKLOG #112/#127/#128 (ADR 0126): per-connection forward/egress proxy for the read hop AND
             # the SMART token endpoint (None → byte-identical). Bypass resolved per target host (#128).
+            # BACKLOG #5911, vault #8299 item 5: a SMART lookup meets the outbounds' early refusal
+            # of a Digest web proxy on its https token hop, so the refusal comes before this
+            # lookup's proxy credential crossing is judged and recorded. A lookup builds SMART only,
+            # so the OAuth2 settings beside it, which name no provider it builds, are set aside.
+            # They are set aside for the route alone: the early refusal reads which provider the
+            # settings configure, and two configured providers would make it pass.
             proxy = egress_route_from_settings(
-                s,
+                {k: v for k, v in s.items() if not k.startswith("oauth2_")} if smart else s,
                 dest_scheme=scheme,
                 cleartext_accepted=lk_accepted,
                 cleartext_reason=lk_reason,
                 connection=label,
+                builds_token_hop=smart,
             )
             proxy_dest = proxy.for_host(url) if proxy is not None else None
             proxy_handlers = proxy_dest.opener_handlers() if proxy_dest is not None else ()

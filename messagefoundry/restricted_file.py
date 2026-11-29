@@ -91,6 +91,7 @@ from messagefoundry.auth.anchor_path import (
     windows_chain,
     windows_host_readers,
 )
+from messagefoundry.win32_sid import copy_dacl, dacl_aces, dacl_entries
 
 if TYPE_CHECKING:
     from messagefoundry.config.wiring import _WinPathSecurity
@@ -846,19 +847,27 @@ def _windows_surroundings_problem(path: Path, host: WinHost) -> str | None:
     # abspath collapses ``.`` and ``..`` the open may read otherwise: as names after a verbatim
     # prefix, or, after a ``\\.\`` one, as climbing out of the drive. So a device prefix is judged
     # as written, by the walk's own rule (vault BACKLOG #5515), before abspath runs. A spelling that
-    # passes is walked as before.
+    # passes is walked as before, except an NT ``\??\`` one: the open reads it as the plain path,
+    # where abspath reads a rooted name on the current drive (``D:\??\C:\...``), so its stripped
+    # form is walked instead.
     text = os.fspath(path)
     if text[:4].replace("/", "\\") in ("\\\\.\\", "\\\\?\\", "\\??\\"):
         plain = _strip_win_prefix(text)
         if plain is None or _drive_relative(plain):
             return _windows_cause_problem(WalkCause.plain(_DEVICE_PATH))
+        if text.startswith("\\??\\"):
+            text = plain
     try:
-        full = Path(os.path.abspath(path))
+        full = Path(os.path.abspath(text))
     except OSError as exc:  # the working directory
         return f"the folders on its path could not be walked ({exc.strerror or type(exc).__name__})"
     # The path's own name is not walked, so a stream name, or a name ending in a dot or a space, is
-    # not refused by the walk.
+    # not refused by the walk. The device-prefix guard above still refuses one, since it reads every
+    # name (an over-refusal for the last name, which only the open reads).
     walked = full if full.parent == full else full.parent
+    # The open passes through the walk's last name as a folder, so a DOS device name there, which
+    # the walk would read as the device, is refused (vault BACKLOG #5515).
+    through = walked != full
     substituted: list[str] = []
     remote: list[str] = []
 
@@ -883,7 +892,12 @@ def _windows_surroundings_problem(path: Path, host: WinHost) -> str | None:
         return None
 
     chain, cause = windows_chain(
-        str(walked), os.getcwd, _win_probe, volume_cause=volume_cause, drive_target=drive_target
+        str(walked),
+        os.getcwd,
+        _win_probe,
+        volume_cause=volume_cause,
+        drive_target=drive_target,
+        last_is_folder=through,
     )
     if remote:  # the volume cause above ends the walk, so this is the cause it answered
         cause = WalkCause.plain(SHARE_CAUSE)
@@ -901,7 +915,11 @@ def _windows_surroundings_problem(path: Path, host: WinHost) -> str | None:
             # Before drive types were read, a mapped drive was walked as a local volume and the
             # junctions and links met on it were judged by the link rule. That walk is kept.
             local_chain, local_cause = windows_chain(
-                str(walked), os.getcwd, _win_probe, drive_target=host.drive_target
+                str(walked),
+                os.getcwd,
+                _win_probe,
+                drive_target=host.drive_target,
+                last_is_folder=through,
             )
             problem = _windows_cause_problem(local_cause)
             if problem is None:
@@ -1790,8 +1808,6 @@ def _read_handle_security(handle: int) -> _HandleSecurity:
         ctypes.POINTER(wintypes.DWORD),
     ]
     advapi32.GetSecurityDescriptorControl.restype = wintypes.BOOL
-    advapi32.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, pvoid_p]
-    advapi32.GetAce.restype = wintypes.BOOL
     advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
     advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
     kernel32.LocalFree.argtypes = [ctypes.c_void_p]
@@ -1835,26 +1851,20 @@ def _read_handle_security(handle: int) -> _HandleSecurity:
         owner_sid = sid_text(owner.value)
         if not dacl.value:
             return _HandleSecurity(owner_sid=owner_sid, dacl_present=False)
-        # ACL header: revision, sbz1 (bytes), size, count, sbz2 (words). The count is at offset 4.
-        count = ctypes.cast(dacl.value + 4, ctypes.POINTER(wintypes.WORD))[0]
-        aces: list[tuple[int, int, int, str]] = []
-        for index in range(count):
-            ace = ctypes.c_void_p()
-            if not advapi32.GetAce(dacl.value, index, ctypes.byref(ace)) or not ace.value:
-                return _HandleSecurity(error=f"entry {index} of its access list could not be read")
-            base = ace.value
-            ace_type = ctypes.cast(base, ctypes.POINTER(ctypes.c_ubyte))[0]
-            ace_flags = ctypes.cast(base + 1, ctypes.POINTER(ctypes.c_ubyte))[0]
-            ace_mask = ctypes.cast(base + 4, ctypes.POINTER(wintypes.DWORD))[0]
-            sid = ""
-            if ace_type == ACCESS_ALLOWED_ACE_TYPE:
-                # The account's SID follows the 4-byte header and the mask. Any other type is
-                # refused on its type alone, so its account is not read.
-                parsed = sid_text(base + 8)
-                if parsed is None:
-                    return _HandleSecurity(error=f"the account in entry {index} could not be read")
-                sid = parsed
-            aces.append((int(ace_type), int(ace_flags), int(ace_mask), sid))
+        # Copy exactly the DACL's own AclSize bytes, bounded by the descriptor's allocation, and
+        # walk the copy with the shared walk, so each entry is read from its own bytes: an entry
+        # too short to hold the rights or SID its type carries never takes them from the next
+        # entry or from past the DACL (BACKLOG #5622 added item 1). A DACL that does not fit its
+        # descriptor, or an incomplete walk, is an unreadable list, which every caller refuses.
+        copied = copy_dacl(kernel32, descriptor.value, dacl.value)
+        if isinstance(copied, str):
+            return _HandleSecurity(error=copied)
+        acl = ctypes.create_string_buffer(copied, len(copied))
+        aces, reason = dacl_aces(
+            dacl_entries(acl.raw), lambda offset: sid_text(ctypes.addressof(acl) + offset)
+        )
+        if reason is not None:
+            return _HandleSecurity(error=reason)
         return _HandleSecurity(
             owner_sid=owner_sid,
             protected=bool(control.value & _SE_DACL_PROTECTED),

@@ -1875,12 +1875,13 @@ re-arm.
 ```powershell
 pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Status
 pwsh -NoProfile -File scripts\hooks\announce-session.ps1 -SelfTest
-pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Only UserPromptSubmit -Uninstall
+pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Script announce-session -Uninstall
 ```
 
-`-SelfTest` shows what it would do right now without doing it, and without writing anything. `-Only
-UserPromptSubmit -Uninstall` removes announce alone, leaving the collision gate and the SessionStart
-banner armed.
+`-SelfTest` shows what it would do right now without doing it, and without writing anything.
+`-Script announce-session -Uninstall` removes announce alone, leaving the collision gate, the
+SessionStart banner and the other `UserPromptSubmit` rows (the runbook take prompt and the mail drain)
+armed. `-Only UserPromptSubmit -Uninstall` would remove all three of those rows.
 
 **Pass `-AsLogin` to any hand-run, or the diagnostic reports an upper bound as a measurement.** A hand-run
 carries no session id, so it cannot resolve its own login, so the login filter goes **off** and every

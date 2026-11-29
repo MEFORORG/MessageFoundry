@@ -257,6 +257,29 @@ def auto_bounded_windows() -> tuple[RetentionWindow, ...]:
     return tuple(w for w in PHI_RETENTION_WINDOWS if w.auto_bound_days is not None)
 
 
+def _auto_bound_applies(settings: ServiceSettings, window: RetentionWindow) -> bool:
+    """Whether :func:`evaluate_retention_gate` sets ``window`` to its auto-bound: it is unset and
+    ``[security].allow_keeping_phi_indefinitely`` is not. A copy of the gate's own test, whose
+    shape in the gate ``tests/test_security_doc_drift.py`` pins;
+    ``tests/test_anchor_archive_sweep_env.py`` checks the two agree."""
+    section = getattr(settings, window.reads_from.strip("[]"))
+    return (
+        not settings.retention.allow_unbounded_phi and window.field not in section.model_fields_set
+    )
+
+
+def effective_window_days(settings: ServiceSettings, field: str) -> int | None:
+    """The days an auto-bounded window ``field`` holds once :func:`evaluate_retention_gate` has run
+    on ``settings``, without changing ``settings``, for a command that does not run the gate but
+    must judge as ``serve`` would (BACKLOG #5775). None for a field that is not auto-bounded."""
+    for window in auto_bounded_windows():
+        if window.field == field and window.auto_bound_days is not None:
+            if _auto_bound_applies(settings, window):
+                return window.auto_bound_days
+            return int(getattr(getattr(settings, window.reads_from.strip("[]")), field))
+    return None
+
+
 def warn_only_windows() -> tuple[RetentionWindow, ...]:
     """The windows that are never silently bounded.
 

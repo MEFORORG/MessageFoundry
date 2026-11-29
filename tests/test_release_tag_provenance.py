@@ -19,7 +19,7 @@ import pytest
 
 from scripts.ci.required_contexts import branch_protection_contexts, ruleset_contexts
 from scripts.release import tag_provenance as tp
-from scripts.release.tag_provenance import Report, reports_from, verdict
+from scripts.release.tag_provenance import Report, WorkflowRun, reports_from, verdict
 
 _REQUIRED = ("CI gate", "cla")
 
@@ -139,7 +139,7 @@ def test_main_refuses_when_the_server_cannot_be_read(
 ) -> None:
     """An API failure must refuse, never pass."""
 
-    def broken(*_args: object) -> tuple[str, list[str], list[Report]]:
+    def broken(*_args: object) -> tuple[str, list[str], list[Report], list[WorkflowRun]]:
         raise RuntimeError("gh api exited 1: simulated")
 
     monkeypatch.setattr(tp, "read_server", broken)
@@ -154,7 +154,7 @@ def test_main_unions_the_server_set_with_the_file(
     contexts = tmp_path / "required-contexts.txt"
     contexts.write_text("# comment\nfrom-file\n", encoding="utf-8")
     reports = [_check(1, "from-server", "success")]
-    monkeypatch.setattr(tp, "read_server", lambda *_a: ("behind", ["from-server"], reports))
+    monkeypatch.setattr(tp, "read_server", lambda *_a: ("behind", ["from-server"], reports, []))
     args = ["--repo", "o/r", "--sha", "abc", "--contexts-file", str(contexts)]
     assert tp.main(args) == 1
     assert "'from-file' never reported" in capsys.readouterr().out
@@ -171,7 +171,9 @@ def test_a_server_only_context_that_never_reported_still_refuses(
     contexts = tmp_path / "required-contexts.txt"
     contexts.write_text("listed\n", encoding="utf-8")
     reports = [_check(1, "listed", "success"), _check(2, "red", "failure")]
-    monkeypatch.setattr(tp, "read_server", lambda *_a: ("behind", ["only-server", "red"], reports))
+    monkeypatch.setattr(
+        tp, "read_server", lambda *_a: ("behind", ["only-server", "red"], reports, [])
+    )
     args = ["--repo", "o/r", "--sha", "abc", "--contexts-file", str(contexts)]
     assert tp.main([*args, "--wait-seconds", "0"]) == 1
     out = capsys.readouterr().out
@@ -190,7 +192,9 @@ def test_main_stops_waiting_when_a_settled_problem_already_refuses(
     contexts = tmp_path / "required-contexts.txt"
     contexts.write_text("CI gate\n", encoding="utf-8")
     monkeypatch.setattr(
-        tp, "read_server", lambda *_a: ("diverged", [], [_check(1, "CI gate", "", "in_progress")])
+        tp,
+        "read_server",
+        lambda *_a: ("diverged", [], [_check(1, "CI gate", "", "in_progress")], []),
     )
     sleeps: list[float] = []
     monkeypatch.setattr(time, "sleep", sleeps.append)
@@ -223,10 +227,10 @@ def test_main_waits_for_a_running_check_then_judges_the_finished_run(
     """A tag pushed right after a merge meets main's push run still going; it is waited for."""
     contexts = tmp_path / "required-contexts.txt"
     contexts.write_text("CI gate\n", encoding="utf-8")
-    readings: Iterator[tuple[str, list[str], list[Report]]] = iter(
+    readings: Iterator[tuple[str, list[str], list[Report], list[WorkflowRun]]] = iter(
         [
-            ("behind", [], [_check(1, "CI gate", "", "in_progress")]),
-            ("behind", [], [_check(1, "CI gate", "success")]),
+            ("behind", [], [_check(1, "CI gate", "", "in_progress")], []),
+            ("behind", [], [_check(1, "CI gate", "success")], []),
         ]
     )
     sleeps: list[float] = []
@@ -243,7 +247,9 @@ def test_main_refuses_a_check_still_running_at_the_deadline(
     contexts = tmp_path / "required-contexts.txt"
     contexts.write_text("CI gate\n", encoding="utf-8")
     monkeypatch.setattr(
-        tp, "read_server", lambda *_a: ("behind", [], [_check(1, "CI gate", "", "in_progress")])
+        tp,
+        "read_server",
+        lambda *_a: ("behind", [], [_check(1, "CI gate", "", "in_progress")], []),
     )
     args = ["--repo", "o/r", "--sha", "abc", "--contexts-file", str(contexts)]
     assert tp.main([*args, "--wait-seconds", "0"]) == 1
@@ -281,9 +287,10 @@ def test_read_server_asks_gh_for_each_endpoint_and_reads_its_pages(
         return answers[endpoint.removeprefix("repos/o/r/")]
 
     monkeypatch.setattr(tp, "gh_api", fake)
-    compare, server, reports = tp.read_server("o/r", "abc", "main")
+    compare, server, reports, runs = tp.read_server("o/r", "abc", "main")
     assert (compare, server) == ("behind", ["a", "b"])
     assert [r.context for r in reports] == ["a", "b"]
+    assert runs == []
     paginated = [c[-1] for c in calls if "--paginate" in c]
     assert all("--slurp" in c for c in calls if "--paginate" in c)
     assert len(paginated) == 4, calls
@@ -403,10 +410,213 @@ def test_main_refuses_at_once_on_a_red_suite_waiting_cannot_fix(
     contexts = tmp_path / "required-contexts.txt"
     contexts.write_text("CI gate\n", encoding="utf-8")
     reports = _runs(_run(10, 100, "completed", "failure"), _run(11, 200, "in_progress"))
-    monkeypatch.setattr(tp, "read_server", lambda *_a: ("behind", [], reports))
+    monkeypatch.setattr(tp, "read_server", lambda *_a: ("behind", [], reports, []))
     sleeps: list[float] = []
     monkeypatch.setattr(time, "sleep", sleeps.append)
     args = ["--repo", "o/r", "--sha", "abc", "--contexts-file", str(contexts)]
     assert tp.main(args) == 1
     assert sleeps == []
     assert "completed/failure" in capsys.readouterr().out
+
+
+def _owned(
+    *runs: dict[str, Any], owners: dict[int, tuple[str, str, int, str]]
+) -> tuple[list[Report], list[WorkflowRun]]:
+    """Reports and workflow runs, with ``owners`` mapping a suite id to its (workflow id, event,
+    workflow run id, workflow run status)."""
+    pages = [
+        {
+            "workflow_runs": [
+                {
+                    "id": run_id,
+                    "check_suite_id": suite,
+                    "workflow_id": workflow,
+                    "event": event,
+                    "status": status,
+                }
+                for suite, (workflow, event, run_id, status) in owners.items()
+            ]
+        }
+    ]
+    return reports_from([{"check_runs": list(runs)}], [], pages), tp.runs_from(pages)
+
+
+def test_a_green_rerun_of_an_older_run_does_not_hide_a_newer_runs_red() -> None:
+    """#8240 item 2 (BACKLOG #5591): re-running an older workflow run adds higher check-run ids
+    to the older run's suite, so the highest id alone let it supersede a newer run's red."""
+    owners = {
+        100: ("1", "workflow_dispatch", 7, "completed"),
+        200: ("1", "workflow_dispatch", 8, "completed"),
+    }
+    reports, runs = _owned(
+        _run(10, 100, "completed", "failure"),
+        _run(11, 200, "completed", "failure"),
+        _run(12, 100, "completed", "success"),  # the older run 7, re-run green
+        owners=owners,
+    )
+    problems = verdict("behind", ["CI gate"], reports, runs=runs)
+    assert len(problems) == 1 and "run 11, suite 200" in problems[0], problems
+    # POSITIVE CONTROL: re-running the newer run itself still heals it.
+    healed, runs = _owned(
+        _run(10, 100, "completed", "failure"),
+        _run(11, 200, "completed", "failure"),
+        _run(12, 200, "completed", "success"),
+        owners=owners,
+    )
+    assert verdict("behind", ["CI gate"], healed, runs=runs) == []
+
+
+def test_a_gated_job_not_yet_started_in_a_running_workflow_run_is_waited_for() -> None:
+    """#8240 item 1 (BACKLOG #5591): a ``needs:``-gated job has no check run until it starts, so
+    main's push run still going showed nothing, and the merge-queue run's green stood alone."""
+    owners = {100: ("1", "merge_group", 7, "completed"), 200: ("1", "push", 8, "in_progress")}
+    reports, runs = _owned(_run(10, 100, "completed", "success"), owners=owners)
+    assert tp.unfinished(["CI gate"], reports, runs) == ["CI gate"]
+    problems = verdict("behind", ["CI gate"], reports, runs=runs)
+    assert len(problems) == 1 and "workflow run 8 (suite 200, event push)" in problems[0]
+    assert verdict("behind", ["CI gate"], reports, still_running=["CI gate"], runs=runs) == []
+    # Once the run has finished, its own report is what is judged.
+    owners[200] = ("1", "push", 8, "completed")
+    reports, runs = _owned(
+        _run(10, 100, "completed", "success"), _run(11, 200, "completed", "failure"), owners=owners
+    )
+    assert tp.unfinished(["CI gate"], reports, runs) == []
+    assert "run 11, suite 200" in verdict("behind", ["CI gate"], reports, runs=runs)[0]
+
+
+def test_main_waits_for_a_gated_job_then_judges_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Through main: the merge-queue green does not release the tag while main's push run, whose
+    gated job has not started, is still going; its red, once it lands, refuses."""
+    contexts = tmp_path / "required-contexts.txt"
+    contexts.write_text("CI gate\n", encoding="utf-8")
+    going = {100: ("1", "merge_group", 7, "completed"), 200: ("1", "push", 8, "in_progress")}
+    done = {**going, 200: ("1", "push", 8, "completed")}
+    green = _run(10, 100, "completed", "success")
+    readings: Iterator[tuple[str, list[str], list[Report], list[WorkflowRun]]] = iter(
+        [
+            ("behind", [], *_owned(green, owners=going)),
+            ("behind", [], *_owned(green, _run(11, 200, "completed", "failure"), owners=done)),
+        ]
+    )
+    sleeps: list[float] = []
+    monkeypatch.setattr(tp, "read_server", lambda *_a: next(readings))
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    args = ["--repo", "o/r", "--sha", "abc", "--contexts-file", str(contexts)]
+    assert tp.main([*args, "--poll-seconds", "5"]) == 1
+    assert sleeps == [5]
+    assert "run 11, suite 200" in capsys.readouterr().out
+
+
+def test_the_newest_run_of_a_lineage_that_dropped_a_context_refuses() -> None:
+    """A finished newer run of a workflow and event with no report of a context an older run of
+    the same lineage reported has dropped it, so the older green no longer stands."""
+    owners = {100: ("1", "schedule", 7, "completed"), 200: ("1", "schedule", 8, "completed")}
+    reports, runs = _owned(_run(10, 100, "completed", "success"), owners=owners)
+    problems = verdict("behind", ["CI gate"], reports, runs=runs)
+    assert len(problems) == 1 and "did not report in workflow run 8" in problems[0], problems
+
+
+def test_a_finished_run_of_a_lineage_that_never_reported_a_context_is_not_judged() -> None:
+    """POSITIVE CONTROL: a push run cancelled before its gated job started says nothing either
+    way, so the merge-queue run's green still stands, as it did before."""
+    owners = {100: ("1", "merge_group", 7, "completed"), 200: ("1", "push", 8, "completed")}
+    reports, runs = _owned(_run(10, 100, "completed", "success"), owners=owners)
+    assert verdict("behind", ["CI gate"], reports, runs=runs) == []
+    assert tp.unfinished(["CI gate"], reports, runs) == []
+
+
+def test_a_run_of_another_workflow_is_not_waited_for() -> None:
+    """Only a workflow that has reported the context on the commit is expected to report it."""
+    owners = {100: ("1", "push", 7, "completed"), 200: ("2", "push", 8, "in_progress")}
+    reports, runs = _owned(_run(10, 100, "completed", "success"), owners=owners)
+    assert tp.unfinished(["CI gate"], reports, runs) == []
+    assert verdict("behind", ["CI gate"], reports, runs=runs) == []
+
+
+def test_a_rerun_attempt_still_going_is_waited_for_though_its_run_reported_green() -> None:
+    """A re-run keeps its run's id and suite, and its gated job has no new check run until it
+    starts, so the first attempt's green must not release the tag while the attempt is going."""
+    owners = {100: ("1", "merge_group", 7, "completed"), 200: ("1", "push", 8, "in_progress")}
+    reports, runs = _owned(
+        _run(10, 100, "completed", "success"), _run(11, 200, "completed", "success"), owners=owners
+    )
+    assert tp.unfinished(["CI gate"], reports, runs) == ["CI gate"]
+    problems = verdict("behind", ["CI gate"], reports, runs=runs)
+    assert len(problems) == 1 and "may still report in workflow run 8" in problems[0], problems
+    assert verdict("behind", ["CI gate"], reports, still_running=["CI gate"], runs=runs) == []
+
+
+def test_a_rerun_of_the_newest_runs_red_is_waited_for_not_refused_at_once() -> None:
+    """The documented remedy: re-run the failed jobs of the run the refusal names. The earlier
+    attempt's red keeps the run's id, so the wait must not settle on it."""
+    owners = {200: ("1", "push", 8, "in_progress")}
+    reports, runs = _owned(_run(11, 200, "completed", "failure"), owners=owners)
+    assert tp.unfinished(["CI gate"], reports, runs) == ["CI gate"]
+    assert verdict("behind", ["CI gate"], reports, still_running=["CI gate"], runs=runs) == []
+    # Judged in full, at the deadline, the red still refuses.
+    final = verdict("behind", ["CI gate"], reports, runs=runs)
+    assert any("workflow run 8)" in p and "completed/failure" in p for p in final), final
+
+
+def test_only_the_newest_run_of_a_lineage_is_judged_for_a_missing_report() -> None:
+    """A cancelled run with a newer run of its lineage still going is not refused at once: the
+    newer run is waited for."""
+    owners = {
+        100: ("1", "workflow_dispatch", 7, "completed"),
+        200: ("1", "workflow_dispatch", 8, "completed"),
+        300: ("1", "workflow_dispatch", 9, "in_progress"),
+    }
+    reports, runs = _owned(_run(10, 100, "completed", "success"), owners=owners)
+    assert verdict("behind", ["CI gate"], reports, still_running=["CI gate"], runs=runs) == []
+    problems = verdict("behind", ["CI gate"], reports, runs=runs)
+    assert len(problems) == 1 and "workflow run 9" in problems[0], problems
+
+
+def test_a_finished_red_does_not_settle_while_a_newer_run_of_its_lineage_is_going() -> None:
+    """The documented remedy, running the workflow again, is waited for rather than refused."""
+    owners = {
+        100: ("1", "workflow_dispatch", 7, "completed"),
+        200: ("1", "workflow_dispatch", 8, "in_progress"),
+    }
+    reports, runs = _owned(_run(10, 100, "completed", "failure"), owners=owners)
+    assert tp.unfinished(["CI gate"], reports, runs) == ["CI gate"]
+    assert verdict("behind", ["CI gate"], reports, still_running=["CI gate"], runs=runs) == []
+    # Once it ends green, the newer run supersedes the red.
+    owners[200] = ("1", "workflow_dispatch", 8, "completed")
+    healed, runs = _owned(
+        _run(10, 100, "completed", "failure"), _run(11, 200, "completed", "success"), owners=owners
+    )
+    assert verdict("behind", ["CI gate"], healed, runs=runs) == []
+
+
+def test_read_server_reads_the_workflow_runs_before_the_check_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run finished at the runs read has all its check runs by the later read."""
+    order: list[str] = []
+
+    def fake(args: list[str]) -> Any:
+        endpoint = next(a for a in args if a.startswith("repos/"))
+        order.append(endpoint)
+        if "compare/" in endpoint:
+            return {"status": "behind"}
+        if endpoint.endswith("/r/branches/main"):
+            return {"protection": {"required_status_checks": {"contexts": ["a"]}}}
+        if "check-runs" in endpoint:
+            return [{"check_runs": []}]
+        if "actions/runs" in endpoint:
+            return [{"workflow_runs": []}]
+        return [[]]
+
+    monkeypatch.setattr(tp, "gh_api", fake)
+    tp.read_server("o/r", "abc", "main")
+    runs_at = next(i for i, e in enumerate(order) if "actions/runs" in e)
+    checks_at = next(i for i, e in enumerate(order) if "check-runs" in e)
+    assert runs_at < checks_at, order
+
+
+def test_a_workflow_run_the_gate_cannot_place_refuses() -> None:
+    with pytest.raises(ValueError, match="no id or check suite id"):
+        tp.runs_from([{"workflow_runs": [{"id": 1, "status": "in_progress"}]}])

@@ -70,6 +70,7 @@ from messagefoundry.controlchars import has_control_char, has_lone_surrogate
 from messagefoundry.keyed_lock import KeyedLock, hold_keyed_lock
 from messagefoundry.pipeline.alerts import (
     UNREACHED_ROLLUP_SOURCE,
+    cert_monitor_stalled_detail,
     config_changed_detail,
     crl_expiry_detail,
     crl_reload_refused_detail,
@@ -1600,6 +1601,19 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
                 "path": path,
                 "not_after": not_after,
                 "days_remaining": days_remaining,
+            }
+        )
+
+    def cert_monitor_stalled(self, name: str, *, seconds: float) -> None:
+        # Vault BACKLOG #5885: a cert-expiry scan pass ran past `seconds`. `cert_monitor:scan`,
+        # with any process suffix, stands in for "connection". The blocked file's path is not
+        # passed in. `detail` is what the instance's reason column shows.
+        self._emit(
+            {
+                "type": "cert_monitor_stalled",
+                "connection": name,
+                "seconds": seconds,
+                "detail": cert_monitor_stalled_detail(seconds=seconds),
             }
         )
 

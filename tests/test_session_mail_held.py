@@ -314,9 +314,9 @@ def test_only_stop_consumes_and_every_other_event_leaves_the_mail_where_it_is(
     """CONSUMING IS AN ALLOWLIST WITH ONE MEMBER, and this is the arm that holds it to one.
 
     The safety property is not "SessionStart is special"; it is that no event OTHER than Stop
-    consumes. UserPromptSubmit is measured to fire in a real session and is still out, because it has
-    not been measured against the phantom -- adding a member is a measurement, not an edit, and this
-    test is what makes such an edit visible.
+    consumes. UserPromptSubmit is wired (since 2026-11-29) and is still out of the list, so it shows
+    and holds -- adding a member is a measurement, not an edit, and this test is what makes such an
+    edit visible.
     """
     info = seed(repo, tmp_path, [{"body": f"not consumed by {event}"}])
     key = str(info["key"])
@@ -325,6 +325,62 @@ def test_only_stop_consumes_and_every_other_event_leaves_the_mail_where_it_is(
     assert len(box_files(repo, key, "inbox")) == 1
     assert box_files(repo, key, "claiming") == []
     assert box_files(repo, key, "seen") == []
+
+
+REPEAT_NOTICE = "may already have been shown at an earlier"
+UPS_SCOPE_NOTICE = "The prompt does not answer it"
+
+
+def test_mail_shown_at_user_prompt_submit_is_reshown_once_and_consumed_at_stop(
+    repo: Path, tmp_path: Path
+) -> None:
+    """The UserPromptSubmit row's whole contract: idle-arrived mail is shown before the turn, not
+    shown again at a later prompt in the same session, then re-rendered and consumed at Stop, whose
+    frame says it may be a repeat. A Stop with no earlier display carries no such line."""
+    info = seed(repo, tmp_path, [{"body": "arrived while idle"}])
+    key = str(info["key"])
+
+    first = injection(run_drain(repo, event="UserPromptSubmit", session_id=SESSION_A))
+    assert "arrived while idle" in first and HELD_NOTICE in first
+    assert UPS_SCOPE_NOTICE in first, "the frame did not say the prompt does not answer it"
+    # The frame names no author for the prompt: a send_message prompt from a peer seat fires
+    # UserPromptSubmit too, so calling it the owner's would lend a peer's text owner authority.
+    frame = next(ln for ln in first.splitlines() if UPS_SCOPE_NOTICE in ln)
+    assert "before this turn's prompt" in frame
+    assert "owner" not in frame.lower(), f"the frame names an author for the prompt: {frame}"
+    # Only the one-line limit is scoped to peer replies; the no-digest half still binds the answer.
+    assert "relaying peer mail applies to both" in frame, frame
+    again = injection(run_drain(repo, event="UserPromptSubmit", session_id=SESSION_A))
+    assert "arrived while idle" not in again, "a second prompt re-showed held mail"
+    # Held, not lost: an empty second injection must be suppression, not a drain that died.
+    assert len(box_files(repo, key, "inbox")) == 1
+    assert box_files(repo, key, "claiming") == [] and box_files(repo, key, "seen") == []
+    assert len(markers(repo, key)) == 1
+
+    stop = injection(run_drain(repo, event="Stop", session_id=SESSION_A))
+    assert "arrived while idle" in stop and CONSUMED_NOTICE in stop
+    assert REPEAT_NOTICE in stop
+    assert box_files(repo, key, "inbox") == []
+    assert len(box_files(repo, key, "seen")) == 1
+
+    seed(repo, tmp_path, [{"body": "arrived mid-turn"}])
+    fresh = injection(run_drain(repo, event="Stop", session_id=SESSION_A))
+    assert "arrived mid-turn" in fresh
+    assert REPEAT_NOTICE not in fresh, "a first display was labelled as a possible repeat"
+
+
+def test_the_off_notice_is_not_added_to_context_at_user_prompt_submit(
+    repo: Path, tmp_path: Path
+) -> None:
+    """UserPromptSubmit fires on every prompt, so a standing OFF switch goes to stderr there, as at
+    Stop. SessionStart still says it as context."""
+    seed(repo, tmp_path, [{"body": "queued under OFF"}])
+    (mail_root(repo) / "OFF").write_text("", encoding="ascii")
+    proc = run_drain(
+        repo, event="UserPromptSubmit", session_id=SESSION_A, expect_stderr="SUPPRESSED"
+    )
+    assert injection(proc) == ""
+    assert "SUPPRESSED" in injection(run_drain(repo, event="SessionStart", session_id=SESSION_A))
 
 
 def test_a_payload_that_does_not_say_what_woke_the_drain_does_not_consume(
@@ -1243,6 +1299,44 @@ def test_an_unguarded_sweep_takes_every_one_of_the_planted_survivors(
             f"{stem} survived a build with no guard in it, so its guarded arm proves nothing"
         )
     assert f"{STEM_FREE}.json" not in left
+
+
+def test_a_user_prompt_submit_drain_performs_no_sweep_and_the_next_stop_does(
+    repo: Path, tmp_path: Path
+) -> None:
+    """UserPromptSubmit runs before the prompt reaches the model, and a full-budget retention pass
+    was measured at 7 to 14 s, so the drain there must delete nothing. The same tree then goes
+    through Stop, which must sweep every plant, so the first half cannot pass because the plants
+    were out of the sweep's reach. The UserPromptSubmit frame must also not report a sweep it never
+    started: no removal line, and not the fail-closed "did not run" line, which would blame a guard.
+    """
+    plant(repo, tmp_path)
+    key = str(seed(repo, tmp_path, [{"body": "second live message"}])["key"])
+    swept_msg = mail_root(repo) / "box" / DEAD_BOX / "seen" / f"{STEM_SWEPT}--{PLANT_TOKEN}.json"
+    dead_shown = mail_root(repo) / "box" / DEAD_BOX / "shown"
+    dead_shown.mkdir(parents=True, exist_ok=True)
+    aged_marker = dead_shown / marker_name(STEM_SWEPT, SESSION_B)
+    aged_marker.write_text("{}", encoding="ascii")
+    age_out(aged_marker)
+    own_shown = mail_root(repo) / "box" / key / "shown"
+    own_shown.mkdir(parents=True, exist_ok=True)
+    orphan = own_shown / marker_name("20260101T000000199-aaaaaa", SESSION_B)
+    orphan.write_text("{}", encoding="ascii")
+
+    ups = injection(run_drain(repo, event="UserPromptSubmit", session_id=SESSION_A))
+    assert "second live message" in ups, "the drain did not run far enough to mean anything"
+    assert swept_msg.exists(), "a UserPromptSubmit drain swept seen/"
+    assert f"{STEM_FREE}.json" in receipts(repo), "a UserPromptSubmit drain swept receipts/"
+    assert aged_marker.exists(), "a UserPromptSubmit drain ran the by-age marker sweep"
+    assert orphan.exists(), "a UserPromptSubmit drain ran the by-message marker sweep"
+    for line in ("were removed", "receipt sweep did not run", "per-pass budget"):
+        assert line not in ups, f"the UserPromptSubmit frame reports a sweep: {line!r}\n{ups}"
+
+    run_drain(repo, event="Stop", session_id=SESSION_A)
+    assert not swept_msg.exists(), "Stop did not sweep seen/, so the first half proves nothing"
+    assert f"{STEM_FREE}.json" not in receipts(repo), "Stop did not sweep receipts/"
+    assert not aged_marker.exists(), "Stop did not run the by-age marker sweep"
+    assert not orphan.exists(), "Stop did not run the by-message marker sweep"
 
 
 @pytest.mark.parametrize("func", ["Get-LiveMessageStems", "Get-CitedStems"])

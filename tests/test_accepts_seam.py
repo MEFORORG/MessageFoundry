@@ -1159,6 +1159,421 @@ def test_a_pure_indirect_accepts_still_validates(tmp_path: Path, pred: Any) -> N
     reg.validate()
 
 
+# --- BACKLOG #5514, engine PR 3347's left list: self and cls reads the walk did not see ---
+
+
+_SERVICE = _Service(state_get)
+_HARMLESS_SERVICE = _Service(lambda *a, **k: None)
+
+
+def _calls_a_global_instance_method(msg: Any) -> bool:
+    return _SERVICE.accepts(msg)
+
+
+def _calls_a_harmless_global_instance_method(msg: Any) -> bool:
+    return _HARMLESS_SERVICE.accepts(msg)
+
+
+class _PairLoad(_Service):
+    """Python 3.14 loads ``msg`` and ``self`` with one combined instruction before ``.getter``."""
+
+    def accepts(self, msg: Any) -> bool:
+        pair = (msg, self.getter)
+        return pair[1]("ns", "k", default=None) is not None
+
+
+class _CellSelfOuter(_Service):
+    """A nested function also uses ``self``, so the method loads it with ``LOAD_DEREF``."""
+
+    def accepts(self, msg: Any) -> bool:
+        later = lambda: self  # noqa: E731
+        return self.getter("ns", "k", default=None) is not None and later is not None
+
+
+class _CellSelfNested(_Service):
+    """Only the nested function reads ``self.getter``, through its closure cell."""
+
+    def accepts(self, msg: Any) -> bool:
+        read = lambda: self.getter("ns", "k", default=None)  # noqa: E731
+        return read() is not None
+
+
+class _Slotted:
+    """``getter`` is held in a slot, so a static lookup on the instance finds the slot's
+    descriptor on the class rather than the value."""
+
+    __slots__ = ("getter",)
+
+    def __init__(self, getter: Any) -> None:
+        self.getter = getter
+
+    def accepts(self, msg: Any) -> bool:
+        return self.getter("ns", "k", default=None) is not None
+
+
+class _ClassReader:
+    reader = staticmethod(state_get)
+
+    @classmethod
+    def accepts(cls, msg: Any) -> bool:
+        return cls.reader("ns", "k", default=None) is not None
+
+
+class _HarmlessClassReader:
+    reader = staticmethod(_sync_pred)
+
+    @classmethod
+    def accepts(cls, msg: Any) -> bool:
+        return bool(cls.reader(msg))
+
+
+def _calls_a_classmethod(msg: Any) -> bool:
+    return _ClassReader.accepts(msg)
+
+
+def _calls_a_harmless_classmethod(msg: Any) -> bool:
+    return _HarmlessClassReader.accepts(msg)
+
+
+class _UsesAClassmethod(_ClassReader):
+    """A method that calls an inherited classmethod off ``self``, which binds ``cls`` to this
+    class."""
+
+    def check(self, msg: Any) -> bool:
+        return bool(self.accepts(msg))
+
+
+class _HarmlessUsesAClassmethod(_HarmlessClassReader):
+    def check(self, msg: Any) -> bool:
+        return bool(self.accepts(msg))
+
+
+def _reads_getter_off_first(holder: Any, msg: Any) -> bool:
+    return holder.getter("ns", "k", default=None) is not None
+
+
+class _PartialInClass(_Service):
+    """A ``functools.partial`` and a ``functools.partialmethod`` in the class dict, which Python
+    3.14 binds to the instance as it binds a function."""
+
+    check = functools.partial(_reads_getter_off_first)
+    check_method = functools.partialmethod(_reads_getter_off_first)
+
+
+_PARTIAL_HOLDER = _PartialInClass(state_get)
+_HARMLESS_PARTIAL_HOLDER = _PartialInClass(lambda *a, **k: None)
+
+
+def _calls_a_class_partial(msg: Any) -> bool:
+    return _PARTIAL_HOLDER.check(msg)
+
+
+def _calls_a_class_partialmethod(msg: Any) -> bool:
+    return _PARTIAL_HOLDER.check_method(msg)
+
+
+def _calls_harmless_class_partials(msg: Any) -> bool:
+    return _HARMLESS_PARTIAL_HOLDER.check(msg) and _HARMLESS_PARTIAL_HOLDER.check_method(msg)
+
+
+class _ClassBodySelf(_Service):
+    """A class body nested in the method reads ``self`` with ``LOAD_FROM_DICT_OR_DEREF``."""
+
+    def accepts(self, msg: Any) -> bool:
+        class _Inner:
+            reader = self.getter
+
+        return _Inner.reader("ns", "k", default=None) is not None
+
+
+class _OwnDictFunction(_Service):
+    """``reader`` lives in the instance's own ``__dict__``, so Python calls it unbound, and the
+    method passes ``self`` to it by hand."""
+
+    def __init__(self, getter: Any) -> None:
+        super().__init__(getter)
+        self.reader = _reads_getter_off_first
+
+    def accepts(self, msg: Any) -> bool:
+        return bool(self.reader(self, msg))
+
+
+class _ClsHelper:
+    """A classmethod that passes ``cls`` by hand to a plain function held on the class."""
+
+    getter = staticmethod(state_get)
+    helper = _reads_getter_off_first
+
+    @classmethod
+    def accepts(cls, msg: Any) -> bool:
+        return bool(cls.helper(cls, msg))
+
+
+class _ReaderMeta(type):
+    def reader(cls, msg: Any) -> bool:
+        return cls.getter("ns", "k", default=None) is not None  # type: ignore[attr-defined]
+
+
+class _MetaReader(metaclass=_ReaderMeta):
+    """``cls.reader`` is a metaclass method, which Python binds to the class."""
+
+    getter = staticmethod(state_get)
+
+    @classmethod
+    def accepts(cls, msg: Any) -> bool:
+        return cls.reader(msg)
+
+
+def _names_state_get(holder: Any, msg: Any) -> bool:
+    return state_get("ns", "k", default=None) is not None
+
+
+class _PartialMethodOffClass:
+    pm = functools.partialmethod(_names_state_get)
+
+
+def _calls_a_partialmethod_off_a_class(msg: Any) -> bool:
+    return bool(_PartialMethodOffClass.pm(None, msg))
+
+
+def _reads_getter_with_extra(holder: Any, extra: Any, msg: Any) -> bool:
+    return holder.getter("ns", "k", default=None) is not None
+
+
+class _PlaceholderPartial(_Service):
+    """A partial whose first slot is ``functools.Placeholder``, which the bound instance fills."""
+
+    check = functools.partial(_reads_getter_with_extra, functools.Placeholder, "x")
+
+
+class _ShadowedDict:
+    """An author ``__dict__`` property: the walk's static lookups must not run it."""
+
+    @property
+    def __dict__(self) -> Any:  # type: ignore[override]
+        raise RuntimeError("an author __dict__ ran")
+
+    def accepts(self, msg: Any) -> bool:
+        return msg is not None
+
+
+_SHADOWED = _ShadowedDict()
+
+
+def _calls_a_shadowed_dict_method(msg: Any) -> bool:
+    return _SHADOWED.accepts(msg)
+
+
+def _wide_class(getter: Any) -> Any:
+    """A class whose method loads ``self.getter`` with a name index past 255, so an
+    ``EXTENDED_ARG`` comes before its ``LOAD_ATTR``. Its module is this one."""
+    wide = ", ".join(f"self.a{i}" for i in range(300))
+    source = (
+        "class _Wide:\n"
+        "    def __init__(self, getter):\n"
+        "        self.getter = getter\n"
+        "    def accepts(self, msg):\n"
+        "        if msg is None:\n"
+        f"            return ({wide})\n"
+        "        return self.getter('ns', 'k', default=None) is not None\n"
+    )
+    namespace: dict[str, Any] = {"__name__": __name__}
+    exec(source, namespace)
+    return namespace["_Wide"](getter)
+
+
+def _loads_before(method: Any, attribute: str) -> str:
+    """The instruction right before ``method``'s first ``LOAD_ATTR attribute``, as ``dis`` lists it."""
+    import dis
+
+    instructions = list(dis.get_instructions(method))
+    for previous, ins in zip(instructions, instructions[1:], strict=False):
+        if ins.opname == "LOAD_ATTR" and ins.argval == attribute:
+            return previous.opname
+    raise AssertionError(f"{attribute} is not loaded")
+
+
+def test_the_shapes_below_hold_the_bytecode_they_name() -> None:
+    """The control for the tests below: each class compiles to the load it is named for, so a
+    pass there is not a shape that never reached the walk's blind spot."""
+    assert _loads_before(_PairLoad.accepts, "getter") == "LOAD_FAST_BORROW_LOAD_FAST_BORROW"
+    assert _loads_before(_CellSelfOuter.accepts, "getter") == "LOAD_DEREF"
+    assert _loads_before(_wide_class(None).accepts, "getter") == "EXTENDED_ARG"
+    inner = next(c for c in _ClassBodySelf.accepts.__code__.co_consts if hasattr(c, "co_code"))
+    assert _loads_before(inner, "getter") == "LOAD_FROM_DICT_OR_DEREF"
+    bound_partial: Any = _PARTIAL_HOLDER.check  # Python 3.14 binds a partial to the instance
+    assert bound_partial.__self__ is _PARTIAL_HOLDER
+
+
+@pytest.mark.parametrize(
+    ("pred", "accessor"),
+    [
+        (_calls_a_global_instance_method, "state_get"),
+        (functools.partial(_Service.accepts, _Service(state_get)), "state_get"),
+        (functools.partial(_Service.accepts, _Service(response_get)), "response_get"),
+        (_PairLoad(state_get).accepts, "state_get"),
+        (_CellSelfOuter(state_get).accepts, "state_get"),
+        (_CellSelfNested(state_get).accepts, "state_get"),
+        (_wide_class(state_get).accepts, "state_get"),
+        (_Slotted(state_get).accepts, "state_get"),
+        (_calls_a_classmethod, "state_get"),
+        (_UsesAClassmethod().check, "state_get"),
+        (_OwnDictFunction(state_get).accepts, "state_get"),
+        (_ClsHelper.accepts, "state_get"),
+        (_MetaReader.accepts, "state_get"),
+        (_calls_a_partialmethod_off_a_class, "state_get"),
+        (_PlaceholderPartial(state_get).check, "state_get"),
+        (_calls_a_class_partial, "state_get"),
+        (_calls_a_class_partialmethod, "state_get"),
+        (_ClassBodySelf(state_get).accepts, "state_get"),
+    ],
+    ids=[
+        "global_instance_method",
+        "partial_of_unbound_method",
+        "partial_of_unbound_method_response",
+        "combined_two_local_load",
+        "load_deref_self",
+        "nested_closure_self",
+        "extended_arg_self",
+        "slots_attribute",
+        "classmethod_cls_reader",
+        "classmethod_off_self",
+        "own_dict_function_passed_self",
+        "classmethod_passes_cls",
+        "metaclass_method",
+        "partialmethod_off_a_class",
+        "placeholder_partial",
+        "partial_in_class_dict",
+        "partialmethod_in_class_dict",
+        "class_body_cell_self",
+    ],
+)
+def test_a_run_scoped_read_through_self_or_cls_fails_validate(
+    tmp_path: Path, pred: Any, accessor: str
+) -> None:
+    """Engine PR 3347 left these unseen: a module-level instance's method called unbound
+    (``FILTER.check(msg)``, ``partial(Cls.m, obj)``), Python 3.14's combined two-local load, a
+    ``self`` read through ``EXTENDED_ARG`` or ``LOAD_DEREF``, a ``__slots__`` attribute, and a
+    classmethod's ``cls.reader``. Each now refuses at validate."""
+    reg = _reg(tmp_path)
+    reg.handler_accepts["h"] = pred
+    with pytest.raises(WiringError, match="run-scoped state") as exc:
+        reg.validate()
+    assert accessor in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "pred",
+    [
+        _calls_a_harmless_global_instance_method,
+        functools.partial(_Service.accepts, _HARMLESS_SERVICE),
+        _PairLoad(lambda *a, **k: None).accepts,
+        _CellSelfOuter(lambda *a, **k: None).accepts,
+        _CellSelfNested(lambda *a, **k: None).accepts,
+        _wide_class(lambda *a, **k: None).accepts,
+        _Slotted(lambda *a, **k: None).accepts,
+        _calls_a_harmless_classmethod,
+        _HarmlessUsesAClassmethod().check,
+        _calls_harmless_class_partials,
+        _ClassBodySelf(lambda *a, **k: None).accepts,
+        _OwnDictFunction(lambda *a, **k: None).accepts,
+        _PlaceholderPartial(lambda *a, **k: None).check,
+        _calls_a_shadowed_dict_method,
+    ],
+    ids=[
+        "global_instance_method",
+        "partial_of_unbound_method",
+        "combined_two_local_load",
+        "load_deref_self",
+        "nested_closure_self",
+        "extended_arg_self",
+        "slots_attribute",
+        "classmethod_cls_reader",
+        "classmethod_off_self",
+        "partials_in_class_dict",
+        "class_body_cell_self",
+        "own_dict_function_passed_self",
+        "placeholder_partial",
+        "shadowed_dict_not_run",
+    ],
+)
+def test_a_harmless_read_through_self_or_cls_still_validates(tmp_path: Path, pred: Any) -> None:
+    """The control for the test above: the same shapes reaching no accessor still validate."""
+    reg = _reg(tmp_path)
+    reg.handler_accepts["h"] = pred
+    reg.validate()
+
+
+def _countdown(holder: Any, n: int, msg: Any) -> bool:
+    return holder.step(n - 1, msg) if n else msg is not None
+
+
+def _ping(holder: Any, msg: Any) -> bool:
+    return bool(holder.pong(msg))
+
+
+def _pong(holder: Any, msg: Any) -> bool:
+    return bool(holder.ping(msg))
+
+
+class _RecursivePartialMethods:
+    """A partialmethod that reads itself off ``self``, and two that read each other."""
+
+    step = functools.partialmethod(_countdown)
+    ping = functools.partialmethod(_ping)
+    pong = functools.partialmethod(_pong)
+
+
+_RECURSIVE = _RecursivePartialMethods()
+
+
+def _calls_recursive_partialmethods(msg: Any) -> bool:
+    return _RECURSIVE.step(3, msg) and _RECURSIVE.ping(msg)
+
+
+def _reads_state_through_a_recursive_partialmethod(holder: Any, n: int, msg: Any) -> bool:
+    if n:
+        return holder.again(n - 1, msg)
+    return state_get("ns", "k", default=None) is not None
+
+
+class _RecursiveStateReader:
+    again = functools.partialmethod(_reads_state_through_a_recursive_partialmethod)
+
+
+_RECURSIVE_STATE = _RecursiveStateReader()
+
+
+def _calls_a_recursive_state_reader(msg: Any) -> bool:
+    return _RECURSIVE_STATE.again(2, msg)
+
+
+def test_a_self_or_sibling_referencing_partialmethod_validates(tmp_path: Path) -> None:
+    """The walk visits each partialmethod once, so one that reads itself or a sibling off
+    ``self`` validates as origin/main did, rather than refusing on a RecursionError."""
+    reg = _reg(tmp_path)
+    reg.handler_accepts["h"] = _calls_recursive_partialmethods
+    reg.validate()
+
+
+def test_a_recursive_partialmethod_that_reads_state_still_fails_validate(tmp_path: Path) -> None:
+    """The control for the test above: the same recursive shape that names ``state_get`` is
+    still refused, for what it reads and not for the walk failing."""
+    reg = _reg(tmp_path)
+    reg.handler_accepts["h"] = _calls_a_recursive_state_reader
+    with pytest.raises(WiringError, match="run-scoped state") as exc:
+        reg.validate()
+    assert "state_get" in str(exc.value)
+
+
+def test_an_unset_slot_still_validates(tmp_path: Path) -> None:
+    """A slot that was never set has no value to follow, and reading it must not crash validate."""
+    unset = _Slotted.__new__(_Slotted)
+    reg = _reg(tmp_path)
+    reg.handler_accepts["h"] = unset.accepts
+    reg.validate()
+
+
 def test_a_walk_that_raises_is_a_configuration_problem(tmp_path: Path) -> None:
     # Author code that runs during the walk (an object's own __class__) and raises is refused as a
     # WiringError naming the exception type only, never a raw traceback out of validate().

@@ -94,8 +94,16 @@ trailers, or the next batch's header, on it (`_ENVELOPE` in `validate.py` names 
 borrows a slot-bearing structure under another message code (`ADT^A01^MFN_M01`). Under the same
 code, MSH-9.2 decides: a dropped segment in `MFN^M02^MFN_M01` is refused, because `MFN_M02` is a
 structure of its own, while some same-code borrows keep the exemption, at least `PGL^PC7^PGL_PC6`
-in 2.5, a Z event with no structure of that name in `hl7apy`, such as `QBP^Z44^QBP_Q15` in 2.5, and a
-table 0003 event with none, such as `MFN^M14^MFN_M01` or even `MFN^A01^MFN_M01`. The exact
+in 2.5, a site-defined Z event (`Z` and two capital letters or digits, trailing spaces
+allowed), such as `QBP^Z44^QBP_Q15` in 2.5 or `QBP^Z74^QBP_Q15`, whether or not table 0003 lists
+it, and a table 0003 event code of the borrowed structure's family, which this check takes to
+mean the same first letter as the structure's own event and, in both directions, a digit second
+where that event has one and a letter second where it has a letter (`MFR^M02^MFR_M01`). That
+test is only a proxy for the event's family, so at least `MFN^M14^MFN_M01` and
+`QBP^Q01^QBP_Q15` keep the exemption too. A Z-led value that is no such code
+(`MFN^Zebra^MFN_M01`), table 0003's `Varies` placeholder, and a table 0003 event of another
+family by that test (`MFN^A01^MFN_M01`, `PGL^P01^PGL_PC6`) get none. Which non-Z events count
+follows that message version's table 0003 as `hl7apy` ships it. The exact
 rule is in `_exempts_defined_segments` in [`validate.py`](../messagefoundry/parsing/validate.py).
 Where the slot is required and its group is present, `hl7apy`'s own check
 refuses at least some such messages, since the slot is never filled (`Missing required child ...

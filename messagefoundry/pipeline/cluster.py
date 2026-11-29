@@ -1023,7 +1023,9 @@ class ClusterCoordinator(Protocol):
         On **Postgres**: every claim path is guarded fail-CLOSED (an unvalidatable claim declines, which
         is free — the row stays PENDING), and every TERMINAL resolve is guarded fail-OPEN with a re-pend
         fallback (a rejected resolve rolls the whole disposition back and returns the row to PENDING, so
-        the residue is a duplicate rather than a strand). Deliberately UNGUARDED there: writes that
+        the residue is a duplicate rather than a strand). The on-promotion
+        ``recover_inflight_on_promotion`` carries the fail-CLOSED claim guard (BACKLOG #5759).
+        Deliberately UNGUARDED there: writes that
         return a row to PENDING (``release_claimed`` / ``reschedule_claimed`` — fencing those would turn
         a permitted duplicate into a forbidden strand), the cross-owner stranded-lease reclaim that runs
         as the first statement of the same claim transaction, the bring-up dead-letter sweeps, and the

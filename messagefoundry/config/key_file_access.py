@@ -101,7 +101,12 @@ def _absent(path: str) -> bool:
 
 
 def key_file_problem(
-    path: str, *, what: str, remedy: str, absent_ok: bool = False, engine_owned: bool = False
+    path: str,
+    *,
+    what: str,
+    remedy: str | Callable[[], str],
+    absent_ok: bool = False,
+    engine_owned: bool = False,
 ) -> str | None:
     """Why the engine may not use the key file at ``path``, or ``None`` when it may.
 
@@ -111,8 +116,9 @@ def key_file_problem(
     (vault BACKLOG #5656, #5657). On POSIX it also refuses a file owned by an account
     other than the engine's own or root, and a directory holding it that such an account owns or
     that a group or other may write with no sticky bit. ``what`` names the file for
-    the operator and ``remedy`` says what to do about it; the reason never carries the file's
-    contents. With ``absent_ok``, a missing file passes: the loader that opens it refuses it and
+    the operator and ``remedy`` says what to do about it, or is called for that text only when a
+    problem is reported, so a remedy that reads the system costs nothing on a pass; the reason
+    never carries the file's contents. With ``absent_ok``, a missing file passes: the loader that opens it refuses it and
     says why, which is the fault the operator needs to hear about. With ``engine_owned``, the file is
     one only the engine writes, and on Windows its owner must be the engine, SYSTEM or
     Administrators (vault BACKLOG #5657). It prints and logs nothing:
@@ -125,7 +131,10 @@ def key_file_problem(
     if "\x00" in path:
         # No file can carry this name, and the stat calls below raise ValueError on it rather than
         # the OSError the access check reports. Refused as unexaminable, never passed as absent.
-        return f"{what} is not restricted: its path could not be examined (a NUL in it). {remedy}"
+        return (
+            f"{what} is not restricted: its path could not be examined (a NUL in it). "
+            f"{_remedy_text(remedy)}"
+        )
     if absent_ok and _absent(path):
         return None
     problem = broad_access_problem(Path(path), engine_owned=engine_owned)
@@ -133,7 +142,11 @@ def key_file_problem(
         return None
     if isinstance(problem, UncheckedProblem):
         return f"{what} could not be fully checked: {problem}"
-    return f"{what} is not restricted: {problem}. {remedy}"
+    return f"{what} is not restricted: {problem}. {_remedy_text(remedy)}"
+
+
+def _remedy_text(remedy: str | Callable[[], str]) -> str:
+    return remedy if isinstance(remedy, str) else remedy()
 
 
 def connection_key_files(

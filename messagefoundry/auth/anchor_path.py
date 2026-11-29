@@ -41,6 +41,18 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, cast
 
+# The DACL walk is shared with config/wiring.py's and restricted_file.py's readers, so it sits in
+# the leaf, which config/ reaches without loading the auth package (BACKLOG #5622).
+from messagefoundry.win32_sid import ACCESS_ALLOWED_ACE_TYPE as ACCESS_ALLOWED_ACE_TYPE
+from messagefoundry.win32_sid import GRANTING_ACE_TYPES
+from messagefoundry.win32_sid import DaclWalk as DaclWalk
+from messagefoundry.win32_sid import dacl_aces as dacl_aces
+from messagefoundry.win32_sid import dacl_entries as dacl_entries
+from messagefoundry.win32_sid import dacl_entry_fields as dacl_entry_fields
+
+#: The leaf's set under the name this module's readers import it by.
+_GRANTING_ACE_TYPES = GRANTING_ACE_TYPES
+
 log = logging.getLogger(__name__)
 
 #: The kernel's own limit is 40 on Linux (``MAXSYMLINKS``); Windows allows 63 reparse hops. The walk
@@ -149,10 +161,6 @@ WIN_DIR_MASK = (
     | 0x10000000  # GENERIC_ALL
 )
 
-#: ACE types that can GRANT a right in a DACL. Type 0 is the only one the reader parses in full. A
-#: callback or object allow entry grants conditionally, so the reader cannot say whether it applies.
-ACCESS_ALLOWED_ACE_TYPE = 0x00
-_GRANTING_ACE_TYPES = frozenset({0x00, 0x04, 0x05, 0x09, 0x0B})
 
 SYSTEM_SID = "S-1-5-18"
 ADMINISTRATORS_SID = "S-1-5-32-544"
@@ -466,12 +474,16 @@ def _strip_win_prefix(path: str) -> str | None:
             if prefix != "\\\\.\\" and not _verbatim_rest_is_plain(rest):
                 return None
             if rest[:4].upper() == "UNC\\":
-                return "\\\\" + rest[4:]
-            if len(rest) >= 2 and rest[1] == ":" and rest[0].isascii() and rest[0].isalpha():
-                return rest
-            if rest[:7].lower() == "volume{":
-                return "\\\\?\\" + rest
-            return None
+                stripped = "\\\\" + rest[4:]
+            elif len(rest) >= 2 and rest[1] == ":" and rest[0].isascii() and rest[0].isalpha():
+                stripped = rest
+            elif rest[:7].lower() == "volume{":
+                stripped = "\\\\?\\" + rest
+            else:
+                return None
+            # Stripped, a reserved name after the drive, share or volume (``NUL``, ``ca.pem.``)
+            # would be read by Win32's rules, and by abspath's, not as the name the open reads.
+            return None if ntpath.isreserved(stripped) else stripped
     return path
 
 
@@ -495,6 +507,42 @@ def _strip_nt_target(target: str) -> str | None:
     ):
         return None
     return _strip_win_prefix(target)
+
+
+#: The DOS device names, as ``ntpath.isreserved`` reads them. Win32 opens one as the device where
+#: it is the last name of the text it is given: every one of them, with or without an extension,
+#: on releases before Windows 11, and at least ``NUL`` on Windows 11 (measured on 10.0.26300). The
+#: walk probes each folder by its own text, so a folder of that name is probed as the device too.
+#: ``tests/test_anchor_path.py`` pins this to CPython's own list, so the two cannot drift.
+_DOS_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"{port}{n}" for port in ("COM", "LPT") for n in "123456789¹²³"}
+)
+
+
+def _is_dos_device_name(name: str) -> bool:
+    """Whether ``name`` is a DOS device name: its part before the first dot, trailing spaces
+    dropped, in any case (``NUL``, ``com1.pem``, ``Aux .txt``)."""
+    return name.partition(".")[0].rstrip(" ").upper() in _DOS_DEVICE_NAMES
+
+
+_DEVICE_NAME = "a name in the path is a DOS device name, which Windows may open as the device"
+_TRAILING = "a name in the path ends in a space or a dot"
+
+
+def walk_name_cause(name: str, child: str, *, device: bool) -> WalkCause | None:
+    """Why :func:`windows_chain` stops at the one ``name`` it reached as ``child``, before probing
+    it, or ``None``: a stream name, a name ending in a space or a dot, and, where ``device`` is set,
+    a DOS device name (:data:`_DOS_DEVICE_NAMES`). The walk's own copy of its name rules, so a
+    caller that clears a name with one probe instead of the walk reads the same rules.
+    ``config/wiring.py``'s config walk keeps a separate copy, without the device-name rule."""
+    if ":" in name:
+        return WalkCause.plain(_STREAM)
+    if name.endswith((" ", ".")) and name not in (".", ".."):
+        return WalkCause(f"{child!r} ends in a space or a dot", _TRAILING)
+    if device and _is_dos_device_name(name):
+        return WalkCause(f"{child!r}: {_DEVICE_NAME}", _DEVICE_NAME)
+    return None
 
 
 #: A probe answers ``(kind, link target or None)`` for one path, without following a final link.
@@ -542,8 +590,8 @@ _ERROR_FILE_NOT_FOUND = 2
 @functools.cache
 def _query_dos_device() -> Callable[[str, Any, int], int]:
     """``QueryDosDeviceW`` from a private ``kernel32`` handle, typed once, since a walk asks it for
-    every drive it meets and an ``sslcapath`` folder walks each entry. Private, so the argument
-    types set here never reach another module's ``ctypes.windll``. Windows only."""
+    every drive it meets and an ``sslcapath`` folder can walk many entries. Private, so the
+    argument types set here never reach another module's ``ctypes.windll``. Windows only."""
     if sys.platform != "win32":  # pragma: no cover - guard for the type checker on POSIX
         raise OSError("QueryDosDeviceW exists only on Windows")
     import ctypes
@@ -620,9 +668,14 @@ def windows_chain(
     *,
     volume_cause: Callable[[str], str | None] = _no_volume_cause,
     drive_target: Callable[[str], str | None] = _no_drive_target,
+    last_is_folder: bool = False,
 ) -> tuple[list[tuple[str, str]], WalkCause | None]:
     """The chain of ``(object path, kind)`` from the volume root to the anchor, and a cause when the
     walk could not finish. The cause is a :class:`WalkCause`, whose ``kind`` names no path.
+
+    ``last_is_folder`` says the open passes through the path's last name as a folder, as a caller
+    that walks the folder holding a file, or a folder whose entries a driver opens, does. A DOS
+    device name there is then refused too (:func:`walk_name_cause`).
 
     Win32 collapses ``.`` and ``..`` in the text before any link is followed, so each pass
     normalizes first. A link's target is spliced in: a relative one against the directory holding
@@ -659,12 +712,27 @@ def windows_chain(
       after the GUID.
     - A link or ``subst`` target with a device prefix other than an all-backslash ``\\\\?\\`` or
       ``\\??\\``, or a verbatim one the first rule refuses.
+    - A device-prefixed path, link target or ``subst`` target holding, after its drive, share or
+      volume, a name ``ntpath.isreserved`` reports: at least a DOS device name, a name ending in
+      a space or a dot, and one holding a ``:`` or a wildcard. A verbatim prefix skips Win32's
+      rules for those names, and a ``\\\\.\\`` prefix its device-name rule, so the open reads a
+      file named ``NUL`` where the stripped text reads the device.
+    - Any path, prefixed or not, that reaches a DOS device name (:data:`_DOS_DEVICE_NAMES`) as a
+      folder, or as its last name once a link or ``subst`` target is spliced in. The walk probes
+      and reads each object by its own Win32 text, which opens the device, where the open passes
+      through a folder of that name, and reads a file of it after a link. The caller's own last
+      name is walked, since the open reads the device there too, unless the caller walks a
+      folder the open passes through and says so (``last_is_folder``).
     - A relative path under a working directory whose first four characters are a device prefix,
       in any slashes: a rooted one (``\\x``); one under a working directory that strips to a bare
       drive, or keeps a ``\\\\?\\`` prefix with nothing after its drive or volume part; and one
       whose ``..`` or last name, read after the working directory's text, trips the second rule.
       Which object Win32 resolves there is not emulated, and any other such path is walked as
       normpath reads it.
+
+    These over-refuse: at least a device name a ``..`` after it removes under ``\\\\.\\``, a
+    last name the open reads as the device too once a link or ``subst`` drive is passed, and, on
+    Windows 11, the names it no longer reserves.
 
     A path that reaches a share ends with :data:`SHARE_CAUSE`."""
     full = _strip_win_prefix(path)
@@ -752,14 +820,16 @@ def windows_chain(
         cur = root
         spliced = False
         for i, name in enumerate(parts):
-            if ":" in name:
-                return chain, WalkCause.plain(_STREAM)
             child = ntpath.join(cur, name)
-            if name.endswith((" ", ".")) and name not in (".", ".."):
-                return chain, WalkCause(
-                    f"{child!r} ends in a space or a dot",
-                    "a name in the path ends in a space or a dot",
-                )
+            # A device name is refused where the open passes through it as a folder, or reads a
+            # file of that name after a link or a subst splice. The caller's own last name is the
+            # device for the open too, so it is walked unless the caller says the open passes
+            # through it (``last_is_folder``).
+            name_cause = walk_name_cause(
+                name, child, device=bool(hops) or i != len(parts) - 1 or last_is_folder
+            )
+            if name_cause is not None:
+                return chain, name_cause
             try:
                 kind, target = probe(child)
             except OSError as exc:
@@ -850,6 +920,45 @@ class PosixStat:
 POSIX_TRUSTED_FS = frozenset({"ext2", "ext3", "ext4", "xfs", "btrfs", "tmpfs"})
 
 
+def _posix_owner_finding(
+    obj: str, st: PosixStat, kind: str, owner_uids: frozenset[int]
+) -> ChainFinding | None:
+    """The chain rule's owner finding for one object: it must be owned by root or the engine."""
+    # Not named "trusted": CodeQL's clear-text-logging query read that word as a secret and
+    # followed it into a refusal's log line (alert 265; ADR 0034's 2026-10-03 amendment, rule 1).
+    if st.uid in owner_uids:
+        return None
+    return ChainFinding(
+        obj, kind, True, f"it is owned by uid {st.uid}, not root or the engine", owner=True
+    )
+
+
+def _posix_folder_write_finding(obj: str, st: PosixStat) -> ChainFinding | None:
+    """The chain rule's write finding for one folder: no group or other write bit, unless it is
+    sticky. In a sticky folder only an entry's owner can replace it, so the rule then judges the
+    entry below by its own owner instead (:func:`posix_path_verdict`)."""
+    if st.mode & 0o022 and not st.mode & stat.S_ISVTX:
+        return ChainFinding(obj, DIRECTORY, True, "group or others can write to it", writable=True)
+    return None
+
+
+def posix_folder_findings(path: str, st: PosixStat, *, euid: int) -> list[ChainFinding]:
+    """The chain rule's findings for ``path`` judged as one folder in a chain, from its own
+    ``lstat`` result ``st``: it must be a directory, not a link, owned by root or the engine (only
+    root when the engine runs as root), and carry no group or other write bit unless it is sticky.
+    The rule's other parts are left to the caller: the file system type check, and the owner of the
+    entry below a sticky folder, which the caller vets as an object in its own right. An empty list
+    means the folder passes. :func:`posix_path_verdict` applies the same owner and write tests."""
+    if not stat.S_ISDIR(st.mode):
+        return [ChainFinding(path, DIRECTORY, True, "it is not a directory")]
+    owner_uids = frozenset({0} if euid == 0 else {0, euid})
+    found = (
+        _posix_owner_finding(path, st, DIRECTORY, owner_uids),
+        _posix_folder_write_finding(path, st),
+    )
+    return [finding for finding in found if finding is not None]
+
+
 def posix_path_verdict(
     path: str,
     *,
@@ -872,7 +981,7 @@ def posix_path_verdict(
     ``..`` is the parent of the directory already reached, which holds no link, as the kernel does.
     POSIX ACLs need no extra read: with an ACL present, the group bits show the ACL mask. ``cwd``
     is called only for a relative path."""
-    trusted = {0} if euid == 0 else {0, euid}
+    trusted = frozenset({0} if euid == 0 else {0, euid})
     engine = f"uid {euid}"
     if not path.startswith("/"):
         path = posixpath.join(cwd() if callable(cwd) else cwd, path)
@@ -880,16 +989,9 @@ def posix_path_verdict(
     fs_seen: set[str] = set()
 
     def visit(obj: str, st: PosixStat, kind: str) -> None:
-        if st.uid not in trusted:
-            findings.append(
-                ChainFinding(
-                    obj,
-                    kind,
-                    True,
-                    f"it is owned by uid {st.uid}, not root or the engine",
-                    owner=True,
-                )
-            )
+        owned = _posix_owner_finding(obj, st, kind, trusted)
+        if owned is not None:
+            findings.append(owned)
         mounted = fstype_fn(obj)
         if mounted is None:
             if "?" not in fs_seen:
@@ -946,11 +1048,9 @@ def posix_path_verdict(
             child_st = lstat_fn(child)
         except OSError as exc:
             missing = exc
-        sticky = bool(cur_st.mode & stat.S_ISVTX)
-        if cur_st.mode & 0o022 and not sticky:
-            findings.append(
-                ChainFinding(cur, DIRECTORY, True, "group or others can write to it", writable=True)
-            )
+        writable = _posix_folder_write_finding(cur, cur_st)
+        if writable is not None:
+            findings.append(writable)
         elif (
             cur_st.mode & 0o022
             and child_st is not None
@@ -1115,133 +1215,6 @@ class WinHost:
     engine_sid: str | None
     admin_member: Callable[[str], bool | None]
     drive_target: Callable[[str], str | None]
-
-
-def dacl_entry_fields(entry: bytes) -> tuple[int, int, int] | str:
-    """``(type, flags, mask)`` of one DACL entry, from the bytes it is given, or what those bytes
-    are too short to hold. :func:`dacl_entries` gives an entry only its own bytes: up to its
-    AceSize, or up to the DACL's end where its AceSize runs past it, or its header alone where its
-    AceSize is below 4.
-
-    Only a granting entry's mask is read, and the mask is 0 for any other type. At least
-    :func:`evaluate_windows_object` and ``restricted_file.py``'s link and holder checks read
-    :class:`WinSecurity` entries, and each skips every type that grants nothing; a new reader that
-    needs a deny entry's rights cannot get them here. An entry of a type Windows does not define
-    may be its 4-byte header alone, so reading a mask from it would read the next entry, or past
-    the DACL. Every granting type carries its mask right after the header. An allow entry must also
-    hold its whole SID, which starts at offset 8 and is 8 bytes plus 4 per sub-authority; the SID's
-    second byte, at offset 9, counts them. :func:`dacl_aces` renders that SID once this answers.
-    Kept free of ctypes so every platform tests it."""
-    if len(entry) < 4:
-        return "too short to hold its header"
-    ace_type, flags = entry[0], entry[1]
-    if ace_type not in _GRANTING_ACE_TYPES:
-        return ace_type, flags, 0
-    if len(entry) < 8:
-        return "too short to hold its rights"
-    if ace_type == ACCESS_ALLOWED_ACE_TYPE and (len(entry) < 16 or len(entry) < 16 + 4 * entry[9]):
-        return "too short to hold its SID"
-    return ace_type, flags, int.from_bytes(entry[4:8], "little")
-
-
-#: The ACL revisions Windows defines, ACL_REVISION (2) to ACL_REVISION_DS (4). ``GetAce`` refuses
-#: a DACL of any other revision, and so does :func:`dacl_entries`.
-_ACL_REVISIONS = frozenset({2, 3, 4})
-
-
-@dataclass(frozen=True)
-class DaclWalk:
-    """What :func:`dacl_entries` read of one DACL.
-
-    ``entries`` holds ``(index, type, flags, mask, sid_offset)`` per entry read, where ``index`` is
-    the entry's place in the DACL and ``sid_offset`` is where an allow entry's SID starts in the
-    DACL's bytes, ``None`` for any other type. ``reason`` is the first reason the read is
-    incomplete, or ``None``. ``malformed`` holds the index of each granting entry whose own bytes
-    are too short for its rights or SID."""
-
-    entries: tuple[tuple[int, int, int, int, int | None], ...]
-    reason: str | None = None
-    malformed: tuple[int, ...] = ()
-
-
-def dacl_entries(acl: bytes) -> DaclWalk:
-    """Each entry of one DACL, read from that entry's own bytes only.
-
-    ``acl`` is the DACL's bytes from its start. The walk is bounded by the smaller of ``len(acl)``
-    and the header's own AclSize, so bytes past the DACL are never read as an entry, whatever the
-    caller copied. A revision Windows does not define reads no entry.
-
-    The walk steps from entry to entry by each one's own AceSize, as ``GetAce`` does. An entry is
-    read from its own bytes: up to its AceSize, or up to the bound where its AceSize runs past it,
-    or its header alone where its AceSize is below 4. Bytes after an entry are never read as part
-    of it, so an entry too short for its body never takes its rights or SID from the next entry. A
-    granting entry too short for its rights or SID is left out and recorded as malformed, and the
-    walk goes on. An AceSize that cannot be trusted stops the walk: one below 4 would make every
-    later index read the same entry again, or the next entry from inside this one, and one past the
-    bound gives no next entry. Kept free of ctypes so every platform tests it."""
-    if len(acl) < 8:
-        return DaclWalk((), "its DACL is too short to hold its header")
-    # ACL header: revision, sbz1 (bytes), AclSize, AceCount, sbz2 (words).
-    if acl[0] not in _ACL_REVISIONS:
-        return DaclWalk((), f"its DACL has revision {acl[0]}, which Windows does not define")
-    bound = min(len(acl), int.from_bytes(acl[2:4], "little"))
-    if bound < 8:
-        return DaclWalk((), "its DACL is too short to hold its header")
-    count = int.from_bytes(acl[4:6], "little")
-    entries: list[tuple[int, int, int, int, int | None]] = []
-    malformed: list[int] = []
-    reasons: list[str] = []
-    offset = 8
-    for index in range(count):
-        if offset + 4 > bound:
-            reasons.append(f"entry {index} of its DACL starts past the end of the DACL")
-            break
-        size = int.from_bytes(acl[offset + 2 : offset + 4], "little")
-        if size < 4:
-            reasons.append(f"entry {index} of its DACL is shorter than an entry header")
-            end = offset + 4
-        elif offset + size > bound:
-            reasons.append(f"entry {index} of its DACL runs past the end of the DACL")
-            end = bound
-        else:
-            end = offset + size
-        fields = dacl_entry_fields(acl[offset:end])
-        if isinstance(fields, str):
-            reasons.append(f"entry {index} of its DACL is {fields}")
-            if acl[offset] in _GRANTING_ACE_TYPES:
-                malformed.append(index)
-        else:
-            ace_type, flags, mask = fields
-            sid_offset = offset + 8 if ace_type == ACCESS_ALLOWED_ACE_TYPE else None
-            entries.append((index, ace_type, flags, mask, sid_offset))
-        if end != offset + size:
-            break
-        offset += size
-    return DaclWalk(tuple(entries), reasons[0] if reasons else None, tuple(malformed))
-
-
-def dacl_aces(
-    walk: DaclWalk, render: Callable[[int], str | None]
-) -> tuple[tuple[tuple[int, int, int, str], ...], str | None]:
-    """The :class:`WinSecurity` entries from a :func:`dacl_entries` walk, and the first reason the
-    read is incomplete.
-
-    ``render`` gives the text of the SID at an offset in the DACL, or ``None`` when it will not
-    render. An allow entry whose SID will not render is left out, its reason is kept when the walk
-    gave none, and the entries after it are still kept, so a definite grant after it still counts.
-    Kept free of ctypes so every platform tests it."""
-    aces: list[tuple[int, int, int, str]] = []
-    reason = walk.reason
-    for index, ace_type, flags, mask, sid_offset in walk.entries:
-        sid = ""
-        if sid_offset is not None:
-            parsed = render(sid_offset)
-            if parsed is None:
-                reason = reason or f"the SID in entry {index} of its DACL could not be read"
-                continue
-            sid = parsed
-        aces.append((ace_type, flags, mask, sid))
-    return tuple(aces), reason
 
 
 def windows_host_readers() -> WinHost:

@@ -82,6 +82,7 @@ __all__ = [
     "StripResult",
     "StripUpdate",
     "cutoff_for",
+    "log_unparsed_skips",
     "log_unwritable_skips",
     "run_strip_pass",
     "transform_strip_batch",
@@ -166,13 +167,32 @@ def log_unwritable_skips(message_ids: Sequence[object]) -> None:
     are selected again on every pass until their bodies are purged; the retention runner makes one
     call per distinct ``min_bytes`` threshold, so a pass may log more than one. It names the count
     and the first message id, never a byte of a body. Nothing is logged when none was skipped."""
+    _log_skips(
+        message_ids,
+        "HL7 bodies whose short MSH-2 leaves their delimiters not distinct, so they cannot be "
+        "written",
+    )
+
+
+def log_unparsed_skips(message_ids: Sequence[object]) -> None:
+    """Log, once per ``strip_embedded_documents`` call and at WARNING, the rows holding ``OBX`` it
+    took for HL7 and left as stored because they did not parse (``strip_documents``'
+    ``on_unparsed``, BACKLOG #5916, whose paragraph says which bodies it does not reach). A
+    document such a row holds stays past its strip window, so the skip must not be silent. It is
+    logged as :func:`log_unwritable_skips` is, for the same reasons: the count and the first
+    message id, never a byte of a body. Nothing is logged when none was skipped."""
+    _log_skips(message_ids, "bodies taken for HL7 that did not parse")
+
+
+def _log_skips(message_ids: Sequence[object], bodies: str) -> None:
+    # The one WARNING shape both skip kinds share: the count and the first id, no byte of a body.
     if not message_ids:
         return
     log.warning(
-        "document strip skipped %d stored HL7 bodies whose short MSH-2 leaves their delimiters "
-        "not distinct, so they cannot be written (first: message %s); any document they hold "
-        "stays past the strip window",
+        "document strip skipped %d stored %s (first: message %s); any document they hold stays "
+        "past the strip window",
         len(message_ids),
+        bodies,
         message_ids[0],
     )
 
@@ -224,10 +244,11 @@ async def run_strip_pass(
     A store-wide :class:`CipherError` from a batch's transform or from its ``write``, a
     cancellation, or a failure of ``report`` itself, is re-raised after a WARNING with the
     committed counts, which no audit row then records. The refused cells every batch's transform found are collected as the transform
-    finds them, even when that transform then raises; the unwritable rows are collected as each
-    transform returns, even when that batch's write then fails. They are audited by one
-    ``report`` call and logged by one :func:`log_unwritable_skips` call, after the loop (or, for the
-    report, in the handler that re-raises).
+    finds them, even when that transform then raises; the unwritable and unparsed rows are
+    collected as each transform returns, even when that batch's write then fails. They are audited
+    by one ``report`` call and logged by one :func:`log_unwritable_skips` and one
+    :func:`log_unparsed_skips` call, after the loop (or, for the report, in the handler that
+    re-raises).
 
     The scan is bounded by the loosest finite cutoff (the global one or the largest override; a
     keep-forever ``-inf`` never widens it), and the precise per-connection cutoff is re-checked per
@@ -239,6 +260,7 @@ async def run_strip_pass(
     messages = documents = reclaimed = 0
     failures: list[CellTagError] = []
     unwritable: list[object] = []
+    unparsed: list[object] = []
     after: StripCursor = None
     reported = False
     ended_early = read_failed = write_failed = False
@@ -308,6 +330,7 @@ async def run_strip_pass(
                 failed_writes_in_a_row = 0
             else:
                 unwritable.extend(batch.unwritable)
+                unparsed.extend(batch.unparsed)
                 if batch.outage:
                     # Every row that reached the key service got no verdict: an outage, which
                     # every later batch would meet too. End the call.
@@ -391,6 +414,7 @@ async def run_strip_pass(
         raise
     finally:
         log_unwritable_skips(unwritable)
+        log_unparsed_skips(unparsed)
     return StripResult(
         messages_stripped=messages,
         documents_stripped=documents,
@@ -426,12 +450,14 @@ def _log_early_end(
 @dataclass(frozen=True)
 class StripBatch:
     """What :func:`transform_strip_batch` made of one batch: the guarded write-backs it needs, the
-    refused cells, the ids of rows whose HL7 header cannot be written, and whether at least
+    refused cells, the ids of rows whose HL7 header cannot be written, the ids of rows left
+    as stored because they were taken for HL7 and did not parse (``unparsed``), and whether at least
     :data:`OUTAGE_MIN_ROWS` rows reached the key service and none got a verdict (``outage``)."""
 
     updates: list[StripUpdate]
     refused: list[CellTagError]
     unwritable: list[object]
+    unparsed: list[object]
     outage: bool
 
 
@@ -459,13 +485,16 @@ def transform_strip_batch(
     logged with the message id and the error's type only, and skipped. Any other
     :class:`CipherError` from ``encrypt`` is store-wide and is raised. A row whose HL7 header
     cannot be written and that holds an OBX whose ``OBX-2`` is ``ED`` is returned for
-    :func:`log_unwritable_skips`; one with no such OBX holds no document to report. A body holding no embedded document needs no write.
+    :func:`log_unwritable_skips`; one with no such OBX holds no document to report. A row holding
+    ``OBX`` taken for HL7 that did not parse is returned for :func:`log_unparsed_skips`. A body
+    holding no embedded document needs no write.
 
     ``refused_into``, when given, is the list the refused cells are appended to as they are found,
     and is returned as ``refused``, so a caller still holds them when a later row raises."""
     updates: list[StripUpdate] = []
     failures: list[CellTagError] = [] if refused_into is None else refused_into
     unwritable: list[object] = []
+    unparsed: list[object] = []
     asked = no_verdict = 0  # rows that reached the key service, and those it gave no verdict on
     for row in rows:
         message_id = row["id"]
@@ -502,6 +531,7 @@ def transform_strip_batch(
                 min_bytes=min_bytes,
                 content_type=content_types.get(channel_id),
                 on_unwritable=functools.partial(unwritable.append, message_id),
+                on_unparsed=functools.partial(unparsed.append, message_id),
             )
         except Exception as exc:
             # One row's own failure skips that row. The type only: an error raised over a body
@@ -530,4 +560,4 @@ def transform_strip_batch(
             continue
         updates.append(StripUpdate(message_id, stored, new_cell, n_docs, n_bytes))
     outage = asked >= OUTAGE_MIN_ROWS and no_verdict == asked
-    return StripBatch(updates, failures, unwritable, outage=outage)
+    return StripBatch(updates, failures, unwritable, unparsed, outage=outage)

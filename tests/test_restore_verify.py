@@ -664,7 +664,7 @@ async def test_full_verify_passes_on_a_good_unencrypted_archive(tmp_path) -> Non
     """A no-key (synthetic / no-PHI) instance still verifies PASS under ``full``. Nothing is sealed, so
     the decrypt pass has nothing to open and reports zero cells — a PASS that claims exactly that."""
     store, archive, ss = await _backup(tmp_path, None, allow_unencrypted=True)
-    res = await run_restore_verify(archive, store_settings=ss, full=True, allow_unencrypted=True)
+    res = await run_restore_verify(archive, store_settings=ss, full=True)
     assert res.status == "PASS", res.reason
     assert res.integrity_ok is True
     assert res.decrypted_cells == 0

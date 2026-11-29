@@ -262,7 +262,6 @@ def test_a_same_code_borrow_for_an_event_with_its_own_structure_gets_no_exemptio
         "MFN^ZZZ^MFN_M01",
         "MFN^Z44 ^MFN_M01",
         "MFN^M14^MFN_M01",
-        "MFN^A01^MFN_M01",
     ],
 )
 def test_the_own_structure_or_one_for_an_event_without_one_keeps_the_exemption(
@@ -270,14 +269,90 @@ def test_the_own_structure_or_one_for_an_event_without_one_keeps_the_exemption(
 ) -> None:
     """Control for the test above: a message with no MSH-9.3 borrows nothing and keeps it,
     padded or lower-case, as it did before this check; so does the structure MSH-9.1 and MSH-9.2
-    name, padded or lower-case in MSH-9.2, a site-defined Z event (the Z test is on the raw
-    MSH-9.2, so a trailing pad keeps it), and a same-code borrow for a table 0003 event with no
-    ``MFN_<event>`` structure in hl7apy (no MFN_M14, no MFN_A01). The last two are a known
-    limit: the standard gives M14 the MFN_Znn structure, and A01 is an ADT event."""
+    name, padded or lower-case in MSH-9.2, a site-defined Z event (the Z test strips trailing
+    spaces, so a trailing pad keeps it), and a same-code borrow for a table 0003 event of the
+    borrowed structure's letter with no ``MFN_<event>`` structure in hl7apy. The last is a known
+    limit: the standard gives M14 the MFN_Znn structure."""
     message = _MFN_M01.replace("MFN^M01^MFN_M01", msh_9)
     result = validate(message + "\rORC|NW|ORD1\r" + _PV1)
     assert result.ok, result.errors
     assert result.unvalidated_segments == (("ORC", 4), ("PV1", 5))
+
+
+@pytest.mark.parametrize(
+    "msh_9",
+    [
+        "MFN^Zebra^MFN_M01",
+        "MFN^Z4^MFN_M01",
+        "MFN^Varies^MFN_M01",
+        "MFN^A01^MFN_M01",
+        "MFN^Q11^MFN_M01",
+        "MFN^Z44\x1f^MFN_M01",
+        "MFN^Zab^MFN_M01",
+        "MFN^Z44\u3000^MFN_M01",
+    ],
+)
+def test_a_same_code_borrow_that_is_no_site_event_or_names_another_family_gets_none(
+    msh_9: str,
+) -> None:
+    """BACKLOG #5920 step 1, the remainder: a Z test now takes only a site-defined event code,
+    "Z" and two letters or digits, so ``Zebra`` and ``Z4`` fail it; table 0003's ``Varies`` is a
+    placeholder, not an event code; an event of another letter than the borrowed structure's own
+    (A01, Q11) is another message's. Only trailing spaces are stripped for the Z test, so a value
+    with a control or ideographic character after its code is no Znn code. NEGATIVE CONTROL: on
+    origin/main 6901bebc07f each kept the exemption, with ORC and PV1 listed in
+    unvalidated_segments."""
+    borrowed = _MFN_M01.replace("MFN^M01^MFN_M01", msh_9)
+    result = validate(borrowed + "\rORC|NW|ORD1\r" + _PV1)
+    assert not result.ok
+    assert result.errors == [
+        "segment ORC at line 4 has no place in this message's structure (and 1 more)"
+    ]
+    assert result.unvalidated_segments == ()
+
+
+@pytest.mark.parametrize(
+    ("msh_9", "version", "body", "listed"),
+    [
+        ("MFN^M01\t^MFN_M01", "2.5.1", _MFN_M01.split("\r", 1)[1] + "\rORC|NW|1", ("ORC", 4)),
+        ("MFN^M01\x1f^MFN_M01", "2.5.1", _MFN_M01.split("\r", 1)[1] + "\rORC|NW|1", ("ORC", 4)),
+        ("MFN^Z82^MFN_M01", "2.5.1", _MFN_M01.split("\r", 1)[1] + "\rORC|NW|1", ("ORC", 4)),
+        ("MFN^Z73^MFN_M01", "2.5.1", _MFN_M01.split("\r", 1)[1] + "\rORC|NW|1", ("ORC", 4)),
+        ("QBP^Z74^QBP_Q15", "2.5", "QPD|Z74^Query|Q1\rPID|1||1^^^A||DOE^J\rRCP|I", ("PID", 3)),
+        (
+            "PGL^Z74^PGL_PC6",
+            "2.7",
+            "PID|1||1^^^A^MR||DOE^J\rGOL|AD|20260101|G1^Goal|1\rLOC|L1^Loc||C",
+            ("LOC", 4),
+        ),
+    ],
+)
+def test_a_borrow_main_accepted_keeps_the_exemption(
+    msh_9: str, version: str, body: str, listed: tuple[str, int]
+) -> None:
+    """Manager decisions on b20019, each a refusal at a7fab79 of a message origin/main accepted:
+    the own event is stripped of any whitespace, as hl7apy does with no MSH-9.3 (decision 1); a
+    Z event a structure under another code is named for (RSP_Z82, QBP_Z73, RTB_Z74) is still a
+    site-defined Z event (decision 2); and so is one the version's table 0003 lists, Z74 in 2.7
+    (decision 4). NEGATIVE CONTROL: at a7fab79 each was refused."""
+    head = "MSH|^~\\&|A|B|C|D|20260101||" + msh_9 + "|N1|P|" + version + "\r"
+    result = validate(head + body)
+    assert result.ok, result.errors
+    assert result.unvalidated_segments == (listed,)
+
+
+def test_a_master_file_response_borrowing_a_sibling_event_keeps_the_exemption() -> None:
+    """Review round-54bec12e16: MFN, MFK, MFQ and MFR share the M events, so a staff master-file
+    response under MFR_M01 for M02 keeps the "any HL7 segment" exemption: hl7apy has no MFR_M02,
+    and M02 is of MFR_M01's own family by the letter test."""
+    message = (
+        "MSH|^~\\&|A|B|C|D|20260101||MFR^M02^MFR_M01|N1|P|2.5\r"
+        "MSA|AA|Q1\rQRD|20260101|R|I|Q1|||1^RD|STF|MFI|DEPT\r"
+        "MFI|STF||UPD|||NE\rMFE|MAD|1||S1^Staff|CE\rSTF|S1|S1^^^A\rPRA|S1"
+    )
+    result = validate(message)
+    assert result.ok, result.errors
+    assert result.unvalidated_segments == (("STF", 6), ("PRA", 7))
 
 
 def test_the_structure_lookup_keeps_no_sender_text() -> None:
@@ -333,6 +408,18 @@ def test_a_structure_serving_several_events_keeps_the_exemption_for_each(msh_9: 
     assert result.ok, result.errors
     assert result.unvalidated_segments == (("LOC", 4),)
     assert validate(head + "2.5.1" + _PGL).errors == [
+        "segment LOC at line 4 has no place in this message's structure"
+    ]
+
+
+@pytest.mark.parametrize("msh_9", ["PGL^P01^PGL_PC6", "PGL^P03^PGL_PC6"])
+def test_a_patient_accounting_event_under_a_care_plan_structure_gets_no_exemption(
+    msh_9: str,
+) -> None:
+    """Review round-f872368757: P01 and P03 are patient-accounting events, not PGL_PC6's PCn
+    family, so a letter match alone does not keep the exemption; a digit after it differs."""
+    head = "MSH|^~\\&|A|B|C|D|20260101||" + msh_9 + "|N1|P|2.5"
+    assert validate(head + _PGL).errors == [
         "segment LOC at line 4 has no place in this message's structure"
     ]
 

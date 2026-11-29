@@ -215,6 +215,7 @@ from messagefoundry.store.store import (
     KeyedAuditEvidenceStore,
     LockoutCounter,
     LockoutIncrement,
+    LoginSuccessAnswer,
     PasskeyCounts,
     PasskeyRowMalformed,
     PendingFactorAnchor,
@@ -445,6 +446,12 @@ class _RotationStoreError(Exception):
         super().__init__("session rotation refused")
         self.old_revoked = old_revoked
         self.reason = reason
+
+
+class _AccountChangedAfterProof(Exception):
+    """The revoke cause :meth:`AuthService._revoke_rotated_shielded` logs when ``verify_mfa``'s
+    post-rotation clear found the account gone or changed since its re-read (BACKLOG #5782). It is
+    never raised: the revoke takes a cause and logs its class, so this names that event there."""
 
 
 def _warn_if_corpus_unreadable(path: str | None) -> None:
@@ -764,8 +771,10 @@ def _client_limiter_key(client: str | None) -> str:
 
     It only folds the text uvicorn hands over; which forwarded address is the client stays
     uvicorn's call (ADR 0151 D-1). A zone id is kept on an address that is neither loopback nor
-    IPv4-mapped. At least the sign-in failure-burst signal and the HTTP listener's intake limiter
-    key the raw address text without this fold."""
+    IPv4-mapped. At least the sign-in failure-burst signal keys the raw address text without this
+    fold. The HTTP listener's intake limiter does not use this key: it keys its own, by rules
+    ``transports.http_listener`` states at ``_peer_budget_key``, ``_budget_key`` and the
+    ``trusted_proxies`` walk (BACKLOG #5525)."""
     return _host_key(client) if client else "unknown"
 
 
@@ -1564,7 +1573,13 @@ class Elevation:
       was good and the session rotated, but the deferred lockout clear could not establish the
       account, so the re-auth asked the store to end the rotated session; its ``auth.reauth``
       row's ``session_ended`` says whether that revoke landed, and when it did not, the rotated
-      session may still exist, its token never handed back. Or (the TOTP and
+      session may still exist, its token never handed back. Or
+      (:meth:`AuthService.verify_mfa`, BACKLOG #5782) the code was good and the session rotated,
+      but its counter clear or ``auth.mfa_verified`` row was refused, or the account changed after
+      the proof, so it asked the store to end the rotated session; the
+      ``auth.session_rotation_failed`` row with ``after_rotation`` says in ``revokes_landed``
+      whether that revoke landed, and when it did not, the rotated session may still exist, its
+      token never handed back. Or (the TOTP and
       passkey legs, BACKLOG #3068) the session or its account went while the leg waited on the
       directory lookup, the account queue or the proof check, with the proof checked or not. Or
       (:meth:`AuthService.verify_mfa`, a directory account, BACKLOG #3780) the account's lookup keys
@@ -3304,9 +3319,12 @@ _TotpMoved = Literal["factor_removed", "factor_replaced", "factor_unverified"]
 class _CodeMatch:
     """Set by :meth:`AuthService._verify_second_factor` when the code MATCHED a factor, whether or
     not its spend then succeeded. A ``False`` with ``matched`` set failed its spend, a replay or a
-    factor changed under the check; one without it is a wrong code (BACKLOG #3780 item 1)."""
+    factor changed under the check; one without it is a wrong code (BACKLOG #3780 item 1).
+    ``unspent`` is the reason a matching recovery code was refused before its spend by the
+    ``before_spend`` check (BACKLOG #5783), so it is neither spent nor charged."""
 
     matched: bool = False
+    unspent: _TotpMoved | None = None
 
 
 @dataclass(frozen=True)
@@ -13427,9 +13445,10 @@ class AuthService:
         rotation's own load and re-key, for an Unverifiable answer. A cause's message may carry a
         row value there (CLAUDE.md section 9), so the WARNING names the cause's class and the
         session's 12-character ref only, with no message and no traceback; the traceback goes at
-        DEBUG. Its wording says the rotation did not complete, which holds for every such caller,
-        and names no window, since the rotation's own revoke happens after the window closed and a
-        ceremony may have none."""
+        DEBUG. Its wording says the ceremony did not complete, which holds for every such caller,
+        :meth:`verify_mfa`'s success writes after its rotation included (BACKLOG #5782), and names
+        no window, since the rotation's own revoke happens after the window closed and a ceremony
+        may have none."""
         refused: list[str] = []
         for token_hash in (old_hash, new_hash):
             if token_hash is None:
@@ -13445,7 +13464,7 @@ class AuthService:
         )
         if stamped:
             _log.warning(
-                "auth: a stamped session's rotation did not complete, on %s (session %s); %s",
+                "auth: a stamped session's ceremony did not complete, on %s (session %s); %s",
                 type(cause).__name__,
                 old_hash[:_SESSION_REF_LEN],
                 outcome,
@@ -14130,8 +14149,9 @@ class AuthService:
             _STAMP_WINDOW.reset(reset)
 
     async def _revoke_stamped_shielded(self, token_hash: str, cause: BaseException) -> bool:
-        """:meth:`_revoke_unrotated` for a stamped hash, from a stamp window or from the rotation's
-        own Unverifiable branches, run to completion through a cancel the way
+        """:meth:`_revoke_unrotated` for a stamped hash, from a stamp window, from the rotation's
+        own Unverifiable branches, or for the ROTATED hash :meth:`verify_mfa` ends after a refused
+        success write (BACKLOG #5782), run to completion through a cancel the way
         :func:`_write_through_cancellation` runs a refused sign-in's rows; a cancel that lands
         meanwhile is re-raised after it, so that cancel then replaces the caller's exception, as it
         does for :func:`_write_through_cancellation`'s own callers. ``True`` when the revoke
@@ -14504,14 +14524,16 @@ class AuthService:
         return None if opened is None else opened.enrolment
 
     async def _totp_enrolment_moved(
-        self, verified: _TotpEnrolment, current: VerifiedUser, *, checked: VerifiedUser
+        self, verified: _TotpEnrolment | None, current: VerifiedUser, *, checked: VerifiedUser
     ) -> _TotpMoved | None:
         """Why the TOTP factor :meth:`verify_mfa` checked a code against is no longer the one row
         ``current`` holds, or ``None`` when it still is: ``"factor_removed"`` (turned off),
         ``"factor_unverified"`` (``current``'s cell does not open, checked first, so an
         unopenable cell is never read as a change) or ``"factor_replaced"`` (enrolled again, told
         apart by the stamp or the opened secret). ``verified`` is the reading taken before the
-        check, from ``checked``'s cell, which :meth:`verify_mfa` requires to have opened.
+        check, from ``checked``'s cell, or ``None`` when that cell did not open (BACKLOG #5783):
+        then no secret was read to compare, so a ``current`` whose TOTP columns moved is
+        ``"factor_replaced"`` when its stamp moved and ``"factor_unverified"`` otherwise, unopened.
         BACKLOG #3068, #3780.
 
         A ``current`` that stores the very columns ``checked`` stored, on, the same stamp and the
@@ -14522,6 +14544,11 @@ class AuthService:
             return "factor_removed"
         if _same_totp_columns(checked, current):
             return None
+        if verified is None:
+            # Every enable stamps afresh, so a moved stamp is a re-enrolment, unopened.
+            if current.totp_enrolled_at != checked.totp_enrolled_at:
+                return "factor_replaced"
+            return "factor_unverified"
         enrolment_now = await self._totp_enrolment(current)
         if enrolment_now is None:
             return "factor_unverified"
@@ -19025,29 +19052,70 @@ class AuthService:
             # the row still holds it. Every enable stamps ``totp_enrolled_at`` afresh, as
             # ``replace_totp_enrolment``'s compare-and-set relies on, and the opened secret is
             # compared too, so two enrolments sharing a stamp still differ. Neither moves under a
-            # store-key rotation, which re-encrypts the cell, so a rotation refuses nothing.
+            # store-key rotation, which re-encrypts the cell, so a rotation refuses nothing, except
+            # where the cell did not open below: with no secret to compare, a rotation during the
+            # check reads as ``factor_unverified``.
             # The ONE open of the cell for this request (BACKLOG #5781): the code is checked
             # against the secret it opened, and the after-check comparisons open a cell only when
             # the row's TOTP columns moved from ``checked``'s.
             checked = user
             opened = await self._opened_totp_enrolment(checked)
+            verified_enrolment: _TotpEnrolment | None
+            before_spend: Callable[[], Awaitable[_TotpMoved | None]] | None = None
+            # What the pre-spend read below found: the row, or the answer it already audited.
+            spend_read: list[VerifiedUser | Elevation] = []
             if opened is None:
-                # The cell did not open (logged by _opened_totp_enrolment), so nothing after the
-                # check could tell whether the code proved the factor the row holds then. Refused
-                # before the check, so no code is spent and nothing is charged, even where a later
-                # open would succeed (BACKLOG #3929 review): a recovery code spent here was lost.
-                await self._audit(
-                    "auth.mfa_failed",
-                    actor=user.username,
-                    detail=_json({"reason": "factor_unverified"}),
-                    client=client,
-                )
-                return Elevation()
-            verified_enrolment = opened.enrolment
+                # The cell did not open (logged by _opened_totp_enrolment). Owner ruling
+                # 2026-11-28 (BACKLOG #5783): a valid recovery code still signs in, so the check
+                # runs with no secret and only the recovery codes can match. A TOTP-shaped code
+                # (digits and spaces alone, which no dashed recovery code is) cannot be judged, so
+                # it is refused as before the ruling, before the check and uncharged on this leg.
+                # The combined sign-in still charges it as a wrong code.
+                digits = "".join(code.split())  # an app may show the code as two groups
+                if digits.isascii() and digits.isdigit():
+                    await self._audit(
+                        "auth.mfa_failed",
+                        actor=user.username,
+                        detail=_json({"reason": "factor_unverified"}),
+                        client=client,
+                    )
+                    return Elevation()
+                opened = _OpenedTotp(checked, (checked.totp_enrolled_at, None), None)
+                verified_enrolment = None
+
+                async def before_spend() -> _TotpMoved | None:
+                    # No secret was read to compare after the check, so a matched recovery code is
+                    # asked about the holder and its TOTP columns right before its spend: a row
+                    # moved from ``checked``'s, a lost session or a lock spends no code. A move
+                    # after this read can still leave the code spent and then refused.
+                    try:
+                        current = await self._factor_holder_current(
+                            token,
+                            actor=checked.username,
+                            event="auth.mfa_failed",
+                            client=client,
+                            report_lock=True,
+                        )
+                    except Exception:  # noqa: BLE001 - a failed read spends nothing, never raised
+                        _log.exception("verify_mfa: the holder read before a recovery spend raised")
+                        return "factor_unverified"
+                    spend_read.append(current)
+                    if isinstance(current, Elevation):
+                        return "factor_unverified"
+                    return await self._totp_enrolment_moved(None, current, checked=checked)
+
+            else:
+                verified_enrolment = opened.enrolment
             match = _CodeMatch()
             try:
                 proved = await self._verify_second_factor(
-                    user, code, opened=opened, client=client, arrived=arrived, match=match
+                    user,
+                    code,
+                    opened=opened,
+                    client=client,
+                    arrived=arrived,
+                    match=match,
+                    before_spend=before_spend,
                 )
             except CipherError:
                 # The check opens no cell: it is handed the secret opened above. A CipherError from
@@ -19061,6 +19129,20 @@ class AuthService:
                 )
                 return Elevation()
             del opened  # the plaintext is not held past the check it was opened for
+            if match.unspent is not None:
+                # A matching recovery code refused before its spend (BACKLOG #5783): it proved a
+                # code, so nothing is charged, and it is not spent, so it still signs in later. A
+                # lost session or a lock was answered and audited by the read itself.
+                read = spend_read[-1] if spend_read else user
+                if isinstance(read, Elevation):
+                    return read
+                await self._audit(
+                    "auth.mfa_failed",
+                    actor=read.username,
+                    detail=_json({"reason": match.unspent}),
+                    client=client,
+                )
+                return Elevation()
             if proved:
                 # BACKLOG #3068: the verify awaited (a recovery-code walk is argon2 work off the
                 # loop), and a revocation or a disable needs no queue to land. So the session, the
@@ -19127,23 +19209,23 @@ class AuthService:
                     token, user, client=client, factor_checked=True
                 ):
                     return Elevation(session_lost=True)
-                # ORDER-CRITICAL: this whole write group lands against the OLD hash, and only then
-                # does the session rotate. Moving any of them after the rotation writes NOTHING and
+                # ORDER-CRITICAL: the session stamps below land against the OLD hash, and only then
+                # does the session rotate. Moving a stamp after the rotation writes NOTHING and
                 # reports success — every session stamp UPDATE is rowcount-blind. The group is not
                 # all-or-nothing: a stamp whose seal is refused ends the session (BACKLOG #2592),
                 # and a factor stamp written before a refused reauth stamp stays on the revoked row.
-                # So each refusal check must stay ahead of record_login_success, the
-                # auth.mfa_verified row, the rotation and the address record below it.
-                # The 2nd factor is now satisfied; clear the failure counter, and on any session but
-                # an OIDC one also seed the step-up window (the session has completed password +
-                # MFA). (Initial enrollment has no factor to verify, so this never fires there —
-                # keeping the enrollment step-up gate honest, WP-14.)
+                # So each refusal check must stay ahead of the rotation, and of the success writes
+                # and the address record after it.
+                # The 2nd factor is now satisfied; on any session but an OIDC one also seed the
+                # step-up window (the session has completed password + MFA). (Initial enrollment
+                # has no factor to verify, so this never fires there — keeping the enrollment
+                # step-up gate honest, WP-14.)
                 # The window from this stamp to the rotation (_stamp_to_rotation) says what an
                 # exception in it does to the stamped hash and to the answer.
                 elevation = Elevation(session_lost=True)
                 async with self._stamp_to_rotation(
                     ceremony="mfa_verify", actor=user.username, client=client
-                ) as window:
+                ):
                     async with self._sealed_stamp(hash_token(token)) as factor_stamp:
                         await self._store.mark_session_mfa_verified(hash_token(token))
                     if factor_stamp.refused:
@@ -19167,20 +19249,26 @@ class AuthService:
                             # BACKLOG #2592: as above, the session has been ended.
                             return Elevation(session_lost=True)
                         self._restart_new_ip_dedupe(hash_token(token))
-                    await self._store.record_login_success(user.id, now=now, audits=())
-                    await self._window_audit(
-                        window, "auth.mfa_verified", actor=user.username, client=client
-                    )
                     elevation = await self._elevated(
                         token, ceremony="mfa_verify", actor=user.username, client=client
                     )
-                if elevation.ok:
-                    # vault BACKLOG #2145: the factor is proved from this address. Recorded INSIDE
-                    # the account's queue: a local ``login`` classifies under the same queue, so a
-                    # sign-in queued behind this one finds the address written rather than reading
-                    # NEW and writing a spurious ``auth.login_new_ip`` row and notice. Kerberos, OIDC
-                    # and passkey legs take no queue, so on those that race stays open.
-                    await self._mark_login_address_known(user.id, client)
+                if elevation.token is None:  # not ``ok``, spelled so mypy narrows the token below
+                    return elevation
+                # BACKLOG #5782: the counter clear and the auth.mfa_verified row come AFTER the
+                # rotation, as confirm_mfa_enrollment's success row does, so a session revoked
+                # before the rotation, or lost at it, leaves neither on record. Neither is a
+                # session stamp, so neither is keyed on the old hash. A revoke after the rotation
+                # is not seen (_mfa_verified_after_rotation says so).
+                if not await self._mfa_verified_after_rotation(
+                    elevation.token, user, now=now, client=client
+                ):
+                    return Elevation(session_lost=True)
+                # vault BACKLOG #2145: the factor is proved from this address. Recorded INSIDE
+                # the account's queue: a local ``login`` classifies under the same queue, so a
+                # sign-in queued behind this one finds the address written rather than reading
+                # NEW and writing a spurious ``auth.login_new_ip`` row and notice. Kerberos, OIDC
+                # and passkey legs take no queue, so on those that race stays open.
+                await self._mark_login_address_known(user.id, client)
                 return elevation
             # BACKLOG #3780 item 1: a self-service disable or re-enrolment takes no queue, and either
             # clears what the check spends, so a CORRECT code whose factor was turned off or
@@ -19231,6 +19319,113 @@ class AuthService:
                 user, "second_step", failure, client=client, audit_detail=None, factor="first_step"
             )
             return Elevation()
+
+    async def _mfa_verified_after_rotation(
+        self, rotated: str, user: UserRecord, *, now: float, client: str | None
+    ) -> bool:
+        """Record :meth:`verify_mfa`'s success once the session has rotated: the failure counters
+        cleared, then the ``auth.mfa_verified`` row (BACKLOG #5782). ``True`` when the row landed.
+
+        The clear is a compare-and-set against ``user``, the row read before the factor stamp
+        (:func:`~messagefoundry.store.store.full_authentication_snapshot`, as the re-auth's deferred
+        clear makes it, BACKLOG #5900). The rotation waits for the account's re-proof lock, so a
+        failure or lock another session commits in that wait must survive the clear: then
+        (``lockout_changed``) nothing is cleared, and the row is still written, since the code was
+        proved. An account gone or changed (enablement, provider, directory id or session epoch)
+        is no full authentication, so the rotated session is ended and this returns ``False``.
+
+        A refused write fails closed, as the stamp window does before the rotation
+        (:meth:`_stamp_to_rotation`): ANY exception revokes the ROTATED session, best effort,
+        shielded from a cancel and tried once more if refused, unless a cancel lands during a
+        refused first attempt. A refusal :func:`_rotation_store_errors` names, at either
+        write, and the success row's own ``CipherError`` (on ``vault_transit``, the audit-chain MAC
+        under a Transit Outage) are then answered: ``auth.session_rotation_failed`` is written
+        softly with ``after_rotation`` set, and this returns ``False``, so the ceremony answers
+        ``session_lost``. Every other exception is re-raised after the revoke. A cancel that lands
+        during the revoke is re-raised after it, so no ``auth.session_rotation_failed`` row is then
+        written, here or when the account changed.
+
+        Known costs. When the row is the write refused, the counters stay cleared, since that clear
+        has committed; the code was proved, so the clear is not false, and clearing last would
+        instead leave a success row for an ended session. The rotation already ran the session cap
+        for the rotated session, so at the cap a refusal here may also have ended the account's
+        oldest full session, as ``confirm_mfa_enrollment`` records for its own refused enable. A
+        revoke that lands after the rotation and before these writes is not seen: the success is
+        recorded and the token handed back no longer authenticates."""
+        rotated_hash = hash_token(rotated)
+        auditing = False
+        answer: LoginSuccessAnswer | None = None
+        try:
+            answer = await self._store.record_login_success(
+                user.id, now=now, expected=full_authentication_snapshot(user), audits=()
+            )
+            if answer in ("written", "lockout_changed"):
+                if answer == "lockout_changed":
+                    _log.info(
+                        "a TOTP verify of account id %r found its lockout state changed since its "
+                        "re-read, so it cleared nothing",
+                        user.id,
+                    )
+                auditing = True
+                await self._audit("auth.mfa_verified", actor=user.username, client=client)
+        except (Exception, asyncio.CancelledError) as exc:
+            revoked = await self._revoke_rotated_shielded(rotated_hash, exc)
+            audit_refused = auditing and isinstance(exc, CipherError)
+            account_unverified = (
+                not auditing
+                and isinstance(exc, RowSealError | RowSealUnverifiableError)
+                and exc.kind == USER_KIND
+            )
+            if account_unverified:
+                # The account's record failed its seal, or Vault transit could not verify it, at
+                # the clear: reported as the re-auth's deferred clear reports it, and answered,
+                # since verify_mfa never raises for a bad row.
+                if isinstance(exc, RowSealError):
+                    await self._user_seal_failed(user.id)
+                elif isinstance(exc, RowSealUnverifiableError):
+                    await self._user_seal_unverifiable(user.id, exc)
+            elif not (audit_refused or isinstance(exc, _rotation_store_errors())):
+                raise
+            await self._audit_rotation_failed(
+                ceremony="mfa_verify",
+                actor=user.username,
+                client=client,
+                failure={
+                    "reason": "audit_refused"
+                    if audit_refused
+                    else "account_unverified"
+                    if account_unverified
+                    else _rotation_failure_reason(exc),
+                    "revokes_landed": revoked,
+                    "after_rotation": True,
+                },
+            )
+            return False
+        if answer in ("written", "lockout_changed"):
+            return True
+        # An account gone or changed since the re-read is no full authentication. Outside the try,
+        # so an exception from this revoke or row is not taken for a refused write.
+        revoked = await self._revoke_rotated_shielded(rotated_hash, None)
+        await self._audit_rotation_failed(
+            ceremony="mfa_verify",
+            actor=user.username,
+            client=client,
+            failure={"reason": answer, "revokes_landed": revoked, "after_rotation": True},
+        )
+        return False
+
+    async def _revoke_rotated_shielded(
+        self, rotated_hash: str, cause: BaseException | None
+    ) -> bool:
+        """Revoke a session :meth:`verify_mfa` rotated and will not hand back (BACKLOG #5782),
+        through :meth:`_revoke_stamped_shielded`, once more if the first revoke did not land, as
+        ``confirm_mfa_enrollment`` retries its own (BACKLOG #3025), unless a cancel lands during a
+        refused first attempt. ``True`` when one landed. A cancel that lands during either attempt
+        is re-raised after that attempt, as :meth:`_revoke_stamped_shielded` re-raises one."""
+        why = cause if cause is not None else _AccountChangedAfterProof()
+        if await self._revoke_stamped_shielded(rotated_hash, why):
+            return True
+        return await self._revoke_stamped_shielded(rotated_hash, why)
 
     async def _code_owes_nothing_to_oidc_session(
         self, session: SessionRecord, user: UserRecord, *, client: str | None
@@ -19719,10 +19914,13 @@ class AuthService:
         client: str | None = None,
         arrived: float | None = None,
         match: _CodeMatch | None = None,
+        before_spend: Callable[[], Awaitable[_TotpMoved | None]] | None = None,
     ) -> bool:
         """True iff ``code`` is the user's current TOTP **or** an unused recovery code (consumed on
-        match). TOTP is checked first, and a TOTP success does no argon2 work; a refused TOTP
-        replay still pays the recovery-code walk (ADR 0170). Recovery codes are argon2id-hashed and
+        match). An ``opened`` with no secret checks the recovery codes alone. ``before_spend``,
+        when given, is asked once a recovery code matched and before it is spent; a reason it
+        returns refuses the code unspent, recorded on ``match.unspent`` (BACKLOG #5783). TOTP is
+        checked first, and a TOTP success does no argon2 work; a refused TOTP replay still pays the recovery-code walk (ADR 0170). Recovery codes are argon2id-hashed and
         single-use. Codes never collide (TOTP is 6 digits; recovery codes are dashed alphanumerics).
 
         ``opened`` is the caller's one open of ``user``'s TOTP cell, the one its seal covered
@@ -19811,6 +20009,13 @@ class AuthService:
         if matched < 0 or totp_refused:
             # A refused TOTP code never spends a recovery code, even one it somehow matched.
             return False
+        if before_spend is not None:
+            refusal = await before_spend()
+            if refusal is not None:
+                if match is not None:
+                    match.matched = True
+                    match.unspent = refusal
+                return False
         if match is not None:
             match.matched = True
         # Atomic compare-and-delete: only the caller that actually removes the hash wins, so a
@@ -21104,9 +21309,10 @@ class AuthService:
             # #1638 the password step no longer clears it, so without this line a passkey-only account's
             # password failures would shed only by waiting the lockout window out.
             #
-            # Sited before ``_elevated`` rotates the session for the same reason the group in
-            # ``verify_mfa`` is -- though this write targets the USER row, not the session, so it is
-            # ordering by parity rather than by necessity.
+            # Sited before ``_elevated`` rotates the session. This write targets the USER row, not
+            # the session, so the order is not forced. ``verify_mfa`` moved its own clear and row
+            # after the rotation (BACKLOG #5782); this leg has not followed, so a session lost at
+            # the rotation here still leaves a success on record.
             await self._store.record_login_success(user.id, now=now, audits=())
             await self._window_audit(
                 window, "auth.webauthn_verified", actor=user.username, client=client

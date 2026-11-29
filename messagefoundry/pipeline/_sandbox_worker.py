@@ -585,27 +585,19 @@ def _run_one(
 
 def _encode_sends(result: object) -> object:
     """``result`` with every :class:`Send` carrying its message as an exact ``str``, encoded here
-    so its user code runs inside the caller's run context and exception arms (BACKLOG #5890).
+    so its user code runs inside the caller's run context and exception arms (BACKLOG #5890), by
+    ``wiring.send_text``.
 
     A list stays a list and a single item a single item. An exact ``str`` copy also stops a ``str``
     subclass's own methods running later in the codec. A result holding an inadmissible item is
     left as it is, so the codec refuses it before any ``encode()`` runs, in ``_partition``'s order."""
-    from messagefoundry.config.wiring import Send, handler_item_fault
+    from messagefoundry.config.wiring import Send, exact_send, handler_item_fault
 
     items = result if isinstance(result, list) else [result]
     if any(handler_item_fault(item) is not None for item in items):
         return result
 
-    def encoded(item: object) -> object:
-        if not isinstance(item, Send) or type(item.message) is str:
-            return item
-        message = item.message
-        text = message if isinstance(message, str) else message.encode()
-        if not isinstance(text, str):
-            raise TypeError(f"Send message encoded to {type(text).__name__}, expected a str")
-        return Send(item.to, str.__str__(text))
-
-    encoded_items = [encoded(item) for item in items]
+    encoded_items = [exact_send(item) if isinstance(item, Send) else item for item in items]
     return encoded_items if isinstance(result, list) else encoded_items[0]
 
 
@@ -668,8 +660,8 @@ def _respond(registry: Any, req: Any, code_sets: Any, broker: _Broker | None = N
         except MemoryError:
             raise  # main() answers it and recycles the worker
         except (Exception, SystemExit) as exc:  # noqa: BLE001 — user code met while describing
-            # A value's own methods can still run here, outside _run_one's arms: a str subclass in a
-            # SetMeta or SetState value, say. Report it as that Handler's error rather than end the
+            # A value's own methods can still run here, outside _run_one's arms: a dict subclass's
+            # items() in a SetState value, say. Report it as that Handler's error rather than end the
             # worker (BACKLOG #5890), with a sys.exit() in mode=off's words.
             from messagefoundry.pipeline.wiring_runner import UserCodeCalledSysExit
 

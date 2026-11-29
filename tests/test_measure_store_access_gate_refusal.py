@@ -83,10 +83,16 @@ def _run(host: str, tmp_path: Path, script: str) -> dict[str, object]:
     return result
 
 
-def _lift(variables: list[str], functions: list[str]) -> str:
-    """PowerShell that dot-sources the named assignments and functions out of the script's AST."""
-    names = ", ".join(_psq(v) for v in variables)
-    funcs = ", ".join(_psq(f) for f in functions)
+def _lift(variables: list[str], functions: list[str], optional: tuple[str, ...] = ()) -> str:
+    """PowerShell that dot-sources the named assignments and functions out of the script's AST.
+
+    A name in ``optional`` is lifted when the script has it and skipped when it does not, so a
+    case can run against a copy of the script from before a helper existed.
+    """
+    # An optional name is tried as both an assignment and a function; whichever it is not is skipped.
+    names = ", ".join(_psq(v) for v in [*variables, *optional])
+    funcs = ", ".join(_psq(f) for f in [*functions, *optional])
+    maybe = ", ".join(_psq(o) for o in optional)
     return f"""
 $ErrorActionPreference = 'Stop'
 $errs = $null
@@ -95,13 +101,13 @@ if (@($errs).Count) {{ throw "the script does not parse: $($errs[0])" }}
 foreach ($var in @({names})) {{
   $set = $ast.Find({{ $args[0] -is [System.Management.Automation.Language.AssignmentStatementAst] -and
       $args[0].Left.Extent.Text -eq ('$' + $var) }}, $false)
-  if (-not $set) {{ throw "missing assignment `${{var}}" }}
+  if (-not $set) {{ if (@({maybe}) -contains $var) {{ continue }}; throw "missing assignment `${{var}}" }}
   . ([scriptblock]::Create($set.Extent.Text))
 }}
 foreach ($name in @({funcs})) {{
   $def = $ast.Find({{ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
       $args[0].Name -eq $name }}, $true)
-  if (-not $def) {{ throw "missing function $name" }}
+  if (-not $def) {{ if (@({maybe}) -contains $name) {{ continue }}; throw "missing function $name" }}
   . ([scriptblock]::Create($def.Extent.Text))
 }}
 """
@@ -143,6 +149,45 @@ ConvertTo-Json -Compress -InputObject @{{
 """
     )
     return _run(host, tmp_path, script)
+
+
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+@pytest.mark.parametrize(
+    ("line", "refused"),
+    [
+        (_REFUSAL[1], True),
+        (_SKIPPED[1], False),
+        (_WARN_MODE[1], False),
+        (
+            "WARNING messagefoundry.auth.service: no enabled Administrator can sign in without an"
+            " outside identity service",
+            False,
+        ),
+    ],
+    ids=["refusal", "skipped-warning", "warn-mode-warning", "census-warning"],
+)
+def test_the_wait_counts_only_the_refusal_as_a_refused_start(
+    tmp_path: Path, host: str, line: str, refused: bool
+) -> None:
+    """BACKLOG #5658, read through the wait alone. Only ``Wait-ForGateRefusal``, the two variables
+    it has always read and the log seam are required; the helpers the fix added are lifted when
+    present. So this runs against the script from before the fix, where a warning that carries the
+    gate's clause, from an engine that went on to start, returned a refused start."""
+    script = _lift(
+        ["GateRefusal", "StartRefused"],
+        ["Wait-ForGateRefusal"],
+        optional=("GateLetStart", "Test-GateRefusalLine", "Get-Excerpt"),
+    ) + (
+        f"""
+$script:LogLines = @({_psq(json.dumps([line]))} | ConvertFrom-Json)
+function Update-OwnerSample([string]$Phase) {{ }}
+function Get-LogMatches {{ param([string]$Pattern) @($script:LogLines | Select-String -Pattern $Pattern) }}
+function Add-Reading([string]$Text) {{ }}
+$WaitSeconds = 2
+ConvertTo-Json -Compress -InputObject @{{ refused = [bool](Wait-ForGateRefusal 'the first start') }}
+"""
+    )
+    assert _run(host, tmp_path, script)["refused"] is refused
 
 
 def test_the_engine_still_words_the_gate_lines_so() -> None:

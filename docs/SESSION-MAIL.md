@@ -21,8 +21,11 @@ hook.
 ## Status: LIVE on every config root, and verified end to end through the installed hook
 
 **Read the config, not this line, before relying on it** -- a status sentence in a document is exactly
-the observation that goes stale without saying so. The drain is registered on **both `SessionStart` and
-`Stop`**, in **every config root on this machine**. Measure that rather than trusting this paragraph:
+the observation that goes stale without saying so. The installer registers the drain on **`SessionStart`,
+`UserPromptSubmit` and `Stop`**, in every config root it finds. A root gets those rows only when the
+installer runs there, so a root where it has not run since the `UserPromptSubmit` row was added on
+2026-11-29 has the `SessionStart` and `Stop` rows and not that one. Measure it rather than trusting
+this paragraph:
 
 ```powershell
 pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Status
@@ -43,6 +46,25 @@ exists -- unreachable.
 > siblings. The count is **deleted rather than bumped to six**, because six goes stale the way five
 > did -- a root is created by a person on a whim and counted by a tool on demand. Bumping it would buy
 > one correct sentence and leave the next reader the same trap.
+
+**When mail is shown.** At `SessionStart`, mail that was waiting before the session arrived. At
+`UserPromptSubmit`, mail that landed while the session sat idle, so it is in context for the turn the
+prompt starts. At `Stop`, mail that landed during the turn, and this is the only event that consumes.
+Before 2026-11-29 the drain had no `UserPromptSubmit` row, so mail that landed while a session was idle
+was shown only at the end of the next turn, too late to act on in it. Measured that day: a reply queued
+at 01:40:12Z, the owner's prompt after it, and the mail shown only by the `Stop` drain at 01:41:42Z.
+`UserPromptSubmit` is non-consuming, like `SessionStart`, so mail shown there is shown again, and
+consumed, at that turn's `Stop`: the duplicate described in [Showing is not
+consuming](#showing-is-not-consuming). The `Stop` frame then says that some of its messages may be
+repeats; like any `Stop` delivery, it re-invokes the model. The drain costs
+about 0.7 s per prompt on the host where that measurement was taken, run against its live spool on
+2026-11-29. The retention sweeps do not run there: the drain's own sizing comment gives 7 to 14 s for
+a full-budget pass, which would delay the prompt, so a `UserPromptSubmit` drain skips them and leaves
+them to the next `SessionStart` or `Stop`. **The `UserPromptSubmit` row is tested
+against fixture settings and fixture mail only. The end-to-end verification below predates it and does
+not cover it.** **A session that never takes a turn is still not reached**: no
+hook fires while a session sits idle with nobody typing, and the tier that tried to cover that window is
+retired (see the urgent-tier paragraph below).
 
 The coordination banner (`scripts/worktree/session-context.ps1`) is a *different* hook that shares the
 `SessionStart` event and is deliberately still absent. **Install one tier at a time with
@@ -197,7 +219,8 @@ at the first drain of its box after the switch is removed. Its receipt then read
 `observedUtc`, **even if a session was shown that message before OFF went up**, so that receipt does
 not prove the message was never seen. The drain says OFF is up as context at
 SessionStart. At Stop it says so on stderr, because output there would re-wake the session, and the
-model does not receive stderr from a hook that exits 0. The switch takes effect in **already-running**
+model does not receive stderr from a hook that exits 0. At UserPromptSubmit it also uses stderr, so a
+standing switch is not added to context on every prompt. The switch takes effect in **already-running**
 sessions, which an environment variable cannot, and that is the point of it being a file. Delete it
 to resume.
 
@@ -539,7 +562,7 @@ sweep used to read only the current worktree's box, so the only boxes it ever re
 still being drained.
 
 **Widening it gave the first pass a five-week backlog, and the drain is killed at 20 seconds.** The
-hook is registered with `"timeout": 20` on `SessionStart` and on `Stop` in every config root. A pass
+installer registers the hook with `"timeout": 20` on each of its rows, wherever it has run. A pass
 killed there renders nothing at all -- no counter block, no partial line -- and a pass cut short
 inside the message loop never reaches `receipts/`, the largest class of all. So the record that grows
 fastest would be the one that silently never drains.
@@ -734,7 +757,7 @@ cannot re-arm itself.
 The reason is structural. The rewake belongs to the process **Claude Code itself spawned** and is
 tracking by hook id. A watcher that re-spawned itself would produce a grandchild whose exit code no one
 is listening to, so self-re-arming does not work and is not attempted. After one delivery the watcher
-is done and the session falls back to the `SessionStart`/`Stop` drain until the next arming event.
+is done and the session falls back to the default drain until the next arming event.
 
 **Re-arming is therefore a hook's job, not the watcher's.** Two further traps are recorded in the
 script's own header and repeated here only as pointers, not restated: the rewake fires on exit code 2
@@ -902,11 +925,12 @@ and would fail silently there.
 [the section above](#the-urgent-tier-is-one-shot-and-that-is-a-real-limitation). The default drain does
 not depend on it, so this blocks the urgent tier only, not the channel.
 
-**4. The `Stop`-event cost is accepted, but only for this shape.** The drain is wired on `SessionStart`
-and `Stop` and deliberately **not** on `PreToolUse`. Measured on this repo's recent transcripts: 19.0
-tool calls per turn at the mean, and roughly 366ms per `PreToolUse` invocation of which about 267ms is
-bare `pwsh` startup that no tuning removes. `Stop` pays that once per turn for the same practical
-latency on anything that is not urgent. Any proposal to move the drain to a per-tool-call event has to
+**4. The `Stop`-event cost is accepted, but only for this shape.** The drain is wired on `SessionStart`,
+`UserPromptSubmit` and `Stop` and deliberately **not** on `PreToolUse`. Measured on this repo's recent
+transcripts: 19.0 tool calls per turn at the mean, and roughly 366ms per `PreToolUse` invocation of
+which about 267ms is bare `pwsh` startup that no tuning removes. `Stop` and `UserPromptSubmit` each run
+one drain per turn instead; what a `UserPromptSubmit` drain costs, and what it buys, is under [When mail
+is shown](#status-live-on-every-config-root-and-verified-end-to-end-through-the-installed-hook). Any proposal to move the drain to a per-tool-call event has to
 re-argue that number.
 
 ---

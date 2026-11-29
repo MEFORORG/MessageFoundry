@@ -29,12 +29,14 @@ from messagefoundry.config.settings import BackupSettings, StoreSettings
 from messagefoundry.pipeline.dr_backup import (
     BackupRunner,
     _count_tables,
+    _decrypt_check,
     _integrity_check,
     run_restore,
     run_restore_verify,
 )
 from messagefoundry.store import MessageStore
 from messagefoundry.store.crypto import generate_key, make_cipher
+from tests.test_restore_verify import _flip_one_aead_byte
 
 _REPO = Path(__file__).resolve().parents[1]
 
@@ -81,6 +83,46 @@ def test_a_bare_file_uri_opens_a_stand_in_under_a_hash_directory(tmp_path: Path)
     assert _count_tables(real) == {"t": 3}
     assert _integrity_check(real) == (True, "ok")
     assert not stand_in.exists()
+
+
+@pytest.mark.parametrize("hazard", _URI_HAZARDS)
+async def test_the_decrypt_walk_reads_the_real_snapshot_under_a_hazard_directory(
+    tmp_path: Path, hazard: str
+) -> None:
+    """BACKLOG #5301, the ``_decrypt_check`` limb: the full verify's cipher walk opens the snapshot
+    it was handed. Under a bare ``file:`` URI, ``#`` cut the path and the walk read an empty
+    stand-in, zero cells and a PASS on a snapshot whose sealed body no longer decrypts; ``%41``
+    decoded to another name, which does not exist, so the open itself failed. Here the real file
+    holds sealed cells and then one with a flipped GCM tag byte: the walk must count cells on the
+    clean file, FAIL the damaged one, and create nothing beside it."""
+    _refuse_a_hazardous_tmp_path(tmp_path)
+    data_dir = tmp_path / f"snap{hazard}dir"
+    data_dir.mkdir()
+    db = data_dir / "msg.db"
+    key_b64 = generate_key()
+    store = await MessageStore.open(db, cipher=make_cipher(key_b64))
+    try:
+        await store.enqueue_message(
+            channel_id="c1",
+            raw="MSH|^~\\&|SYNTH",
+            deliveries=[("d1", "OUT|SYNTH")],
+            control_id="CID-SYNTH-1",
+            now=1.0,
+        )
+    finally:
+        await store.close()
+    settings = StoreSettings(path=str(db), encryption_key=key_b64)
+
+    status, message, cells = _decrypt_check(db, settings)
+    assert status == "PASS", message
+    assert cells >= 1, "the walk opened no sealed cell, so it read a stand-in, not the snapshot"
+
+    _flip_one_aead_byte(db, "messages", "raw")
+    status, message, _ = _decrypt_check(db, settings)
+    assert status == "FAIL", message
+    assert message.startswith("messages.raw "), message
+    # A `#` stand-in would land beside the hazard directory, at the cut path.
+    assert {p.name for p in tmp_path.iterdir()} == {data_dir.name}
 
 
 @pytest.mark.parametrize("hazard", _URI_HAZARDS)

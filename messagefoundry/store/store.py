@@ -228,6 +228,7 @@ from messagefoundry.store.row_seal import (
     cipher_call,
     classify_unrotated,
     require_seal_for_write,
+    reseal_pass_refusals,
     revoke_seal_refusals,
     row_sealer_for_cipher,
     seal_bytes,
@@ -5677,8 +5678,9 @@ def rotation_reseal(
 ) -> UserChange:
     """``rotate-key``'s change to one user record (BACKLOG #2592): the TOTP secret re-encrypted under
     the active key when it is not already, and the record re-sealed under the active key. The seal
-    covers the secret's bytes, so the generic re-encrypt loops leave ``users.totp_secret`` to this
-    pass, which re-encrypts it and re-seals in one write after the old seal has been checked.
+    covers the secret's bytes, so the generic re-encrypt loops leave a sealed account's
+    ``users.totp_secret`` to this pass, which re-encrypts it and re-seals in one write after the old
+    seal has been checked; they rotate only an unsealed account's secret (BACKLOG #5611).
     ``None`` (nothing written) for a record already sealed under the active key over an active-key
     secret."""
 
@@ -5736,8 +5738,8 @@ RESEALED_SEAL_COLUMNS: Final = (
 
 def unheld_seal_refusal(outcome: ResealOutcome, *, before_writes: bool) -> CipherError:
     """The refusal ``reencrypt_to_active`` raises when a user, role, open approval or directory-map
-    seal names a key this run does not hold (vault BACKLOG #5635). Going on would re-encrypt such a
-    user's TOTP secret, which the user's seal covers, and leave the record verifying under no key.
+    seal names a key this run does not hold (vault BACKLOG #5635). Going on would report a finished
+    rotation while such a record stays sealed under that key, which dropping would strand.
     A ``CipherError``, as a cell no supplied key opens is, so ``rotate-key`` aborts with exit 1,
     rolls no audit range, writes no stamp and leaves its rotation record open.
 
@@ -5768,10 +5770,8 @@ def unheld_seal_refusal(outcome: ResealOutcome, *, before_writes: bool) -> Ciphe
 
 def unrotated_seal_queries(placeholder: str, *, collate: str = "") -> tuple[tuple[str, str], ...]:
     """``(table, SELECT)`` for each of :data:`RESEALED_SEAL_COLUMNS`: its seals that are not blank
-    and do not name the active key, whose ``LIKE`` pattern the one ``placeholder`` takes. Each
-    backend runs these after its re-seal passes and hands the rows to ``classify_unrotated``.
-    ``collate`` is SQL Server's binary collation. The filter only saves work, and does not
-    mirror each pass's own: ``classify_unrotated`` decides what counts."""
+    and do not name the active key, whose ``LIKE`` pattern the one ``placeholder`` takes.
+    ``collate`` is SQL Server's binary collation."""
     return tuple(
         (
             table,
@@ -5788,8 +5788,9 @@ def report_user_reseal(resealed: int, refused: int) -> None:
         log.info("re-sealed %d user record(s) under the active key (rotation)", resealed)
     if refused:
         log.warning(
-            "%d user record(s) failed their integrity seal and were left as they are; each is"
-            " refused on every read (BACKLOG #2592)",
+            "%d user record(s) failed their integrity seal and were left as they are, any TOTP"
+            " secret included, under whatever key or none it was stored with; each is refused on"
+            " every read (BACKLOG #2592, #5611)",
             refused,
         )
 
@@ -12593,6 +12594,8 @@ class MessageStore:
     backend = StoreBackend.SQLITE
     # Vault BACKLOG #5635: reencrypt_to_active's side result; frozen, so the shared default is safe.
     _reseal_outcome: ResealOutcome = ResealOutcome()
+    # What each re-seal pass of the last reencrypt_to_active refused (vault BACKLOG #5635).
+    _refused_by_pass: Mapping[str, int] | None = None
 
     def __init__(
         self,
@@ -13753,15 +13756,21 @@ class MessageStore:
     async def reencrypt_to_active(self, *, batch: int = 500) -> int:
         """Re-encrypt every cipher-covered value under the **active** key — the key-rotation re-encrypt
         path (ASVS 11.2.2), run offline via ``messagefoundry rotate-key``. Since BACKLOG #1169 an unmarked
-        value on a sealed surface is REFUSED here, so a planted row aborts the rotation naming its cell
-        instead of being laundered into ciphertext; the open that precedes it has already sealed every
-        unsealed surface. Rewrites values that are
+        value on a sealed surface is REFUSED here, so a planted row the passes read aborts the rotation
+        naming its cell instead of being laundered into ciphertext; the open that precedes it has
+        already sealed every unsealed surface. A refused account's TOTP secret is not read, so a
+        planted value there, or one under a key nobody supplied, is skipped rather than aborting the
+        run (BACKLOG #5611). Rewrites values that are
         plaintext or under a *retired* key; skips values already under the active key (idempotent) and
         NULL/blank ones. A value no configured key can decrypt raises (rotation needs the prior key
-        supplied via ``MEFOR_STORE_ENCRYPTION_KEYS_RETIRED``) — it never silently drops PHI. Returns the
-        number of values rewritten."""
+        supplied via ``MEFOR_STORE_ENCRYPTION_KEYS_RETIRED``) — it never silently drops PHI. At least
+        one kind of value is left as it is stored, never read, so it raises nothing even under a key
+        nobody supplied: the TOTP secret of an account whose seal the user re-seal pass refused,
+        which ``report_user_reseal`` logs (BACKLOG #5611). Returns the number of
+        values rewritten."""
         cipher = self._cipher
         self._reseal_outcome = ResealOutcome()  # this run's alone (vault BACKLOG #5635)
+        self._refused_by_pass = None
         if not isinstance(cipher, AesGcmCipher):
             # BACKLOG #1165 (ASVS 11.2.2). Two very different cases used to share this return,
             # and the comment named only the harmless one. IdentityCipher means NO key is
@@ -13791,18 +13800,25 @@ class MessageStore:
         active_like = f"{cipher.active_marker_prefix}%"
         # BACKLOG #2592: first, each sealed account's TOTP secret re-encrypted and the account
         # re-sealed under the active key in one write (rotation_reseal), so the loop below finds those
-        # secrets already under the active key. The loop then rotates the rest, which are accounts
-        # whose record has no seal or fails it and is refused anyway.
+        # secrets already under the active key. The loop then rotates only the secrets of accounts
+        # with no seal (BACKLOG #5611): an account whose seal the pass refused is left as it is, its
+        # secret included, and report_user_reseal logs it.
         # Vault BACKLOG #5635: a pre-flight read before any pass writes, so a refusal for a seal
         # under a key this run does not hold leaves the store as this method found it.
         preflight = classify_unrotated(self._row_sealer, await self._unrotated_seals())
         if preflight.unheld:
             self._reseal_outcome = preflight
             raise unheld_seal_refusal(preflight, before_writes=True)
-        report_user_reseal(*await self.reseal_user_records())
-        report_role_reseal(*await self.reseal_role_records())
-        report_approval_reseal(*await self.reseal_approval_records())
-        # Vault BACKLOG #5635: what the passes left under another key, for the command to read.
+        users = await self.reseal_user_records()
+        report_user_reseal(*users)
+        roles = await self.reseal_role_records()
+        report_role_reseal(*roles)
+        approvals = await self.reseal_approval_records()
+        report_approval_reseal(*approvals)
+        self._refused_by_pass = reseal_pass_refusals(users=users, roles=roles, approvals=approvals)
+        # Vault BACKLOG #5635: what the passes left under another key, for the command to read,
+        # with what each pass refused, so a seal written during the run is told apart. Read again
+        # at the end, below, for a seal written during the cell passes.
         self._reseal_outcome = classify_unrotated(self._row_sealer, await self._unrotated_seals())
         if self._reseal_outcome.unheld:  # only a writer running alongside can make one now
             raise unheld_seal_refusal(self._reseal_outcome, before_writes=False)
@@ -13821,12 +13837,16 @@ class MessageStore:
                         aad_of=functools.partial(row_tag_aad, table, column),
                     )
                     continue
+                # A sealed account's secret is the user pass's alone, above (BACKLOG #5611).
+                unsealed = (
+                    " AND (authz_seal IS NULL OR authz_seal = '')" if table == "users" else ""
+                )
                 while True:
                     # Anything not already under the active key (plaintext or a retired-key blob),
                     # excluding NULL/blank. Rewritten rows match active_like next round, so this ends.
                     cur = await self._db.execute(
                         f"SELECT id, {column} FROM {table}"
-                        f" WHERE {self._rotation_scan(column)} LIMIT ?",
+                        f" WHERE {self._rotation_scan(column)}{unsealed} LIMIT ?",
                         (active_like, batch),
                     )
                     rows = list(await cur.fetchall())
@@ -13893,6 +13913,7 @@ class MessageStore:
             log.info("re-encrypted %d value(s) under the active key (rotation)", total)
         if ended:
             log.info("ended %d session(s): a store key rotation signs every operator out", ended)
+        await self.recheck_reseal_outcome()
         return total
 
     def _rotation_scan(self, column: str) -> str:
@@ -13988,20 +14009,30 @@ class MessageStore:
         self, cipher: AesGcmCipher, active_like: str, batch: int
     ) -> int:
         """Re-seal the ``attachment_chunk`` table's ``ciphertext`` under the active key (#149, ADR 0105;
-        caller holds ``self._lock``). Mirrors :meth:`_reencrypt_shared_body_to_active` but keys on the
-        composite PK ``(attachment_id, seq)``. Decrypt (via the keyring) → encrypt (active), one chunk at
+        caller holds ``self._lock``). Like :meth:`_reencrypt_shared_body_to_active`, but keyed on the
+        composite PK ``(attachment_id, seq)``, paged by that key and capped at 16 rows a batch, where
+        that pass rescans from the start at the full batch. Decrypt (via the keyring) → encrypt (active), one chunk at
         a time so the whole document is never materialized to re-seal it; the content-address ``id`` is
-        over the PLAINTEXT, so a re-seal never changes it (rotation-stable)."""
+        over the PLAINTEXT, so a re-seal never changes it (rotation-stable). At most 16 rows a
+        batch, as on postgres.py and sqlserver.py: a chunk is about 1.33 MiB sealed, so the 500-row
+        batch of the other passes would hold about 650 MiB of ciphertext at once (BACKLOG #5611).
+        Pages by the primary key, so a small batch does not rescan the chunks already rotated; every
+        selected row is rewritten or the pass raises, so no page skips a row it left behind."""
+        batch = min(batch, 16)
         rotated = 0
+        after: tuple[Any, Any] | None = None
         while True:
+            page = "" if after is None else " AND (attachment_id, seq) > (?3, ?4)"
             cur = await self._db.execute(
                 "SELECT attachment_id, seq, ciphertext FROM attachment_chunk"
-                f" WHERE {self._rotation_scan('ciphertext')} LIMIT ?",
-                (active_like, batch),
+                f" WHERE {self._rotation_scan('ciphertext')}{page}"
+                " ORDER BY attachment_id, seq LIMIT ?2",
+                (active_like, batch, *(after or ())),
             )
             rows = list(await cur.fetchall())
             if not rows:
                 break
+            after = (rows[-1]["attachment_id"], rows[-1]["seq"])
             updates = [
                 (
                     self._reencrypt_value(
@@ -14898,8 +14929,10 @@ class MessageStore:
 
         Inserts the ``attachment`` header (``refcount=0``) + its chunks in one transaction; the caller
         increfs (Phase 1, in the same transaction as the referencing skeleton/delivery row). A fresh
-        attachment therefore sits at ``refcount=0`` until increffed — reclaimable by the **next** startup
-        sweep, never mid-run (the sweep is startup-only, like ``reset_stale_inflight``)."""
+        attachment therefore sits at ``refcount=0`` until increffed — reclaimable by a later startup
+        sweep, never mid-run (the sweep is startup-only, like ``reset_stale_inflight``). On a store
+        another engine process shares, that sweep takes it only once it is older than the engine's
+        grace window (BACKLOG #5615)."""
         self._require_streaming_attachments()
 
         def _hash() -> tuple[str, int, list[str]]:
@@ -15160,7 +15193,7 @@ class MessageStore:
             await self._release_message_attachments("message_id = ?", (message_id,))
             await self._commit()
 
-    async def sweep_orphan_attachments(self) -> int:
+    async def sweep_orphan_attachments(self, *, older_than: float | None = None) -> int:
         """Reclaim orphaned attachment storage at startup so **no PHI chunk accumulates at rest** (#149,
         ADR 0105). Called once at startup where :meth:`reset_stale_inflight` runs. Two disjoint classes:
 
@@ -15171,8 +15204,11 @@ class MessageStore:
           the header-less chunks are deleted.
 
         Returns the number of attachments reclaimed (refcount-0 headers + distinct header-less chunk
-        groups). Idempotent: a second run finds nothing."""
+        groups). Idempotent: a second run finds nothing. ``older_than`` limits the refcount-0 class to
+        attachments created before it (see :meth:`~messagefoundry.store.base.Store.sweep_orphan_attachments`)."""
         self._require_streaming_attachments()
+        aged = "" if older_than is None else " AND created_at<?"
+        aged_args: tuple[float, ...] = () if older_than is None else (older_than,)
         async with _writer_guard(self._db, self._lock):
             # Count header-less chunk groups BEFORE any delete (while refcount-0 headers still exist,
             # so their chunks don't miscount as orphans — those are reclaimed as the refcount-0 class).
@@ -15182,12 +15218,12 @@ class MessageStore:
             )
             row = await cur.fetchone()
             incomplete = int(row["n"]) if row is not None else 0
-            # Reclaim refcount-0 attachments: chunks (gated on the header's refcount) then the header.
-            await self._db.execute(
-                "DELETE FROM attachment_chunk WHERE attachment_id IN"
-                " (SELECT id FROM attachment WHERE refcount<=0)"
+            # Reclaim refcount-0 headers first; their chunks are then header-less and go below. One
+            # statement per class, so an incref landing between them finds no header and fails
+            # loud, rather than keeping a live header whose chunks are gone (BACKLOG #5615).
+            cur = await self._db.execute(
+                f"DELETE FROM attachment WHERE refcount<=0{aged}", aged_args
             )
-            cur = await self._db.execute("DELETE FROM attachment WHERE refcount<=0")
             headers = cur.rowcount
             # Reclaim any header-less orphan chunks (incomplete writes).
             await self._db.execute(
@@ -19096,19 +19132,25 @@ class MessageStore:
         or writer block: the audit write takes the writer lock."""
         failures: list[CellTagError] = []
         out: list[dict[str, Any]] = []
-        for r in rows:
-            d = dict(r)
-            await cipher_call(
-                self._cipher,
-                withhold_message_cells,
-                self._cipher,
-                d,
-                ("error", "summary", "metadata"),
-                message_id=d["id"],
-                channel_id=d["channel_id"],
-                failures=failures,
-            )
-            out.append(d)
+        try:
+            for r in rows:
+                d = dict(r)
+                await cipher_call(
+                    self._cipher,
+                    withhold_message_cells,
+                    self._cipher,
+                    d,
+                    ("error", "summary", "metadata"),
+                    message_id=d["id"],
+                    channel_id=d["channel_id"],
+                    failures=failures,
+                )
+                out.append(d)
+        except Exception:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694
+            # item 2). Not on a cancellation: an off-loop open may still be appending.
+            await report_cell_tag_failures(self, failures)
+            raise
         await report_cell_tag_failures(self, failures)
         return out
 
@@ -19180,7 +19222,13 @@ class MessageStore:
             )
             candidates = newest_first(await cur.fetchall())
         failures: list[CellTagError] = []
-        result = await asyncio.to_thread(self._scan_rows, spec, candidates, limit, failures)
+        try:
+            result = await asyncio.to_thread(self._scan_rows, spec, candidates, limit, failures)
+        except Exception:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694
+            # item 2). Not on a cancellation: an off-loop open may still be appending.
+            await report_cell_tag_failures(self, failures)
+            raise
         await report_cell_tag_failures(self, failures)
         return result
 
@@ -19419,12 +19467,11 @@ class MessageStore:
             )
             out: list[dict[str, Any]] = []
             for r in await cur.fetchall():
-                d = await cipher_call(
-                    self._cipher, self._decode_row, r, "queue", (r["id"],), "last_error"
-                )
                 dead = r["status"] == OutboxStatus.DEAD.value
+                # The payload opens first, as on SQL Server (BACKLOG #5736 item 1): a dead row
+                # whose tag fails is left out before its last_error cell is decrypted.
                 try:
-                    d["payload"] = (
+                    payload = (
                         ""
                         if r["payload"] == "" and r["body_ref"] is None
                         else await self._open_queue_body(db, r, alert=not dead)
@@ -19433,6 +19480,17 @@ class MessageStore:
                     if not dead:
                         raise
                     continue
+                try:
+                    d = await cipher_call(
+                        self._cipher, self._decode_row, r, "queue", (r["id"],), "last_error"
+                    )
+                except BaseException:
+                    # The opened bodies leave the frame before the error does, so its traceback
+                    # holds none of them (BACKLOG #5884).
+                    payload, d = "", {}
+                    out.clear()
+                    raise
+                d["payload"] = payload
                 out.append(d)
             return out
 
@@ -21252,6 +21310,29 @@ class MessageStore:
         one (vault BACKLOG #5635); empty before one has run."""
         return self._reseal_outcome
 
+    async def recheck_reseal_outcome(self) -> ResealOutcome:
+        """Read the re-sealed tables again against what the last :meth:`reencrypt_to_active`'s
+        re-seal passes refused, record it as :meth:`reseal_outcome` and return it (vault BACKLOG
+        #5635). ``reencrypt_to_active`` runs it last, and ``rotate-key`` again right before its
+        audit roll."""
+        if self._refused_by_pass is not None:
+            self._reseal_outcome = classify_unrotated(
+                self._row_sealer,
+                await self._unrotated_seals(),
+                pass_refused=self._refused_by_pass,
+            )
+        return self._reseal_outcome
+
+    async def stray_directory_map_seals(self) -> list[tuple[object, str]]:
+        """``(name, seal)`` for each ``authority_set_seal`` row with a seal under a name outside
+        :data:`AD_MAPS`, which no re-seal pass reaches (vault BACKLOG #5635). Unchecked and
+        unfiltered by key."""
+        async with self._read() as db:
+            cur = await db.execute("SELECT name, seal FROM authority_set_seal WHERE seal <> ''")
+            rows = await cur.fetchall()
+        # The name as stored: NULL, or a non-text value, can be one (vault BACKLOG #5635).
+        return [(r[0], str(r[1])) for r in rows if r[0] not in AD_MAPS]
+
     async def _unrotated_seals(self) -> list[tuple[str, object]]:
         """``(table, seal)`` for every seal :func:`unrotated_seal_queries` selects, read after the
         re-seal passes (vault BACKLOG #5635)."""
@@ -21312,12 +21393,13 @@ class MessageStore:
                 continue
             if written is not None:
                 resealed += 1
-                # Each re-encrypted TOTP secret is an AES-GCM invocation under the active key (ASVS
-                # 11.3.4), charged after each committed record, so an interrupted pass leaves at
-                # most the one record in flight to the reserve-ahead (BACKLOG #5738). Through the
-                # public checkpoint, which takes the writer lock its commit needs and unwinds a
-                # failed add.
-                await self.checkpoint_cipher_invocations()
+            # Each re-encrypted TOTP secret is an AES-GCM invocation under the active key (ASVS
+            # 11.3.4), charged after each record, so an interrupted pass leaves at most the one
+            # record in flight to the reserve-ahead (BACKLOG #5738). Charged when the write was not
+            # made too: a compare-and-set that lost had already spent the re-encrypt. Through the
+            # public checkpoint, which takes the writer lock its commit needs and unwinds a failed
+            # add.
+            await self.checkpoint_cipher_invocations()
         return resealed, refused
 
     async def count_unsealed_users(self) -> int:

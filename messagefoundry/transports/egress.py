@@ -25,6 +25,7 @@ from messagefoundry.config.models import ConnectorType, Destination, Source
 from messagefoundry.config.settings import (
     BLOCK_UNLISTED_OUTBOUND_IN_FORCE,
     EgressSettings,
+    loopback_host_port,
     pinned_host_port,
 )
 from messagefoundry.config.wiring import WiringError, resolve_env_settings
@@ -33,11 +34,7 @@ from messagefoundry.secretscrub import credential_query_params
 from messagefoundry.transports.base import _ECH_ROUTING_DESTINATIONS
 from messagefoundry.transports.db_endpoint import database_dial_endpoint
 from messagefoundry.transports.email import envelope_address_problem, envelope_recipients
-from messagefoundry.transports.proxy_address import (
-    _UNCACHED_URLSPLIT,
-    ProxyAddress,
-    parse_proxy_url,
-)
+from messagefoundry.transports.proxy_address import ProxyAddress, parse_proxy_url
 from messagefoundry.transports.rest import (
     PROXY_DEFAULT,
     ech_sidecar_url_from_settings,
@@ -45,6 +42,7 @@ from messagefoundry.transports.rest import (
     url_host_label,
     url_scheme,
 )
+from messagefoundry.urlscreen import HTTP_DEFAULT_PORTS, UNCACHED_URLSPLIT
 
 log = logging.getLogger(__name__)
 
@@ -313,10 +311,6 @@ def _check_forward_proxy_egress(
         )
 
 
-#: The port urllib dials for an ``http`` or ``https`` URL that names none.
-_HTTP_DEFAULT_PORTS: Mapping[str, int] = {"http": 80, "https": 443}
-
-
 def http_dial_port(scheme: str, port: int | None) -> int:
     """The port urllib dials for an ``http`` or ``https`` URL: ``port`` when the URL names one,
     else the scheme's default. The ``[egress].allowed_ech_sidecar`` gate judges the sidecar at it
@@ -324,10 +318,28 @@ def http_dial_port(scheme: str, port: int | None) -> int:
 
     Raises ``ValueError`` for any other scheme, whether or not ``port`` is set: it knows only what
     urllib dials for these two. The message does not quote ``scheme``."""
-    default = _HTTP_DEFAULT_PORTS.get(scheme.lower())
+    default = HTTP_DEFAULT_PORTS.get(scheme.lower())
     if default is None:
         raise ValueError("http_dial_port reads only an http or https URL")
     return default if port is None else port
+
+
+def ech_sidecar_dialled(sidecar: str) -> tuple[str, int] | None:
+    """The host and port urllib dials for a sidecar URL
+    :func:`~messagefoundry.transports.rest.ech_sidecar_url_from_settings` accepted, in the form
+    :func:`~messagefoundry.config.settings.pinned_host_port` reads an ``allowed_ech_sidecar`` entry
+    in, or ``None`` when no entry could list it. Never raises.
+
+    One derivation of the dialled address (BACKLOG #5528 items 18 and 23), which at least the gate
+    below and the test egress policy read. The port is the URL's, or 80 for ``http`` and 443 for
+    ``https`` where it names none, as urllib dials. Split uncached, as the resolver's own split is
+    (vault BACKLOG #5287), so a refused sidecar URL adds no key to urllib's process-wide cache."""
+    try:
+        parts = UNCACHED_URLSPLIT(sidecar)
+        port = http_dial_port(parts.scheme, parts.port)
+    except ValueError:
+        return None
+    return loopback_host_port(parts.hostname, port) if parts.hostname else None
 
 
 def _check_ech_sidecar_egress(
@@ -353,11 +365,15 @@ def _check_ech_sidecar_egress(
     connector dials from, so a value the build refuses is refused here first, in that resolver's
     words, which name no credential. That includes a URL credential, which urllib would dial as
     part of the host rather than the host this gate reads, a port that cannot be read, and port 0,
-    which no entry can list. The port is the URL's, or 80 for
-    ``http`` and 443 for ``https`` where it names none, as urllib dials. That host and port, and
-    each entry, are read by :func:`~messagefoundry.config.settings.pinned_host_port`, the parse the
-    list is validated with at load, so an IP literal compares in one spelling and an entry it
-    cannot read never matches: no entry stands for any port. An unset ``ech_egress`` is a no-op."""
+    which no entry can list. The dialled host and port are :func:`ech_sidecar_dialled`'s, and each
+    entry is read by :func:`~messagefoundry.config.settings.pinned_host_port`, the parse the list is
+    validated with at load, so an IP literal compares in one spelling and an entry it cannot read
+    never matches: no entry stands for any port. An unset ``ech_egress`` is a no-op.
+
+    The not-listed refusal prints the dialled host itself, not :func:`url_host_label`'s reading
+    (BACKLOG #5528 items 7 and 21): that host passed the resolver's loopback test, so it is
+    ``localhost`` or a loopback literal, never a credential's head, and a ``%40`` in the path no
+    longer withholds it behind a credential note."""
     refusal: str | None = None
     try:
         sidecar = ech_sidecar_url_from_settings(settings)
@@ -371,10 +387,6 @@ def _check_ech_sidecar_egress(
         raise WiringError(f"{label}: {refusal}")
     if sidecar is None:
         return
-    # Uncached, as the resolver's own split is (vault BACKLOG #5287). The resolver has refused a
-    # port that cannot be read, so this read does not raise.
-    parts = _UNCACHED_URLSPLIT(sidecar)
-    url_port = parts.port
     if not allowed_ech_sidecar:
         log.warning(
             "egress denied: %s ECH sidecar set with an empty [egress].allowed_ech_sidecar", label
@@ -385,13 +397,19 @@ def _check_ech_sidecar_egress(
             "credentials, so this list is deny-by-default even under "
             "[security].block_unlisted_outbound = false)"
         )
-    port = http_dial_port(parts.scheme, url_port)
-    hostname = parts.hostname or ""
-    # Read back through the entries' own parse, so a host is compared in one spelling on both
-    # sides: `0:0:0:0:0:0:0:1` matches a `[::1]` entry.
-    dialled = pinned_host_port(f"[{hostname}]:{port}" if ":" in hostname else f"{hostname}:{port}")
-    if dialled is None or not any(pinned_host_port(e) == dialled for e in allowed_ech_sidecar):
-        host = url_host_label(sidecar)
+    # Both sides in the entries' own form, so a host is compared in one spelling: a sidecar at
+    # `0:0:0:0:0:0:0:1` matches a `[::1]` entry.
+    dialled = ech_sidecar_dialled(sidecar)
+    if dialled is None:
+        # Not reached for a sidecar the resolver accepted; refused in its own words if it is, since
+        # "not listed" would send the operator to add an entry no entry can be.
+        log.warning("egress denied: %s ECH sidecar has no listable host:port", label)
+        raise WiringError(
+            f"{label}: ECH sidecar names no loopback host and port an "
+            "[egress].allowed_ech_sidecar entry can list"
+        )
+    if dialled not in {pin for e in allowed_ech_sidecar if (pin := pinned_host_port(e))}:
+        host, port = dialled
         log.warning(
             "egress denied: %s ECH sidecar host %r port %s not in [egress].allowed_ech_sidecar",
             label,
@@ -976,5 +994,5 @@ def http_egress_allowed(url: str, allowed: list[str]) -> bool:
         return False
     if port is None:
         # urlsplit lowercases the scheme, so the table is read as http_dial_port reads it.
-        port = _HTTP_DEFAULT_PORTS.get(parts.scheme)
+        port = HTTP_DEFAULT_PORTS.get(parts.scheme)
     return host_port_allowed(parts.hostname or "", port, allowed)

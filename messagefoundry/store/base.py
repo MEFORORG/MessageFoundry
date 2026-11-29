@@ -1274,10 +1274,15 @@ class QueueStore(StoreLifecycle, Protocol):
         tolerant of a missing ref (idempotent)."""
         ...
 
-    async def sweep_orphan_attachments(self) -> int:
+    async def sweep_orphan_attachments(self, *, older_than: float | None = None) -> int:
         """Reclaim orphaned attachment storage at startup (refcount-0 **and** header-less/incomplete
         chunks) so no PHI chunk accumulates at rest. Call once where :meth:`reset_stale_inflight` runs.
-        Returns the number of attachments reclaimed."""
+        Returns the number of attachments reclaimed.
+
+        ``older_than`` (epoch seconds) reclaims only a refcount-0 attachment created before it. A
+        process that shares the store with another passes it, because a sibling's ingest puts the
+        attachment at refcount 0 and increfs it only in its later ingress commit (BACKLOG #5615).
+        ``None`` reclaims every refcount-0 attachment."""
         ...
 
     async def release_message_attachments(self, message_id: str) -> None:
@@ -1789,6 +1794,11 @@ class QueueStore(StoreLifecycle, Protocol):
 
     # --- at-rest key rotation (PHI.md §3, ASVS 11.2.2) -----------------------
     async def reencrypt_to_active(self, *, batch: int = 500) -> int: ...
+
+    async def recheck_reseal_outcome(self) -> ResealOutcome:
+        """Read the re-sealed tables again, as :meth:`reseal_outcome` then returns them; store.py's
+        ``MessageStore.recheck_reseal_outcome`` states the contract (vault BACKLOG #5635)."""
+        ...
 
     def reseal_outcome(self) -> ResealOutcome:
         """What the last :meth:`reencrypt_to_active` left sealed under a key other than the active
@@ -4893,11 +4903,13 @@ def store_call_errors() -> tuple[type[Exception], ...]:
     return (RuntimeError, OSError, ValueError, *store_driver_errors())
 
 
+@cache
 def sealed_read_errors() -> tuple[type[Exception], ...]:
     """What a refused read of a sealed record can raise (BACKLOG #5559): :func:`store_call_errors`
     and ``CipherError``, from a record that cannot be decrypted. The same caveat holds: a caller
     that must not read a bug as a refusal re-raises
-    :data:`~messagefoundry.audit_write.AUDIT_WRITE_DEFECTS` first."""
+    :data:`~messagefoundry.audit_write.AUDIT_WRITE_DEFECTS` first. Cached, as
+    :func:`store_call_errors` is, so a refusal path builds no tuple (BACKLOG #5559 added item 10)."""
     return (*store_call_errors(), CipherError)
 
 

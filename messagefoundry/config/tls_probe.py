@@ -49,6 +49,8 @@ import ssl
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from messagefoundry.urlscreen import HTTP_DEFAULT_PORTS
+
 __all__ = [
     "LEGACY_TLS_VERSIONS",
     "TlsFloorProbe",
@@ -176,7 +178,8 @@ def probe_tls_floor(origin: str) -> TlsFloorProbe:
     """
     parts = urlsplit(origin)
     host = parts.hostname or ""
-    port = parts.port or (443 if parts.scheme == "https" else 80)
+    # Any scheme but https probes 80, as before the table was shared (BACKLOG #5528 item 9).
+    port = parts.port or HTTP_DEFAULT_PORTS.get(parts.scheme, 80)
     if not host:
         raise ValueError(f"cannot probe {origin!r}: no host")
 

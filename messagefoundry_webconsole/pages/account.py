@@ -1170,13 +1170,18 @@ def mfa_enroll_page(
     and, with ``code_form``, the confirm-code form. No QR image — the /ui surface is zero-dependency
     (ADR 0065), so the secret is entered manually or the URI pasted; the desktop console renders the
     QR. ``enrolment_code`` adds the ADR 0207 field, for a session that owes one. ``code_form=False``
-    puts the Continue button to the confirm re-auth in the form's place (:func:`_mfa_code_form`)."""
+    puts the Continue button to the confirm re-auth in the form's place (:func:`_mfa_code_form`);
+    with ``enrolment_code`` the page states the notice either way, and the Continue says the
+    confirm form will ask for the code, since the field cannot ride it (BACKLOG #5931 step 3)."""
+    owed = " and your enrolment code" if enrolment_code else ""
     confirm = _mfa_code_form(
         enrolment_code,
         None
         if code_form
-        else "Next, confirm it's you, then enter a code from your authenticator to turn MFA on.",
+        else f"Next, confirm it's you, then enter a code from your authenticator{owed} to turn "
+        "MFA on.",
     )
+    notice = el("p", ENROLMENT_CODE_NOTICE, class_="muted") if enrolment_code else Markup("")
     lead = (
         "Add this secret to your authenticator app (manual entry), then prove a live code. "
         if code_form
@@ -1192,6 +1197,7 @@ def mfa_enroll_page(
         ),
         el("p", "Secret: ", el("code", secret)),
         el("p", "URI: ", el("code", otpauth_uri)),
+        notice,
         confirm,
         el("p", el("a", "← My account", href="/ui/account")),
         class_="card",
@@ -1269,7 +1275,8 @@ def mfa_confirm_page(
     puts the Continue button to a fresh re-auth in the form's place (:func:`_mfa_code_form`).
     Except under the require_action_step_up opt-out, the routes pass it whenever no confirm proof
     is held: for example after a refused code spent the proof, or on a visit that arrives without
-    one (BACKLOG #5931)."""
+    one (BACKLOG #5931). With ``enrolment_code`` the page states the notice beside the field, or,
+    with the Continue, before the re-auth rather than first after it (step 3)."""
     banner = el("p", error, class_="banner") if error else Markup("")
     prompt = (
         "To try a code again, first confirm it's you again."
@@ -1277,6 +1284,7 @@ def mfa_confirm_page(
         else "To enter a code, first confirm it's you again."
     )
     form = _mfa_code_form(enrolment_code, None if code_form else prompt)
+    notice = el("p", ENROLMENT_CODE_NOTICE, class_="muted") if enrolment_code else Markup("")
     body = el(
         "div",
         el("h1", "Confirm enrollment"),
@@ -1286,6 +1294,7 @@ def mfa_confirm_page(
             class_="muted",
         ),
         banner,
+        notice,
         form,
         el("p", el("a", "← My account", href="/ui/account")),
         class_="card",

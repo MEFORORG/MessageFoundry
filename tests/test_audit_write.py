@@ -28,7 +28,11 @@ from messagefoundry.api.approvals import ApprovalGate
 from messagefoundry.audit_write import AUDIT_WRITE_DEFECTS, write_audit_soft
 from messagefoundry.auth import service as auth_service_module
 from messagefoundry.config.fingerprint import ConfigDirMissing
-from messagefoundry.store.base import audit_write_errors, store_call_errors
+from messagefoundry.store.base import (
+    audit_write_errors,
+    sealed_read_errors,
+    store_call_errors,
+)
 from tests._ast_sites import call_sites, parse_source
 from tests._log_absence import assert_capture_sees
 
@@ -298,6 +302,7 @@ def fake_pyodbc(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
     caches = (
         audit_write_errors,
         store_call_errors,
+        sealed_read_errors,
         auth_service_module._session_write_errors,
         auth_service_module._passkey_read_errors,
     )

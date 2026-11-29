@@ -764,3 +764,135 @@ def test_a_file_whose_folder_moves_out_after_its_read_is_not_taken_as_inside(
         records = sink.records()
     assert not (tmp_path / "sub").exists(), "the folder never moved: the test proves nothing"
     assert [(r.payload, r.meta["inside"]) for r in records] == [(_BODY, "false")]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the by-path walk's junction race is Windows'")
+def test_a_file_read_through_a_folder_swapped_for_a_junction_and_back_is_not_inside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows has no ``dir_fd``, so ``sub`` is listed by path: swapped for a junction to a folder
+    outside just before its listing, its file is listed and read through the junction, and the
+    junction is swapped back right after the read, before the folder's resolved path is judged.
+    The open handle's own final path is outside, so the record is not inside."""
+    import _winapi  # Windows only: CreateJunction needs no symlink privilege
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.hl7").write_bytes(_SECRET)
+    out = tmp_path / "out"
+    (out / "sub").mkdir(parents=True)
+    moved = tmp_path / "sub-moved"
+    swapped: list[bool] = []
+    restored: list[bool] = []
+
+    def swap() -> None:
+        swapped.append(True)
+        (out / "sub").rename(moved)
+        _winapi.CreateJunction(str(outside), str(out / "sub"))  # type: ignore[attr-defined, unused-ignore]
+
+    swap_once = _once(swap)
+    real_scandir, real_read = os.scandir, bounded_file.read_fd_capped
+
+    def scandir(target: Any = ".") -> Any:
+        if _named(target, "sub"):
+            swap_once()
+        return real_scandir(target)
+
+    def read_then_restore(fd: int, cap: int) -> tuple[bytes, str]:
+        got = real_read(fd, cap)
+        if swapped and not restored:
+            restored.append(True)
+            os.rmdir(out / "sub")  # removes the junction, not what it points at
+            moved.rename(out / "sub")
+        return got
+
+    with FileSink(out) as sink:
+        monkeypatch.setattr(os, "scandir", scandir)
+        monkeypatch.setattr(file_sink, "read_fd_capped", read_then_restore)
+        records = sink.records()
+    assert swapped and restored, "the swap was not staged: the test proves nothing"
+    assert (out / "sub").is_dir() and not file_sink._is_link((out / "sub").lstat())
+    assert [(r.payload, r.meta["inside"]) for r in records] == [(_SECRET, "false")]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a verbatim path prefix is Windows'")
+def test_a_root_given_with_a_verbatim_prefix_still_records_its_files_inside(
+    tmp_path: Path,
+) -> None:
+    r"""A handle's final path comes back without the ``\\?\`` prefix; a root given with one
+    keeps it through ``resolve``, so both are compared without it."""
+    out = tmp_path / "out"
+    out.mkdir()
+    with FileSink(Path(r"\\?" + "\\" + str(out.resolve()))) as sink:
+        (out / "a.hl7").write_bytes(_SECRET)
+        records = sink.records()
+    assert [(r.payload, r.meta["inside"]) for r in records] == [(_SECRET, "true")]
+
+
+def test_plain_drops_a_verbatim_prefix_and_keeps_a_unc_share() -> None:
+    assert str(file_sink._plain(r"\\?\C:\a\b")) == str(Path(r"C:\a\b"))
+    assert str(file_sink._plain(r"\\?\UNC\srv\share\x")) == str(Path(r"\\srv\share\x"))
+    assert str(file_sink._plain(r"\\?\unc\srv\share\x")) == str(Path(r"\\srv\share\x"))
+    assert str(file_sink._plain(r"\\.\C:\a")) == str(Path(r"C:\a"))
+    assert file_sink._same_path(None, Path(r"C:\a")) is False
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="a case-insensitive name and prefix are Windows'"
+)
+def test_same_path_needs_the_listed_path_itself_not_one_under_the_root() -> None:
+    assert file_sink._same_path(Path(r"C:\A\b.hl7"), Path(r"\\?\c:\a\B.hl7"))
+    assert not file_sink._same_path(Path(r"C:\a\other\b.hl7"), Path(r"C:\a\sub\b.hl7"))
+    assert not file_sink._same_path(Path(r"C:\a"), Path(r"C:\a\b.hl7"))
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the by-path walk's junction race is Windows'")
+def test_a_file_read_through_a_junction_to_another_folder_inside_is_not_inside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As the swap above, but the junction points at another folder INSIDE the sink. The handle's
+    final path is then inside the root, yet it is not the listed path, so the file was still read
+    through a link: the record must be judged by that, as the engine's ``_open_confined`` judges
+    it, not merely by lying under the root."""
+    import _winapi  # Windows only: CreateJunction needs no symlink privilege
+
+    out = tmp_path / "out"
+    other = out / "other"
+    other.mkdir(parents=True)
+    (other / "secret.hl7").write_bytes(_SECRET)
+    (out / "sub").mkdir()
+    moved = tmp_path / "sub-moved"
+    swapped: list[bool] = []
+    restored: list[bool] = []
+
+    def swap() -> None:
+        swapped.append(True)
+        (out / "sub").rename(moved)
+        _winapi.CreateJunction(str(other), str(out / "sub"))  # type: ignore[attr-defined, unused-ignore]
+
+    swap_once = _once(swap)
+    real_scandir, real_read = os.scandir, bounded_file.read_fd_capped
+
+    def scandir(target: Any = ".") -> Any:
+        if _named(target, "sub"):
+            swap_once()
+        return real_scandir(target)
+
+    def read_then_restore(fd: int, cap: int) -> tuple[bytes, str]:
+        got = real_read(fd, cap)
+        if swapped and not restored and (out / "sub").is_junction():
+            restored.append(True)
+            os.rmdir(out / "sub")  # removes the junction, not what it points at
+            moved.rename(out / "sub")
+        return got
+
+    with FileSink(out) as sink:
+        monkeypatch.setattr(os, "scandir", scandir)
+        monkeypatch.setattr(file_sink, "read_fd_capped", read_then_restore)
+        records = sink.records()
+    assert swapped and restored, "the swap was not staged: the test proves nothing"
+    assert (out / "sub").is_dir() and not file_sink._is_link((out / "sub").lstat())
+    # other/secret.hl7 was there when the sink started and is unchanged, so only the read through
+    # the junction is recorded.
+    got = [(r.meta["relpath"], r.payload, r.meta["inside"]) for r in records]
+    assert got == [("sub/secret.hl7", _SECRET, "false")]

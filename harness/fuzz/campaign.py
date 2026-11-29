@@ -31,7 +31,7 @@ from harness.fuzz.invariants import (
     shown,
     store_total,
 )
-from harness.fuzz.mutate import Case, first_frame, frames, make_case
+from harness.fuzz.mutate import Case, decode_frames, first_frame, frames, make_case
 from harness.fuzz.transport import Transport
 from harness.scenarios._core import control_id_of
 from messagefoundry.apiclient import EngineClient
@@ -156,7 +156,8 @@ def replay(
     *,
     emit: Emit = print,
 ) -> CampaignResult:
-    """Send each file's bytes exactly as written and check the same invariants."""
+    """Send each file's bytes as written, cut as a generated case is cut at a frame over the
+    cap (:func:`~harness.fuzz.mutate.decode_frames`), and check the same invariants."""
     cases: list[Case] = []
     for index, path in enumerate(paths):
         if path.suffixes[-2:] != [f".{transport.kind}", ".bin"]:
@@ -183,6 +184,13 @@ def replay(
     session = _Session(client, transport, config, emit, replaying=True)
     session.batch(cases, None)
     return session.finish()
+
+
+def _sent_bytes(case: Case) -> int:
+    """How many bytes of ``case`` the transport is sent: all of them, unless a frame is over the
+    cap (:func:`~harness.fuzz.mutate.decode_frames`)."""
+    cut = decode_frames(case.data)[1]
+    return len(case.data) if cut is None else cut
 
 
 class _Session:
@@ -270,8 +278,10 @@ class _Session:
         """Send one case; return its acknowledgement count and its broken invariants."""
         self.result.cases += 1
         self.result.layers[case.layer] += 1
-        sent_frames = frames(case.data)
-        verdict = judge(self.transport.send(case.data), expected=len(sent_frames))
+        sent_frames, cut = decode_frames(case.data)
+        # Past the byte that trips the engine's cap nothing is owed. A send that went on would leave
+        # the listener closing with bytes unread, which can reset the connection.
+        verdict = judge(self.transport.send(case.data[:cut]), expected=len(sent_frames))
         for ack in verdict.acks:
             self.result.replies[ack.code] += 1
         if verdict.problem:
@@ -343,11 +353,11 @@ class _Session:
         paths = tuple(p for p in written if p is not None)
         self.result.failures.append(Failure(reason, case, paths))
         if case is not None and case.layer == "replay":
-            where = f"replay_file={case.mutation} sent_bytes={len(case.data)}"
+            where = f"replay_file={case.mutation} sent_bytes={_sent_bytes(case)}"
         elif case is not None:
             where = (
                 f"iteration={case.iteration} message={case.message} layer={case.layer} "
-                f"mutation={case.mutation} sent_bytes={len(case.data)} "
+                f"mutation={case.mutation} sent_bytes={_sent_bytes(case)} "
                 f"control_id={escape_for_terminal(shown(case.control_id), single_line=True)}"
             )
         elif sent:

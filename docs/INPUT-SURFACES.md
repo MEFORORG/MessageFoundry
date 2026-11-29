@@ -351,14 +351,18 @@ It does hold them to a structure when it loads them. The rules live in
   an installed module, or one the process has already imported (`_refuse_shadowing_helper`, called
   by `_HelperImporter._load`). The name of a helper no sibling imports is not checked.
 - Before any module runs, `_assert_safe_config_source` refuses at least a path that
-  `config_source_trust_paths` lists and that it reads as writable by another account, and on
-  Windows one whose owner or access list it cannot read. That list is the configuration directory,
+  `config_source_trust_paths` lists and that it reads as writable by another account, a path it
+  cannot read (as [SERVICE.md](SERVICE.md)'s POSIX loader bullet says), and a folder above a link
+  on that list that another rule refuses. That list is the configuration directory,
   the top-level `*.py` files the loader may run or import (`config_py_files`, which skips a
   dot-named file), helpers included, and, where they exist, its `__pycache__` folder and the
   entries in it, `connections.toml`, and the `codesets` folder and the code-set tables the loader
   reads from it, and, for each of those that is a link, what it resolves to and, for a file, that
-  file's folder, which can lie outside the directory; [SERVICE.md](SERVICE.md), in
-  its POSIX loader bullet, says what that leaves unchecked (vault BACKLOG #2596). Any other path is not on it. A dev and test escape
+  file's folder, and what the link walk names, any of which can lie outside the directory. The
+  folders above a link's paths are not on that list: `_config_source_trust_lists` returns them
+  apart, and which it leaves off, and the rule that judges them, are stated once in
+  [SERVICE.md](SERVICE.md)'s POSIX loader bullet, with what the check leaves unchecked (vault
+  BACKLOG #2596). Any other path is not on either. A dev and test escape
   turns at least those refusals into a warning. It does not cover the check's refusal of a link on that
   list that cannot be resolved or leads to nothing at check time. The escape's conditions are
   under *Dev/test escape* in [SERVICE.md](SERVICE.md#lock-down-the-config-directory-config-2), which also states what the
@@ -535,7 +539,7 @@ help. Each rule is in the script's `param()` block or its body.
 | `uninstall-net-helper.ps1` | `-ServiceName` | The `-ServiceName` rule above |
 | `measure-store-access.ps1` | `-Order` | Required. One of `ProvisionFirst`, `StartFirst`, `StartFirstEndToEnd` |
 | | `-DataDir` | Required |
-| `import-db-ca.ps1` | `-CaPath` | Required. A certificate file holding a self-signed root, in which every certificate is a CA with no private key. The help block at the top of the script, which `Get-Help` does not print, as the paragraph above says, lists the shapes it reads and, with "at least", what it refuses |
+| `import-db-ca.ps1` | `-CaPath` | Required. A certificate file. The shapes it reads and what it refuses are stated once, in the help block at the top of the script, which `Get-Help` does not print, as the paragraph above says |
 
 `install-service.ps1` also relates parameters to each other. `-EngineWheel` refuses `-AppExe` and
 `-PythonExe`. `-EngineWheelSha256`, `-RequirementsLock`, `-RequirementsLockSha256` and

@@ -4461,7 +4461,8 @@ def test_the_backup_cleartext_flag_is_named_and_its_default_is_not() -> None:
     risk = dict(_pairs(backup=BackupSettings(allow_unencrypted=True)))["backup.allow_unencrypted"]
     assert "CLEARTEXT" in risk
     assert "PHI" in risk
-    # Named with a store key too: the flag also relaxes the restore-verify downgrade refusal.
+    # Named with a store key too, though it relaxes nothing there (BACKLOG #5818): on record
+    # before the key is ever removed.
     keyed = _names(
         store=StoreSettings(encryption_key="k" * 44),
         backup=BackupSettings(allow_unencrypted=True),

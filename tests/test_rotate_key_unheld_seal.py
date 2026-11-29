@@ -7,8 +7,8 @@ check as it is, and only logged a count. So a run that left a role sealed under 
 nobody supplied printed OK and exited 0, and an operator who then dropped that key stranded the
 role. Such a run now stops short: the store pass refuses before it re-encrypts any cell, so the
 command exits 1, rolls nothing, writes no stamp and leaves the rotation record open. It refuses
-rather than going on, because the cell pass would re-encrypt such a user's TOTP secret, which the
-user's seal covers, and leave the record verifying under no key.
+rather than going on, because going on would report a finished rotation while such a record stays
+sealed under that key, which dropping would strand.
 
 A record whose seal fails under a key the run holds, or is malformed, is the control. No key
 re-seals it, so failing on it would fail every later run too (the BACKLOG #3181 precedent); the
@@ -31,8 +31,14 @@ from messagefoundry.auth.service import AuthService
 from messagefoundry.config.settings import AuthSettings
 from messagefoundry.pipeline.secret_rotation import ROTATION_RECORD_ID, dek_fingerprint
 from messagefoundry.store.crypto import generate_key, make_cipher
-from messagefoundry.store.row_seal import RowSealer, RowSealError
-from messagefoundry.store.store import MessageStore, require_user_seal_for_write
+from messagefoundry.store.row_seal import _RESEAL_PASS_OF, RowSealer, RowSealError
+from messagefoundry.store.store import (
+    AD_MAPS,
+    RESEALED_SEAL_COLUMNS,
+    MessageStore,
+    require_user_seal_for_write,
+)
+from messagefoundry.uploads import UploadStore
 from tests._reseal_outcome_contract import (
     MALFORMED_SEAL,
     UNHELD_KEY_ID,
@@ -97,6 +103,15 @@ async def _user_with_totp(db: Path, key: str) -> None:
         await store.set_totp_secret("u-totp", secret=_TOTP)
     finally:
         await store.close()
+
+
+def _dump(db: Path) -> list[str]:
+    """The whole store as ``iterdump`` writes it, read with no store key."""
+    conn = sqlite3.connect(db)
+    try:
+        return list(conn.iterdump())
+    finally:
+        conn.close()
 
 
 def _snapshot(db: Path) -> dict[str, list[tuple[Any, ...]]]:
@@ -277,3 +292,228 @@ async def test_the_reseal_outcome_contract_holds_on_sqlite(tmp_path: Path) -> No
         await assert_reseal_outcome_contract(store, _raw_for(path))
     finally:
         await store.close()
+
+
+async def _role_sealed_by_the_store(db: Path, key: str) -> tuple[str, str]:
+    """A custom role the store writes and seals under ``key``, and that seal."""
+    store = await _open(db, key)
+    try:
+        service = AuthService(store, AuthSettings())
+        await service.initialize()
+        role_id = (
+            await service.create_custom_role(
+                display_name="r-alongside",
+                description=None,
+                permissions=["messages:replay"],
+                actor="t",
+            )
+        ).id
+    finally:
+        await store.close()
+    conn = sqlite3.connect(db)
+    try:
+        (seal,) = conn.execute("SELECT seal FROM roles WHERE id=?", (role_id,)).fetchone()
+    finally:
+        conn.close()
+    return role_id, str(seal)
+
+
+@pytest.mark.parametrize(
+    ("owner", "after"),
+    # Right after the re-seal passes, during the cell passes, the bulk of a store pass, and during
+    # the uploads pass, which runs after the store pass returns.
+    [
+        (MessageStore, "reseal_approval_records"),
+        (MessageStore, "_reencrypt_state_to_active"),
+        (UploadStore, "reseal_to_active"),
+    ],
+)
+def test_a_seal_written_under_the_prior_key_during_the_run_holds_it_open(
+    rig: tuple[Path, Path, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    owner: type,
+    after: str,
+) -> None:
+    """The row's remaining shape: a writer running alongside, such as an engine still on the prior
+    key, seals a record under that key after its pass re-sealed it. The run counted it refused,
+    printed OK and exited 0, and dropping the key then stranded the record. More refused seals than
+    the passes refused now stop the run before its audit roll, with nothing stamped and the
+    rotation record left open. The re-run with nothing else writing is the control: it completes."""
+    db, uploads, key_a, key_b = rig
+    role_id, prior_seal = asyncio.run(_role_sealed_by_the_store(db, key_a))
+    assert prior_seal.startswith("mfseal:v1:")  # control: the store sealed it
+    original = getattr(owner, after)
+
+    async def then_a_writer(self: Any, *args: Any) -> Any:
+        # After the role pass re-sealed the role under the new key, as the writer would.
+        result = await original(self, *args)
+        await _raw_for(db)("UPDATE roles SET seal=? WHERE id=?", (prior_seal, role_id))
+        return result
+
+    monkeypatch.setattr(owner, after, then_a_writer)
+    _env(monkeypatch, key_b, key_a, uploads)
+    assert main(["rotate-key", "--db", str(db)]) == 1
+    captured = capsys.readouterr()
+    assert "OK:" not in captured.out
+    assert "rotation aborted -- 1 user, role, open approval or directory-map" in captured.err
+    assert "the audit chain did not roll" in captured.err
+    rows = asyncio.run(_rows(db, key_b, key_a))
+    assert rows[_DEK].fingerprint == dek_fingerprint(_key_id(key_a))  # no stamp
+    assert rows[ROTATION_RECORD_ID].fingerprint == dek_fingerprint(_key_id(key_b))  # still open
+
+    monkeypatch.setattr(owner, after, original)
+    assert main(["rotate-key", "--db", str(db)]) == 0, capsys.readouterr()
+    assert "OK:" in capsys.readouterr().out
+    rows = asyncio.run(_rows(db, key_b))
+    assert rows[_DEK].fingerprint == dek_fingerprint(_key_id(key_b))
+    assert rows[ROTATION_RECORD_ID].fingerprint == ""
+
+
+@pytest.mark.parametrize("kind", ["prior", "malformed"])
+def test_a_stray_map_row_no_pass_reaches_refuses_at_the_pre_flight(
+    rig: tuple[Path, Path, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+) -> None:
+    """Owner ruling 2026-11-28, "Refuse at pre-flight": a directory-map row under a name the role
+    pass never re-seals, sealed under the held prior key or malformed, stops the run inside the
+    store open, before the rotation record opens and before any write. Removing the row is the
+    control: the re-run completes."""
+    db, uploads, key_a, key_b = rig
+    _, prior_seal = asyncio.run(_role_sealed_by_the_store(db, key_a))
+    seal = prior_seal if kind == "prior" else MALFORMED_SEAL
+    asyncio.run(
+        _raw_for(db)("INSERT INTO authority_set_seal (name, seal) VALUES (?, ?)", ("stray", seal))
+    )
+    before_rows = asyncio.run(_rows(db, key_a))
+    before = _snapshot(db)
+    _env(monkeypatch, key_b, key_a, uploads)
+    assert main(["rotate-key", "--db", str(db)]) == 1
+    captured = capsys.readouterr()
+    assert "OK:" not in captured.out
+    assert "rotation refused -- the authority_set_seal table holds 1" in captured.err
+    assert "(name 'stray')" in captured.err
+    assert (
+        "Remove each such row from the authority_set_seal table with every engine stopped."
+        in captured.err
+    )
+    assert "DELETE FROM" not in captured.err
+    assert _snapshot(db) == before
+    rows = asyncio.run(_rows(db, key_a))
+    assert rows[_DEK].fingerprint == before_rows[_DEK].fingerprint  # no stamp
+    assert rows.get(ROTATION_RECORD_ID) == before_rows.get(ROTATION_RECORD_ID)  # none opened
+    # Every table the read-back reads is held to a re-seal pass's refusals, so none raises.
+    assert set(_RESEAL_PASS_OF) == {table for table, _column, _where in RESEALED_SEAL_COLUMNS}
+
+    asyncio.run(_raw_for(db)("DELETE FROM authority_set_seal WHERE name=?", ("stray",)))
+    assert main(["rotate-key", "--db", str(db)]) == 0, capsys.readouterr()
+    assert "OK:" in capsys.readouterr().out
+
+
+def test_a_stray_map_row_under_a_key_not_supplied_refuses_at_the_pre_flight(
+    rig: tuple[Path, Path, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A stray directory-map row sealed under a key the run does not hold is refused at the same
+    pre-flight as one under a held prior key (Manager decision d20261128T193156514-a19fcc): no pass
+    re-seals it whichever key is supplied, so the run no longer sends the operator to supply the
+    prior key first. The whole store, compared by ``iterdump``, is unchanged."""
+    db, uploads, key_a, key_b = rig
+    asyncio.run(
+        _raw_for(db)(
+            "INSERT INTO authority_set_seal (name, seal) VALUES (?, ?)", ("stray_map", UNHELD_SEAL)
+        )
+    )
+    before = _dump(db)
+    _env(monkeypatch, key_b, key_a, uploads)
+    assert main(["rotate-key", "--db", str(db)]) == 1
+    captured = capsys.readouterr()
+    assert _dump(db) == before
+    assert "OK:" not in captured.out
+    assert "rotation refused -- the authority_set_seal table holds 1" in captured.err
+    assert "(name 'stray_map')" in captured.err
+    assert (
+        "Remove each such row from the authority_set_seal table with every engine stopped."
+        in captured.err
+    )
+
+
+@pytest.mark.parametrize(
+    ("write", "table"),
+    [
+        ("UPDATE roles SET seal=? WHERE id=?", "roles"),
+        # A directory-map name no pass re-seals: read by the last check all the same.
+        ("INSERT INTO authority_set_seal (seal, name) VALUES (?, ?)", "authority_set_seal"),
+    ],
+)
+def test_an_unheld_seal_written_during_the_cell_passes_stops_the_run_and_names_its_key(
+    rig: tuple[Path, Path, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    write: str,
+    table: str,
+) -> None:
+    """A seal under a key the run does not hold, written after the check that raises for one, is
+    caught by the last read instead: the run stops before its roll and names the seal key id."""
+    db, uploads, key_a, key_b = rig
+    role_id, _ = asyncio.run(_role_sealed_by_the_store(db, key_a))
+    target = role_id if table == "roles" else "stray_map"
+    original = MessageStore._reencrypt_state_to_active
+
+    async def then_a_writer(self: Any, *args: Any) -> Any:
+        result = await original(self, *args)
+        await _raw_for(db)(write, (UNHELD_SEAL, target))
+        return result
+
+    monkeypatch.setattr(MessageStore, "_reencrypt_state_to_active", then_a_writer)
+    _env(monkeypatch, key_b, key_a, uploads)
+    assert main(["rotate-key", "--db", str(db)]) == 1
+    captured = capsys.readouterr()
+    assert "OK:" not in captured.out
+    assert "rotation aborted -- 1 user, role" in captured.err
+    assert f"seal key id(s) {UNHELD_KEY_ID} in {table}" in captured.err
+    rows = asyncio.run(_rows(db, key_b, key_a))
+    assert rows[_DEK].fingerprint == dek_fingerprint(_key_id(key_a))  # no stamp
+
+
+def test_a_stray_map_row_with_a_null_name_gets_no_delete_line(
+    rig: tuple[Path, Path, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A stray row whose name is NULL, which SQLite's TEXT primary key allows, is named by kind,
+    with no ``DELETE ... WHERE name = <name>`` that could never match it."""
+    db, uploads, key_a, key_b = rig
+    asyncio.run(
+        _raw_for(db)(
+            "INSERT INTO authority_set_seal (name, seal) VALUES (NULL, ?)", (MALFORMED_SEAL,)
+        )
+    )
+    _env(monkeypatch, key_b, key_a, uploads)
+    assert main(["rotate-key", "--db", str(db)]) == 1
+    captured = capsys.readouterr()
+    assert "rotation refused -- the authority_set_seal table holds 1" in captured.err
+    assert "(name a NULL name)" in captured.err
+    assert "DELETE FROM" not in captured.err
+    assert (
+        "Remove each such row from the authority_set_seal table with every engine stopped."
+        in captured.err
+    )
+    assert "before any write" not in captured.err
+    assert "backup" not in captured.err
+
+
+def test_sql_server_reads_a_stray_map_name_under_the_map_reads_collation() -> None:
+    """On SQL Server a map read's ``WHERE name=?`` compares under the column's collation, so a case
+    or trailing-space variant of a map name is that map. The stray read compares in SQL the same
+    way, never by exact match in Python or under the binary collation, so the variant is not
+    reported as stray (and no DELETE is printed for a live map). No SQL Server runs here, so the
+    query text is pinned."""
+    from messagefoundry.store import sqlserver
+
+    sql = sqlserver._MSSQL_STRAY_MAP_SEALS_SQL
+    assert sql.endswith(" AND name NOT IN (" + ", ".join("?" for _ in AD_MAPS) + ")")
+    assert "COLLATE" not in sql

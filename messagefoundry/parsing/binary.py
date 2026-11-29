@@ -46,6 +46,7 @@ from messagefoundry.parsing._builtin_hl7 import (
     escape_leaf_alters,
     header_line_head,
 )
+from messagefoundry.parsing.peek import HL7PeekError, starts_with_msh
 
 if TYPE_CHECKING:
     # Type-only import: keep parsing.message out of this module's *runtime* imports so the dependency
@@ -941,6 +942,7 @@ def strip_documents(
     min_bytes: int = 0,
     content_type: str | None = None,
     on_unwritable: Callable[[], object] | None = None,
+    on_unparsed: Callable[[], object] | None = None,
 ) -> tuple[str, int, int]:
     """Strip embedded documents from a stored ``raw`` body in place, returning
     ``(new_raw, documents_stripped, bytes_reclaimed)`` (#47, ADR 0042).
@@ -953,7 +955,8 @@ def strip_documents(
 
     Anything else is returned unchanged with ``(raw, 0, 0)``, so the caller can skip a no-op
     write and the pass is idempotent. At least: plain HL7 with no ED; a body whose first eight
-    characters do not hold ``MSH``, such as an FHS- or BHS-led batch, whatever segments follow;
+    characters do not hold ``MSH`` and which the parser does not read as opening with ``MSH``
+    past leading white space, such as an FHS- or BHS-led batch, whatever segments follow;
     JSON/XML/text; an already-stripped tombstone.
 
     ``min_bytes`` skips a document whose decoded size is below the threshold (small embeds aren't worth
@@ -967,17 +970,25 @@ def strip_documents(
     (BACKLOG #5972), when one of its OBX segments has ``OBX-2`` ``ED``: the document it claims
     outlives its strip window. The claim is all it judges, since under some such headers no OBX-5
     component reads as written, so it is called too for an ED value the strip would not strip
-    under a readable header, such as one under ``min_bytes``, not Base64, or empty."""
+    under a readable header, such as one under ``min_bytes``, not Base64, or empty.
+
+    ``on_unparsed`` is called, with nothing, once for a body holding ``OBX`` that is taken for
+    HL7, by the tests above, and returned unchanged because it does not parse, so a document it
+    may hold outlives its strip window (BACKLOG #5916). It judges no ED claim, since such a body
+    is not read as segments, and a non-HL7 body that passes the eight-character test is reported
+    too. It is not called for a body the HL7 path is never tried on, at least the FHS- and
+    BHS-led batches and other bodies listed above, which are returned unchanged unreported."""
     pruned_at = time.time() if pruned_at is None else pruned_at
     if is_document_tombstone(raw):
         return raw, 0, 0  # already stripped — idempotent
     if is_marked(raw):
         return _strip_whole_body_mfb64(raw, pruned_at, min_bytes, content_type)
-    if "OBX" in raw and "MSH" in raw[:8]:
-        # Only attempt the HL7/OBX path on something that looks like an HL7 message (starts with MSH).
-        # A non-HL7 body that merely contains the substring "OBX" is left untouched by the parse guard
-        # below (a parse failure / no OBX-5 ED → returned unchanged).
-        return _strip_obx_ed(raw, pruned_at, min_bytes, on_unwritable)
+    if "OBX" in raw and ("MSH" in raw[:8] or starts_with_msh(raw)):
+        # Only attempt the HL7/OBX path on something that looks like an HL7 message (starts with
+        # MSH, past any leading white space the parser drops). A non-HL7 body that passes the
+        # eight-character test is left untouched by the parse guard below (a parse failure / no
+        # OBX-5 ED → returned unchanged, a parse failure reported through on_unparsed).
+        return _strip_obx_ed(raw, pruned_at, min_bytes, on_unwritable, on_unparsed)
     return raw, 0, 0
 
 
@@ -1034,12 +1045,17 @@ def strip_documents_in_hl7(
 
 
 def _strip_obx_ed(
-    raw: str, pruned_at: float, min_bytes: int, on_unwritable: Callable[[], object] | None
+    raw: str,
+    pruned_at: float,
+    min_bytes: int,
+    on_unwritable: Callable[[], object] | None,
+    on_unparsed: Callable[[], object] | None,
 ) -> tuple[str, int, int]:
     """Parse ``raw`` as HL7, strip its OBX-5 ED embeds, and re-encode. Returns the original unchanged on
-    a parse failure, on a header ``Message`` refuses every write to (a short MSH-2 whose separators
-    repeat, BACKLOG #5972; calling ``on_unwritable`` first where an OBX claims a document), or when
-    nothing was stripped (so the caller skips the write)."""
+    a parse failure (calling ``on_unparsed`` first, BACKLOG #5916), on a header ``Message`` refuses
+    every write to (a short MSH-2 whose separators repeat, BACKLOG #5972; calling ``on_unwritable``
+    first where an OBX claims a document), or when nothing was stripped (so the caller skips the
+    write)."""
     # Local import keeps the one-way dependency (message.py imports binary.py, never the reverse) — the
     # cycle is broken by importing inside the function, not at module top.
     from messagefoundry.parsing.message import Message
@@ -1047,7 +1063,11 @@ def _strip_obx_ed(
     try:
         message = Message.parse(raw)
     except Exception:
-        # A malformed body that merely looked like HL7 — never crash a retention pass on it.
+        # A malformed body that merely looked like HL7 — never crash a retention pass on it. When
+        # on_unparsed is passed the skip is reported, since a document it may hold outlives its
+        # window, and the caller logs it; with the default None nothing records the skip.
+        if on_unparsed is not None:
+            on_unparsed()
         return raw, 0, 0
     if message._delimiters_collide():
         # No write to it can be read back, so no document of it can be tombstoned, and under
@@ -1157,7 +1177,6 @@ def doc_ref_addresses_in_hl7(text: str) -> frozenset[str]:
     child carrying one is not linked to it."""
     # Local import, as reattach_documents_in_hl7 does: message.py imports this module.
     from messagefoundry.parsing.message import Message
-    from messagefoundry.parsing.peek import HL7PeekError
 
     try:
         message = Message.parse(text)
@@ -1222,7 +1241,6 @@ async def reattach_documents_in_hl7(
     import asyncio
 
     from messagefoundry.parsing.message import Message
-    from messagefoundry.parsing.peek import HL7PeekError
 
     # The parse, each splice and the re-encode run in a thread (vault BACKLOG #2757): the splice and
     # the encode scale with the document, and this runs on every delivery attempt. Measured 2026-10-06

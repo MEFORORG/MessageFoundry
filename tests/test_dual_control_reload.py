@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import hashlib
 import json
 import logging
@@ -1879,10 +1878,10 @@ async def test_a_directory_unlistable_only_at_the_trust_walk_is_audited_unreadab
     from messagefoundry.config import wiring
 
     cfg = (tmp_path / "cfg").resolve()
-    walked = wiring.config_source_trust_paths
+    walked = wiring._config_source_trust_lists
     lost = False
 
-    def _walk(directory: Path, **kwargs: Any) -> list[Path]:
+    def _walk(directory: Path, **kwargs: Any) -> tuple[list[Path], list[Path]]:
         nonlocal lost
         lost = True  # the share drops as the walk starts, after the load's own check listed it
         return walked(directory, **kwargs)
@@ -1896,7 +1895,7 @@ async def test_a_directory_unlistable_only_at_the_trust_walk_is_audited_unreadab
             Engine, "_reload_snapshot_blocking", staticmethod(lambda path, value_file=None: None)
         )
         _lose_after_one_listing(monkeypatch, cfg, lambda _listing: lost, answers_is_dir=True)
-        monkeypatch.setattr(wiring, "config_source_trust_paths", _walk)
+        monkeypatch.setattr(wiring, "_config_source_trust_lists", _walk)
         r = await c.post("/config/reload", json={}, headers=op)
         monkeypatch.undo()
     assert lost, "the trust walk never ran, so this measured the first check"
@@ -1913,9 +1912,9 @@ async def test_a_directory_moved_away_during_the_trust_walk_listing_is_not_found
     from messagefoundry.config import wiring
 
     cfg = tmp_path / "cfg"
-    walked = wiring.config_source_trust_paths
+    walked = wiring._config_source_trust_lists
 
-    def _moved_then_walked(directory: Path, **kwargs: Any) -> list[Path]:
+    def _moved_then_walked(directory: Path, **kwargs: Any) -> tuple[list[Path], list[Path]]:
         if cfg.exists():
             cfg.rename(tmp_path / "moved")
         return walked(directory, **kwargs)
@@ -1924,7 +1923,7 @@ async def test_a_directory_moved_away_during_the_trust_walk_listing_is_not_found
     await _add(service, "op", Role.ADMINISTRATOR)
     async with _client(engine, service, NOT_GATED, raise_app_exceptions=False) as c:
         op = await _token(c, "op")
-        monkeypatch.setattr(wiring, "config_source_trust_paths", _moved_then_walked)
+        monkeypatch.setattr(wiring, "_config_source_trust_lists", _moved_then_walked)
         r = await c.post("/config/reload", json={}, headers=op)
         monkeypatch.undo()
     assert (tmp_path / "moved").is_dir(), "the directory was never moved, so nothing was measured"
@@ -1957,6 +1956,19 @@ async def test_a_directory_moved_away_before_its_windows_access_read_is_not_foun
     assert [d["reason"] for d in await _failed_reload_rows(engine)] == ["not_found"]
 
 
+def _windows_enforcer(probes: Any) -> Any:
+    """The Windows enforcer over ``probes``, in place of ``_check_trusted_paths``. It drops the
+    POSIX arm's ``unvetted`` option, which the Windows arm does not take: there a failed read goes
+    to ``refuse``."""
+    from messagefoundry.config import wiring
+
+    def check(paths: Any, **options: Any) -> None:
+        options.pop("unvetted", None)
+        wiring._enforce_windows_paths(paths, probes, **options)
+
+    return check
+
+
 def _windows_check_moving_away(tmp_path: Path, answer: Any) -> Any:
     """The pure Windows enforcer over a fake reader that answers ``cfg``'s own read with
     ``answer`` and moves ``cfg`` away as it reads it; every other path reads clean."""
@@ -1973,7 +1985,7 @@ def _windows_check_moving_away(tmp_path: Path, answer: Any) -> Any:
     probes = wiring._WinConfigSourceProbes(
         self_sid=_SELF, read_path=_read_path, owner_in_admins=_never_admin
     )
-    return functools.partial(wiring._enforce_windows_paths, probes=probes)
+    return _windows_enforcer(probes)
 
 
 async def test_a_policy_refusal_then_a_directory_moved_away_is_invalid_config_inline(
@@ -2054,7 +2066,7 @@ def _lose_the_share_at_the_access_read(monkeypatch: pytest.MonkeyPatch, cfg: Pat
     monkeypatch.setattr(
         wiring,
         "_check_trusted_paths",
-        functools.partial(wiring._enforce_windows_paths, probes=probes),
+        _windows_enforcer(probes),
     )
     _lose_after_one_listing(monkeypatch, cfg, lambda _listing: lost[0], answers_is_dir=True)
     return lost
@@ -2990,9 +3002,9 @@ async def test_an_executor_fault_in_a_reload_build_is_never_an_invalid_config(
     engine: Engine, tmp_path: Path, cause: str
 ) -> None:
     """A reload whose connector builds the executor fails, by a broken pool, builds them on the
-    loop instead, since the pool never began them, and succeeds with no failed row: nothing is
-    wrong with the config. The build that meets it first is the reload's build check, which goes
-    through _build_off_loop too (Lander hold 6733221092, item 2). Red (Lander hold 6703767989):
+    fallback thread instead, since the pool never began them, and succeeds with no failed
+    row: nothing is wrong with the config. The build that meets it first is the reload's build
+    check, which goes through _build_off_loop too (Lander hold 6733221092, item 2). Red (Lander hold 6703767989):
     _build_off_loop raised a plain WiringError, which the route answered 422 invalid
     configuration with reason invalid_config; then (Lander hold 6730392844, item 3) an executor
     fault of its own type, which failed the reload where main, building on the loop, succeeded.
@@ -3053,8 +3065,8 @@ async def test_a_reload_executor_fault_leaves_the_previous_inbounds_running(
     engine: Engine,
 ) -> None:
     """The pool fails every connector build for the whole reload, the build check included.
-    Every connector build the pool never began runs on the loop, so the reload goes through and
-    intake is up. Red (Lander hold 6704342060,
+    Every connector build the pool never began runs on a thread of its own, so the reload goes
+    through and intake is up. Red (Lander hold 6704342060,
     item 1): the rollback built through the same pool, so IB_T_ADT failed to start and intake was
     left down; then (Lander hold 6730392844, item 3) the reload failed where main, building on the
     loop, succeeded."""
@@ -3101,8 +3113,8 @@ async def test_a_bare_executor_refusal_in_a_reload_leaves_the_previous_inbounds_
 ) -> None:
     """A hop other than the connector build meets the executor's refusal at submit, a bare
     RuntimeError, and the pool stays refusing for the rollback. The rollback still restarts the
-    previous inbounds, building on the loop what the pool refuses. Red (Lander hold 6704973771,
-    item 1): only an executor fault from a connector build or a broken pool switched the
+    previous inbounds, building what the pool refuses on a thread of its own. Red (Lander hold
+    6704973771, item 1): only an executor fault from a connector build or a broken pool switched the
     rollback, so its builds met the refusing pool and IB_T_ADT was left down."""
     from messagefoundry.pipeline.wiring_runner import RegistryRunner
 
@@ -3142,9 +3154,9 @@ async def test_a_reload_that_fails_for_another_reason_then_meets_a_refusing_pool
 ) -> None:
     """A reload fails for a reason that is no executor fault, a bind conflict, and from then on the
     pool refuses a new thread, so the rollback's restarts meet the refusal. Each build the pool
-    never began runs on the loop, so the previous inbounds are running after the rollback, as on
-    main. Red (Lander hold 6730392844, item 3): the rollback switched to on-loop builds only after
-    an executor fault, so its builds met the refusing pool and IB_T_ADT was left down."""
+    never began runs on a thread of its own, so the previous inbounds are running after the
+    rollback. Red (Lander hold 6730392844, item 3): the rollback switched to on-loop builds only
+    after an executor fault, so its builds met the refusing pool and IB_T_ADT was left down."""
     from messagefoundry.config.wiring import PortConflictError
     from messagefoundry.pipeline.wiring_runner import RegistryRunner
 
@@ -3182,14 +3194,14 @@ async def test_a_reload_that_fails_for_another_reason_then_meets_a_refusing_pool
 
 @pytest.mark.parametrize("bad_config", [False, True])
 @pytest.mark.parametrize("dry_run", [False, True])
-async def test_a_reload_whose_build_check_submit_is_refused_checks_on_the_loop(
+async def test_a_reload_whose_build_check_submit_is_refused_checks_off_the_loop(
     engine: Engine, caplog: pytest.LogCaptureFixture, dry_run: bool, bad_config: bool
 ) -> None:
     """The pool refuses the reload's build check at submit, as a pool that cannot start a new
-    thread does. The check never began, so it runs on the loop instead, with a WARNING, and the
+    thread does. The check never began, so it runs on a thread of its own, with a WARNING, and the
     reload, applied or a dry run, succeeds with no failed row, as on main, which ran the check on
     the loop. Only the check's own submit is refused, so every other hop of the reload meets the
-    real pool. The control is a connector the check refuses, which the check run on the loop
+    real pool. The control is a connector the check refuses, which the check run that way
     still refuses, 422 invalid_config. Red (Lander hold 6733221092, item 2): build_check_off_loop
     ran the check through asyncio.to_thread with no such fallback, so the reload failed
     reload_fault with a 500."""
@@ -3242,7 +3254,7 @@ async def test_a_reload_whose_build_check_submit_is_refused_checks_on_the_loop(
         assert r.status_code == 200, r.text
         assert rows == []
     assert any(
-        "never began a connector build check" in rec.getMessage()
+        "never began a connector build check, so it runs on its own thread" in rec.getMessage()
         and "can't start new thread" in rec.getMessage()
         for rec in caplog.records
     ), [rec.getMessage() for rec in caplog.records]

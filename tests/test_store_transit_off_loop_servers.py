@@ -157,6 +157,9 @@ def _fake_sql_server_db(
         async def rollback(self) -> None:
             return None
 
+        async def commit(self) -> None:  # a read's commit (BACKLOG #5736 item 1)
+            return None
+
     @asynccontextmanager
     async def acquire() -> AsyncIterator[_Conn]:
         yield _Conn()

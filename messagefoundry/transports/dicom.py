@@ -10,8 +10,8 @@ asyncio-native**, and its C-STORE callback runs on a foreign (acceptor) thread �
 * starts/stops the AE server **off the event loop**, in the default executor
   (:func:`~messagefoundry.threadhop.to_thread_or_loop`), so binding/shutdown does not stall other
   listeners/workers/API calls; a hop the default executor refuses runs on a thread of its own, and
-  on the loop only when no thread can start, where a start fails, since its accept loop needs a
-  thread, and a stop blocks the loop for as long as it runs;
+  on the loop only when that thread's start raises a ``RuntimeError``, where a start fails,
+  since its accept loop needs a thread, and a stop blocks the loop for as long as it runs;
 * in the C-STORE callback (the foreign thread) re-encodes the received object to its **Part-10 bytes**
   and bridges them back onto the loop-owned ingress via ``asyncio.run_coroutine_threadsafe`` — the same
   loop-bridge pattern as ``db_lookup`` (ADR 0010) — blocking the **worker thread** (never the loop) on
@@ -2834,8 +2834,8 @@ class DicomScpSource(SourceConnector):
             if server is not None:
                 # A refused hop shuts it down on a thread of its own, so a reload's rollback does
                 # not leave the port held by a server it meant to stop (BACKLOG #5755, item 3).
-                # Not on the loop unless no thread can start: the shutdown joins connection
-                # threads whose commit waits on the loop.
+                # Not on the loop unless the thread start raises a RuntimeError: the shutdown
+                # joins connection threads whose commit waits on the loop.
                 await to_thread_or_loop("DICOM listener stop", server.shutdown)
             # Only once the shutdown returned: one that raised or was cancelled keeps the server,
             # so the next stop() shuts it down again.

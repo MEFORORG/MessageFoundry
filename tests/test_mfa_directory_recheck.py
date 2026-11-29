@@ -1710,13 +1710,13 @@ async def test_a_replayed_code_checked_across_a_rename_is_charged_under_the_new_
     assert user is not None and user.second_step_failed_attempts == 1
 
 
-async def test_a_secret_that_does_not_open_for_the_check_is_refused_and_spends_nothing(
+async def test_a_secret_that_does_not_open_for_the_check_still_takes_a_recovery_code(
     store: MessageStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """BACKLOG #3068, review of the merged head. A TOTP cell that does not open before the code is
-    checked is refused ``factor_unverified``, never raised, and the check stops at its TOTP
-    decrypt, so a recovery code sent with it is not spent. RED when: verify_mfa raises
-    ``CipherError``, or the refused recovery code no longer verifies once the cell opens again."""
+    """BACKLOG #3068, review of the merged head; BACKLOG #5783, owner ruling 2026-11-28. A TOTP
+    cell that does not open before the code is checked never raises, and a valid recovery code
+    still verifies while the cell stays unopenable. RED when: verify_mfa raises ``CipherError``,
+    or the recovery code is refused."""
     service = AuthService(store, _settings())
     identity, first, _ = await login_admin(service)
     enroll = await service.begin_mfa_enrollment(identity)
@@ -1736,21 +1736,12 @@ async def test_a_secret_that_does_not_open_for_the_check_is_refused_and_spends_n
         mechanism=SessionMechanism.PASSWORD,
         idp_auth_time=None,
     )
-    real_open = store.open_totp_secret
-    state = {"broken": True}
 
-    def _sometimes_refuses(*args: Any) -> str | None:
-        if state["broken"]:
-            raise CipherError("synthetic: the cell does not open")
-        return real_open(*args)
+    def _refuses(*_args: Any) -> str | None:
+        raise CipherError("synthetic: the cell does not open")
 
-    monkeypatch.setattr(store, "open_totp_secret", _sometimes_refuses)
+    monkeypatch.setattr(store, "open_totp_secret", _refuses)
 
-    refused = await service.verify_mfa(token, confirmed.recovery_codes[0])
-
-    assert refused.ok is False and not refused.session_lost and not refused.locked
-    assert {"reason": "factor_unverified"} in await _audited_mfa_failures(store)
-    state["broken"] = False  # the control: the same recovery code still verifies
     assert (await service.verify_mfa(token, confirmed.recovery_codes[0])).ok
 
 

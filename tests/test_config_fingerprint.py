@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -702,3 +703,80 @@ def test_a_loose_ref_that_is_no_object_id_does_not_fall_back_to_packed_refs(
     (git_dir / "refs" / "heads" / "main").write_text(text, encoding="utf-8")
     (git_dir / "packed-refs").write_text(f"{_SHA1} refs/heads/main\n", encoding="utf-8")
     assert _git_head(cfg) is None
+
+
+def _link_or_skip(target: Path, link: Path) -> None:
+    try:
+        os.symlink(target, link)
+    except (OSError, NotImplementedError) as exc:
+        # Only Windows without the symlink privilege skips; on POSIX a failed link is a real fault.
+        if sys.platform != "win32":
+            raise
+        pytest.skip(f"cannot create a symlink here: {exc}")
+
+
+#: ``(folder, target, alias)``: an alias that sorts before its target and one that sorts after, in
+#: the module folder and in ``codesets/``, which a load reads through a different listing.
+_ALIASES = [
+    (".", "_shared.py", "_a_shared.py"),
+    (".", "_shared.py", "_z_shared.py"),
+    ("codesets", "diet.csv", "a_diet.csv"),
+    ("codesets", "diet.csv", "z_diet.csv"),
+]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize(("folder", "target", "alias"), _ALIASES)
+def test_a_linked_alias_digests_as_a_copy_of_its_target_would(
+    tmp_path: Path, folder: str, target: str, alias: str, strict: bool
+) -> None:
+    """A load reads an alias through its link and runs or reads its target's bytes under the alias's
+    name, so a bundle holding the alias digests as one holding a plain copy of those bytes does.
+    A fold that hashed a resolved file once kept whichever name it listed first: adding an alias
+    could leave the digest unchanged, and which name survived turned on listing order (vault
+    BACKLOG #5324)."""
+    linked = tmp_path / "linked"
+    copied = tmp_path / "copied"
+    for bundle in (linked, copied):
+        _bundle(bundle)
+        (bundle / folder / target).write_text("shared,1\n", encoding="utf-8")
+    without_alias = config_fingerprint(linked, strict=strict)
+    _link_or_skip(linked / folder / target, linked / folder / alias)
+    shutil.copyfile(copied / folder / target, copied / folder / alias)
+    assert config_fingerprint(linked, strict=strict) != without_alias
+    assert config_fingerprint(linked, strict=strict) == config_fingerprint(copied, strict=strict)
+
+
+@pytest.mark.parametrize(("folder", "target", "alias"), _ALIASES)
+def test_the_digest_does_not_turn_on_listing_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str, target: str, alias: str
+) -> None:
+    """A bundle digests the same whatever order a filesystem lists its entries in, an alias
+    included (vault BACKLOG #5324)."""
+    _bundle(tmp_path)
+    (tmp_path / folder / target).write_text("shared,1\n", encoding="utf-8")
+    _link_or_skip(tmp_path / folder / target, tmp_path / folder / alias)
+    listed_in_order = config_fingerprint(tmp_path, strict=True)
+    real_scandir = os.scandir
+    reversed_folders: list[Path] = []
+
+    def reversed_scandir(path: Any = ".") -> Any:
+        with real_scandir(path) as entries:
+            listed = list(entries)
+        reversed_folders.append(Path(path).resolve())
+        return _Listing(listed[::-1])
+
+    monkeypatch.setattr(os, "scandir", reversed_scandir)
+    assert config_fingerprint(tmp_path, strict=True) == listed_in_order
+    # The positive control: the reversed listing was the one the fold read, for the alias's folder.
+    assert (tmp_path / folder).resolve() in reversed_folders
+
+
+class _Listing(list[Any]):
+    """A reversed ``os.scandir`` result that is still a context manager, as the real one is."""
+
+    def __enter__(self) -> _Listing:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None

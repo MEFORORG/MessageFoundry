@@ -50,6 +50,21 @@ from tests._ci_paths import arm_list_name, ci_path_list, joined  # noqa: E402
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 CANONICAL_CONTEXTS = ROOT / ".github" / "required-contexts.txt"
+#: The windows-service-smoke MLLP check its step runs (BACKLOG #5473).
+SMOKE_MLLP_SCRIPT = ROOT / "scripts" / "ci" / "windows_smoke_mllp.ps1"
+
+
+def ps1_code(path: Path) -> str:
+    """``path``'s PowerShell without its comments, ``<# ... #>`` blocks and ``#`` lines, so a text
+    needle cannot be met by prose. An unclosed block, or a file that leaves no code, is refused
+    rather than read as an empty script."""
+    text = path.read_text(encoding="utf-8")
+    text = re.sub(r"<#.*?#>", "", text, flags=re.DOTALL)
+    assert "<#" not in text, f"{path}: an unclosed <# block comment"
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    assert code.strip(), f"{path}: no code left once comments are removed"
+    return code
+
 
 _EXPR = re.compile(r"\$\{\{[^}]*\}\}")
 _PLACEHOLDER = "\x00"
