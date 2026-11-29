@@ -4,8 +4,9 @@
 
 BACKLOG #5872: an ordinary superseded record whose own session is live in that tree reads RUNNING.
 A frozen legacy copy stays SUPERSEDED, or one session shows twice. A newer record is newer by its
-unrounded asOf, so two records within one rounded age bucket still order, and a dead session's
-record in a tree another session is live in is never respawnable. BACKLOG #5875, reader side: an
+unrounded asOf, so two records within one rounded age bucket still order. A record whose own
+session the fence does not read live, open or handed, in a tree another named session of this repo is
+live in, reads SUPERSEDED. BACKLOG #5875, reader side: an
 `unknown` attribution is not "an earlier occupant's", and `statusKnown: false` is not a clean tree.
 
 Every root here is a temp directory: the seats, the session registry and the profile.
@@ -92,7 +93,7 @@ class Fleet:
         )
         return proc.stdout.strip()
 
-    def seat(self, box: str, session: str, as_of: str, **extra: Any) -> None:
+    def seat(self, box: str, session: str, as_of: str | None, **extra: Any) -> None:
         rec: dict[str, Any] = {
             "schema": 1,
             "lifecycle": "open",
@@ -147,6 +148,19 @@ class Fleet:
             check=False,
             env=env,
         )
+
+    def worktree(self, name: str) -> tuple[str, str]:
+        """A linked worktree of this repo nested under the primary: its top and its box key."""
+        path = self.repo / ".claude" / "worktrees" / name
+        _git(self.repo, "worktree", "add", "-q", "-b", name, str(path))
+        top = _git(path, "rev-parse", "--show-toplevel")
+        return top, self._key("ConvertTo-BoxKey", top)
+
+    def rows(self) -> list[dict[str, Any]]:
+        proc = self._run("-Json")
+        assert proc.returncode in (0, 2), proc.stderr
+        rows = json.loads(proc.stdout)["rows"]
+        return [rows] if isinstance(rows, dict) else list(rows)
 
     def states(self) -> dict[tuple[str, str], str]:
         proc = self._run("-Json")
@@ -205,6 +219,71 @@ def test_a_live_session_elsewhere_leaves_a_dead_record_respawnable(
     fleet.seat(fleet.new_box, "sess-new", _ago(10))
     fleet.live("sess-old", cwd=str(elsewhere))
     assert fleet.states()[(fleet.new_box, "sess-new")] == "INTERRUPTED"
+
+
+def test_a_live_session_in_another_worktree_leaves_a_dead_record_respawnable(
+    fleet: Fleet,
+) -> None:
+    """The twin inside the repo: a live session in another linked worktree is in a different
+    tree."""
+    top, _ = fleet.worktree("w")
+    fleet.seat(fleet.new_box, "sess-old", _ago(7200))
+    fleet.seat(fleet.new_box, "sess-new", _ago(10))
+    fleet.live("sess-old", cwd=top)
+    assert fleet.states()[(fleet.new_box, "sess-new")] == "INTERRUPTED"
+
+
+def test_a_handed_record_in_a_tree_a_live_session_holds_is_not_respawnable(fleet: Fleet) -> None:
+    fleet.seat(fleet.new_box, "sess-old", _ago(7200))
+    fleet.seat(fleet.new_box, "sess-new", _ago(10), lifecycle="handed")
+    fleet.live("sess-old")
+    got = fleet.states()
+    assert got[(fleet.new_box, "sess-old")] == "RUNNING"
+    assert got[(fleet.new_box, "sess-new")] == "SUPERSEDED"
+    # The control: with no live session the handed record is respawnable.
+    (fleet.registry / "sess-old.json").unlink()
+    assert fleet.states()[(fleet.new_box, "sess-new")] == "HANDED"
+
+
+def test_a_live_session_whose_record_is_in_another_tree_still_holds_its_cwd(fleet: Fleet) -> None:
+    """sess-x's seat record names worktree x, but it is live in the primary checkout, so a dead
+    record there is not respawnable."""
+    top, box = fleet.worktree("x")
+    fleet.seat(box, "sess-x", _ago(7200), worktree=top)
+    fleet.seat(fleet.new_box, "sess-y", _ago(10))
+    fleet.live("sess-x")
+    assert fleet.states()[(fleet.new_box, "sess-y")] == "SUPERSEDED"
+
+
+def test_a_live_session_whose_newest_record_is_in_a_held_tree_is_not_hidden(fleet: Fleet) -> None:
+    """sess-z is live elsewhere in the repo. Another live session in the tree of its newest record
+    must not demote it to SUPERSEDED, which would show a live session nowhere."""
+    top, _ = fleet.worktree("x")
+    fleet.seat(fleet.new_box, "sess-x", _ago(7200))
+    fleet.seat(fleet.new_box, "sess-z", _ago(10))
+    fleet.live("sess-x")
+    fleet.live("sess-z", cwd=top)
+    got = fleet.states()
+    assert got[(fleet.new_box, "sess-x")] == "RUNNING"
+    assert got[(fleet.new_box, "sess-z")] == "RUNNING"
+
+
+def test_each_row_names_its_own_records_worktree(fleet: Fleet) -> None:
+    top, box = fleet.worktree("x")
+    fleet.seat(fleet.new_box, "sess-a", _ago(60))
+    fleet.seat(box, "sess-b", _ago(60), worktree=top)
+    got = {r["SessionKey"]: r["Worktree"] for r in fleet.rows()}
+    assert got == {"sess-a": fleet.top, "sess-b": top}, got
+
+
+def test_a_record_with_no_readable_as_of_is_the_older(fleet: Fleet) -> None:
+    """With no instant it was never newer and nothing was newer than it, so both rows were
+    respawnable."""
+    fleet.seat(fleet.new_box, "sess-a", _ago(7200))
+    fleet.seat(fleet.new_box, "sess-b", None)
+    got = fleet.states()
+    assert got[(fleet.new_box, "sess-a")] == "INTERRUPTED"
+    assert got[(fleet.new_box, "sess-b")] == "SUPERSEDED"
 
 
 def test_a_crashed_predecessor_in_the_same_rounded_age_bucket_is_superseded(

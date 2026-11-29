@@ -125,7 +125,7 @@ if (Test-Path -LiteralPath $seatsDir) {
         foreach ($f in @(Get-ChildItem -LiteralPath $d.FullName -Filter *.json -File -EA SilentlyContinue)) {
             try {
                 $j = Read-CoordText $f.FullName -AllowAccessDenied | ConvertFrom-Json -EA Stop
-                $records += [pscustomobject]@{ Rec = $j; File = $f.FullName; Box = $d.Name }
+                $records += [pscustomobject]@{ Rec = $j; File = $f.FullName; Box = $d.Name; Written = $f.LastWriteTimeUtc }
             } catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] {
                 # Deleted between the listing and the read: a file that is gone holds no seat. Only
                 # the read's own not-found says so; a later Test-Path could not tell a vanished file
@@ -435,10 +435,10 @@ function Get-AsOfUtc($iso) {
     } catch { return $null }
 }
 
-# Rounded to 0.1 h, for display and the fold only. Which of two records is newer is never read from
-# here: two records written within one 0.1 h bucket round to one age (BACKLOG #5872).
-function Get-AgeHours($iso) {
-    $utc = Get-AsOfUtc $iso
+# Rounded to 0.1 h, for the age shown, the fold and the writer-stale flag. Which of two records is
+# newer is never read from here: two records written within one 0.1 h bucket round to one age
+# (BACKLOG #5872).
+function Get-AgeHours($utc) {
     if ($null -eq $utc) { return $null }
     return [Math]::Round(($now - $utc).TotalHours, 1)
 }
@@ -466,15 +466,16 @@ foreach ($r in $records) {
     $r | Add-Member -NotePropertyName At -NotePropertyValue (Get-AsOfUtc (Get-RecordField $r.Rec 'asOf')) -Force
 }
 
-# Whether record $O is newer than record $R, on the unrounded asOf instants. Equal instants still
-# order, so two records of one tree never both read as the newest: the record in its tree's own box
-# outranks a legacy-box one, as the writer keeps the new box, and then the file path decides. A record
-# with no readable asOf is never newer, and nothing is newer than it.
+# Whether record $O is newer than record $R, on the unrounded asOf instants. It is a total order, so
+# two records of one tree never both read as the newest: a record with no readable asOf is older than
+# one with a readable asOf, and equal instants go to the record in its tree's own box, as the writer
+# keeps the new box, then to the later file write, then to the file path.
 function Test-IsNewerRecord($O, $R) {
-    if ($null -eq $O.At -or $null -eq $R.At) { return $false }
-    if ($O.At -ne $R.At) { return $O.At -gt $R.At }
+    if (($null -eq $O.At) -ne ($null -eq $R.At)) { return $null -ne $O.At }
+    if ($null -ne $O.At -and $O.At -ne $R.At) { return $O.At -gt $R.At }
     $oOwnBox = $O.Box -ceq $O.Tree
     if ($oOwnBox -ne ($R.Box -ceq $R.Tree)) { return $oOwnBox }
+    if ($O.Written -ne $R.Written) { return $O.Written -gt $R.Written }
     return [string]::CompareOrdinal([string]$O.File, [string]$R.File) -gt 0
 }
 # Legacy-box records whose OWN SESSION has a record in the new box. No writer reaches them now, so
@@ -535,6 +536,7 @@ foreach ($r in $records) {
         # and innermost worktree. Any doubt answers no, which leaves a superseded record superseded.
         $holdsTree = $fence -eq 'LIVE' -and @($liveInRepo | Where-Object { $_.SessionId -ieq $sid -and $_.Box -ceq $r.Tree }).Count -gt 0
     }
+    $r | Add-Member -NotePropertyName Worktree -NotePropertyValue $wt -Force
     $r | Add-Member -NotePropertyName Sid -NotePropertyValue $sid -Force
     $r | Add-Member -NotePropertyName Incomplete -NotePropertyValue $incomplete -Force
     $r | Add-Member -NotePropertyName IsHere -NotePropertyValue $isHere -Force
@@ -542,8 +544,20 @@ foreach ($r in $records) {
     $r | Add-Member -NotePropertyName HoldsTree -NotePropertyValue $holdsTree -Force
 }
 
+# The records of each tree, so the supersession scan below reads only its own tree. Ordinal keys: a
+# tree is compared case-sensitively, and a default hashtable is not.
+$recordsByTree = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]]::new([System.StringComparer]::Ordinal)
+foreach ($r in $records) {
+    $k = [string]$r.Tree
+    if (-not $recordsByTree.ContainsKey($k)) { $recordsByTree[$k] = [System.Collections.Generic.List[object]]::new() }
+    $recordsByTree[$k].Add($r)
+}
+
+# Every value the fence loop set is re-bound here from the record: a variable it set and this loop
+# did not would carry the last record's value into every row.
 foreach ($r in $records) {
     $rec = $r.Rec
+    $wt = $r.Worktree
     $sid = $r.Sid
     $incomplete = $r.Incomplete
     $isHere = $r.IsHere
@@ -551,31 +565,31 @@ foreach ($r in $records) {
     $holdsTree = $r.HoldsTree
 
     $lifecycle = if ($null -ne (Get-RecordField $rec 'lifecycle')) { [string](Get-RecordField $rec 'lifecycle') } else { 'open' }
-    $ageH = Get-AgeHours (Get-RecordField $rec 'asOf')
+    $ageH = Get-AgeHours $r.At
 
     # SUPERSEDED: a newer record of the same tree, by the unrounded instant (Test-IsNewerRecord), or a
     # tree another session is live in. Nothing here reads a predecessor link. Without the tree, a
     # session that crossed the box-key change reads as two seats.
     # A legacy-box record whose own session also has a record in the new box is superseded outright:
     # the two can be minutes apart, and the new box is the one the writer keeps.
-    # A record whose own session is not live in its tree, in a tree another session's record proves
-    # live there, is superseded however new it is: a replacement briefed into that checkout would
-    # share it with the live session (BACKLOG #5872).
-    $superseded = $false
+    # A record whose own session the fence does not read LIVE, in a tree another named session is live
+    # in, is superseded however new it is, and ahead of HANDED: a replacement briefed into that
+    # checkout would share it with the live session (BACKLOG #5872). A session that names no id is the
+    # anonymous-record veto's, above.
+    $treeHeldByOther = $fence -ne 'LIVE' -and @($liveInRepo | Where-Object { $_.SessionId -and $_.SessionId -ine $sid -and $_.Box -ceq $r.Tree }).Count -gt 0
+    $superseded = $treeHeldByOther
     # Another row already shows this session, so a RUNNING row here would be its second: this record
     # is a frozen copy, or a newer record names the session. The session's own open frozen copy does
     # not count, because that row reads SUPERSEDED and would leave the session no RUNNING row.
     $shownElsewhere = $false
-    foreach ($o in $records) {
+    foreach ($o in $recordsByTree[[string]$r.Tree]) {
         if ($o.File -eq $r.File) { continue }
-        if ($o.Tree -cne $r.Tree) { continue }
         if (Test-IsFrozenCopy $r $o) {
             $superseded = $true
             $shownElsewhere = $true
             $frozenLegacy[$r.File] = $true
             continue
         }
-        if ($o.HoldsTree -and -not $holdsTree -and $o.Sid -ine $sid) { $superseded = $true }
         if (Test-IsNewerRecord $o $r) {
             $superseded = $true
             if ($holdsTree -and -not $shownElsewhere) {
@@ -595,6 +609,7 @@ foreach ($r in $records) {
         # Ahead of HANDED, which respawn.ps1 respawns, and of ON <HOST>, which -Chip still briefs: an
         # incomplete record names no checkout to brief.
         { $incomplete }                                { 'POSSIBLY RUNNING'; break }
+        { $lifecycle -eq 'handed' -and $treeHeldByOther } { 'SUPERSEDED'; break }
         { $lifecycle -eq 'handed' }                    { 'HANDED'; break }
         { $staysSuperseded }                           { 'SUPERSEDED'; break }
         { -not $isHere }                               { "ON $((Get-CoordRecordHost $rec).ToUpperInvariant())"; break }
@@ -643,7 +658,7 @@ if ($anonymousReadError) { $stops += "anonymousLiveRecords=UNREAD -- the scan fo
 if ($anonymousNoCwd.Count -gt 0) { $stops += "anonymousLiveRecordsWithNoCwd=$($anonymousNoCwd.Count) -- registry record(s) name no session, are live or freshly written, and name no readable cwd ($($anonymousNoCwd -join '; ')), so no seat can be told apart from a relaunch of it" }
 if ($liveWithoutRecord.Count -gt 0) { $stops += "liveSessionsWithoutRecord=$($liveWithoutRecord.Count) -- live session(s) in this repo's worktrees match no seat record (the writer is not running there, or the registry record names no session yet), so this roster is INCOMPLETE by that many" }
 if ($incompleteRecords.Count -gt 0) { $stops += "seatRecordsIncomplete=$($incompleteRecords.Count) -- these seat records name no session or no worktree, so they cannot be fenced; each reads POSSIBLY RUNNING unless closed, and -Chip writes no briefing for it: $($incompleteRecords -join '; ')" }
-if ($lookupFailures.Count -gt 0) { $stops +="seatLookupsFailed=$($lookupFailures.Count) -- the liveness lookup threw for these seat records, which read POSSIBLY RUNNING because the fence could not be evaluated: $($lookupFailures -join '; ')" }
+if ($lookupFailures.Count -gt 0) { $stops +="seatLookupsFailed=$($lookupFailures.Count) -- the liveness lookup threw for these seat records, which read POSSIBLY RUNNING because the fence could not be evaluated, or SUPERSEDED where another record or a live session outranks them: $($lookupFailures -join '; ')" }
 if ($records.Count -eq 0 -and $heartbeats.Count -eq 0) { $stops += 'recordsExamined=0 AND writerHeartbeatIn=0 -- indistinguishable from a writer that was never installed' }
 # BOTH DIRECTIONS FIRE, and the null one is the reason this rung exists (BACKLOG #1374). The old
 # guard was `-ne $null -and -gt 60`, so the one state where the instrument knows nothing was the one
