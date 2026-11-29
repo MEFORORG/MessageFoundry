@@ -36,13 +36,20 @@ so an exchange must carry exactly one acknowledgement per complete frame sent (c
 decoder), then a clean close; an incomplete frame owes nothing, so a case whose framing a mutation
 broke may end in silence. A frame over the engine's default frame cap, and every frame after it,
 owes nothing either: the listener answers the frames before it and closes, and that close may reset
-the connection and lose some or all of those answers (:func:`judge`), so a pass there shows only
-that the answers that came back were well formed and in order, not that every frame before the cap
-was answered. An inbound configured with ``ack_mode = "none"`` never answers and is not a target
-for the MLLP transport. A timeout, a reset other than that one, a refused connection, a reply cut off
-mid-frame, bytes outside a reply frame, a frame whose trailer is not exactly FS CR (BACKLOG
-#5421) or a reply that is not an acknowledgement breaks the reply invariant. Any API call answering
-5xx breaks the API invariant, and ``/health`` must answer ``ok``.
+the connection and lose some or all of those answers (:func:`judge`). On that capped reset the
+transport's byte-exact reply framing check does not run (``harness.fuzz.transport._read_replies``
+and ``WireMLLPDriver.exchange`` return on the reset before it), so a pass there does not show that
+every frame before the cap was answered, nor that the bytes that arrived were exactly framed
+replies. At least these pass there: bytes outside a reply frame, a wrong trailer, a start byte
+inside a reply, and a reply the reset cut off. Each reply decoded before the reset must still be an
+acknowledgement, and no more may come back than frames were sent before the cap. An inbound
+configured with ``ack_mode = "none"`` never answers and is not a target for the MLLP transport.
+
+At least these break the reply invariant: a timeout, a reset other than the capped one, a refused
+connection, and a reply that is not an acknowledgement. Outside the capped reset, at least these
+break it too: a reply cut off mid-frame, bytes outside a reply frame, a start byte inside a reply,
+and a frame whose trailer is not exactly FS CR (BACKLOG #5421). Any API call answering 5xx breaks
+the API invariant, and ``/health`` must answer ``ok``.
 
 Nothing here quotes a message or reply body: problems name codes, counts and control ids.
 """

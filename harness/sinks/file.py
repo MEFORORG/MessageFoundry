@@ -121,10 +121,14 @@ if sys.platform == "win32":
     _final_path_by_handle.restype = wintypes.DWORD
 
     def _handle_path(fd: int) -> Path | None:
-        """The final path of the file open on ``fd``, in the form :meth:`Path.resolve` gives, or
-        None where Windows cannot say. Every link, junction and swapped folder on the way to the
-        file is already resolved in it, since it names what the handle holds. On None,
-        ``ctypes.get_last_error()`` is Windows' error, or 0 where no handle was found."""
+        """The final path of the file open on ``fd``, as Windows gives it in its DOS form, with the
+        prefix Windows puts on it dropped by :func:`_plain`, or None where Windows cannot say. That
+        is not always the form :meth:`Path.resolve` gives, which can return a verbatim prefix, kept
+        from its input or added where the plain form would not name the same file, so
+        :func:`_within` drops any prefix from the root it compares against. Every link, junction
+        and swapped folder on the way to the file is already resolved in it, since it names what
+        the handle holds. On None, ``ctypes.get_last_error()`` is Windows' error, or 0 where no
+        handle was found."""
         ctypes.set_last_error(0)
         try:
             handle = msvcrt.get_osfhandle(fd)
