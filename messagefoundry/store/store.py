@@ -1383,9 +1383,35 @@ async def read_attachment_pages(
     ref: str,
     total_bytes: int,
     fetch_page: Callable[[int], Awaitable[Sequence[tuple[int, str]]]],
+    header_present: Callable[[], Awaitable[bool]],
 ) -> AsyncIterator[str]:
     """Yield attachment ``ref``'s chunks as plaintext, a page at a time, for every backend's
-    ``read_attachment`` (BACKLOG #5728). ``fetch_page(seq)`` returns up to
+    ``read_attachment`` (BACKLOG #5728). A collection that landed during the read is a plain
+    :class:`KeyError`, not damage: on an :class:`AttachmentIntegrityError`, ``header_present()``
+    reads the header again, and a header gone since the first read raises the ``not found``
+    :class:`KeyError` a read that started after the collection would raise. A delivery then takes
+    its retry path, as for any missing attachment, rather than the internal-error policy that
+    store damage reaches. The header and chunks go in one transaction, so a header still there
+    means the chunks were lost under it, and the integrity error stands.
+
+    :func:`_read_attachment_pages` does the reading and says what it checks."""
+    try:
+        async for chunk in _read_attachment_pages(cipher, ref, total_bytes, fetch_page):
+            yield chunk
+    except AttachmentIntegrityError as exc:
+        if await header_present():
+            raise
+        raise KeyError(f"attachment {ref!r} not found") from exc
+
+
+async def _read_attachment_pages(
+    cipher: Cipher,
+    ref: str,
+    total_bytes: int,
+    fetch_page: Callable[[int], Awaitable[Sequence[tuple[int, str]]]],
+) -> AsyncIterator[str]:
+    """Yield attachment ``ref``'s chunks as plaintext, a page at a time, for
+    :func:`read_attachment_pages`. ``fetch_page(seq)`` returns up to
     :data:`ATTACHMENT_READ_PAGE` ``(seq, ciphertext)`` rows from ``seq`` on, in ``seq`` order, and
     holds no connection once it returns. Each page decrypts off the event loop and outside any
     read, so neither the loop nor a pooled connection waits on it: on a Transit pool when the
@@ -15128,10 +15154,15 @@ class MessageStore:
         mid-stream would wait on itself, and on the pool a slow consumer held one of its few
         connections and a WAL snapshot for the whole document."""
         self._require_streaming_attachments()
-        async with self._read() as conn:
-            cur = await conn.execute("SELECT total_bytes FROM attachment WHERE id=?", (ref,))
-            header = await cur.fetchone()
-        if header is None:
+
+        async def _total() -> int | None:
+            async with self._read() as conn:
+                cur = await conn.execute("SELECT total_bytes FROM attachment WHERE id=?", (ref,))
+                header = await cur.fetchone()
+            return None if header is None else int(header["total_bytes"])
+
+        total = await _total()
+        if total is None:
             raise KeyError(f"attachment {ref!r} not found")
 
         async def _page(seq: int) -> list[tuple[int, str]]:
@@ -15143,9 +15174,10 @@ class MessageStore:
                 )
                 return [(int(r["seq"]), str(r["ciphertext"])) for r in await cur.fetchall()]
 
-        async for chunk in read_attachment_pages(
-            self._cipher, ref, int(header["total_bytes"]), _page
-        ):
+        async def _present() -> bool:
+            return await _total() is not None
+
+        async for chunk in read_attachment_pages(self._cipher, ref, total, _page, _present):
             yield chunk
 
     async def attachments_for(

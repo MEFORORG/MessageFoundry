@@ -13684,16 +13684,19 @@ class SqlServerStore(ServerCipherWalk):
         :func:`~messagefoundry.store.store.read_attachment_pages` says. Its reads are separate
         statements, so a GC between two of them must not read as an empty or short document, and
         a page at a time, so the whole document's ciphertext is not held at once (BACKLOG #5728)."""
-        total: int | None = None
-        async with self._acquire() as conn, self._cursor(conn) as cur:
-            try:
-                await cur.execute("SELECT total_bytes FROM attachment WHERE id=?", (ref,))
-                header = await cur.fetchone()
-                total = None if header is None else int(header[0])
-                await self._commit_read(conn)
-            except Exception:
-                await conn.rollback()
-                raise
+
+        async def _total() -> int | None:
+            async with self._acquire() as conn, self._cursor(conn) as cur:
+                try:
+                    await cur.execute("SELECT total_bytes FROM attachment WHERE id=?", (ref,))
+                    header = await cur.fetchone()
+                    await self._commit_read(conn)
+                except Exception:
+                    await conn.rollback()
+                    raise
+            return None if header is None else int(header[0])
+
+        total = await _total()
         if total is None:
             raise KeyError(f"attachment {ref!r} not found")
 
@@ -13712,7 +13715,10 @@ class SqlServerStore(ServerCipherWalk):
                     raise
             return rows
 
-        async for chunk in read_attachment_pages(self._cipher, ref, total, _page):
+        async def _present() -> bool:
+            return await _total() is not None
+
+        async for chunk in read_attachment_pages(self._cipher, ref, total, _page, _present):
             yield chunk
 
     async def attachments_for(

@@ -8488,8 +8488,13 @@ class PostgresStore(ServerCipherWalk):
         statements, so a GC between two of them must not read as an empty or short document, and
         a page at a time, so the whole document's ciphertext is not held at once (BACKLOG #5728,
         S03-23)."""
-        async with self._timed_acquire() as conn:
-            total = await conn.fetchval("SELECT total_bytes FROM attachment WHERE id=$1", ref)
+
+        async def _total() -> int | None:
+            async with self._timed_acquire() as conn:
+                found = await conn.fetchval("SELECT total_bytes FROM attachment WHERE id=$1", ref)
+            return None if found is None else int(found)
+
+        total = await _total()
         if total is None:
             raise KeyError(f"attachment {ref!r} not found")
 
@@ -8504,7 +8509,10 @@ class PostgresStore(ServerCipherWalk):
                 )
             return [(int(r["seq"]), str(r["ciphertext"])) for r in rows]
 
-        async for chunk in read_attachment_pages(self._cipher, ref, int(total), _page):
+        async def _present() -> bool:
+            return await _total() is not None
+
+        async for chunk in read_attachment_pages(self._cipher, ref, total, _page, _present):
             yield chunk
 
     async def attachments_for(

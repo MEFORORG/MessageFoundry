@@ -80,6 +80,20 @@ async def test_a_lost_chunk_raises(store: MessageStore, where: str) -> None:
         await _read(store, ref)
 
 
+async def test_a_collection_during_the_read_is_a_plain_key_error(store: MessageStore) -> None:
+    """Hold finding 1 on PR 3461: a collection between the header read and a page read took the
+    header with the chunks, so the attachment is gone, not damaged. The read raises the plain
+    ``not found`` KeyError a later read would, which delivery retries, never the
+    AttachmentIntegrityError that reaches the internal-error policy and can stop the lane."""
+    ref = await store.put_attachment(CHUNKS, "application/pdf")
+    with pytest.raises(KeyError, match="not found") as gone:
+        async for _chunk in store.read_attachment(ref):
+            await _drop_chunks(store, ref)
+            await store._db.execute("DELETE FROM attachment WHERE id=?", (ref,))
+            await store._db.commit()
+    assert not isinstance(gone.value, AttachmentIntegrityError)
+
+
 async def test_an_empty_document_still_reads(store: MessageStore) -> None:
     """The control: zero chunks is right for a zero-byte document, whose header says 0."""
     ref = await store.put_attachment([], "text/plain")
@@ -113,15 +127,22 @@ class _Chunks:
     """A server's ``attachment`` and ``attachment_chunk`` rows. ``gc_after`` reads the header and
     then that many pages before every chunk is collected, as a GC between two statements would."""
 
-    def __init__(self, chunks: list[str], *, gc_after: int | None = None) -> None:
+    def __init__(
+        self, chunks: list[str], *, gc_after: int | None = None, gc_header: bool = False
+    ) -> None:
         self.total: int | None = len("".join(chunks).encode("utf-8"))
         self.rows = list(enumerate(chunks))
         self.pages = 0
         self.gc_after = gc_after
+        # A real collection deletes the header with the chunks; without it the chunks were lost
+        # under a live header.
+        self.gc_header = gc_header
 
     def page(self, seq: int, limit: int) -> list[tuple[int, str]]:
         if self.gc_after is not None and self.pages >= self.gc_after:
             self.rows = []
+            if self.gc_header:
+                self.total = None
         self.pages += 1
         return [r for r in self.rows if r[0] >= seq][:limit]
 
@@ -223,6 +244,18 @@ async def test_a_server_read_raced_by_a_gc_raises(make: Any, gc_after: int) -> N
     found nothing or only part of it, which read as an empty or short document."""
     with pytest.raises(AttachmentIntegrityError, match="incomplete"):
         await _read(make(_Chunks(CHUNKS, gc_after=gc_after)), REF)
+
+
+@pytest.mark.parametrize("make", _SERVERS)
+@pytest.mark.parametrize("gc_after", [0, 1], ids=["before-the-chunks", "between-pages"])
+async def test_a_server_read_raced_by_a_whole_collection_is_a_plain_key_error(
+    make: Any, gc_after: int
+) -> None:
+    """Hold finding 1 on PR 3461: a collection that took the header too is a missing attachment,
+    so the read raises the plain ``not found`` KeyError that delivery retries."""
+    with pytest.raises(KeyError, match="not found") as gone:
+        await _read(make(_Chunks(CHUNKS, gc_after=gc_after, gc_header=True)), REF)
+    assert not isinstance(gone.value, AttachmentIntegrityError)
 
 
 @pytest.mark.parametrize("make", _SERVERS)
