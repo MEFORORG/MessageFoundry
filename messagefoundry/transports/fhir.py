@@ -95,8 +95,8 @@ from messagefoundry.transports.base import (
     NegativeAckError,
     ReplyBodyDropped,
     encode_wire_body,
-    positive_seconds,
     register_destination,
+    request_timeout_seconds,
 )
 from messagefoundry.transports.bounded_read import (
     EgressReplyError,
@@ -1211,8 +1211,8 @@ class FhirDestination(DestinationConnector):
                 "(ASVS 14.2.1); see docs/SECURITY-LOOSENING.md",
                 config.name,
             )
-        # BACKLOG #5959: above zero, as REST's; positive_seconds says why.
-        self.timeout: float = positive_seconds(
+        # BACKLOG #5959: above zero and within the socket bound; request_timeout_seconds says why.
+        self.timeout: float = request_timeout_seconds(
             s.get("timeout_seconds", 30.0), knob="timeout_seconds", transport="FHIR destination"
         )
         self.encoding: str = s.get("encoding", "utf-8")
@@ -2268,8 +2268,8 @@ class FhirLookupExecutor:
         _refuse_unsendable_static_headers(s, setting="FhirLookup", connection=label)
         headers = cls._build_headers(s)
         refuse_unsendable_static_request(url, headers, setting=f"FhirLookup {cname!r}")
-        # BACKLOG #5959: above zero, as REST's; positive_seconds says why.
-        timeout = positive_seconds(
+        # BACKLOG #5959: above zero and within the socket bound; request_timeout_seconds says why.
+        timeout = request_timeout_seconds(
             s.get("timeout_seconds", 30.0),
             knob="timeout_seconds",
             transport=f"FhirLookup {cname!r}",

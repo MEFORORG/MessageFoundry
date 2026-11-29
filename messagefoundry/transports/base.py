@@ -120,6 +120,8 @@ __all__ = [
     "float_setting",
     "port_setting",
     "positive_seconds",
+    "request_timeout_seconds",
+    "MAX_REQUEST_TIMEOUT_SECONDS",
     "positive_cap",
     "resolve_poll_ceiling",
 ]
@@ -278,7 +280,8 @@ def positive_seconds(value: Any, *, knob: str, transport: str) -> float:
 
     For a number of seconds with no "off", where zero or a negative would make every wait end at
     once: at least ``poll_seconds``, the HTTP reply timeouts and the Timer's ``interval_seconds``.
-    It also reads the HTTP request timeouts of at least the REST, SOAP, FHIR and DICOMweb
+    Through :func:`request_timeout_seconds`, which adds an upper bound, it also reads the HTTP
+    request timeouts of at least the REST, SOAP, FHIR and DICOMweb
     destinations, ``fhir_lookup`` and the SMART and OAuth2 token hops (BACKLOG #5796, #5959),
     because urllib reads a zero timeout as a non-blocking socket and refuses a negative one, so
     either would build a connection that then failed every request."""
@@ -286,6 +289,33 @@ def positive_seconds(value: Any, *, knob: str, transport: str) -> float:
     if seconds <= 0:
         raise ValueError(
             f"{transport} {knob} must be a number of seconds above zero (value withheld)"
+        )
+    return seconds
+
+
+#: The largest socket timeout, in seconds, that every supported platform accepts (BACKLOG #5959).
+#: Windows converts a socket timeout to a C ``int`` of milliseconds, so ``settimeout`` takes
+#: 2147483.647 and raises ``OverflowError`` on 2147483.648; a whole number of seconds keeps the
+#: bound readable. It is about 24.8 days, far past any request a peer would answer.
+MAX_REQUEST_TIMEOUT_SECONDS = 2_147_483.0
+
+
+def request_timeout_seconds(value: Any, *, knob: str, transport: str) -> float:
+    """:func:`positive_seconds`, then refuse a value above :data:`MAX_REQUEST_TIMEOUT_SECONDS`,
+    withholding it (BACKLOG #5959).
+
+    For the HTTP request timeouts, at least those of the REST, SOAP, FHIR and DICOMweb destinations,
+    ``fhir_lookup`` and the SMART and OAuth2 token hops. urllib hands the number to the socket, and a
+    finite timeout above the bound built a connection whose every request then raised a raw
+    ``OverflowError`` on Windows, outside the delivery error contract. Refusing it at build makes
+    the same config fail the same way on every platform, at ``serve`` and ``messagefoundry check``.
+    Not for the asyncio waits :func:`positive_seconds` also reads, such as ``poll_seconds`` and the
+    Timer's ``interval_seconds``: the event loop caps each of its own waits, so they take no bound."""
+    seconds = positive_seconds(value, knob=knob, transport=transport)
+    if seconds > MAX_REQUEST_TIMEOUT_SECONDS:
+        raise ValueError(
+            f"{transport} {knob} must be at most {MAX_REQUEST_TIMEOUT_SECONDS:.0f} seconds, the "
+            "largest socket timeout Windows accepts (value withheld); set a shorter timeout"
         )
     return seconds
 

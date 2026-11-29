@@ -65,7 +65,7 @@ from messagefoundry.transports.base import (
     DeliveryError,
     NegativeAckError,
     float_setting,
-    positive_seconds,
+    request_timeout_seconds,
 )
 from messagefoundry.transports.bounded_read import (
     MAX_TOKEN_RESPONSE_BYTES,
@@ -292,6 +292,21 @@ def _parse_token_reply(body: str, *, endpoint: str) -> tuple[str, float]:
     return token, ttl
 
 
+def expiry_skew_setting(value: Any, *, knob: str, transport: str) -> float:
+    """Read a token hop's expiry skew: :func:`~messagefoundry.transports.base.float_setting`, then
+    refuse a negative, withholding it (BACKLOG #5959).
+
+    Zero passes: it re-mints at the server's stated expiry. A negative used to be clamped to zero
+    in silence, so a typo built a hop that skewed nothing while its config said otherwise. The
+    settings readers refused a NaN or an infinity already, but a provider built directly did not:
+    an infinity built a hop that cached nothing and posted for a token on every request, and a NaN
+    became zero. Both are refused here, which every provider's build runs."""
+    skew = float_setting(value, knob=knob, transport=transport)
+    if skew < 0:
+        raise ValueError(f"{transport} {knob} must be zero or more seconds (value withheld)")
+    return skew
+
+
 def token_cache_seconds(ttl: float, skew: float) -> float:
     """How long to cache a token that the server says lives ``ttl`` seconds: until ``skew`` seconds
     before that expiry, never negative and never past the ceiling. The ceiling applies after the
@@ -413,15 +428,18 @@ class _TokenEndpointProvider(abc.ABC):
         """Build the token hop's opener, refuse it if an https token request would meet a web proxy
         set up for Digest or if it verifies with no revocation check, and set up the empty cache."""
         self.token_url = token_url
-        self.expiry_skew_seconds = max(0.0, expiry_skew_seconds)
-        # BACKLOG #5959: checked here too, so a provider built directly, not through a settings
-        # reader, is held to the same rule; positive_seconds says why. Raised as the provider's own
-        # error, as its other configuration refusals are, outside the except block so it carries no
-        # context (positive_seconds withholds the value either way).
+        # BACKLOG #5959: both checked here too, so a provider built directly, not through a settings
+        # reader, is held to the same rules; expiry_skew_setting and request_timeout_seconds say
+        # why. Raised as the provider's own error, as its other configuration refusals are, outside
+        # the except block so it carries no context (both withhold the value either way).
+        hop = f"{self._LABEL} token endpoint"
         refusal: str | None = None
         try:
-            self.timeout_seconds = positive_seconds(
-                timeout_seconds, knob="timeout_seconds", transport=f"{self._LABEL} token endpoint"
+            self.expiry_skew_seconds = expiry_skew_setting(
+                expiry_skew_seconds, knob="expiry_skew_seconds", transport=hop
+            )
+            self.timeout_seconds = request_timeout_seconds(
+                timeout_seconds, knob="timeout_seconds", transport=hop
             )
         except ValueError as exc:
             refusal = str(exc)
@@ -876,13 +894,13 @@ def token_provider_from_settings(
         private_key_password=(
             str(s["smart_private_key_password"]) if s.get("smart_private_key_password") else None
         ),
-        expiry_skew_seconds=float_setting(
+        expiry_skew_seconds=expiry_skew_setting(
             s.get("smart_expiry_skew_seconds", _DEFAULT_EXPIRY_SKEW),
             knob="smart_expiry_skew_seconds",
             transport="SMART",
         ),
-        # BACKLOG #5959: above zero, as REST's; positive_seconds says why.
-        timeout_seconds=positive_seconds(
+        # BACKLOG #5959: above zero and within the socket bound; request_timeout_seconds says why.
+        timeout_seconds=request_timeout_seconds(
             s.get("smart_timeout_seconds", _DEFAULT_TOKEN_TIMEOUT),
             knob="smart_timeout_seconds",
             transport="SMART",

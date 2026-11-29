@@ -49,6 +49,7 @@ from messagefoundry.config.wiring import (
 )
 from messagefoundry.transports import build_destination, build_source, database, mllp, remotefile
 from messagefoundry.transports.base import (
+    MAX_REQUEST_TIMEOUT_SECONDS,
     cap_setting,
     count_setting,
     float_setting,
@@ -970,6 +971,71 @@ def test_a_token_hop_built_directly_refuses_a_timeout_that_is_not_positive(bad: 
     with pytest.raises(HttpAuthError, match=match):
         OAuth2ClientCredentialsProvider(**kwargs, timeout_seconds=bad)
     assert OAuth2ClientCredentialsProvider(**kwargs, timeout_seconds=0.5).timeout_seconds == 0.5
+
+
+#: BACKLOG #5959: every request timeout read through ``request_timeout_seconds``, REST's included.
+_BOUNDED_TIMEOUTS = [
+    pytest.param(
+        _url_dest(RestDestination, ConnectorType.REST, "https://api.example.com/x"),
+        "timeout_seconds",
+        "REST destination",
+        id="rest",
+    ),
+    *_POSITIVE_TIMEOUTS,
+]
+
+
+@pytest.mark.parametrize(("build", "key", "transport"), _BOUNDED_TIMEOUTS)
+@pytest.mark.parametrize("bad", [2_147_483.648, 3e6, "3e6", 1e300])
+def test_a_request_timeout_above_the_socket_bound_is_refused_at_build(
+    build: Build, key: str, transport: str, bad: object
+) -> None:
+    """BACKLOG #5959: Windows holds a socket timeout as a C ``int`` of milliseconds, so a finite
+    timeout above 2147483.647 seconds built a connection whose every request raised a raw
+    ``OverflowError``. Each is refused when the connection is built, naming the key, the bound and
+    the remedy, and withholding the value. The control is the next test."""
+    message = (
+        rf"^{re.escape(transport)} {key} must be at most 2147483 seconds, the largest socket "
+        r"timeout Windows accepts \(value withheld\); set a shorter timeout$"
+    )
+    with pytest.raises(ValueError, match=message) as caught:
+        build({key: bad})
+    assert str(bad) not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    ("build", "key", "transport"), [p for p in _BOUNDED_TIMEOUTS if p.id != "smart-token"]
+)
+@pytest.mark.parametrize("good", [0.5, 30, "600", 86_400.0, MAX_REQUEST_TIMEOUT_SECONDS])
+def test_control_a_request_timeout_up_to_the_bound_still_builds(
+    build: Build, key: str, transport: str, good: object
+) -> None:
+    """The control for the refusal above, up to the bound itself. The SMART hop loads its key after
+    the timeout, so its control is in tests/test_b20030_5959_token_hop_timeouts.py."""
+    del transport
+    built = build({key: good})
+    attr = "timeout" if hasattr(built, "timeout") else "timeout_seconds"
+    assert getattr(built, attr) == float(good)  # type: ignore[arg-type]
+
+
+def test_the_bound_is_the_largest_timeout_a_socket_accepts() -> None:
+    """The bound is the platform's, measured: ``settimeout`` takes it on every platform, and Windows
+    refuses the next millisecond, which the refusal above names as its cause.
+
+    Red mutation: raise :data:`MAX_REQUEST_TIMEOUT_SECONDS` past 2147483.647."""
+    import socket
+    import sys
+
+    with socket.socket() as sock:
+        sock.settimeout(MAX_REQUEST_TIMEOUT_SECONDS)
+        assert sock.gettimeout() == MAX_REQUEST_TIMEOUT_SECONDS
+    assert MAX_REQUEST_TIMEOUT_SECONDS <= 2_147_483.647
+    if sys.platform == "win32":
+        with socket.socket() as peer:
+            peer.bind(("127.0.0.1", 0))
+            peer.listen(1)
+            with pytest.raises(OverflowError):
+                socket.create_connection(peer.getsockname(), timeout=2_147_483.648)
 
 
 _RANGE_REFUSALS = [
