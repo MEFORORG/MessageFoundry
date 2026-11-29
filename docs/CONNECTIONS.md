@@ -2766,9 +2766,14 @@ A `DatabaseRef(...)` reference sync reads a partner database too, so it gets the
   the job is that cursor close, and the connection, returned open to its pool, which the sync
   closes, is closed after the cap has let go, so a close that hangs there is not held by the
   cap. A call that never returns holds the set so until an engine restart, or until the set is
-  pointed at another login, server or database, which the cap does not hold. The cap holds
-  nothing where no close job could be started. Two syncs of one set already running when both
-  reach the bound can each leave one, at least on a reload that overlaps a pass. The login role
+  pointed at another login, server or database, which the cap does not hold. The cap is taken
+  whenever the bound fires in the statement or its cursor close, whatever then ends the sync:
+  the timeout, an interrupt raised while the cancel starts, or an engine stop or other outside
+  cancel that lands once the bound has fired. It is not taken, at least: where no close job
+  could be started, or starting one failed; for a call an outside cancel, such as an engine stop
+  or reload, abandons before the bound fires. Two syncs of one
+  set already running when both reach the bound can each leave one, at least on a reload that
+  overlaps a pass. The login role
   probe that runs before the statement is not under the wall-clock bound; it runs at least on a
   set's first sync, after its login, server or database changes, and on each pass after a probe
   that did not run. On a pool the engine could not track, the pool

@@ -365,9 +365,13 @@ async def _load_database_source(
     ``cursor()`` call, the job is the discard, cursor and connection close both. Where it fired in
     the cursor close, the connection is not discarded: the job is that cursor close, and the
     connection, returned open to its pool, which the sync closes, is closed after the cap has let
-    go. No cap is
-    held where no close job starts (``settles`` names where). Two syncs already running when both
-    reach the bound can each leave one. ``None`` applies no cap."""
+    go. The cap is recorded whenever the bound fires in the statement or its cursor close,
+    whatever then ends the sync: its ``TimeoutError``, a ``BaseException`` from the cancel's
+    start, or an outside cancel that lands once the bound has fired. It is not recorded, at
+    least: where no close job starts (``settles`` names where), or starting one raises; for a
+    call an outside cancel abandons before the bound fires, such as an engine stop mid-statement;
+    and where ``abandoned`` is ``None``. Two syncs already running when both reach the bound can
+    each leave one."""
     from messagefoundry.transports.database import (
         LoginRoleVerdict,
         _apply_statement_timeout,
@@ -532,21 +536,31 @@ async def _load_database_source(
                             _cancel_running_statement(conn, cur)
                     finally:
                         # Even when the cancel's thread start raises a BaseException, so the
-                        # discard and the cap's future still happen. A cancellation, the
-                        # deadline's included, returns the connection only once its statement
-                        # and cursor close have ended (BACKLOG #2394), and does not wait for
-                        # them. The pool close below stops waiting for such a held connection at
-                        # a bound where the pool is tracked (docs/CONNECTIONS.md, *The statement
-                        # timeout*, names where it is not).
-                        await _close_and_release(pool, conn, cur, discard=discard, settles=closing)
+                        # discard still happens, and the cap is still recorded in the finally
+                        # just below. A cancellation, the deadline's included, returns the
+                        # connection only once its statement and cursor close have ended
+                        # (BACKLOG #2394), and does not wait for them. The pool close below
+                        # stops waiting for such a held connection at a bound where the pool is
+                        # tracked (docs/CONNECTIONS.md, *The statement timeout*, names where it
+                        # is not).
+                        try:
+                            await _close_and_release(
+                                pool, conn, cur, discard=discard, settles=closing
+                            )
+                        finally:
+                            # BACKLOG #5891: expired in the statement or in its cursor close, a
+                            # call may still run on the connection, so its close job counts
+                            # against the cap until it has ended. Read here rather than in the
+                            # TimeoutError handler below, which a BaseException from the cancel
+                            # start, or an outside cancel that lands once the deadline has
+                            # fired, would skip. Nothing awaits after this inside the bound,
+                            # so a deadline that has not fired by now cannot fire in the
+                            # statement or its close.
+                            if abandoned is not None and closing and deadline.expired():
+                                abandoned.setdefault(probe_key, []).extend(closing)
         except TimeoutError:
             if not deadline.expired():
                 raise
-            # Expired in the statement or in its cursor close: either way a call may still run
-            # on the connection, so it counts against the cap until the close or discard that
-            # waits for it has ended (BACKLOG #5891).
-            if abandoned is not None and closing:
-                abandoned.setdefault(probe_key, []).extend(closing)
             # A deadline that fired in the close keeps the outcome the statement already had:
             # the rows it fetched, or the failure it raised.
             if outcome is None and not fetched:

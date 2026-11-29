@@ -395,7 +395,9 @@ async def test_a_base_exception_from_the_cancel_start_still_discards_the_connect
 ) -> None:
     """Red at 371cfe9f1bd and 031476b2955: the cancel ran before the close, unguarded, so a
     ``BaseException`` it raised again skipped the discard and the cap's future, and the
-    connection was neither closed nor given back. Now the close runs in a ``finally``."""
+    connection was neither closed nor given back. Now the close runs in a ``finally``. Red at
+    c36765338d1 on the cap: it was recorded only in the ``TimeoutError`` handler, which the
+    ``BaseException`` skipped, so the next sync dialled beside the call still running."""
     _serve(monkeypatch, rig, honours_cancel=False)
 
     def interrupted(_conn: Any, _cur: Any) -> bool:
@@ -409,7 +411,45 @@ async def test_a_base_exception_from_the_cancel_start_still_discards_the_connect
             WAIT,
         )
     assert "execute:end" not in rig.log, "the arm is vacuous: the statement had returned"
+    assert sum(map(len, abandoned.values())) == 1, "the abandoned call was not held by the cap"
+    with pytest.raises(ReferenceStatementStillRunning):
+        await _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned)
+    assert len(rig.pools) == 1, "a sync dialled beside the call still running"
     rig.release.set()
     assert await wait_until(lambda: bool(rig.pools[0].back_closed)), rig.log
     assert rig.pools[0].back_closed == [True], "the connection was not discarded"
     assert "conn.close" in rig.log, rig.log
+
+
+async def test_an_outside_cancel_once_the_bound_has_fired_still_holds_the_cap(
+    monkeypatch: pytest.MonkeyPatch, rig: _Rig
+) -> None:
+    """Red at c36765338d1: an outside cancel, such as an engine stop, landing once the deadline
+    had fired turned the deadline's ``TimeoutError`` back into a ``CancelledError``, so the
+    handler that recorded the cap never ran; the connection was discarded and the cap was not
+    held. Here the outside cancel lands as the cancel at the bound is issued."""
+    _serve(monkeypatch, rig, honours_cancel=False)
+    cancel = database._cancel_running_statement
+
+    def outside_cancel_too(conn: Any, cur: Any) -> bool:
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        return cancel(conn, cur)
+
+    monkeypatch.setattr(database, "_cancel_running_statement", outside_cancel_too)
+    abandoned: _Abandoned = {}
+    sync = asyncio.ensure_future(
+        _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned)
+    )
+    await asyncio.wait([sync], timeout=WAIT)
+    assert sync.cancelled(), "the outside cancel did not end the sync"
+    assert "execute:end" not in rig.log, "the arm is vacuous: the statement had returned"
+    assert sum(map(len, abandoned.values())) == 1, "the abandoned call was not held by the cap"
+    monkeypatch.setattr(database, "_cancel_running_statement", cancel)
+    with pytest.raises(ReferenceStatementStillRunning):
+        await _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned)
+    assert len(rig.pools) == 1, "a sync dialled beside the call still running"
+    rig.release.set()
+    assert await wait_until(lambda: bool(rig.pools[0].back_closed)), rig.log
+    assert rig.pools[0].back_closed == [True], "the connection was not discarded"
