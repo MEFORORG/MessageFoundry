@@ -652,7 +652,7 @@ class QueueStore(StoreLifecycle, Protocol):
         it never throws away the rows already opened or leaves the rest of the batch ``inflight``. A
         row whose own cell was refused, and whose dead-letter handling then hit an error in the
         engine's own code, is a poison row: it is dead-lettered through :meth:`mark_failed` with no
-        retry, so it does not come back first in a later claim, unless that write fails too. Any
+        retry, unless that write fails too or, on PostgreSQL and SQL Server, the epoch fence declines it. Any
         other such row is left as it stands until :meth:`reset_stale_inflight` or, on PostgreSQL,
         its lease expiry re-pends it. Each writes an ERROR line. The claim returns the rows that
         opened, and raises the first such error only when none did, so an engine error is a log

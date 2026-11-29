@@ -886,7 +886,7 @@ def alert_queue_tag_failure(
     (:class:`CorruptQueueCellError`) alerts under its own subject
     (:data:`QUEUE_CORRUPT_ALERT_TABLE`). The WARNING and the alert carry none of the error's
     text: the row's stage, a short id prefix, the cause's words and ``outcome``. Unlike the
-    tagged-cell path's WARNING, none of these is rate-limited. Never raises."""
+    tagged-cell path's WARNING, none of these is rate-limited."""
     ref = str(row["id"])[:_ROW_REF_LEN]
     reason = f"a {row['stage']} queue row {QUEUE_TAG_CAUSES[error.cause]} and {outcome} (row {ref})"
     _log.warning("%s", reason)

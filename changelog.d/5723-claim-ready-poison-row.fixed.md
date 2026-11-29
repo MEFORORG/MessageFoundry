@@ -7,10 +7,7 @@
   code, is dead-lettered through the retry path with no retry, so it does not come back first
   in a later claim, unless that fallback write fails too or, on PostgreSQL and SQL Server, the
   epoch fence declines it, which leaves the row to the new leader. Its message goes to `ERROR`
-  once its other rows resolve. A tag failure on such a row is reported with an audit row and an
-  alert, also when the fallback write fails. It is not reported again when the fallback finds the
-  row already resolved or gone, and it is not reported here when the epoch fence declines the
-  fallback. A tag-failure report whose audit write or alert fails logs an ERROR line naming the
+  once its other rows resolve. A tag-failure report whose audit write or alert fails logs an ERROR line naming the
   error's type and goes on, keeping an audit row it already wrote. The fallback shares code with
   the dead-letter write, so a bug in that shared code leaves the row in place. Any other row
   whose open or settling raised is left as it stands and is not dead-lettered here, at least an
