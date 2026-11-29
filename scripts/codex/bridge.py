@@ -365,12 +365,10 @@ def merge_output(result: dict, update: dict) -> None:
         # Codex does not support ask for PreToolUse. An explicit null ranks as absent, as no decision.
         # A reason is carried only if it is usable, a non-blank str, on every event, so a null, blank
         # or non-text one is no reason and never replaces one. A recognised decision that ranks up
-        # carries its own reason or none, never the weaker decision's. An unrecognised one stores
-        # the bridge's unknown-decision reason, never its own text: it may have meant allow, so its
-        # reason could tell the model a denied call was approved. A later recognised deny with a
-        # usable reason replaces that stored reason on a tie. On a tie the earlier one is kept, and
-        # so is its reason unless it had none or had the bridge's own and a later recognised deny
-        # has a real one.
+        # carries its own reason or none, never the weaker decision's. An unrecognised one never
+        # carries its own text: it may have meant allow, so its reason could tell the model a denied
+        # call was approved. On a tie the earlier one is kept, and so is its reason unless it had
+        # none or had the bridge's own and a later recognised deny has a real one.
         decision = source.get("permissionDecision")
         reason = source.get("permissionDecisionReason")
         if _rank(decision, _PERMISSION_RANKS, unknown=3) > _rank(

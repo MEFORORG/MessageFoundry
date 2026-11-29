@@ -37,7 +37,7 @@ def _write(root: Path, config: object) -> None:
     (root / ".claude/settings.json").write_text(json.dumps(config), encoding="utf-8")
 
 
-# --- A hooks value that is not an object, or an event value not a list, raises -----------------
+# --- Wrongly typed hooks and event values ------------------------------------------------------
 
 _FALSY: list[object] = [None, False, 0, [], ""]
 
