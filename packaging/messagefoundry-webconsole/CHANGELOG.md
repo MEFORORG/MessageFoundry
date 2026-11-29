@@ -40,7 +40,8 @@ this line.**
 - **A refused account read on a user page answers a console page, not raw JSON.** Where the page
   itself is answered, a 423 or a 503 from the checked account read is a page with that status, a
   503 keeping its `Retry-After`: at least the detail page, the federated identity screen and its
-  unlink confirmation, the channel-scope save and the delete confirmation. On a re-render for a
+  unlink confirmation and the channel-scope save. The delete confirmation answers a 503 that way,
+  and for a 423 record still shows the confirmation itself, with 200. On a re-render for a
   refused user action, the action's own message and status are the answer, on every user action
   rather than only the delete, and a store refusal from that read no longer turns it into a 500. A
   404 answers as before. The user forms now answer a refusal of 423 or 5xx with that status where
