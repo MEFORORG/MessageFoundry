@@ -1303,8 +1303,8 @@ def _capath_entries_leave_host(value: object, verdicts: FileVerdicts) -> bool:
 
 
 def _capath_folder_clear(folder: str) -> bool:
-    """Whether ``folder`` is clear for :func:`_capath_entries_leave_host`: missing at the open, or
-    listed within :data:`_MAX_CAPATH_ENTRIES` with each entry cleared by
+    """Whether ``folder`` is clear for :func:`_capath_entries_leave_host`: missing or not a folder
+    at the open, or listed within :data:`_MAX_CAPATH_ENTRIES` with each entry cleared by
     :func:`_capath_entry_clear`. A reason it is not is logged as the walk logs one
     (:func:`_not_cleared`)."""
     try:
@@ -1353,7 +1353,7 @@ def _capath_entry_clear(path: str, name: str) -> bool:
     is clear. A link, an entry the probe cannot read, a name holding a ``:`` and one ending in a
     space or a dot take the full walk (:func:`_path_verdict`). Any other entry is cleared by one
     ``lstat`` rather than a walk from the volume root, so the walk's checks do not run on it, at
-    least its refusal of a DOS device name in the entry or its folder (vault BACKLOG #5515)."""
+    least its refusal of a DOS device name in the entry or its folder (engine PR 3393 closes it)."""
     if ":" not in name and not name.endswith((" ", ".")):
         try:
             kind, _target = _win_probe(path)

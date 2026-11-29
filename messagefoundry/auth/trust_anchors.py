@@ -321,8 +321,8 @@ byte-identical behaviour (no preflight runs, no audit rows, no new settings effe
     checked (:func:`unread_ca_reason`), and neither is a missing file or a directory, which the
     build leaves to the driver. A value the build's remote-path check refuses is refused here as a
     setting, in every ``sslmode`` (BACKLOG #2705), for ``sslcapath``, ``sslcert`` and ``sslkey``
-    too, and on Windows for each entry of an ``sslcapath`` folder (vault BACKLOG #5197 item 18),
-    though none of those is an anchor; ``docs/CONNECTIONS.md``, Generic ODBC, states that check's limits.
+    too, though none of those is an anchor; ``docs/CONNECTIONS.md``, Generic ODBC, states that
+    check's limits.
     A pipe or device is refused unread, since :func:`evaluate_anchor` reads only a regular file;
     that holds for every anchor here since vault BACKLOG #3090. Unread is not unopened on Windows:
     the stat that judges the path opens it there, so a named pipe's server sees a connect first
