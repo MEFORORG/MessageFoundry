@@ -2766,10 +2766,10 @@ class _Reading:
     attr_stores: frozenset[str] = frozenset()
     #: Whether either source calls anything named ``setattr``, ``delattr`` or ``__setattr__``.
     any_setattr: bool = False
-    #: Whether to read an accessor reached through another name (``@Base.x.setter``) as origin/main
-    #: did: not compared, leaving the name bound as it was before it. :func:`_screen_mutation`
-    #: reads a second time this way, so that no mutation passes that such a reading refuses
-    #: (BACKLOG #5590).
+    #: Whether to read an accessor reached through another name (``@Base.x.setter``) as binding
+    #: nothing: not compared, leaving the name bound as it was before it, as the screen read it
+    #: before BACKLOG #5590's accessor change. :func:`_screen_mutation` reads a second time this
+    #: way, so that no mutation passes that such a reading refuses.
     legacy_accessors: bool = False
     #: At least some of the names whose origin at a def may not be the one this reading resolves:
     #: those the loops enclosing the statement being read may bind (:func:`_loop_bound`), and those
@@ -3572,8 +3572,8 @@ def _screen_mutation(a: Absence, cell_id: str, target: Path, findings: Findings)
     Before either, a mutation is refused where the second check's reading records one of its defs
     as decorated as an accessor of a binding it sees is not a property (:func:`_is_accessor`).
     Where that reading holds an accessor reached through another name, the second check runs again
-    on a reading that leaves such an accessor uncompared, as origin/main did
-    (:attr:`_Reading.legacy_accessors`), and that refusal stands too.
+    on a reading where such an accessor binds nothing (:attr:`_Reading.legacy_accessors`), and that
+    refusal stands too, so this is a third pass that only adds refusals.
 
     A REFUSAL IS PROBLEM-ONLY: it appends a PROVE-ERROR and increments NO counter, which is why the
     accounting identity on :class:`Findings` still closes. That was a choice between three options and
@@ -3637,8 +3637,13 @@ def _screen_mutation(a: Absence, cell_id: str, target: Path, findings: Findings)
     if mismatch is None and walked is not None and reading.accessors:
         # An accessor reached through another name replaces the binding it decorates and is
         # compared only by whether it binds a property, so the getter it replaced is not compared.
-        # Read again as origin/main did, where it replaced nothing, and refuse what that refuses:
-        # at least a getter plain attribute access cannot call (BACKLOG #5590).
+        # Read again with such an accessor binding nothing, as the screen read it before, and refuse
+        # what that refuses, so this change passes nothing the earlier screen refused (BACKLOG
+        # #5590). That compares the mutation with a def the accessor replaced, which may be dead,
+        # and compares nothing where no def precedes the accessor, so a getter plain attribute
+        # access cannot call still passes where the earlier screen passed it too: at least where
+        # no live def of the name precedes the accessor, where the mutation's own accessor is the
+        # uncallable one, and where the mutation matches the def the accessor replaced.
         legacy, legacy_walked = _read_both(source, mutation, legacy_accessors=True)
         if legacy_walked is not None:
             mismatch = _scope_mismatch(

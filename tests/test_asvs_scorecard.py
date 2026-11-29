@@ -2837,10 +2837,11 @@ def test_prove_absences_compares_the_getter_an_inherited_accessor_replaces(
 ) -> None:
     """End to end: a live ``class C(B)`` binds ``x`` and then ``@B.x.setter def x``, and the
     mutation redefines ``x`` as a property whose getter plain attribute access cannot call, so the
-    observable goes red on the TypeError, not on a reintroduction. Origin/main read the accessor as
-    binding nothing, compared the mutation with the getter, and refused it. Reading the accessor as
-    replacing that getter, compared only by whether each binds a property, recorded a proof for
-    both live getters, as the Lander's hold on PR 3458 found. BACKLOG #5590."""
+    observable goes red on the TypeError, not on a reintroduction. The screen before BACKLOG #5590's
+    accessor change read the accessor as binding nothing, compared the mutation with the def before
+    it, and refused it. Reading the accessor as replacing that def, compared only by whether each
+    binds a property, recorded a proof for both forms of that def, as the Lander's hold on PR 3458
+    found."""
     _module(tmp_path, "props.py", _ACCESSOR_BASE + "class C(B):\n" + getter + _ACCESSOR_SETTER)
     _obs_test(
         tmp_path, "test_props.py", "from props import C\n\n\ndef test_x():\n    assert C().x == 1\n"
