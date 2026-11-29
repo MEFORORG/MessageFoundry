@@ -390,16 +390,31 @@ def test_sqlserver_names_equal_once_padded_share_one_lock() -> None:
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
-async def test_server_a_busy_set_lock_stops_the_purge_without_raising(backend: str) -> None:
-    """A sync holding the set lock past the timeout ends the pass; nothing is marked or evicted."""
+async def test_server_a_busy_set_lock_skips_the_set_without_raising(backend: str) -> None:
+    """A sync holding the set lock past the timeout skips that set; nothing is marked. SQL Server
+    knows the set's transaction rolled back, so its cache stays. A PostgreSQL timeout may also come
+    from a COMMIT that landed, so the cached copy of the undeclared set is dropped."""
     model = _Model()
     model.lock_busy = True
     store = _server_store(backend, model)
     assert await _purge(store) == 0
     assert model.version == "v1"
     assert model.rows == 1
-    assert store._reference_versions["orphan"] == "v1"
     assert model.rollbacks == 1
+    if backend == "sqlserver":
+        assert store._reference_versions["orphan"] == "v1"
+    else:
+        assert "orphan" not in store._reference_versions
+
+
+async def test_sqlserver_a_stored_name_padded_from_a_declared_one_is_kept() -> None:
+    """The pointer key compares names padded, so a stored ``orphan `` is the declared ``orphan``."""
+    model = _Model()
+    store = _server_store("sqlserver", model)
+    model.select = lambda: ["orphan "]  # type: ignore[method-assign]
+    assert await store.purge_reference_snapshots(older_than=CUTOFF, declared={"orphan"}) == 0
+    assert model.version == "v1"
+    assert model.rows == 1
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -425,14 +440,22 @@ async def test_postgres_delete_and_update_share_one_read_committed_transaction()
 
 
 async def test_postgres_a_busy_pool_stops_the_purge_without_raising() -> None:
-    """The per-set borrow is bounded, so a timeout ends the pass rather than raising out of it."""
+    """The per-set borrow is bounded, so a timeout ends the pass rather than raising out of it.
+    The candidate read gets its borrow; the first per-set borrow times out."""
     model = _Model()
     store = _server_store("postgres", model)
+    real_acquire = store._pool.acquire
+    calls = 0
 
-    async def busy() -> None:
-        raise StoreAcquireTimeout("synthetic busy pool")
+    async def busy_after_the_read() -> _PgConn:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise StoreAcquireTimeout("synthetic busy pool")
+        conn: _PgConn = await real_acquire()
+        return conn
 
-    store._pool.acquire = busy
+    store._pool.acquire = busy_after_the_read
     assert await _purge(store) == 0
     assert model.version == "v1"
     assert store._reference_versions["orphan"] == "v1"

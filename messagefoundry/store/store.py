@@ -24026,6 +24026,7 @@ class MessageStore:
             )
             candidates = [r[0] for r in await cur.fetchall() if r[0] not in declared]
             deleted = 0
+            evicted: list[str] = []
             for name in candidates:
                 # The eligibility predicate is RE-ASSERTED inside the delete, not read above and
                 # trusted. `declared` is computed by the caller outside this lock, so a config reload
@@ -24060,8 +24061,11 @@ class MessageStore:
                 # the whole of the local convergence story. The server backends, which DO track
                 # versions, rely on the bumped pointer above.
                 if removed or cur.rowcount > 0:
-                    self._reference_cache.pop(name, None)
+                    evicted.append(name)
             await self._commit()
+            # Evict only after the commit, so a failed commit leaves the cache matching the store.
+            for name in evicted:
+                self._reference_cache.pop(name, None)
             return deleted
 
     async def purge_dead_letters(

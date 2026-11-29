@@ -13166,20 +13166,15 @@ class PostgresStore(ServerCipherWalk):
             )
         # A pointer already marked purged is a candidate again only while rows remain under its
         # name, so a finished purge is not re-locked and re-run on every pass.
-        try:
-            rows = await self._fetchall(
-                "SELECT name FROM reference_version p WHERE p.synced_at < $1"
-                " AND (p.version NOT LIKE 'purged:%'"
-                "      OR EXISTS (SELECT 1 FROM reference r WHERE r.name = p.name))",
-                older_than,
-            )
-        except StoreAcquireTimeout:
-            # The bounded borrow is new here; as in the loop below, a busy pool ends the phase
-            # rather than the retention pass.
-            log.warning("reference-snapshot purge skipped: store pool busy")
-            return 0
+        rows = await self._fetchall(
+            "SELECT name FROM reference_version p WHERE p.synced_at < $1"
+            " AND (p.version NOT LIKE 'purged:%'"
+            "      OR EXISTS (SELECT 1 FROM reference r WHERE r.name = p.name))",
+            older_than,
+        )
         candidates = [r["name"] for r in rows if r["name"] not in declared]
         deleted = 0
+        unknown = 0
         for tried, name in enumerate(candidates):
             # BACKLOG #5733: read before the UPDATE. A version that differs from this one after the
             # commit was installed by a write the purge did not cover, so it must stay cached.
@@ -13221,22 +13216,35 @@ class PostgresStore(ServerCipherWalk):
                         name,
                         older_than,
                     )
-            except (StoreAcquireTimeout, TimeoutError) as exc:
-                # A busy pool, or a lock or statement wait past command_timeout (a sync of this set
-                # can hold the set lock that long). Raising would abort the retention pass and lose
-                # the count of the sets already purged, so stop and let the next pass resume.
+            except StoreAcquireTimeout:
+                # The bounded borrow is new here. A busy pool would time out every later set too,
+                # so stop; raising would abort the retention pass and lose the count of the sets
+                # already committed. The rest are candidates again on the next pass.
                 log.warning(
-                    "reference-snapshot purge stopped with %d of %d candidate sets not tried: %s",
+                    "reference-snapshot purge stopped with %d of %d candidate sets not tried:"
+                    " store pool busy",
                     len(candidates) - tried,
                     len(candidates),
-                    "store pool busy"
-                    if isinstance(exc, StoreAcquireTimeout)
-                    else "a lock or statement wait timed out",
                 )
                 break
+            except TimeoutError:
+                # A lock or statement wait past command_timeout (a sync of this set can hold the
+                # set lock that long), or a COMMIT that timed out after it may have landed. The
+                # outcome is not known, so drop the cached copy unless a newer write replaced it:
+                # the set is undeclared, and a copy kept after a landed purge would hold its rows.
+                unknown += 1
+                evict_purged_reference(
+                    self._reference_cache,
+                    self._reference_versions,
+                    name,
+                    cached_before=cached_before,
+                    purged_version=None,
+                )
+                continue
             removed = _rowcount(result)
             deleted += removed
-            # No await between the commit and this call.
+            # Evict only after the commit. The borrow's release awaits after it, so a write may land
+            # first; evict_purged_reference keeps a version the purge did not write.
             if purged_version is not None or removed:
                 evict_purged_reference(
                     self._reference_cache,
@@ -13245,6 +13253,13 @@ class PostgresStore(ServerCipherWalk):
                     cached_before=cached_before,
                     purged_version=purged_version,
                 )
+        if unknown:
+            log.warning(
+                "reference-snapshot purge: %d of %d candidate sets timed out, outcome not known;"
+                " any left unpurged are retried on the next pass",
+                unknown,
+                len(candidates),
+            )
         return deleted
 
     async def purge_dead_letters(

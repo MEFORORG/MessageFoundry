@@ -11637,65 +11637,75 @@ class SqlServerStore(ServerCipherWalk):
                     "      OR EXISTS (SELECT 1 FROM reference r WHERE r.name = p.name))",
                     (older_than,),
                 )
-                # Sorted, so two purges take the per-set applocks in one order.
-                candidates = sorted(r[0] for r in await cur.fetchall() if r[0] not in declared)
-                await self._commit(conn)
-                for tried, name in enumerate(candidates):
+                # The pointer key compares names padded, so the keep-set does too: a stored
+                # 'codes ' is the declared 'codes', and its DELETE would match that set's rows.
+                keep = {d.rstrip(" ") for d in declared}
+                candidates = [r[0] for r in await cur.fetchall() if r[0].rstrip(" ") not in keep]
+                await self._commit_read(conn)
+                skipped = 0
+                for name in candidates:
                     # BACKLOG #5733: read before the UPDATE. A version that differs from this one
                     # after the commit was installed by a write the purge did not cover.
                     cached_before = self._reference_versions.get(name)
-                    # One transaction per set, so a sync of one set waits only for that set's purge.
-                    # The SELECT opens the transaction the applock needs, as in put_attachment.
-                    await cur.execute(
-                        "SELECT TOP (1) version FROM reference_version WHERE name=?", (name,)
-                    )
-                    await cur.fetchall()
-                    # Eligibility RE-ASSERTED inside the delete, under the per-set applock that
-                    # write_reference_snapshot also takes (BACKLOG #5733). `declared` is computed by
-                    # the caller outside any lock, so a config reload can commit a fresh snapshot
-                    # between the SELECT above and here. The predicate alone is not enough under
-                    # RCSI: the EXISTS reads reference_version as of the statement's start, while the
-                    # rows the DELETE targets are read as they stand once their locks are free, so a
-                    # sync committing during the scan could lose its new rows to a pointer the
-                    # statement still read as aged. Holding the applock first means any sync of this
-                    # set has committed before this DELETE starts, or starts after this set's commit.
+                    # One transaction per set, holding one applock, so a sync of one set waits only
+                    # for that set's purge.
                     try:
-                        await self._applock(cur, _reference_lock(name))
-                    except _ApplockTimeout:
-                        # A sync of this set held it past the timeout. Stop rather than raise, so
-                        # the retention pass keeps the count of the sets already purged.
-                        await conn.rollback()
-                        log.warning(
-                            "reference-snapshot purge stopped with %d of %d candidate sets not"
-                            " tried: a set's lock was busy",
-                            len(candidates) - tried,
-                            len(candidates),
+                        # The SELECT opens the transaction the applock needs, as in put_attachment.
+                        await cur.execute(
+                            "SELECT TOP (1) version FROM reference_version WHERE name=?", (name,)
                         )
-                        break
-                    # OUTPUT, not rowcount (see _exec_terminal on SET NOCOUNT ON). `older_than` is
-                    # bound TWICE (T-SQL has no named params).
-                    await cur.execute(
-                        "DELETE FROM reference OUTPUT deleted.version WHERE name = ?"
-                        " AND EXISTS (SELECT 1 FROM reference_version v"
-                        "             WHERE v.name = ? AND v.synced_at < ?)",
-                        (name, name, older_than),
-                    )
-                    removed = len(await cur.fetchall())
-                    # KEEP the pointer, BUMP the version — converge_reference_cache only reloads a set
-                    # whose active version DIFFERS, so an unchanged version leaves every follower
-                    # serving purged PHI from `_reference_cache` until restart, and deleting the
-                    # pointer is worse (converge only adds/updates names present in a fresh read).
-                    # Carries the age predicate, so a re-synced set is not marked, and runs even on
-                    # a zero-row DELETE, so an aged empty set is marked (BACKLOG #5733).
-                    await cur.execute(
-                        "UPDATE reference_version SET row_count = 0,"
-                        " version = 'purged:' + version"
-                        " OUTPUT inserted.version"
-                        " WHERE name = ? AND synced_at < ? AND version NOT LIKE 'purged:%'",
-                        (name, older_than),
-                    )
-                    output = await cur.fetchall()
-                    await self._commit(conn)
+                        await cur.fetchall()
+                        # Eligibility RE-ASSERTED inside the delete, under the per-set applock that
+                        # write_reference_snapshot also takes (BACKLOG #5733). `declared` is computed
+                        # by the caller outside any lock, so a config reload can commit a fresh
+                        # snapshot between the SELECT above and here. The predicate alone is not
+                        # enough under RCSI: the EXISTS reads reference_version as of the statement's
+                        # start, while the rows the DELETE targets are read as they stand once their
+                        # locks are free, so a sync committing during the scan could lose its new
+                        # rows to a pointer the statement still read as aged. Holding the applock
+                        # first means any sync of this set has committed before this DELETE starts,
+                        # or starts after this set's commit.
+                        await self._applock(cur, _reference_lock(name))
+                        # OUTPUT, not rowcount (see _exec_terminal on SET NOCOUNT ON). `older_than`
+                        # is bound TWICE (T-SQL has no named params).
+                        await cur.execute(
+                            "DELETE FROM reference OUTPUT deleted.version WHERE name = ?"
+                            " AND EXISTS (SELECT 1 FROM reference_version v"
+                            "             WHERE v.name = ? AND v.synced_at < ?)",
+                            (name, name, older_than),
+                        )
+                        removed = len(await cur.fetchall())
+                        # KEEP the pointer, BUMP the version — converge_reference_cache only reloads
+                        # a set whose active version DIFFERS, so an unchanged version leaves every
+                        # follower serving purged PHI from `_reference_cache` until restart, and
+                        # deleting the pointer is worse (converge only adds/updates names present
+                        # in a fresh read). Carries the age predicate, so a re-synced set is not
+                        # marked, and runs even on a zero-row DELETE, so an aged empty set is
+                        # marked (BACKLOG #5733).
+                        await cur.execute(
+                            "UPDATE reference_version SET row_count = 0,"
+                            " version = 'purged:' + version"
+                            " OUTPUT inserted.version"
+                            " WHERE name = ? AND synced_at < ? AND version NOT LIKE 'purged:%'",
+                            (name, older_than),
+                        )
+                        output = await cur.fetchall()
+                    except Exception as exc:
+                        # A lock wait past the timeout (a sync of this set held its applock, or a
+                        # row lock) or a deadlock victim: both roll back with nothing committed.
+                        # Skip the set rather than raise, so the sets already committed keep their
+                        # count; it is a candidate again on the next pass.
+                        if not (
+                            isinstance(exc, _ApplockTimeout) or _is_transient_write_conflict(exc)
+                        ):
+                            raise
+                        await conn.rollback()
+                        skipped += 1
+                        continue
+                    if output or removed:
+                        await self._commit(conn)
+                    else:
+                        await self._commit_read(conn)
                     deleted += removed
                     # Evict only AFTER the commit — a rolled-back purge must not leave the cache
                     # claiming rows the store still holds (the same post-commit discipline
@@ -11708,6 +11718,13 @@ class SqlServerStore(ServerCipherWalk):
                             cached_before=cached_before,
                             purged_version=str(output[0][0]) if output else None,
                         )
+                if skipped:
+                    log.warning(
+                        "reference-snapshot purge skipped %d of %d candidate sets on a lock timeout"
+                        " or deadlock; they are retried on the next pass",
+                        skipped,
+                        len(candidates),
+                    )
             except Exception:
                 await conn.rollback()
                 raise
