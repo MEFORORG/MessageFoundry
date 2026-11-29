@@ -18,6 +18,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -295,14 +296,44 @@ def _this_host() -> str:
     return proc.stdout.strip()
 
 
-def _refused(proc: subprocess.CompletedProcess[str], shared: Path, why: str) -> None:
+# An ANSI select-graphic-rendition sequence: the colour codes pwsh writes around an error's lines.
+_ANSI_SGR = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _refused(proc: subprocess.CompletedProcess[str], shared: Path, seat_id: str, why: str) -> None:
     assert proc.returncode != 0, proc.stdout
-    # pwsh wraps an error to the console width and prefixes each line with '|', so compare the
-    # message with its whitespace and wrap marks flattened.
-    flat = " ".join(proc.stderr.replace("|", " ").split())
-    assert "Refusing to send" in flat and why in flat, proc.stderr
+    # pwsh wraps an error to the console width. It prefixes each line with '|' and colours each
+    # wrapped line. So compare the message with its colour codes, whitespace and wrap marks
+    # flattened. A colour code left in would split a phrase that a wrap breaks.
+    plain = _ANSI_SGR.sub("", proc.stderr)
+    flat = " ".join(plain.replace("|", " ").split())
+    # pwsh also echoes the throwing source line, which holds the literal '$Id'. Only the rendered
+    # message names the seat, so match the prefix with the seat id in it.
+    assert f"Refusing to send: seat '{seat_id}'" in flat and why in flat, proc.stderr
     box = shared / "mail" / "box"
     assert not box.exists() or not any(box.iterdir()), "no box may be minted for a refused send"
+
+
+def test_refused_reads_a_message_that_pwsh_wrapped_and_coloured(tmp_path: Path) -> None:
+    """The helper's own controls, with no pwsh: a wrap inside a pinned phrase still matches once the
+    colour codes are stripped, and the echoed source line alone never matches."""
+    red, reset, gutter = "\x1b[31;1m", "\x1b[0m", "\x1b[36;1m     | "
+    echo = f"{gutter}{reset} throw (\"Refusing to send: seat '$Id' is in the shared seat registry"
+    seat = "repo-0123abcd"
+    wrapped = (
+        f"{red}Exception: {reset}mail.ps1:297\n{echo}\n"
+        f"{gutter}{red}Refusing to send: seat '{seat}' is a seat id from before the host"
+        f" joined the key, and its newest record names no{reset}\n"
+        f"{gutter}{red}readable host, so it cannot be keyed to one PC.{reset}\n"
+    )
+    proc = subprocess.CompletedProcess(["pwsh"], 1, "", wrapped)
+    _refused(proc, tmp_path, seat, "names no readable host")
+    # The control for the strip: without it the colour code splits the phrase at the wrap.
+    assert "names no readable host" not in " ".join(wrapped.replace("|", " ").split())
+    # The control for the seat id: the echo carries the prefix but only the literal '$Id'.
+    echo_only = subprocess.CompletedProcess(["pwsh"], 1, "", f"{echo}\n names no readable host\n")
+    with pytest.raises(AssertionError):
+        _refused(echo_only, tmp_path, seat, "names no readable host")
 
 
 def test_a_hostless_legacy_seat_record_is_refused(repo: Path, shared: Path) -> None:
@@ -310,7 +341,7 @@ def test_a_hostless_legacy_seat_record_is_refused(repo: Path, shared: Path) -> N
     the mail to a box nobody drains, so the send is refused rather than defaulted to this PC."""
     legacy = _key(repo, legacy=True)
     _plant_seat(shared / "seats", legacy, str(repo), None)
-    _refused(_send(repo, shared, legacy, "to nobody"), shared, "names no readable host")
+    _refused(_send(repo, shared, legacy, "to nobody"), shared, legacy, "names no readable host")
 
 
 @pytest.mark.parametrize("host", [None, OTHER])
@@ -326,7 +357,24 @@ def test_a_seat_record_with_no_worktree_is_refused(
         rec = json.loads(path.read_text(encoding="utf-8"))
         del rec["worktree"]
         path.write_text(json.dumps(rec), encoding="utf-8")
-    _refused(_send(repo, shared, seat_id, "to a pathless seat"), shared, "no worktree")
+    _refused(_send(repo, shared, seat_id, "to a pathless seat"), shared, seat_id, "no worktree")
+
+
+@pytest.mark.parametrize("worktree", ["", None])
+def test_a_seat_record_with_no_worktree_and_an_unreadable_host_is_refused(
+    repo: Path, shared: Path, worktree: str | None
+) -> None:
+    """Resolve-SeatRecipient reads the host before it checks the worktree. This pins that a host
+    that is not text, read first, does not divert the no-worktree refusal. The unreadable-host
+    refusal itself runs only for a record with a worktree; the test for it is further down."""
+    seat_id = _key(repo, legacy=True)
+    path = _plant_seat(shared / "seats", seat_id, worktree or "", None)
+    rec = json.loads(path.read_text(encoding="utf-8"))
+    rec["host"] = 123  # present but not text, as in the unreadable-host test below
+    if worktree is None:
+        del rec["worktree"]
+    path.write_text(json.dumps(rec), encoding="utf-8")
+    _refused(_send(repo, shared, seat_id, "to a pathless seat"), shared, seat_id, "no worktree")
 
 
 # ------------------------------------------------------------------------------------ seats
@@ -512,7 +560,10 @@ def test_a_legacy_seat_id_with_an_unreadable_host_is_refused(repo: Path, shared:
     rec["host"] = 123  # present but not text: NOT CHECKABLE HERE, and it names no box
     f.write_text(json.dumps(rec), encoding="utf-8")
     proc = _send(repo, shared, legacy, "to nobody")
-    assert proc.returncode != 0
+    # Pin the refusal itself, not just a non-zero exit: the pre-fix code also exited non-zero here,
+    # through the caller's "not a seat id", which sends the operator looking for a typo.
+    _refused(proc, shared, legacy, "names no readable host")
+    # Stricter than _refused: no box directory at all, as this test asserted before it was tightened.
     assert not (shared / "mail" / "box").exists()
 
 
