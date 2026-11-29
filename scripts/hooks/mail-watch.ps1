@@ -151,7 +151,8 @@ try {
     # reached a later turn boundary, so the state the older one was armed for has ended. Every watcher
     # but the newest is polling on behalf of it. Arming at both boundaries therefore still leaves one
     # watcher per session: the Stop watcher stands the prompt's down, and the next prompt's stands the
-    # Stop one down.
+    # Stop one down. Except for an UNMARKABLE session id, which publishes no claim below, so nothing
+    # stands its watchers down and both armings accumulate.
     #
     # So each watcher publishes a token and stands down when it stops being the published one. NOTHING
     # KILLS ANYTHING -- an older watcher notices and exits itself, within one PollSeconds. A hook that
@@ -245,7 +246,9 @@ try {
                 })
             # At most 50 names per drain run: the drain shows fewer than that, and the names travel as
             # one command-line argument, which has a length limit.
-            $pending = @($pending | Sort-Object Name | Select-Object -First 50)
+            # The NEWEST 50: stems lead with a timestamp, so a backlog of stuck older files cannot keep
+            # a new arrival out of the set.
+            $pending = @($pending | Sort-Object Name | Select-Object -Last 50)
             # The same unchanged set that a drain run just showed nothing from is asked again only after
             # $RetrySeconds, so a file that stays unreadable costs a drain run per $RetrySeconds, not
             # per poll. Any new or rewritten file changes the signature and is asked about at once.
@@ -256,25 +259,30 @@ try {
                 # writes the delivery to its stderr and marks the mail only after that write, and its
                 # exit 2 says it wrote one.
                 #
-                # ITS STDERR GOES TO A FILE, NOT STRAIGHT TO THIS HOOK'S STREAM, and only a run that
-                # exits 2 has its file copied to this hook's stderr. Inherited, every earlier run's stray
-                # stderr (a parse error mid `git pull`, a binding error) would sit in the hook's stream
-                # and be injected ahead of the wake. The price: the marks are written when the delivery
-                # reaches that file, a moment before this copy reaches the hook's stream. A watcher that
-                # dies between the two leaves mail marked but unshown, which the next UserPromptSubmit
-                # drain then skips; the next Stop drain ignores marks, re-renders it and consumes it.
+                # THE DELIVERY COMES BACK IN A FILE (-WakeOut), NOT ON THE DRAIN'S STDERR, which is
+                # discarded. Only a run that exits 2 has its file copied to this hook's stderr. Inherited
+                # stderr would carry every earlier run's stray output (a parse error mid `git pull`, a
+                # binding error) into the hook's stream ahead of the wake, and a redirect of a child's
+                # stderr captures differently under different PowerShell hosts. The price: the drain
+                # marks the mail once the file is written, a moment before this copy reaches the hook's
+                # stream, and nothing confirms the rewake reached the session. Mail marked for a wake
+                # that never arrived is skipped by the next UserPromptSubmit drain; the next Stop drain
+                # ignores marks, re-renders it and consumes it.
                 $names = @($pending | ForEach-Object { $_.Name }) -join '/'
-                $errFile = [System.IO.Path]::GetTempFileName()
+                $wakeFile = [System.IO.Path]::GetTempFileName()
                 try {
-                    $out = ($stdinRaw | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') -Wake -WakeNames $names 2> $errFile)
+                    $out = ($stdinRaw | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') -Wake -WakeNames $names -WakeOut $wakeFile 2>$null)
                     if ($LASTEXITCODE -eq 2) {
-                        # stderr, then exit 2. That pair IS the delivery.
-                        [Console]::Error.Write([System.IO.File]::ReadAllText($errFile))
-                        [Console]::Error.Flush()
-                        exit 2
+                        $text = [System.IO.File]::ReadAllText($wakeFile)
+                        if ($text) {
+                            # stderr, then exit 2. That pair IS the delivery.
+                            [Console]::Error.Write($text)
+                            [Console]::Error.Flush()
+                            exit 2
+                        }
                     }
                 }
-                finally { Remove-Item -LiteralPath $errFile -Force -EA SilentlyContinue }
+                finally { Remove-Item -LiteralPath $wakeFile -Force -EA SilentlyContinue }
                 # Nothing shown. ONLY a file the drain POSITIVELY names as not this session's mail (for
                 # another session sharing this box) leaves the watch, so standing mail for someone else
                 # cannot run the drain on every poll. Anything else is asked again: a root that did not
@@ -286,7 +294,10 @@ try {
                 if ($answer -and $answer.PSObject.Properties['notMine']) {
                     foreach ($n in @($answer.notMine)) { if ($n -is [string]) { [void]$skip.Add($n) } }
                 }
-                $lastAsked = $asking
+                # The signature of what is still pending, so the not-mine names just dropped do not
+                # make the same stuck remainder look new at the next poll.
+                $lastAsked = (@($pending | Where-Object { -not $skip.Contains($_.Name) }) |
+                    ForEach-Object { "$($_.Name)|$($_.LastWriteTimeUtc.Ticks)|$($_.Length)" }) -join '/'
                 $nextAsk = [DateTime]::UtcNow.AddSeconds($RetrySeconds)
             }
         }

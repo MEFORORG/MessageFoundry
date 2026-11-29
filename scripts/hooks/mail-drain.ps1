@@ -242,16 +242,22 @@ param(
     #     shown-held from a boundary drain's.
     #   - ONLY THE FILES -WakeNames NAMES ARE CANDIDATES: the arrivals the watcher saw. Mail that was
     #     already waiting when the watcher armed is its arming drain's to show, not a wake's.
-    #   - THE DELIVERY GOES TO STDERR, written by this process, and exit 2 says it did. The watcher
-    #     forwards both, so the delivery reaches the hook's own stream before any marker is written,
-    #     and the markers are written only for the messages that delivery rendered.
+    #   - THE DELIVERY IS WRITTEN BY THIS PROCESS, to the -WakeOut file the watcher names (to stderr
+    #     when none is named), and exit 2 says it was. The markers are written only after that write
+    #     succeeded, and only for the messages it rendered. They are NOT proof the session saw it: the
+    #     watcher copies the file to the hook's stream after this process exits, and nothing confirms
+    #     that a rewake reached the session. A mark for a wake that never arrived costs the next
+    #     UserPromptSubmit display; the next Stop drain ignores marks, re-renders and consumes.
     #   - Nothing else is said: no OFF or root notice, no NO BOX, no moved-box notice, no zero-delivery
     #     report and no housekeeping sweep. A wake fires on mail and on nothing else.
     #   - With nothing rendered, stdout carries one JSON object, {"notMine":[names]}: the named files
     #     this drain POSITIVELY declined for this session. The watcher stops watching only those.
     [switch]$Wake,
     # The inbox file names the wake may show, separated by '/', which no file name can contain.
-    [string]$WakeNames = ''
+    [string]$WakeNames = '',
+    # Where a wake writes its delivery. A file, not this process's stderr, so it does not depend on
+    # how the calling host captures a child's stderr, and so stray stderr never travels with it.
+    [string]$WakeOut = ''
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -391,14 +397,17 @@ $script:WakeEmitted = $false
 
 function Write-Injection {
     param([string]$Event, [string]$Text, [switch]$Delivery)
-    # A wake says the delivered mail and nothing else, on stderr, which the watcher's exit 2 hands to
-    # the session. Flushed before returning, because the markers written after this call assert it
-    # went out.
+    # A wake says the delivered mail and nothing else, to -WakeOut (or stderr), which the watcher's
+    # exit 2 hands to the session. WakeEmitted is set only once the write returned, because the
+    # markers written after this call require it.
     if ($Wake) {
         if (-not ($Delivery -and $Text)) { return }
-        [Console]::Error.Write($Text + "`n")
-        [Console]::Error.Flush()
-        $script:WakeEmitted = $true
+        try {
+            if ($WakeOut) { [System.IO.File]::WriteAllText($WakeOut, $Text + "`n", [System.Text.UTF8Encoding]::new($false)) }
+            else { [Console]::Error.Write($Text + "`n"); [Console]::Error.Flush() }
+            $script:WakeEmitted = $true
+        }
+        catch { }
         return
     }
     # The drain emits once, so a pending moved-box notice rides with whatever it emits.
@@ -1056,6 +1065,8 @@ try {
         # helper there is no throttle, and the line is said every time.
         $who = if ($sessionId) { 'sid:' + $sessionId } elseif ($hook -and $hook.cwd) { 'cwd:' + [string]$hook.cwd } else { 'reader:' + $PSScriptRoot }
         $emit = $true
+        # A wake says nothing, so it must not spend the throttle the next real drain's notice needs.
+        if ($Wake) { exit 0 }
         if ($hasHelper) {
             $emit = Test-CcxSayOnce -Key "$who|$root" -Minutes $NO_BOX_COOLDOWN_MINUTES `
                 -Dir (Join-Path ([System.IO.Path]::GetTempPath()) 'mefor-mail-nobox')
@@ -2115,6 +2126,8 @@ try {
     # already went through Get-Clean, so this only catches a field a future edit forgets to clean and
     # the paths this script interpolates itself ($inboxDir, $asOf, $eventName).
     Write-Injection -Event $eventName -Delivery -Text ((($lines -join "`n") -replace '[^\x20-\x7E\n]', '?'))
+    # A wake whose delivery could not be written marks nothing.
+    if ($Wake -and -not $script:WakeEmitted) { exit 0 }
 
     # --- Receipt, MARK, then finalize. IN THIS ORDER AND AFTER THE EMIT. The receipt records what was
     # OBSERVED and the marker records WHO OBSERVED IT, so neither can be written before the injection is
@@ -2124,7 +2137,7 @@ try {
             # A boundary drain that claimed and consumed this file while the wake rendered it owns its
             # receipt; a wake that wrote shown-held over shown-consumed would put a message in seen/
             # and its receipt in the inbox. Narrowed, not closed: a claim after this test still races.
-            if ($Wake -and -not (Test-Path -LiteralPath $d.Item.File.FullName)) { continue }
+            if ($Wake -and -not (Test-FilePresent -Path $d.Item.File.FullName)) { continue }
             $nowUtc = [DateTime]::UtcNow.ToString('o')
             Write-MailReceipt -Path $d.Item.ReceiptPath -MessageId $d.Item.Id `
                 -Disposition $(if ($consuming) { 'shown-consumed' } else { 'shown-held' }) `

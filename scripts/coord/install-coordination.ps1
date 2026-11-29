@@ -415,8 +415,9 @@ $WIRING = @(
     # the reasons it records.
     #
     # WHAT THIS ARMING COSTS, unmeasured and stated so the measurement looks for it. At least: each
-    # wake costs an extra model turn, whose Stop drain then re-renders the same mail as it consumes it,
-    # because a wake shows and holds rather than consuming; an arrival DURING a turn wakes the running
+    # wake costs an extra model turn, and that turn's Stop drain then re-renders the same mail as it
+    # consumes it, because a wake shows and holds rather than consuming; output at Stop re-invokes the
+    # model, so that re-render is likely a second extra turn; an arrival DURING a turn wakes the running
     # session mid-turn, for mail the turn's own Stop drain would have shown; mail waiting when a watcher
     # arms is that boundary's drain's, so mail it leaves over its caps waits for the next boundary
     # rather than waking anyone; and an idle stretch longer than 900s has no watcher after that. A
