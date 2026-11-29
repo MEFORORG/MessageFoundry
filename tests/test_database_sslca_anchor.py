@@ -111,6 +111,7 @@ def test_a_generic_database_lane_names_its_sslca_as_its_anchor(
         str(ca),
         loads_verified_bytes=False,
         refuses_encryption_header=True,
+        max_bytes=database._MAX_DRIVER_CA_FILE_BYTES,  # the build's cap (vault #3090 step 7)
     )
     inbound = ta.lane_anchor_spec("inbound", _IN, settings)
     assert inbound is not None and inbound.label == f"inbound:{_IN}"
