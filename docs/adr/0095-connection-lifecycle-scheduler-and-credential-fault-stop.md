@@ -381,8 +381,9 @@ proxy bypasses builds. A connection with `ech_egress` builds no web proxy, so a 
 ECH sidecar never meets this refusal.*
 *Amended 2026-11-17 (BACKLOG #2989 items 20 and 21): on some REST and FHIR outbounds the refusal
 runs where the connection's web proxy is built, before the proxy credential's hop is judged, and so
-before any record of that credential crossing; `rest.proxy_auth_handler_from_settings` says
-which. Every other token hop is refused when its provider is built, after that judgement.
+before any record of that credential crossing; `rest.proxy_auth_handler_from_settings` names
+those callers, and `http_auth.refuse_a_digest_proxy_on_the_token_hop` states that the refusal fires
+there only where the caller's own `url` is not `https`. Every other token hop is refused when its provider is built, after that judgement.
 `rest.digest_proxy_meets_the_token_connect` states the rule.
 The delivery hop's own rule still differs on a bypass: it refuses Digest for any `https://`
 destination (ADR 0126 AC-6).*

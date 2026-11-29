@@ -1015,10 +1015,11 @@ def test_an_accepted_proxy_credential_crossing_is_still_recorded(
 #
 # Vault BACKLOG #2989, review round 3. ``rest.proxy_auth_handler_from_settings`` runs the token
 # hop's Digest refusal early for the callers that set ``builds_token_hop``, which that
-# function's docstring names; a FhirLookup sets it only with its OAuth2 settings set aside. A
-# DICOMweb outbound builds no token provider, and a FhirLookup builds SMART only, so
-# OAuth2 settings on either name a provider that is never built. Each fails on 19540d5bb7, where the
-# early refusal read the settings for every caller.
+# function's docstring names; a FhirLookup sets it only where it uses SMART, and then with its
+# OAuth2 settings set aside, so an OAuth2-only lookup leaves it off. A DICOMweb outbound builds no
+# token provider, and a FhirLookup builds SMART only, so OAuth2 settings on either name a provider
+# that is never built. Each fails on 19540d5bb7, where the early refusal read the settings for every
+# caller.
 
 #: The OAuth2 settings ``with_oauth2_client_credentials`` writes, which only an HTTP spec accepts.
 _OAUTH2_SETTINGS: dict[str, object] = {
