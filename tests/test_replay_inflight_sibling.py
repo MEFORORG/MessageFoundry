@@ -66,21 +66,28 @@ async def test_sqlite_inflight_sibling_still_recovers_a_dead_one(store: MessageS
     assert (await store.get_message(mid) or {})["status"] == MessageStatus.ROUTED.value
 
 
-def _postgres_fake(stuck: int, requeued: int) -> tuple[PostgresStore, Any, list[str], list[Any]]:
+def _postgres_fake(
+    stuck: int, requeued: int, *, inflight_seen: bool = False
+) -> tuple[PostgresStore, Any, list[str], list[Any]]:
+    """``stuck`` is what the count after the finalize lock reads; ``inflight_seen`` is what the
+    unlocked inflight read before it finds."""
     calls: list[str] = []
     isolation: list[Any] = []
     conn = AsyncMock()
 
-    async def fetch(sql: str, *_args: Any) -> list[Any]:
+    async def fetch(sql: str, *args: Any) -> list[Any]:
         calls.append(sql)
-        # The first locking read names the stuck rows, so it returns one when there are any.
-        return [{"id": "q1"}] if stuck and "status = ANY" in sql else []
+        # The locking read takes only the rows recover re-queues (PR 3461 hold, item 2).
+        assert args[1] == [OutboxStatus.DEAD.value, OutboxStatus.PENDING.value]
+        return [{"id": "q1"}] if stuck and not inflight_seen else []
 
     async def fetchrow(sql: str, *args: Any) -> Any:
         calls.append(sql)
         if "COUNT(*)" in sql:
             assert OutboxStatus.INFLIGHT.value in args[1]
             return {"n": stuck}
+        if "status=$2 LIMIT 1" in sql and args[1] == OutboxStatus.INFLIGHT.value:
+            return {"?column?": 1} if inflight_seen else None
         return None
 
     async def execute(sql: str, *_args: Any) -> str:
@@ -130,16 +137,28 @@ async def test_postgres_locks_rows_then_finalize_before_it_counts() -> None:
     assert calls.index(status_writes[0]) > 1
 
 
-async def test_postgres_with_nothing_stuck_locks_only_the_rows_resend_requeues() -> None:
+async def test_postgres_with_nothing_stuck_locks_no_done_row_before_the_finalize_lock() -> None:
+    """PR 3461 hold, items 1 and 2: re-send locks the message row ``FOR NO KEY UPDATE`` after the
+    finalize lock and before the done rows, the purge's order, and no done row is locked first."""
     pg, _conn, calls, _isolation = _postgres_fake(stuck=0, requeued=1)
     assert await pg.replay("m1", now=5.0, audit=no_operator_audit) == 1
     assert "status = ANY" in calls[0]
-    assert calls[1].startswith(
-        "SELECT id FROM queue WHERE message_id=$1 AND (status = ANY($2::text[])"
-    )
-    assert "OR (status=$3 AND (" in calls[1]
-    assert calls[1].endswith(" ORDER BY seq FOR UPDATE")
+    assert calls[1] == "SELECT 1 FROM queue WHERE message_id=$1 AND status=$2 LIMIT 1"
     assert calls[2] == "finalize-lock ['m1']"
+    assert "COUNT(*)" in calls[3]
+    assert calls[4] == "SELECT 1 FROM messages WHERE id=$1 FOR NO KEY UPDATE"
+    assert calls[5].startswith("DELETE FROM delivered_keys")
+    assert sum("FOR UPDATE" in c for c in calls) == 1
+
+
+async def test_postgres_inflight_seen_before_the_finalize_lock_keeps_recover_mode() -> None:
+    """An inflight row the unlocked read saw keeps recover mode though the count after the
+    finalize lock reads 0, so its done sibling is not re-sent (PR 3461 hold, item 2)."""
+    pg, _conn, calls, _isolation = _postgres_fake(stuck=0, requeued=0, inflight_seen=True)
+    assert await pg.replay("m1", now=5.0, audit=no_operator_audit) == 0
+    assert not any(c.startswith("DELETE FROM delivered_keys") for c in calls)
+    assert not any("FROM messages WHERE id=$1 FOR" in c for c in calls)
+    pg._event.assert_not_awaited()  # type: ignore[attr-defined]
 
 
 async def test_postgres_inflight_only_message_resends_nothing() -> None:
@@ -340,9 +359,9 @@ class _LosesTheRecoverWrite(_SqlServerCursor):
 @pytest.mark.usefixtures("no_backoff")
 async def test_sqlserver_retry_after_a_recover_decision_never_resends() -> None:
     """PR 3461 hold, item B. A single call on main never switches modes, so once an attempt has
-    chosen recover, a re-run that finds nothing stuck changes nothing and returns 0 with an audit
-    row of 0. At 7daf25e5715 it re-sent: it deleted the delivered keys and re-queued the done
-    rows."""
+    chosen recover, a re-run that finds nothing stuck changes nothing and returns 0; ``audit`` is
+    called with 0, and the replay route's builder then writes no row. At 7daf25e5715 it re-sent:
+    it deleted the delivered keys and re-queued the done rows."""
     ms, calls = _sqlserver_retry_fake(deadlocks=0)
     cur = _LosesTheRecoverWrite(calls)
 
@@ -396,6 +415,60 @@ async def test_sqlserver_retry_after_a_resend_decision_never_recovers() -> None:
     assert not any(c.startswith(("DELETE FROM delivered_keys", "UPDATE queue")) for c in second)
     ms._event.assert_not_awaited()  # type: ignore[attr-defined]
     assert ms._append_operator_audit.await_args.args[3] == 0  # type: ignore[attr-defined]
+
+
+class _StuckThenClearAgain(_SqlServerCursor):
+    """Attempt 1 finds nothing stuck and loses its re-send UPDATE; attempt 2 counts a stuck row;
+    attempt 3 finds nothing stuck again."""
+
+    def __init__(self, calls: list[str]) -> None:
+        super().__init__(calls, stuck=0, output=[("q1",)])
+        self.counts = 0
+        self.updates = 0
+
+    async def execute(self, sql: str, _params: Any = ()) -> None:
+        if "COUNT(*)" in sql:
+            self.counts += 1
+            self.stuck = 1 if self.counts == 2 else 0
+        await super().execute(sql, _params)
+        if sql.startswith("UPDATE queue"):
+            self.updates += 1
+            if self.updates == 1:
+                raise _Deadlock()
+
+
+@pytest.mark.usefixtures("no_backoff")
+async def test_sqlserver_third_attempt_never_resends_after_an_attempt_counted_a_stuck_row() -> None:
+    """PR 3461 hold, item 3. Attempt 1 chose re-send and lost a deadlock; attempt 2 counted a
+    stuck row, changed nothing, and lost a deadlock on its commit; attempt 3 found nothing stuck.
+    At 1b5530e3ff4 attempt 3 kept attempt 1's re-send and re-sent. Once any attempt counted a
+    stuck row, none re-sends: attempt 3 changes nothing and returns 0."""
+    ms, calls = _sqlserver_retry_fake(deadlocks=0)
+    cur = _StuckThenClearAgain(calls)
+
+    @asynccontextmanager
+    async def cursor(_conn: Any) -> AsyncIterator[Any]:
+        yield cur
+
+    commits = 0
+
+    async def commit(_conn: Any) -> None:
+        nonlocal commits
+        commits += 1
+        calls.append("commit")
+        if commits == 1:  # attempt 2's: attempt 1 lost before it reached its commit
+            raise _Deadlock()
+
+    ms._cursor = cursor  # type: ignore[method-assign,assignment]
+    ms._commit = commit  # type: ignore[method-assign,assignment]
+    assert await ms.replay("m1", now=5.0, audit=no_operator_audit) == 0
+    assert calls.count("acquire") == 3
+    third = calls[calls.index("acquire", calls.index("acquire", 1) + 1) :]
+    assert not any(c.startswith(("DELETE FROM delivered_keys", "UPDATE queue")) for c in third)
+    assert cur.updates == 1
+    ms._event.assert_not_awaited()  # type: ignore[attr-defined]
+    assert ms._append_operator_audit.await_args.args[3] == 0  # type: ignore[attr-defined]
+    assert calls[-1] == "commit"
 
 
 def test_an_applock_deadlock_victim_reads_as_a_lost_deadlock() -> None:

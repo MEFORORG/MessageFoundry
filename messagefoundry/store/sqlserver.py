@@ -14178,8 +14178,10 @@ class SqlServerStore(ServerCipherWalk):
         :data:`_REPLAY_DEADLOCK_ATTEMPTS` attempts in all, before its error is raised. Once an
         attempt has counted, a later attempt keeps its mode (PR 3461 hold, item B): one that finds
         the other mode's state, nothing stuck after recover or a stuck row after re-send, changes
-        nothing and returns 0, with an audit row of 0, since a single call on main never switched
-        modes. The re-queue count is the
+        nothing, since a single call on main never switched modes. Once any attempt has counted a
+        stuck row, no later attempt re-sends, even where the first chose re-send and a third finds
+        nothing stuck again (PR 3461 hold, item 3). Such an attempt returns 0; ``audit`` is called
+        with 0, and the replay route's builder then writes no row. The re-queue count is the
         UPDATE's OUTPUT rowset, never ``cursor.rowcount``, which ``SET NOCOUNT ON`` would turn to
         -1, a nonzero count that would flip the status and write a ``replayed`` event for a replay
         that re-queued nothing."""
@@ -14188,8 +14190,10 @@ class SqlServerStore(ServerCipherWalk):
         # The mode the first attempt to count chose (True: recover), kept across a lost deadlock,
         # so a re-run never switches: one that finds the message all delivered does not re-send
         # what the operator asked to recover, and one that finds a new stuck row does not recover
-        # it in place of the re-send asked for.
+        # it in place of the re-send asked for. And once any attempt has counted a stuck row, no
+        # later one re-sends, though the first chose re-send (PR 3461 hold, item 3).
         first_recover: bool | None = None
+        saw_stuck = False
 
         for attempt in range(1, _REPLAY_DEADLOCK_ATTEMPTS + 1):
             # One attempt, in one transaction at low deadlock priority.
@@ -14227,8 +14231,9 @@ class SqlServerStore(ServerCipherWalk):
                             stuck = int(row[0]) if row and row[0] is not None else 0
                             if first_recover is None:
                                 first_recover = stuck > 0
+                            saw_stuck = saw_stuck or stuck > 0
                             replay_from: tuple[str, ...]
-                            if first_recover != (stuck > 0):
+                            if first_recover != (stuck > 0) or (saw_stuck and not stuck):
                                 # The mode changed under a re-run: change nothing.
                                 replay_from = ()
                             elif stuck:

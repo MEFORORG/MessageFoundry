@@ -8990,30 +8990,39 @@ class PostgresStore(ServerCipherWalk):
         A pass-through completion marker is skipped the same way (:data:`_NOT_PT_MARKER`, #1580).
         ``audit``'s row commits with the replay (BACKLOG #2624).
 
-        BACKLOG #5730: the message's ``dead``, ``pending`` and ``inflight`` rows are locked first,
-        in ``seq`` order, and only when it has none of those are its ``done`` rows locked instead,
-        the ones re-send re-queues, with any row that became stuck while that read waited on it.
-        Then its finalize lock is taken, and only then is the ``stuck``
-        count read, ``inflight`` included. A locked ``inflight`` row cannot finish and a locked
-        ``done`` row cannot be re-pended before the write, and no finalizer that read the queue
-        before this commit can write a terminal status over the one written here. Rows, then the
-        finalize lock, then the message row is the order the finalizing writers take (at least a
-        completion and ``cancel_queued``). A ``pending`` row is locked too: left unlocked, the UPDATE
-        would lock it while holding the finalize lock, and a cancel or completion holding that row
-        and waiting on the finalize lock would deadlock it.
+        BACKLOG #5730: the message's ``dead`` and ``pending`` rows, the ones recover re-queues, are
+        locked first, in ``seq`` order. When there are none, one unlocked read checks for an
+        ``inflight`` row. Then the finalize lock is taken, and only then is the ``stuck`` count
+        read, ``inflight`` included. The replay recovers when that read found an ``inflight`` row
+        or the count is not 0, so an ``inflight`` row that completes while the replay waits on the
+        finalize lock still leaves it in recover mode, and its ``done`` sibling is not re-sent.
+        No ``inflight`` row is locked: every write that finishes one and could change this
+        message's status takes the finalize lock before it commits, and this transaction holds that
+        lock until its own commit, so no finalizer that read the queue before this commit can write
+        a terminal status over the one written here. Rows, then the finalize lock, then the message
+        row is the order
+        the finalizing writers take (at least a completion and ``cancel_queued``). A ``pending``
+        row is locked before the finalize lock: left unlocked, the UPDATE would lock it while
+        holding the finalize lock, and a cancel or completion holding that row and waiting on the
+        finalize lock would deadlock it.
 
-        :meth:`purge_message_bodies` takes no finalize lock, and writes the message row before its
-        ``done`` and ``cancelled`` outbound rows and its ``dead`` RESPONSE rows. When the first read
-        finds a stuck row, no ``done`` or ``cancelled`` row is locked, so a replay whose stuck rows
-        are outbound, routed or ingress rows takes no row lock the purge wants (PR 3461 hold, item
-        A). When it finds none, the fallback read locks the ``done`` rows, and a row that became
-        stuck before it then sends the replay into recover mode with them locked. It does lock a
-        ``dead`` RESPONSE row, as main's recover UPDATE does, and re-send locks ``done`` rows, as
-        main's re-send UPDATE does, each before the message row, the reverse of the purge's order.
-        Either can deadlock a purge, and Postgres then rolls one of the two back. An ``inflight``
-        row is locked, which at least :meth:`reclaim_expired_leases` also updates, several rows in
-        one statement and in its scan's order rather than ``seq``, so a message with two
-        expired-lease ``inflight`` rows can deadlock such a sweep too, with the same outcome.
+        No ``done`` row is locked before the finalize lock (PR 3461 hold, items 1 and 2). Re-send
+        then locks the message row ``FOR NO KEY UPDATE``, and its DELETE and UPDATE lock the
+        ``done`` rows after it. That is the order :meth:`purge_message_bodies` takes: it writes
+        the message row before its ``done`` and ``cancelled`` outbound rows and its ``dead``
+        RESPONSE rows, with no finalize lock. So a purge that runs while the replay waits on the
+        finalize lock commits, and a re-send that starts after the purge took the message row
+        waits for it and then finds nothing replayable. ``FOR UPDATE`` is not used, because a
+        :meth:`resend_to` waiting on the finalize lock holds a key-share lock on the message row
+        for its queue INSERT's foreign key, and ``FOR UPDATE`` would wait on it.
+
+        Cycles that remain, each ending in 40P01 and one of the two rolled back, at least:
+        recover's UPDATE locks a ``dead`` RESPONSE row before the message row, the reverse of the
+        purge's order, as main's recover UPDATE does; a row that became ``pending`` after the
+        first read, or a ``pending`` row inserted after it, is met by the UPDATE while the
+        finalize lock is held, so a writer holding that row and waiting on the finalize lock closes
+        a cycle; and re-send's UPDATE locks ``done`` rows while holding the finalize lock, so a
+        completion that rewrites a ``done`` row and then waits on the finalize lock closes one too.
 
         A ``SKIP LOCKED`` claim passes over a locked pending head until this transaction ends. A
         per-row claim that takes the next row, :meth:`claim_next_fifo` (at least the per-lane
@@ -9029,44 +9038,42 @@ class PostgresStore(ServerCipherWalk):
             self._timed_acquire() as conn,
             conn.transaction(isolation=_FINALIZE_ISOLATION),
         ):
-            stuck_statuses = [
-                OutboxStatus.DEAD.value,
-                OutboxStatus.PENDING.value,
-                OutboxStatus.INFLIGHT.value,
-            ]
+            recover_statuses = [OutboxStatus.DEAD.value, OutboxStatus.PENDING.value]
+            stuck_statuses = [*recover_statuses, OutboxStatus.INFLIGHT.value]
+            # Only the rows recover re-queues: never an inflight row, which a worker's own writes
+            # lock, and never a done row, which the purge locks after the message row.
             locked = await conn.fetch(
                 "SELECT id FROM queue WHERE message_id=$1 AND status = ANY($2::text[])"
                 " ORDER BY seq FOR UPDATE",
                 message_id,
-                stuck_statuses,
+                recover_statuses,
             )
-            if not locked:
-                # Nothing stuck: the rows re-send would re-queue, as its UPDATE locks them on
-                # main. A stuck row is matched too: one this read waited on, such as a done row a
-                # concurrent replay re-pended, is re-checked under READ COMMITTED once its lock is
-                # free, and is then locked here, before the finalize lock, rather than met unlocked
-                # by the UPDATE while that lock is held.
-                await conn.fetch(
-                    "SELECT id FROM queue WHERE message_id=$1 AND (status = ANY($2::text[])"
-                    f" OR (status=$3 AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER}))"
-                    " ORDER BY seq FOR UPDATE",
+            # Unlocked: an inflight row seen here keeps the replay in recover mode even if it
+            # completes while the replay waits on the finalize lock below.
+            inflight = (
+                not locked
+                and await conn.fetchrow(
+                    "SELECT 1 FROM queue WHERE message_id=$1 AND status=$2 LIMIT 1",
                     message_id,
-                    stuck_statuses,
-                    OutboxStatus.DONE.value,
+                    OutboxStatus.INFLIGHT.value,
                 )
+                is not None
+            )
             await self._lock_finalize_batch(conn, (message_id,))
             stuck_row = await conn.fetchrow(
                 "SELECT COUNT(*) AS n FROM queue WHERE message_id=$1 AND status = ANY($2::text[])",
                 message_id,
                 stuck_statuses,
             )
-            stuck = int(stuck_row["n"]) if stuck_row else 0
-            replay_from = (
-                [OutboxStatus.DEAD.value, OutboxStatus.PENDING.value]
-                if stuck
-                else [OutboxStatus.DONE.value]
-            )
+            stuck = inflight or (int(stuck_row["n"]) if stuck_row else 0) > 0
+            replay_from = recover_statuses if stuck else [OutboxStatus.DONE.value]
             if not stuck:
+                # The message row before its done rows, the purge's order. NO KEY UPDATE, never
+                # FOR UPDATE: a resend_to waiting on the finalize lock holds this row's key-share
+                # lock for its queue INSERT's foreign key, which FOR UPDATE would wait on.
+                await conn.execute(
+                    "SELECT 1 FROM messages WHERE id=$1 FOR NO KEY UPDATE", message_id
+                )
                 # RE-SEND branch (H2): drop the idempotency-ledger entries of THIS message's DONE
                 # rows (the exact set re-pended below) so a deliberate re-send is NOT skip-and-
                 # completed as a crash-re-run duplicate. Scoped to this message only.

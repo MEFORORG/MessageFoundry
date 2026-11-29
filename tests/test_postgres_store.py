@@ -864,6 +864,100 @@ async def test_replay_of_a_done_and_dead_message_does_not_deadlock_a_purge(store
     assert statuses == {"OB1": OutboxStatus.DONE.value, "OB2": OutboxStatus.PENDING.value}
 
 
+async def test_replay_of_an_all_done_message_lets_a_purge_finish(store) -> None:
+    """PR 3461 hold, item 1. With every row ``done``, replay locked those rows before its finalize
+    lock, and the purge, which writes the message row and then its ``done`` rows, waited on them:
+    a deadlock once the finalize lock freed. Replay now locks no ``done`` row before the finalize
+    lock, so the purge commits while the replay waits, and the re-send then finds nothing
+    replayable, the bodies erased."""
+    mid = await store.enqueue_message(
+        channel_id="IB", raw=RAW, deliveries=[("OB1", "p"), ("OB2", "q")], now=0.0
+    )
+    for dest in ("OB1", "OB2"):
+        row = (await store.claim_ready(now=0.0, destination_name=dest))[0]
+        assert await store.mark_done(row.id, now=0.0)
+    tasks: list[asyncio.Task[int]] = []
+    async with store._pool.acquire() as blocker, store._pool.acquire() as probe:
+        held = blocker.transaction()
+        await held.start()
+        try:
+            await store._lock_finalize_batch(blocker, [mid])
+            tasks.append(
+                asyncio.create_task(store.replay(mid, now=2000.0, audit=no_operator_audit))
+            )
+            await _until_waiting_on_finalize(store, probe, mid)
+            tasks.append(
+                asyncio.create_task(store.purge_message_bodies(older_than=1000.0, now=2000.0))
+            )
+            await asyncio.wait({tasks[1]}, timeout=5.0)
+            purged_while_paused = tasks[1].done()
+        finally:
+            await held.rollback()
+            if len(tasks) < 2:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert purged_while_paused
+    assert list(results) == [0, 1]
+    statuses = {r["destination_name"]: r["status"] for r in await store.outbox_for(mid)}
+    assert statuses == {"OB1": OutboxStatus.DONE.value, "OB2": OutboxStatus.DONE.value}
+
+
+async def test_replay_does_not_lock_inflight_rows_a_lease_sweep_holds(store) -> None:
+    """PR 3461 hold, item 2. A writer such as ``reclaim_expired_leases`` can lock a message's
+    ``inflight`` rows out of ``seq`` order. Replay used to lock them too, in ``seq`` order: holding
+    r1 and waiting on r2 while the writer, holding r2, waited on r1, so one of the two got 40P01.
+    Replay now locks no ``inflight`` row, and its ``done`` sibling is not re-sent."""
+    import asyncpg
+
+    mid = await store.enqueue_message(
+        channel_id="IB",
+        raw=RAW,
+        deliveries=[("OB1", "p"), ("OB2", "q"), ("OB3", "r")],
+        now=0.0,
+    )
+    r1 = (await store.claim_ready(now=0.0, destination_name="OB1"))[0]
+    r2 = (await store.claim_ready(now=0.0, destination_name="OB2"))[0]
+    delivered = (await store.claim_ready(now=0.0, destination_name="OB3"))[0]
+    assert await store.mark_done(delivered.id, now=0.0)
+    lock_row = "SELECT id FROM queue WHERE id=$1 FOR UPDATE"
+    errors: list[BaseException] = []
+    async with store._pool.acquire() as writer, store._pool.acquire() as probe:
+        held = writer.transaction()
+        await held.start()
+        try:
+            await writer.fetch(lock_row, r2.id)
+            replay = asyncio.create_task(store.replay(mid, now=5.0, audit=no_operator_audit))
+            # Until the replay has finished, or waits on a lock this database holds.
+            for _ in range(200):
+                if replay.done() or await probe.fetchval(
+                    "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database"
+                    " WHERE NOT l.granted AND d.datname = current_database()"
+                ):
+                    break
+                await asyncio.sleep(0.025)
+            try:
+                await asyncio.wait_for(writer.fetch(lock_row, r1.id), timeout=10.0)
+            except asyncpg.exceptions.DeadlockDetectedError as exc:
+                errors.append(exc)
+        finally:
+            await held.rollback()
+        try:
+            replayed = await asyncio.wait_for(replay, timeout=10.0)
+        except asyncpg.exceptions.DeadlockDetectedError as exc:
+            errors.append(exc)
+            replayed = -1
+    assert errors == []
+    assert replayed == 0
+    statuses = {r["destination_name"]: r["status"] for r in await store.outbox_for(mid)}
+    assert statuses == {
+        "OB1": OutboxStatus.INFLIGHT.value,
+        "OB2": OutboxStatus.INFLIGHT.value,
+        "OB3": OutboxStatus.DONE.value,
+    }
+
+
 async def _dead(store, channel_id: str, dest: str, *, now: float = 100.0) -> str:
     mid = await store.enqueue_message(
         channel_id=channel_id, raw=RAW, deliveries=[(dest, "p")], now=now
