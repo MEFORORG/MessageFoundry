@@ -630,7 +630,20 @@ def dispatch(root: Path, payload: dict, phase: _Phase | None = None) -> dict:
                     raise
                 _session_start_fault(result, f"hook {_hook_label(hook, hook_index)} failed: {exc}")
     phase.kind = "internal"
+    specific = result.get("hookSpecificOutput")
+    if event == "PreToolUse" and specific and specific.get("permissionDecision") == "deny":
+        # Codex reports updatedInput beside anything but allow, or a field it does not support, as a
+        # failed hook run and runs the tool, so a losing hook's updatedInput would undo the deny.
+        result["hookSpecificOutput"] = {
+            key: value for key, value in specific.items() if key in _DENY_FIELDS
+        }
     return result
+
+
+#: The hookSpecificOutput fields a PreToolUse deny keeps; Codex's hook documentation names these.
+_DENY_FIELDS = frozenset(
+    ("hookEventName", "permissionDecision", "permissionDecisionReason", "additionalContext")
+)
 
 
 #: What one hook can raise from a malformed entry, its run or its output. RecursionError: output

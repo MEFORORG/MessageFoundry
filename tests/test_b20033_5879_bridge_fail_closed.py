@@ -379,6 +379,53 @@ def test_other_events_keep_their_fault_behaviour(bridge, tmp_path, event):
         bridge.hook_output(tmp_path, payload)
 
 
+# --- A final deny carries no allow-only field ---------------------------------------------------
+#
+# Codex's hook documentation: updatedInput only with permissionDecision allow, and other shapes are
+# reported as errors, which fail the hook run and let the tool run. So a deny keeps only the fields
+# that documentation names for it, whatever a losing hook supplied.
+
+_ALLOW_WITH_INPUT = _prints(
+    '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow",'
+    ' "updatedInput": {"command": "x"}, "extraKey": 1, "additionalContext": "kept"}}'
+)
+_DENY_HOOK = _prints(
+    '{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",'
+    ' "permissionDecisionReason": "no"}}'
+)
+
+
+@pytest.mark.parametrize("order", ["allow-first", "deny-first"])
+def test_a_final_deny_drops_a_losing_hooks_updated_input(bridge, tmp_path, order):
+    hooks = [_ALLOW_WITH_INPUT, _DENY_HOOK]
+    if order == "deny-first":
+        hooks.reverse()
+    _write(tmp_path, {"hooks": {"PreToolUse": [{"hooks": hooks}]}})
+    specific = bridge.hook_output(tmp_path, _PRE_TOOL)["hookSpecificOutput"]
+    assert specific == {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": "no",
+        "additionalContext": "kept",
+    }
+
+
+def test_an_unknown_decision_deny_drops_updated_input(bridge, tmp_path):
+    unknown = _prints('{"hookSpecificOutput": {"permissionDecision": "block"}}')
+    _write(tmp_path, {"hooks": {"PreToolUse": [{"hooks": [_ALLOW_WITH_INPUT, unknown]}]}})
+    specific = bridge.hook_output(tmp_path, _PRE_TOOL)["hookSpecificOutput"]
+    assert specific["permissionDecision"] == "deny"
+    assert "updatedInput" not in specific
+    assert "extraKey" not in specific
+
+
+def test_an_allow_keeps_its_updated_input(bridge, tmp_path):
+    """Positive control: only a deny drops it."""
+    _write(tmp_path, {"hooks": {"PreToolUse": [{"hooks": [_ALLOW_WITH_INPUT]}]}})
+    specific = bridge.hook_output(tmp_path, _PRE_TOOL)["hookSpecificOutput"]
+    assert specific["updatedInput"] == {"command": "x"}
+
+
 def _main(tmp_path: Path, config: object) -> subprocess.CompletedProcess[str]:
     scripts = tmp_path / "scripts/codex"
     scripts.mkdir(parents=True)

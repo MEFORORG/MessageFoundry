@@ -25,7 +25,11 @@ top-level `decision: block` or `continue: false` over later hooks. An
 unrecognised or malformed `permissionDecision` is emitted as deny, because Codex
 does not support ask for PreToolUse, so it fails closed and a later allow does
 not replace it; between two of the same rank the earlier one and its reason are
-kept. PermissionRequest's `hookSpecificOutput.decision` is ranked by its
+kept. A PreToolUse output whose final decision is deny keeps only
+`hookEventName`, `permissionDecision`, `permissionDecisionReason` and
+`additionalContext` in `hookSpecificOutput`, so a losing hook's `updatedInput`,
+which Codex accepts only with allow, does not turn the deny into a failed run.
+PermissionRequest's `hookSpecificOutput.decision` is ranked by its
 `behavior`: deny over a malformed or unknown decision, which is passed on as it
 is, and either over allow, so a later allow never replaces an earlier deny.
 Between two of the same rank the later decision is kept whole. For how the other
