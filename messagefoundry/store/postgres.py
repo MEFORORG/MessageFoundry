@@ -195,10 +195,14 @@ from messagefoundry.store.queue_tag import (
     QUEUE_TAG_COLUMNS,
     QUEUE_TAG_SELECT,
     TRANSIENT_OPEN_BACKOFF_SECONDS,
+    UNOPENABLE_NOT_WRITTEN_OUTCOME,
+    UNOPENABLE_WRITE_FAILED_OUTCOME,
     QueueOpenFault,
     QueueTagError,
     alert_queue_tag_failure,
     is_transient_open_failure,
+    log_unopenable,
+    log_unopenable_write_failed,
     no_verdict_fault,
     open_queue_cell,
     queue_open_fault,
@@ -208,7 +212,6 @@ from messagefoundry.store.queue_tag import (
     report_queue_tag_failure,
     reseal_unless_tag_failure,
     set_aside_deadline,
-    unopenable_log_text,
 )
 from messagefoundry.store.row_seal import (
     SEAL_PREFIX,
@@ -342,8 +345,10 @@ from messagefoundry.store.store import (
     WebAuthnCredential,
     WorkerDeathOutcome,
     _alert_summary,
+    _batch_head,
     _dead_target_pairs,
     _finite_cutoff,  # backlog #106: keep-forever cutoff clamp
+    _log_dead_orphans,
     _opt_float,
     _session_cap_groups,
     _transit_attestation_row,
@@ -2124,6 +2129,19 @@ def row_security_hides_rows(
     if superuser is not False or bypass is not False:
         return True
     return not (owned is True and forced is False)
+
+
+async def _share_account_row_pg(conn: Any, user_id: str) -> None:
+    """Hold the account's ``users`` row ``FOR SHARE`` to the commit, before a write of a row keyed
+    to it (BACKLOG #5671). ``_delete_user_rows`` holds the row ``FOR NO KEY UPDATE`` before it
+    deletes those rows, and that conflicts with ``FOR SHARE``, so such a write waits for a delete in
+    progress, or the delete waits for it. Without it a sign-in address insert took only the
+    foreign key's ``FOR KEY SHARE``, which the delete's lock admits, so one committed between the
+    delete's address DELETE and its users DELETE failed the delete on the key; a preset, which has
+    no key, was left with no owner. Shared, as ``create_session``'s unguarded read is, so parallel
+    sign-ins of one account do not wait on each other; nothing that takes it writes the account
+    row, so no two holders can each wait to convert it."""
+    await conn.execute("SELECT 1 FROM users WHERE id=$1 FOR SHARE", user_id)
 
 
 class PostgresStore(ServerCipherWalk):
@@ -5419,19 +5437,15 @@ class PostgresStore(ServerCipherWalk):
                     applied.append(((namespace, key), value))
                 # SetMeta (ADR 0081, #150): merge the user bag under messages.metadata."user" in THIS
                 # same transaction — crash before commit leaves no metadata; a re-run re-derives it.
+                # Sealed here, written after the finalizer: see _maybe_finalize_message below.
+                sealed_meta: str | None = None
                 if meta_ops:
                     merged = merge_user_metadata(pmeta_json, meta_ops, row_id=message_id)
-                    await conn.execute(
-                        "UPDATE messages SET metadata=$1 WHERE id=$2",
-                        (
-                            await self._aenc(
-                                merged,
-                                aad=message_cell_aad(
-                                    "metadata", message_id=message_id, channel_id=msg_channel
-                                ),
-                            )
+                    sealed_meta = await self._aenc(
+                        merged,
+                        aad=message_cell_aad(
+                            "metadata", message_id=message_id, channel_id=msg_channel
                         ),
-                        message_id,
                     )
                 # Track B Step 6b: bump each DISTINCT namespace's version IN THE SAME txn as its writes —
                 # atomic, so a follower that sees the new version is guaranteed the rows are committed.
@@ -5463,6 +5477,13 @@ class PostgresStore(ServerCipherWalk):
                 # H-8: serialize per-message finalize on the advisory lock, then recompute on a fresh
                 # snapshot. The lock is taken inside this txn, so it auto-releases at commit.
                 await self._maybe_finalize_message(conn, message_id, now)
+                if sealed_meta is not None:
+                    # After the finalizer, so the message row is locked under the finalize lock, the
+                    # order every finalizer and resend_to take them in; a row lock taken first could
+                    # deadlock them. The seal ran before the lock, which never waits on the cipher.
+                    await conn.execute(
+                        "UPDATE messages SET metadata=$1 WHERE id=$2", sealed_meta, message_id
+                    )
         # Commit succeeded → publish the committed state writes to the read-through cache.
         self._publish_state_cache(applied)
         # The writer records its own new per-namespace versions so its own converge_state_cache() skips
@@ -6177,28 +6198,29 @@ class PostgresStore(ServerCipherWalk):
         the caller does with it."""
         if is_transient_open_failure(exc):
             return queue_open_fault(exc)
-        # A string, never the error: a record keeps its args, and the error's traceback holds the
-        # claim frame's locals, which can include other rows' opened bodies (BACKLOG #5884).
-        log.warning(
-            "dead-lettering undecryptable queue row %s: %s", row["id"], unopenable_log_text(exc)
-        )
         try:
-            await self.dead_letter_now(row["id"], f"undecryptable payload: {exc}")
+            wrote = await self.dead_letter_now(row["id"], f"undecryptable payload: {exc}")
         except PROGRAMMING_ERRORS:
             raise
         except Exception as failed:  # noqa: BLE001 -- a store fault, which the caller contains
-            log.warning(
-                "could not dead-letter queue row %s (%s); it is retried",
-                row["id"],
-                type(failed).__name__,
-            )
+            log_unopenable_write_failed(log, row["id"], exc, failed)
             if isinstance(exc, QueueTagError):
                 await report_queue_tag_failure(
-                    self, self._cipher, row, error=exc, outcome="could not be dead-lettered"
+                    self, self._cipher, row, error=exc, outcome=UNOPENABLE_WRITE_FAILED_OUTCOME
                 )
             return queue_open_fault(failed)
+        log_unopenable(log, row["id"], exc, wrote=wrote)
         if isinstance(exc, QueueTagError):
-            await report_queue_tag_failure(self, self._cipher, row, error=exc)
+            # BACKLOG #5724: the tag verdict stands whoever settled the row, so the audit row is
+            # written either way and its detail holds no outcome; only the WARNING and the alert
+            # say what this call's write did.
+            await report_queue_tag_failure(
+                self,
+                self._cipher,
+                row,
+                error=exc,
+                **({} if wrote else {"outcome": UNOPENABLE_NOT_WRITTEN_OUTCOME}),
+            )
         return None
 
     async def _set_aside_claimed(self, tail: Sequence[Any], now: float | None) -> None:
@@ -6207,8 +6229,8 @@ class PostgresStore(ServerCipherWalk):
         too, its error propagates out of the claim; the rows'
         lease and startup recovery re-pend them."""
         log.warning(
-            "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
-            " dead-lettered, for a reason the claim could not settle",
+            "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened, or"
+            " its dead-letter write raised, for a reason the claim could not settle",
             len(tail),
             TRANSIENT_OPEN_BACKOFF_SECONDS,
         )
@@ -6284,22 +6306,28 @@ class PostgresStore(ServerCipherWalk):
             )
         return opened
 
-    async def dead_letter_now(self, outbox_id: str, error: str, now: float | None = None) -> None:
+    async def dead_letter_now(self, outbox_id: str, error: str, now: float | None = None) -> bool:
         """Force one row terminal (``DEAD``) immediately — fail-fast, no retry consumed. Serializes
-        the finalize per message (H-8)."""
+        the finalize per message (H-8). Returns whether it wrote; see the base contract."""
         error = safe_text(
             error
         )  # PHI chokepoint (#120) — incl. the f"undecryptable payload: {exc}" callers
         now = time.time() if now is None else now
         guard, guard_args = self._resolve_guard(6)  # ADR 0157 C1 — TERMINAL
+        # The reason is sealed before the row lock is taken, so that seal runs under no lock; the dead
+        # event's detail is still sealed under it, in _event. A declined row wastes the reason's seal.
+        sealed = await self._aenc(error, aad=cell_aad("queue", "last_error", outbox_id))
         try:
             async with (
                 self._timed_acquire() as conn,
                 conn.transaction(isolation=_FINALIZE_ISOLATION),
             ):
-                row = await conn.fetchrow("SELECT * FROM queue WHERE id=$1", outbox_id)
-                if row is None:
-                    return
+                # ADR 0157 Amendment D (BACKLOG #5724), as mark_failed: read under the row lock, and a
+                # row already DONE, DEAD or CANCELLED is left as it is. Kept out of the UPDATE, so a
+                # miss there is still the epoch fence alone.
+                row = await conn.fetchrow("SELECT * FROM queue WHERE id=$1 FOR UPDATE", outbox_id)
+                if row is None or row["status"] in _RESOLVED_STATUSES:
+                    return False
                 await self._exec_terminal(
                     conn,
                     "dead_letter_now",
@@ -6308,7 +6336,7 @@ class PostgresStore(ServerCipherWalk):
                     " owner=NULL, lease_expires_at=NULL WHERE id=$5" + guard,
                     OutboxStatus.DEAD.value,
                     now,
-                    await self._aenc(error, aad=cell_aad("queue", "last_error", outbox_id)),
+                    sealed,
                     now,
                     outbox_id,
                     *guard_args,
@@ -6318,11 +6346,12 @@ class PostgresStore(ServerCipherWalk):
                     conn, row["message_id"], "dead", row["destination_name"], error, now
                 )
                 await self._maybe_finalize_message(conn, row["message_id"], now)
+                return True
         except _FencedWrite as exc:
             # The sharpest of the terminal writes: a DEAD row is never re-claimed, so H2's
             # skip-and-complete cannot heal a false dead-letter the way it heals a false DONE.
             await self._after_fenced_write(exc)
-            return
+            return False
 
     async def record_worker_death(
         self, outbox_id: str, cap: int, error: str, now: float | None = None
@@ -7386,18 +7415,29 @@ class PostgresStore(ServerCipherWalk):
     ) -> tuple[str, bool]:
         require_preset_criteria(criteria)  # BACKLOG #5523: a read refuses a blank cell
         now = time.time() if now is None else now
-        async with self._timed_acquire() as conn, conn.transaction():
-            existing = await conn.fetchval(
-                "SELECT id FROM search_presets WHERE owner_user_id=$1 AND name=$2",
-                owner_user_id,
-                name,
-            )
+        async with self._timed_acquire() as conn, conn.transaction(isolation="read_committed"):
+            find = "SELECT id FROM search_presets WHERE owner_user_id=$1 AND name=$2"
+            existing = await conn.fetchval(find, owner_user_id, name)
             effective_id = str(existing) if existing is not None else preset_id
-            # Bound to the row id and its owner (BACKLOG #2593).
+            # Bound to the row id and its owner (BACKLOG #2593). Sealed before the account lock
+            # below, which then waits on the cipher only when the id moved.
             enc = await self._aenc(
                 criteria,
                 aad=preset_criteria_aad(preset_id=effective_id, owner_user_id=owner_user_id),
             )
+            # BACKLOG #5671: the owner's account row, so a delete_user that takes it later waits
+            # for this write and then deletes the preset. A write that waited behind a delete
+            # finds no row and still inserts: an owner with no row is not refused here. READ
+            # COMMITTED, so the read after the wait sees what the delete committed.
+            await _share_account_row_pg(conn, owner_user_id)
+            again = await conn.fetchval(find, owner_user_id, name)
+            if again != existing:  # another upsert of this name committed meanwhile
+                existing = again
+                effective_id = str(existing) if existing is not None else preset_id
+                enc = await self._aenc(
+                    criteria,
+                    aad=preset_criteria_aad(preset_id=effective_id, owner_user_id=owner_user_id),
+                )
             if existing is not None:
                 await conn.execute(
                     "UPDATE search_presets SET criteria=$1, updated_at=$2 WHERE id=$3",
@@ -8039,6 +8079,30 @@ class PostgresStore(ServerCipherWalk):
             # only the SUCCESSOR may claim it. Nothing is dead: the fence rolled the DEAD write back.
             return FailOutcome()
 
+    async def _seal_reasons(self, outbox_ids: Sequence[str], error: str) -> dict[str, Any]:
+        """Seal one ``last_error`` per distinct id still open, each to its own row id, outside any
+        transaction: the batch dead-letters call this before they take a row lock (BACKLOG #5724).
+        An unlocked read picks the open rows, so a member already gone or resolved spends no seal
+        (an AES-GCM invocation) and a batch with none open makes no key-service call. A member that
+        reopens after this read is sealed under its lock by :meth:`_reason_for`."""
+        ids = list(dict.fromkeys(outbox_ids))
+        if not ids:
+            return {}
+        rows = await self._fetchall("SELECT id, status FROM queue WHERE id = ANY($1::text[])", ids)
+        open_ids = {str(r["id"]) for r in rows if r["status"] not in _RESOLVED_STATUSES}
+        return {
+            oid: await self._aenc(error, aad=cell_aad("queue", "last_error", oid))
+            for oid in ids
+            if oid in open_ids
+        }
+
+    async def _reason_for(self, sealed: dict[str, Any], outbox_id: str, error: str) -> Any:
+        """``outbox_id``'s reason from :meth:`_seal_reasons`, or sealed now, under the row lock, for
+        a member that was resolved at that read and has reopened since: rare, and correct."""
+        if outbox_id in sealed:
+            return sealed[outbox_id]
+        return await self._aenc(error, aad=cell_aad("queue", "last_error", outbox_id))
+
     async def mark_batch_failed(
         self,
         outbox_ids: Sequence[str],
@@ -8050,12 +8114,17 @@ class PostgresStore(ServerCipherWalk):
         :meth:`mark_failed` (ADR 0082). One disposition, decided from the head member's attempts and
         applied identically to all N (same ``next_attempt_at`` → re-claimed as the identical prefix, or
         all dead-letter together). Returns a :class:`FailOutcome` naming the first member still
-        present, with the shared ``next_attempt_at`` or the count written DEAD.
-        On the retry branch a terminal member (neither INFLIGHT nor PENDING) is skipped and keeps its
-        own state (ADR 0157 Amendment A, widened 2026-09-29); the shared retry time still comes back
-        when every member was skipped."""
+        open (the first present when every member is resolved), with the shared ``next_attempt_at``
+        or the count written DEAD. On either branch a member already DONE, DEAD or CANCELLED is
+        skipped and keeps its own state (ADR 0157 Amendments A, widened 2026-09-29, and D); the
+        shared retry time still comes back when every member was skipped."""
         error = safe_text(error)  # PHI chokepoint (#120)
         now = time.time() if now is None else now
+        # Each open member's reason sealed before the first row lock is taken, so no reason seal
+        # runs while the batch's rows are locked (BACKLOG #5724, as #3929). Each event's detail is
+        # still sealed under the locks, in _event, so a slow key service still delays them there.
+        outbox_ids = tuple(outbox_ids)  # read twice now, so a one-shot iterable is kept
+        sealed = await self._seal_reasons(outbox_ids, error)
         try:
             async with (
                 self._timed_acquire() as conn,
@@ -8063,12 +8132,20 @@ class PostgresStore(ServerCipherWalk):
             ):
                 present = []
                 for outbox_id in outbox_ids:
-                    row = await conn.fetchrow("SELECT * FROM queue WHERE id=$1", outbox_id)
+                    # FOR UPDATE, one keyed read at a time in the caller's order, the order
+                    # mark_batch_done's UPDATEs lock the same rows in: the DEAD branch's skip below
+                    # reads the row this transaction then writes (ADR 0157 Amendment D).
+                    row = await conn.fetchrow(
+                        "SELECT * FROM queue WHERE id=$1 FOR UPDATE", outbox_id
+                    )
                     if row is not None:
                         present.append((outbox_id, row))
                 if not present:
                     return FailOutcome()
-                head_attempts = present[0][1]["attempts"]
+                # A resolved member has left the batch, so its attempts decide nothing (BACKLOG
+                # #5724).
+                head_id, head_row = _batch_head(present, lambda m: m[1]["status"])
+                head_attempts = head_row["attempts"]
                 if retry.max_attempts is not None and head_attempts >= retry.max_attempts:
                     status, next_at, event = OutboxStatus.DEAD.value, now, "dead"
                 else:
@@ -8097,10 +8174,16 @@ class PostgresStore(ServerCipherWalk):
                 finalize: dict[str, None] = {}
                 changed = 0
                 for outbox_id, row in present:
+                    # ADR 0157 Amendment D (BACKLOG #5724): the DEAD branch skips a resolved member,
+                    # read under its lock above, and its UPDATE carries no status term (C3). The retry
+                    # branch skips it here too, as its status term would: that lock holds the status,
+                    # so the skip changes nothing written and seals no reason under the lock.
+                    if row["status"] in _RESOLVED_STATUSES:
+                        continue
                     args = (
                         status,
                         next_at,
-                        await self._aenc(error, aad=cell_aad("queue", "last_error", outbox_id)),
+                        await self._reason_for(sealed, outbox_id, error),
                         now,
                         outbox_id,
                         *guard_args,
@@ -8133,7 +8216,7 @@ class PostgresStore(ServerCipherWalk):
                 return FailOutcome(
                     retry_at=next_at if retrying else None,
                     dead=0 if retrying else changed,
-                    head_id=present[0][0],
+                    head_id=head_id,
                     attempts=head_attempts,
                     dead_messages=tuple(finalize),  # filled on the DEAD branch only
                 )
@@ -8143,23 +8226,32 @@ class PostgresStore(ServerCipherWalk):
 
     async def dead_letter_batch(
         self, outbox_ids: Sequence[str], error: str, now: float | None = None
-    ) -> None:
+    ) -> int:
         """Force N outbound rows terminal (``DEAD``) in one transaction — the batch counterpart of
-        :meth:`dead_letter_now` (ADR 0082 decision #1: a permanent envelope reject dead-letters all N)."""
+        :meth:`dead_letter_now` (ADR 0082 decision #1: a permanent envelope reject dead-letters all N).
+        A member already DONE, DEAD or CANCELLED keeps its state (ADR 0157 Amendment D). Returns the
+        count written."""
         error = safe_text(error)  # PHI chokepoint (#120)
         now = time.time() if now is None else now
         guard, guard_args = self._resolve_guard(
             6
         )  # ADR 0157 C1 — TERMINAL, once for the whole loop
+        # As mark_batch_failed: every open reason sealed before the first row lock (BACKLOG #5724).
+        outbox_ids = tuple(outbox_ids)  # read twice now, so a one-shot iterable is kept
+        sealed = await self._seal_reasons(outbox_ids, error)
         try:
             async with (
                 self._timed_acquire() as conn,
                 conn.transaction(isolation=_FINALIZE_ISOLATION),
             ):
                 finalize: dict[str, None] = {}
+                written = 0
                 for outbox_id in outbox_ids:
-                    row = await conn.fetchrow("SELECT * FROM queue WHERE id=$1", outbox_id)
-                    if row is None:
+                    # BACKLOG #5724: locked in the caller's order, as mark_batch_failed reads them.
+                    row = await conn.fetchrow(
+                        "SELECT * FROM queue WHERE id=$1 FOR UPDATE", outbox_id
+                    )
+                    if row is None or row["status"] in _RESOLVED_STATUSES:
                         continue
                     await self._exec_terminal(
                         conn,
@@ -8169,7 +8261,7 @@ class PostgresStore(ServerCipherWalk):
                         " owner=NULL, lease_expires_at=NULL WHERE id=$5" + guard,
                         OutboxStatus.DEAD.value,
                         now,
-                        await self._aenc(error, aad=cell_aad("queue", "last_error", outbox_id)),
+                        await self._reason_for(sealed, outbox_id, error),
                         now,
                         outbox_id,
                         *guard_args,
@@ -8178,12 +8270,14 @@ class PostgresStore(ServerCipherWalk):
                     await self._event(
                         conn, row["message_id"], "dead", row["destination_name"], error, now
                     )
+                    written += 1
                     finalize[row["message_id"]] = None
                 for message_id in sorted(finalize):  # H-8 canonical order (see below)
                     await self._maybe_finalize_message(conn, message_id, now)
+                return written
         except _FencedWrite as exc:
             await self._after_fenced_write(exc)
-            return
+            return 0
 
     async def pending_depth(
         self, name: str, *, stage: str = Stage.OUTBOUND.value
@@ -8497,27 +8591,6 @@ class PostgresStore(ServerCipherWalk):
             f" AND {_NOT_PT_MARKER_Q})))"
         )
 
-    def _attachment_release_body_where(
-        self, older_than: float, connection_cutoffs: Mapping[str, float] | None
-    ) -> tuple[str, list[Any]]:
-        """Build the ``(where, params)`` (``$1``-based) for :meth:`purge_message_bodies`' attachment
-        release: every message past its (per-connection-or-global) cutoff with NO remaining replayable
-        row. Mirrors the SQLite inline predicate."""
-        cutoff_sql, cutoff_params, idx = _pg_cutoff_case(
-            "m.channel_id", older_than, connection_cutoffs, start=1
-        )
-        still = self._attachment_still_referenced_sql("m.id", idx, idx + 1)
-        where = (
-            f"message_id IN (SELECT id FROM messages m WHERE m.received_at < {cutoff_sql}"
-            f" AND NOT {still})"
-        )
-        params = [
-            *cutoff_params,
-            [OutboxStatus.PENDING.value, OutboxStatus.INFLIGHT.value],
-            OutboxStatus.DEAD.value,
-        ]
-        return where, params
-
     def _attachment_release_dead_where(
         self, older_than: float, connection_cutoffs: Mapping[str, float] | None
     ) -> tuple[str, list[Any]]:
@@ -8725,6 +8798,59 @@ class PostgresStore(ServerCipherWalk):
             )
         return _rowcount(result)
 
+    async def _dead_letter_orphans(
+        self,
+        conn: Any,
+        orphans: list[Any],
+        error: str,
+        now: float,
+        *,
+        lane: str,
+        event_names_lane: bool,
+    ) -> list[Any]:
+        """Dead-letter a startup sweep's orphans inside the caller's transaction; returns the rows
+        changed, which the caller finalizes and, once the transaction has committed, logs.
+
+        Shared by the three missing-lane sweeps. BACKLOG #5729: the candidate read is unlocked, so
+        each UPDATE carries a status term and a row settled since (at least a cancel, completion or
+        dead-letter) is skipped, event, finalize and count included. These sweeps carry no epoch
+        fence, so that term cannot hide a fence miss (ADR 0157 C3). The locks go in the order the
+        other writers take them: the row locks first, through the UPDATEs in ``seq`` order, the
+        order a FIFO lane's batch reaches ``mark_batch_done`` in, then the finalize locks in
+        canonical order, then each changed message's finalize once. Taking the finalize locks first
+        inverted that order against at least ``mark_done``, ``dead_letter_now`` and ``cancel_queued``, which
+        lock a row before its message's finalize lock. A writer that locks several rows out of
+        ``seq`` order, such as a batch on an unordered lane, can still deadlock against a sweep, and
+        Postgres then aborts one of the two (SQLSTATE 40P01). One UPDATE per row, because each
+        ``last_error`` is sealed to its own row id. Lane names are joined with ``str()``, so a NULL
+        one cannot raise after the commit."""
+        # Each reason sealed first, so no reason seal runs while an earlier UPDATE's row lock is
+        # held. Each dead event's detail is still sealed after its UPDATE, under those locks.
+        sealed = [
+            (row, await self._aenc(error, aad=cell_aad("queue", "last_error", row["id"])))
+            for row in sorted(orphans, key=lambda r: r["seq"])
+        ]
+        killed: list[Any] = []
+        for row, reason in sealed:
+            result = await conn.execute(
+                "UPDATE queue SET status=$1, next_attempt_at=$2, last_error=$3, updated_at=$4,"
+                " owner=NULL, lease_expires_at=NULL WHERE id=$5 AND status IN ($6, $7)",
+                OutboxStatus.DEAD.value,
+                now,
+                reason,
+                now,
+                row["id"],
+                OutboxStatus.PENDING.value,
+                OutboxStatus.INFLIGHT.value,
+            )
+            if _rowcount(result) == 0:
+                continue
+            killed.append(row)
+            await self._event(
+                conn, row["message_id"], "dead", row[lane] if event_names_lane else None, error, now
+            )
+        return killed
+
     async def dead_letter_missing_destinations(
         self, valid_names: set[str], now: float | None = None
     ) -> int:
@@ -8733,7 +8859,7 @@ class PostgresStore(ServerCipherWalk):
         now = time.time() if now is None else now
         async with self._timed_acquire() as conn, conn.transaction(isolation=_FINALIZE_ISOLATION):
             rows = await conn.fetch(
-                "SELECT id, message_id, destination_name FROM queue"
+                "SELECT id, message_id, destination_name, seq FROM queue"
                 " WHERE stage=$1 AND status = ANY($2::text[])",
                 Stage.OUTBOUND.value,
                 [OutboxStatus.PENDING.value, OutboxStatus.INFLIGHT.value],
@@ -8741,49 +8867,22 @@ class PostgresStore(ServerCipherWalk):
             orphans = [r for r in rows if r["destination_name"] not in valid_names]
             if not orphans:
                 return 0
-            error = "destination removed from outbound registry"
-            # Pre-lock all affected messages' finalize locks in canonical order before the loop
-            # finalizes any, so concurrent multi-message sweeps/cancels can't deadlock.
-            await self._lock_finalize_batch(conn, (r["message_id"] for r in orphans))
-            dead: list[Any] = []
-            for row in orphans:
-                # The read took no row lock, so a row's status may change after the read. A change
-                # that committed before this UPDATE applies and moved the row out of the read's
-                # statuses (at least a cancel, completion or dead-letter) fails the status term,
-                # and the zero rowcount skips the row's event, finalize and count. A change still in
-                # flight is not always skipped: at least mark_done, dead_letter_now and cancel_queued
-                # take the row lock before the message's finalize lock, which this sweep already
-                # holds, so one of them can deadlock against this UPDATE (SQLSTATE 40P01).
-                result = await conn.execute(
-                    "UPDATE queue SET status=$1, next_attempt_at=$2, last_error=$3, updated_at=$4,"
-                    " owner=NULL, lease_expires_at=NULL WHERE id=$5 AND status IN ($6, $7)",
-                    OutboxStatus.DEAD.value,
-                    now,
-                    await self._aenc(error, aad=cell_aad("queue", "last_error", row["id"])),
-                    now,
-                    row["id"],
-                    OutboxStatus.PENDING.value,
-                    OutboxStatus.INFLIGHT.value,
-                )
-                if _rowcount(result) == 0:
-                    continue
-                dead.append(row)
-                await self._event(
-                    conn,
-                    row["message_id"],
-                    "dead",
-                    row["destination_name"],
-                    error,
-                    now,
-                )
-                await self._maybe_finalize_message(conn, row["message_id"], now)
-        if dead:
-            log.warning(
-                "dead-lettered %d orphaned outbox row(s) at startup for missing destination(s): %s",
-                len(dead),
-                ", ".join(sorted({r["destination_name"] for r in dead})),
+            killed = await self._dead_letter_orphans(
+                conn,
+                orphans,
+                "destination removed from outbound registry",
+                now,
+                lane="destination_name",
+                event_names_lane=True,
             )
-        return len(dead)
+            # Then the finalize locks and the finalize, only for the messages changed. Here rather
+            # than in the helper, so the transaction that finalizes is visibly this one (BACKLOG #5674).
+            if killed:
+                message_ids = sorted({r["message_id"] for r in killed})
+                await self._lock_finalize_batch(conn, message_ids)
+                for message_id in message_ids:
+                    await self._maybe_finalize_message(conn, message_id, now)
+        return _log_dead_orphans(killed, "destination_name", "outbox", "destination", logger=log)
 
     async def dead_letter_missing_handlers(
         self, valid_names: set[str], now: float | None = None
@@ -8793,7 +8892,7 @@ class PostgresStore(ServerCipherWalk):
         now = time.time() if now is None else now
         async with self._timed_acquire() as conn, conn.transaction(isolation=_FINALIZE_ISOLATION):
             rows = await conn.fetch(
-                "SELECT id, message_id, handler_name FROM queue"
+                "SELECT id, message_id, handler_name, seq FROM queue"
                 " WHERE stage=$1 AND status = ANY($2::text[])",
                 Stage.ROUTED.value,
                 [OutboxStatus.PENDING.value, OutboxStatus.INFLIGHT.value],
@@ -8801,36 +8900,22 @@ class PostgresStore(ServerCipherWalk):
             orphans = [r for r in rows if r["handler_name"] not in valid_names]
             if not orphans:
                 return 0
-            error = "handler removed from registry"
-            # Pre-lock all affected messages' finalize locks in canonical order before the loop
-            # finalizes any, so concurrent multi-message sweeps/cancels can't deadlock.
-            await self._lock_finalize_batch(conn, (r["message_id"] for r in orphans))
-            dead: list[Any] = []
-            for row in orphans:
-                # As dead_letter_missing_destinations: only a row still in a status the read selected.
-                result = await conn.execute(
-                    "UPDATE queue SET status=$1, next_attempt_at=$2, last_error=$3, updated_at=$4,"
-                    " owner=NULL, lease_expires_at=NULL WHERE id=$5 AND status IN ($6, $7)",
-                    OutboxStatus.DEAD.value,
-                    now,
-                    await self._aenc(error, aad=cell_aad("queue", "last_error", row["id"])),
-                    now,
-                    row["id"],
-                    OutboxStatus.PENDING.value,
-                    OutboxStatus.INFLIGHT.value,
-                )
-                if _rowcount(result) == 0:
-                    continue
-                dead.append(row)
-                await self._event(conn, row["message_id"], "dead", None, error, now)
-                await self._maybe_finalize_message(conn, row["message_id"], now)
-        if dead:
-            log.warning(
-                "dead-lettered %d orphaned routed row(s) at startup for missing handler(s): %s",
-                len(dead),
-                ", ".join(sorted({r["handler_name"] for r in dead})),
+            killed = await self._dead_letter_orphans(
+                conn,
+                orphans,
+                "handler removed from registry",
+                now,
+                lane="handler_name",
+                event_names_lane=False,
             )
-        return len(dead)
+            # Then the finalize locks and the finalize, only for the messages changed. Here rather
+            # than in the helper, so the transaction that finalizes is visibly this one (BACKLOG #5674).
+            if killed:
+                message_ids = sorted({r["message_id"] for r in killed})
+                await self._lock_finalize_batch(conn, message_ids)
+                for message_id in message_ids:
+                    await self._maybe_finalize_message(conn, message_id, now)
+        return _log_dead_orphans(killed, "handler_name", "routed", "handler", logger=log)
 
     async def dead_letter_missing_inbounds(
         self, valid_names: set[str], now: float | None = None
@@ -8843,7 +8928,7 @@ class PostgresStore(ServerCipherWalk):
         now = time.time() if now is None else now
         async with self._timed_acquire() as conn, conn.transaction(isolation=_FINALIZE_ISOLATION):
             rows = await conn.fetch(
-                "SELECT id, message_id, channel_id FROM queue"
+                "SELECT id, message_id, channel_id, seq FROM queue"
                 " WHERE stage = ANY($1::text[]) AND status = ANY($2::text[])",
                 [Stage.INGRESS.value, Stage.ROUTED.value, Stage.RESPONSE.value],
                 [OutboxStatus.PENDING.value, OutboxStatus.INFLIGHT.value],
@@ -8851,37 +8936,24 @@ class PostgresStore(ServerCipherWalk):
             orphans = [r for r in rows if r["channel_id"] not in valid_names]
             if not orphans:
                 return 0
-            error = "inbound removed from registry"
-            # Pre-lock all affected messages' finalize locks in canonical order before the loop
-            # finalizes any, so concurrent multi-message sweeps/cancels can't deadlock.
-            await self._lock_finalize_batch(conn, (r["message_id"] for r in orphans))
-            dead: list[Any] = []
-            for row in orphans:
-                # As dead_letter_missing_destinations: only a row still in a status the read selected.
-                result = await conn.execute(
-                    "UPDATE queue SET status=$1, next_attempt_at=$2, last_error=$3, updated_at=$4,"
-                    " owner=NULL, lease_expires_at=NULL WHERE id=$5 AND status IN ($6, $7)",
-                    OutboxStatus.DEAD.value,
-                    now,
-                    await self._aenc(error, aad=cell_aad("queue", "last_error", row["id"])),
-                    now,
-                    row["id"],
-                    OutboxStatus.PENDING.value,
-                    OutboxStatus.INFLIGHT.value,
-                )
-                if _rowcount(result) == 0:
-                    continue
-                dead.append(row)
-                await self._event(conn, row["message_id"], "dead", None, error, now)
-                await self._maybe_finalize_message(conn, row["message_id"], now)
-        if dead:
-            log.warning(
-                "dead-lettered %d orphaned ingress/routed/response row(s) at startup for missing"
-                " inbound(s): %s",
-                len(dead),
-                ", ".join(sorted({r["channel_id"] for r in dead})),
+            killed = await self._dead_letter_orphans(
+                conn,
+                orphans,
+                "inbound removed from registry",
+                now,
+                lane="channel_id",
+                event_names_lane=False,
             )
-        return len(dead)
+            # Then the finalize locks and the finalize, only for the messages changed. Here rather
+            # than in the helper, so the transaction that finalizes is visibly this one (BACKLOG #5674).
+            if killed:
+                message_ids = sorted({r["message_id"] for r in killed})
+                await self._lock_finalize_batch(conn, message_ids)
+                for message_id in message_ids:
+                    await self._maybe_finalize_message(conn, message_id, now)
+        return _log_dead_orphans(
+            killed, "channel_id", "ingress/routed/response", "inbound", logger=log
+        )
 
     async def replay(
         self,
@@ -8995,7 +9067,9 @@ class PostgresStore(ServerCipherWalk):
         audit = require_mutation_audit(audit, "store.resend_to")  # BACKLOG #5069
         now = time.time() if now is None else now
         async with AuditedWrite(now) as written, self._timed_acquire() as conn:  # noqa: SIM117
-            async with conn.transaction():
+            # Pinned like the finalizer's, since this waits on the finalize lock: under a REPEATABLE
+            # READ default the status write after that wait would fail to serialize (BACKLOG #5674).
+            async with conn.transaction(isolation=_FINALIZE_ISOLATION):
                 await self._lock_outbound_lanes(conn, (to,))
                 # Idempotency gate FIRST: claim the key; proceed only if we created the row.
                 claimed = await conn.fetchval(
@@ -9148,13 +9222,20 @@ class PostgresStore(ServerCipherWalk):
                     outbox_id = await self._insert_outbound_row(
                         conn, message_id, src_channel, to, body, now
                     )
+                    await self._event(
+                        conn, message_id, "resent", to, f"resend {src_dest or '?'}->{to}", now
+                    )
+                    # Under the origin's finalize lock, after the lane lock (lane < finalize), the
+                    # lock the finalizer holds while it reads the queue and writes the status
+                    # (BACKLOG #5691): without it a finalizer that read the queue before this row
+                    # was visible could still write a terminal status over ROUTED once this
+                    # commits, with the resend pending. Taken after the seals above, so it never
+                    # waits on the cipher.
+                    await self._lock_finalize_batch(conn, (message_id,))
                     await conn.execute(
                         "UPDATE messages SET status=$1, error=NULL WHERE id=$2",
                         MessageStatus.ROUTED.value,
                         message_id,
-                    )
-                    await self._event(
-                        conn, message_id, "resent", to, f"resend {src_dest or '?'}->{to}", now
                     )
                 await conn.execute(
                     "UPDATE resend_log SET outbox_id=$1 WHERE resend_key=$2",
@@ -9887,12 +9968,14 @@ class PostgresStore(ServerCipherWalk):
         return {r["status"]: int(r["n"]) for r in rows}
 
     async def in_pipeline_depth(self) -> int:
-        """NOT-DONE rows (``pending``|``inflight``) across every stage — the whole-pipeline drain gauge."""
+        """NOT-DONE rows (``pending``|``inflight``) across every stage, response included (BACKLOG
+        #5670) — the whole-pipeline drain gauge."""
         rows = await self._fetchall(
-            "SELECT COUNT(*) AS n FROM queue WHERE stage IN ($1,$2,$3) AND status IN ($4,$5)",
+            "SELECT COUNT(*) AS n FROM queue WHERE stage IN ($1,$2,$3,$4) AND status IN ($5,$6)",
             Stage.INGRESS.value,
             Stage.ROUTED.value,
             Stage.OUTBOUND.value,
+            Stage.RESPONSE.value,
             OutboxStatus.PENDING.value,
             OutboxStatus.INFLIGHT.value,
         )
@@ -11662,8 +11745,10 @@ class PostgresStore(ServerCipherWalk):
         return [str(r["address"]) for r in rows]
 
     async def remember_login_address(self, user_id: str, address: str, *, now: float) -> None:
-        """See :meth:`messagefoundry.store.base.AuthStore.remember_login_address`."""
-        async with self._timed_acquire() as conn:
+        """See :meth:`messagefoundry.store.base.AuthStore.remember_login_address`. The account row
+        is held first, as :func:`_share_account_row_pg` says."""
+        async with self._timed_acquire() as conn, conn.transaction(isolation="read_committed"):
+            await _share_account_row_pg(conn, user_id)
             await conn.execute(
                 "INSERT INTO known_login_addresses (user_id, address, first_seen, last_seen)"
                 " VALUES ($1, $2, $3, $3)"
@@ -11684,8 +11769,10 @@ class PostgresStore(ServerCipherWalk):
         )
 
     async def reset_login_addresses(self, user_id: str) -> None:
-        """See :meth:`messagefoundry.store.base.AuthStore.reset_login_addresses`."""
-        async with self._timed_acquire() as conn, conn.transaction():
+        """See :meth:`messagefoundry.store.base.AuthStore.reset_login_addresses`. The account row
+        is held first, as :func:`_share_account_row_pg` says."""
+        async with self._timed_acquire() as conn, conn.transaction(isolation="read_committed"):
+            await _share_account_row_pg(conn, user_id)
             await conn.execute("DELETE FROM known_login_addresses WHERE user_id=$1", user_id)
             # DO NOTHING: a concurrent reset of the account may have committed its marker after
             # this DELETE's snapshot, and the record is then already what this one writes.
@@ -11697,7 +11784,9 @@ class PostgresStore(ServerCipherWalk):
             )
 
     async def delete_user(self, user_id: str) -> None:
-        async with self._timed_acquire() as conn, conn.transaction():
+        # READ COMMITTED: the delete waits on the reserve's lock, and a REPEATABLE READ default
+        # would keep a snapshot from before that wait (BACKLOG #5671, the #5674 class).
+        async with self._timed_acquire() as conn, conn.transaction(isolation="read_committed"):
             await self._delete_user_rows(conn, user_id)
 
     async def remove_unless_last_admin(
@@ -11719,7 +11808,8 @@ class PostgresStore(ServerCipherWalk):
         least the connection flag, the approval repeat and the transit attestation withdraw, take
         neither after it (BACKLOG #2221)."""
         now = time.time() if now is None else now
-        async with self._timed_acquire() as conn, conn.transaction():
+        # Pinned, as delete_user is: _delete_user_rows waits on the reserve's lock (BACKLOG #5671).
+        async with self._timed_acquire() as conn, conn.transaction(isolation="read_committed"):
             if change.takes_role(admin_role_id, role_ids):
                 # Only a change that can empty the set queues on the lock.
                 await self._advisory_lock(conn, _LOCK_CLASS_ADMIN_GUARD, _ADMIN_GUARD_LOCK)
@@ -11804,15 +11894,16 @@ class PostgresStore(ServerCipherWalk):
             return AdminGrant.ACCOUNT_CHANGED
         return AdminGrant.GRANTED
 
-    @staticmethod
-    async def _delete_user_rows(conn: Any, user_id: str) -> None:
+    async def _delete_user_rows(self, conn: Any, user_id: str) -> None:
         """Delete the account and every row keyed to it, inside the caller's transaction."""
         # BACKLOG #2738: hold the account row first, as SQL Server's twin does (#2733). A bind, an
         # unbind and revoke_user_sessions lock this row FOR UPDATE and then the account's sessions,
         # so a delete that took the sessions first could deadlock against any of them. NO KEY
         # UPDATE still waits on their FOR UPDATE, but not on the FOR KEY SHARE a child row's
         # foreign-key insert takes. FOR UPDATE would deadlock with reset_login_addresses, which
-        # deletes child rows and then inserts one.
+        # deletes child rows and then inserts one. NO KEY UPDATE does block FOR SHARE, which at least
+        # the sign-in address writes and the preset upsert take first (_share_account_row_pg,
+        # BACKLOG #5671).
         await conn.execute("SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE", user_id)
         await conn.execute("DELETE FROM user_roles WHERE user_id=$1", user_id)
         await conn.execute("DELETE FROM sessions WHERE user_id=$1", user_id)
@@ -11824,6 +11915,14 @@ class PostgresStore(ServerCipherWalk):
         # account carrying PHI-shaped `criteria` (ADR 0136) that no owner can reach or purge.
         # This leg is CI-only, so a divergence between the three backends surfaces first in CI.
         await conn.execute("DELETE FROM search_presets WHERE owner_user_id=$1", user_id)
+        # BACKLOG #5671 (S05-93): only this uploader's next reserve sweeps its stale rows, so a
+        # removed account's rows would otherwise stay. A reserve checks no account, so an upload
+        # already past authentication can still add one. The reserve's sweep also deletes several
+        # of these rows, so take its per-uploader lock: two multi-row deletes must not cross. This
+        # waits for that lock holding the account row, so no holder of the lock may wait on the
+        # account row; the reserve and release take no account row.
+        await self._advisory_lock(conn, _LOCK_CLASS_UPLOAD_QUOTA, f"upload_quota:{user_id}")
+        await conn.execute("DELETE FROM upload_reservation WHERE uploader_id=$1", user_id)
         await conn.execute("DELETE FROM users WHERE id=$1", user_id)
 
     async def record_login_success(
@@ -12893,58 +12992,80 @@ class PostgresStore(ServerCipherWalk):
         lead = [*cutoff_params, inflight]
         async with self._timed_acquire() as conn:  # noqa: SIM117
             async with conn.transaction():
-                result = await conn.execute(
-                    f"UPDATE messages SET metadata=NULL, raw='', summary=NULL, error=NULL"
-                    f" WHERE (raw <> '' OR metadata IS NOT NULL) AND id IN ({eligible})",
-                    *lead,
-                )
-                purged = _rowcount(result)
-                await conn.execute(
-                    f"UPDATE queue SET payload='', last_error=NULL"
+                # BACKLOG #5739: ONE statement, so every blank reads `eligible` once, from one
+                # snapshot. As separate statements under READ COMMITTED each re-read it, so a
+                # delivery or replay committed between two of them could blank a message's outbound
+                # payloads, replies and event details while the body blank, which alone is counted,
+                # had read it as still in flight. A data-modifying CTE runs to completion although
+                # the outer SELECT never reads it, so only the counted one returns rows, and each
+                # touches rows no other one does: the outbound and RESPONSE queue blanks differ in
+                # stage. One statement would put every blank under one command_timeout, where each
+                # used to have its own, so it is given their sum. A dead RESPONSE work-row's
+                # reference goes with the reply it names, so `_REPLAYABLE_BODY` refuses the row
+                # (BACKLOG #1560; the SQLite twin says why). Captured replies (ADR 0013) are PHI on
+                # the same window as the body; nulled in place (row kept, FK to messages(id) never
+                # violated, since purge keeps the messages row).
+                row = await conn.fetchrow(
+                    f"WITH elig AS MATERIALIZED ({eligible}),"
+                    f" bodies AS (UPDATE messages SET metadata=NULL, raw='', summary=NULL,"
+                    f" error=NULL WHERE (raw <> '' OR metadata IS NOT NULL)"
+                    f" AND id IN (SELECT id FROM elig) RETURNING id),"
+                    f" outbound AS (UPDATE queue SET payload='', last_error=NULL"
                     f" WHERE stage=${nxt} AND status = ANY(${nxt + 1}::text[])"
                     f" AND (payload <> '' OR last_error IS NOT NULL)"
-                    f" AND message_id IN ({eligible})",
+                    f" AND message_id IN (SELECT id FROM elig)),"
+                    f" tokens AS (UPDATE queue SET payload=''"
+                    f" WHERE stage=${nxt + 2} AND status=${nxt + 3} AND payload <> ''"
+                    f" AND message_id IN (SELECT id FROM elig)),"
+                    f" replies AS (UPDATE response SET body=NULL, detail=NULL, resp_headers=NULL"
+                    f" WHERE (body IS NOT NULL OR detail IS NOT NULL OR resp_headers IS NOT NULL)"
+                    f" AND message_id IN (SELECT id FROM elig)),"
+                    f" details AS (UPDATE message_events SET detail=NULL"
+                    f" WHERE detail IS NOT NULL AND message_id IN (SELECT id FROM elig))"
+                    f" SELECT (SELECT COUNT(*) FROM bodies) AS purged,"
+                    f" ARRAY(SELECT e.id FROM elig e WHERE EXISTS (SELECT 1 FROM message_attachment"
+                    f" ma WHERE ma.message_id = e.id) ORDER BY e.id) AS holders",
                     *lead,
                     Stage.OUTBOUND.value,
                     [OutboxStatus.DONE.value, OutboxStatus.CANCELLED.value],
-                )
-                # A dead RESPONSE work-row's reference goes with the reply it names, so
-                # `_REPLAYABLE_BODY` refuses the row (BACKLOG #1560; the SQLite twin says why).
-                # Captured replies (ADR 0013) are PHI on the same window as the body; null in place
-                # (row kept, FK to messages(id) never violated — purge keeps the messages row).
-                # ONE statement, so the token blank and the reply erase read `eligible` once, from
-                # one snapshot. As two statements under READ COMMITTED each re-read it, and a
-                # resend or a sibling's completion committed between them could blank a token
-                # whose reply was kept, or keep a replayable token whose reply was erased. A
-                # data-modifying CTE runs to completion although the outer UPDATE never reads it.
-                await conn.execute(
-                    f"WITH elig AS ({eligible}),"
-                    f" tokens AS (UPDATE queue SET payload=''"
-                    f" WHERE stage=${nxt} AND status=${nxt + 1} AND payload <> ''"
-                    f" AND message_id IN (SELECT id FROM elig) RETURNING id)"
-                    f" UPDATE response SET body=NULL, detail=NULL, resp_headers=NULL"
-                    f" WHERE (body IS NOT NULL OR detail IS NOT NULL OR resp_headers IS NOT NULL)"
-                    f" AND message_id IN (SELECT id FROM elig)",
-                    *lead,
                     Stage.RESPONSE.value,
                     OutboxStatus.DEAD.value,
+                    # The budget the four statements this replaced had between them, each its own
+                    # command_timeout; 0 (no limit) stays unlimited.
+                    timeout=(
+                        _PURGE_BLANKS * self._settings.command_timeout
+                        if self._settings.command_timeout
+                        else None
+                    ),
                 )
+                purged = int(row["purged"]) if row is not None else 0
+                holders = list(row["holders"]) if row is not None else []
                 # #149 Phase 4 (mirrors SQLite Phase 3a): release the streaming attachment each eligible
-                # message holds — but ONLY once it has NO queue row that could still be delivered/replayed
-                # (the negated live-holder predicate). The done/cancelled payloads were just blanked above,
-                # so an all-done/cancelled message now has no live holder and its attachment is decref'd
-                # (GC at 0) + its join rows DELETEd in THIS transaction. A message whose outbound rows are
-                # all DEAD keeps its attachment (DEAD payloads stay replayable, deferred to
-                # purge_dead_letters). Idempotent — a re-run finds the join rows gone and decrefs nothing.
-                rel_where, rel_params = self._attachment_release_body_where(
-                    older_than, connection_cutoffs
-                )
-                await self._release_message_attachments(conn, rel_where, rel_params)
-                await conn.execute(
-                    f"UPDATE message_events SET detail=NULL"
-                    f" WHERE detail IS NOT NULL AND message_id IN ({eligible})",
-                    *lead,
-                )
+                # message holds, but ONLY once it has NO queue row that could still be delivered or
+                # replayed (the negated live-holder predicate). Restricted to the messages the
+                # statement above read as eligible and that still hold one, a message an earlier pass
+                # blanked included (BACKLOG #5739), so a message that became eligible after it keeps
+                # its attachment until the pass that blanks it. Re-checked here, on this statement's
+                # snapshot, so a replay committed since keeps it too. The done/cancelled payloads and
+                # the RESPONSE tokens were just blanked, and their row locks are held to the commit,
+                # so store.replay, whose UPDATE needs those locks, waits and then finds nothing
+                # replayable. resend_to reads its source row without a lock, so a resend racing this
+                # release is not covered here. A message whose outbound rows are all DEAD keeps its
+                # attachment (DEAD payloads stay replayable, deferred to purge_dead_letters).
+                # Idempotent: a re-run finds the join rows gone and decrefs nothing.
+                if holders:
+                    still = self._attachment_still_referenced_sql(
+                        "message_attachment.message_id", 2, 3
+                    )
+                    await self._release_message_attachments(
+                        conn,
+                        f"message_id = ANY($1::text[]) AND NOT {still}",
+                        [
+                            holders,
+                            [OutboxStatus.PENDING.value, OutboxStatus.INFLIGHT.value],
+                            OutboxStatus.DEAD.value,
+                        ],
+                    )
         return purged
 
     async def strip_embedded_documents(
@@ -13467,6 +13588,13 @@ def _rowcount(command_tag: str) -> int:
         return int(token)
     except ValueError:
         return 0
+
+
+#: How many statements :meth:`PostgresStore.purge_message_bodies` blanked with before BACKLOG #5739
+#: made them one: the body blank, the outbound blank, the RESPONSE-token blank and reply erase
+#: (already one CTE), and the event-detail blank. Its one statement gets that many
+#: command_timeouts, the sum of the four budgets.
+_PURGE_BLANKS: Final = 4
 
 
 def _pg_cutoff_case(

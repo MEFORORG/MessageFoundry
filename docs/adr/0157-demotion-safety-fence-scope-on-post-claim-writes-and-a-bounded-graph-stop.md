@@ -1,6 +1,6 @@
 # ADR 0157 — Demotion safety: fence scope on post-claim writes, and a bounded graph stop
 
-**Status:** Accepted **Date:** 2026-08-01 **Implemented:** 2026-08-02 (Inc 1, 4, 5), 2026-09-10 (Inc 0), 2026-09-25 (Inc 2), 2026-09-26 (Inc 3), 2026-10-30 (Inc 0 on SQL Server) **Amended:** 2026-09-28 (Amendment A, at the end), 2026-09-29 (Amendment A's term widened), 2026-10-11 (a note under Amendment A's "Not chosen here: a per-claim term", BACKLOG #2415; seat decision under owner delegation 2026-10-08, not an owner ruling), 2026-10-30 (a note under Amendment B's "Not covered" paragraph for the Database source: a writing `poll_statement` is now refused, BACKLOG #2178), 2026-11-11 (Amendment C, at the end: two DEAD writes leave a resolved row as it is, vault BACKLOG #4607 step 6)
+**Status:** Accepted **Date:** 2026-08-01 **Implemented:** 2026-08-02 (Inc 1, 4, 5), 2026-09-10 (Inc 0), 2026-09-25 (Inc 2), 2026-09-26 (Inc 3), 2026-10-30 (Inc 0 on SQL Server) **Amended:** 2026-09-28 (Amendment A, at the end), 2026-09-29 (Amendment A's term widened), 2026-10-11 (a note under Amendment A's "Not chosen here: a per-claim term", BACKLOG #2415; seat decision under owner delegation 2026-10-08, not an owner ruling), 2026-10-30 (a note under Amendment B's "Not covered" paragraph for the Database source: a writing `poll_statement` is now refused, BACKLOG #2178), 2026-11-11 (Amendment C, at the end: two DEAD writes leave a resolved row as it is, vault BACKLOG #4607 step 6), 2026-11-28 (Amendment D, at the end: the DEAD siblings decline a resolved row, and the startup sweeps take row locks before finalize locks, BACKLOG #5724, #5729)
 
 > **Amendment A (2026-09-28, BACKLOG #2078, #2348):** `mark_failed`'s retry branch, and
 > `mark_batch_failed`'s, now carry a status term on all three backends, by owner ruling. It was
@@ -204,7 +204,9 @@ firing, and firing is worse.
 > carry no status conjunct. `mark_failed`'s retry branch, which C1 leaves unfenced, now carries one.
 > The amendment says why the argument above does not reach it. *Amendment C (2026-11-11)* makes
 > `mark_failed`'s DEAD branch and `record_worker_death`'s dead-letter decline an already-resolved row,
-> never an INFLIGHT or PENDING one, so neither is this conjunct; it says why.
+> never an INFLIGHT or PENDING one, so neither is this conjunct; it says why. *Amendment D
+> (2026-11-28)* does the same for `dead_letter_now`, `dead_letter_batch` and `mark_batch_failed`'s
+> DEAD branch.
 
 **C3 — A fenced write is all-or-nothing, and it RE-PENDS the row. It must not leave it INFLIGHT.**
 Zero rows affected ⇒ roll back the enclosing transaction (discarding the `delivered_keys` row, the
@@ -1474,10 +1476,55 @@ reason for one. `mark_failed` now takes its first read under a row lock (`FOR UP
 and its DEAD branch returns the empty outcome before its UPDATE for a resolved row. The increment
 in `record_worker_death` matches only an INFLIGHT or PENDING row and holds its lock until the
 commit, so its dead-letter cannot find the row resolved. SQLite does both under its single writer.
-`mark_batch_failed`'s DEAD branch is unchanged.
+`mark_batch_failed`'s DEAD branch is unchanged. (Amendment D later changed it, and
+`dead_letter_now` and `dead_letter_batch`, to decline a resolved row the same way.)
 
 **The increment is not fenced.** It neither resolves the row nor returns it to PENDING. A fenced
 dead-letter rolls it back with the rest of the transaction and re-pends a row still in flight
 (C3). The count loses that death and nothing raises it again, though the runner's ERROR line and
 the store's fence WARNING and counter still record it. So a row whose dead-letter is fenced needs
 more deaths than the cap before a dead-letter lands.
+
+## Amendment D (2026-11-28): the DEAD siblings decline a resolved row, and the startup sweeps lock rows first (BACKLOG #5724, #5729)
+
+**What changed for the fenced writes (#5724).** `dead_letter_now`, `dead_letter_batch` and
+`mark_batch_failed`'s DEAD branch now follow `mark_failed` on all three backends. Each reads its
+row under a lock (`FOR UPDATE`, or `UPDLOCK, ROWLOCK`; SQLite's single writer) and declines a row
+already DONE, DEAD or CANCELLED before its UPDATE. Without that, a late worker failure would turn a
+delivered row DEAD and its processed message ERROR. None of those UPDATEs gained a status term, so
+on Postgres and SQL Server a miss is still the fence alone (C3), and C2 is not contradicted: an
+INFLIGHT or PENDING row is still written.
+
+**The callers can tell.** `dead_letter_now` now returns whether it wrote and
+`dead_letter_batch` the count it wrote: `False` or 0 for a resolved or vanished row and for a write
+the fence rolled back. The delivery worker's permanent-refusal lines say a row was dead-lettered
+only for a row actually written. On SQL Server a call that wrote nothing ends in a read-only
+release (A1).
+
+**Batch members.** The server backends lock members one keyed read at a time in the caller's
+order, the order `mark_batch_done`'s UPDATEs lock the same rows in. **The head is the first member
+still open**, because a resolved member has left the batch: its attempts decide nothing, on either
+branch, and `head_id` does not name it. With every member resolved the head is the first present,
+nothing is written, and the DEAD branch reports `dead=0` with no retry time.
+
+**What changed for the startup sweeps (#5729).** On Postgres and SQL Server the
+`dead_letter_missing_destinations`, `_handlers` and `_inbounds` sweeps already carried a status
+term on each UPDATE, read from the command tag or `OUTPUT` (BACKLOG #3929). They took every
+affected message's finalize lock before any UPDATE, which inverted the order at least
+`mark_done`, `dead_letter_now` and `cancel_queued` take, a row lock before its message's finalize lock. Now
+each sweep runs its UPDATEs first, in `seq` order, the order a FIFO lane's batch reaches
+`mark_batch_done` in, then takes the finalize locks in canonical order only for the messages
+actually changed, then finalizes each of them once. On SQL Server one helper,
+`_dead_letter_orphans`, does all three steps. On Postgres the helper of that name runs the UPDATEs
+and events, and each sweep takes the finalize locks and finalizes in its own transaction, so the
+census of finalizing transactions (BACKLOG #5674) still sees the pinned isolation. **That does not remove every
+deadlock:** a writer that locks several rows out of `seq` order, at least a batch on an unordered
+lane, can still deadlock against a sweep, and the server then aborts one of the two.
+
+**Why a status term is right on the sweeps and wrong on the fenced writes.** C2 and C3 keep a
+status term off a *fenced* write, because its empty result must mean the fence fired. The sweeps
+carry no epoch fence, so an empty result there has one meaning, and C2 and C3 are not contradicted.
+
+**Tests.** The SQLite cases are in `tests/test_mark_failed_status_term.py`. The Postgres and SQL
+Server cases run against fake connections in `tests/test_dead_letter_resolved_server_offline.py`;
+they prove the statement order and the branch taken, not real locking.

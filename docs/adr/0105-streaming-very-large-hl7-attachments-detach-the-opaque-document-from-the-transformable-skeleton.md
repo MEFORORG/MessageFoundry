@@ -276,9 +276,10 @@ and (B) a Handler that picks up a PDF, base64-encodes it, and builds a large MDM
   it as a plain `ValueError`, so the outbound's [`internal_error`](../CONFIGURATION.md#delivery)
   policy judges it, as it judges a parser fault: `continue` dead-letters, and `stop` stops the
   connection with a `connection_stopped` alert. On a batched outbound that policy applies to the
-  whole batch, so under `continue` every member of the batch still present is dead-lettered with it
+  whole batch, so under `continue` every member of the batch still open is dead-lettered with it
   (decided again 2026-11-09, vault BACKLOG #5100: a corrupt store is not a fault one member can be
-  trusted to own). Each member's stored error, the log line and a `stop` alert name the member whose
+  trusted to own; since ADR 0157 Amendment D a member already delivered, dead-lettered or
+  cancelled keeps its state). Each member's stored error, the log line and a `stop` alert name the member whose
   re-attach failed by its outbox id, never its content. A member's re-attach refusal that is not
   permanent, or that must stop the connection, is the whole batch's, as the frame check treats one,
   and the members refused alone are logged in the order they were claimed.

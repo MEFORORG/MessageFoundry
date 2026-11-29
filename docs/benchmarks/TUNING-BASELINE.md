@@ -76,7 +76,7 @@ workflow. Raw metrics-only reports: [`results/2026-06-16-ci-linux/`](results/202
      ceiling, not a sustainable end-to-end rate. Use `reference` (rate-stepped) for the published ceiling;
      `closed-loop` characterizes peak intake / backpressure behavior.
 3. **Verify drain + no loss:** the harness's `await_drain` requires the engine's `/stats` **`in_pipeline`**
-   gauge (NOT-DONE rows across ingress + routed + outbound) to reach **zero** — so a stalled
+   gauge (NOT-DONE rows across ingress + routed + outbound + response) to reach **zero** — so a stalled
    router/transform cannot be mistaken for a drained pipeline.
 4. **Commit metrics-only artifacts** to `docs/benchmarks/results/` (JSON/CSV + the environment stamp).
    **No message bodies, no control-ids** — the artifacts pass the publish forbidden-content guard.

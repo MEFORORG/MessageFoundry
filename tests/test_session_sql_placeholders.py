@@ -183,6 +183,14 @@ class _MssqlCursor:
             return [] if row is None else [row]
         return self._other_rows()
 
+    async def fetchone(self) -> Any:
+        # Only an applock reads one row here: the user delete takes the uploader's quota applock
+        # (BACKLOG #5671), granted with return code 0.
+        if "sp_getapplock" in self._last:
+            return (0,)
+        rows = await self.fetchall()
+        return rows[0] if rows else None
+
     def _other_rows(self) -> list[Any]:
         return []
 

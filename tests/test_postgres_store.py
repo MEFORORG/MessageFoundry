@@ -1555,6 +1555,56 @@ def _lock_wait_probes(store: Any) -> dict[str, Any]:
     return {"holder_of": _backend_pid, "is_blocking": _is_blocking}
 
 
+@pytest.mark.parametrize("write", ["remember_login_address", "reset_login_addresses"])
+async def test_address_writes_queue_behind_a_held_user_delete(store, write: str) -> None:
+    """BACKLOG #5671: ``_delete_user_rows`` holds the account row ``FOR NO KEY UPDATE`` before it
+    deletes the rows keyed to it. A sign-in address write took only its foreign key's ``FOR KEY
+    SHARE``, which that lock admits, so one could commit between the delete's address DELETE and
+    its users DELETE and fail the delete on the key. Each now takes the account row ``FOR SHARE``
+    first: it queues behind the held delete, then finds the account gone and is refused on the
+    key, and the delete completes. Red before: the write never queued. Probes as the lock-order
+    tests above; the SQL Server suite runs the same race."""
+    from messagefoundry.auth.service import _is_integrity_refusal
+    from tests._federated_unbind_store_contract import _hold_then_race
+
+    account = f"del-{write}-{uuid4().hex[:8]}"
+    await store.create_user(
+        user_id=account,
+        username=account,
+        auth_provider="local",
+        password_hash="h",
+        now=1.0,
+        password_generated=False,
+        audits=(),
+    )
+    await store.remember_login_address(account, "10.0.0.1", now=2.0)
+    steps = {
+        "remember_login_address": lambda: store.remember_login_address(
+            account, "10.0.0.2", now=3.0
+        ),
+        "reset_login_addresses": lambda: store.reset_login_addresses(account),
+    }
+
+    async def _step_or_its_refusal() -> Any:
+        try:
+            return await steps[write]()
+        except Exception as exc:  # noqa: BLE001 - returned for the assertion to classify
+            return exc
+
+    _, outcome = await _hold_then_race(
+        store,
+        attr="_delete_user_rows",
+        key=account,
+        first=("delete_user", lambda: store.delete_user(account)),  # completes, no key refusal
+        second=("the write", _step_or_its_refusal),
+        pause_before="DELETE FROM user_roles",
+        **_lock_wait_probes(store),
+    )
+    assert isinstance(outcome, Exception) and _is_integrity_refusal(outcome), outcome
+    assert await store.get_user(account) is None
+    assert await store.list_known_login_addresses(account, since=0.0) == []
+
+
 async def test_rotation_racing_a_sweep_is_swept(store) -> None:
     """BACKLOG #4974 on the real Postgres backend: a session rotated while a bind, an unbind, a
     revoke of the user's sessions or the every-account revoke runs is swept under its new hash.
