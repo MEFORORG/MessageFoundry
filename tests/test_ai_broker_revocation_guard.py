@@ -1105,9 +1105,12 @@ def _endpoint_server(
 
 
 def _os_roots(monkeypatch: pytest.MonkeyPatch, path: Path, *roots: x509.Certificate) -> None:
-    """Add ``roots`` to the OS trust store for this test, through ``SSL_CERT_FILE``, which the
-    default context's root load reads; it adds them and does not replace the OS store. rest.py's shared opener is emptied for the test too, so
-    one built while the stand-in roots are set is dropped at teardown rather than reused."""
+    """Trust ``roots`` as stand-in OS roots for this test, through ``SSL_CERT_FILE``, which the
+    default context's root load reads. On Linux OpenSSL that file replaces the default bundle file,
+    but the default certificate directory is still read, so real roots linked there may stay
+    trusted; on Windows the default load also reads the system store. rest.py's shared opener is
+    emptied for the test too, so one built while the stand-in roots are set is dropped at teardown
+    rather than reused."""
     monkeypatch.setenv("SSL_CERT_FILE", _pem(path, *roots))
     monkeypatch.setattr(rest, "_shared_opener", None)
 

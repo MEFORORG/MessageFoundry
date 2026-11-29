@@ -16123,7 +16123,8 @@ def _warn_build_fault(
             )
         elif no_thread is not None:
             log.warning(
-                "the executor never began a %s, so it runs on the event loop, since no thread could start (%s): %s",
+                "the executor never began a %s, so it runs on the event loop, since its thread "
+                "start raised (%s): %s",
                 what,
                 safe_exc(no_thread),
                 cause,

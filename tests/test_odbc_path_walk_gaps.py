@@ -1551,8 +1551,8 @@ async def test_hold_an_executor_fault_on_the_connection_test_builds_off_the_loop
     if threads == "none":
         assert watch.threads == [threading.get_ident()]
         assert any(
-            "never began a connector build, so it runs on the event loop, since no thread could "
-            "start (RuntimeError: no thread)" in m
+            "never began a connector build, so it runs on the event loop, since its thread start "
+            "raised (RuntimeError: no thread)" in m
             for m in messages
         ), messages
     else:
@@ -1924,8 +1924,8 @@ async def test_a_fallback_thread_start_that_raises_a_base_exception_still_builds
     assert result is built
     assert [type(exc) for exc in handled] == [Interrupted]
     assert any(
-        "never began a connector build, so it runs on the event loop, since no thread could "
-        "start (Interrupted" in r.getMessage()
+        "never began a connector build, so it runs on the event loop, since its thread start "
+        "raised (Interrupted" in r.getMessage()
         for r in caplog.records
     ), [r.getMessage() for r in caplog.records]
 
@@ -1959,9 +1959,62 @@ async def test_a_build_on_the_loop_is_warned_of_before_it_runs(
         result = await asyncio.wait_for(wiring_runner._build_off_loop(None, build), timeout=5)
     assert result == "built"
     assert len(seen) == 1
-    assert any("so it runs on the event loop, since no thread could start" in m for m in seen[0]), (
-        seen
-    )
+    assert any(
+        "so it runs on the event loop, since its thread start raised" in m for m in seen[0]
+    ), seen
+
+
+async def test_a_thread_start_that_raises_after_its_thread_began_does_not_claim_no_thread(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A thread start that raises after its thread began, while that thread has not yet taken the
+    build, leaves the build to the loop, and the WARNING names the start's fault without saying no
+    thread could start, since one did (Lander hold 7252562063). The thread then finds the build
+    taken and builds nothing. Red: the WARNING said "since no thread could start"."""
+    from messagefoundry.pipeline import wiring_runner
+
+    loop = asyncio.get_running_loop()
+    gate = threading.Event()
+    started: list[threading.Thread] = []
+    builds: list[str] = []
+
+    class BeginsThenRaises(threading.Thread):
+        def run(self) -> None:
+            gate.wait(5)  # began, but has not claimed the build yet
+            super().run()
+
+        def start(self) -> None:
+            super().start()
+            started.append(self)
+            raise MemoryError
+
+    def build() -> object:
+        builds.append(threading.current_thread().name)
+        return "built"
+
+    def cancelled(_executor: object, _fn: object, *_args: object) -> Any:
+        queued: asyncio.Future[None] = loop.create_future()
+        queued.cancel()
+        return queued
+
+    try:
+        with caplog.at_level(logging.WARNING), pytest.MonkeyPatch.context() as patch:
+            patch.setattr(loop, "run_in_executor", cancelled)
+            patch.setattr(wiring_runner, "threading", _ThreadingWith(BeginsThenRaises))
+            result = await asyncio.wait_for(wiring_runner._build_off_loop(None, build), timeout=5)
+    finally:
+        gate.set()
+    assert started  # the control: a thread began
+    await asyncio.to_thread(started[0].join, 5)
+    assert result == "built"
+    assert builds == [threading.current_thread().name]  # the loop built it, the thread did not
+    messages = [r.getMessage() for r in caplog.records]
+    assert any(
+        "never began a connector build, so it runs on the event loop, since its thread start "
+        "raised (MemoryError" in m
+        for m in messages
+    ), messages
+    assert not any("no thread could start" in m for m in messages), messages
 
 
 async def test_a_refused_build_whose_thread_start_raises_a_base_exception_is_closed(

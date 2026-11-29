@@ -2988,10 +2988,19 @@ log either way, so that hop does not fail; a bad config is still refused (BACKLO
 refused-executor hop list follows (BACKLOG #5755). At least these hops also fall back, each to a
 thread of its own rather than the loop, though not quite the same way: their fallback counts only a
 `RuntimeError` from the thread start as no thread, so any other fault starting it, at least a
-`MemoryError`, is not caught there, and the hop fails, or, for work the executor cancelled or
-failed while queued, its caller may be left waiting. A start can also raise after its thread
-began, so a hop that failed that way may still run its work, with nothing left to take the
-result. The hops: some trust-anchor reads (at least a lane's anchor check, the settings preflight and the registry anchor preflight), a reload's target
+`MemoryError`, is not caught there. Where the executor refused the work at submit, the hop fails;
+a start there can also raise after its thread began, so a hop that failed that way may still run
+its work, with nothing left to take the result. Where the executor cancelled or failed the work
+while it was queued, and the fallback thread's start raised before that thread began, at least
+on a `MemoryError`, the work never runs and the caller is always stranded: it waits with no
+result until something cancels it, and no WARNING names the hop. At least a bound around the
+hop, such as a DR activation's `takeover_timeout_seconds`, and the shutdown drain of an in-flight
+operator reload cancel such a wait. Where nothing does, the engine must be restarted, and at least
+a stranded hop that holds the runner's reload lock where nothing cancels it, or a stranded sandbox
+session close, which stop waits on, keeps the engine's own stop from finishing, so the process
+has to be killed. A hop holding that lock also blocks a demotion's teardown and every later
+reload. A start that raised after its thread began strands nothing there: that thread runs the
+work and answers the caller. The hops: some trust-anchor reads (at least a lane's anchor check, the settings preflight and the registry anchor preflight), a reload's target
 check, its content snapshot and its reload snapshot of the config directory, its approval check, a
 DICOM listener's start and stop, and the sandbox session closes. Only when no thread can be
 started does such a hop run on the event loop, which then blocks while it runs: an anchor read on
