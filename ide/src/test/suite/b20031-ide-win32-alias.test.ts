@@ -180,6 +180,9 @@ suite("b20031: a Win32 alias of the workspace folder is checked by link (BACKLOG
     for (const value of [`\\??\\${drive}`, `\\\\?\\${drive}`, `\\\\.\\${drive}`]) {
       assert.strictEqual(escapesByLink(root, value), true, value);
     }
+    // Control at the boundary moved: with a separator after the drive, `\\?\C:\` names the root
+    // folder and is still checked as it, and accepted, as on origin/main.
+    assert.strictEqual(escapesByLink(root, `\\\\?\\${root}`), false);
   });
 
   test("a \\\\?\\ path that climbs with '..' is refused", () => {
