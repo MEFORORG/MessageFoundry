@@ -1981,8 +1981,9 @@ async def _unwind_failed_start(
     NotifierAlertSink._handle says what that count holds, the same rule on a cut as on a drain that
     ends in time. A send slower than the drain's own wait, from a relay that is slow rather than
     blackholed, is cut the same way, so the alert that explains the refusal can be lost to that
-    cut, under the same counting rule. A blackholed webhook does not hold the alert being sent from
-    a healthy email relay, though an alert queued behind it is still lost to the cut
+    cut, under the same counting rule. A blackholed webhook does not hold any alert from a healthy
+    email relay, since each transport drains its own queue (BACKLOG #5907 step 1), though an alert
+    still queued for the webhook is lost to the cut and counted per transport in a WARNING
     (NotifierAlertSink's docstring). A send still running at the cut is named by transport in
     NotifierAlertSink._cut_sends's WARNING. The cut does not end every send:
     NotifierAlertSink._cut_sends and the _BackgroundDispatcher docstring say which run on.

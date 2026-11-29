@@ -348,8 +348,8 @@ async def test_a_second_cancel_during_the_drain_wait_still_cancels_control_tasks
                     cut.set()
 
     stubborn = _Swallows("webhook")
-    sink = NotifierAlertSink([stubborn])
-    sink._queue = asyncio.Queue(maxsize=1)  # full after one queued alert
+    # The transport's own queue (BACKLOG #5907 step 1) is full after one queued alert.
+    sink = NotifierAlertSink([stubborn], lane_max_queue=1)
     restarting = asyncio.Event()
 
     async def _hung_restart(action: str, target: str, *, default_target: bool) -> None:
@@ -358,19 +358,22 @@ async def test_a_second_cancel_during_the_drain_wait_still_cancels_control_tasks
 
     sink.set_control_callback(_hung_restart)
     sink.start()
-    drain = sink._task
-    assert drain is not None
+    # The task that runs the transport's sends is its own, not the shared drain.
+    drain = sink._lanes[0].task
+    assert drain is not None and sink._task is not None
     sink._dispatch_control("restart", "IB_TEST_ADT", default_target=False)
     [control] = list(sink._control_tasks)
-    tasks: list[asyncio.Task[None]] = [drain, control]
+    tasks: list[asyncio.Task[None]] = [drain, sink._task, control]
     try:
         await asyncio.wait_for(restarting.wait(), 5.0)
         sink.connection_stopped("IB_TEST_ADT", detail="probe")
         await asyncio.wait_for(stubborn.entered.wait(), 5.0)
-        sink.connection_stopped("IB_TEST_ORU", detail="probe")  # fills the queue
+        sink.connection_stopped("IB_TEST_ORU", detail="probe")  # fills the transport's queue
+        for _ in range(3):
+            await asyncio.sleep(0)  # the shared drain hands it on
         # The premise: the close's sentinel waits on the put, not on the drain. With room for it,
         # the first cancel reaches the drain through the close's own wait, and main passes too.
-        assert sink._queue.full()
+        assert sink._lanes[0].queue.full()
 
         # The first cancel lands on the sentinel's put, so the close cuts the drain and waits.
         close = asyncio.create_task(sink.aclose())
@@ -419,8 +422,9 @@ async def test_a_repeat_drain_cancel_reaches_a_send_in_its_cancel_cleanup(
     slow = _LongCleanup("email")
     sink = NotifierAlertSink([slow])
     sink.start()
-    drain = sink._task
-    assert drain is not None
+    # The task that runs a transport's sends is that transport's own (BACKLOG #5907 step 1).
+    drain = sink._lanes[0].task
+    assert drain is not None and sink._task is not None
     sink.connection_stopped("OB_X", detail="boom")
     await asyncio.wait_for(slow.entered.wait(), 5.0)
     try:
@@ -436,7 +440,8 @@ async def test_a_repeat_drain_cancel_reaches_a_send_in_its_cancel_cleanup(
         assert not sink._left_sends
     finally:
         drain.cancel()
-        await asyncio.gather(drain, *sink._left_sends, return_exceptions=True)
+        sink._task.cancel()
+        await asyncio.gather(drain, sink._task, *sink._left_sends, return_exceptions=True)
 
 
 def test_the_drain_grace_nests_inside_the_teardown_cut_grace() -> None:

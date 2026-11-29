@@ -441,8 +441,8 @@ async def test_a_blackholed_webhook_does_not_stop_the_email_in_the_unwind(
 ) -> None:
     """BACKLOG #5907: the notifier sent each alert to its transports in turn, webhook first, so a
     blackholed webhook held the email until the unwind cut the drain, and the refusal alert never
-    reached a healthy relay. The alert being handled now reaches the email; an alert queued behind
-    it still waits on the webhook and is lost to the cut, which the count reports."""
+    reached a healthy relay. Each transport now drains its own queue (step 1), so the email takes
+    every alert, and the one still queued for the webhook at the cut is counted per transport."""
     _pin_the_drain_wait(monkeypatch)
     webhook, email = _BlackholedTransport(), _HealthyEmail()
     sink = NotifierAlertSink([webhook, email])  # notifier_from_settings's order
@@ -457,11 +457,13 @@ async def test_a_blackholed_webhook_does_not_stop_the_email_in_the_unwind(
     caplog.set_level(logging.WARNING)
     await asyncio.wait_for(appmod._unwind_failed_start(store, sink), 30.0)
     assert webhook.entered.is_set()  # the control: the webhook did hang
-    assert [e["connection"] for e in email.events] == ["IB_TEST_ADT"]
-    # The email took the first, so only the second, which no transport took, is counted.
-    assert sink.undelivered == 1
-    assert "1 alert(s) not confirmed delivered" in caplog.text  # the notifier's own wait cut it
-    assert "cutting it" not in caplog.text  # and the teardown did not
+    # Step 1: the alert queued behind the hung webhook send still reached the email.
+    assert [e["connection"] for e in email.events] == ["IB_TEST_ADT", "IB_TEST_ORU"]
+    assert sink.undelivered == 0
+    # The notifier's own wait cut the hung send, and the teardown did not.
+    assert "cutting 1 running send(s); 0 alert(s) not confirmed delivered" in caplog.text
+    assert "1 alert(s) still queued for alert transport webhook" in caplog.text
+    assert "cutting it" not in caplog.text
 
 
 @pytest.mark.parametrize("webhook_first", [True, False], ids=["webhook-first", "email-first"])
@@ -845,21 +847,25 @@ async def test_the_unwind_reports_alerts_no_transport_took_when_the_drain_ends_i
 
 async def test_a_close_cancelled_on_a_full_queue_still_stops_the_drain() -> None:
     """BACKLOG #5907: an alert notifier close cancelled while its sentinel waited on a full queue
-    left the drain task delivering, so the unwind's cut did not stop it."""
+    left the drain task delivering, so the unwind's cut did not stop it. Since step 1 the queue a
+    hung transport fills is its own, so the sentinel that waits is that transport's."""
     transport = _BlackholedTransport()
-    sink = NotifierAlertSink([transport])
-    sink._queue = asyncio.Queue(maxsize=1)  # full after one queued alert
+    sink = NotifierAlertSink([transport], lane_max_queue=1)  # full after one queued alert
     sink.start()
     sink.connection_stopped("IB_TEST_ADT", detail="probe")
     await asyncio.wait_for(transport.entered.wait(), 10.0)
-    sink.connection_stopped("IB_TEST_ORU", detail="probe")  # fills the queue
-    task = sink._task
-    assert task is not None
+    sink.connection_stopped("IB_TEST_ORU", detail="probe")  # fills the transport's queue
+    for _ in range(3):
+        await asyncio.sleep(0)  # the shared drain hands it on
+    assert sink._lanes[0].queue.full()  # the premise
+    task, drain = sink._lanes[0].task, sink._task
+    assert task is not None and drain is not None
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(sink.aclose(), 0.2)
-    # Waited for inside the close, so it has ended by the time the close returns.
+    # Waited for inside the close, so both have ended by the time the close returns.
     assert task.cancelled()
-    assert sink._task is None
+    assert drain.done()
+    assert sink._task is None and sink._lanes[0].task is None
 
 
 # --- BACKLOG #5907: the spans the startup guard still left uncovered ------------------------------
@@ -868,16 +874,17 @@ async def test_a_close_cancelled_on_a_full_queue_still_stops_the_drain() -> None
 def _track_drains(
     sink: NotifierAlertSink, into: list[asyncio.Task[None]] | None = None
 ) -> list[asyncio.Task[None]]:
-    """Record each delivery task ``sink.start()`` makes, in ``into`` when given. A cut close
-    drops the sink's own reference to the task before the task ends, so ``sink._task is None``
-    cannot see a drain such a close left running; these can."""
+    """Record each delivery task ``sink.start()`` makes, the shared drain and each transport's
+    own (BACKLOG #5907 step 1), in ``into`` when given. A cut close drops the sink's own reference
+    to a task before the task ends, so ``sink._task is None`` cannot see a drain such a close left
+    running; these can."""
     drains: list[asyncio.Task[None]] = [] if into is None else into
     real_start = sink.start
 
     def _start() -> None:
         real_start()
-        if sink._task is not None and sink._task not in drains:
-            drains.append(sink._task)
+        made = [sink._task, *(lane.task for lane in sink._lanes)]
+        drains.extend(task for task in made if task is not None and task not in drains)
 
     sink_any: Any = sink
     sink_any.start = _start
@@ -1060,8 +1067,10 @@ async def test_a_cut_beside_a_transport_that_took_the_alert_is_logged_at_a_zero_
         await webhook.entered.wait()
         while not email.events:
             await asyncio.sleep(0)
-        assert sink._task is not None
-        sink._task.cancel()
+        # The webhook's own task runs its hung send (BACKLOG #5907 step 1).
+        lane = sink._lanes[0].task
+        assert lane is not None
+        lane.cancel()
 
     canceller = asyncio.create_task(_cancel_the_drain()) if cancel_elsewhere else None
     caplog.set_level(logging.ERROR)
@@ -1245,8 +1254,10 @@ async def test_a_cancel_from_elsewhere_is_not_reported_as_a_cut(
     async def _cancel_elsewhere() -> None:
         await transport.entered.wait()
         if target == "the drain task":
-            assert sink._task is not None
-            sink._task.cancel()
+            # The transport's own task runs the hung send (BACKLOG #5907 step 1).
+            lane = sink._lanes[0].task
+            assert lane is not None
+            lane.cancel()
             return
         steps = [
             t
@@ -1357,8 +1368,9 @@ async def test_a_failed_store_open_does_not_hang_on_a_blackholed_alert_host(
         with pytest.raises(RuntimeError, match="PROBE: deliberate failure in the store's open"):
             await asyncio.wait_for(task, 20.0)
         assert opener.reached.is_set() and transport.entered.is_set()  # the controls
-        assert len(opener.built) == 1 and len(drains) == 1
-        assert drains[0].done(), "the notifier's drain was left running"
+        # The shared drain and the one transport's own task (BACKLOG #5907 step 1).
+        assert len(opener.built) == 1 and len(drains) == 2
+        assert all(d.done() for d in drains), "the notifier's drain was left running"
         assert "1 alert(s) not confirmed delivered" in caplog.text
     finally:
         await _end_leftovers(task, drains)
@@ -1381,8 +1393,9 @@ async def test_a_cancel_during_the_store_open_drains_the_notifier_and_still_prop
             await asyncio.wait_for(task, 20.0)
         assert task.cancelled(), "the cancel did not propagate out of the lifespan"
         assert transport.entered.is_set()  # the control: the drain did reach the hung send
-        assert len(opener.built) == 1 and len(drains) == 1
-        assert drains[0].done(), "the notifier's drain was left running"
+        # The shared drain and the one transport's own task (BACKLOG #5907 step 1).
+        assert len(opener.built) == 1 and len(drains) == 2
+        assert all(d.done() for d in drains), "the notifier's drain was left running"
     finally:
         await _end_leftovers(task, drains)
 
