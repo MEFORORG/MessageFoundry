@@ -13756,9 +13756,11 @@ class MessageStore:
     async def reencrypt_to_active(self, *, batch: int = 500) -> int:
         """Re-encrypt every cipher-covered value under the **active** key — the key-rotation re-encrypt
         path (ASVS 11.2.2), run offline via ``messagefoundry rotate-key``. Since BACKLOG #1169 an unmarked
-        value on a sealed surface is REFUSED here, so a planted row aborts the rotation naming its cell
-        instead of being laundered into ciphertext; the open that precedes it has already sealed every
-        unsealed surface. Rewrites values that are
+        value on a sealed surface is REFUSED here, so a planted row the passes read aborts the rotation
+        naming its cell instead of being laundered into ciphertext; the open that precedes it has
+        already sealed every unsealed surface. A refused account's TOTP secret is not read, so a
+        planted value there, or one under a key nobody supplied, is skipped rather than aborting the
+        run (BACKLOG #5611). Rewrites values that are
         plaintext or under a *retired* key; skips values already under the active key (idempotent) and
         NULL/blank ones. A value no configured key can decrypt raises (rotation needs the prior key
         supplied via ``MEFOR_STORE_ENCRYPTION_KEYS_RETIRED``) — it never silently drops PHI. At least
@@ -14007,8 +14009,9 @@ class MessageStore:
         self, cipher: AesGcmCipher, active_like: str, batch: int
     ) -> int:
         """Re-seal the ``attachment_chunk`` table's ``ciphertext`` under the active key (#149, ADR 0105;
-        caller holds ``self._lock``). Mirrors :meth:`_reencrypt_shared_body_to_active` but keys on the
-        composite PK ``(attachment_id, seq)``. Decrypt (via the keyring) → encrypt (active), one chunk at
+        caller holds ``self._lock``). Like :meth:`_reencrypt_shared_body_to_active`, but keyed on the
+        composite PK ``(attachment_id, seq)``, paged by that key and capped at 16 rows a batch, where
+        that pass rescans from the start at the full batch. Decrypt (via the keyring) → encrypt (active), one chunk at
         a time so the whole document is never materialized to re-seal it; the content-address ``id`` is
         over the PLAINTEXT, so a re-seal never changes it (rotation-stable). At most 16 rows a
         batch, as on postgres.py and sqlserver.py: a chunk is about 1.33 MiB sealed, so the 500-row
