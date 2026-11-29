@@ -5,8 +5,8 @@
   entry in it, rename it, or change its permissions or owner. A right only to add a name passes,
   so a volume root or `C:\ProgramData` as Windows ships them, or a sticky `/tmp`, passes; the
   rule does not vet the right to write a folder's attributes. A folder above whose owner and
-  permissions cannot be read refuses the load. The dev/test escape downgrades these refusals as it
-  does the policy's others. The folders above the config directory itself are still not checked,
+  permissions cannot be read refuses the load: on Windows the dev/test escape downgrades that, as
+  it does the policy's other refusals, and on POSIX it does not (below). The folders above the config directory itself are still not checked,
   except above the real folder a linked config directory leads to. A path on the list that is a
   Windows name-surrogate reparse point other than a symbolic link or a junction is now walked as a
   link and refused, past the escape, and on POSIX a path on the list, or a folder above, that

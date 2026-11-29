@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import functools
 import hashlib
 import json
 import logging
@@ -1957,6 +1956,19 @@ async def test_a_directory_moved_away_before_its_windows_access_read_is_not_foun
     assert [d["reason"] for d in await _failed_reload_rows(engine)] == ["not_found"]
 
 
+def _windows_enforcer(probes: Any) -> Any:
+    """The Windows enforcer over ``probes``, in place of ``_check_trusted_paths``. It drops the
+    POSIX arm's ``unvetted`` option, which the Windows arm does not take: there a failed read goes
+    to ``refuse``."""
+    from messagefoundry.config import wiring
+
+    def check(paths: Any, **options: Any) -> None:
+        options.pop("unvetted", None)
+        wiring._enforce_windows_paths(paths, probes, **options)
+
+    return check
+
+
 def _windows_check_moving_away(tmp_path: Path, answer: Any) -> Any:
     """The pure Windows enforcer over a fake reader that answers ``cfg``'s own read with
     ``answer`` and moves ``cfg`` away as it reads it; every other path reads clean."""
@@ -1973,7 +1985,7 @@ def _windows_check_moving_away(tmp_path: Path, answer: Any) -> Any:
     probes = wiring._WinConfigSourceProbes(
         self_sid=_SELF, read_path=_read_path, owner_in_admins=_never_admin
     )
-    return functools.partial(wiring._enforce_windows_paths, probes=probes)
+    return _windows_enforcer(probes)
 
 
 async def test_a_policy_refusal_then_a_directory_moved_away_is_invalid_config_inline(
@@ -2054,7 +2066,7 @@ def _lose_the_share_at_the_access_read(monkeypatch: pytest.MonkeyPatch, cfg: Pat
     monkeypatch.setattr(
         wiring,
         "_check_trusted_paths",
-        functools.partial(wiring._enforce_windows_paths, probes=probes),
+        _windows_enforcer(probes),
     )
     _lose_after_one_listing(monkeypatch, cfg, lambda _listing: lost[0], answers_is_dir=True)
     return lost

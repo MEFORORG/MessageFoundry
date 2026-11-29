@@ -581,6 +581,25 @@ def test_windows_refuses_a_linked_config_directory_under_a_writable_folder(
     assert str(writable) in str(excinfo.value)
 
 
+def test_a_relative_config_path_with_dot_dot_vets_the_folder_it_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_windows_readers: FakeReaders
+) -> None:
+    """``--config ../cfg`` from ``b``: ``b`` is not above the real config directory, so a target
+    under ``b/shared`` has ``b`` vetted as a folder above. Read lexically, ``b/../cfg`` named ``b``
+    as above the config directory, and it was left off on POSIX."""
+    monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+    cwd = tmp_path / "b"
+    cwd.mkdir()
+    _link_module_into(tmp_path / "cfg", cwd / "shared")
+    monkeypatch.chdir(cwd)
+    writable = cwd.resolve()
+    fake_windows_readers(lambda path: path == writable)
+    assert writable in wiring._config_source_trust_lists(Path("../cfg"))[1]
+    with pytest.raises(WiringError, match="folder above a link") as excinfo:
+        load_config(Path("../cfg"))
+    assert str(writable) in str(excinfo.value)
+
+
 def test_windows_loads_a_linked_module_when_every_folder_above_is_clean(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_windows_readers: FakeReaders
 ) -> None:

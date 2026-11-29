@@ -10462,9 +10462,10 @@ def _folders_above_directory(directory: Path) -> frozenset[Path]:
     """The folders above ``directory`` as given, and, where it is not itself a link, above the
     real folder it names: none is listed as a folder above a link's paths (docs/SERVICE.md, vault
     BACKLOG #3106). A config directory that is a link has the folders above its real folder
-    listed, as the folders above any other link's target are. On Windows the given path's ``..``
-    is folded first, as Win32 folds it before it follows a link."""
-    given = Path(os.path.abspath(directory)) if os.name == "nt" else directory.absolute()
+    listed, as the folders above any other link's target are. The given path's ``..`` is folded
+    first (``os.path.abspath``), on every platform: ``Path.absolute`` keeps it, and ``a/b/../cfg``
+    would leave ``a/b``, which is not above the config directory, off the list."""
+    given = Path(os.path.abspath(directory))
     folders = set(given.parents)
     if not _is_link(given):
         try:
@@ -11668,7 +11669,6 @@ def _enforce_windows_paths(
     refuse: Callable[[str], None],
     first_is_required: bool = False,
     above: Sequence[Path] = (),
-    unvetted: Callable[[str], None] | None = None,  # noqa: ARG001 - see below
 ) -> None:
     """Hand ``refuse`` a reason for each path in ``paths`` that does not read clean and pass the
     policy, and for each of ``above`` that the folder-in-a-chain rule refuses
@@ -11697,8 +11697,7 @@ def _enforce_windows_paths(
     there too; :func:`_check_trusted_paths` says what it does with any other failed read.
 
     Kept free of ctypes so the whole decision is testable on every platform. ``above`` is judged
-    even where ``paths`` is empty. ``unvetted`` is taken so this arm accepts the options
-    :func:`_check_trusted_paths` does, and is not used: here a failed read goes to ``refuse``."""
+    even where ``paths`` is empty."""
     if paths and probes.self_sid is None:
         refuse(
             f"{lead} {paths[0]}: this process's own user SID could not be read, so the owner "
@@ -12239,8 +12238,9 @@ def _check_trusted_paths(
     unvetted: Callable[[str], None] | None = None,
 ) -> None:
     """Hand ``refuse`` a reason for each path in ``paths`` the config-source policy would refuse:
-    the owner and DACL on Windows, the mode and owning uid on POSIX. Every caller of the policy, the
-    config load and the ``serve`` start check, comes through here.
+    the owner and DACL on Windows, the mode and owning uid on POSIX. Every caller of the policy
+    comes through here, at least the config load, the ``serve`` start check and the install report
+    (:func:`untrusted_install_paths`).
 
     **A path it cannot read.** On POSIX a path in ``paths``, or a folder in ``above``, whose
     ``stat`` (``lstat`` for a folder above) fails for any reason but nothing being there is handed
