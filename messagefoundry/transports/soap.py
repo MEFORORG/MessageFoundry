@@ -456,7 +456,9 @@ def _child_code_text(m: re.Match[str], end_re: re.Pattern[str], body: str, end: 
     ``<!-- ``, read as an unrecognized, permanent fault, where the code before #5912 retried such
     a reply through a ``Value`` ahead of it. The element is read again only where all of these
     hold: the :func:`_code_text` text is not empty, so its first ``</`` is the element's own close
-    tag; that text matches neither ``_SENDER_RE`` nor ``_RECEIVER_RE``; and it opens a comment, a
+    tag; that text, with its terminated comments and processing instructions left out as
+    :func:`_classify_soap` leaves them out (closing step 22), matches neither ``_SENDER_RE`` nor
+    ``_RECEIVER_RE``; and it opens a comment, a
     CDATA section or a processing instruction it does not terminate, so that close tag lies
     inside the markup. It is then read to the first tag outside such markup, when that tag is its
     own close tag, with each terminated comment and processing instruction left out and CDATA
@@ -466,9 +468,12 @@ def _child_code_text(m: re.Match[str], end_re: re.Pattern[str], body: str, end: 
     pass is one scan forward (:func:`_scan_markup`, :func:`_search_outside_markup`), so the read
     stays linear in the reply."""
     text = _code_text(m, end_re, body, end)
-    if not text or _SENDER_RE.search(text) or _RECEIVER_RE.search(text):
+    if not text:
         return text
-    if not _scan_markup(text)[1]:
+    # Closing step 22: the class words are looked for as _classify_soap reads them, with
+    # terminated comments and processing instructions left out.
+    kept, unterminated = _scan_markup(text)
+    if not unterminated or _SENDER_RE.search(kept) or _RECEIVER_RE.search(kept):
         return text
     gt = _start_tag_gt(body, m.end(), end)
     tag = _search_outside_markup(_TAG_OPEN_OUTSIDE_MARKUP_RE, body, gt + 1, end)
@@ -587,16 +592,18 @@ def _classify_soap(status: int, body: str) -> DeliveryError | None:
     BACKLOG #5912 closing step 22: the class is read from the code text with each terminated
     comment and processing instruction left out (:func:`_scan_markup`), so a class word inside one,
     ``soap:Server<!-- was Client -->`` say, does not decide. A CDATA section and an opener with no
-    terminator stay in, as text. Which text is the code is :func:`_fault_code`'s, unchanged. The
-    strip covers only the class: the WS-Security code search below still reads the raw reply."""
+    terminator stay in, as text. Which text is the code is :func:`_fault_code`'s, unchanged, so
+    the strip sees only what that read took: at least a comment or processing instruction holding
+    a ``</`` or another ``<`` is cut or empties the code there, as before step 22, and its text can
+    still decide. The strip covers only the class: the WS-Security code search below still reads
+    the raw reply, a comment inside the code element included."""
     fault, start = _find_fault(body)
     if fault:
-        code = _scan_markup(_fault_code(body, fault))[0]
-        # The code is a slice of the reply after start, so this search covers it too.
         if _WSSE_FAULT_RE.search(body, start):
             return NegativeAckError(
                 f"WS-Security fault (HTTP {status})", code="wssecurity", permanent=True
             )
+        code = _scan_markup(_fault_code(body, fault))[0]
         if _SENDER_RE.search(code):
             return NegativeAckError(
                 f"SOAP Sender fault (HTTP {status})", code="soap-sender", permanent=True

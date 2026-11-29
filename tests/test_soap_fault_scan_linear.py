@@ -189,17 +189,22 @@ def _ref_child_code_text(m: re.Match[str] | None, inner: str, own_close: re.Patt
     """The old capture, except that a non-empty capture naming no class and opening markup it
     does not terminate is read on to the first tag outside markup, when that tag is the element's
     own close tag, comments and processing instructions dropped, unless that leaves nothing
-    (BACKLOG #5912, closing step 21)."""
+    (BACKLOG #5912, closing step 21). The class is looked for with terminated comments and
+    processing instructions dropped (closing step 22)."""
     text = _ref_code_text(m, inner, own_close)
-    if m is None or not text or _REF_CLASS_RE.search(text):
+    if m is None or not text or _REF_CLASS_RE.search(_ref_stripped(text)):
         return text
     if not any(t.group(1) for t in _REF_UNTERMINATED_RE.finditer(text)):
         return text
     whole = _REF_UNTIL_A_TAG_RE.match(inner, m.start(1))
     if whole is None or not own_close.match(inner, whole.end()):
         return text
-    kept = "".join(t.group(1) or "" for t in _REF_STRIP_RE.finditer(whole.group()))
-    return kept or text
+    return _ref_stripped(whole.group()) or text
+
+
+def _ref_stripped(text: str) -> str:
+    """``text`` with terminated comments and processing instructions dropped."""
+    return "".join(t.group(1) or "" for t in _REF_STRIP_RE.finditer(text))
 
 
 def _ref_first_child_code(inner: str) -> str:
@@ -664,9 +669,11 @@ def test_a_code_element_whose_own_close_is_in_markup_with_no_real_close_keeps_it
 
 
 def _main_outcome(body: str) -> str:
-    """The outcome with the re-read patched out: origin/main's first-child read."""
+    """The outcome with the re-read and the closing step 22 strip patched out: origin/main's
+    first-child read and class read."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(soap, "_child_code_text", soap._code_text)
+        patch.setattr(soap, "_scan_markup", lambda text: (text, False))
         return _outcome(_classify_soap(200, body))
 
 

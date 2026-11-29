@@ -287,3 +287,36 @@ _TEXT_THE_STRIP_KEEPS = {
 )
 def test_cdata_and_unterminated_markup_still_decide_the_class(body: str, outcome: str) -> None:
     assert _outcome(_classify_soap(200, body)) == outcome
+
+
+def test_a_class_word_in_a_comment_does_not_stop_the_step_21_re_read() -> None:
+    """Review round-8acd52a87c: the closing step 21 re-read was skipped where the raw text named a
+    class, so a class word inside a terminated comment stopped it and the Server code past the
+    commented own close tag was never read. Control: the same reply with a plain comment re-reads
+    to the same code."""
+    body = (
+        "<soap:Fault><faultcode><!-- Client --><!-- </faultcode> -->soap:Server</faultcode>"
+        "</soap:Fault>"
+    )
+    control = body.replace("<!-- Client -->", "<!-- x -->")
+    assert _fault_code(control) == "soap:Server"
+    assert _fault_code(body) == "soap:Server"
+    assert _outcome(_classify_soap(200, body)) == "transient"
+
+
+#: The strip's stated limit: a comment holding a ``</`` or another ``<`` is cut, or empties the
+#: code, in the code read, before the strip runs, so its text can still decide, as on main.
+_BEYOND_THE_STRIP = {
+    "comment-holding-the-own-close": (
+        "<faultcode>soap:Server<!-- Client </faultcode> --></faultcode>",
+        "soap-sender",
+    ),
+    "comment-holding-a-tag": ("<faultcode>soap:Server<!-- see <b> --></faultcode>", "soap-fault"),
+}
+
+
+@pytest.mark.parametrize(
+    ("code", "outcome"), list(_BEYOND_THE_STRIP.values()), ids=list(_BEYOND_THE_STRIP)
+)
+def test_a_comment_holding_a_tag_open_is_beyond_the_strip(code: str, outcome: str) -> None:
+    assert _outcome(_classify_soap(200, f"<soap:Fault>{code}</soap:Fault>")) == outcome
