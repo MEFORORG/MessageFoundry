@@ -170,13 +170,26 @@ class CallGate:
     else ever holds it.
     """
 
-    __slots__ = ("_abandoned", "_after", "_deferred", "_lock", "_running", "_state")
+    __slots__ = (
+        "_abandoned",
+        "_after",
+        "_cancelled",
+        "_cancelling",
+        "_deferred",
+        "_lock",
+        "_running",
+        "_state",
+    )
 
     def __init__(self) -> None:
         self._lock = threading.Lock()  # held for the whole of each pyodbc call
         # Guards the fields below. Held only for a few bytecodes, so the event loop may take it.
         self._state = threading.Lock()
         self._running = False
+        # Cancels still running on their own threads (:meth:`cancel_running`), and the condition a
+        # returning call waits on until they end, before it frees anything (BACKLOG #5891).
+        self._cancelling = 0
+        self._cancelled = threading.Condition(self._state)
         self._deferred: Any = None  # a raw connection to close when the running call returns
         self._after: list[Callable[[], None]] = []  # jobs to run as the running call returns
         # Cursors whose owner was cancelled. The quarantine closes them before the connection, in
@@ -222,6 +235,11 @@ class CallGate:
             finally:
                 with self._state:
                     self._running = False
+                    # A cancel issued against this call may still be inside the driver on its own
+                    # thread. Nothing below may free a handle under it (BACKLOG #5891), and the
+                    # lock held here keeps the next call out until it ends.
+                    while self._cancelling:
+                        self._cancelled.wait()
                     orphaned = call is not None and call.cancelled()
                     after = self._after
                     if after:  # a new list only after a hand-off, not on every call
@@ -245,6 +263,43 @@ class CallGate:
             if self._running:
                 self._after.append(job)
             return self._running
+
+    def cancel_running(self, cancel: Callable[[], None]) -> bool:
+        """If a call is running, run ``cancel`` on a thread of its own, and say so. Never waits.
+        ``False`` means nothing is running, so there is nothing to cancel.
+
+        For ``pyodbc.Cursor.cancel`` (``SQLCancel``), which is made to be called from another thread
+        while that cursor's call runs (BACKLOG #5891). The running call, as it returns, waits for
+        ``cancel`` to end before it runs any job handed to it, or any close, and the next call
+        waits behind it, so no close frees the statement handle ``cancel`` is using. The caller
+        must pass a cancel for the cursor of the call that is running: the gate does not know
+        which cursor that is. A ``cancel`` that raises is logged; one that never returns holds the
+        connection, and its call's handed-over jobs, for as long."""
+        with self._state:
+            if not self._running:
+                return False
+            self._cancelling += 1
+
+        def _cancel() -> None:
+            try:
+                cancel()
+            except Exception:  # noqa: BLE001 - a driver's own error class too; nobody awaits it
+                log.warning("odbc: cancelling a running call failed", exc_info=True)
+            finally:
+                with self._state:
+                    self._cancelling -= 1
+                    self._cancelled.notify_all()
+
+        try:
+            threading.Thread(target=_cancel, name="mefor-odbc-cancel", daemon=True).start()
+        except RuntimeError:
+            # No thread to cancel on, so the call runs to its end, as it would with no cancel.
+            with self._state:
+                self._cancelling -= 1
+                self._cancelled.notify_all()
+            log.warning("odbc: no thread could be started to cancel a running call")
+            return False
+        return True
 
     def abandon(self, raw_cursor: Any) -> None:
         """Hand a cancelled owner's cursor to the quarantine. Never waits: it runs on the loop.

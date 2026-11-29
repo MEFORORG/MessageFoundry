@@ -70,6 +70,7 @@ __all__ = [
     "ReferenceKeyRefused",
     "ReferenceRowCeilingExceeded",
     "ReferenceStatementRefused",
+    "ReferenceStatementStillRunning",
     "ReferenceStatementTimedOut",
     "ReferenceStatementTimeoutRefused",
     "ReferenceSyncError",
@@ -99,6 +100,12 @@ class ReferenceRowCeilingExceeded(ReferenceSyncError):
 class ReferenceStatementTimedOut(ReferenceSyncError):
     """A ``DatabaseRef`` statement ran past its ``statement_timeout``: a call the driver cut with
     ``HYT00``, or the engine's wall-clock bound (docs/CONNECTIONS.md, *The statement timeout*)."""
+
+
+class ReferenceStatementStillRunning(ReferenceSyncError):
+    """A ``DatabaseRef`` sync was not started: the statement an earlier sync of the set abandoned
+    at its wall-clock bound has not returned yet (BACKLOG #5891). Nothing was dialled, and the
+    last-good snapshot keeps serving."""
 
 
 class ReferenceStatementTimeoutRefused(ReferenceSyncError):
@@ -306,6 +313,7 @@ async def _load_database_source(
     posture: HopPosture | None = None,
     name: str | None = None,
     probed: set[tuple[str, ...]] | None = None,
+    abandoned: dict[str, asyncio.Future[None]] | None = None,
 ) -> dict[str, Any]:
     """Materialize a SQL-backed reference source (ADR 0006 increment 2) into ``{key: value}``.
 
@@ -340,11 +348,20 @@ async def _load_database_source(
     the runner probes each once rather than every pass; a set pointed at another login, server or
     database, as on a reload, is probed again. ``None`` probes on every call. A pool that fails to
     open is not probed, and a probe that did not run is not remembered, so the next pass probes
-    either again."""
+    either again.
+
+    **A statement past its wall-clock bound is cancelled, then its connection discarded** (BACKLOG
+    #5891, decided under the owner's delegation of 2026-11-29). The cancel is ``SQLCancel``, which
+    a driver may ignore; the discard closes the connection once the abandoned call returns, and
+    never lends it again. ``abandoned`` caps such calls at one per set: it holds, by set name, the
+    future of the last call abandoned, and a sync of the set while that call has not returned is
+    refused before anything is dialled, as :class:`ReferenceStatementStillRunning`. ``None``
+    applies no cap."""
     from messagefoundry.transports.database import (
         LoginRoleVerdict,
         _apply_statement_timeout,
         _bound_statements,
+        _cancel_running_statement,
         _close_and_release,
         _close_pool_bounded,
         _cursor_refusal_discards,
@@ -353,6 +370,7 @@ async def _load_database_source(
         _log_sqlstate,
         _login_timeout,
         _make_pool,
+        _settled_after_running_call,
         _sqlstate,
         probe_login_roles,
     )
@@ -392,6 +410,21 @@ async def _load_database_source(
     acquire_timeout = reference_acquire_timeout(settings)
     limit = reference_max_rows(settings)  # BACKLOG #2617, read early for the same reason
     statement_timeout = reference_statement_timeout(settings)  # read early for the same reason
+    # BACKLOG #5891: at most one abandoned call per set. Read before the pool is made, so a refusal
+    # dials nothing and opens no second session beside the one still running.
+    held_key = str(name)
+    if abandoned is not None:
+        prior = abandoned.get(held_key)
+        if (
+            prior is not None
+            and not prior.done()
+            and prior.get_loop() is asyncio.get_running_loop()
+        ):
+            raise ReferenceStatementStillRunning(
+                f"{where}the statement an earlier sync abandoned at statement_timeout="
+                f"{statement_timeout}s has not returned; not synced until it does"
+            )
+        abandoned.pop(held_key, None)  # returned, or from a loop that is gone
     pool = await _make_pool(
         dsn,
         count_setting(
@@ -478,12 +511,25 @@ async def _load_database_source(
                         outcome = exc  # kept if the close below then overruns the deadline
                         raise
                 finally:
+                    # Read before the close, so a deadline that fires in the close is not read as
+                    # one that cut the statement: that one keeps the statement's outcome below.
+                    expired = deadline.expired()
+                    if expired:
+                        # BACKLOG #5891: cancel the abandoned statement, then discard its
+                        # connection rather than return it. The cancel shortens the call only
+                        # where the driver honours it; the cap below is the control.
+                        _cancel_running_statement(conn, cur)
+                        discard = True
                     # A cancellation, the deadline's included, returns the connection only once
                     # its statement and cursor close have ended (BACKLOG #2394), and does not wait
                     # for them. The pool close below stops waiting for such a held connection at a
                     # bound where the pool is tracked (docs/CONNECTIONS.md, *The statement
                     # timeout*, names where it is not).
                     await _close_and_release(pool, conn, cur, discard=discard)
+                    if expired and abandoned is not None:
+                        settled = _settled_after_running_call(conn, pool)
+                        if settled is not None:
+                            abandoned[held_key] = settled
         except TimeoutError:
             if not deadline.expired():
                 raise
@@ -617,6 +663,9 @@ class ReferenceSyncRunner:
         self._unsupported: set[str] = set()
         # BACKLOG #2617: each DATABASE set's login is role-probed once per DSN, not every pass.
         self._roles_probed: set[tuple[str, ...]] = set()
+        # BACKLOG #5891: by set, the call a DATABASE sync abandoned at its wall-clock bound, until
+        # it returns; a sync of that set waits for it rather than abandon a second one.
+        self._abandoned_calls: dict[str, asyncio.Future[None]] = {}
         # BACKLOG #5892: load start order, the last start each set has written, and a per-set lock
         # held across the check and the write only, so a wedged source read holds nothing.
         self._load_sequence = 0
@@ -827,6 +876,7 @@ class ReferenceSyncRunner:
                     posture=self._hop_posture,
                     name=spec.name,
                     probed=self._roles_probed,
+                    abandoned=self._abandoned_calls,
                 )
             except (ReferenceColumnMismatch, ReferenceKeyRefused) as exc:
                 # Logged whole, as ReferenceKeyCollision is below: the text holds the set's name and,

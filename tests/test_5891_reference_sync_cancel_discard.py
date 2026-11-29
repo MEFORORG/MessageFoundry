@@ -1,0 +1,245 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""BACKLOG #5891: a ``DatabaseRef`` statement past its wall-clock bound is cancelled, its connection
+discarded, and a set holds at most one such abandoned call.
+
+Decided under the owner's delegation of 2026-11-29 (decision d20261129T034309483-3f6d80). Before
+this, the bound abandoned the statement and nothing more: the call ran on, its connection went back
+to the pool once it returned, and each later pass could abandon another, one held connection,
+server session and worker thread per pass. Now the expiry issues ``SQLCancel`` (pyodbc 5.3.0's
+``Cursor.cancel``) through the call gate, the connection is closed rather than returned, and a sync
+of the set is refused while the call it abandoned is still running.
+
+The arms drive the real sync against the shared aioodbc fakes (``tests/_odbc_cancel_fakes.py``): a
+real thread pool, the real call gate, and raw stand-ins that record a use of a freed handle. Synthetic
+data only; no driver, no database.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import threading
+import types
+from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from messagefoundry.config.settings import EgressSettings, ReferenceSettings
+from messagefoundry.config.wiring import DatabaseRef, ReferenceSpec
+from messagefoundry.odbc_call_gate import CallGate
+from messagefoundry.pipeline import reference_sync
+from messagefoundry.pipeline.reference_sync import (
+    ReferenceStatementStillRunning,
+    ReferenceStatementTimedOut,
+    ReferenceSyncRunner,
+    _load_database_source,
+)
+from messagefoundry.store.store import MessageStore
+from messagefoundry.transports import database
+from tests._odbc_cancel_fakes import USE_AFTER_FREE, WAIT, AioConn, Pool, RawConn, wait_until
+
+_EGRESS = EgressSettings(deny_by_default=False)
+_REF = "SELECT r FROM ref"
+_SETTINGS: dict[str, Any] = {
+    "server": "db.example",
+    "database": "d",
+    "statement": _REF,
+    "key_column": "r",
+    "statement_timeout": 1,
+    "max_rows": 0,  # fetchall, which the fake cursor has
+}
+
+
+class _ClosingPool(Pool):
+    """The shared fake pool plus aioodbc's ``close`` and ``wait_closed``, recording whether each
+    connection came back to it already closed: a discard, rather than a return."""
+
+    def __init__(self, conn: AioConn) -> None:
+        super().__init__(conn)
+        self.closed = False
+        self.back_closed: list[bool] = []
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def release(self, conn: AioConn) -> None:
+        self.back_closed.append(conn.closed)
+        if self.closed and not conn.closed:
+            await conn.close()
+        else:
+            await super().release(conn)
+
+    async def wait_closed(self) -> None:
+        await wait_until(lambda: bool(self.back_closed))
+
+
+@dataclass
+class _Rig:
+    executor: ThreadPoolExecutor
+    log: list[str] = field(default_factory=list)
+    release: threading.Event = field(default_factory=threading.Event)
+    started: threading.Event = field(default_factory=threading.Event)
+    pools: list[_ClosingPool] = field(default_factory=list)
+
+
+@pytest.fixture
+async def rig() -> AsyncIterator[_Rig]:
+    executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="test-5891")
+    r = _Rig(executor)
+    try:
+        yield r
+    finally:
+        r.release.set()  # never leave a worker parked if an arm failed early
+        executor.shutdown(wait=True)
+
+
+def _serve(monkeypatch: pytest.MonkeyPatch, rig: _Rig, **raw_kw: Any) -> None:
+    """Stand ``aioodbc`` in, one ``_ClosingPool`` per pool the sync makes, and stand the login
+    role probe and the deadline's grace down, so the bound fires one second in."""
+
+    async def create_pool(**_kwargs: Any) -> _ClosingPool:
+        raw = RawConn(rig.log, rig.release, rig.started, blocks=lambda sql: sql == _REF, **raw_kw)
+        pool = _ClosingPool(AioConn(raw, rig.executor))
+        rig.pools.append(pool)
+        return pool
+
+    async def no_probe(*_a: object, **_k: object) -> database.LoginRoleReading:
+        return database.LoginRoleReading(database.LoginRoleVerdict.CLEAN)
+
+    module = types.ModuleType("aioodbc")
+    module.create_pool = create_pool  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "aioodbc", module)
+    monkeypatch.setitem(sys.modules, "pyodbc", None)  # the #2049 pooling guard becomes a no-op
+    monkeypatch.setattr(database, "probe_login_roles", no_probe)
+    monkeypatch.setattr(reference_sync, "_DEADLINE_GRACE_S", 0.0)
+
+
+async def test_an_expired_statement_is_cancelled_then_its_connection_discarded(
+    monkeypatch: pytest.MonkeyPatch, rig: _Rig
+) -> None:
+    """Red before the fix: no cancel was issued, so the statement ran to its own end (here the
+    fake's WAIT), and the connection went back to the pool open, after a rollback. Now the cancel
+    lets the statement return at once, the connection is closed rather than returned, and the
+    close waits for the cancel, which lingers in the driver, before it frees the cursor."""
+    _serve(monkeypatch, rig, cancel_lingers=0.2)
+    with pytest.raises(ReferenceStatementTimedOut):
+        await asyncio.wait_for(_load_database_source(dict(_SETTINGS), _EGRESS, name="codes"), WAIT)
+    assert await wait_until(lambda: "conn.close" in rig.log), rig.log
+    log = rig.log
+    assert "cursor.cancel:start" in log, "no cancel was issued at the bound"
+    assert log.index("cursor.cancel:start") < log.index("execute:end"), log
+    # The gate held the cursor close until the cancel had left the driver.
+    assert log.index("cursor.cancel:end") < log.index("cursor.close"), log
+    assert log.index("cursor.close") < log.index("conn.close"), log
+    assert USE_AFTER_FREE not in log, log
+    pool = rig.pools[0]
+    assert pool.back_closed == [True], "the connection went back to its pool open"
+    assert pool.free == [], pool.free
+    assert "rollback" not in log, "the connection was settled for reuse, not discarded"
+
+
+async def test_a_set_holds_at_most_one_abandoned_call(
+    monkeypatch: pytest.MonkeyPatch, rig: _Rig
+) -> None:
+    """Red before the fix: each sync of a set whose source never returned dialled again and
+    abandoned another call. Now a sync while the abandoned call runs is refused before anything
+    is dialled, and the set syncs again once that call has returned."""
+    _serve(monkeypatch, rig, honours_cancel=False)  # a driver that ignores SQLCancel
+    abandoned: dict[str, asyncio.Future[None]] = {}
+    with pytest.raises(ReferenceStatementTimedOut):
+        await asyncio.wait_for(
+            _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned),
+            WAIT,
+        )
+    assert "execute:end" not in rig.log, "the arm is vacuous: the statement had returned"
+    assert not abandoned["codes"].done()
+
+    with pytest.raises(ReferenceStatementStillRunning, match="'codes'"):
+        await _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned)
+    assert len(rig.pools) == 1, "a refused sync dialled a second session"
+
+    rig.release.set()
+    await asyncio.wait_for(abandoned["codes"], WAIT)
+    assert rig.log.index("execute:end") < rig.log.index("conn.close"), rig.log
+    assert (
+        await _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned)
+        == {}
+    )
+    assert len(rig.pools) == 2
+    assert "codes" not in abandoned
+
+
+async def test_the_cap_is_per_set(monkeypatch: pytest.MonkeyPatch, rig: _Rig) -> None:
+    _serve(monkeypatch, rig, honours_cancel=False)
+    abandoned: dict[str, asyncio.Future[None]] = {}
+    with pytest.raises(ReferenceStatementTimedOut):
+        await _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned)
+    rig.release.set()  # the next statement returns at once; the abandoned one returns too
+    rows = await _load_database_source(dict(_SETTINGS), _EGRESS, name="other", abandoned=abandoned)
+    assert rows == {} and len(rig.pools) == 2
+
+
+async def test_the_runner_refuses_a_second_abandoned_call_and_keeps_the_last_good(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rig: _Rig
+) -> None:
+    """The runner hands its own record to every DATABASE load, so the cap holds across passes."""
+    _serve(monkeypatch, rig, honours_cancel=False)
+    spec = ReferenceSpec(
+        name="codes",
+        source=DatabaseRef(
+            server="db.example",
+            database="d",
+            statement=_REF,
+            key_column="r",
+            statement_timeout=1,
+            max_rows=0,
+        ),
+    )
+    store = await MessageStore.open(tmp_path / "r.db")
+    try:
+        runner = ReferenceSyncRunner(store, lambda: [spec], ReferenceSettings(), egress=_EGRESS)
+        assert (await runner.sync_all()).failed == 1
+        assert (await runner.sync_all()).failed == 1
+        assert len(rig.pools) == 1, "the second pass dialled beside the abandoned call"
+    finally:
+        rig.release.set()
+        await store.close()
+
+
+def test_cancel_running_is_refused_with_nothing_running() -> None:
+    """The control: with no call running there is nothing to cancel, and no thread starts."""
+    ran: list[str] = []
+    assert CallGate().cancel_running(lambda: ran.append("cancel")) is False
+    assert ran == []
+
+
+def test_a_returning_call_waits_for_its_cancel_before_any_job() -> None:
+    """The gate itself: the call returns while its cancel is still running, and the job handed to
+    it runs only once the cancel has ended."""
+    gate = CallGate()
+    log: list[str] = []
+    entered, leave, cancelling = threading.Event(), threading.Event(), threading.Event()
+
+    def statement() -> None:
+        entered.set()
+        leave.wait(WAIT)
+        log.append("statement:end")
+
+    def cancel() -> None:
+        cancelling.set()
+        leave.set()
+        threading.Event().wait(0.2)
+        log.append("cancel:end")
+
+    worker = threading.Thread(target=gate.run, args=(statement,))
+    worker.start()
+    assert entered.wait(WAIT)
+    assert gate.run_after_running_call(lambda: log.append("job"))
+    assert gate.cancel_running(cancel) is True
+    worker.join(WAIT)
+    assert log == ["statement:end", "cancel:end", "job"], log

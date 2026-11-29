@@ -2748,9 +2748,13 @@ A `DatabaseRef(...)` reference sync reads a partner database too, so it gets the
   more. The driver does not cut a call in at least these cases: at `0`, on a pool the engine could
   not track, or on a driver connection that carries no timeout; the last two are logged at
   WARNING. On a driver connection with no timeout, the wall-clock bound still ends that set's
-  statement: the pass moves on, and the abandoned call keeps its connection, and a worker thread,
-  until it returns. Each later pass can abandon another such call, so a source that never returns
-  can leave at least one held connection, server session and thread per pass. The login role
+  statement: the pass moves on. At the bound the engine cancels the statement with `SQLCancel`,
+  then discards its connection: it is closed once the abandoned call returns, never lent again.
+  A driver may ignore the cancel, so the abandoned call can still keep its connection, server
+  session and a worker thread until it returns. A set holds at most one such call: while it runs,
+  each sync of that set fails as `ReferenceStatementStillRunning` before anything is dialled, and
+  the last-good snapshot keeps serving. Two syncs of one set already running when both reach the
+  bound can each leave one, at least on a reload that overlaps a pass. The login role
   probe that runs before the statement is not under the wall-clock bound; it runs at least on a
   set's first sync, after its login, server or database changes, and on each pass after a probe
   that did not run. On a pool the engine could not track, the pool

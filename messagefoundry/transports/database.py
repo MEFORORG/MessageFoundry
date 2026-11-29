@@ -4287,6 +4287,52 @@ async def _close_and_release(pool: Any, conn: Any, cur: Any, *, discard: bool = 
     await _release(pool, conn)
 
 
+def _cancel_running_statement(conn: Any, cur: Any) -> bool:
+    """Cancel the statement running on ``cur``, with ``SQLCancel``, and say whether a cancel was
+    issued (BACKLOG #5891). Never waits, and never raises.
+
+    pyodbc 5.3.0's ``Cursor.cancel`` calls ``SQLCancel`` and is made to be called from another
+    thread while that cursor's call runs; aioodbc 0.5.0's ``Cursor`` has no ``cancel`` of its own,
+    so it is reached on the raw pyodbc cursor (:func:`~messagefoundry.odbc_call_gate.raw_cursor`).
+    It runs through ``conn``'s call gate (:meth:`~messagefoundry.odbc_call_gate.CallGate.cancel_running`),
+    only while a call is running there, on a thread of its own, and no close frees the statement
+    handle until it has ended. Call it only where the call running on ``conn`` is ``cur``'s.
+
+    Nothing is cancelled with no gate, no cursor, or no ``cancel`` on the raw cursor (a test
+    double), and where nothing is running. A driver that ignores the cancel, or a call that
+    is not interruptible, still runs to its end, so a caller must not count on it: it shortens an
+    abandoned call where the driver honours it, and bounds nothing."""
+    gate = call_gate(conn)
+    raw_cur = None if cur is None else raw_cursor(cur)
+    cancel = getattr(raw_cur, "cancel", None)
+    if gate is None or not callable(cancel):
+        return False
+    return gate.cancel_running(cancel)
+
+
+def _settled_after_running_call(conn: Any, pool: Any) -> asyncio.Future[None] | None:
+    """A future that resolves once the call running on ``conn`` has returned and every job handed
+    to it before this call, such as a close or a discard, has run (BACKLOG #5891). ``None`` where
+    ``conn`` has no call gate, or its pool's executor is shut down.
+
+    It is a no-op job handed to the gate after the others, so it runs after them on a running
+    call's own thread, as that call returns. With nothing running it runs through the gate on the
+    pool's executor, and may then run before a close queued there just before it; nothing is
+    then held by a running call. Like :func:`_thread_settled`'s, it never resolves if the loop
+    closes first."""
+    gate = call_gate(conn)
+    if gate is None:
+        return None
+    try:
+        return _thread_settled(_no_op, gate=gate, pool=pool)
+    except RuntimeError:
+        return None
+
+
+def _no_op() -> None:
+    """A job that does nothing: :func:`_settled_after_running_call` reads only when it ran."""
+
+
 async def _close_cursor_then_drop(cur: Any, raw: Any, gate: CallGate | None, pool: Any) -> None:
     """The discard for a cursor with no raw pyodbc cursor: close it through its own ``close()``,
     then close the dropped handle on a worker thread, through the gate. Never raises."""
