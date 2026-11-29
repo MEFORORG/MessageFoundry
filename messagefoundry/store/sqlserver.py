@@ -11934,7 +11934,7 @@ class SqlServerStore(ServerCipherWalk):
                         {**d, "stage": stage},
                         failed,
                         open_error=open_error,
-                        dead_letter=lambda rid, err: self.mark_failed(rid, err, no_retry()),
+                        dead_letter=lambda rid, err: self.mark_failed(rid, err, no_retry(), now),
                     )
                     if unsettled is None:
                         unsettled = failed
@@ -11949,6 +11949,9 @@ class SqlServerStore(ServerCipherWalk):
             unsettled = open_error = failed = None
             items = []
             payload = ""
+            rows = []
+            row = None
+            d = {}
 
     def _open_claimed(self, d: dict[str, Any], stage: str) -> str:
         """A claimed row's body, opened under its routing tag (BACKLOG #2593).

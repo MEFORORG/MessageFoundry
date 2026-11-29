@@ -304,8 +304,10 @@ async def settle_unsettled_claim(
     from every caller but this function, and reaches this function as ``error``; that row is then
     left with no alert, and with an audit row only if that write succeeded. The other, on a server
     store, is a DEAD write its epoch fence refused, which leaves the row to the new leader. A row
-    whose ``mark_failed`` raises is reported here whether or not the claim's own report wrote an
-    audit row for it first, so it can have two. This report sets ``contain_alert`` (BACKLOG #5723),
+    whose ``mark_failed`` raises an error of a type in :data:`CLAIM_ROW_SETTLED_ERRORS` is reported
+    here whether or not the claim's own report wrote an audit row for it first, so it can have two;
+    an error of any other type from ``mark_failed`` propagates out of the claim, with no report
+    here. This report sets ``contain_alert`` (BACKLOG #5723),
     so an alert error of a :data:`PROGRAMMING_ERRORS` type reaches the handler below as a new
     instance of a built-in type with no text, and the report itself logs any other alert error by
     its type and swallows it. If this report raises an error of a type in
@@ -318,8 +320,8 @@ async def settle_unsettled_claim(
     still hands an open error of any type to its unopenable-row path, as before), any error after a
     no-verdict fault (BACKLOG #5735: it says nothing about the row), and any error of a type not in
     :data:`PROGRAMMING_ERRORS`. A row still
-    ``inflight`` is re-pended by ``reset_stale_inflight`` at the next start, and on PostgreSQL by
-    the claim's lease expiry too; a claim that raised left every row of its batch so before.
+    ``inflight`` is re-pended by ``reset_stale_inflight`` at the next start, or, on PostgreSQL with
+    ``[cluster].enabled``, where that start does not run it, by the claim's lease expiry; a claim that raised left every row of its batch so before.
 
     Each case writes an ERROR line naming the row id, the error's type and where it was raised,
     never its text, which can echo a stored value. The claim itself still raises the first such
@@ -355,7 +357,7 @@ async def settle_unsettled_claim(
     )
     try:
         outcome = await dead_letter(row_id, reason)
-    except Exception as failed:  # noqa: BLE001 -- the claim's healthy rows must still be returned
+    except CLAIM_ROW_SETTLED_ERRORS as failed:
         _log.error(
             "could not dead-letter claimed queue row %s (%s); it is left as the claim's writes"
             " left it",

@@ -5613,7 +5613,7 @@ class PostgresStore(ServerCipherWalk):
                         row,
                         failed,
                         open_error=open_error,
-                        dead_letter=lambda rid, err: self.mark_failed(rid, err, no_retry()),
+                        dead_letter=lambda rid, err: self.mark_failed(rid, err, no_retry(), now),
                     )
                     if unsettled is None:
                         unsettled = failed
@@ -5627,6 +5627,8 @@ class PostgresStore(ServerCipherWalk):
             # the list already returned.
             unsettled = open_error = failed = None
             items = []
+            rows = []
+            row = None
 
     def set_leader_epoch(self, epoch: int | None, *, lease_key: str | None = None) -> None:
         # H1: the engine pushes the held leader epoch + lease key here on promotion (read from the

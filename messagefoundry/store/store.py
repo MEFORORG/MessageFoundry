@@ -16118,6 +16118,7 @@ class MessageStore:
         unsettled: Exception | None = None
         open_error: Exception | None = None
         failed: Exception | None = None
+        row: aiosqlite.Row | None = None
         try:
             for row in rows:
                 open_error = failed = None
@@ -16145,7 +16146,7 @@ class MessageStore:
                         failed,
                         open_error=open_error,
                         dead_letter=lambda rid, err: self.mark_failed(
-                            rid, err, no_retry(), _standalone=True
+                            rid, err, no_retry(), now, _standalone=True
                         ),
                     )
                     if unsettled is None:
@@ -16160,6 +16161,8 @@ class MessageStore:
             # the list already returned.
             unsettled = open_error = failed = None
             items = []
+            rows = []
+            row = None
 
     async def _outbox_item_from_row(self, row: aiosqlite.Row) -> OutboxItem:
         """Build an :class:`OutboxItem` from a claimed queue row, dereferencing a shared body if any.

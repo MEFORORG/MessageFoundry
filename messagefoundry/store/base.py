@@ -658,7 +658,8 @@ class QueueStore(StoreLifecycle, Protocol):
         declines it. Any other such row is left as the claim's writes left it: ``inflight``, unless
         a write the claim made before the error had already settled it, for example a dead-letter
         that committed before the error was raised. A row left ``inflight`` stays so until
-        :meth:`reset_stale_inflight` or, on PostgreSQL, its lease expiry re-pends it. Each writes an
+        :meth:`reset_stale_inflight` or, on PostgreSQL with ``[cluster].enabled``, its lease expiry
+        re-pends it. Each writes an
         ERROR line. The claim returns the rows that opened, and raises the first such error only
         when none did, so such an error is a log line, not a raise, when healthy rows come back with
         it. An error of any other type, a database error for example, propagates out of the claim

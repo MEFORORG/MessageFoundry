@@ -581,6 +581,20 @@ async def test_a_failing_fallback_dead_letter_is_logged_not_raised(
     assert any("could not dead-letter" in r.getMessage() for r in caplog.records)
 
 
+async def test_a_fallback_dead_letter_error_outside_the_settled_set_propagates(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Round fde66e9c18 item 2: the catch around the fallback write is the claim's own rule, so a
+    store fault there propagates out of the claim rather than being logged."""
+    sink = _Sink(fail_with=OSError("SYNTH"))
+    caplog.set_level(logging.ERROR)
+    with pytest.raises(OSError):
+        await _settle(sink, TypeError("bug"), QueueTagError("t"))
+    assert sink.dead_lettered == ["row-1"]
+    assert sink.audited == []
+    assert not any("could not dead-letter" in r.getMessage() for r in caplog.records)
+
+
 def test_each_fallback_gets_its_own_policy() -> None:
     first = no_retry()
     first.max_attempts = 100
@@ -606,11 +620,14 @@ def _server_stub(
     async def _dead_letter_unopenable(*_a: Any) -> None:
         raise TypeError("dead_letter_now() got an unexpected keyword argument")
 
+    marked_at: list[float | None] = []
+
     async def mark_failed(
-        outbox_id: str, _error: str, retry: RetryPolicy, _now: float | None = None
+        outbox_id: str, _error: str, retry: RetryPolicy, now: float | None = None
     ) -> Any:
         assert retry.max_attempts == 0
         marked.append(outbox_id)
+        marked_at.append(now)
         return SimpleNamespace(dead=1)
 
     stub = SimpleNamespace(
@@ -622,6 +639,7 @@ def _server_stub(
         _dead_letter_unopenable=_dead_letter_unopenable,
         mark_failed=mark_failed,
         marked=marked,
+        marked_at=marked_at,
     )
     if backend == "postgres":
 
@@ -685,6 +703,43 @@ async def test_the_server_claim_returns_the_healthy_rows_past_a_poison_row(backe
     items = await _server_claim(backend, stub)
     assert [i.id for i in items] == healthy
     assert stub.marked == ["p0"]
+
+
+@pytest.mark.parametrize("backend", ["postgres", "sqlserver"])
+async def test_the_server_fallback_dead_letter_takes_the_claims_time(backend: str) -> None:
+    """Round fde66e9c18 item 9: the fallback ``mark_failed`` gets the claim's ``now``, so its
+    events carry the claim's time rather than the wall clock."""
+    stub = _server_stub(backend, _rows(["h0", "p0"]), {"p0"})
+    await _server_claim(backend, stub)
+    assert stub.marked == ["p0"]
+    assert stub.marked_at == [10.0]
+
+
+async def test_sqlite_fallback_dead_event_takes_the_claims_time(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round fde66e9c18 item 9, on a real store: the fallback's dead event is stamped with the
+    claim's ``now``."""
+    store, dest, healthy, bad = await _two_row_store(tmp_path, "fallback-now")
+    try:
+        opener = store._outbox_item_from_row
+
+        async def _open(row: Any) -> Any:
+            if row["message_id"] == bad:
+                raise CipherError("bad cell")
+            return await opener(row)
+
+        async def _dead_letter_unopenable(*_a: Any) -> None:
+            raise TypeError("SYNTH")
+
+        monkeypatch.setattr(store, "_outbox_item_from_row", _open)
+        monkeypatch.setattr(store, "_dead_letter_unopenable", _dead_letter_unopenable)
+        items = await store.claim_ready(10, now=12345.0, destination_name=dest)
+        assert [i.message_id for i in items] == [healthy]
+        dead = [e for e in await store.events_for(bad) if e["event"] == "dead"]
+        assert [float(e["ts"]) for e in dead] == [12345.0]
+    finally:
+        await store.close()
 
 
 @pytest.mark.parametrize("backend", ["postgres", "sqlserver"])
@@ -838,6 +893,9 @@ def _assert_cleared(found: dict[str, Any]) -> None:
     assert found["unsettled"] is None
     assert found["open_error"] is None
     assert found["failed"] is None
+    # Round fde66e9c18 item 8: the claimed rows hold plaintext on a keyless store.
+    assert list(found["rows"]) == []
+    assert found["row"] is None
 
 
 async def test_sqlite_claim_ready_clears_its_locals_on_a_cancel_mid_loop(
@@ -898,6 +956,7 @@ async def test_the_server_claim_clears_its_locals_on_a_cancel_mid_loop(backend: 
     _assert_cleared(found)
     if backend == "sqlserver":
         assert found["payload"] == ""
+        assert found["d"] == {}
 
 
 # --- PR 3462 hold 2 ---------------------------------------------------------------------------
