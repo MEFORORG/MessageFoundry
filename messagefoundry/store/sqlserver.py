@@ -10609,10 +10609,13 @@ class SqlServerStore(ServerCipherWalk):
         transaction the applock needs: two processes writing one set at once are not ordered by
         ``reference_sync``'s in-process lock, and under RCSI the second writer's DELETE would not see
         the first's uncommitted rows, leaving them orphaned beside the version that won. The
-        resource names a digest of the set name with trailing spaces stripped, since SQL Server
-        compares names without them and ``@Resource`` takes at most 255 characters."""
-        self._guard_reference_widths(name, rows)
+        second writer waits for the lock up to ``command_timeout`` and fails if the first holds it
+        longer; the lock orders writers by arrival, not by when each read its source. The resource
+        names a digest of the set name with trailing spaces stripped, since SQL Server compares
+        names without them and ``@Resource`` takes at most 255 characters."""
         items = list(rows.items())  # read on the loop, so the worker never iterates a live mapping
+        # O(rows) on its own, so it runs off the loop too, and before anything is reserved.
+        await asyncio.to_thread(self._guard_reference_widths, name, dict(items))
         await reserve_invocations_ahead(self._cipher, self.add_cipher_invocations, len(items))
         cipher = self._cipher
 
@@ -10628,32 +10631,34 @@ class SqlServerStore(ServerCipherWalk):
         cache, encrypted = await cipher_bulk_off_loop(cipher, build)
         now = time.time()
         resource = "mefor:reference:" + hashlib.sha256(name.rstrip(" ").encode()).hexdigest()
-        async with self._acquire() as conn, self._cursor(conn) as cur:
+        async with self._acquire() as conn:
             try:
-                # The SELECT opens the transaction the applock needs, as in put_attachment.
-                await cur.execute(
-                    "SELECT TOP (1) name FROM reference_version WHERE name=?", (name,)
-                )
-                await cur.fetchall()
-                await self._applock(cur, resource)
-                # Drop the set's prior version(s) — we keep only the active snapshot per name.
-                await cur.execute("DELETE FROM reference WHERE name=?", (name,))
-                for row in encrypted:
+                async with self._cursor(conn) as cur:
+                    # The SELECT opens the transaction the applock needs, as in put_attachment.
                     await cur.execute(
-                        "INSERT INTO reference (name, version, [key], value) VALUES (?,?,?,?)",
-                        row,
+                        "SELECT TOP (1) name FROM reference_version WHERE name=?", (name,)
                     )
-                await cur.execute(
-                    "MERGE reference_version WITH (HOLDLOCK) AS t"
-                    " USING (SELECT ? AS name) AS s ON t.name = s.name"
-                    " WHEN MATCHED THEN UPDATE SET version=?, synced_at=?, row_count=?"
-                    " WHEN NOT MATCHED THEN INSERT (name, version, synced_at, row_count)"
-                    " VALUES (s.name, ?, ?, ?);",
-                    (name, version, now, len(encrypted), version, now, len(encrypted)),
-                )
-                await self._commit(conn)
+                    await cur.fetchall()
+                    await self._applock(cur, resource)
+                    # Drop the set's prior version(s) — we keep only the active snapshot per name.
+                    await cur.execute("DELETE FROM reference WHERE name=?", (name,))
+                    for row in encrypted:
+                        await cur.execute(
+                            "INSERT INTO reference (name, version, [key], value) VALUES (?,?,?,?)",
+                            row,
+                        )
+                    await cur.execute(
+                        "MERGE reference_version WITH (HOLDLOCK) AS t"
+                        " USING (SELECT ? AS name) AS s ON t.name = s.name"
+                        " WHEN MATCHED THEN UPDATE SET version=?, synced_at=?, row_count=?"
+                        " WHEN NOT MATCHED THEN INSERT (name, version, synced_at, row_count)"
+                        " VALUES (s.name, ?, ?, ?);",
+                        (name, version, now, len(encrypted), version, now, len(encrypted)),
+                    )
+                    await self._commit(conn)
             except Exception:
-                # The transaction may hold the applock and the DELETE's row locks (BACKLOG #1940).
+                # The transaction may hold the applock and the DELETE's row locks. After the
+                # cursor closes, as put_attachment does (BACKLOG #1940).
                 await self._rollback_or_discard(conn)
                 raise
         # Commit succeeded → swap the active snapshot in the read cache (sealed, BACKLOG #1174) AND

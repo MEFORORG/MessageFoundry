@@ -5486,7 +5486,9 @@ class PostgresStore(ServerCipherWalk):
         transaction's first statement is a per-set advisory lock: two processes writing one set at
         once (engine shards, a former leader) are not ordered by ``reference_sync``'s in-process
         lock, and under READ COMMITTED the second writer's DELETE would not see the first's
-        uncommitted rows, leaving them orphaned beside the version that won."""
+        uncommitted rows, leaving them orphaned beside the version that won. The second writer waits
+        for the lock up to ``command_timeout`` and fails if the first holds it longer. The lock
+        orders the writers by arrival, not by when each read its source."""
         items = list(rows.items())  # read on the loop, so the worker never iterates a live mapping
         await reserve_invocations_ahead(self._cipher, self.add_cipher_invocations, len(items))
         cipher = self._cipher
@@ -5501,7 +5503,12 @@ class PostgresStore(ServerCipherWalk):
             return sealed_reference_set(name, encoded), encrypted
 
         cache, encrypted = await cipher_bulk_off_loop(cipher, build)
-        async with self._timed_acquire() as conn, conn.transaction():
+        # READ COMMITTED pinned: the DELETE after the lock wait must see the rival's committed rows,
+        # which a snapshot fixed when the lock statement began (repeatable read) would not.
+        async with (
+            self._timed_acquire() as conn,
+            conn.transaction(isolation=_FINALIZE_ISOLATION),
+        ):
             await self._advisory_lock(conn, _LOCK_CLASS_REFERENCE, f"reference:{name}")
             await conn.execute("DELETE FROM reference WHERE name=$1", name)
             # In chunks, so one large set is not a single command under one command_timeout.

@@ -15619,14 +15619,18 @@ class MessageStore:
         commit — a rolled-back write never leaks into :meth:`reference_view`. Replaces the whole set
         (build-new-then-flip), so it is idempotent on a re-run with the same rows.
 
-        BACKLOG #5688: first the snapshot's AES-GCM invocations are reserved in the persisted bound
-        (ASVS 11.3.4), in a writer transaction of their own, so its total leads every encrypt in the
-        burst. The writer lock is taken before the bound's pass lock, the order
-        :meth:`checkpoint_cipher_invocations` takes them in (BACKLOG #5608). Then the encoding, the
-        at-rest encrypts and the read cache's seal run off the loop, outside the writer lock: on the
-        Transit bulk pool under a cipher that blocks on I/O, else in a worker thread."""
+        BACKLOG #5688: first the snapshot's AES-GCM invocations are reserved ahead in the persisted
+        bound (ASVS 11.3.4), in a writer transaction of their own, unless the reserve already covers
+        the burst. The writer lock is taken before the bound's pass lock, the order
+        :meth:`checkpoint_cipher_invocations` takes them in (BACKLOG #5608). The reserve is shared,
+        not earmarked, so a burst that overlaps this one can still spend past it. Then the encoding,
+        the at-rest encrypts and the read cache's seal run off the loop, outside the writer lock: on
+        the Transit bulk pool under a cipher that blocks on I/O, else in a worker thread."""
         items = list(rows.items())  # read on the loop, so the worker never iterates a live mapping
-        if items and bounded_cipher(self._cipher) is not None:
+        bound = bounded_cipher(self._cipher)
+        if bound is not None and (
+            not bound.invocation_bound_enabled or bound.invocation_reserve_shortfall(len(items))
+        ):
 
             async def add(key_id: str, count: int) -> int:
                 try:
