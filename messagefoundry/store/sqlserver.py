@@ -8560,23 +8560,14 @@ class SqlServerStore(ServerCipherWalk):
                     await self._inherit_attachments(cur, message_id, inherits)
                 # SetMeta (ADR 0081, #150): merge the user bag under messages.metadata."user" in THIS
                 # same transaction — crash before commit leaves no metadata; a re-run re-derives it.
+                # Sealed here, written after the finalizer: see _maybe_finalize below.
+                sealed_meta: str | None = None
                 if meta_ops:
                     merged = merge_user_metadata(pmeta_dec, meta_ops, row_id=message_id)
-                    # The finalize applock before the message row's lock, the order every finalizer
-                    # and resend_to take them in; the other order could deadlock them.
-                    await self._applock(cur, f"mefor:finalize:{message_id}")
-                    await cur.execute(
-                        _SQL_UPDATE_METADATA,
-                        (
-                            (
-                                await self._aenc(
-                                    merged,
-                                    aad=message_cell_aad(
-                                        "metadata", message_id=message_id, channel_id=msg_channel
-                                    ),
-                                )
-                            ),
-                            message_id,
+                    sealed_meta = await self._aenc(
+                        merged,
+                        aad=message_cell_aad(
+                            "metadata", message_id=message_id, channel_id=msg_channel
                         ),
                     )
                 total_targets = len(deliveries) + len(pt_deliveries)
@@ -8592,6 +8583,12 @@ class SqlServerStore(ServerCipherWalk):
                     )
                 # Finalizer is the sole disposition authority here (no direct messages.status write).
                 await self._maybe_finalize(cur, message_id, now)
+                if sealed_meta is not None:
+                    # After the finalizer, so the message row is locked under the finalize applock,
+                    # the order every finalizer and resend_to take them in; a row lock taken first
+                    # could deadlock them. The seal ran before the applock, which then never waits
+                    # on the Transit pool.
+                    await cur.execute(_SQL_UPDATE_METADATA, (sealed_meta, message_id))
                 await self._commit(conn)
             except Exception:
                 await conn.rollback()
@@ -8786,21 +8783,12 @@ class SqlServerStore(ServerCipherWalk):
                 # Every child's documents in one pass, in content-address order (BACKLOG #5099).
                 self._inherit_attachments_sync(cur, message_id, inherits)
             # SetMeta (ADR 0081, #150): merge the user bag under messages.metadata."user" in THIS txn.
+            sealed_meta: str | None = None
             if meta_ops:
                 merged = merge_user_metadata(pmeta_dec, meta_ops, row_id=message_id)
-                # As the async twin: the finalize applock before the message row's lock.
-                self._applock_sync(cur, f"mefor:finalize:{message_id}")
-                cur.execute(
-                    _SQL_UPDATE_METADATA,
-                    (
-                        self._enc(
-                            merged,
-                            aad=message_cell_aad(
-                                "metadata", message_id=message_id, channel_id=msg_channel
-                            ),
-                        ),
-                        message_id,
-                    ),
+                sealed_meta = self._enc(
+                    merged,
+                    aad=message_cell_aad("metadata", message_id=message_id, channel_id=msg_channel),
                 )
             total_targets = len(deliveries) + len(pt_deliveries)
             self._event_sync(
@@ -8814,6 +8802,9 @@ class SqlServerStore(ServerCipherWalk):
                 )
             # Finalizer is the sole disposition authority here (no direct messages.status write).
             self._maybe_finalize_sync(cur, message_id, now)
+            if sealed_meta is not None:
+                # As the async twin: written after the finalizer, under its applock.
+                cur.execute(_SQL_UPDATE_METADATA, (sealed_meta, message_id))
             self._commit_sync(conn)
         except Exception:
             conn.rollback()
@@ -14349,17 +14340,18 @@ class SqlServerStore(ServerCipherWalk):
                         self.body_copies += (
                             1  # A1: one inline transformed-body copy (parity with _insert_outbound)
                         )
+                        await self._event(
+                            cur, message_id, "resent", to, f"resend {src_dest or '?'}->{to}", now
+                        )
                         # The origin's finalize applock, the lock the finalizer holds while it counts
                         # the queue and writes the status (BACKLOG #5691): without it a finalizer whose
                         # RCSI count could not see this uncommitted row could write a terminal status
-                        # over ROUTED once this commits, with the resend pending.
+                        # over ROUTED once this commits, with the resend pending. Taken after the
+                        # seals above, so it never waits on the Transit pool.
                         await self._applock(cur, f"mefor:finalize:{message_id}")
                         await cur.execute(
                             "UPDATE messages SET status=?, error=NULL WHERE id=?",
                             (MessageStatus.ROUTED.value, message_id),
-                        )
-                        await self._event(
-                            cur, message_id, "resent", to, f"resend {src_dest or '?'}->{to}", now
                         )
                     await cur.execute(
                         "UPDATE resend_log SET outbox_id=? WHERE resend_key=?",

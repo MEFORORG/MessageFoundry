@@ -131,3 +131,34 @@ async def test_the_stored_body_resend_writes_status_under_the_finalize_applock()
         i for i, s in enumerate(cur.executed) if s.startswith("UPDATE messages SET status")
     )
     assert held < status, cur.executed
+
+
+async def test_a_setmeta_handoff_writes_the_metadata_after_the_finalizer() -> None:
+    """The SQL Server transform handoff's SetMeta write locks the message row. It now runs after
+    the finalizer, which takes the finalize applock first, the order resend_to and every finalizer
+    use, so the two cannot deadlock. Red before: the metadata UPDATE ran before the finalizer."""
+    # Rowsets: the routed row's DELETE guard, then the metadata read (no row).
+    cur = _NocountCursor([[("r-1",)], []])
+    store = _resend_store(cur)
+
+    async def seal(value: str, **_kw: Any) -> str:
+        return value
+
+    async def finalizer(_cur: Any, message_id: str, _now: float) -> None:
+        cur.executed.append(f"finalize {message_id}")
+
+    store._insert_outbound = _nothing
+    store._aenc = seal
+    store._event = _nothing
+    store._maybe_finalize = finalizer
+    store.publish_state_cache = lambda _applied: None
+    done = await store.transform_handoff(
+        routed_id="r-1",
+        message_id="m-1",
+        channel_id="IB_A",
+        deliveries=[("OB_B", "MSH|^~\\&|")],
+        meta_ops=[("k", "v")],
+    )
+    assert done is True
+    meta = cur.executed.index(sqlserver_module._SQL_UPDATE_METADATA)
+    assert cur.executed.index("finalize m-1") < meta, cur.executed

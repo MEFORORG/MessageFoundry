@@ -96,13 +96,14 @@ async def test_the_stored_body_resend_writes_status_under_the_finalize_lock() ->
     assert finalize in log, log
     held = log.index(finalize)
     assert lane < held < status, log  # lane before finalize, and both before the write
-    assert held < log.index("insert outbound"), log
+    # After the payload and event seals, so the lock never waits on the cipher.
+    assert log.index("insert outbound") < held, log
 
 
-async def test_a_setmeta_handoff_takes_the_finalize_lock_before_the_metadata_write() -> None:
-    """The transform handoff's SetMeta write locks the message row; it now takes the finalize lock
-    first, the order resend_to and every finalizer use, so the two cannot deadlock. Red before:
-    the metadata UPDATE ran before any finalize lock."""
+async def test_a_setmeta_handoff_writes_the_metadata_after_the_finalizer() -> None:
+    """The transform handoff's SetMeta write locks the message row. It now runs after the
+    finalizer, which takes the finalize lock first, the order resend_to and every finalizer use, so
+    the two cannot deadlock. Red before: the metadata UPDATE ran before the finalizer."""
     log: list[str] = []
     store = _store(log)
 
@@ -130,6 +131,5 @@ async def test_a_setmeta_handoff_takes_the_finalize_lock_before_the_metadata_wri
         meta_ops=[("k", "v")],
     )
     assert done is True
-    finalize = f"lock {pg._LOCK_CLASS_FINALIZE} {pg._FINALIZE_LOCK_PREFIX}m-1"
     meta = next(i for i, s in enumerate(log) if s.startswith("UPDATE messages SET metadata"))
-    assert log.index(finalize) < meta, log
+    assert log.index("finalize m-1") < meta, log

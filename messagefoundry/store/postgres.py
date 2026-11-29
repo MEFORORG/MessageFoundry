@@ -5407,23 +5407,15 @@ class PostgresStore(ServerCipherWalk):
                     applied.append(((namespace, key), value))
                 # SetMeta (ADR 0081, #150): merge the user bag under messages.metadata."user" in THIS
                 # same transaction — crash before commit leaves no metadata; a re-run re-derives it.
+                # Sealed here, written after the finalizer: see _maybe_finalize_message below.
+                sealed_meta: str | None = None
                 if meta_ops:
                     merged = merge_user_metadata(pmeta_json, meta_ops, row_id=message_id)
-                    # The finalize lock before the message row's lock, the order every finalizer and
-                    # resend_to take them in; the other order could deadlock them (lane < finalize
-                    # still holds: the lane locks were taken first).
-                    await self._lock_finalize_batch(conn, (message_id,))
-                    await conn.execute(
-                        "UPDATE messages SET metadata=$1 WHERE id=$2",
-                        (
-                            await self._aenc(
-                                merged,
-                                aad=message_cell_aad(
-                                    "metadata", message_id=message_id, channel_id=msg_channel
-                                ),
-                            )
+                    sealed_meta = await self._aenc(
+                        merged,
+                        aad=message_cell_aad(
+                            "metadata", message_id=message_id, channel_id=msg_channel
                         ),
-                        message_id,
                     )
                 # Track B Step 6b: bump each DISTINCT namespace's version IN THE SAME txn as its writes —
                 # atomic, so a follower that sees the new version is guaranteed the rows are committed.
@@ -5455,6 +5447,13 @@ class PostgresStore(ServerCipherWalk):
                 # H-8: serialize per-message finalize on the advisory lock, then recompute on a fresh
                 # snapshot. The lock is taken inside this txn, so it auto-releases at commit.
                 await self._maybe_finalize_message(conn, message_id, now)
+                if sealed_meta is not None:
+                    # After the finalizer, so the message row is locked under the finalize lock, the
+                    # order every finalizer and resend_to take them in; a row lock taken first could
+                    # deadlock them. The seal ran before the lock, which never waits on the cipher.
+                    await conn.execute(
+                        "UPDATE messages SET metadata=$1 WHERE id=$2", sealed_meta, message_id
+                    )
         # Commit succeeded → publish the committed state writes to the read-through cache.
         self._publish_state_cache(applied)
         # The writer records its own new per-namespace versions so its own converge_state_cache() skips
@@ -9179,22 +9178,23 @@ class PostgresStore(ServerCipherWalk):
                     body = decoded
                     # #123 stored-body path: another delivery of the SAME logged message — outbound row
                     # on the ORIGIN message_id + flip the ORIGIN to ROUTED (finalizer recomputes).
+                    outbox_id = await self._insert_outbound_row(
+                        conn, message_id, src_channel, to, body, now
+                    )
+                    await self._event(
+                        conn, message_id, "resent", to, f"resend {src_dest or '?'}->{to}", now
+                    )
                     # Under the origin's finalize lock, after the lane lock (lane < finalize), the
                     # lock the finalizer holds while it reads the queue and writes the status
                     # (BACKLOG #5691): without it a finalizer that read the queue before this row
                     # was visible could still write a terminal status over ROUTED once this
-                    # commits, with the resend pending.
+                    # commits, with the resend pending. Taken after the seals above, so it never
+                    # waits on the cipher.
                     await self._lock_finalize_batch(conn, (message_id,))
-                    outbox_id = await self._insert_outbound_row(
-                        conn, message_id, src_channel, to, body, now
-                    )
                     await conn.execute(
                         "UPDATE messages SET status=$1, error=NULL WHERE id=$2",
                         MessageStatus.ROUTED.value,
                         message_id,
-                    )
-                    await self._event(
-                        conn, message_id, "resent", to, f"resend {src_dest or '?'}->{to}", now
                     )
                 await conn.execute(
                     "UPDATE resend_log SET outbox_id=$1 WHERE resend_key=$2",
