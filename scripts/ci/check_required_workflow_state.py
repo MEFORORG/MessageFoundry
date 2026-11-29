@@ -38,6 +38,7 @@ import json
 import re
 import subprocess
 import sys
+import unicodedata
 from collections.abc import Collection
 from pathlib import Path
 from typing import NamedTuple
@@ -162,55 +163,96 @@ def _direct_workflow_file(path: str) -> str | None:
     return match[1]
 
 
-#: The reach of a fault that can stand for no direct workflow file.
-_NOWHERE = ""
+class _Reach(NamedTuple):
+    """Which direct workflow files a fault may stand for, matched on ``_skeleton``.
+
+    ``exact`` matches a file whose skeleton equals this one. Otherwise the file's skeleton need
+    only begin it, up to a separator or a wildcard, so a suffix still matches. A ``?`` in it
+    matches any one letter or digit. A fault that may stand for any file carries no reach at all,
+    so no value of this type can mean "any" by accident.
+    """
+
+    skeleton: str
+    exact: bool
+
+
+#: The reach of a fault that can stand for no direct workflow file: no file's skeleton is empty.
+_NOWHERE = _Reach("", exact=True)
 
 #: The one prefix under which a refused path is compared by name rather than standing for any file.
 _DIRECT_PREFIX = ".github/workflows/"
 
+#: What may encode another character: a backslash, a percent sign, or an ``&`` or ``=`` escape.
+_ESCAPE = re.compile(r"[\\%]|[&=][#A-Za-z0-9]")
+
 
 def _skeleton(text: str) -> str:
-    """``text`` with case folded and everything but ASCII letters and digits dropped."""
-    return "".join(ch for ch in text.casefold() if ch.isascii() and ch.isalnum())
+    """``text`` folded for comparison: letters and digits, with ``|`` between their runs.
 
-
-def _refused_reach(path: str) -> str | None:
-    """The reach of a path ``_direct_workflow_file`` refused: one name's skeleton, or any file.
-
-    A path is compared by name only where it is ``.github/workflows/`` plus one segment of
-    printable ASCII with no percent sign or backslash, since either may encode another character.
-    Anything else may be a spelling of any file, at least because a lookalike or invisible
-    character cannot be told from the one it imitates. So a non-ASCII stray marks every required
-    file not checked, which is the safe direction: the run exits 2 either way.
+    Case is folded, and each letter or digit outside ASCII becomes ``?``, so a lookalike becomes a
+    wildcard rather than passing for another file. Control, format and combining characters are
+    dropped, being invisible. Every other run of characters becomes one ``|``, and none is kept at
+    either end, so padding and leading dots vanish.
     """
+    out: list[str] = []
+    for ch in text.casefold():
+        if ch.isalnum():
+            out.append(ch if ch.isascii() else "?")
+        elif unicodedata.category(ch)[0] == "C" or unicodedata.category(ch) in ("Mn", "Me"):
+            continue
+        elif out and out[-1] != "|":
+            out.append("|")
+    return "".join(out).strip("|")
+
+
+def _path_reach(path: str) -> _Reach | None:
+    """The reach of an entry fault whose path is this string; ``None`` where it may be any file.
+
+    A path ``_direct_workflow_file`` accepts names its own file exactly, or none if it is nested or
+    under ``dynamic/``. A refused one is compared by name only where it is ``.github/workflows/``
+    plus segments that each keep a letter or digit and hold no escape. Its first segment may then
+    be any file whose skeleton begins it, so padding, case, a lookalike letter and a suffix such as
+    ``@main`` or ``@refs/heads/main`` still match, and ``nightly ci.yml`` does not match ``ci.yml``.
+    Anything else, an empty or dot-only segment included, may be a spelling of any file.
+    """
+    try:
+        name = _direct_workflow_file(path)
+    except RuntimeError as exc:
+        _entry_fault_only(exc)
+    else:
+        return _NOWHERE if name is None else _Reach(_skeleton(name), exact=True)
     rest = path.removeprefix(_DIRECT_PREFIX)
-    if (
-        rest == path
-        or not (rest.isascii() and rest.isprintable())
-        or any(ch in rest for ch in "/\\%")
-    ):
+    if rest == path or _ESCAPE.search(rest):
         return None
-    return _skeleton(rest) or None
+    segments = [_skeleton(part) for part in rest.split("/")]
+    if not all(segments):
+        return None
+    # A direct file's name is the first segment, so later ones may be a suffix such as @refs/x.
+    return _Reach(segments[0], exact=False)
 
 
-def _may_name(reach: str | None, name: str) -> bool:
-    """Whether a fault of this reach may stand for the direct workflow file ``name``.
-
-    By name, it may wherever its skeleton CONTAINS the file's, so padding, case, punctuation and a
-    suffix such as ``@main`` all still match. That over-matches a stray whose name holds a required
-    file's name, such as ``nightly ci.yml`` for ``ci.yml``, and names that file not checked.
-    """
+def _may_name(reach: _Reach | None, name: str) -> bool:
+    """Whether a fault of this reach may stand for the direct workflow file ``name``."""
     if reach is None:
         return True
-    return reach != _NOWHERE and _skeleton(name) in reach
+    have, want = reach.skeleton, _skeleton(name)
+    if len(have) < len(want) or (reach.exact and len(have) != len(want)):
+        return False
+    # zip stops at the end of ``want``, which ``have`` is at least as long as.
+    if not all(
+        got == wanted or (got == "?" and wanted != "|")
+        for got, wanted in zip(have, want)  # noqa: B905
+    ):
+        return False
+    return len(have) == len(want) or have[len(want)] in "|?"
 
 
 class _Fault(NamedTuple):
     """An entry that could not be read safely, and which file it may stand for."""
 
     error: RuntimeError
-    #: The skeleton of the one file it may spell, ``_NOWHERE`` for none, ``None`` for any.
-    reach: str | None
+    #: ``None`` where it may stand for any file.
+    reach: _Reach | None
 
 
 class _Read(NamedTuple):
@@ -228,17 +270,10 @@ def _entry_fault_only(exc: RuntimeError) -> None:
         raise exc
 
 
-def _malformed_reach(entry: object) -> str | None:
+def _malformed_reach(entry: object) -> _Reach | None:
     """The reach of a malformed entry: by its path where it has a string one, else any file."""
     path = entry.get("path") if isinstance(entry, dict) else None
-    if not isinstance(path, str):
-        return None
-    try:
-        name = _direct_workflow_file(path)
-    except RuntimeError as exc:
-        _entry_fault_only(exc)
-        return _refused_reach(path)
-    return _NOWHERE if name is None else _skeleton(name) or None
+    return _path_reach(path) if isinstance(path, str) else None
 
 
 def _workflow_states(
@@ -282,7 +317,7 @@ def _workflow_states(
         except RuntimeError as exc:
             _entry_fault_only(exc)
             # The message names the path, so a page shift's repeat with another state prints once.
-            faults.setdefault(repr(exc), _Fault(exc, _refused_reach(path)))
+            faults.setdefault(repr(exc), _Fault(exc, _path_reach(path)))
             continue
         if name is None:
             continue
