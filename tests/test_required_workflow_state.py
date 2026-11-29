@@ -439,8 +439,8 @@ _UNCHECKED = (
     "required contexts not checked, because a workflow entry fault may hide the state of workflow"
 )
 
-#: Each spelling the allowlist refuses although nothing about it is a required file: an unrelated
-#: workflow a branch could add, such as one whose name holds a space or an ampersand.
+#: Spellings the allowlist refuses that name no required file: an unrelated workflow a branch
+#: could add, such as one whose name holds a space or an ampersand.
 _STRAY = [
     pytest.param(".github/workflows/Build & Test.yml", id="ampersand-and-spaces"),
     pytest.param(".github/workflows/build test.yml", id="space"),
@@ -470,7 +470,7 @@ def test_a_stray_path_still_reports_a_disabled_required_workflow(
 
 
 @pytest.mark.parametrize("stray", _STRAY)
-def test_a_stray_path_still_reports_an_absent_required_workflow(
+def test_a_stray_path_names_an_absent_required_workflow_as_not_checked(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stray: str
 ) -> None:
     """The other finding kind: a required workflow with no readable entry is still named.
@@ -720,6 +720,36 @@ def test_a_malformed_entry_with_a_canonical_path_marks_only_its_file(
     err = capsys.readouterr().err
     assert f"{_UNCHECKED} {suspect}: " in err, err
     assert f"workflow {absent} not present on the server" in err, err
+
+
+def test_a_malformed_entry_that_cannot_be_active_hides_no_finding(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A null-state duplicate cannot make a disabled file runnable, so the finding still prints."""
+    entries = _active_entries()
+    name = Path(str(entries[0]["path"])).name
+    entries[0] = {**entries[0], "state": "disabled_manually"}
+    dup = {"path": f".github/workflows/{name}", "state": None}
+    _stub_gh(monkeypatch, json.dumps([{"workflows": [*entries, dup]}]))
+    assert main(["--repo", "owner/name"]) == 2
+    err = capsys.readouterr().err
+    assert f"{name}  [state='disabled_manually']" in err, err
+    assert _UNCHECKED not in err, err
+
+
+def test_a_malformed_nested_entry_leaves_an_absence_absent(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A malformed entry on a canonical nested path can be no required file, so it marks none."""
+    entries = _active_entries()
+    name = Path(str(entries[0]["path"])).name
+    kept = [entry for entry in entries if Path(str(entry["path"])).name != name]
+    bad = {"path": ".github/workflows/sub/x.yml", "state": None}
+    _stub_gh(monkeypatch, json.dumps([{"workflows": [*kept, bad]}]))
+    assert main(["--repo", "owner/name"]) == 2
+    err = capsys.readouterr().err
+    assert f"workflow {name} not present on the server" in err, err
+    assert _UNCHECKED not in err, err
 
 
 def test_both_finding_kinds_print_in_one_run(

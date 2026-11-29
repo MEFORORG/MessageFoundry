@@ -34,6 +34,7 @@ USAGE
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import re
 import subprocess
@@ -171,7 +172,7 @@ class _Read(NamedTuple):
     faults: list[RuntimeError]
     #: ``{filename: every state listed}`` for each required file listed with conflicting states.
     conflicted: dict[str, set[str]]
-    #: Files a malformed entry names by a canonical path, so a record of theirs is unread.
+    #: Files a malformed entry names by a canonical path with a state that may read ``active``.
     suspects: set[str]
     #: A refused path, or a malformed entry with no canonical path, was seen: either may be any file.
     unnamed_fault: bool
@@ -216,7 +217,7 @@ def _workflow_states(
             _entry_fault_only(exc)
             # The message names no entry, so the entry joins the key: two different ones count twice.
             faults.setdefault(f"{exc!r} {entry!r}", exc)
-            named = _canonical_path_name(entry)
+            named = _malformed_entry_file(entry)
             if named is None:
                 unnamed_fault = True
             elif named:
@@ -245,16 +246,24 @@ def _entry_fault_only(exc: RuntimeError) -> None:
         raise exc
 
 
-def _canonical_path_name(entry: object) -> str | None:
-    """The direct filename a malformed entry's canonical path names, ``""`` for a canonical other.
+def _malformed_entry_file(entry: object) -> str | None:
+    """The direct file a malformed entry may be an ``active`` record of, or ``""`` for none.
 
-    ``None`` where it has no canonical path, so it may be any file.
+    ``None`` where it has no canonical path, so it may be any file. A state that cannot read
+    ``active`` once stripped cannot make a non-active file runnable, so it marks nothing.
     """
     path = entry.get("path") if isinstance(entry, dict) else None
-    match = _WORKFLOW_PATH.fullmatch(path) if isinstance(path, str) else None
-    if match is None:
+    if not isinstance(path, str):
         return None
-    return match[1] or ""
+    try:
+        name = _direct_workflow_file(path)
+    except RuntimeError as exc:
+        _entry_fault_only(exc)
+        return None
+    state = entry.get("state") if isinstance(entry, dict) else None
+    if name is None or not (isinstance(state, str) and state.strip() == _RUNNABLE):
+        return ""
+    return name
 
 
 def _print_unread(exc: BaseException) -> None:
@@ -401,4 +410,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # Server data reaches stderr through repr(), which keeps printable non-ASCII. On a cp1252
+    # console that would raise and exit 1, the findings code, so escape it instead.
+    if isinstance(sys.stderr, io.TextIOWrapper):
+        sys.stderr.reconfigure(errors="backslashreplace")
     raise SystemExit(main())
