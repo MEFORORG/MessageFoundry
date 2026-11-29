@@ -373,18 +373,18 @@ _T = TypeVar("_T")
 
 class _BackgroundDispatcher(abc.ABC, Generic[_T]):  # noqa: UP046
     """A bounded in-memory queue drained by a single background task — the shared lifecycle behind
-    :class:`NotifierAlertSink` (operator alerts) and the per-user security-event notifier. The queue
-    caps the backlog so a wedged downstream can't grow memory without bound; excess items are dropped
-    with a warning (see :meth:`_enqueue`).
+    each alert transport's queue in :class:`NotifierAlertSink` (operator alerts; one
+    :class:`_TransportLane` per transport, BACKLOG #5907 step 1) and the per-user security-event
+    notifier. The queue caps the backlog so a wedged downstream can't grow memory without bound;
+    excess items are dropped with a warning (see :meth:`_enqueue`).
 
     Subclasses implement :meth:`_handle` for the per-item work. It runs inside the background task,
     must push any blocking I/O off the loop (``asyncio.to_thread``), and must be **best-effort** — it
     swallows its own errors and never raises, since an exception out of ``_handle`` would kill the
     drain loop. It calls the ``delivered`` callback it is given once the item is delivered, which
     takes the item off :attr:`undelivered`; a second call for the same item does nothing.
-    Items are handled one at a time; :class:`NotifierAlertSink` runs each item's sends
-    concurrently inside its :meth:`_handle` (BACKLOG #5907), and a cancel of the drain task is
-    bounded as :meth:`NotifierAlertSink._cut_sends` says. A cancel does not stop a worker thread a
+    Items are handled one at a time; a transport lane's cancel is bounded as
+    :meth:`NotifierAlertSink._cut_sends` says. A cancel does not stop a worker thread a
     send started with ``asyncio.to_thread``, so that runs on to its own timeout.
     Lifecycle: :meth:`start` once an event loop is running (the ASGI lifespan does this),
     :meth:`aclose` on shutdown (enqueues a ``None`` sentinel, drains what's queued, then stops)."""
@@ -421,7 +421,8 @@ class _BackgroundDispatcher(abc.ABC, Generic[_T]):  # noqa: UP046
         """How many items were queued and not yet reported delivered, a count only (BACKLOG
         #5907): an item leaves it when :meth:`_handle` calls its ``delivered`` callback. What
         counts as delivered, and when a call can still come, is each subclass's :meth:`_handle`,
-        for alerts :meth:`NotifierAlertSink._handle`."""
+        for alerts :meth:`NotifierAlertSink._send`, whose sink counts per alert rather than per
+        transport (:attr:`NotifierAlertSink.undelivered`)."""
         return self._undelivered
 
     def start(self) -> None:
@@ -466,15 +467,15 @@ class _BackgroundDispatcher(abc.ABC, Generic[_T]):  # noqa: UP046
 class AlertTransport(Protocol):
     """One delivery channel for an alert event. ``send`` does the actual (blocking) I/O — the
     :class:`NotifierAlertSink` always calls it from a background task, never inline on a worker.
-    Each event's sends run concurrently, one child task per transport the rule selected (BACKLOG
-    #5907), so a send must not rely on a sibling's having run first; each gets its own shallow copy
-    of the event.
+    Each transport drains its own queue on its own task (BACKLOG #5907 step 1), so the transports'
+    sends run concurrently and a send must not rely on another transport's having run first; each
+    gets its own shallow copy of the event.
     A send returns once its channel took the alert and raises when it did not, since
-    :meth:`NotifierAlertSink._handle` counts a send that returned before a drain cancel reached it
+    :meth:`NotifierAlertSink._send` counts a send that returned before a drain cancel reached it
     as delivered (BACKLOG #5907 step 4): a send that swallows its own failure reads as delivered.
     A send that raises ``CancelledError`` before a drain cancel reached it, as
-    :meth:`NotifierAlertSink._handle` decides that, loses that transport's alert, logged, and the
-    cancel ends that send's child task, not its siblings or the drain. A send must end promptly
+    :meth:`NotifierAlertSink._send` decides that, loses that transport's alert, logged, and the
+    cancel ends that send's child task, not the transport's queue task or another transport's. A send must end promptly
     once cancelled: on a drain cancel, one still running past :data:`_DRAIN_CANCEL_GRACE_SECONDS`
     is left running, past ``aclose()``. A send the drain's cancel reached never counts as
     delivered, whether it raises or returns.
@@ -1362,15 +1363,65 @@ class _ClearedState:
             self.control = earlier.control
 
 
-class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
-    """:class:`AlertSink` that fans each event out to one or more :class:`AlertTransport` on a
-    background task, with a per-(event, connection) re-alert throttle. An optional :class:`AlertRuleSet`
-    (ADR 0014) refines each event's severity, which transports fire, the cooldown, and suppression;
-    with no rules the behaviour is byte-identical (every event → every transport, global throttle).
+@dataclass(frozen=True, eq=False, repr=False)
+class _LaneItem:
+    """One alert queued for one transport (BACKLOG #5907 step 1). No repr: it carries the alert,
+    whose text must not reach a log line (CLAUDE.md section 9)."""
 
-    Each event goes to its transports concurrently (BACKLOG #5907), so a slow transport does not
-    hold the event being handled from a healthy one. Events are still handled one at a time, so an
-    event queued behind a slow transport waits for it, and a drain cut while it waits loses those.
+    event: dict[str, Any]
+    recipients: list[str] | None
+    context: dict[str, Any]
+    #: The alert's own one-shot callback, shared by every transport the alert went to, so the
+    #: first send that takes the alert takes it off :attr:`NotifierAlertSink.undelivered`.
+    delivered: Callable[[], None]
+
+
+class _TransportLane(_BackgroundDispatcher[_LaneItem]):
+    """One alert transport's bounded queue and the task that drains it (BACKLOG #5907 step 1), so a
+    hung or slow transport holds back only the alerts queued for it. The sink fans each alert out
+    to the lane of every transport its rule selected (:meth:`NotifierAlertSink._emit`) and drives
+    the lanes' close itself (:meth:`NotifierAlertSink.aclose`), never this class's ``aclose``."""
+
+    def __init__(
+        self, sink: NotifierAlertSink, transport: AlertTransport, *, max_queue: int
+    ) -> None:
+        super().__init__(max_queue=max_queue)
+        self._sink = sink
+        self.transport = transport
+        #: Alerts this transport's full queue refused, over the sink's life.
+        self.dropped = 0
+
+    def start(self) -> None:
+        """Start the drain, or start it again when it has ended, cancelled or raising, so a later
+        alert for this transport is not left on a queue nothing drains. An ended task's exception
+        is read here and logged by type only, so asyncio never logs it unretrieved with its text."""
+        task = self._task
+        if task is not None and task.done():
+            self._task = None
+            if not task.cancelled() and (exc := task.exception()) is not None:
+                log.warning(
+                    "alert transport %s queue task had ended with %s; starting it again",
+                    self.transport.name,
+                    type(exc).__name__,
+                )
+        super().start()
+
+    async def _handle(self, item: _LaneItem, delivered: Callable[[], None]) -> None:
+        await self._sink._send(self.transport, item, delivered)
+
+
+class NotifierAlertSink:
+    """:class:`AlertSink` that fans each event out to one or more :class:`AlertTransport`, with a
+    per-(event, connection) re-alert throttle. An optional :class:`AlertRuleSet` (ADR 0014) refines
+    each event's severity, which transports fire, the cooldown, and suppression; with no rules the
+    behaviour is byte-identical (every event → every transport, global throttle).
+
+    Each transport has its own bounded queue and background task (BACKLOG #5907 step 1): an emit
+    puts the alert on the queue of each transport its rule selected, so a hung or slow transport
+    holds back only the alerts queued for it, never a healthy transport's. A full queue refuses
+    the alert for that transport only, counted (:attr:`transport_dropped`) and logged. Each queue
+    holds up to ``max_queue`` alerts, so the sink holds up to ``max_queue`` times the number of
+    transports, plus one send in flight per transport and any send a cut left running.
 
     The emit methods are synchronous and return immediately (enqueue only). Call :meth:`start` once a
     loop is running (the ASGI lifespan does this) and :meth:`aclose` on shutdown."""
@@ -1382,9 +1433,21 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         realert_seconds: float = 300.0,
         rules: Sequence[AlertRule] | None = None,
         store: _AlertStateStore | None = None,
+        max_queue: int = _MAX_QUEUE,
     ) -> None:
-        super().__init__()
+        if max_queue < 1:
+            # asyncio.Queue reads a bound of 0 or less as none, which would undo the memory bound.
+            raise ValueError(f"max_queue must be at least 1, not {max_queue}")
         self._transports = transports
+        self._lanes = [_TransportLane(self, t, max_queue=max_queue) for t in transports]
+        # Alerts queued for at least one transport, in flight, or handled, and not yet taken by
+        # any (BACKLOG #5907 step 4): one count per alert, whatever the number of its transports.
+        # api.app's startup unwind (_unwind_failed_start) logs it after its close.
+        self._undelivered = 0
+        # Set while aclose runs, so a start() then is a no-op, as on a sink with one drain.
+        self._closing = False
+        # Whether start() ran since the last close ended, a sink with no transport included.
+        self._started = False
         self._realert_seconds = realert_seconds
         self._rules = AlertRuleSet(rules or [])
         self._last_sent: dict[str, float] = {}
@@ -2420,17 +2483,97 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
             return  # a rule/tier suppressed the NOTIFICATION (any control action already dispatched above)
         event["ts"] = time.time()
         event["severity"] = severity  # carried in the payload (webhook JSON / email subject)
-        if transports is not None:
-            event["_transports"] = list(transports)  # internal routing; popped before send
-        if recipients is not None:
-            # #146: per-rule EMAIL recipient override — an internal routing key popped in _handle before
-            # any send, so the webhook payload NEVER carries recipient addresses (defense also in _post).
-            event["_recipients"] = list(recipients)
-        # #138: the email-template context (rule label + effective cooldown) — internal ``_``-keys popped
-        # in _handle into the render context, so they never cross the webhook wire (_post strips ``_*``).
-        event["_rule_id"] = decision.rule_id or ""
-        event["_cooldown_seconds"] = cooldown
-        self._enqueue(event, dropped=f"{event['type']} for {event['connection']!r}")
+        # #5021: a reason kept off the wire. _record_state already read it above.
+        event.pop("_detail", None)
+        # #146: the per-rule EMAIL recipient override and #138's email-template context (rule label
+        # + effective cooldown) ride beside the event, never in it, so the webhook payload never
+        # carries recipient addresses (defense also in _post) or the internal keys.
+        context = {"rule_id": decision.rule_id or "", "cooldown_seconds": cooldown}
+        self._fan_out(
+            event,
+            targets=None if transports is None else list(transports),
+            recipients=None if recipients is None else list(recipients),
+            context=context,
+        )
+
+    def _fan_out(
+        self,
+        event: dict[str, Any],
+        *,
+        targets: list[str] | None,
+        recipients: list[str] | None,
+        context: dict[str, Any],
+    ) -> None:
+        """Put the alert on the queue of each transport ``targets`` names (None = all), each with a
+        shallow copy of its own, so a key one transport or the observer adds or drops cannot reach
+        a sibling (BACKLOG #5907 step 1). A full queue refuses it for that transport only, counted
+        in :attr:`transport_dropped` and logged by transport and event type, never the alert's
+        text. The alert counts in :attr:`undelivered` once when at least one queue took it."""
+        lanes = [lane for lane in self._lanes if targets is None or lane.transport.name in targets]
+        if not lanes:
+            # Not reached through notifier_from_settings today: it builds no sink without a
+            # transport, its cross-check refuses a rule naming an unconfigured one, and _emit
+            # queues nothing for an empty transport list. A sink built by hand can get here. It
+            # counts as undelivered, as an alert handled without being delivered.
+            log.warning(
+                "alert %s/%r selected no configured transport and was not sent",
+                event.get("type"),
+                event.get("connection"),
+            )
+            self._undelivered += 1
+            return
+        delivered = self._one_shot_delivered()
+        queued = False
+        for lane in lanes:
+            item = _LaneItem(dict(event), recipients, context, delivered)
+            if lane._enqueue(item, dropped=None):
+                queued = True
+                continue
+            lane.dropped += 1
+            log.warning(
+                "alert transport %s queue full; dropping a %s alert for it (%d dropped on it)",
+                lane.transport.name,
+                event.get("type"),
+                lane.dropped,
+            )
+        if queued:
+            self._undelivered += 1
+
+    def _one_shot_delivered(self) -> Callable[[], None]:
+        """The ``delivered`` callback for one alert: its first call takes the alert off
+        :attr:`undelivered`, and any later call, from another of its transports, does nothing."""
+        counted = False
+
+        def delivered() -> None:
+            nonlocal counted
+            if not counted:
+                counted = True
+                self._undelivered -= 1
+
+        return delivered
+
+    @property
+    def undelivered(self) -> int:
+        """How many alerts were queued for at least one transport and not yet reported delivered,
+        a count only (BACKLOG #5907): an alert leaves it when the first of its sends takes it, as
+        :meth:`_send` decides that."""
+        return self._undelivered
+
+    @property
+    def transport_dropped(self) -> dict[str, int]:
+        """Per transport name, how many alerts its full queue refused, over the sink's life
+        (BACKLOG #5907 step 1). An alert refused by every queue it went to is lost; one refused by
+        some still goes to the others."""
+        return {lane.transport.name: lane.dropped for lane in self._lanes}
+
+    def start(self) -> None:
+        """Start each transport's drain task once an event loop is running (the ASGI lifespan
+        does this), and start again any that ended. A no-op while :meth:`aclose` runs."""
+        if self._closing:
+            return
+        self._started = True
+        for lane in self._lanes:
+            lane.start()
 
     def _keep_rollup(self, key: str) -> None:
         """Mark a rollup key as the most recently emitted, and drop the cooldown and occurrence
@@ -2715,25 +2858,52 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         self._control_stopped = True
 
     async def aclose(self) -> None:
-        """Drain and stop the delivery task, then cancel the control tasks still running when the
-        drain wait ends and wait for each to end (BACKLOG #5909). The lifespan closes this sink
-        after engine.stop(), so such a task can only meet a stopped runner. Runs even when the sink
-        was never started. A close cancelled while its sentinel waits on a full queue cancels the
-        delivery task too and waits for it (BACKLOG #5907), so the startup unwind's cut does not
-        leave the drain running after the store closed; a send that outlives the drain's grace is
-        still left running (:meth:`_cut_sends`). A cut close of the security notifier cancels
-        its drain too, and then starts recording, where it has an audit sink, each notice the cut
-        left unsent (BACKLOG #6832); a write that meets the closed store is lost."""
-        drain = self._task
+        """Drain and stop every transport's task, then cancel the control tasks still running
+        when the drain wait ends and wait for each to end (BACKLOG #5909). The lifespan closes this
+        sink after engine.stop(), so such a task can only meet a stopped runner. Runs even when
+        the sink was never started; what was queued then stays queued for a later start.
+
+        Each running task's sentinel goes on its queue before the first await, so an alert emitted
+        once the close has begun stays queued for a later start rather than being sent by this
+        close, as with one drain. The close waits for every task to end, so one transport's task
+        that ended, cancelled or raising, does not cut a healthy one: once all have ended, the
+        close logs each such end by type and raises the first exception one ended with, or else
+        a ``CancelledError`` for one cancelled from elsewhere. A task already ended is not given
+        a sentinel, so a full queue nothing drains cannot hang the close.
+
+        A close cancelled, while a sentinel waits on a full queue or while a task drains, cancels
+        every transport's task and waits for each (BACKLOG #5907), so the startup unwind's cut
+        does not leave a drain running after the store closed; a send that outlives the drain's
+        grace is still left running (:meth:`_cut_sends`)."""
+        self._closing = True
+        lanes = [(lane, lane._task) for lane in self._lanes if lane._task is not None]
         try:
-            await super().aclose()
+            ends: list[Awaitable[None]] = []
+            for lane, task in lanes:
+                if task.done():
+                    continue
+                try:
+                    lane._queue.put_nowait(None)  # sentinel: drain what's queued, then stop
+                except asyncio.QueueFull:
+                    ends.append(self._end_lane(lane, task, placed=False))
+                else:
+                    ends.append(self._end_lane(lane, task, placed=True))
+            if ends:
+                await asyncio.gather(*ends)
+            self._raise_lane_ends(lanes)
         finally:
             try:
-                if drain is not None and not drain.done():
-                    drain.cancel()
-                    self._task = None
-                    await asyncio.gather(drain, return_exceptions=True)
+                cut = [task for _, task in lanes if not task.done()]
+                for task in cut:
+                    task.cancel()
+                if cut:
+                    await asyncio.gather(*cut, return_exceptions=True)
             finally:
+                for lane, task in lanes:
+                    if lane._task is task:
+                        lane._task = None
+                self._closing = False
+                self._started = False
                 # In a finally of its own (BACKLOG #5907 step 3), so a second cancel landing on
                 # the drain's wait still cancels the control tasks dispatched before the drain wait
                 # ends. Read after that wait, so a task dispatched during it is cancelled too.
@@ -2746,6 +2916,42 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
                         len(pending),
                     )
                     await asyncio.gather(*pending, return_exceptions=True)
+
+    @staticmethod
+    async def _end_lane(lane: _TransportLane, task: asyncio.Task[None], *, placed: bool) -> None:
+        """Wait for one transport's task to end on its sentinel. A sentinel that found the queue
+        full waits for room, or for the task to end without it, whichever comes first, so a task
+        that ends with its queue full cannot hold the close. Never raises but for a cancel."""
+        if not placed:
+            put = asyncio.ensure_future(lane._queue.put(None))
+            try:
+                await asyncio.wait({put, task}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                if not put.done():
+                    put.cancel()
+        await asyncio.wait({task})
+
+    @staticmethod
+    def _raise_lane_ends(lanes: list[tuple[_TransportLane, asyncio.Task[None]]]) -> None:
+        """Once every transport's task has ended, log each that ended cancelled or raising, by
+        type only (CLAUDE.md section 9), and raise the first exception, or else a cancel."""
+        first: BaseException | None = None
+        cancelled = False
+        for lane, task in lanes:
+            if task.cancelled():
+                cancelled = True
+                log.warning("alert transport %s queue task ended cancelled", lane.transport.name)
+            elif (exc := task.exception()) is not None:
+                log.warning(
+                    "alert transport %s queue task ended with %s",
+                    lane.transport.name,
+                    type(exc).__name__,
+                )
+                first = first or exc
+        if first is not None:
+            raise first
+        if cancelled:
+            raise asyncio.CancelledError
 
     def _dispatch_control(
         self, action: str, target: str, *, default_target: bool, log_skip: bool = True
@@ -2799,31 +3005,26 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         life (BACKLOG #5907): a count only, read at least by api.app's startup unwind."""
         return self._sends_cut
 
-    async def _handle(self, event: dict[str, Any], delivered: Callable[[], None]) -> None:
-        """Send the event to each transport its rule selected (BACKLOG #5907).
+    async def _send(
+        self, transport: AlertTransport, item: _LaneItem, lane_delivered: Callable[[], None]
+    ) -> None:
+        """Send one alert to one transport, from that transport's own task (BACKLOG #5907 step 1).
 
-        The rule for :attr:`undelivered` (step 4): the alert leaves it when a selected transport's
-        send returns before the drain's cancel reaches that send, at the first such return in
-        time, the point at which the delivery observer is told, whatever its siblings do or when.
-        A sibling that failed fast and one the drain's cancel cut count alike. A send the cancel
-        reached does not count, whether it then raised or swallowed the cancel and returned,
-        since nothing tells a send that took the alert from one that gave up. So a send left
-        running past the cut's grace never takes the alert off, and a send through
+        The rule for :attr:`undelivered` (step 4): the alert leaves it when one of its transports'
+        sends returns before that transport task's cancel reaches the send, at the first such
+        return in time, the point at which the delivery observer is told, whatever its other
+        transports do or when. A transport that failed fast and one a cancel cut count alike. A
+        send the cancel reached does not count, whether it then raised or swallowed the cancel
+        and returned, since nothing tells a send that took the alert from one that gave up. So a
+        send left running past the cut's grace never takes the alert off, and a send through
         ``asyncio.to_thread``, as at least :class:`WebhookTransport`'s and
         :class:`EmailTransport`'s are, ends at once on the cancel while its worker thread runs on,
         and a delivery that thread then makes is not counted."""
-        targets = event.pop("_transports", None)  # a rule's transport subset (None = all)
-        # #146: pop the per-rule EMAIL recipient override BEFORE the fan-out so it never reaches the
-        # webhook (which serializes the event to JSON); only the email transport consumes it.
-        recipients = event.pop("_recipients", None)
-        # #5021: a reason kept off the wire. _record_state already read it in _emit.
-        event.pop("_detail", None)
-        # #138: pop the email-template context (rule label + effective cooldown) into a side mapping so the
-        # event delivered to every transport is clean (no internal ``_``-keys); only the email uses it.
-        context = {
-            "rule_id": event.pop("_rule_id", ""),
-            "cooldown_seconds": event.pop("_cooldown_seconds", None),
-        }
+        event, recipients, context = item.event, item.recipients, item.context
+
+        def delivered() -> None:
+            lane_delivered()
+            item.delivered()
 
         # The sends the drain's cancel reached while they ran, filled by _cut_sends before it
         # passes the cancel on: none of them counts as delivered, whatever it then does. The
@@ -2837,10 +3038,11 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         logged_cancel: set[asyncio.Task[None] | None] = set()
 
         async def deliver(transport: AlertTransport) -> None:
-            # A shallow copy per send: the sends run at once, some in worker threads, so a top-level
-            # key a transport or the observer adds or drops cannot break a sibling iterating its own.
-            # The values, recipients and context stay shared, and every transport only reads them.
-            sent = dict(event)
+            # The item's event is this transport's own shallow copy (_fan_out): the transports'
+            # sends run at once, some in worker threads, so a top-level key a transport or the
+            # observer adds or drops cannot break another iterating its own. The values,
+            # recipients and context stay shared, and every transport only reads them.
+            sent = event
             try:
                 await transport.send(sent, recipients=recipients, context=context)
             except asyncio.CancelledError:
@@ -2911,22 +3113,12 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
                 except Exception:
                     log.warning("alert delivery observer failed", exc_info=True)
 
-        # BACKLOG #5907: concurrently, one child task per transport the rule selected, waiting for
-        # every send to end. A drain cancel is the one case bounded by _DRAIN_CANCEL_GRACE_SECONDS,
-        # whose comment says why. (The _BackgroundDispatcher docstring says what a cancel does not
-        # stop.)
-        chosen = [t for t in self._transports if targets is None or t.name in targets]
-        if not chosen:
-            # Not reached through notifier_from_settings today: it builds no sink without a
-            # transport, its cross-check refuses a rule naming an unconfigured one, and _emit
-            # enqueues nothing for an empty transport list. A sink built by hand can get here.
-            log.warning(
-                "alert %s/%r selected no configured transport and was not sent",
-                event.get("type"),
-                event.get("connection"),
-            )
-            return
-        sends = [asyncio.create_task(deliver(t), name=t.name) for t in chosen]
+        # BACKLOG #5907: the send runs as a child task the transport's own task waits on, so a
+        # cancel of that task is bounded by _DRAIN_CANCEL_GRACE_SECONDS, whose comment says why,
+        # even for a send that swallows it. (The _BackgroundDispatcher docstring says what a
+        # cancel does not stop.)
+        chosen = [transport]
+        sends = [asyncio.create_task(deliver(transport), name=transport.name)]
         try:
             await asyncio.wait(sends)
         except asyncio.CancelledError:

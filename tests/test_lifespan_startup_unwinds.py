@@ -201,7 +201,7 @@ def _probed_app(
         async def _aclose() -> None:
             # Recorded only for a sink that was started, so it reads that the drain ran, which a
             # never-started sink's empty task would not show.
-            if sink._task is not None:
+            if sink._started:
                 opened.notifier_drained = True
             await real_aclose()
 
@@ -210,7 +210,7 @@ def _probed_app(
 
         async def _drain_state(timeout: float) -> None:
             # After the delivery drain, so an alert-state write it scheduled is waited for.
-            opened.state_drained_after_close = sink._task is None
+            opened.state_drained_after_close = not sink._started
             await real_drain_state(timeout)
 
         sink.drain_state = _drain_state
@@ -239,7 +239,7 @@ def _probed_app(
 
 async def _close_leftovers(opened: _Opened) -> None:
     # Red, the lifespan left these open; close them so the test process can still exit.
-    if opened.notifier is not None and opened.notifier._task is not None:
+    if opened.notifier is not None and opened.notifier._started:
         await opened.notifier.aclose()
     if opened.store is not None and not opened.store_closed:
         await opened.store.close()
@@ -288,7 +288,7 @@ async def test_a_raise_in_an_unguarded_startup_span_closes_the_store_and_notifie
         # The control: the probe fired after the store opened, so there was a store to close.
         assert opened.store is not None
         assert opened.store_closed, f"{probe}: the store was left open"
-        assert opened.notifier is not None and opened.notifier._task is None, (
+        assert opened.notifier is not None and not opened.notifier._started, (
             f"{probe}: the notifier's drain task was left running"
         )
         # Even where the probe fired before the notifier's own start: it is started and drained.
@@ -324,7 +324,7 @@ async def test_a_cancel_in_an_unguarded_startup_span_closes_the_store_and_notifi
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(task, 10.0)
         assert opened.store_closed, "a cancel left the store open"
-        assert opened.notifier is not None and opened.notifier._task is None
+        assert opened.notifier is not None and not opened.notifier._started
         assert opened.notifier_drained
         assert opened.state_drained_after_close
         assert opened.engine_stops == 0
@@ -358,6 +358,11 @@ _UNWIND_BUDGET_SECONDS = 8.0
 #: How long the notifier's own drain wait runs before it cuts the drain. A healthy or fast-failing
 #: send must end inside it, so it is not cut finer than a loaded runner can schedule.
 _DRAIN_WAIT_SECONDS = 1.0
+
+
+def _no_lane_tasks(sink: NotifierAlertSink) -> bool:
+    """Whether no transport's task is held (BACKLOG #5907 step 1: each has its own)."""
+    return all(lane._task is None for lane in sink._lanes)
 
 
 def _pin_the_drain_wait(
@@ -421,7 +426,7 @@ async def test_a_hung_notifier_transport_does_not_keep_the_store_open(
     assert "IB_TEST_ADT" not in caplog.text
     # The teardown did not also cut the step: the notifier's own wait ended first.
     assert "cutting it" not in caplog.text
-    assert sink._task is None
+    assert _no_lane_tasks(sink)
 
 
 class _HealthyEmail:
@@ -441,8 +446,9 @@ async def test_a_blackholed_webhook_does_not_stop_the_email_in_the_unwind(
 ) -> None:
     """BACKLOG #5907: the notifier sent each alert to its transports in turn, webhook first, so a
     blackholed webhook held the email until the unwind cut the drain, and the refusal alert never
-    reached a healthy relay. The alert being handled now reaches the email; an alert queued behind
-    it still waits on the webhook and is lost to the cut, which the count reports."""
+    reached a healthy relay. Each transport now drains its own queue (step 1), so the email takes
+    the alert queued behind the hung webhook send too. Red on origin/main, where it waited for the
+    webhook and was lost to the cut."""
     _pin_the_drain_wait(monkeypatch)
     webhook, email = _BlackholedTransport(), _HealthyEmail()
     sink = NotifierAlertSink([webhook, email])  # notifier_from_settings's order
@@ -457,11 +463,12 @@ async def test_a_blackholed_webhook_does_not_stop_the_email_in_the_unwind(
     caplog.set_level(logging.WARNING)
     await asyncio.wait_for(appmod._unwind_failed_start(store, sink), 30.0)
     assert webhook.entered.is_set()  # the control: the webhook did hang
-    assert [e["connection"] for e in email.events] == ["IB_TEST_ADT"]
-    # The email took the first, so only the second, which no transport took, is counted.
-    assert sink.undelivered == 1
-    assert "1 alert(s) not confirmed delivered" in caplog.text  # the notifier's own wait cut it
-    assert "cutting it" not in caplog.text  # and the teardown did not
+    assert [e["connection"] for e in email.events] == ["IB_TEST_ADT", "IB_TEST_ORU"]
+    # The email took both, so none is counted; the cut of the hung send is still logged.
+    assert sink.undelivered == 0
+    # The notifier's own wait cut the hung send, and the teardown did not.
+    assert "cutting 1 running send(s); 0 alert(s) not confirmed delivered" in caplog.text
+    assert "cutting it" not in caplog.text
 
 
 @pytest.mark.parametrize("webhook_first", [True, False], ids=["webhook-first", "email-first"])
@@ -594,7 +601,7 @@ async def test_a_send_that_swallows_the_cut_and_returns_does_not_count_as_delive
     sink.start()
     sink.connection_stopped("IB_TEST_ADT", detail="probe")
     await asyncio.wait_for(webhook.entered.wait(), 5.0)
-    task = sink._task
+    task = sink._lanes[0]._task
     assert task is not None
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -634,7 +641,7 @@ async def test_a_send_cancelled_on_its_own_in_the_drain_cancels_pass_is_logged_a
     sink.start()
     sink.connection_stopped("IB_TEST_ADT", detail="probe")
     await asyncio.wait_for(email.entered.wait(), 5.0)
-    task = sink._task
+    task = sink._lanes[0]._task
     assert task is not None
     email.release.set()  # the send resumes ahead of the drain, in the same pass as its cancel
     task.cancel()
@@ -677,7 +684,7 @@ async def test_an_external_cancel_in_the_drain_cancels_pass_still_ends_the_send_
     sink.start()
     sink.connection_stopped("IB_TEST_ADT", detail="probe")
     await asyncio.wait_for(webhook.entered.wait(), 5.0)
-    drain = sink._task
+    drain = sink._lanes[0]._task
     assert drain is not None
     (child,) = [t for t in asyncio.all_tasks() if t.get_name() == "webhook" and not t.done()]
     child.cancel()  # the external canceller, ahead of the drain in the same pass
@@ -721,7 +728,7 @@ async def test_a_send_that_returns_before_the_cut_reaches_it_counts_though_it_ca
     sink.start()
     sink.connection_stopped("IB_TEST_ADT", detail="probe")
     await asyncio.wait_for(asyncio.gather(webhook.entered.wait(), email.entered.wait()), 5.0)
-    task = sink._task
+    task = sink._lanes[0]._task
     assert task is not None
     email.release.set()  # the email's send resumes in the same pass as the drain's cancel
     task.cancel()
@@ -743,7 +750,7 @@ async def test_a_send_left_past_the_cut_does_not_count_when_it_returns() -> None
     sink.connection_stopped("IB_TEST_ADT", detail="probe")
     try:
         await asyncio.wait_for(email.entered.wait(), 5.0)
-        task = sink._task
+        task = sink._lanes[0]._task
         assert task is not None
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -847,19 +854,18 @@ async def test_a_close_cancelled_on_a_full_queue_still_stops_the_drain() -> None
     """BACKLOG #5907: an alert notifier close cancelled while its sentinel waited on a full queue
     left the drain task delivering, so the unwind's cut did not stop it."""
     transport = _BlackholedTransport()
-    sink = NotifierAlertSink([transport])
-    sink._queue = asyncio.Queue(maxsize=1)  # full after one queued alert
+    sink = NotifierAlertSink([transport], max_queue=1)  # full after one queued alert
     sink.start()
     sink.connection_stopped("IB_TEST_ADT", detail="probe")
     await asyncio.wait_for(transport.entered.wait(), 10.0)
     sink.connection_stopped("IB_TEST_ORU", detail="probe")  # fills the queue
-    task = sink._task
+    task = sink._lanes[0]._task
     assert task is not None
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(sink.aclose(), 0.2)
     # Waited for inside the close, so it has ended by the time the close returns.
     assert task.cancelled()
-    assert sink._task is None
+    assert _no_lane_tasks(sink)
 
 
 # --- BACKLOG #5907: the spans the startup guard still left uncovered ------------------------------
@@ -876,8 +882,8 @@ def _track_drains(
 
     def _start() -> None:
         real_start()
-        if sink._task is not None and sink._task not in drains:
-            drains.append(sink._task)
+        made = [lane._task for lane in sink._lanes]
+        drains.extend(task for task in made if task is not None and task not in drains)
 
     sink_any: Any = sink
     sink_any.start = _start
@@ -1060,8 +1066,9 @@ async def test_a_cut_beside_a_transport_that_took_the_alert_is_logged_at_a_zero_
         await webhook.entered.wait()
         while not email.events:
             await asyncio.sleep(0)
-        assert sink._task is not None
-        sink._task.cancel()
+        lane = sink._lanes[0]._task  # the webhook's own task runs its hung send
+        assert lane is not None
+        lane.cancel()
 
     canceller = asyncio.create_task(_cancel_the_drain()) if cancel_elsewhere else None
     caplog.set_level(logging.ERROR)
@@ -1245,8 +1252,9 @@ async def test_a_cancel_from_elsewhere_is_not_reported_as_a_cut(
     async def _cancel_elsewhere() -> None:
         await transport.entered.wait()
         if target == "the drain task":
-            assert sink._task is not None
-            sink._task.cancel()
+            lane = sink._lanes[0]._task  # the transport's own task runs the hung send
+            assert lane is not None
+            lane.cancel()
             return
         steps = [
             t
@@ -1422,7 +1430,7 @@ async def test_a_raising_seal_page_disarm_does_not_skip_the_teardown(
         assert "the seal page disarm failed; continuing the teardown" in caplog.text
         assert opened.store_closed, "the store was left open"
         assert opened.engine_stops == 1
-        assert opened.notifier is not None and opened.notifier._task is None
+        assert opened.notifier is not None and not opened.notifier._started
     finally:
         await _close_leftovers(opened)
 
@@ -1461,7 +1469,7 @@ async def test_a_cancel_in_each_awaited_startup_span_closes_the_store_and_propag
             await asyncio.wait_for(task, 20.0)
         assert task.cancelled(), f"{probe}: the cancel did not propagate"
         assert opened.store_closed, f"{probe}: a cancel left the store open"
-        assert opened.notifier is not None and opened.notifier._task is None
+        assert opened.notifier is not None and not opened.notifier._started
         assert opened.notifier_drained
         assert opened.state_drained_after_close
         assert opened.engine_stops == 0

@@ -45,6 +45,24 @@ class _RecordingTransport:
         self.events.append(event)
 
 
+def _no_lane_tasks(sink: NotifierAlertSink) -> bool:
+    """Whether no transport's task is held (BACKLOG #5907 step 1: each has its own)."""
+    return all(lane._task is None for lane in sink._lanes)
+
+
+async def _end_lane_tasks(sink: NotifierAlertSink) -> None:
+    """Cancel and await every transport task a failed test left running."""
+    tasks = [lane._task for lane in sink._lanes if lane._task is not None]
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _queued(sink: NotifierAlertSink) -> int:
+    """How many alert copies the transports' queues hold, in all."""
+    return sum(lane._queue.qsize() for lane in sink._lanes)
+
+
 async def _drain(sink: NotifierAlertSink) -> None:
     """Start, let the dispatch task run, then close (which drains the queue)."""
     sink.start()
@@ -138,11 +156,9 @@ async def test_a_hung_transport_does_not_hold_the_alert_from_a_healthy_one() -> 
         with pytest.raises(TimeoutError):
             await asyncio.wait_for(sink.aclose(), 0.2)
         assert hung.cancelled
-        assert sink._task is None
+        assert _no_lane_tasks(sink)
     finally:
-        if sink._task is not None:
-            sink._task.cancel()
-            await asyncio.gather(sink._task, return_exceptions=True)
+        await _end_lane_tasks(sink)
 
 
 async def test_a_failing_transport_does_not_stop_a_slower_sibling() -> None:
@@ -236,9 +252,7 @@ async def test_a_lost_send_is_logged_while_a_sibling_still_hangs(
         assert hung.cancelled
         assert caplog.text.count("alert transport email was cancelled") == 1
     finally:
-        if sink._task is not None:
-            sink._task.cancel()
-            await asyncio.gather(sink._task, return_exceptions=True)
+        await _end_lane_tasks(sink)
 
 
 async def test_a_cut_drain_waits_for_every_send_to_finish_its_cancel_cleanup() -> None:
@@ -272,11 +286,9 @@ async def test_a_cut_drain_waits_for_every_send_to_finish_its_cancel_cleanup() -
         # The control: the quick send's cancel had ended before the slow cleanup finished.
         assert quick_ended_first == [True]
         assert cleanup_done.is_set()
-        assert sink._task is None
+        assert _no_lane_tasks(sink)
     finally:
-        if sink._task is not None:
-            sink._task.cancel()
-            await asyncio.gather(sink._task, return_exceptions=True)
+        await _end_lane_tasks(sink)
 
 
 async def test_a_send_that_swallows_the_cancel_does_not_hold_a_cut_close(
@@ -313,7 +325,7 @@ async def test_a_send_that_swallows_the_cancel_does_not_hold_a_cut_close(
         assert sink._left_sends and not any(t.done() for t in sink._left_sends)  # and still runs
         # The bound and one grace, with slack for a loaded runner, under the 1.22 s measured.
         assert elapsed < bound + _DRAIN_CANCEL_GRACE_SECONDS + 0.5, elapsed
-        assert sink._task is None
+        assert _no_lane_tasks(sink)
         left = [r for r in caplog.records if "alert send task(s) still running" in r.getMessage()]
         assert left and left[0].levelname == "WARNING", caplog.text
         assert "1 alert send task(s)" in left[0].getMessage()
@@ -321,9 +333,7 @@ async def test_a_send_that_swallows_the_cancel_does_not_hold_a_cut_close(
     finally:
         release.set()
         await asyncio.sleep(0.05)
-        if sink._task is not None:
-            sink._task.cancel()
-            await asyncio.gather(sink._task, return_exceptions=True)
+        await _end_lane_tasks(sink)
 
 
 async def test_a_second_cancel_during_the_drain_wait_still_cancels_control_tasks(
@@ -348,8 +358,7 @@ async def test_a_second_cancel_during_the_drain_wait_still_cancels_control_tasks
                     cut.set()
 
     stubborn = _Swallows("webhook")
-    sink = NotifierAlertSink([stubborn])
-    sink._queue = asyncio.Queue(maxsize=1)  # full after one queued alert
+    sink = NotifierAlertSink([stubborn], max_queue=1)  # full after one queued alert
     restarting = asyncio.Event()
 
     async def _hung_restart(action: str, target: str, *, default_target: bool) -> None:
@@ -358,7 +367,7 @@ async def test_a_second_cancel_during_the_drain_wait_still_cancels_control_tasks
 
     sink.set_control_callback(_hung_restart)
     sink.start()
-    drain = sink._task
+    drain = sink._lanes[0]._task
     assert drain is not None
     sink._dispatch_control("restart", "IB_TEST_ADT", default_target=False)
     [control] = list(sink._control_tasks)
@@ -370,7 +379,7 @@ async def test_a_second_cancel_during_the_drain_wait_still_cancels_control_tasks
         sink.connection_stopped("IB_TEST_ORU", detail="probe")  # fills the queue
         # The premise: the close's sentinel waits on the put, not on the drain. With room for it,
         # the first cancel reaches the drain through the close's own wait, and main passes too.
-        assert sink._queue.full()
+        assert sink._lanes[0]._queue.full()
 
         # The first cancel lands on the sentinel's put, so the close cuts the drain and waits.
         close = asyncio.create_task(sink.aclose())
@@ -419,7 +428,7 @@ async def test_a_repeat_drain_cancel_reaches_a_send_in_its_cancel_cleanup(
     slow = _LongCleanup("email")
     sink = NotifierAlertSink([slow])
     sink.start()
-    drain = sink._task
+    drain = sink._lanes[0]._task
     assert drain is not None
     sink.connection_stopped("OB_X", detail="boom")
     await asyncio.wait_for(slow.entered.wait(), 5.0)
@@ -823,7 +832,7 @@ def test_rollup_state_is_kept_for_the_most_recent_rollups_only(
     clock = _Clock()
     monkeypatch.setattr(alert_sinks, "time", clock)
     monkeypatch.setattr(alert_sinks, "_ROLLUP_KEYS_KEPT", 3, raising=False)
-    sink = NotifierAlertSink([], realert_seconds=300.0)
+    sink = NotifierAlertSink([_RecordingTransport("email")], realert_seconds=300.0)
     for i in range(50):
         _page(sink, f"{_ROLLUP}:{i:016x}")
         clock.mono += 1.0
@@ -832,11 +841,11 @@ def test_rollup_state_is_kept_for_the_most_recent_rollups_only(
     # The control: a rollup among those kept is still throttled inside its cooldown, and counted.
     same = f"{_ROLLUP}:{'a' * 16}"
     _page(sink, same)
-    queued = sink._queue.qsize()
+    queued = _queued(sink)
     _page(sink, f"{_ROLLUP}:{'b' * 16}")
     clock.mono += 299.0
     _page(sink, same)
-    assert sink._queue.qsize() == queued + 1, "a rollup inside its cooldown paged again"
+    assert _queued(sink) == queued + 1, "a rollup inside its cooldown paged again"
     clock.mono += 10_000.0  # quiet far past its cooldown: its count still builds
     _page(sink, same)
     assert sink._occurrences[f"ad_reconcile_aborted:{same}"] == 3

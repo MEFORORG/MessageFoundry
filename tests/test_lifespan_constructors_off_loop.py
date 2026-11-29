@@ -54,7 +54,7 @@ def _app(
         real_aclose = sink.aclose
 
         async def _aclose() -> None:
-            if sink._task is not None:
+            if sink._started:
                 seen.notifier_drained = True
             await real_aclose()
 
@@ -110,7 +110,7 @@ async def _close_leftovers(seen: _Seen) -> None:
     # Red, the lifespan left these open; close them so the test process can still exit.
     if seen.security_notifier is not None and seen.security_notifier._task is not None:
         await seen.security_notifier.aclose()
-    if seen.notifier is not None and seen.notifier._task is not None:
+    if seen.notifier is not None and seen.notifier._started:
         await seen.notifier.aclose()
     if seen.store is not None and not seen.store_closed:
         await seen.store.close()
@@ -127,7 +127,7 @@ async def test_the_lifespan_builds_both_notifiers_and_the_auth_service_off_the_l
             # What the startup built, taken before teardown can call a spy again.
             built = dict(seen.threads)
             # start() stays on the loop: the notifier built in the thread is the one running.
-            assert seen.notifier is not None and seen.notifier._task is not None
+            assert seen.notifier is not None and seen.notifier._started
             assert seen.security_notifier is not None
             assert seen.security_notifier._task is not None
         assert seen.store_closed
@@ -160,7 +160,7 @@ async def test_a_raise_in_a_threaded_build_closes_the_store_and_notifier(
         assert seen.store is not None
         assert seen.store_closed, "the store was left open"
         assert seen.notifier_drained, "the alert notifier was never started and drained"
-        assert seen.notifier._task is None, "the alert notifier's drain task was left running"
+        assert not seen.notifier._started, "the alert notifier's drain task was left running"
     finally:
         await _close_leftovers(seen)
 
