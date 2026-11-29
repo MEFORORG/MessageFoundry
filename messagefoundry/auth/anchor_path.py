@@ -561,8 +561,9 @@ def _is_dos_device_name(name: str) -> bool:
 _DEVICE_NAME = "a name in the path is a DOS device name, which Windows may open as the device"
 _TRAILING = "a name in the path ends in a space or a dot"
 _RESERVED = (
-    "a name after a device prefix is a DOS device name, ends in a space or a dot, or holds a "
-    "colon or a wildcard, which the walk cannot read as the object the open reads"
+    "the text after a device prefix holds a name that is a DOS device name, ends in a space or a "
+    "dot, or holds a character Windows reserves, such as a colon, which the walk cannot read as "
+    "the object the open reads"
 )
 
 
@@ -697,9 +698,10 @@ _LINK_UNREAD = "a link points at a path this check does not read"
 _SUBST_UNREAD = "a drive stands for a path this check does not read"
 #: The cause kinds :func:`windows_path_verdict` reads as a definite finding, not an indeterminate
 #: one, so a matching pin cannot load the anchor past them at ``enforce`` (vault BACKLOG #5197).
-#: Each comes from the spelling of the path, or of a link or ``subst`` target on it, which the
-#: walk does not read as the object the open reaches, so no read the host could make would settle
-#: it, and the anchor can be named another way. A share, a name the probe could not read, a volume
+#: Each comes from the spelling of the path, of the working directory a relative path is joined
+#: to, or of a link or ``subst`` target on it, which the walk does not read as the object the open
+#: reaches, so no read the host could make would settle it, and the anchor can be named another
+#: way, or run from another directory. A share, a name the probe could not read, a volume
 #: or drive the walk cannot judge, and too many links stay indeterminate: those are about what
 #: the host could not read, not about the spelling. That over-refuses at least a spelling Win32
 #: would open as the same object, such as a folder ``x.`` it trims to ``x``.
@@ -784,9 +786,9 @@ def windows_chain(
       file named ``NUL`` where the stripped text reads the device. The walk still reads the
       folders before the first such name, by the stripped text, and stops there with the
       definite :data:`_RESERVED` cause (vault BACKLOG #5197). It answers that cause too where
-      the walk of such a text stopped earlier by an indeterminate cause of its own, but not at a
-      share, which it reads nothing past; and from a link or ``subst`` target of this kind on,
-      for every name after it. A path or target that an earlier rule in this list refuses, or
+      the walk finishes without reaching the name, and from a link or ``subst`` target of this
+      kind on, for every name after it. A walk that stops earlier keeps its own cause, so a
+      share or a folder the host could not read before the name stays indeterminate. A path or target that an earlier rule in this list refuses, or
       that is a bare drive after its prefix, gets that rule's cause instead, with nothing read.
     - Of these causes, the ones in :data:`DEFINITE_CAUSE_KINDS` are definite findings in
       :func:`windows_path_verdict`, and every other cause is indeterminate.
@@ -855,19 +857,18 @@ def _walk_chain(
     volume GUID's. ``verbatim`` says the open reads every name as written, as after a device
     prefix holding a reserved name; a link or ``subst`` target of that kind sets it from its
     splice on. Once set, a name ``ntpath.isreserved`` reports ends the walk before it is probed,
-    and a walk that ends earlier, with no cause or an indeterminate one, ends with the definite
-    :data:`_RESERVED` cause, since the text still holds a name the walk cannot read as the open
-    does (vault BACKLOG #5197). The earlier cause's text is kept in it. A share is the exception:
-    the walk reads nothing past one, as for the same path with no reserved name."""
+    with the definite :data:`_RESERVED` cause (vault BACKLOG #5197). A walk that finishes
+    without reaching one, as where a ``..`` after it removes it, ends with that cause too, since
+    the text still held it. A walk that stops earlier keeps its own cause, as the same path with
+    no reserved name would: a share, a volume or a name the host could not read stays
+    indeterminate, and a spelling cause is definite already."""
     mode = [verbatim]
     chain, cause = _walk_names(
         full, probe, volume_cause, drive_target, last_is_folder=last_is_folder, verbatim=mode
     )
-    if not mode[0] or (cause is not None and cause.kind in DEFINITE_CAUSE_KINDS | {SHARE_CAUSE}):
-        return chain, cause
-    if cause is None:
+    if mode[0] and cause is None:
         return chain, WalkCause.plain(_RESERVED)
-    return chain, WalkCause(f"{cause}; and {_RESERVED}", _RESERVED)
+    return chain, cause
 
 
 def _walk_names(

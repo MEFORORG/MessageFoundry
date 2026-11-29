@@ -571,8 +571,9 @@ def test_a_device_path_holding_a_dos_device_name_is_walked_up_to_that_name(path:
 
 
 _RESERVED_KIND = (
-    "a name after a device prefix is a DOS device name, ends in a space or a dot, or holds a "
-    "colon or a wildcard, which the walk cannot read as the object the open reads"
+    "the text after a device prefix holds a name that is a DOS device name, ends in a space or a "
+    "dot, or holds a character Windows reserves, such as a colon, which the walk cannot read as "
+    "the object the open reads"
 )
 _EVERYONE = "S-1-1-0"
 
@@ -709,14 +710,19 @@ def test_an_indeterminate_walk_cause_stays_pin_escapable(
     assert ta.enforce_anchor(AnchorSpec("t", "[x]", str(p), digest, "[x].pin"), enforcing=True)
 
 
-def test_a_reserved_name_past_an_unreadable_folder_refuses_and_keeps_why() -> None:
-    """A verbatim walk that stops at a folder it could not read still refuses definitely, since
-    the text holds a reserved name past it, and the cause keeps the read that failed."""
-    v = _win_chain_verdict({"C:\\": (DIRECTORY, CLEAN_DIR)}, r"\\?\C:\locked\NUL\ca.pem")
-    assert v.ok is False
+@pytest.mark.parametrize("volume", [None, "it is a network drive"])
+def test_a_reserved_name_past_a_walk_that_stops_first_keeps_its_cause(volume: str | None) -> None:
+    """A verbatim walk that stops before the reserved name, at a folder it could not read or at a
+    volume it cannot judge, keeps that cause, indeterminate, as the same path with no reserved
+    name would: one object gets one pin policy however it is spelled."""
+    v = _win_chain_verdict(
+        {"C:\\": (DIRECTORY, CLEAN_DIR)},
+        r"\\?\C:\locked\NUL\ca.pem",
+        volume={"c:\\": volume} if volume else None,
+    )
+    assert v.ok is None
     (finding,) = [f for f in v.findings if f.kind == ap.PATH]
-    assert finding.insecure and "could not be read" in finding.reason
-    assert finding.reason.endswith(_RESERVED_KIND)
+    assert not finding.insecure and not finding.reason.endswith(_RESERVED_KIND)
 
 
 @pytest.mark.parametrize(

@@ -61,8 +61,9 @@ byte-identical behaviour (no preflight runs, no audit rows, no new settings effe
    A Windows path whose spelling the walk does not read as the object the open reaches is not
    such a read: the causes in :data:`~messagefoundry.auth.anchor_path.DEFINITE_CAUSE_KINDS`, at
    least a device prefix the walk does not read, a DOS device name it would open as the device,
-   and a reserved name after a device prefix, are definite findings, which no pin escapes (vault
-   BACKLOG #5197). A share and a name the host could not read stay indeterminate.
+   and a reserved name after a device prefix that the walk reaches, are definite findings, which
+   no pin escapes (vault BACKLOG #5197). A walk that stops first, at a share or at a name or
+   volume the host could not read, stays indeterminate.
    The refusal names both fixes: move the anchor, or set the pin. Under a mount the check cannot
    vouch for, it names no move, and offers the pin only where the path is not also replaceable and
    the anchor's consumer loads the verified bytes.
@@ -1756,10 +1757,11 @@ def _path_fix(spec: AnchorSpec, verdict: AnchorVerdict) -> list[str]:
             # spelling or another folder does (vault BACKLOG #5197).
             return [
                 move + "can change, such as the engine's data folder under C:\\ProgramData, and "
-                "name it by a plain drive path with no device prefix. Keep every folder and file "
-                "name on the way, a link's or subst drive's target included, free of DOS device "
-                "names such as NUL or COM1, of a trailing dot or space, of a colon, and of a "
-                "drive with no separator after it, such as C:ca.pem."
+                "name it by a plain drive path with no device prefix. Keep every name on the way, "
+                "a link's or subst drive's target included, a plain name: at least no DOS device "
+                "name such as NUL or COM1, no trailing dot or space, no colon, wildcard or other "
+                "character Windows reserves, and no drive with no separator after it, such as "
+                "C:ca.pem. A link or subst drive on the way must point at a plain drive path too."
             ]
         lines = [
             move + "can change, such as the engine's data folder under C:\\ProgramData. Or, "
