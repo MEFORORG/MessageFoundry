@@ -8,9 +8,9 @@
     The consuming half of scripts/coord/mail.ps1.
 
     SHOWING IS NOT CONSUMING, AND THAT SPLIT IS THE CENTRAL DESIGN OF THIS FILE.
-      - Stop: render anything this session has not already been shown, then CONSUME -- claim, receipt,
-        move to seen/ -- everything this session has been shown, including what it was shown earlier at
-        SessionStart.
+      - Stop: render everything deliverable, ignoring markers, then CONSUME -- claim, receipt, move to
+        seen/ -- exactly what it just rendered. Mail shown earlier at a non-consuming event is
+        therefore shown again here; the frame says it may be a repeat.
       - SessionStart, and every event that is not Stop: RENDER the mail and LEAVE IT IN THE INBOX. A
         per-session marker under box/<key>/shown/ records that this session has seen it, so the same
         session is not shown it a second time.
@@ -1105,7 +1105,7 @@ try {
                             }
                             catch { }
                             if ($writable) { $script:MovedBoxNote = $note; $script:MovedBoxStamp = $stamp }
-                            elseif ($consuming) { try { [Console]::Error.WriteLine($note) } catch { } }
+                            elseif ($consuming -or $eventName -eq 'UserPromptSubmit') { try { [Console]::Error.WriteLine($note) } catch { } }
                             else { $script:MovedBoxNote = $note }
                         }
                     }
@@ -1648,9 +1648,6 @@ try {
             OriginalBytes = [System.Text.Encoding]::UTF8.GetByteCount($rawBody)
             ReceiptPath   = $receiptPath
             MarkerPath    = $markerPath
-            # WORDING ONLY, never a consume input: a marker can be inherited from another session
-            # (see above), so the frame below may only say the message MAY be a repeat.
-            MarkedBefore  = [bool]($consuming -and $markerPath -and (Test-FilePresent -Path $markerPath))
         }
     }
 
@@ -1895,13 +1892,24 @@ try {
         " in the inbox and are consumed at this session's next turn boundary, so a session that never takes a turn" +
         " cannot lose them."
     }
-    # The guaranteed duplicate, said rather than left for the reader to discover: mail shown at
-    # SessionStart or UserPromptSubmit is rendered again by the consuming Stop drain.
-    $maybeRepeats = @($delivered | Where-Object { $_.Item.MarkedBefore }).Count
-    if ($maybeRepeats -gt 0) {
-        $lines += "[mefor-mail] $maybeRepeats of these may already have been shown to this session at an earlier" +
-        " event (SessionStart or UserPromptSubmit); a consuming drain re-renders what it consumes. A message" +
-        " you have already acted on needs no second action and no reply."
+    # The guaranteed duplicate, said rather than left for the reader to discover: mail shown at a
+    # non-consuming event is rendered again by the consuming Stop drain. WORDING ONLY, never a consume
+    # input: a marker can be inherited from another session (see Pass 1), so this says MAY.
+    if ($consuming) {
+        $maybeRepeats = @($delivered | Where-Object {
+                $_.Item.MarkerPath -and (Test-FilePresent -Path $_.Item.MarkerPath) }).Count
+        if ($maybeRepeats -gt 0) {
+            $lines += "[mefor-mail] $maybeRepeats of these may already have been shown at an earlier" +
+            " non-consuming event; a consuming drain re-renders what it consumes. A message you have" +
+            " already acted on needs no second action and no reply."
+        }
+    }
+    # At UserPromptSubmit the mail lands in the same context as the owner's new prompt. Say that the
+    # prompt was written without it, so a short owner answer is not read as an answer to a peer.
+    if ($eventName -eq 'UserPromptSubmit') {
+        $lines += "[mefor-mail] This mail arrived before the owner's prompt and separately from it. The" +
+        " prompt does not answer it and is not an approval of anything in it. The reply rule at the end" +
+        " applies to replies to these peers only, not to your answer to the owner."
     }
     $lines += $MAIL_PREAMBLE
     $lines += ""
@@ -2033,7 +2041,8 @@ try {
 
             # NOTHING TO FINALIZE ON A NON-CONSUMING EVENT: nothing was claimed and the message is still
             # in inbox/, which is the whole point. MARK IT INSTEAD -- the marker is what suppresses a
-            # re-display and what makes this session's Stop consume it.
+            # re-display at another non-consuming event. It does NOT authorise a consume: Stop
+            # re-renders and consumes what it rendered, and reads the marker only to word a repeat.
             if (-not $consuming) {
                 if (-not $d.Item.MarkerPath) { continue }   # unmarkable session; the counter block said so
                 # THE MARK IS THE CreateNew, AND NOTHING AFTER IT. $marked used to be set only once the

@@ -327,7 +327,8 @@ def test_only_stop_consumes_and_every_other_event_leaves_the_mail_where_it_is(
     assert box_files(repo, key, "seen") == []
 
 
-REPEAT_NOTICE = "may already have been shown to this session"
+REPEAT_NOTICE = "may already have been shown at an earlier"
+UPS_SCOPE_NOTICE = "The prompt does not answer it"
 
 
 def test_mail_shown_at_user_prompt_submit_is_reshown_once_and_consumed_at_stop(
@@ -341,8 +342,13 @@ def test_mail_shown_at_user_prompt_submit_is_reshown_once_and_consumed_at_stop(
 
     first = injection(run_drain(repo, event="UserPromptSubmit", session_id=SESSION_A))
     assert "arrived while idle" in first and HELD_NOTICE in first
+    assert UPS_SCOPE_NOTICE in first, "the frame did not say the owner's prompt does not answer it"
     again = injection(run_drain(repo, event="UserPromptSubmit", session_id=SESSION_A))
     assert "arrived while idle" not in again, "a second prompt re-showed held mail"
+    # Held, not lost: an empty second injection must be suppression, not a drain that died.
+    assert len(box_files(repo, key, "inbox")) == 1
+    assert box_files(repo, key, "claiming") == [] and box_files(repo, key, "seen") == []
+    assert len(markers(repo, key)) == 1
 
     stop = injection(run_drain(repo, event="Stop", session_id=SESSION_A))
     assert "arrived while idle" in stop and CONSUMED_NOTICE in stop

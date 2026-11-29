@@ -559,7 +559,7 @@ sweep used to read only the current worktree's box, so the only boxes it ever re
 still being drained.
 
 **Widening it gave the first pass a five-week backlog, and the drain is killed at 20 seconds.** The
-hook is registered with `"timeout": 20` on `SessionStart` and on `Stop` in every config root. A pass
+hook is registered with `"timeout": 20` on `SessionStart`, `UserPromptSubmit` and `Stop` in every config root. A pass
 killed there renders nothing at all -- no counter block, no partial line -- and a pass cut short
 inside the message loop never reaches `receipts/`, the largest class of all. So the record that grows
 fastest would be the one that silently never drains.
@@ -754,7 +754,7 @@ cannot re-arm itself.
 The reason is structural. The rewake belongs to the process **Claude Code itself spawned** and is
 tracking by hook id. A watcher that re-spawned itself would produce a grandchild whose exit code no one
 is listening to, so self-re-arming does not work and is not attempted. After one delivery the watcher
-is done and the session falls back to the `SessionStart`/`Stop` drain until the next arming event.
+is done and the session falls back to the default drain until the next arming event.
 
 **Re-arming is therefore a hook's job, not the watcher's.** Two further traps are recorded in the
 script's own header and repeated here only as pointers, not restated: the rewake fires on exit code 2

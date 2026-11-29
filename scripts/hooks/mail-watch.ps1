@@ -36,7 +36,7 @@
     The rewake belongs to the process CLAUDE CODE ITSELF SPAWNED and is tracking by hook id. A watcher
     that re-spawned itself would produce a grandchild whose exit code no one is listening to, so
     self-re-arming does not work and is not attempted. After one delivery this watcher is done, and the
-    session falls back to the Stop/SessionStart drain until the next arming event. Re-arming is
+    session falls back to the default drain until the next arming event. Re-arming is
     therefore a hook's job, not this script's.
 
     IT DOES NOT DUPLICATE THE DRAIN. It waits for mail, then runs mail-drain.ps1 and rewakes with that

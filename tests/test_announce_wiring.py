@@ -301,13 +301,13 @@ def test_mail_drain_is_wired_once_on_each_of_its_three_events(settings: Path) ->
     )
     assert "async" not in row and "asyncRewake" not in row
 
-    # -Script mail-drain -Uninstall removes all three and nothing else on the event.
-    before = [c for c in ups if MAIL_MARKER not in c]
+    # -Script mail-drain -Uninstall removes all three and nothing else on any of the events.
+    events = ("SessionStart", "UserPromptSubmit", "Stop")
+    before = {e: [c for c in _cmds(d, e) if MAIL_MARKER not in c] for e in events}
     run_installer(settings, "-Script", "mail-drain", "-Uninstall")
     d = load(settings)
-    for event in ("SessionStart", "UserPromptSubmit", "Stop"):
-        assert not [c for c in _cmds(d, event) if MAIL_MARKER in c]
-    assert _cmds(d, "UserPromptSubmit") == before, "the drain uninstall took a sibling row with it"
+    for event in events:
+        assert _cmds(d, event) == before[event], f"the drain uninstall changed a sibling on {event}"
 
 
 def test_userpromptsubmit_entry_has_no_matcher_key(settings: Path) -> None:

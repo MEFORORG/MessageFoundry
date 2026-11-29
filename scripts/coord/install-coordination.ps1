@@ -75,11 +75,10 @@ param(
     # scripts/worktree/install-gate.ps1 already loops the roots this way; this is that precedent applied
     # to the coordination hooks.
     [string[]]$SettingsPath,
-    # Limit the operation to these events (install, uninstall and -Status alike). Announce lives on its
-    # own event, so `-Only UserPromptSubmit -Uninstall` removes it WITHOUT disarming the collision gate
-    # or the SessionStart banner. Without this the only 2am remedy is a hand-edit of the user settings.
-    # UserPromptSubmit now also carries the runbook take prompt and the mail drain, so to remove the
-    # announce row ALONE use `-Script announce-session -Uninstall`.
+    # Limit the operation to these events (install, uninstall and -Status alike). `-Only
+    # UserPromptSubmit -Uninstall` removes every UserPromptSubmit row (announce, the runbook take
+    # prompt and the mail drain) WITHOUT disarming the collision gate or the SessionStart banner. To
+    # remove the announce row ALONE, the 2am remedy, use `-Script announce-session -Uninstall`.
     [string[]]$Only,
     [string[]]$Except,
     # Limit to the rows whose Script matches. -Only filters by EVENT, and an event can carry more than
@@ -131,7 +130,8 @@ $MARKER = "mefor-coord"
 #    contains neither string, in either direction.
 #  - The blast radii differ. A SessionStart/PreToolUse failure degrades coordination; a
 #    UserPromptSubmit failure can block the user's prompt outright. Being able to remove announce
-#    (-Only UserPromptSubmit -Uninstall) without disarming the collision gate is worth one literal.
+#    (-Script announce-session -Uninstall) without disarming the collision gate or the other
+#    UserPromptSubmit rows is worth one literal.
 # It is also NOT "mefor-web-announce": the messagefoundry-website repo's live entry sits in this same
 # user settings file (verified), and neither string contains the other, so neither installer can
 # delete the other's hook.
