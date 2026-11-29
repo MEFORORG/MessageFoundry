@@ -1301,6 +1301,62 @@ def test_a_stale_ledger_refuses_and_a_wider_bound_reads_it(
     wide = verdicts(repo, "-LedgerRepo", str(vault), "-LedgerMaxAgeHours", "87600")
     assert wide["60"] == "SUPERSEDED"
 
+    # A fetch into this checkout that names the same commit as main counts, though nobody merged
+    # since: a quiet vault needs the fetch the refusal names, not a wider bound (review round one).
+    git(vault, "fetch", "-q", "origin")
+    assert verdicts(repo, "-LedgerRepo", str(vault))["60"] == "SUPERSEDED"
+
+
+def _dated_commit(repo: Path, rel: str, text: str, when: str) -> None:
+    (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+    (repo / rel).write_text(text, encoding="utf-8")
+    git(repo, "add", "-A")
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-qm", "dated"],
+        check=True,
+        capture_output=True,
+        timeout=TIMEOUT,
+        env=dict(os.environ, GIT_COMMITTER_DATE=when, GIT_AUTHOR_DATE=when),
+    )
+    git(repo, "push", "-q", "origin", "main")
+
+
+def test_a_ledger_dated_in_the_future_refuses(repo: Path, vault: Path, tmp_path: Path) -> None:
+    """MUST TRIP on d3ed0883be9 (review round one). A tip dated ahead of the clock has a negative
+    age, which passed every bound until that date arrived, however long ago it was fetched."""
+    backlog(repo, STUB)
+    write_claim(repo, "60", tmp_path / "gone", "seat")
+    _dated_commit(
+        vault,
+        "docs/BACKLOG.md",
+        f"# Backlog\n\n## 60. Shipped thing\n\n> {SHIPPED} SHIPPED\n\nbody\n",
+        "2099-01-01T00:00:00Z",
+    )
+    proc = adjudicate(repo, "-Json", "-LedgerRepo", str(vault))
+    combined = _flat(proc.stderr + proc.stdout)
+    assert proc.returncode != 0, combined
+    assert "in the FUTURE" in combined, combined
+
+
+def test_a_stale_ledger_without_ledger_repo_names_the_vault_remedy(
+    repo: Path, tmp_path: Path
+) -> None:
+    """MUST TRIP on d3ed0883be9 (review round one). Without -LedgerRepo this repository's stale
+    ledger refuses first, and fetching it would only reach the stub refusal: the remedy is the
+    vault, named the way every other refusal in that section names it."""
+    write_claim(repo, "60", tmp_path / "gone", "seat")
+    _dated_commit(
+        repo,
+        "docs/BACKLOG.md",
+        f"# Backlog\n\n## 60. Shipped thing\n\n> {SHIPPED} SHIPPED\n\nbody\n",
+        "2026-01-01T00:00:00Z",
+    )
+    proc = adjudicate(repo, "-Json")
+    combined = _flat(proc.stderr + proc.stdout)
+    assert proc.returncode != 0, combined
+    assert "-LedgerMaxAgeHours 24" in combined, combined
+    assert "pass -LedgerRepo" in combined, combined
+
 
 def test_under_ledger_repo_an_unreadable_engine_main_does_not_call_itself_the_namespace(
     repo: Path, vault: Path, tmp_path: Path
@@ -1324,6 +1380,71 @@ def test_under_ledger_repo_an_unreadable_engine_main_does_not_call_itself_the_na
     combined = _flat(proc.stderr + proc.stdout)
     assert proc.returncode != 0, combined
     assert "against a namespace that was not read" in combined, combined
+
+
+LSEP = "\N{LINE SEPARATOR}"
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        # An OPEN glyph mid-line, with no status line at all, still blocks the landing phrase.
+        f"> **PARTIAL** {IN_PROGRESS} half B open. Half A HAS LANDED ON origin/main; DO NOT REBUILD it.",
+        # An indented OPEN status line holds, though the status grammar reads column 0.
+        f"  > {IN_PROGRESS} open, indented\n> {SHIPPED} SHIPPED",
+        # An indented quote line ends owed_ledger_acts.py's banner block: a CLOSED line after it is
+        # one the vault's own reading never sees.
+        f"  > an indented note\n> {SHIPPED} SHIPPED",
+        # Python's splitlines() breaks at U+2028: no space follows the glyph on that line.
+        f"> {SHIPPED}{LSEP}maybe",
+        # ... and the OPEN status after U+2028 is a line of its own there.
+        f"> {SHIPPED} SHIPPED{LSEP}> {IN_PROGRESS} reopened",
+    ],
+)
+def test_round_one_review_shapes_hold(repo: Path, tmp_path: Path, lead: str) -> None:
+    """MUST TRIP on this branch's first head d3ed0883be9, where each read SUPERSEDED: the code-review
+    round's measured shapes. Each differs from owed_ledger_acts.py's reading or lets a landing phrase
+    release open work; the controls that still supersede are test_controls_that_still_supersede."""
+    backlog(repo, f"## 76. Shape\n\n{lead}\n\nbody\n")
+    unmerged_branch(repo, "seat")
+    write_claim(repo, "76", tmp_path / "gone", "seat")
+    r = rows(repo)["76"]
+    assert r["verdict"] == "BLOCKING", r
+
+
+def test_a_zero_padded_heading_is_a_copy_of_the_same_item(repo: Path, tmp_path: Path) -> None:
+    """MUST TRIP on d3ed0883be9 (item 2, review round one). owed_ledger_acts.py keys a row by int(),
+    so `## 079.` and `## 79.` are one row, OPEN if either copy is."""
+    backlog(
+        repo,
+        f"## 79. Thing\n\n> {SHIPPED} SHIPPED\n\nbody\n\n## 079. Thing\n\n> {IN_PROGRESS} open\n\nb\n",
+    )
+    unmerged_branch(repo, "seat")
+    write_claim(repo, "79", tmp_path / "gone", "seat")
+    assert verdicts(repo)["79"] == "BLOCKING"
+
+
+def test_a_shallow_clone_of_this_repository_is_refused_by_its_package(
+    repo: Path, tmp_path: Path
+) -> None:
+    """MUST TRIP on d3ed0883be9 (item 10, review round one). A shallow clone's roots are its shallow
+    boundary, so the shared-root sign misses it; this repository's package at the pinned commit does
+    not."""
+    (repo / "messagefoundry").mkdir()
+    (repo / "messagefoundry" / "__init__.py").write_text("", encoding="utf-8")
+    backlog(repo, f"## 60. Shipped thing\n\n> {SHIPPED} SHIPPED\n\nbody\n")
+    write_claim(repo, "60", tmp_path / "gone", "seat")
+    shallow = tmp_path / "shallow-engine-clone"
+    subprocess.run(
+        ["git", "clone", "-q", "--depth", "1", repo.resolve().as_uri(), str(shallow)],
+        check=True,
+        timeout=TIMEOUT,
+    )
+    assert git(shallow, "rev-parse", "--is-shallow-repository").strip() == "true"
+    proc = adjudicate(repo, "-Json", "-LedgerRepo", str(shallow))
+    combined = _flat(proc.stderr + proc.stdout)
+    assert proc.returncode != 0, combined
+    assert "carries this repository's package" in combined, combined
 
 
 def test_the_namespace_is_indexed_once_not_scanned_per_key(repo: Path, tmp_path: Path) -> None:
@@ -1366,8 +1487,10 @@ def _ps_codepoints(line_marker: str) -> set[str]:
 
 def test_the_status_grammar_is_owed_ledger_acts_own() -> None:
     """Item 9: the vault grammar is restated here and in owed_ledger_acts.py. A PowerShell script
-    cannot share the Python parser without depending on an interpreter, so the copies are held equal
-    instead: a glyph or decoration added to one and not the other fails here."""
+    cannot share the Python parser without depending on an interpreter, so the GLYPH LISTS are held
+    equal instead: a status glyph or decoration added to one and not the other fails here. Only the
+    lists: the line, heading and block rules are restated by hand, and the shape tests above pin
+    them one case at a time, not against owed_ledger_acts.py."""
     spec = importlib.util.spec_from_file_location(
         "owed_ledger_acts_for_adjudicate", ROOT / "scripts" / "coord" / "owed_ledger_acts.py"
     )
@@ -1375,6 +1498,6 @@ def test_the_status_grammar_is_owed_ledger_acts_own() -> None:
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
-    assert _ps_codepoints("'shipped')") == set(mod._CLOSED_GLYPHS)
-    assert _ps_codepoints("'prioritized')") == set(mod._OPEN_GLYPHS)
+    assert _ps_codepoints("= 'shipped';") == set(mod._CLOSED_GLYPHS)
+    assert _ps_codepoints("= 'prioritized';") == set(mod._OPEN_GLYPHS)
     assert _ps_codepoints("foreach ($cp in @(") == set(mod._DECORATION)

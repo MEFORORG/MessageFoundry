@@ -1101,10 +1101,11 @@ claims, branches and citations stay this repository's.
 
 **Fetch the vault checkout first. A stale one errs both ways.** A banner it has not fetched reads as
 absent, which holds a claim that is safe to release. An item reopened since its last fetch still
-reads CLOSED there, which prints a release line for open work. So the run refuses when the pinned
-commit is older than `-LedgerMaxAgeHours` (24 by default); the refusal names the fetch, and a larger
-value is for a vault whose `origin/main` truly has not moved. It also refuses a `-LedgerRepo` that
-shares a root commit with this repository, because a clone of it from before 2026-09-13 carries a
+reads CLOSED there, which prints a release line for open work. So the run refuses when both the
+pinned commit and that checkout's own fetch of it are older than `-LedgerMaxAgeHours` (24 by
+default). A fetch counts even where nobody has merged to the vault since, so the remedy is the fetch
+the refusal names, not a larger value. It also refuses a `-LedgerRepo` that shares a root commit
+with this repository or carries its package, because a clone of it from before 2026-09-13 carries a
 full ledger that nothing keeps current. That proves only that the checkout is not this repository.
 (BACKLOG #5480, items 5 and 10.)
 
@@ -1118,8 +1119,8 @@ question is not whether the work finished but whether something durable has repl
 > **SUPERSEDED** = the item exists in the backlog namespace on `origin/main` **and** its banner there
 > already protects it — a CLOSED status glyph, or a do-not-rebuild banner naming the landing.
 
-A do-not-rebuild banner counts only where no status line reads OPEN, because an open item's banner
-carries the same capitals as scope. A banner line opening with a symbol the tool does not know holds
+A do-not-rebuild banner counts only where no status line reads OPEN and no OPEN glyph stands
+anywhere in the banner, because an open item's banner carries the same capitals as scope. A banner line opening with a symbol the tool does not know holds
 the item too. An item whose number stands more than once, in both ledger files or twice in one,
 supersedes only when every copy protects it (BACKLOG #5480, items 1 to 3).
 
