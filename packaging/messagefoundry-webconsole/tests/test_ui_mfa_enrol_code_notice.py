@@ -129,3 +129,59 @@ async def test_a_failed_notice_read_on_the_enroll_page_keeps_the_staged_secret(
     assert ('name="code"' in r.text) is code_form
     assert 'name="enrolment_code"' not in r.text
     assert _NOTICE not in r.text and "stand-in" not in r.text
+
+
+async def test_the_enroll_code_form_carries_the_field_when_the_read_works(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The control for the code-form fault case above: with a confirm proof held and the read
+    working, the enroll page's code form carries the field for an owed code."""
+    service = AuthService(
+        engine.store,
+        AuthSettings(admin_write_min_interval_seconds=0, require_mfa=False),
+    )
+    await service.initialize()
+    await provision(service, "op", ["operator"])
+
+    async def required(token: str | None, identity: object) -> bool:
+        return True
+
+    monkeypatch.setattr(service, "enrolment_code_required", required)
+    async with ui_client(engine, service) as c:
+        await cookie_login(c, "op")
+        await mint_bound_proof(c, "/ui/account/mfa/enroll")
+        await mint_bound_proof(c, "/ui/account/mfa/confirm")
+        r = await c.post("/ui/account/mfa/enroll", headers=SAME_ORIGIN)
+    assert r.status_code == 200, r.text
+    assert 'name="code"' in r.text and 'name="enrolment_code"' in r.text
+
+
+@pytest.mark.parametrize(
+    "fault", [_Outage("stand-in"), RuntimeError("stand-in")], ids=["outage", "store-refusal"]
+)
+async def test_a_failed_proof_read_on_the_enroll_page_offers_the_continue(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, fault: Exception
+) -> None:
+    """Whether a confirm proof is held is a store read too, made after the secret is staged. A
+    failure there used to escape as a 500 and lose the page; now the page offers the Continue,
+    whose re-auth makes every check again. Control: the first test above."""
+    from messagefoundry_webconsole.routes import account as account_routes
+
+    service = AuthService(
+        engine.store,
+        AuthSettings(admin_write_min_interval_seconds=0, require_mfa=False),
+    )
+    await service.initialize()
+    await provision(service, "op", ["operator"])
+
+    async def failing(request: object) -> bool:
+        raise fault
+
+    monkeypatch.setattr(account_routes, "_confirm_proof_held", failing)
+    async with ui_client(engine, service) as c:
+        await cookie_login(c, "op")
+        await mint_bound_proof(c, "/ui/account/mfa/enroll")
+        r = await c.post("/ui/account/mfa/enroll", headers=SAME_ORIGIN)
+    assert r.status_code == 200, r.text
+    assert "Secret:" in r.text and ">Continue<" in r.text
+    assert 'name="code"' not in r.text and "stand-in" not in r.text

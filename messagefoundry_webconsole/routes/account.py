@@ -562,6 +562,19 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             )
         return RedirectResponse("/ui", status_code=303)
 
+    def _log_enrol_page_fault(identity: Identity, what: str, exc: Exception) -> None:
+        """One line for a read an enroll or confirm page made without losing the page: a refusal
+        (``is_account_read_refusal``) at WARNING, anything else, a Vault Transit outage included,
+        at ERROR, each naming the exception's type alone."""
+        level = logging.WARNING if is_account_read_refusal(exc) else logging.ERROR
+        _log.log(
+            level,
+            "%s for account %s: its read failed (%s)",
+            what,
+            scrub_log_argument(identity.user_id),
+            type(exc).__name__,
+        )
+
     async def _enrolment_code_owed(
         service: AuthService, request: Request, identity: Identity, *, fail_soft: bool
     ) -> bool:
@@ -571,21 +584,18 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         the field from it. With it, no ``Exception`` from the read loses the page: that is the
         Continue in the form's place, where it only chooses the notice (BACKLOG #5931 step 3),
         and the enroll page, code form included, which holds a secret just staged and shown
-        nowhere else. A refusal (``is_account_read_refusal``) logs a WARNING, anything else, a
-        Vault Transit outage included, an ERROR, each naming the exception's type alone, and the
-        page states no notice and no field. The confirm form reads it again."""
+        nowhere else. The failure is logged (:func:`_log_enrol_page_fault`) and the page states
+        no notice and no field. The service still checks the code at the confirm: a code form
+        posted without the field is refused there, and the confirm page that answers the refusal
+        asks for the code."""
         try:
             return await service.enrolment_code_required(session_token(request), identity)
         except Exception as exc:
             # Broad on purpose under fail_soft: the docstring says why.
             if not fail_soft:
                 raise
-            level = logging.WARNING if is_account_read_refusal(exc) else logging.ERROR
-            _log.log(
-                level,
-                "the enrolment code notice for account %s was not shown: its read failed (%s)",
-                scrub_log_argument(identity.user_id),
-                type(exc).__name__,
+            _log_enrol_page_fault(
+                identity, "the enrolment code notice and field were not shown", exc
             )
             return False
 
@@ -612,7 +622,14 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         # operator learns before the confirm re-auth that its form will ask for the code (BACKLOG
         # #5931 step 3). The field itself cannot ride the Continue: that post carries no TOTP
         # code, so the gate sends it to the re-auth unread.
-        code_form = await _confirm_proof_held(request)
+        # No ``Exception`` from either read loses the page that shows the staged secret: a failed
+        # proof read offers the Continue, whose re-auth makes every check again.
+        try:
+            code_form = await _confirm_proof_held(request)
+        except Exception as exc:
+            # Broad on purpose: the secret was staged and is shown nowhere else.
+            _log_enrol_page_fault(identity, "the enroll page offered the Continue", exc)
+            code_form = False
         owed = await _enrolment_code_owed(service, request, identity, fail_soft=True)
         return HTMLResponse(
             pages.mfa_enroll_page(
