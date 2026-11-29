@@ -13,7 +13,8 @@
         therefore shown again here; the frame says it may be a repeat.
       - SessionStart, and every event that is not Stop: RENDER the mail and LEAVE IT IN THE INBOX. A
         per-session marker under box/<key>/shown/ records that this session has seen it, so the same
-        session is not shown it a second time.
+        session is not shown it again at a later non-consuming event. Stop ignores the marker for
+        display, as the bullet above says.
 
     WHY, AND IT IS MEASURED RATHER THAN ARGUED. On 2026-08-05, against a throwaway repo carrying only
     project-level .claude/settings.json hooks, the VS Code extension fired SessionStart TWICE, 43
@@ -273,7 +274,7 @@ $RETAIN_DAYS = 7
 # THE HOOK IS KILLED AT 20 SECONDS, AND A KILLED PASS IS NOT MERELY A SLOW ONE. The registration is
 # `"timeout": 20` on SessionStart and on Stop, in the settings.json of every config root -- measured
 # 2026-09-17, twelve registrations across six roots, every one of them 20. The UserPromptSubmit row
-# added 2026-11-29 takes the same 20. A pass killed inside the
+# added 2026-11-29 takes the same 20, and does not run the sweeps these budgets bound. A pass killed inside the
 # message loop never reaches the receipt sweep at all, so the LARGEST class silently never drains
 # while the counter line that would have said so never renders either. That is the failure these
 # numbers exist to stop, and it is strictly worse than sweeping less per pass.
@@ -293,8 +294,9 @@ $RETAIN_DAYS = 7
 # deletes take 5.2 s and the pass 10.5 s; at FIVE times, 8.7 s and 14.0 s. Both are inside 20 s.
 #
 # WHAT IT COSTS. The first widened pass had 33,159 deletable files measured across the spool, so the
-# message phase needs 24 passes and the receipt phase 10. The hook fires at SessionStart, at every
-# UserPromptSubmit and at every Stop, so an ordinary working day clears it. A backlog that drains over a day is not the problem; a
+# message phase needs 24 passes and the receipt phase 10. The sweeps run at SessionStart and at every
+# Stop (never at UserPromptSubmit, which skips them: see $retentionSweep), so an ordinary working day
+# clears it. A backlog that drains over a day is not the problem; a
 # pass that is killed before it reaches receipts/ is.
 #
 # EACH PHASE GETS ITS OWN BUDGET RATHER THAN A SHARE OF ONE. Three phases delete: seen/ and expired/
@@ -1250,148 +1252,162 @@ try {
     #
     # ONE try PER BOX, not one around all of them. With 188 boxes, a single unreadable directory used
     # to be able to end the sweep for every other box as well.
-    $cutoff = [DateTime]::UtcNow.AddDays(-$RETAIN_DAYS)
-    $boxRoot = Join-Path $root 'box'
-    $boxDirs = @()
-    try { $boxDirs = @([System.IO.Directory]::EnumerateDirectories($boxRoot)) }
-    catch { $sweepFailed = $true }
-
-    # THE KEEP SET FOR THE RECEIPT SWEEP, READ BEFORE ANY DELETE. Its position in this file is load
-    # bearing, not incidental: see Get-LiveMessageStems. $null means it could not be built, and the
-    # receipt sweep below reads that as "keep everything".
-    $messageStems = $null
-    try { $messageStems = Get-LiveMessageStems -BoxRoot $boxRoot }
-    catch { $messageStems = $null; $sweepFailed = $true }
-
-    # THE BUDGETS BIND HERE, AND THE ORDER THIS LOOP RUNS IN IS WORTH ONE SENTENCE. Boxes come back in
-    # the same enumeration order every pass, so a bounded pass always stops in the same place. That is
-    # not starvation: the front of the enumeration shrinks monotonically, so a box at the back is
-    # reached in a bounded number of passes. It does mean the back waits for the front, which is the
-    # honest description and is why the truncation line exists rather than a claim that the sweep ran.
-    foreach ($bd in $boxDirs) {
-        # A BOX THIS PHASE IS ABOUT TO SKIP IS A BOX IT DID NOT EXAMINE, which is the flag's exact
-        # meaning. Set here rather than by comparing the counter to its cap at the end, because the
-        # pass that spends its last delete on the last file of the last box is COMPLETE and must not
-        # claim otherwise.
-        if ($swept -ge $MESSAGE_DELETE_BUDGET) { $messageSweepTruncated = $true }
-        if ($sweptMarkers -ge $MARKER_DELETE_BUDGET) { $markerSweepTruncated = $true }
-        if ($messageSweepTruncated -and $markerSweepTruncated) { break }
-        try {
-            foreach ($state in @('seen', 'expired')) {
-                if ($messageSweepTruncated) { break }
-                $d = [System.IO.Path]::Combine($bd, $state)
-                if (-not [System.IO.Directory]::Exists($d)) { continue }
-                # EnumerateFiles RETURNS FILES ONLY, which is the same guarantee -File was carrying and
-                # for the same measured reason: a DIRECTORY named x.json under seen/ reached Remove-Item,
-                # which without -Recurse asks the host whether to delete a non-empty container, and a
-                # hook has no host UI -- so the call threw PSInvalidOperationException and
-                # -ErrorAction SilentlyContinue did not suppress it. It is also the fast path: Get-ChildItem
-                # over 188 boxes measured 2,699ms against 159ms here on the live spool, 2026-09-17.
-                foreach ($old in @(([System.IO.DirectoryInfo]::new($d)).EnumerateFiles('*.json'))) {
-                    # At the TOP, so reaching it proves there was another file to examine. Placing it
-                    # after the delete would fire on a pass that had just finished its input and
-                    # report a complete sweep as a bounded one.
-                    if ($swept -ge $MESSAGE_DELETE_BUDGET) { $messageSweepTruncated = $true; break }
-                    if ($old.LastWriteTimeUtc -ge $cutoff) { continue }
-                    if (-not (Split-MailFileName -Name $old.Name)) { continue }
-                    Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue
-                    if (-not (Test-Path -LiteralPath $old.FullName)) { $swept++ }
-                }
-            }
-            # ORPHAN MARKERS, BY AGE. The message-based sweep below cannot see the one case that matters
-            # here: a marker sitting beside a message nobody ever consumes, whose session is long gone.
-            # Widened with the rest, and for the same reason -- age is a property of the marker, not of
-            # whose box it sits in, and a dead worktree's markers were never swept by anything.
-            $shownForBox = [System.IO.Path]::Combine($bd, 'shown')
-            if ([System.IO.Directory]::Exists($shownForBox) -and -not $markerSweepTruncated) {
-                foreach ($old in @(([System.IO.DirectoryInfo]::new($shownForBox)).EnumerateFiles('*.marker'))) {
-                    if ($sweptMarkers -ge $MARKER_DELETE_BUDGET) { $markerSweepTruncated = $true; break }
-                    if ($old.LastWriteTimeUtc -ge $cutoff) { continue }
-                    if (-not (Split-ShownMarkerName -Name $old.Name)) { continue }
-                    Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue
-                    if (-not (Test-Path -LiteralPath $old.FullName)) { $sweptMarkers++ }
-                }
-            }
-        }
+    # --- THE RETENTION PHASES RUN AT SessionStart AND Stop ONLY, NEVER AT UserPromptSubmit. ----------
+    # A full-budget pass on a backlogged spool is 7 to 14 s (the budget arithmetic above), and
+    # UserPromptSubmit runs BEFORE the prompt reaches the model, so a sweep there would delay every
+    # prompt by that much, up to the 20 s timeout. Retention bounds disk, not delivery, so nothing is
+    # lost by leaving it to the next Stop, which every real turn reaches. Gated here, rather than by
+    # emptying the inputs, so that every counter and flag the phases feed keeps its initial value on a
+    # skipped pass: $receiptSweepSkipped stays false, because "a guard could not be evaluated" would be
+    # a false statement about a sweep nobody started. At SessionStart and Stop this changes nothing.
+    # The by-message marker sweep further down is gated by the same flag. The dead-owner claim sweep
+    # is NOT a retention phase and still runs at every event: it feeds the stranded counters, and it
+    # reads only this box's claiming/.
+    $retentionSweep = ($eventName -ne 'UserPromptSubmit')
+    if ($retentionSweep) {
+        $cutoff = [DateTime]::UtcNow.AddDays(-$RETAIN_DAYS)
+        $boxRoot = Join-Path $root 'box'
+        $boxDirs = @()
+        try { $boxDirs = @([System.IO.Directory]::EnumerateDirectories($boxRoot)) }
         catch { $sweepFailed = $true }
-    }
 
-    # --- Retention sweep of receipts/. ------------------------------------------------------------
-    # THE RECORD GREW WITHOUT BOUND BECAUSE NOTHING EVER SWEPT IT. receipts/ is one flat directory for
-    # the whole queue, so it was never box-scoped and never reached by the loop above either.
-    #
-    # A RECEIPT NAME IS A BARE STEM, <stem>.json, SO Split-ReceiptFileName IS THE VALIDATOR AND
-    # Split-MailFileName IS THE WRONG ONE. Split-MailFileName requires the --<claim token> half that a
-    # message filename carries and a receipt name does not, so it rejects every receipt in the
-    # directory -- and a sweep guarded by it deletes nothing while reporting, truthfully, that it ran.
-    # That failure is silent in both directions, which is why mail-key.ps1 says it again at the
-    # function rather than leaving it to a reader comparing two function names.
-    #
-    # FAIL CLOSED. Either guard set failing to build keeps every receipt and says so in the counters.
-    if ($null -eq $messageStems) { $receiptSweepSkipped = $true }
-    else {
-        # PASS A: the aged, well-named receipts, guarded with an EMPTY citation set. This is the cheap
-        # half of the guard and it decides exactly one thing -- whether the expensive citation walk is
-        # worth starting. IT IS NEVER A VERDICT: every candidate it yields is asked again below with
-        # the real set before anything is removed. An empty set can only ever under-protect, so a
-        # receipt kept here is one no citation could have released.
-        $emptyCited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        # A List, not `$candidates += ...`. Appending to a PowerShell array reallocates and copies the
-        # whole array every time, and the first pass after this shipped had 33,121 aged receipts to
-        # consider -- quadratic on exactly the run that is largest.
-        $candidates = [System.Collections.Generic.List[pscustomobject]]::new()
-        try {
-            foreach ($old in @(([System.IO.DirectoryInfo]::new($receiptDir)).EnumerateFiles('*.json'))) {
-                if ($old.LastWriteTimeUtc -ge $cutoff) { continue }
-                $rparts = Split-ReceiptFileName -Name $old.Name
-                if (-not $rparts) { continue }
-                if (Test-ReceiptProtected -Stem $rparts.Stem -MessageStems $messageStems -CitedStems $emptyCited) { continue }
-                $candidates.Add([pscustomobject]@{ File = $old; Stem = $rparts.Stem })
-            }
-        }
-        catch { $sweepFailed = $true; $receiptSweepSkipped = $true; $candidates.Clear() }
+        # THE KEEP SET FOR THE RECEIPT SWEEP, READ BEFORE ANY DELETE. Its position in this file is load
+        # bearing, not incidental: see Get-LiveMessageStems. $null means it could not be built, and the
+        # receipt sweep below reads that as "keep everything".
+        $messageStems = $null
+        try { $messageStems = Get-LiveMessageStems -BoxRoot $boxRoot }
+        catch { $messageStems = $null; $sweepFailed = $true }
 
-        # THE SCAN ABOVE IS NOT BUDGETED; ONLY THE DELETES BELOW ARE, AND THAT ASYMMETRY IS THE WHOLE
-        # DESIGN OF THIS PHASE. Capping the candidate LIST would wedge the sweep: a block of
-        # guard-protected receipts at the front of the enumeration would fill the list on every pass,
-        # be released by nothing, and every receipt behind them would go unexamined forever.
-        # Guard-protected files exist here by design and do not exist in the message phase -- nothing
-        # protects an aged, well-named file in seen/ -- which is why that loop may break on its budget
-        # and this one may not. Full-width scanning is affordable: 729-929 ms over all 33,480 receipts,
-        # three runs on the live spool 2026-09-17, and it is charged in the arithmetic at the budgets.
-        if ($candidates.Count -gt 0 -and -not $receiptSweepSkipped) {
-            # PASS B: the citation walk, then the verdict. The walk reads the whole coordination tree
-            # outside mail/ -- measured 4,092 files and 45MB in 0.9s warm and 2.1s cold on the live
-            # tree, 2026-09-17 -- so a drain with nothing to sweep must not pay for it, and that is the
-            # only reason the two passes exist.
-            $citedStems = $null
+        # THE BUDGETS BIND HERE, AND THE ORDER THIS LOOP RUNS IN IS WORTH ONE SENTENCE. Boxes come back in
+        # the same enumeration order every pass, so a bounded pass always stops in the same place. That is
+        # not starvation: the front of the enumeration shrinks monotonically, so a box at the back is
+        # reached in a bounded number of passes. It does mean the back waits for the front, which is the
+        # honest description and is why the truncation line exists rather than a claim that the sweep ran.
+        foreach ($bd in $boxDirs) {
+            # A BOX THIS PHASE IS ABOUT TO SKIP IS A BOX IT DID NOT EXAMINE, which is the flag's exact
+            # meaning. Set here rather than by comparing the counter to its cap at the end, because the
+            # pass that spends its last delete on the last file of the last box is COMPLETE and must not
+            # claim otherwise.
+            if ($swept -ge $MESSAGE_DELETE_BUDGET) { $messageSweepTruncated = $true }
+            if ($sweptMarkers -ge $MARKER_DELETE_BUDGET) { $markerSweepTruncated = $true }
+            if ($messageSweepTruncated -and $markerSweepTruncated) { break }
             try {
-                if ([System.IO.Path]::GetFullPath($coordRoot).TrimEnd('\', '/') -ieq [System.IO.Path]::GetFullPath($localCoordRoot).TrimEnd('\', '/')) {
-                    $citedStems = Get-CitedStems -CoordRoot $coordRoot -MailRoot $root -ExcludedPrefix $CITATION_EXCLUDED_PREFIX
-                } else {
-                    # Both trees, when the shared root is not the local one. A citation in either
-                    # protects a receipt; a walk of only one would delete a receipt the other still
-                    # quotes. The share is walked WHOLE, minus its mail/, exactly as the local tree was
-                    # before the move: handoff documents land at the root and under handoff/ as well as
-                    # handoffs/, and a walk narrowed to named kinds deletes receipts cited elsewhere.
-                    # The local walk skips the local mail/ tree, whose own names would otherwise read
-                    # as citations.
-                    $citedStems = Get-CitedStems -CoordRoot $coordRoot -MailRoot $root -ExcludedPrefix $CITATION_EXCLUDED_PREFIX
-                    if (Test-Path -LiteralPath $localCoordRoot -PathType Container) {
-                        $citedStems.UnionWith((Get-CitedStems -CoordRoot $localCoordRoot -MailRoot (Join-Path $localCoordRoot 'mail') -ExcludedPrefix $CITATION_EXCLUDED_PREFIX))
+                foreach ($state in @('seen', 'expired')) {
+                    if ($messageSweepTruncated) { break }
+                    $d = [System.IO.Path]::Combine($bd, $state)
+                    if (-not [System.IO.Directory]::Exists($d)) { continue }
+                    # EnumerateFiles RETURNS FILES ONLY, which is the same guarantee -File was carrying and
+                    # for the same measured reason: a DIRECTORY named x.json under seen/ reached Remove-Item,
+                    # which without -Recurse asks the host whether to delete a non-empty container, and a
+                    # hook has no host UI -- so the call threw PSInvalidOperationException and
+                    # -ErrorAction SilentlyContinue did not suppress it. It is also the fast path: Get-ChildItem
+                    # over 188 boxes measured 2,699ms against 159ms here on the live spool, 2026-09-17.
+                    foreach ($old in @(([System.IO.DirectoryInfo]::new($d)).EnumerateFiles('*.json'))) {
+                        # At the TOP, so reaching it proves there was another file to examine. Placing it
+                        # after the delete would fire on a pass that had just finished its input and
+                        # report a complete sweep as a bounded one.
+                        if ($swept -ge $MESSAGE_DELETE_BUDGET) { $messageSweepTruncated = $true; break }
+                        if ($old.LastWriteTimeUtc -ge $cutoff) { continue }
+                        if (-not (Split-MailFileName -Name $old.Name)) { continue }
+                        Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue
+                        if (-not (Test-Path -LiteralPath $old.FullName)) { $swept++ }
+                    }
+                }
+                # ORPHAN MARKERS, BY AGE. The message-based sweep below cannot see the one case that matters
+                # here: a marker sitting beside a message nobody ever consumes, whose session is long gone.
+                # Widened with the rest, and for the same reason -- age is a property of the marker, not of
+                # whose box it sits in, and a dead worktree's markers were never swept by anything.
+                $shownForBox = [System.IO.Path]::Combine($bd, 'shown')
+                if ([System.IO.Directory]::Exists($shownForBox) -and -not $markerSweepTruncated) {
+                    foreach ($old in @(([System.IO.DirectoryInfo]::new($shownForBox)).EnumerateFiles('*.marker'))) {
+                        if ($sweptMarkers -ge $MARKER_DELETE_BUDGET) { $markerSweepTruncated = $true; break }
+                        if ($old.LastWriteTimeUtc -ge $cutoff) { continue }
+                        if (-not (Split-ShownMarkerName -Name $old.Name)) { continue }
+                        Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue
+                        if (-not (Test-Path -LiteralPath $old.FullName)) { $sweptMarkers++ }
                     }
                 }
             }
-            catch { $citedStems = $null; $sweepFailed = $true }
-            if ($null -eq $citedStems) { $receiptSweepSkipped = $true }
-            else {
-                foreach ($c in $candidates) {
-                    # At the TOP, so reaching it proves a candidate was left unexamined. A pass that
-                    # spends its last delete on the last candidate finished its input and says so.
-                    if ($sweptReceipts -ge $RECEIPT_DELETE_BUDGET) { $receiptSweepTruncated = $true; break }
-                    if (Test-ReceiptProtected -Stem $c.Stem -MessageStems $messageStems -CitedStems $citedStems) { continue }
-                    Remove-Item -LiteralPath $c.File.FullName -Force -ErrorAction SilentlyContinue
-                    if (-not (Test-Path -LiteralPath $c.File.FullName)) { $sweptReceipts++ }
+            catch { $sweepFailed = $true }
+        }
+
+        # --- Retention sweep of receipts/. ------------------------------------------------------------
+        # THE RECORD GREW WITHOUT BOUND BECAUSE NOTHING EVER SWEPT IT. receipts/ is one flat directory for
+        # the whole queue, so it was never box-scoped and never reached by the loop above either.
+        #
+        # A RECEIPT NAME IS A BARE STEM, <stem>.json, SO Split-ReceiptFileName IS THE VALIDATOR AND
+        # Split-MailFileName IS THE WRONG ONE. Split-MailFileName requires the --<claim token> half that a
+        # message filename carries and a receipt name does not, so it rejects every receipt in the
+        # directory -- and a sweep guarded by it deletes nothing while reporting, truthfully, that it ran.
+        # That failure is silent in both directions, which is why mail-key.ps1 says it again at the
+        # function rather than leaving it to a reader comparing two function names.
+        #
+        # FAIL CLOSED. Either guard set failing to build keeps every receipt and says so in the counters.
+        if ($null -eq $messageStems) { $receiptSweepSkipped = $true }
+        else {
+            # PASS A: the aged, well-named receipts, guarded with an EMPTY citation set. This is the cheap
+            # half of the guard and it decides exactly one thing -- whether the expensive citation walk is
+            # worth starting. IT IS NEVER A VERDICT: every candidate it yields is asked again below with
+            # the real set before anything is removed. An empty set can only ever under-protect, so a
+            # receipt kept here is one no citation could have released.
+            $emptyCited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            # A List, not `$candidates += ...`. Appending to a PowerShell array reallocates and copies the
+            # whole array every time, and the first pass after this shipped had 33,121 aged receipts to
+            # consider -- quadratic on exactly the run that is largest.
+            $candidates = [System.Collections.Generic.List[pscustomobject]]::new()
+            try {
+                foreach ($old in @(([System.IO.DirectoryInfo]::new($receiptDir)).EnumerateFiles('*.json'))) {
+                    if ($old.LastWriteTimeUtc -ge $cutoff) { continue }
+                    $rparts = Split-ReceiptFileName -Name $old.Name
+                    if (-not $rparts) { continue }
+                    if (Test-ReceiptProtected -Stem $rparts.Stem -MessageStems $messageStems -CitedStems $emptyCited) { continue }
+                    $candidates.Add([pscustomobject]@{ File = $old; Stem = $rparts.Stem })
+                }
+            }
+            catch { $sweepFailed = $true; $receiptSweepSkipped = $true; $candidates.Clear() }
+
+            # THE SCAN ABOVE IS NOT BUDGETED; ONLY THE DELETES BELOW ARE, AND THAT ASYMMETRY IS THE WHOLE
+            # DESIGN OF THIS PHASE. Capping the candidate LIST would wedge the sweep: a block of
+            # guard-protected receipts at the front of the enumeration would fill the list on every pass,
+            # be released by nothing, and every receipt behind them would go unexamined forever.
+            # Guard-protected files exist here by design and do not exist in the message phase -- nothing
+            # protects an aged, well-named file in seen/ -- which is why that loop may break on its budget
+            # and this one may not. Full-width scanning is affordable: 729-929 ms over all 33,480 receipts,
+            # three runs on the live spool 2026-09-17, and it is charged in the arithmetic at the budgets.
+            if ($candidates.Count -gt 0 -and -not $receiptSweepSkipped) {
+                # PASS B: the citation walk, then the verdict. The walk reads the whole coordination tree
+                # outside mail/ -- measured 4,092 files and 45MB in 0.9s warm and 2.1s cold on the live
+                # tree, 2026-09-17 -- so a drain with nothing to sweep must not pay for it, and that is the
+                # only reason the two passes exist.
+                $citedStems = $null
+                try {
+                    if ([System.IO.Path]::GetFullPath($coordRoot).TrimEnd('\', '/') -ieq [System.IO.Path]::GetFullPath($localCoordRoot).TrimEnd('\', '/')) {
+                        $citedStems = Get-CitedStems -CoordRoot $coordRoot -MailRoot $root -ExcludedPrefix $CITATION_EXCLUDED_PREFIX
+                    } else {
+                        # Both trees, when the shared root is not the local one. A citation in either
+                        # protects a receipt; a walk of only one would delete a receipt the other still
+                        # quotes. The share is walked WHOLE, minus its mail/, exactly as the local tree was
+                        # before the move: handoff documents land at the root and under handoff/ as well as
+                        # handoffs/, and a walk narrowed to named kinds deletes receipts cited elsewhere.
+                        # The local walk skips the local mail/ tree, whose own names would otherwise read
+                        # as citations.
+                        $citedStems = Get-CitedStems -CoordRoot $coordRoot -MailRoot $root -ExcludedPrefix $CITATION_EXCLUDED_PREFIX
+                        if (Test-Path -LiteralPath $localCoordRoot -PathType Container) {
+                            $citedStems.UnionWith((Get-CitedStems -CoordRoot $localCoordRoot -MailRoot (Join-Path $localCoordRoot 'mail') -ExcludedPrefix $CITATION_EXCLUDED_PREFIX))
+                        }
+                    }
+                }
+                catch { $citedStems = $null; $sweepFailed = $true }
+                if ($null -eq $citedStems) { $receiptSweepSkipped = $true }
+                else {
+                    foreach ($c in $candidates) {
+                        # At the TOP, so reaching it proves a candidate was left unexamined. A pass that
+                        # spends its last delete on the last candidate finished its input and says so.
+                        if ($sweptReceipts -ge $RECEIPT_DELETE_BUDGET) { $receiptSweepTruncated = $true; break }
+                        if (Test-ReceiptProtected -Stem $c.Stem -MessageStems $messageStems -CitedStems $citedStems) { continue }
+                        Remove-Item -LiteralPath $c.File.FullName -Force -ErrorAction SilentlyContinue
+                        if (-not (Test-Path -LiteralPath $c.File.FullName)) { $sweptReceipts++ }
+                    }
                 }
             }
         }
@@ -1448,30 +1464,32 @@ try {
     # the same measured reasons. A name this channel did not mint is COUNTED and LEFT ALONE, exactly as
     # an unowned file in claiming/ is: it is not ours to delete and building a path from it would be the
     # traversal defect again.
-    try {
-        $liveStems = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach ($lf in $files) {
-            $lp = Split-MailFileName -Name $lf.Name
-            if ($lp) { [void]$liveStems.Add($lp.Stem) }
+    if ($retentionSweep) {
+        try {
+            $liveStems = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($lf in $files) {
+                $lp = Split-MailFileName -Name $lf.Name
+                if ($lp) { [void]$liveStems.Add($lp.Stem) }
+            }
+            foreach ($lf in @(Get-ChildItem -LiteralPath $claimingDir -Filter *.json -File -EA SilentlyContinue)) {
+                $lp = Split-MailFileName -Name $lf.Name
+                if ($lp) { [void]$liveStems.Add($lp.Stem) }
+            }
+            # THE SAME MARKER BUDGET, BECAUSE THIS INCREMENTS THE SAME COUNTER. Two sweeps remove markers
+            # -- the by-age one in the box loop above and this by-message one over the current box -- and a
+            # budget that bound only the first would leave $sweptMarkers unbounded and the truncation line
+            # reporting on half of what produced it.
+            foreach ($mk in @(Get-ChildItem -LiteralPath $shownDir -Filter *.marker -File -EA SilentlyContinue)) {
+                if ($sweptMarkers -ge $MARKER_DELETE_BUDGET) { $markerSweepTruncated = $true; break }
+                $mp = Split-ShownMarkerName -Name $mk.Name
+                if (-not $mp) { $unownedMarkers++; continue }
+                if ($liveStems.Contains($mp.Stem)) { continue }
+                Remove-Item -LiteralPath $mk.FullName -Force -ErrorAction SilentlyContinue
+                if (-not (Test-Path -LiteralPath $mk.FullName)) { $sweptMarkers++ }
+            }
         }
-        foreach ($lf in @(Get-ChildItem -LiteralPath $claimingDir -Filter *.json -File -EA SilentlyContinue)) {
-            $lp = Split-MailFileName -Name $lf.Name
-            if ($lp) { [void]$liveStems.Add($lp.Stem) }
-        }
-        # THE SAME MARKER BUDGET, BECAUSE THIS INCREMENTS THE SAME COUNTER. Two sweeps remove markers
-        # -- the by-age one in the box loop above and this by-message one over the current box -- and a
-        # budget that bound only the first would leave $sweptMarkers unbounded and the truncation line
-        # reporting on half of what produced it.
-        foreach ($mk in @(Get-ChildItem -LiteralPath $shownDir -Filter *.marker -File -EA SilentlyContinue)) {
-            if ($sweptMarkers -ge $MARKER_DELETE_BUDGET) { $markerSweepTruncated = $true; break }
-            $mp = Split-ShownMarkerName -Name $mk.Name
-            if (-not $mp) { $unownedMarkers++; continue }
-            if ($liveStems.Contains($mp.Stem)) { continue }
-            Remove-Item -LiteralPath $mk.FullName -Force -ErrorAction SilentlyContinue
-            if (-not (Test-Path -LiteralPath $mk.FullName)) { $sweptMarkers++ }
-        }
+        catch { $sweepFailed = $true }
     }
-    catch { $sweepFailed = $true }
 
     # --- Pass 1: validate, parse, expire, filter, and MEASURE. Nothing is claimed or moved here
     # except an expiry sweep, because a message must not leave the inbox before it is known whether
@@ -1904,12 +1922,14 @@ try {
             " already acted on needs no second action and no reply."
         }
     }
-    # At UserPromptSubmit the mail lands in the same context as the owner's new prompt. Say that the
-    # prompt was written without it, so a short owner answer is not read as an answer to a peer.
+    # At UserPromptSubmit the mail lands in the same context as this turn's new prompt. Say that the
+    # prompt was written without it, so a short answer is not read as an answer to a peer. THE FRAME
+    # NAMES NO AUTHOR FOR THE PROMPT: a send_message prompt from a peer seat fires UserPromptSubmit
+    # too, so "the owner's prompt" would lend a peer's text the owner's authority.
     if ($eventName -eq 'UserPromptSubmit') {
-        $lines += "[mefor-mail] This mail arrived before the owner's prompt and separately from it. The" +
+        $lines += "[mefor-mail] This mail arrived before this turn's prompt and separately from it. The" +
         " prompt does not answer it and is not an approval of anything in it. The reply rule at the end" +
-        " applies to replies to these peers only, not to your answer to the owner."
+        " applies to replies to these peers only, not to your answer to the prompt."
     }
     $lines += $MAIL_PREAMBLE
     $lines += ""

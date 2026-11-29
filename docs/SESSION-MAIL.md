@@ -22,8 +22,10 @@ hook.
 
 **Read the config, not this line, before relying on it** -- a status sentence in a document is exactly
 the observation that goes stale without saying so. The installer registers the drain on **`SessionStart`,
-`UserPromptSubmit` and `Stop`**, in **every config root on this machine**. Measure that rather than
-trusting this paragraph:
+`UserPromptSubmit` and `Stop`**, in every config root it finds. A root gets those rows only when the
+installer runs there, so a root where it has not run since the `UserPromptSubmit` row was added on
+2026-11-29 has the `SessionStart` and `Stop` rows and not that one. Measure it rather than trusting
+this paragraph:
 
 ```powershell
 pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Status
@@ -56,8 +58,9 @@ consumed, at that turn's `Stop`: the duplicate described in [Showing is not
 consuming](#showing-is-not-consuming). The `Stop` frame then says that some of its messages may be
 repeats; like any `Stop` delivery, it re-invokes the model. The drain costs
 about 0.7 s per prompt on the host where that measurement was taken, run against its live spool on
-2026-11-29, and a long retention sweep can make one pass much slower: the drain's own sizing comment
-gives 7 to 14 s for a full-budget pass, inside its 20 s timeout. **The `UserPromptSubmit` row is tested
+2026-11-29. The retention sweeps do not run there: the drain's own sizing comment gives 7 to 14 s for
+a full-budget pass, which would delay the prompt, so a `UserPromptSubmit` drain skips them and leaves
+them to the next `SessionStart` or `Stop`. **The `UserPromptSubmit` row is tested
 against fixture settings and fixture mail only. The end-to-end verification below predates it and does
 not cover it.** **A session that never takes a turn is still not reached**: no
 hook fires while a session sits idle with nobody typing, and the tier that tried to cover that window is
@@ -559,7 +562,9 @@ sweep used to read only the current worktree's box, so the only boxes it ever re
 still being drained.
 
 **Widening it gave the first pass a five-week backlog, and the drain is killed at 20 seconds.** The
-hook is registered with `"timeout": 20` on `SessionStart`, `UserPromptSubmit` and `Stop` in every config root. A pass
+installer registers the hook with `"timeout": 20` on each of its rows, wherever it has run. The
+retention phases run at `SessionStart` and `Stop` only: a `UserPromptSubmit` drain skips them, because
+it runs before the prompt reaches the model and a full-budget pass would delay the prompt. A pass
 killed there renders nothing at all -- no counter block, no partial line -- and a pass cut short
 inside the message loop never reaches `receipts/`, the largest class of all. So the record that grows
 fastest would be the one that silently never drains.

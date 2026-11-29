@@ -61,6 +61,7 @@ ANNOUNCE_MARKER = _marker("ANNOUNCE_MARKER")
 # The third marker. Read from the installer for the same reason as the other two: a test carrying its
 # own copy of a constant stops testing the shipped value the moment somebody changes it.
 MAIL_MARKER = _marker("MAIL_MARKER")
+RUNBOOK_MARKER = _marker("RUNBOOK_MARKER")
 
 
 def run_installer(settings: Path, *args: str) -> str:
@@ -393,17 +394,40 @@ def test_a_filter_that_matches_nothing_fails_loudly_and_names_what_exists(settin
         assert known in out, f"the message must list the real events; {known} missing: {out}"
 
 
-def test_only_removes_announce_without_disarming_the_gate(settings: Path) -> None:
-    """Without -Only, the 2am remedy for a misbehaving announce hook is a full -Uninstall that takes
-    the collision gate and the SessionStart banner with it."""
+def test_only_user_prompt_submit_uninstall_strips_every_row_on_that_event_and_no_other(
+    settings: Path,
+) -> None:
+    """-Only filters by EVENT, so `-Only UserPromptSubmit -Uninstall` strips every one of OUR rows on
+    that event (announce, the runbook take prompt and the mail drain) while the collision gate, the
+    SessionStart banner and the foreign UserPromptSubmit entries stay."""
     run_installer(settings)
     run_installer(settings, "-Only", "UserPromptSubmit", "-Uninstall")
     d = load(settings)
-    assert [c for c in _cmds(d, "UserPromptSubmit") if ANNOUNCE_MARKER in c] == []
+    ups = _cmds(d, "UserPromptSubmit")
+    for marker in (ANNOUNCE_MARKER, MAIL_MARKER, RUNBOOK_MARKER):
+        assert [c for c in ups if marker in c] == [], f"a {marker} row survived on UserPromptSubmit"
+    assert any("claude-waiting.flag" in c for c in ups), "a foreign UserPromptSubmit entry was lost"
     assert "SessionStart" in d["hooks"], "-Only took the banner with it"
+    assert [c for c in _cmds(d, "SessionStart") if MAIL_MARKER in c], (
+        "-Only took another event's row"
+    )
     assert "Edit|Write|MultiEdit|NotebookEdit" in [
         g.get("matcher") for g in d["hooks"]["PreToolUse"]
     ]
+
+
+def test_script_announce_session_uninstall_removes_announce_alone(settings: Path) -> None:
+    """The 2am remedy for a misbehaving announce hook: `-Script announce-session -Uninstall` removes
+    the announce row and leaves every other row, on UserPromptSubmit and elsewhere, byte-identical."""
+    run_installer(settings)
+    events = list(load(settings)["hooks"])
+    before = {e: [c for c in _cmds(load(settings), e) if ANNOUNCE_MARKER not in c] for e in events}
+    run_installer(settings, "-Script", "announce-session", "-Uninstall")
+    d = load(settings)
+    assert [c for c in _cmds(d, "UserPromptSubmit") if ANNOUNCE_MARKER in c] == []
+    for e in events:
+        assert _cmds(d, e) == before[e], f"-Script announce-session changed a sibling on {e}"
+    assert [c for c in _cmds(d, "UserPromptSubmit") if MAIL_MARKER in c], "the drain row went too"
 
 
 def test_installed_timeout_is_sane() -> None:

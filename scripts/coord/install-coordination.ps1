@@ -156,7 +156,9 @@ $WAKE_MARKER = "mefor-wake"
 # No one of the five contains another in either direction, so no installer can strip a sibling's row.
 # Its own blast radius is small by design -- a Stop hook that fails records nothing that turn and
 # costs the session nothing -- but it is separate so the recorder can be removed
-# (-Only Stop -Uninstall) without disarming the mail drain, which shares the Stop event.
+# (-Script seat-record -Uninstall) without disarming the mail drain, which shares the Stop event.
+# NOT -Only Stop -Uninstall: that filters by event, so it strips EVERY Stop row, the mail drain's
+# consuming Stop row included.
 $SEAT_MARKER = "mefor-seat"
 
 # A marker for the runbook done prompt (scripts/hooks/runbook-done-prompt.ps1), deliberately not
