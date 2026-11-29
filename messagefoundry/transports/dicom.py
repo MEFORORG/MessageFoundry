@@ -167,6 +167,7 @@ from messagefoundry.transports.receipt import (
 __all__ = [
     "DicomScpSource",
     "DicomScuDestination",
+    "DicomLibraryError",
     "DEFAULT_MAX_OBJECT_BYTES",
     "DEFAULT_SCU_MAX_OBJECT_BYTES",
     "DEFAULT_MAX_ASSOCIATIONS_PER_SECOND",
@@ -816,8 +817,8 @@ def _safe_library_exc(exc: BaseException) -> str:
     UID, so a refused one would survive it. A codec error's ``str()`` is never read here: it names
     a byte.
 
-    The callers build a delivery error or a log line from this while handling a library failure, so
-    a raise here would carry that failure's text past them. The class name is read by
+    The callers build a delivery error, a :class:`DicomLibraryError` or a log line from this while
+    handling a library failure, so a raise here would carry that failure's text past them. The class name is read by
     :func:`~messagefoundry.config.wiring._type_name`, since ``type(exc).__name__`` runs a metaclass's
     code, and anything else that fails on such a class withholds the message."""
     name = _type_name(exc)
@@ -864,33 +865,46 @@ def _drop_library_text_from_chain(exc: BaseException) -> None:
     an internal error, which can stop the lane."""
     link = exc.__cause__ if exc.__cause__ is not None else exc.__context__
     exc.__context__ = None
-    # Setting __cause__ also sets __suppress_context__.
+    # By its type, as the SCU reads a library class. A stand-in already set is kept, so a second
+    # pass leaves the library class it names. Setting __cause__ also sets __suppress_context__.
+    if link is not None and issubclass(type(link), _LibraryCause):
+        exc.__cause__ = link
+        return
     exc.__cause__ = None if link is None else _library_cause_class(_type_name(link))()
 
 
 class DicomLibraryError(Exception):
-    """An exception pydicom or pynetdicom raised on the SCU's path that no arm classified, standing
-    in for it with only :func:`_safe_library_exc`'s text and a :class:`_LibraryCause` chain.
+    """An exception raised on the SCU's library span that no arm classified, standing in for it
+    with only :func:`_safe_library_exc`'s text and a :class:`_LibraryCause` chain. The span is
+    mostly pydicom's and pynetdicom's calls, but an engine fault raised in it is wrapped the same
+    way, its message withheld and its class still named on the chain.
 
     It is not a :class:`DeliveryError`, so the runner still treats the failure as an internal error,
-    as it treated the library's own exception: only what is written changes. Without it, the
-    library's text would reach the store's ``last_error``, the worker's fault log and Test
-    Connection's result detail, where ``redact()`` does not recognise a refused UID."""
+    as it treated the raw exception: only what is written changes. Without it, the library's text
+    would reach the store's ``last_error``, the worker's fault log and Test Connection's result
+    detail, where ``redact()`` does not recognise a refused UID."""
 
 
-def _call_screened[T](call: Callable[[], T]) -> T:
-    """``call()``, with any exception other than a :class:`DeliveryError` re-raised as a
+def _call_screened(call: Callable[[], None]) -> None:
+    """``call()``, with a :class:`DeliveryError` given :func:`_drop_library_text_from_chain`, a
+    :class:`MemoryError` left as it is, and any other ``Exception`` re-raised as a
     :class:`DicomLibraryError`. Keep a deploy error, such as a missing ``[dicom]`` extra, outside the
-    call: an engine fault inside it is written as the library's are, with its message withheld."""
+    call: an engine fault inside it is written as the library's are, with its message withheld.
+
+    The new error is raised outside the ``except``, so the library's exception is not set as its
+    context. That holds only while no caller up the stack is itself handling an exception, since a
+    raise sets whatever is being handled then as the context; no caller here is."""
     try:
-        return call()
-    except DeliveryError:
+        call()
+        return
+    except DeliveryError as exc:
+        _drop_library_text_from_chain(exc)
         raise
-    except Exception as exc:  # noqa: BLE001 - a library failure no arm classified; screened, not dropped
+    except MemoryError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a failure no arm classified; screened, not dropped
         failure = DicomLibraryError(_safe_library_exc(exc))
-        failure.__cause__ = exc
-    # Raised outside the except, so the library's exception is not set again as the context.
-    _drop_library_text_from_chain(failure)
+        failure.__cause__ = _library_cause_class(_type_name(exc))()
     raise failure
 
 
@@ -3129,7 +3143,7 @@ class DicomScuDestination(DestinationConnector):
             raise
 
     def _store_object(self, object_bytes: bytes) -> None:
-        """Blocking: parse → associate → C-STORE → classify. Runs on a worker thread (``to_thread``),
+        """Blocking: parse, then :meth:`_send_parsed` (associate, C-STORE, classify). Runs on a worker thread (``to_thread``),
         never the loop. ``load_dcmread`` is called first (outside the try) so a missing ``[dicom]`` extra
         surfaces as a deploy ``RuntimeError`` (internal error), not a per-message data ``ERROR``.
 
@@ -3145,6 +3159,10 @@ class DicomScuDestination(DestinationConnector):
         # Also outside the try, for the same reason: a pydicom without the readers the guard replays is
         # a deploy error, and the broad except below must not turn it into a per-message bad-object.
         load_header_readers()
+        # pydicom alone is checked above; _send_parsed's imports of pynetdicom then find it loaded,
+        # so a missing pynetdicom is a deploy error here, not a screened one there.
+        import pynetdicom  # noqa: F401
+
         try:
             guard_part10_deflate(object_bytes, force=False, max_bytes=self._max_object_bytes)
         except DicomBombError as exc:
@@ -3278,9 +3296,8 @@ class DicomScuDestination(DestinationConnector):
         self._classify(status_ds, sop_class=logged_class, sop_instance=sop_instance)
 
     def _release(self, assoc: Any) -> None:
-        """Release ``assoc``. A raise here would replace the delivery error in flight, and
-        :meth:`_c_store` scrubs only a delivery error's chain, so the library's text would reach the
-        runner. So it is logged, screened, and never raised. The peer's status has already decided
+        """Release ``assoc``. A raise here would replace the delivery error in flight, or turn a
+        store the peer confirmed into a failure. So it is logged, screened, and never raised. The peer's status has already decided
         the delivery: a store it confirmed stays delivered, since a retry would store it again.
 
         A release that raises has left pynetdicom's reactor paused, so the association's thread,

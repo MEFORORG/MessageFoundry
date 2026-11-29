@@ -1513,15 +1513,27 @@ async def test_a_library_class_that_cannot_be_rebuilt_still_fails_as_a_delivery_
     assert _UID not in "".join(traceback.format_exception(raised.value))
 
 
-def _associate_that_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+#: A library message that matches no pinned template, so the screen withholds all of it.
+_UNPINNED = f"the peer's request named {_UID}"
+
+
+def test_the_planted_value_survives_safe_exc_on_the_raw_exception() -> None:
+    # The CONTROL for the tests below: without the SCU's screen, safe_exc() keeps the value.
+    from messagefoundry.redaction import safe_exc
+
+    for text in (_REFUSAL, _UNPINNED):
+        assert _UID in safe_exc(RuntimeError(text))
+
+
+def _associate_that_raises(monkeypatch: pytest.MonkeyPatch, text: str = _REFUSAL) -> None:
     """The association step raises with a refused value, which no arm of the SCU classifies."""
     from pynetdicom import AE
 
-    monkeypatch.setattr(AE, "associate", _raiser(RuntimeError(_REFUSAL)))
+    monkeypatch.setattr(AE, "associate", _raiser(RuntimeError(text)))
 
 
 @pytest.mark.parametrize(
-    "policy", ["CONTINUE", "STOP"], ids=["continue-dead-letters", "stop-holds-the-lane"]
+    "policy", ["CONTINUE", "STOP"], ids=["continue-dead-letters", "stop-stops-the-lane"]
 )
 async def test_an_unclassified_library_error_puts_no_library_text_in_last_error(
     policy: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1549,10 +1561,13 @@ async def test_an_unclassified_library_error_puts_no_library_text_in_last_error(
         runner._retry["OB_SCU"] = RetryPolicy()
         runner._simulate["OB_SCU"] = False
         runner._internal_error["OB_SCU"] = InternalErrorPolicy[policy]
-        await runner._process_delivery_item("OB_SCU", item)
+        outcome = await runner._process_delivery_item("OB_SCU", item)
         rows = await store.outbox_for(item.message_id)
     finally:
         await store.close()
+    # Still an internal error, as before the screen: CONTINUE dead-letters, STOP re-pends and stops.
+    expected = ("dead", "processed") if policy == "CONTINUE" else ("pending", "stopped")
+    assert (rows[0]["status"], outcome[0].value) == expected
     last_error = rows[0]["last_error"]
     assert "internal error" in last_error and "RuntimeError" in last_error  # CONTROL
     assert _UID not in last_error, last_error
@@ -1572,9 +1587,10 @@ async def test_an_unclassified_library_error_logs_no_library_text_on_a_store_fau
     assert _UID not in written, written
 
 
+@pytest.mark.parametrize("text", [_REFUSAL, _UNPINNED], ids=["pinned", "unpinned"])
 @pytest.mark.parametrize("step", ["associate", "send_c_echo"])
 async def test_test_connection_carries_no_library_text(
-    step: str, monkeypatch: pytest.MonkeyPatch
+    step: str, text: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Added item 22, path 3: what api/app.py puts in the result detail is safe_exc() of this.
     from pynetdicom.association import Association
@@ -1584,11 +1600,11 @@ async def test_test_connection_carries_no_library_text(
     from tests.test_dicom_scu import _scu, _storage_scp
 
     if step == "associate":
-        _associate_that_raises(monkeypatch)
+        _associate_that_raises(monkeypatch, text)
         with pytest.raises(dicom_module.DicomLibraryError) as raised:
             await _scu(1).test_connection()  # never reached: the association step raises
     else:
-        monkeypatch.setattr(Association, step, _raiser(RuntimeError(_REFUSAL)))
+        monkeypatch.setattr(Association, step, _raiser(RuntimeError(text)))
         with _storage_scp() as port, pytest.raises(dicom_module.DicomLibraryError) as raised:
             await _scu(port).test_connection()
     assert not isinstance(raised.value, DeliveryError)  # still an internal error, as before
@@ -1596,3 +1612,9 @@ async def test_test_connection_carries_no_library_text(
     assert _UID not in safe_exc(raised.value)
     _assert_stands_for(raised.value.__cause__, "RuntimeError")
     assert raised.value.__context__ is None
+
+
+def test_a_memory_error_is_not_screened() -> None:
+    # A resource fault keeps its own type, as the DICOMweb client leaves it.
+    with pytest.raises(MemoryError):
+        dicom_module._call_screened(_raiser(MemoryError()))
