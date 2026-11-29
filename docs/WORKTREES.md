@@ -557,7 +557,8 @@ record that parses but carries no `cwd`, and a record whose `cwd` is a checkout 
 `git worktree list` no longer carries, whether that directory is still on disk or gone. Each used to
 be dropped by a silent `continue`, appearing in no count at all, and the third went on being dropped
 after the fix for the first two. The incident above produced that shape in its still-on-disk form.
-Two more refuse the run since BACKLOG #5599. One is a record whose `cwd` is inside a checkout of this
+Since BACKLOG #5599 more shapes refuse the run, at least these two, and
+`scripts/coord/occupancy.ps1`'s header names others. One is a record whose `cwd` is inside a checkout of this
 repo nested in a listed worktree, such as `<checkout>/.claude/worktrees/<slug>`, when git does not
 list that checkout under that path: it may be deregistered, or listed under another spelling such as
 a junction or an 8.3 name. The other is a record whose `cwd` places in one worktree as written and in

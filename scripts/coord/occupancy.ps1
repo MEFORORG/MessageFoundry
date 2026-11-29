@@ -287,9 +287,11 @@ function Test-RecordFieldIsList($Record, [string]$Name) {
 }
 
 # Whether a record's startedAt is PRESENT but not a usable time: a list, whatever it holds, or a value
-# Get-RecordStartedUtc cannot read. origin/main's [int64] cast threw on all of these, and that throw
-# was a refusal for every destructive caller (BACKLOG #5599). A missing or JSON null startedAt is
-# absent, not unusable, as it was on origin/main.
+# Get-RecordStartedUtc cannot read. origin/main's [int64] cast threw on a list and on at least a string
+# such as 'abc', and that throw was a refusal for every destructive caller in ErrorAction Stop
+# (BACKLOG #5599). It did NOT throw on at least a JSON true or false or an empty string, which it read
+# as a time near 1970, so faulting those is a refusal origin/main did not make. A missing or JSON
+# null startedAt is absent, not unusable, as it was on origin/main.
 function Test-RecordStartedAtUnusable($Record) {
     if (Test-RecordFieldIsList $Record 'startedAt') { return $true }
     return ($null -ne (Get-RecordField $Record 'startedAt') -and $null -eq (Get-RecordStartedUtc $Record))
