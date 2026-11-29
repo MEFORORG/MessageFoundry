@@ -24016,8 +24016,13 @@ class MessageStore:
                 "authorize purging any — the caller must skip the phase instead."
             )
         async with _writer_guard(self._db, self._lock):
+            # A pointer already marked purged is a candidate again only while rows remain under its
+            # name, so a finished purge is not re-run on every pass.
             cur = await self._db.execute(
-                "SELECT name FROM reference_version WHERE synced_at < ?", (older_than,)
+                "SELECT name FROM reference_version p WHERE p.synced_at < ?"
+                " AND (p.version NOT LIKE 'purged:%'"
+                "      OR EXISTS (SELECT 1 FROM reference r WHERE r.name = p.name))",
+                (older_than,),
             )
             candidates = [r[0] for r in await cur.fetchall() if r[0] not in declared]
             deleted = 0

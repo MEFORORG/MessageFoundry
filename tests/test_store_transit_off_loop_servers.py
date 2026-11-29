@@ -421,6 +421,11 @@ async def test_a_sql_server_reference_write_encrypts_off_the_loop() -> None:
     transit, cipher = _transit()
     store = _bare_store(SqlServerStore, cipher)
     executed = _fake_sql_server_db(store, [], [])
+
+    async def applock(_cur: Any, _resource: str, **_: Any) -> None:  # BACKLOG #5733's set lock
+        return None
+
+    store._applock = applock
     snapshot = {key: f"value-{key}" for key in _KEYS}
     await _measure(
         transit, lambda: store.write_reference_snapshot(name="codes", version="v1", rows=snapshot)
@@ -470,14 +475,20 @@ async def test_a_postgres_reference_write_encrypts_off_the_loop() -> None:
             executed.append((sql, params))
 
         @asynccontextmanager
-        async def transaction(self) -> AsyncIterator[None]:
+        async def transaction(self, **_: Any) -> AsyncIterator[None]:
             yield
 
     @asynccontextmanager
     async def timed_acquire(**_: Any) -> AsyncIterator[_Conn]:
         yield _Conn()
 
+    async def advisory_lock(
+        _conn: Any, _classid: int, _key: str, **_: Any
+    ) -> None:  # BACKLOG #5733
+        return None
+
     store._timed_acquire = timed_acquire
+    store._advisory_lock = advisory_lock
     snapshot = {key: f"value-{key}" for key in _KEYS}
     await _measure(
         transit, lambda: store.write_reference_snapshot(name="codes", version="v1", rows=snapshot)

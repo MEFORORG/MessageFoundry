@@ -110,6 +110,7 @@ from messagefoundry.store.base import (
     acquire_pooled,
     check_walk_identifiers,
     driver_sqlstate,
+    evict_purged_reference,
     seed_filter_clause,
     warm_pool_connections,
     warm_pool_target,
@@ -1225,8 +1226,10 @@ def _upload_quota_lock(uploader_id: str) -> str:
 
 def _reference_lock(name: str) -> str:
     """The applock a reference set's sync and its purge both take (BACKLOG #5733). Hashed, because
-    a set name may be 256 characters and ``sp_getapplock`` takes a resource of at most 255."""
-    return f"mefor:reference:{hashlib.sha256(name.encode()).hexdigest()}"
+    a set name may be 256 characters and ``sp_getapplock`` takes a resource of at most 255.
+    Trailing spaces are stripped first, because the ``reference_version`` key compares names
+    padded, so two names that differ only there address the same rows and must share one lock."""
+    return f"mefor:reference:{hashlib.sha256(name.rstrip(' ').encode()).hexdigest()}"
 
 
 def _applock_timeout_ms(command_timeout: int) -> int:
@@ -11624,20 +11627,29 @@ class SqlServerStore(ServerCipherWalk):
                 "authorize purging any — the caller must skip the phase instead."
             )
         deleted = 0
-        # name -> (the version this handle cached before the UPDATE, the purged version it wrote).
-        purged: dict[str, tuple[str | None, str]] = {}
         async with self._acquire() as conn, self._cursor(conn) as cur:
             try:
-                # This SELECT also opens the transaction the per-set applocks below need.
+                # A pointer already marked purged is a candidate again only while rows remain under
+                # its name, so a finished purge is not re-locked and re-run on every pass.
                 await cur.execute(
-                    "SELECT name FROM reference_version WHERE synced_at < ?", (older_than,)
+                    "SELECT name FROM reference_version p WHERE p.synced_at < ?"
+                    " AND (p.version NOT LIKE 'purged:%'"
+                    "      OR EXISTS (SELECT 1 FROM reference r WHERE r.name = p.name))",
+                    (older_than,),
                 )
                 # Sorted, so two purges take the per-set applocks in one order.
                 candidates = sorted(r[0] for r in await cur.fetchall() if r[0] not in declared)
-                for name in candidates:
+                await self._commit(conn)
+                for tried, name in enumerate(candidates):
                     # BACKLOG #5733: read before the UPDATE. A version that differs from this one
                     # after the commit was installed by a write the purge did not cover.
                     cached_before = self._reference_versions.get(name)
+                    # One transaction per set, so a sync of one set waits only for that set's purge.
+                    # The SELECT opens the transaction the applock needs, as in put_attachment.
+                    await cur.execute(
+                        "SELECT TOP (1) version FROM reference_version WHERE name=?", (name,)
+                    )
+                    await cur.fetchall()
                     # Eligibility RE-ASSERTED inside the delete, under the per-set applock that
                     # write_reference_snapshot also takes (BACKLOG #5733). `declared` is computed by
                     # the caller outside any lock, so a config reload can commit a fresh snapshot
@@ -11645,18 +11657,30 @@ class SqlServerStore(ServerCipherWalk):
                     # RCSI: the EXISTS reads reference_version as of the statement's start, while the
                     # rows the DELETE targets are read as they stand once their locks are free, so a
                     # sync committing during the scan could lose its new rows to a pointer the
-                    # statement still read as aged. Holding the applock first means
-                    # any sync of this set has committed before this DELETE starts, or starts after
-                    # this purge commits. `older_than` is bound TWICE (T-SQL has no named params).
-                    await self._applock(cur, _reference_lock(name))
-                    # OUTPUT, not rowcount: the applock's SET NOCOUNT ON leaves rowcount at -1.
+                    # statement still read as aged. Holding the applock first means any sync of this
+                    # set has committed before this DELETE starts, or starts after this set's commit.
+                    try:
+                        await self._applock(cur, _reference_lock(name))
+                    except _ApplockTimeout:
+                        # A sync of this set held it past the timeout. Stop rather than raise, so
+                        # the retention pass keeps the count of the sets already purged.
+                        await conn.rollback()
+                        log.warning(
+                            "reference-snapshot purge stopped with %d of %d candidate sets not"
+                            " tried: a set's lock was busy",
+                            len(candidates) - tried,
+                            len(candidates),
+                        )
+                        break
+                    # OUTPUT, not rowcount (see _exec_terminal on SET NOCOUNT ON). `older_than` is
+                    # bound TWICE (T-SQL has no named params).
                     await cur.execute(
                         "DELETE FROM reference OUTPUT deleted.version WHERE name = ?"
                         " AND EXISTS (SELECT 1 FROM reference_version v"
                         "             WHERE v.name = ? AND v.synced_at < ?)",
                         (name, name, older_than),
                     )
-                    deleted += len(await cur.fetchall())
+                    removed = len(await cur.fetchall())
                     # KEEP the pointer, BUMP the version — converge_reference_cache only reloads a set
                     # whose active version DIFFERS, so an unchanged version leaves every follower
                     # serving purged PHI from `_reference_cache` until restart, and deleting the
@@ -11671,25 +11695,22 @@ class SqlServerStore(ServerCipherWalk):
                         (name, older_than),
                     )
                     output = await cur.fetchall()
-                    if output:
-                        purged[name] = (cached_before, str(output[0][0]))
-                await self._commit(conn)
+                    await self._commit(conn)
+                    deleted += removed
+                    # Evict only AFTER the commit — a rolled-back purge must not leave the cache
+                    # claiming rows the store still holds (the same post-commit discipline
+                    # purge_state follows below). No await between the commit and this call.
+                    if output or removed:
+                        evict_purged_reference(
+                            self._reference_cache,
+                            self._reference_versions,
+                            name,
+                            cached_before=cached_before,
+                            purged_version=str(output[0][0]) if output else None,
+                        )
             except Exception:
                 await conn.rollback()
                 raise
-        # Evict only AFTER the commit — a rolled-back purge must not leave the cache claiming rows the
-        # store still holds (the same post-commit discipline purge_state follows below). No await in
-        # this loop. converge may already have installed the purged pointer, or a pre-purge read of
-        # the old one, so the pre-bump and the purged version both count as this purge's; any other
-        # version is a newer write's and stays (versions are unique per write, see reference_sync).
-        for name, (cached_before, purged_version) in purged.items():
-            if self._reference_versions.get(name) in (
-                cached_before,
-                purged_version,
-                purged_version.removeprefix("purged:"),
-            ):
-                self._reference_cache.pop(name, None)
-                self._reference_versions.pop(name, None)
         return deleted
 
     async def purge_state(self, *, older_than: float, now: float | None = None) -> int:

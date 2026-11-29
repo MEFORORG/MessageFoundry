@@ -119,6 +119,7 @@ from messagefoundry.store.base import (
     acquire_pooled,
     check_walk_identifiers,
     driver_sqlstate,
+    evict_purged_reference,
     seed_filter_clause,
     warm_pool_connections,
     warm_pool_target,
@@ -13163,9 +13164,20 @@ class PostgresStore(ServerCipherWalk):
                 "purge every snapshot in the store. A registry declaring zero reference sets cannot "
                 "authorize purging any — the caller must skip the phase instead."
             )
-        rows = await self._pool.fetch(
-            "SELECT name FROM reference_version WHERE synced_at < $1", older_than
-        )
+        # A pointer already marked purged is a candidate again only while rows remain under its
+        # name, so a finished purge is not re-locked and re-run on every pass.
+        try:
+            rows = await self._fetchall(
+                "SELECT name FROM reference_version p WHERE p.synced_at < $1"
+                " AND (p.version NOT LIKE 'purged:%'"
+                "      OR EXISTS (SELECT 1 FROM reference r WHERE r.name = p.name))",
+                older_than,
+            )
+        except StoreAcquireTimeout:
+            # The bounded borrow is new here; as in the loop below, a busy pool ends the phase
+            # rather than the retention pass.
+            log.warning("reference-snapshot purge skipped: store pool busy")
+            return 0
         candidates = [r["name"] for r in rows if r["name"] not in declared]
         deleted = 0
         for tried, name in enumerate(candidates):
@@ -13209,30 +13221,30 @@ class PostgresStore(ServerCipherWalk):
                         name,
                         older_than,
                     )
-            except StoreAcquireTimeout:
-                # The bounded borrow is new here. Raising would abort the retention pass and lose
-                # the audit row for what it already purged, so stop and let the next pass resume.
+            except (StoreAcquireTimeout, TimeoutError) as exc:
+                # A busy pool, or a lock or statement wait past command_timeout (a sync of this set
+                # can hold the set lock that long). Raising would abort the retention pass and lose
+                # the count of the sets already purged, so stop and let the next pass resume.
                 log.warning(
-                    "reference-snapshot purge stopped with %d of %d candidate sets not tried:"
-                    " store pool busy",
+                    "reference-snapshot purge stopped with %d of %d candidate sets not tried: %s",
                     len(candidates) - tried,
                     len(candidates),
+                    "store pool busy"
+                    if isinstance(exc, StoreAcquireTimeout)
+                    else "a lock or statement wait timed out",
                 )
                 break
-            deleted += _rowcount(result)
-            if purged_version is None:
-                continue  # re-synced since the candidate read, or already marked
-            # No await from this read through both pops. converge may already have installed the
-            # purged pointer, or a pre-purge read of the old one, so the pre-bump and the purged
-            # version both count as this purge's; any other version is a newer write's and stays
-            # (versions are unique per write, see reference_sync).
-            if self._reference_versions.get(name) in (
-                cached_before,
-                purged_version,
-                purged_version.removeprefix("purged:"),
-            ):
-                self._reference_cache.pop(name, None)
-                self._reference_versions.pop(name, None)
+            removed = _rowcount(result)
+            deleted += removed
+            # No await between the commit and this call.
+            if purged_version is not None or removed:
+                evict_purged_reference(
+                    self._reference_cache,
+                    self._reference_versions,
+                    name,
+                    cached_before=cached_before,
+                    purged_version=purged_version,
+                )
         return deleted
 
     async def purge_dead_letters(

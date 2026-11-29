@@ -7,10 +7,12 @@ The server-backend cases run the real ``purge_reference_snapshots`` (and the rea
 ``write_reference_snapshot`` for the lock order) against a small in-memory model of the two
 tables, with no database. The model applies the predicates the SQL text states and records the
 order of statements. It does NOT model locking or isolation, so it proves the lock is taken before
-the DELETE, not that the server serializes on it. Only a real server can prove at least: that the
-lock serializes a purge with a sync, that the statements parse, and that ``OUTPUT`` and
-``RETURNING`` return the new version. The hosted legs that would prove those are named in the
-Builder's report; this file runs on none of them.
+the DELETE, not that the server serializes on it. The live tests
+``test_purge_reference_snapshots_marks_aged_orphans_and_spares_fresh_ones`` in
+``tests/test_sqlserver_store.py`` and ``tests/test_postgres_store.py`` run the statements on a
+real server, so they cover that the statements parse, the lock is granted, and ``OUTPUT`` and
+``RETURNING`` return the new version. No test races a sync against a purge, so nothing here or
+there proves the lock serializes the two.
 """
 
 from __future__ import annotations
@@ -42,6 +44,8 @@ class _Model:
         self.synced_at = synced_at
         self.rows = rows
         self.commits = 0
+        self.lock_busy = False
+        self.rollbacks = 0
         self.before_update: Callable[[], None] | None = None
         self.after_update: Callable[[], None] | None = None
         self.isolation: str | None = None
@@ -51,8 +55,9 @@ class _Model:
     def select(self) -> list[str]:
         return ["orphan"] if self.synced_at < CUTOFF else []
 
-    def lock(self, key: str) -> None:
+    def lock(self, key: str) -> bool:
         self.log.append(f"LOCK {key}")
+        return not self.lock_busy
 
     def delete(self) -> int:
         self.log.append("DELETE")
@@ -87,7 +92,10 @@ class _PgTxn:
 
     async def __aexit__(self, *exc: object) -> None:
         self._model.in_txn = False
-        self._model.commits += 1
+        if exc[0] is None:
+            self._model.commits += 1
+        else:
+            self._model.rollbacks += 1
 
 
 class _PgConn:
@@ -100,7 +108,8 @@ class _PgConn:
     async def execute(self, sql: str, *args: Any) -> str:
         assert self._model.in_txn, "every statement runs inside the per-set transaction"
         if sql.startswith("SELECT pg_advisory_xact_lock"):
-            self._model.lock(f"{args[0]}:{args[1]}")
+            if not self._model.lock(f"{args[0]}:{args[1]}"):
+                raise TimeoutError("synthetic lock wait past command_timeout")
             return "SELECT 1"
         if sql.startswith("DELETE FROM reference WHERE name=$1"):  # write_reference_snapshot
             self._model.log.append("SYNC DELETE")
@@ -115,15 +124,19 @@ class _PgConn:
         assert self._model.in_txn, "the pointer UPDATE runs in the DELETE's transaction"
         return self._model.update(sql, args)
 
+    async def fetch(self, _sql: str, *_args: Any) -> list[dict[str, str]]:
+        return [{"name": n} for n in self._model.select()]
+
 
 class _PgPool:
-    """Serves the candidate read and the borrow. A DELETE or UPDATE run on the pool itself, outside
-    any transaction, is applied too and logged as such, so a test can see where it ran."""
+    """Serves the borrow. A read, DELETE or UPDATE run on the pool itself, outside any bounded
+    borrow, is applied too and logged as such, so a test can see where it ran."""
 
     def __init__(self, model: _Model) -> None:
         self._model = model
 
     async def fetch(self, _sql: str, *_args: Any) -> list[dict[str, str]]:
+        self._model.log.append("POOL")
         return [{"name": n} for n in self._model.select()]
 
     async def execute(self, sql: str, *args: Any) -> str:
@@ -142,16 +155,15 @@ class _PgPool:
 class _MsCursor:
     def __init__(self, model: _Model) -> None:
         self._model = model
-        # SET NOCOUNT ON leaves rowcount at -1, so the purge must count from OUTPUT.
+        # A rowcount that never matches, so only a count read from OUTPUT passes.
         self.rowcount = -1
         self._rows: list[tuple[Any, ...]] = []
 
     async def execute(self, sql: str, params: Sequence[Any] = ()) -> None:
         if "sp_getapplock" in sql:
-            self._model.lock(str(params[0]))
-            self._rows = [(0,)]
+            self._rows = [(0,)] if self._model.lock(str(params[0])) else [(-1,)]
         elif sql.startswith("SELECT TOP (1) version FROM reference_version"):
-            self._model.log.append("SYNC OPEN")
+            self._model.log.append("OPEN")
             self._rows = []
         elif sql.startswith("SELECT"):
             self._rows = [(n,) for n in self._model.select()]
@@ -191,7 +203,7 @@ class _MsConn:
         self._model.commits += 1
 
     async def rollback(self) -> None:
-        raise AssertionError("the purge must not roll back here")
+        self._model.rollbacks += 1
 
 
 class _MsPool:
@@ -273,8 +285,7 @@ async def test_server_an_aged_zero_row_set_is_marked_and_evicted(backend: str) -
 
 @pytest.mark.parametrize("backend", BACKENDS)
 async def test_server_the_count_is_the_rows_the_delete_removed(backend: str) -> None:
-    """On SQL Server the fake's rowcount reads -1, as under SET NOCOUNT ON, so only a count read
-    from OUTPUT gives 3."""
+    """On SQL Server the fake's rowcount reads -1, so only a count read from OUTPUT gives 3."""
     model = _Model(rows=3)
     store = _server_store(backend, model)
     assert await _purge(store) == 3
@@ -342,7 +353,8 @@ async def test_server_purge_takes_the_set_lock_before_its_delete(backend: str) -
     model = _Model()
     store = _server_store(backend, model)
     await _purge(store)
-    assert model.log == [_lock_entry(backend, "orphan"), "DELETE", "UPDATE"]
+    log = [e for e in model.log if e != "OPEN"]
+    assert log == [_lock_entry(backend, "orphan"), "DELETE", "UPDATE"]
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -369,6 +381,38 @@ def test_sqlserver_reference_lock_fits_sp_getapplock() -> None:
     """``sp_getapplock`` takes a resource of at most 255 characters; a set name may be 256."""
     assert len(_reference_lock("n" * 256)) <= 255
     assert _reference_lock("a") != _reference_lock("b")
+
+
+def test_sqlserver_names_equal_once_padded_share_one_lock() -> None:
+    """The ``reference_version`` key compares names padded, so ``codes`` and ``codes `` address
+    the same rows and must take the same applock."""
+    assert _reference_lock("codes") == _reference_lock("codes  ")
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_server_a_busy_set_lock_stops_the_purge_without_raising(backend: str) -> None:
+    """A sync holding the set lock past the timeout ends the pass; nothing is marked or evicted."""
+    model = _Model()
+    model.lock_busy = True
+    store = _server_store(backend, model)
+    assert await _purge(store) == 0
+    assert model.version == "v1"
+    assert model.rows == 1
+    assert store._reference_versions["orphan"] == "v1"
+    assert model.rollbacks == 1
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+async def test_server_rows_left_under_a_purged_pointer_are_deleted_and_evicted(
+    backend: str,
+) -> None:
+    """The UPDATE marks nothing when the pointer is already purged, but the DELETE still removed
+    rows the cache may hold, so they are evicted too."""
+    model = _Model(version="purged:v1", rows=2)
+    store = _server_store(backend, model, cached="v1")
+    assert await _purge(store) == 2
+    assert "orphan" not in store._reference_cache
+    assert "orphan" not in store._reference_versions
 
 
 async def test_postgres_delete_and_update_share_one_read_committed_transaction() -> None:

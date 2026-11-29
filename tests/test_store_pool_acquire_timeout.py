@@ -903,11 +903,11 @@ def test_postgres_borrows_outside_the_bounded_helper_are_pinned() -> None:
     # `_alert_write`, a transaction on the bounded `_timed_acquire`, so each commits its audit row
     # with its change. The CONNECTIONS.md note still says "at least", so this drop also leaves it
     # true as written.
-    # Store 28 -> 26 on 2026-11-29, a drop: BACKLOG #5733 moved `purge_reference_snapshots`' DELETE
+    # Store 28 -> 25 on 2026-11-29, a drop: BACKLOG #5733 moved `purge_reference_snapshots`' DELETE
     # and UPDATE, which each borrowed with `self._pool.execute`, into one transaction per set on the
-    # bounded `_timed_acquire`.
-    assert (len(store_sites), len(cluster_sites)) == (26, 0), (
-        "the measured population of pool borrows OUTSIDE the bounded helper moved from 26 (store)"
+    # bounded `_timed_acquire`, and its candidate read from `self._pool.fetch` to `_fetchall`.
+    assert (len(store_sites), len(cluster_sites)) == (25, 0), (
+        "the measured population of pool borrows OUTSIDE the bounded helper moved from 25 (store)"
         " + 0 (cluster), measured 2026-11-29. Re-read the CONNECTIONS.md scope note before changing"
         " this number. Sites scanned:\n" + "\n".join(store_sites + cluster_sites)
     )
