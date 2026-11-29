@@ -93,7 +93,8 @@ def this_host() -> str:
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            f". '{COORD / 'coord-root.ps1'}'; Get-CoordHost",
+            # Doubled apostrophes: the path sits in a single-quoted pwsh string.
+            f". '{str(COORD / 'coord-root.ps1').replace("'", "''")}'; Get-CoordHost",
         ],
         capture_output=True,
         text=True,
@@ -418,9 +419,9 @@ class TestABoxOnAnotherPcIsNotPairedWithThisPcsProbes:
     transcript and the worktree list are this PC's own disk. For a seat on another PC, what a local
     probe fails to find proves nothing, so pairing it with the shared heartbeat makes two signals
     from one that can see the seat. `test_a_seat_on_another_pc_with_a_stale_heartbeat_is_not_evaluable`
-    above covers the worktree list only; these cover at least the fence's no-record answer and two
-    of its veto answers (LIVE and UNREADABLE), and the transcript, so a fix that stopped counting one
-    of those probes and kept counting another would still fail here.
+    above covers the worktree list only; these cover at least the fence's no-record answer and three
+    of its veto answers (LIVE, UNREADABLE and UNPARSED-REGISTRY), and the transcript, so a fix that
+    stopped counting one of those probes and kept counting another would still fail here.
 
     Like the class above, they pass only parameters and read only fields Get-BoxActivity had before
     the fix, so against the pre-fix function each other-PC case fails on the outcome itself. The
@@ -478,17 +479,15 @@ class TestABoxOnAnotherPcIsNotPairedWithThisPcsProbes:
             assert a["WorktreeExists"] is True, a
 
     @pytest.mark.parametrize("here", [False, True], ids=["another-pc", "this-pc"])
-    @pytest.mark.parametrize("state", ["LIVE", "UNREADABLE"])
+    @pytest.mark.parametrize("state", ["LIVE", "UNREADABLE", "UNPARSED-REGISTRY"])
     def test_a_fence_veto_is_counted_only_for_this_pcs_seat(
         self, sandbox: Path, state: str, here: bool
     ) -> None:
         """Not counting the fence must not stop it vetoing: a record this PC does see is still a
-        reason to leave the box alone, on any host. It is counted only for this PC's seat. Pre-fix:
-        the veto was counted for another PC's seat too (Signals 2).
-
-        Not covered here: the fresh half-written record's veto (UNPARSED-REGISTRY) for a seat on
-        another PC. `test_a_fresh_unreadable_registry_record_vetoes` above runs it only for the
-        fixture's legacy record, which reads as this PC's."""
+        reason to leave the box alone, on any host. LIVE and UNREADABLE are counted only for this
+        PC's seat; a fresh half-written record (UNPARSED-REGISTRY) is counted on neither host.
+        Pre-fix: LIVE and UNREADABLE were counted for another PC's seat too (Signals 2), and the
+        half-written record was dropped, so it did not veto on either host."""
         write_seat_record(sandbox, host=this_host() if here else "ANOTHER-PC-0001")
         write_heartbeat(sandbox, age_hours=48)
         sessions = sandbox / "root" / "sessions"
@@ -497,28 +496,38 @@ class TestABoxOnAnotherPcIsNotPairedWithThisPcsProbes:
         try:
             # UNREADABLE: the record names the session but carries no pid, so the fence cannot be
             # evaluated. LIVE: a process started just now and registered now, as
-            # tests/test_seat_worktree_lock.py's live_record does, so it reads LIVE whatever start
-            # skew the fence allows.
-            rec: dict[str, object] = {"sessionId": "abcd1234", "startedAt": 0}
+            # tests/test_seat_worktree_lock.py's live_record does; it reads LIVE under the fence's
+            # current default start skew, which Get-BoxActivity does not narrow. UNPARSED-REGISTRY:
+            # a record caught mid-write, which does not parse, written just now.
+            text = json.dumps({"sessionId": "abcd1234", "startedAt": 0})
             if state == "LIVE":
                 sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(240)"])
-                rec = {"pid": sleeper.pid, "sessionId": "abcd1234", "startedAt": _now_ms()}
-            (sessions / "2.json").write_text(json.dumps(rec), encoding="utf-8")
+                text = json.dumps(
+                    {"pid": sleeper.pid, "sessionId": "abcd1234", "startedAt": _now_ms()}
+                )
+            elif state == "UNPARSED-REGISTRY":
+                text = '{"pid": 2, "sessionId": "abcd'
+            (sessions / "2.json").write_text(text, encoding="utf-8")
             a = activity(sandbox, SessionId="abcd1234", RepoHint=str(sandbox / "nope"))
         finally:
             if sleeper is not None:
                 sleeper.kill()
                 sleeper.wait()
+        counted = here and state != "UNPARSED-REGISTRY"
+        # The outcome first, so the pre-fix function fails on it rather than on a state name.
+        assert a["FenceVeto"] is True, a
+        assert a["Veto"] is True, a
+        assert a["Signals"] == (2 if counted else 1), a  # the fence counts only when counted
+        assert a["Evaluable"] is counted, a
         assert a["FenceState"] == state, a
+        why = a["Why"] if isinstance(a["Why"], list) else [a["Why"]]
         if state == "UNREADABLE":
             # Exactly the registry's answer. The catch path also reports UNREADABLE, but with a
             # longer Why line, so this tells the record that was read from an exception.
-            why = a["Why"] if isinstance(a["Why"], list) else [a["Why"]]
             assert "fence=UNREADABLE" in why, a
-        assert a["FenceVeto"] is True, a
-        assert a["Veto"] is True, a
-        assert a["Signals"] == (2 if here else 1), a  # the fence counts only here
-        assert a["Evaluable"] is here, a
+        elif state == "UNPARSED-REGISTRY":
+            # The unparsed-record line, which names the count; the catch path writes neither.
+            assert any(str(w).startswith("fence=UNPARSED-REGISTRY (") for w in why), a
 
     def test_a_fresh_transcript_here_still_vetoes_a_seat_on_another_pc(self, sandbox: Path) -> None:
         """The same for the transcript: it vetoes, and it is not counted. Pre-fix it was counted
