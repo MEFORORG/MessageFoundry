@@ -1014,10 +1014,11 @@ def test_an_accepted_proxy_credential_crossing_is_still_recorded(
 # --- the early refusal is for a caller that builds the provider the settings name -----------------
 #
 # Vault BACKLOG #2989, review round 3. ``rest.proxy_auth_handler_from_settings`` runs the token
-# hop's Digest refusal early only for the REST and FHIR outbounds, which pass
-# ``builds_token_hop``. A DICOMweb outbound builds no token provider, and a FhirLookup
-# builds SMART only, so OAuth2 settings on either name a provider that is never built. Each fails
-# on 19540d5bb7, where the early refusal read the settings for every caller.
+# hop's Digest refusal early for the REST and FHIR outbounds, which pass ``builds_token_hop``,
+# and, since BACKLOG #5911, for a FhirLookup with SMART, which passes it with its OAuth2 settings
+# set aside. A DICOMweb outbound builds no token provider, and a FhirLookup builds SMART only, so
+# OAuth2 settings on either name a provider that is never built. Each fails on 19540d5bb7, where the
+# early refusal read the settings for every caller.
 
 #: The OAuth2 settings ``with_oauth2_client_credentials`` writes, which only an HTTP spec accepts.
 _OAUTH2_SETTINGS: dict[str, object] = {
@@ -1061,13 +1062,14 @@ def test_a_fhir_lookup_with_oauth2_settings_behind_a_digest_proxy_builds() -> No
 
 
 @pytest.mark.usefixtures("no_bypass")
-def test_a_fhir_lookup_with_smart_and_oauth2_settings_is_refused_by_its_smart_provider(
+def test_a_fhir_lookup_with_smart_and_oauth2_settings_is_refused_for_its_smart_token_hop(
     ec_pem: str,
 ) -> None:
-    """THE CONTROL, as on main: a FhirLookup builds its SMART provider whatever OAuth2 settings sit
-    beside it, and that provider refuses the Digest proxy when it is built. The read hop is
-    loopback, because a cleartext read off this machine now refuses the SMART bearer before the
-    provider is built (BACKLOG #8299 item 4)."""
+    """THE CONTROL: a FhirLookup reads its SMART token hop whatever OAuth2 settings sit beside it,
+    and refuses the Digest proxy; since BACKLOG #5911 that refusal runs where the lookup's proxy
+    route is built, before its crossing is judged, rather than when the provider is. This test
+    reads only the refusal, which the provider's backstop raises too; the crossing record is pinned
+    in tests/test_fhir_lookup_digest_token_hop.py."""
     from messagefoundry.transports.smart import SmartAuthError
 
     with pytest.raises(SmartAuthError, match=_DIGEST_PROXY_REFUSED):

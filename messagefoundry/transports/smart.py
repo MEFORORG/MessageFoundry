@@ -435,9 +435,9 @@ class _TokenEndpointProvider(abc.ABC):
         # BACKLOG #2989 item 11: an https token request reaches its web proxy only as a CONNECT, and
         # urllib raises the proxy's 407 there before the Digest handler sees it, so the Digest
         # setup could never answer a challenge on this hop (ADR 0095 B.1). Some REST and FHIR
-        # outbounds meet it earlier; http_auth.refuse_a_digest_proxy_on_the_token_hop says which.
-        # Every other token provider meets it here, at least a SOAP outbound's, a FhirLookup's and
-        # one built directly. Both read the one rule.
+        # outbounds, and a FhirLookup with SMART (BACKLOG #5911), meet it earlier, through
+        # rest.proxy_auth_handler_from_settings's builds_token_hop. Every other token provider
+        # meets it here, at least a SOAP outbound's and one built directly. Both read the one rule.
         if (
             proxy is not None
             and ech_sidecar is None

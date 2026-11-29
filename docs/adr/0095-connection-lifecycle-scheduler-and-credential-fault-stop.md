@@ -385,7 +385,10 @@ before any record of that credential crossing; `http_auth.refuse_a_digest_proxy_
 says which. Every other token hop is refused when its provider is built, after that judgement.
 `rest.digest_proxy_meets_the_token_connect` states the rule.
 The delivery hop's own rule still differs on a bypass: it refuses Digest for any `https://`
-destination (ADR 0126 AC-6).* The Digest
+destination (ADR 0126 AC-6).*
+*Amended 2026-11-29 (BACKLOG #5911): a `FhirLookup` with SMART takes the same early refusal,
+where its web proxy is built; a lookup built before it can still have recorded its own crossing.*
+The Digest
 handler never sees that 407, so no retry can answer it, whatever the proxy's challenge says. The
 error carries no challenge, so a Digest-set-up proxy that challenges the `CONNECT` with Basic was
 read the same way; the engine holds no Basic credential there to answer it with. The remedies
