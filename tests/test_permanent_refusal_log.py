@@ -485,10 +485,11 @@ def test_the_batch_tail_words_each_outcome() -> None:
         _batch_dead_letter_tail(2, 3) == "2 of them dead-lettered, the rest already settled or gone"
     )
     none = _batch_dead_letter_tail(0, 3)
-    assert none.startswith("no member written by this call") and "re-pended" in none
+    assert none.startswith("no member written by this call") and "re-pends" in none
     # A search for "dead-lettered" finds only lines that wrote something (review F1).
     assert _DEAD_LETTERED not in none and _DEAD_LETTERED not in _NOT_DEAD_LETTERED
-    assert "re-pended" in _NOT_DEAD_LETTERED  # a fenced row is not left as it was (review F3)
+    assert "re-pends" in _NOT_DEAD_LETTERED  # a fenced row is not left as it was (review F3)
+    assert _batch_dead_letter_tail(0, 0) == none  # an empty batch is never logged as written
 
 
 class _Crashes:
@@ -524,4 +525,22 @@ async def test_a_batch_the_store_wrote_none_of_says_so(
     ]
     assert len(lines) == 1, lines
     assert "no member written by this call" in lines[0] and "dead-lettered" not in lines[0]
+    _assert_no_token(caplog.records)
+
+
+async def test_an_internal_error_is_still_named_when_the_dead_letter_write_fails(
+    store: MessageStore, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+
+    async def fails(*_a: object, **_kw: object) -> int:
+        raise OSError("synthetic store fault")
+
+    monkeypatch.setattr(store, "dead_letter_batch", fails)
+    runner = _batch_runner(store, _Crashes())
+    with pytest.raises(OSError):
+        await _run_one_batch(store, runner, [_adt(n) for n in (1, 2)])
+
+    (line,) = [r.getMessage() for r in caplog.records if "the dead-letter write failed" in r.msg]
+    assert "RuntimeError" in line and "a batch of 2" in line
     _assert_no_token(caplog.records)

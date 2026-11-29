@@ -943,7 +943,10 @@ class _EngineCause(Enum):
 #: not-written wordings never contain the first, so a search for it finds only rows written; a
 #: batch line that counts some members written names them with it.
 _DEAD_LETTERED: Final = "dead-lettered"
-_NOT_DEAD_LETTERED_TAIL: Final = "already settled or gone, or rolled back by the epoch fence and re-pended for the current leader"
+_NOT_DEAD_LETTERED_TAIL: Final = (
+    "already settled or gone, or rolled back by the epoch fence, which re-pends it or, if that"
+    " fails, leaves it in flight for recovery"
+)
 _NOT_DEAD_LETTERED: Final = f"not written by this call: {_NOT_DEAD_LETTERED_TAIL}"
 
 
@@ -951,10 +954,10 @@ def _batch_dead_letter_tail(written: int, members: int) -> str:
     """How a batch refusal line ends, by how many of its ``members`` the store wrote. None written
     takes the not-written wording (BACKLOG #5724). The fence rolls a batch back whole, so when some
     were written the rest were skipped as settled or gone, never fenced."""
+    if written == 0:  # first, so an empty batch is never logged as written
+        return f"no member written by this call: {_NOT_DEAD_LETTERED_TAIL}"
     if written == members:
         return _DEAD_LETTERED
-    if written == 0:
-        return f"no member written by this call: {_NOT_DEAD_LETTERED_TAIL}"
     return f"{written} of them {_DEAD_LETTERED}, the rest already settled or gone"
 
 
@@ -12245,7 +12248,20 @@ class RegistryRunner:
                 )
                 self._hold_for_operator(name, "outbound")
                 return _ItemOutcome.STOPPED, None
-            wrote = await self.store.dead_letter_now(item.id, f"internal error: {safe_exc(exc)}")
+            try:
+                wrote = await self.store.dead_letter_now(
+                    item.id, f"internal error: {safe_exc(exc)}"
+                )
+            except Exception:
+                # The internal error is still named when the dead-letter write itself fails.
+                log.warning(
+                    "delivery worker %r: internal error delivering %s (%s); the dead-letter write"
+                    " failed",
+                    name,
+                    item.id,
+                    type(exc).__name__,
+                )
+                raise
             # BACKLOG #5724: the line says what the store wrote, so it follows the write.
             log.warning(
                 "delivery worker %r: internal error delivering %s (%s); %s",
@@ -12762,9 +12778,20 @@ class RegistryRunner:
                 )
                 self._hold_for_operator(name, "outbound")
                 return _ItemOutcome.STOPPED, None
-            written = await self.store.dead_letter_batch(
-                ids, _member_error(f"internal error: {safe_exc(exc)}", current)
-            )
+            try:
+                written = await self.store.dead_letter_batch(
+                    ids, _member_error(f"internal error: {safe_exc(exc)}", current)
+                )
+            except Exception:
+                log.warning(  # as the single row: the internal error is still named
+                    "delivery worker %r: framing/internal error delivering a batch of %d (%s%s);"
+                    " the dead-letter write failed",
+                    name,
+                    len(ids),
+                    type(exc).__name__,
+                    member,
+                )
+                raise
             # BACKLOG #5724: as the single row, the line counts what the store wrote.
             log.warning(
                 "delivery worker %r: framing/internal error delivering a batch of %d (%s%s); %s",
