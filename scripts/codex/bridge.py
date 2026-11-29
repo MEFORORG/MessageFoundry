@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import copy
 import functools
 import json
 import math
@@ -48,6 +47,8 @@ DEFAULT_OUTER_TIMEOUT = 90.0
 GIT_REPOSITORY_VARIABLES = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")
 OUTER_TIMEOUT_MARGIN = 10.0
 KILL_DRAIN_TIMEOUT = 3.0
+# A day: longer than any event's budget, and well inside what subprocess's clock accepts.
+MAX_TIMEOUT = 86400.0
 
 
 def user_skill_directory() -> Path:
@@ -186,7 +187,10 @@ def _seconds(value: object) -> float | None:
         seconds = float(value)
     except OverflowError:
         return None
-    return seconds if math.isfinite(seconds) and seconds > 0 else None
+    if not math.isfinite(seconds) or seconds <= 0:
+        return None
+    # Clamped, because subprocess rejects a timeout far below float max (1e300 overflows its clock).
+    return min(seconds, MAX_TIMEOUT)
 
 
 def outer_timeout(root: Path, event: str) -> float:
@@ -211,8 +215,8 @@ def outer_timeout(root: Path, event: str) -> float:
     usable = [seconds for value in timeouts if (seconds := _seconds(value)) is not None]
     if len(usable) != len(timeouts):
         print(
-            "Codex bridge: .codex/config.toml gives the bridge a timeout that is not a positive "
-            "finite number; that entry is ignored",
+            f"Codex bridge: .codex/config.toml gives the bridge's {event} entry a timeout that is "
+            "not a positive finite number; that entry is ignored",
             file=sys.stderr,
         )
     return min(usable, default=DEFAULT_OUTER_TIMEOUT)
@@ -232,8 +236,8 @@ def find_bash() -> str:
         # git.exe sits at several depths. bin/bash.exe first: it is the wrapper Git for Windows
         # launches, which puts /usr/bin on PATH. usr/bin/bash.exe started directly does not, so a
         # hook's own `bash` or coreutils could then resolve elsewhere, WSL's bash.exe included.
-        # Up to the install root only, and never the drive root itself, even for a git.exe one or
-        # two levels below it: that would try C:\bin, which any user may create.
+        # At most three levels up, which can pass the install root for a git.exe in cmd\ or bin\,
+        # and never the drive root itself: that would try C:\bin, which any user may create.
         for parent in Path(git).resolve().parents[:3]:
             if parent.parent == parent:
                 break
@@ -245,8 +249,8 @@ def find_bash() -> str:
         if candidate.is_file():
             return str(candidate)
     raise FileNotFoundError(
-        "Git Bash not found for a shell: bash hook; for a Git installed at a drive root, set "
-        "CLAUDE_CODE_GIT_BASH_PATH"
+        "Git Bash not found for a shell: bash hook; for a Git installed at a drive root and not "
+        "on PATH, set CLAUDE_CODE_GIT_BASH_PATH"
     )
 
 
@@ -352,17 +356,20 @@ def merge_output(result: dict, update: dict) -> None:
                 target[key] = "\n".join(filter(None, (target.get(key), value)))
             elif key not in ("permissionDecision", "permissionDecisionReason", "decision"):
                 target[key] = value
-        # An unrecognised or malformed decision ranks as ask: above an allow, so a later allow never
-        # replaces it, and below a deny. It is passed on for Codex to reject.
-        if _rank(source.get("permissionDecision"), _PERMISSION_RANKS) > _rank(
+        # An unrecognised or malformed decision is emitted as ask: above an allow, so a later allow
+        # never replaces it, and below a deny. On a tie the earlier one, and its reason, is kept.
+        decision = source.get("permissionDecision")
+        if _rank(decision, _PERMISSION_RANKS) > _rank(
             target.get("permissionDecision"), _PERMISSION_RANKS
         ):
-            target["permissionDecision"] = source["permissionDecision"]
+            target["permissionDecision"] = (
+                decision if isinstance(decision, str) and decision in _PERMISSION_RANKS else "ask"
+            )
             if "permissionDecisionReason" in source:
                 target["permissionDecisionReason"] = source["permissionDecisionReason"]
         # PermissionRequest's decision is an object whose behavior is allow or deny, ranked the same
-        # way. On a tie the later one wins whole, as before ranking, so its updatedInput or interrupt
-        # is kept.
+        # way; a malformed one is passed on, having no neutral value. On a tie the later one wins
+        # whole, as before ranking, so its updatedInput or interrupt is kept.
         if "decision" in source and _rank(_behavior(source["decision"]), _BEHAVIOR_RANKS) >= _rank(
             _behavior(target.get("decision")), _BEHAVIOR_RANKS
         ):
@@ -388,12 +395,26 @@ def _behavior(decision: object) -> object:
     return "malformed"
 
 
-def _hook_label(hook: object) -> str:
-    """The hook's command line for a fault message; a malformed entry is named as it stands."""
+def _hook_label(hook: object, index: int) -> str:
+    """The hook's command line for a fault message. A malformed entry is named by its position, never
+    echoed, so a settings fragment does not land in the model's context."""
     try:
-        return " ".join(str(part) for part in (hook["command"], *hook.get("args", [])))  # type: ignore[index,attr-defined]
+        return repr(" ".join(str(part) for part in (hook["command"], *hook.get("args", []))))  # type: ignore[index,attr-defined]
     except (KeyError, TypeError, AttributeError):
-        return repr(hook)
+        return f"entry {index}"
+
+
+def _check_update(update: dict) -> None:
+    """Refuse output merge_output would fault on part-way, so a refused update merges nothing."""
+    for key in ("systemMessage", "stopReason", "reason"):
+        if update.get(key) and not isinstance(update[key], str):
+            raise ValueError(f"Hook output {key} is not text")
+    specific = update.get("hookSpecificOutput")
+    if specific:
+        if not isinstance(specific, dict):
+            raise ValueError("Hook output hookSpecificOutput is not an object")
+        if specific.get("additionalContext") and not isinstance(specific["additionalContext"], str):
+            raise ValueError("Hook output additionalContext is not text")
 
 
 def dispatch(root: Path, payload: dict) -> dict:
@@ -404,8 +425,17 @@ def dispatch(root: Path, payload: dict) -> dict:
         return {}
     result: dict = {}
     deadline: float | None = None
+    # Claude Code treats any SessionStart hook failure as non-blocking, so each SessionStart step below
+    # that can fault on a malformed setting or output reports it and keeps every other hook's context.
+    # Elsewhere a fault propagates.
+    hooks_config = config.get("hooks") or {}
+    hooks_fault = None
+    if not isinstance(hooks_config, dict):
+        if event != "SessionStart":
+            raise TypeError("settings hooks is not an object")
+        hooks_config, hooks_fault = {}, "hook settings are malformed: hooks is not an object"
     if event == "SessionStart":
-        unknown = set(config.get("hooks", {})) - set(EVENTS)
+        unknown = set(hooks_config) - set(EVENTS)
         context = (
             "Read CLAUDE.md now; it is the current repo authority. "
             "Read docs/CODEX.md for the Codex transport. "
@@ -419,6 +449,8 @@ def dispatch(root: Path, payload: dict) -> dict:
         merge_output(
             result, {"hookSpecificOutput": {"hookEventName": event, "additionalContext": context}}
         )
+        if hooks_fault:
+            _session_start_fault(result, hooks_fault)
     aliases = {str(payload.get("tool_name", ""))}
     if "Bash" in aliases:
         aliases.add("PowerShell")
@@ -436,17 +468,14 @@ def dispatch(root: Path, payload: dict) -> dict:
             )
         }
     )
-    # Claude Code treats any SessionStart hook failure as non-blocking, so each SessionStart step below
-    # that can fault on a malformed setting or output reports it and keeps every other hook's context.
-    # Elsewhere a fault propagates.
     try:
-        groups = list(config.get("hooks", {}).get(event, []))
+        groups = list(hooks_config.get(event) or [])
     except (AttributeError, TypeError) as exc:
         if event != "SessionStart":
             raise
         _session_start_fault(result, f"hook list is malformed: {exc}")
         groups = []
-    for group in groups:
+    for group_index, group in enumerate(groups):
         try:
             matcher = group.get("matcher", "")
             if matcher not in ("", "*") and not any(
@@ -457,9 +486,9 @@ def dispatch(root: Path, payload: dict) -> dict:
         except (AttributeError, TypeError, re.error) as exc:
             if event != "SessionStart":
                 raise
-            _session_start_fault(result, f"hook group {group!r} is malformed: {exc}")
+            _session_start_fault(result, f"hook group {group_index} is malformed: {exc}")
             continue
-        for hook in hooks:
+        for hook_index, hook in enumerate(hooks):
             try:
                 if deadline is None:
                     # Read only once a hook will run, so an event with none skips the file. The
@@ -468,22 +497,20 @@ def dispatch(root: Path, payload: dict) -> dict:
                     deadline = time.monotonic() + cap - min(OUTER_TIMEOUT_MARGIN, cap / 2)
                 update = _hook_update(root, hook, payload, env, event, deadline)
                 if update is not None:
-                    # Merged into a copy, so an update that faults part-way leaves no half of itself.
-                    merged = copy.deepcopy(result)
-                    merge_output(merged, update)
-                    result = merged
+                    _check_update(update)
+                    merge_output(result, update)
             except _HOOK_FAULTS as exc:
                 # Run as `python bridge.py hook` or `pwsh -File invoke.ps1 hook`, a hook's exit 2
                 # and a fault `__main__` catches both exit 2, with no deny or block output.
                 # docs/CODEX.md states what the registered line returns.
                 if event != "SessionStart":
                     raise
-                _session_start_fault(result, f"hook {_hook_label(hook)!r} failed: {exc}")
+                _session_start_fault(result, f"hook {_hook_label(hook, hook_index)} failed: {exc}")
     return result
 
 
-#: What one hook can raise from a malformed entry, its run or its output. OverflowError: an int too
-#: large for a float, which JSON allows anywhere.
+#: What one hook can raise from a malformed entry, its run or its output. RecursionError: output
+#: nested too deep for json.loads. `__main__` catches the same set, but for HookBlocked.
 _HOOK_FAULTS = (
     OSError,
     ValueError,
@@ -491,6 +518,7 @@ _HOOK_FAULTS = (
     TypeError,
     AttributeError,
     OverflowError,
+    RecursionError,
     subprocess.SubprocessError,
     HookBlocked,
 )
@@ -630,6 +658,8 @@ if __name__ == "__main__":
         KeyError,
         TypeError,
         AttributeError,
+        OverflowError,
+        RecursionError,
         re.error,
         subprocess.SubprocessError,
     ) as exc:

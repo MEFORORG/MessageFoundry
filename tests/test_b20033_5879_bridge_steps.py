@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -92,12 +93,13 @@ def test_on_a_tie_the_later_decision_wins_whole(bridge, first, later):
     assert result["hookSpecificOutput"]["decision"] == later
 
 
-@pytest.mark.parametrize("unknown", ["Deny", "block", ["deny"]], ids=str)
-def test_an_unknown_permission_decision_is_not_replaced_by_an_allow(bridge, unknown):
+@pytest.mark.parametrize("unknown", ["Deny", "block", "", ["deny"]], ids=repr)
+def test_an_unknown_permission_decision_is_emitted_as_ask(bridge, unknown):
     result: dict = {}
     bridge.merge_output(result, {"hookSpecificOutput": {"permissionDecision": unknown}})
+    assert result["hookSpecificOutput"]["permissionDecision"] == "ask"
     bridge.merge_output(result, {"hookSpecificOutput": {"permissionDecision": "allow"}})
-    assert result["hookSpecificOutput"]["permissionDecision"] == unknown
+    assert result["hookSpecificOutput"]["permissionDecision"] == "ask"
     bridge.merge_output(result, {"hookSpecificOutput": {"permissionDecision": "deny"}})
     assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
 
@@ -176,7 +178,11 @@ def test_a_wrongly_typed_session_start_output_keeps_the_other_context(bridge, tm
     assert "SessionStart hook" in result["systemMessage"]
 
 
-@pytest.mark.parametrize("hooks", [{"SessionStart": 5}, ["SessionStart"]], ids=["int", "list"])
+@pytest.mark.parametrize(
+    "hooks",
+    [{"SessionStart": 5}, ["SessionStart"], 5, [1], [[1]]],
+    ids=["event-int", "list", "int", "list-of-int", "list-of-list"],
+)
 def test_a_malformed_session_start_hook_list_keeps_the_bridge_context(bridge, tmp_path, hooks):
     (tmp_path / ".claude").mkdir()
     (tmp_path / ".claude/settings.json").write_text(json.dumps({"hooks": hooks}), "utf-8")
@@ -203,7 +209,7 @@ def test_a_malformed_entry_elsewhere_still_raises(bridge, tmp_path):
     with pytest.raises(ValueError, match="transport"):
         bridge.dispatch(tmp_path, _PRE_TOOL)
     _settings(tmp_path, "PreToolUse", [{"matcher": "(", "hooks": []}])
-    with pytest.raises(Exception, match="missing"):
+    with pytest.raises(re.error):
         bridge.dispatch(tmp_path, _PRE_TOOL)
 
 
@@ -315,3 +321,21 @@ def test_a_non_positive_outer_timeout_is_ignored(bridge, tmp_path, value, capsys
     _codex_config(tmp_path, entry.format(value) + entry.format(40))
     assert bridge.outer_timeout(tmp_path, "PreToolUse") == 40.0
     assert "that entry is ignored" in capsys.readouterr().err
+
+
+def test_output_nested_too_deep_keeps_the_other_context(bridge, tmp_path):
+    deep = _py("print('[' * 200000)")
+    _settings(tmp_path, "SessionStart", [{"hooks": [_context("earlier"), deep, _context("later")]}])
+    result = bridge.dispatch(tmp_path, _SESSION_START)
+    context = result["hookSpecificOutput"]["additionalContext"]
+    assert "earlier" in context
+    assert "later" in context
+
+
+def test_a_huge_outer_timeout_is_clamped(bridge, tmp_path):
+    entry = (
+        '[[hooks.PreToolUse]]\n[[hooks.PreToolUse.hooks]]\ntype = "command"\n'
+        'command = "pwsh scripts/codex/invoke.ps1 hook"\ntimeout = 1e300\n'
+    )
+    _codex_config(tmp_path, entry)
+    assert bridge.outer_timeout(tmp_path, "PreToolUse") == bridge.MAX_TIMEOUT
