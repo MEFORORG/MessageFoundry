@@ -155,9 +155,9 @@ async def test_sqlite_a_tag_failure_whose_alert_raises_writes_one_audit_row(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """On real SQLite, the claim's dead-letter commits and its tag-failure report's alert step
-    raises, after the audit row. The report swallows the alert failure, as its docstring says:
-    exactly one audit row, exactly one ERROR line naming the row id and the alert error's type
-    and none of its text, the row DEAD, and the claim returns the healthy row."""
+    raises an expected delivery failure, after the audit row. The report swallows it, as its
+    docstring says: exactly one audit row, exactly one ERROR line naming the row id and the alert
+    error's type and none of its text, the row DEAD, and the claim returns the healthy row."""
     store = await MessageStore.open(
         tmp_path / "report.db", cipher=make_cipher(generate_key(), write_v2=True)
     )
@@ -177,7 +177,7 @@ async def test_sqlite_a_tag_failure_whose_alert_raises_writes_one_audit_row(
             return await opener(row)
 
         def _broken_alert(*_a: Any, **_kw: Any) -> None:
-            raise KeyError("SYNTH-ALERT-TEXT")
+            raise OSError("SYNTH-ALERT-TEXT")
 
         audited: list[str] = []
         record_audit = store.record_audit
@@ -199,10 +199,33 @@ async def test_sqlite_a_tag_failure_whose_alert_raises_writes_one_audit_row(
         errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
         assert len(errors) == 1, [r.getMessage() for r in errors]
         message = errors[0].getMessage()
-        assert str(rows[0]["id"]) in message and "KeyError" in message
+        assert str(rows[0]["id"]) in message and "OSError" in message
         assert "SYNTH" not in message and errors[0].exc_info is None
     finally:
         await store.close()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [KeyError("k"), *(kind("SYNTH") for kind in queue_tag.PROGRAMMING_ERRORS)],
+    ids=lambda e: type(e).__name__,
+)
+async def test_an_engine_error_in_the_alert_step_propagates(
+    error: Exception, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owner ruling 2026-11-29: the report catches only expected alert-delivery failures. An
+    error in the engine's own code in the alert step propagates, after its audit row."""
+
+    def _broken_alert(*_a: Any, **_kw: Any) -> None:
+        raise error
+
+    monkeypatch.setattr(queue_tag, "alert_queue_tag_failure", _broken_alert)
+    sink = _Sink()
+    with pytest.raises(type(error)):
+        await queue_tag.report_queue_tag_failure(
+            sink, make_cipher(generate_key(), write_v2=True), _ROW, error=QueueTagError("t")
+        )
+    assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
 
 
 @pytest.mark.parametrize(

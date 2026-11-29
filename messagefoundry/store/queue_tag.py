@@ -284,9 +284,12 @@ async def settle_unsettled_claim(
     was dead-lettered, so a failing fallback does not drop the integrity signal. A row that
     ``mark_failed`` declines is left as it is and is not reported here. At least two cases
     decline. One is a row already resolved, its dead-letter committed before the error. The
-    claim's own report runs after that commit and swallows an audit or alert failure, so it has
-    reported the row unless it raised before writing anything, for example on a row whose ``id``
-    or ``stage`` it could not read; that tag failure is then left with no audit row or alert. The
+    claim's own report runs after that commit and swallows an audit failure or an expected alert
+    failure, so it has reported the row unless it raised before writing anything, for example on a
+    row whose ``id`` or ``stage`` it could not read; that tag failure is then left with no audit row
+    or alert. An engine error in its alert step (:data:`PROGRAMMING_ERRORS`) propagates after the
+    audit row (owner ruling 2026-11-29) and reaches this function as ``error``, so the row is
+    named on an ERROR line here and is not reported again. The
     other, on a server store, is a DEAD write its epoch fence refused, which leaves the row to the
     new leader and its tag failure unreported here. If this report raises, an ERROR line names the
     row id and the error's type.
@@ -833,9 +836,12 @@ async def report_queue_tag_failure(
     ``ERROR``. A caller whose dead-letter write failed reports the tag failure all the same, with
     ``outcome`` saying so (BACKLOG #5735). The audit row and the alert name the row by a short id
     prefix and its stage, never a row value. An audit write failure is logged at ERROR by its type,
-    with no exception text, and swallowed; the cipher's hook failures are swallowed at a lower level
-    (see ``Cipher.report_tag_failure``). Reporting must never undo the dead-letter, and an audit row
-    already written stays (BACKLOG #5723). The audit detail's ``cause`` is
+    with no exception text, and swallowed. A failure of the alert step is logged at ERROR by its type
+    and swallowed too, except an error in the engine's own code (:data:`PROGRAMMING_ERRORS`, a
+    ``KeyError``, ``TypeError`` or ``AttributeError`` among them), which propagates (owner ruling
+    2026-11-29); the cipher's hook failures are swallowed at a lower level (see
+    ``Cipher.report_tag_failure``). Reporting must never undo the dead-letter, and an audit row
+    already written stays, also when the alert step's engine error propagates (BACKLOG #5723). The audit detail's ``cause`` is
     ``error.cause``, whose values :data:`QUEUE_TAG_CAUSES` defines (BACKLOG #5884)."""
     row_id = str(row["id"])
     ref = row_id[:_ROW_REF_LEN]
@@ -864,6 +870,10 @@ async def report_queue_tag_failure(
         )
     try:
         alert_queue_tag_failure(cipher, row, error=error, outcome=outcome)
+    except PROGRAMMING_ERRORS:
+        # An engine bug in the alert step stays loud, as everywhere else the store sees one
+        # (owner ruling 2026-11-29, BACKLOG #5723). The audit row already written stays.
+        raise
     except Exception as exc:  # noqa: BLE001 -- the dead-letter and its audit row stand regardless
         # The type only, never the text or exc_info, for the reason the audit failure above gives.
         _log.error(

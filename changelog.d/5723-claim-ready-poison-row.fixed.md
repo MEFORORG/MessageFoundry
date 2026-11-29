@@ -14,4 +14,8 @@
   gave no verdict, until the next start or, on PostgreSQL, its lease expiry re-pends it.
   Each case writes an ERROR line with the row id, the error's type and where it was raised. The
   claim still raises the first such error when none of its rows opened; when healthy rows come
-  back with it, the ERROR line is the only signal. (`BACKLOG #5723`)
+  back with it, the ERROR line is the only signal. The tag-failure report's alert step now
+  swallows only an expected alert-delivery failure, logged at ERROR by its type; an error in the
+  engine's own code there (`PROGRAMMING_ERRORS`, among them `KeyError`, `TypeError` and
+  `AttributeError`) propagates after the audit row is written, and in `claim_ready` it is then
+  the ERROR line above. (`BACKLOG #5723`)
