@@ -119,8 +119,6 @@ _ENTRY_ARROW_RE = re.compile(
 )
 # `for (x of R)`, and `pipeline(R, ...)`, whose first argument is only ever iterated.
 _READ_PREFIX_RE = re.compile(r"(?:(?<![\w$.])(?:of|in)|(?<![\w$.])pipeline\s*\()\s*$")
-# A receiver that can be the global object, where a top-level `var` lives as a property.
-_GLOBAL_OBJECT = r"(?<![\w$.])(?:globalThis|window|self|global|this)\s*\??\.\s*"
 _CHANGES_RE = re.compile(r"\s*(?:" + _ASSIGN + r"|\+\+|--)")
 # Methods that read an array and cannot change its length. Any other use of the name -- passing
 # it to a function, aliasing it, a mutating method -- may change it (BACKLOG #5601), so the
@@ -946,19 +944,10 @@ def _first_unsafe_use(ctx: _Ctx, name: str) -> int | None:
     for m in word.finditer(ctx.masked):
         if not _is_declared_at(ctx, m.start()) and not _is_read(ctx.masked, m.start(), m.end()):
             return m.start()
-    # `_word_re` skips `x.R` as another object's property, but a `var` is a property of the
-    # global object, so `globalThis.R.push(x)` changes R itself (BACKLOG #5601). Any binding
-    # kind is checked: flagging a `const` this way only costs an exact label, never a count.
-    member = re.compile(_GLOBAL_OBJECT + "(" + re.escape(name) + r")(?![\w$])")
-    for m in member.finditer(ctx.masked):
-        if not _is_read(ctx.masked, m.start(1), m.end()):
-            return m.start(1)
     for lo, hi in ctx.interps:
-        for pattern in (word, member):
-            for m in pattern.finditer(ctx.raw, lo, hi):
-                at = m.start(m.lastindex or 0)
-                if not _is_read(ctx.raw, at, m.end()):
-                    return at
+        for m in word.finditer(ctx.raw, lo, hi):
+            if not _is_read(ctx.raw, m.start(), m.end()):
+                return m.start()
     return None
 
 
