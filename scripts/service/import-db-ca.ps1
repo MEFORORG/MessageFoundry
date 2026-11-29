@@ -26,10 +26,9 @@
     What this script checks. This paragraph states the chain and root checks, and the paragraph
     that starts "The file is read once" states at least the other refusals. The file is also
     refused when, at least, it is empty, holds a PEM block that is not well formed, holds base64
-    that does not decode, or holds no certificate.
-    docs/DEPLOY-SERVER-DB.md points here; at least docs/INPUT-SURFACES.md and
-    docs/DANGEROUS-FUNCTIONALITY.md still name some of its refusals, with "at least", and this text
-    governs where they differ. A
+    that does not decode, or holds no certificate. This help is the one statement of what the
+    script reads and refuses; at least docs/DEPLOY-SERVER-DB.md, docs/INPUT-SURFACES.md and
+    docs/DANGEROUS-FUNCTIONALITY.md point here rather than list it. A
     certificate is a self-signed root when the chain .NET's chain engine (X509Chain) builds for it
     is that certificate alone and its signature verifies under its own key. The Windows chain
     engine needs an authority key identifier to link a self-issued certificate to its signer;
@@ -51,13 +50,16 @@
     nothing reaches a store that the operator was not shown. The whole file is refused, and
     nothing is imported, when any certificate in it is not marked as a CA by its basic
     constraints, has a key usage that cannot sign certificates, carries a private key, or fails
-    the chain and root checks in "What this script checks", when a DER value in it (the whole file, a
-    PEM block, or decoded base64) does not end where its bytes end, or when a control character
-    other than tab, CR or LF sits outside its PEM blocks. Other text outside PEM blocks, bare
-    base64 among them, is ignored, not refused. At least a .pfx, and a well-formed PEM block
-    with any label but CERTIFICATE, X509 CERTIFICATE or PKCS7 (such as a PRIVATE KEY block),
-    are refused before anything is parsed. Key material outside well-formed PEM armour is not
-    looked for; no private key is ever loaded either way.
+    the chain and root checks in "What this script checks", when a DER value in it (the whole
+    file, a PEM block, or decoded base64) does not end where its bytes end, which includes a BER
+    .p7b written with an indefinite length (export such a chain again as DER or as PEM blocks),
+    or when a control character other than tab, CR or LF sits outside its PEM blocks. Other text
+    outside PEM blocks, bare base64 among them, is ignored, not refused. At least a .pfx, and a
+    well-formed PEM block with any label but CERTIFICATE, X509 CERTIFICATE or PKCS7 (such as a
+    PRIVATE KEY block), are refused before anything is parsed. Key material outside well-formed
+    PEM armour is not looked for; no private key is ever loaded either way. A file that passes
+    has its self-signed roots offered and added first, then its other CAs, each in file order. An
+    add that fails part-way removes nothing already added, and the error says how many were.
 
     Run from an elevated (Administrator) PowerShell prompt; -WhatIf needs no elevation and changes
     nothing. Idempotent: re-importing the same CA is a no-op (each store keys on thumbprint).
@@ -520,6 +522,13 @@ if (-not ($entries | Where-Object { $_.Target -eq $stores['Root'] })) {
     throw ("Nothing was imported. The file holds no self-signed root. Give this script the root " +
         "the CA chains to, alone or in the same .p7b chain.")
 }
+# Roots are offered and added first, each group in file order. Nothing is rolled back when an add
+# fails, so a failure part-way leaves what was added so far, and adding an issuing CA before its
+# root could leave it in LocalMachine\CA alone, which the engine's Python TLS can use as a trust
+# anchor (docs/DEPLOY-SERVER-DB.md section 5.2). A root added alone is the one the operator meant
+# to trust.
+$entries = @($entries | Where-Object { $_.Target -eq $stores['Root'] }) +
+    @($entries | Where-Object { $_.Target -ne $stores['Root'] })
 
 # --- import ------------------------------------------------------------------
 
@@ -535,7 +544,7 @@ if ($approved.Count -gt 0) {
     $added = 0
     try {
         # A store is opened when the first certificate for it comes up and closed once all have
-        # been added, so the order shown is kept and each store is opened once.
+        # been added, so the order offered is kept and each store is opened once.
         $opened = [System.Collections.Generic.List[object]]::new()
         try {
             foreach ($entry in $approved) {
@@ -550,8 +559,8 @@ if ($approved.Count -gt 0) {
             foreach ($store in $opened) { $store.Close() }
         }
     } catch {
-        throw ("Added $added of $($approved.Count) certificate(s), in the order shown, before this " +
-            "failed: $($_.Exception.Message)")
+        throw ("Added $added of $($approved.Count) certificate(s), roots first, in the order " +
+            "offered, before this failed, and removed none of them: $($_.Exception.Message)")
     }
     Write-Host ""
     Write-Host "Imported $added CA certificate(s)."
