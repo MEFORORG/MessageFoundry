@@ -1253,7 +1253,8 @@ async def test_a_graph_stopped_during_the_preflight_is_refused(
         assert "graph is not running, so the profile step bound no listener" in text
         assert "demoted" not in text
     else:
-        assert "no longer holds the cluster lease" in text and "bound no listener" in text
+        assert "no longer holds the cluster lease" in text and "stays passive" in text
+        assert "could not bind" not in text
     assert coord.active is False and engine.dr_active is False
     assert not rr.running
     (row,) = await _rows(engine.store, "dr_activation_aborted")

@@ -4890,6 +4890,9 @@ class RegistryRunner:
             await self._stop_inbound_unsafe(name)
             try:
                 await self._resolving_start(name, resolve=operator)
+            except RunnerLeaseLostError:
+                # BACKLOG #5906: a lease refusal at the bind is not a failed start to record.
+                raise
             except Exception as exc:
                 # A refused CA is already recorded by _checked_inbound_start; the guard keeps a
                 # rule firing on this alert from re-alerting on every restart it drives. Only an
@@ -4953,8 +4956,11 @@ class RegistryRunner:
         :meth:`~messagefoundry.pipeline.cluster.ClusterCoordinator.current_epoch`) does not fire
         on this node's claims before at least a successor's acquire bumps the epoch, and it does
         not cover intake, the ingress commit a listener makes. A listen source does not read
-        ``leader_gate``, so a listener a start brings up after the lease drops keeps taking messages
-        until ``Engine._stop_graph`` stops it, whether or not a successor has acquired."""
+        ``leader_gate``. Each bind reads the lease right before and right after it
+        (:meth:`_start_inbound_unsafe`, BACKLOG #5906), so a lease lost during a start's awaits is
+        refused at the bind, or the listener it bound is released. A lease lost after that leaves
+        the listener taking messages until ``Engine._stop_graph`` stops it, whether or not a
+        successor has acquired."""
         if not self._running and not (stop and self.has_residual_state):
             raise RunnerNotRunningError(name)
         if not stop and not self._coordinator.is_leader():
@@ -6544,8 +6550,9 @@ class RegistryRunner:
         # contract rather than the runner keying on a connector type (CLAUDE.md sec. 4).
         make_handler = self._make_http_handler if source.wants_receipt else self._make_handler
         # BACKLOG #5906: the lease is read right before the bind, after the last await above, so a
-        # node that lost it during the build or the startup validation binds nothing. This is the
-        # one door every bind passes, start, promotion, reload, its rollback and every runtime start.
+        # node that lost it during the build or the startup validation binds nothing. Every inbound
+        # bind passes here, at least a start, a promotion, a reload, its rollback, a scheduler
+        # window open, an alert-rule restart and an operator start.
         self._refuse_bind_without_lease(name)
         try:
             await source.start(make_handler(ic), leader_gate=self._coordinator.is_leader)
@@ -6635,10 +6642,24 @@ class RegistryRunner:
             return
         try:
             await source.stop()
-        except Exception:
+        except BaseException as exc:
+            # Registered after all, so a teardown, the reload rollback's or Engine._stop_graph's,
+            # still reaches the listener and retries its stop; dropped here, it would stay bound
+            # with nothing holding it.
+            self._sources[name] = source
+            if not isinstance(exc, Exception):
+                raise
             log.exception(
-                "inbound %r: could not release the listener bound after the lease was lost", name
+                "inbound %r: lease lost during the bind (%s), and the listener could not be "
+                "released; it is left registered, so the graph's teardown stops it",
+                name,
+                self._lease_state(),
             )
+            raise RunnerLeaseLostError(
+                name,
+                f"connection {name!r}: this node lost the cluster lease while its listener bound, "
+                "and the listener could not be released yet; the graph's teardown stops it",
+            ) from exc
         log.error(
             "inbound %r: lease lost during the bind (%s), so the listener that bound was released",
             name,
@@ -7572,6 +7593,17 @@ class RegistryRunner:
                 # gate already (BACKLOG #5704), so nothing here needs the dispatchers.
                 if self._log_write_stopped:
                     await self._unbind_for_log_failure()
+            except RunnerLeaseLostError:
+                # BACKLOG #5906: a lease lost at a bind, which logged its own ERROR. Not unwound
+                # here with the unbounded SHUTDOWN teardown: what this start built stays residual
+                # (has_residual_state), and Engine._stop_graph takes it down with the bounded
+                # DEMOTE teardown, as it does any lease loss (ADR 0157 C6). A later start tears
+                # residual state down first.
+                log.error(
+                    "wiring start stopped: this node lost the cluster lease during the start; "
+                    "what it built is left for the demotion teardown"
+                )
+                raise
             except Exception:
                 # A truly fatal startup error (store / DB-lookup executor — NOT a single connection, which
                 # is isolated above) must not leave half the graph wired with _running still False:
@@ -10392,6 +10424,11 @@ class RegistryRunner:
                     log.warning(
                         "reload cancelled; rolling back inbound intake to the previous graph"
                     )
+                elif isinstance(exc, RunnerLeaseLostError):
+                    # BACKLOG #5906: the bind logged its own ERROR; this is not a fault.
+                    log.error(
+                        "reload refused at a bind: this node lost the cluster lease; rolling back"
+                    )
                 else:
                     log.exception(
                         "reload failed; rolling back inbound intake to the previous graph"
@@ -10432,21 +10469,23 @@ class RegistryRunner:
                         await self._stop_inbound_unsafe(name)
                     except Exception:
                         log.exception("rollback: could not stop inbound %r", name)
-                if not self._coordinator.is_leader():
-                    # BACKLOG #5906: a node that lost its lease binds no listener, so the
-                    # previous graph's intake is not restored; Engine._stop_graph takes the rest.
-                    log.error(
-                        "rollback: this node no longer holds the cluster lease (%s), so the "
-                        "previous graph's %d listener(s) were left unbound",
-                        self._lease_state(),
-                        len(old_inbound_names),
-                    )
-                    raise
+                # BACKLOG #5906: each restart reads the lease at its own bind, so on a node
+                # that lost it none of these binds, and Engine._stop_graph takes the rest down.
+                unbound: list[str] = []
                 for name in old_inbound_names:
                     try:
                         await self._checked_inbound_start(name)  # vault BACKLOG #2371
+                    except RunnerLeaseLostError:
+                        unbound.append(name)
                     except Exception:
                         log.exception("rollback: could not restart inbound %r", name)
+                if unbound:
+                    log.error(
+                        "rollback: this node lost the cluster lease, so %d of the previous "
+                        "graph's listener(s) were left unbound: %s",
+                        len(unbound),
+                        ", ".join(unbound),
+                    )
                 raise
 
             # BACKLOG #5892: the commit point. No await since step 3 returned.

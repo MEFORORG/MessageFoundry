@@ -3355,7 +3355,9 @@ async def _audit_refused_reload(
         )
     elif isinstance(exc, RunnerLeaseLostError):
         # BACKLOG #5906: this cluster node lost its lease while its graph still runs, so the
-        # runner refused the reload before it changed any lane. Nothing is wrong with the config.
+        # runner refused the reload, before it changed any lane or at a listener's bind, after
+        # which it rolled back and bound none of the previous listeners. Nothing is wrong with
+        # the config.
         warn("config reload refused: this node no longer holds the cluster lease")
         action, detail["reason"] = "config_reload_failed", "lease_lost"
         status, answer = 503, _LEASE_LOST_RELOAD_DETAIL

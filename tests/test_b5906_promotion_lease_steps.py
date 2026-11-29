@@ -29,7 +29,11 @@ from messagefoundry.config.settings import EgressSettings
 from messagefoundry.config.wiring import load_config
 from messagefoundry.pipeline.dr import DrActivationError
 from messagefoundry.pipeline.engine import Engine, PromotionLeaseLostError
-from messagefoundry.pipeline.wiring_runner import RegistryRunner, RunnerLeaseLostError
+from messagefoundry.pipeline.wiring_runner import (
+    RegistryRunner,
+    RunnerLeaseLostError,
+    TeardownReason,
+)
 from messagefoundry.store import MessageStore
 from messagefoundry.transports.file import FileSource
 from tests.test_cluster_graph_gating import _FlipCoordinator, _minimal_graph
@@ -238,7 +242,7 @@ def _spy_source(
     monkeypatch.setattr(FileSource, "stop", spy_stop)
 
 
-async def test_a_lease_lost_just_before_the_bind_binds_nothing_and_unwinds_the_start(
+async def test_a_lease_lost_just_before_the_bind_binds_nothing_and_leaves_the_demotion_teardown(
     store: MessageStore,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -255,11 +259,15 @@ async def test_a_lease_lost_just_before_the_bind_binds_nothing_and_unwinds_the_s
         assert ei.value.name == _IN
         assert "start" not in events  # the bind did not run
         assert not runner.running and runner._sources == {}
+        # What the start built is left for the bounded DEMOTE teardown, not unwound here with
+        # the unbounded SHUTDOWN one (ADR 0157 C6).
+        assert runner.has_residual_state
         assert ("inbound", _IN) not in runner._failed  # not one connection's failed start
-        assert any(
-            "bind refused" in r.getMessage() and "is_leader=False" in r.getMessage()
-            for r in caplog.records
-        )
+        messages = [r.getMessage() for r in caplog.records]
+        assert any("bind refused" in m and "is_leader=False" in m for m in messages)
+        assert not any("wiring start failed" in m for m in messages)  # not logged as a fault
+        await runner.stop(reason=TeardownReason.DEMOTE, budget_seconds=2.0)
+        assert not runner.has_residual_state
     finally:
         monkeypatch.undo()
         await runner.stop()
@@ -332,6 +340,86 @@ async def test_a_lease_lost_after_the_reloads_second_read_is_refused_at_its_bind
     finally:
         monkeypatch.undo()
         await runner.stop()
+
+
+async def test_a_listener_whose_release_fails_stays_registered_for_the_teardown(
+    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dropped, a listener whose stop raised would stay bound with nothing holding it."""
+    coordinator = _LeaseCoordinator()
+    runner = _runner(store, tmp_path, coordinator)
+    start, stop = FileSource.start, FileSource.stop
+    failed: list[bool] = []
+
+    async def losing_start(self: FileSource, *args: Any, **kwargs: Any) -> None:
+        await start(self, *args, **kwargs)
+        coordinator.leader = False
+
+    async def failing_stop(self: FileSource) -> None:
+        if not failed:
+            failed.append(True)
+            raise OSError("planted stop failure")
+        await stop(self)
+
+    monkeypatch.setattr(FileSource, "start", losing_start)
+    monkeypatch.setattr(FileSource, "stop", failing_stop)
+    try:
+        with pytest.raises(RunnerLeaseLostError) as ei:
+            await runner.start()
+        assert "could not be released" in str(ei.value)
+        assert _IN in runner._sources  # still reachable
+        await runner.stop(reason=TeardownReason.DEMOTE, budget_seconds=2.0)
+        assert runner._sources == {} and not runner.has_residual_state
+    finally:
+        monkeypatch.undo()
+        await runner.stop()
+
+
+async def test_an_engine_restart_refused_at_the_bind_records_no_failed_start(
+    store: MessageStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An alert rule's restart passes the door while the node leads; the lease is lost during
+    its stop half, and the bind refuses. That is not a failed start to record and page."""
+    coordinator = _LeaseCoordinator()
+    runner = _runner(store, tmp_path, coordinator)
+    await runner.start()
+    stop = FileSource.stop
+
+    async def losing_stop(self: FileSource) -> None:
+        await stop(self)
+        coordinator.leader = False
+
+    try:
+        monkeypatch.setattr(FileSource, "stop", losing_stop)
+        with pytest.raises(RunnerLeaseLostError):
+            await runner.restart_inbound(_IN, operator=False)
+        assert _IN not in runner._sources
+        assert ("inbound", _IN) not in runner._failed
+    finally:
+        monkeypatch.undo()
+        await runner.stop()
+
+
+async def test_the_reconcile_tears_down_a_start_refused_at_a_bind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    eng, coord = await _follower(tmp_path)
+    try:
+        validate = FileSource.validate_startup
+
+        async def losing_validate(self: FileSource) -> None:
+            await validate(self)
+            coord.leader = False
+
+        monkeypatch.setattr(FileSource, "validate_startup", losing_validate)
+        coord.leader = True
+        await eng._reconcile_graph()  # no raise: the refusal is the lease's, not a fault
+        runner = eng._registry_runner
+        assert runner is not None and not runner.running
+        assert not runner.has_residual_state  # the demotion teardown took what the start built
+    finally:
+        monkeypatch.undo()
+        await eng.stop()
 
 
 # --- the DR activation: read before the seed marker too ------------------------------------------

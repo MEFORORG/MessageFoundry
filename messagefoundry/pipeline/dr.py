@@ -60,7 +60,7 @@ import time
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, NoReturn
+from typing import Final, Literal, NoReturn
 
 from messagefoundry import proctree
 from messagefoundry.auth.trust_anchors import trust_anchor_cause
@@ -655,13 +655,13 @@ class DrCoordinator:
                 now,
             )
         # Read again before the seed marker's store write, since the recovery awaits (BACKLOG #5906).
-        await self._refuse_if_not_leading(actor, now, after_recovery=True)
+        await self._refuse_if_not_leading(actor, now, before="seed_marker")
         progress.seed_segment = await self._record_seed_marker(seed, verify, now)
 
         # (3) Acquire-VIP-or-abort (ADR 0048). The optional takeover_hook is belt-and-braces for a
         # non-LB topology; an ADR-0047 LB deployment omits it (the passive LB moves the VIP once the
         # listeners bind in step 4). A hook failure/timeout ABORTS before any listener serves the VIP.
-        await self._refuse_if_not_leading(actor, now, after_store=True)
+        await self._refuse_if_not_leading(actor, now, before="takeover_hook")
         progress.step = "vip"
         # _run_vip_hook marks the attempt once the hook's process starts, so the abort a failed or
         # killed hook writes says it ran.
@@ -701,12 +701,16 @@ class DrCoordinator:
             # A preflight that refused or timed out bound nothing, so its reason must not say a
             # bind failed (vault BACKLOG #3094).
             if isinstance(exc, DrProfileNotLeading):
-                # BACKLOG #5906: the runner refused the profile's reload before it changed any
-                # lane, because this node's coordinator no longer reads it as leader. Nothing
-                # failed to bind, and an operator reload here would be refused the same way.
+                # BACKLOG #5906: the profile's reload stopped at a lease read, because this
+                # node's coordinator no longer reads it as leader: at its lock, before its quiesce,
+                # or at a listener's bind, which releases a listener that bound after the loss and
+                # rolls the reload back. So a listener of the profile may have answered briefly
+                # before the refusal. An operator reload here would be refused the same way.
                 reason = (
                     "DR run-profile activation refused: this node no longer holds the cluster "
-                    "lease, so the profile step bound no listener and the box stays passive; "
+                    "lease, so the profile step stopped at a lease read and the box stays "
+                    "passive; a listener it bound before the loss was released, or is left for "
+                    "the demotion teardown, and may have answered briefly; "
                     f"{_RUN_ON_THE_LEASE_HOLDER}"
                 )
             elif isinstance(exc, DrProfileGraphStopped):
@@ -1608,35 +1612,34 @@ class DrCoordinator:
         return True
 
     async def _refuse_if_not_leading(
-        self, actor: str, now: float, *, after_recovery: bool = False, after_store: bool = False
+        self,
+        actor: str,
+        now: float,
+        *,
+        before: Literal["store_recovery", "seed_marker", "takeover_hook"] = "store_recovery",
     ) -> None:
         """Abort with kind ``lease`` (a 503) when this is a cluster node that does not hold the
         lease (BACKLOG #5906), before a step that would recover the shared store's in-flight rows,
-        write the seed marker or run the takeover hook. ``after_recovery`` marks the read before
-        the seed marker, and ``after_store`` the read before the hook, which comes after the store
-        recovery and the seed marker, so each reason says what ran. An ERROR names the step and
+        write the seed marker or run the takeover hook. ``before`` names the step the read comes
+        before, so the reason says what ran: the hook comes after the store recovery and the seed
+        marker, and the marker after the recovery. An ERROR names the step and
         the lease state. A point in time read; the profile step's listener binds read the lease
         again, before and after each bind, and refuse as :class:`DrProfileNotLeading`."""
         if self._not_leading is not None and self._not_leading():
-            if after_store:
-                ran = (
-                    " The store recovery had already run, re-pending the in-flight rows it "
-                    "recovers, and the seed marker was written; the takeover hook did not run."
-                )
-                step = "the takeover hook"
-            elif after_recovery:
-                ran = (
-                    " The store recovery had already run, re-pending the in-flight rows it "
-                    "recovers; the seed marker was not written and the takeover hook did not run."
-                )
-                step = "the seed marker"
-            else:
-                ran = ""
-                step = "the store recovery"
+            recovered = (
+                " The store recovery had already run, re-pending the in-flight rows it recovers"
+            )
+            ran = {
+                "store_recovery": "",
+                "seed_marker": f"{recovered}; the seed marker was not written and the takeover "
+                "hook did not run.",
+                "takeover_hook": f"{recovered}, and the seed marker was written; the takeover "
+                "hook did not run.",
+            }[before]
             log.error(
-                "DR activation stopped before %s: this node does not hold the cluster lease "
+                "DR activation stopped before the %s: this node does not hold the cluster lease "
                 "(not_leading=True)",
-                step,
+                before.replace("_", " "),
             )
             await self._record_aborted(
                 "lease",

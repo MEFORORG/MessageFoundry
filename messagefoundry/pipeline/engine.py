@@ -10,7 +10,6 @@ Handler graph.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 import os
@@ -3148,18 +3147,23 @@ class Engine:
         async with self._graph_lock:
             running = self._registry_runner.running
             if self._coordinator.is_leader() and not running:
-                # BACKLOG #5906: a bring-up stopped at a lease read has logged its ERROR, and the
-                # runner unwound any partial start. The read below tears down what is left; the
-                # next promotion runs the whole bring-up again.
-                with contextlib.suppress(PromotionLeaseLostError, RunnerLeaseLostError):
+                # BACKLOG #5906: a bring-up stopped at a lease read has logged its ERROR. What a
+                # runner start refused at a bind built stays residual, and is torn down below with
+                # the bounded demotion teardown; the next promotion runs the whole bring-up again.
+                lease_refused = False
+                try:
                     await self._start_graph(
                         warn_query_credentials=warn_query_credentials,
                         fhir_lookup_refused=fhir_lookup_refused,
                     )
+                except (PromotionLeaseLostError, RunnerLeaseLostError):
+                    lease_refused = True
                 # Leadership can be lost DURING the (potentially slow) bring-up — a fence mid-start. If
                 # so, tear straight back down within the same lock so a demoted node never keeps the
                 # graph running for a whole extra poll cycle.
-                if not self._coordinator.is_leader():
+                if not self._coordinator.is_leader() or (
+                    lease_refused and self._registry_runner.has_residual_state
+                ):
                     await self._stop_graph()
             elif self._coordinator.is_leader() and running:
                 # ADR 0157 D2 — RE-STAMP the held epoch. _start_graph is the ONLY other push site, so a
@@ -3973,8 +3977,11 @@ class Engine:
         ``RunnerLeaseLostError`` (a cluster node that lost its lease while its graph runs, BACKLOG
         #5906; an ungated non-dry-run reload refuses it right after the target check, before the
         preflights and the load) — the caller maps these to HTTP errors.
-        Every one of them is raised BEFORE the swap, so a raise from this method always means the
-        live graph is the one that was already running. A reload applies the environment values it
+        Every one of them is raised BEFORE the swap, or after its rollback, so a raise from this
+        method always means the live graph is the one that was already running. The one raised
+        after a rollback is a ``RunnerLeaseLostError`` from a listener's bind: on such a node the
+        rollback binds none of that graph's listeners, so its intake is down until
+        ``_stop_graph`` takes the graph down. A reload applies the environment values it
         re-read only with the swap, a refused or rolled-back swap puts the old ones back, and a dry
         run never applies them, so a raise of one of these leaves the running values as they were.
         Any other ``Exception`` is not a refusal. It is a fault inside the reload, at least a bare
