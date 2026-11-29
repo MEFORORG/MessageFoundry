@@ -182,6 +182,28 @@ async def test_an_update_refused_for_the_seal_keeps_its_423_as_a_page(
     assert _PLANTED not in r.text
 
 
+async def test_a_role_change_refused_for_the_seal_answers_a_423_page(
+    keyed: tuple[Engine, Path],  # noqa: F811
+) -> None:
+    """docs/SECURITY.md: the console's ``POST /ui/users/{user_id}/roles`` refused with the seal's
+    423 answers a 423 page showing its text, not a 400 page. Control: the same role change of an
+    intact account redirects."""
+    engine, path = keyed
+    service, _alerts, intact, victim = await _setup(engine)
+    _tamper(path, victim)
+    form = {"roles": "viewer"}
+    async with _client(engine, service) as c:
+        await cookie_login(c, "root")
+        await mint_bound_proof(c, f"/ui/users/{intact}")
+        ok = await c.post(f"/ui/users/{intact}/roles", data=form, headers=SAME_ORIGIN)
+        await mint_bound_proof(c, f"/ui/users/{victim}")
+        r = await c.post(f"/ui/users/{victim}/roles", data=form, headers=SAME_ORIGIN)
+    assert ok.status_code == 303  # control
+    assert r.status_code == 423 and _is_page(r)
+    assert r.text.count(USER_SEAL_REFUSED) == 1
+    assert _PLANTED not in r.text
+
+
 async def test_a_refused_delete_answers_its_refusal_as_a_page(
     keyed: tuple[Engine, Path],  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
