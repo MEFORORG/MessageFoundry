@@ -296,9 +296,13 @@ function Get-LongestWorktreeMatch([hashtable]$WtIndex, [string]$CwdNorm) {
 # The caller passes the cwd already canonicalised, so `<x>\.` or `<x>\sub\..` reads as <x>. The walk
 # never reaches the matched worktree itself, so a listed worktree whose own .git has gone is not
 # misread as a nested checkout. It uses .NET path calls rather than Join-Path and Split-Path, which
-# throw on a drive that no longer exists. A throw it still meets is a fault, never a pass. At least
-# these are NOT caught: a deregistered nested checkout whose .git file is gone too, and a cwd spelled
-# through a junction or a subst drive that the canonical form does not resolve.
+# throw on a drive that no longer exists. A throw that reaches the catch below is a fault. NOT EVERY
+# FAILED READ GETS THERE: Get-OwningGitCommonDir catches its own throws and answers '', so a nested
+# .git file that cannot be read, is empty, or holds no `gitdir:` line reads as no checkout of this
+# repository. The walk carries on above it, and when nothing else between names this repository the
+# match stands and the record PASSES. At least these are NOT caught either: a deregistered nested
+# checkout whose .git file is gone too, and a cwd spelled through a junction or a subst drive that
+# the canonical form does not resolve.
 function Get-NestedUnplaceableReason {
     [CmdletBinding()]
     param(
