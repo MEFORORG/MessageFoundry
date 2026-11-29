@@ -1983,7 +1983,7 @@ async def _unwind_failed_start(
     blackholed, is cut the same way, so the alert that explains the refusal can be lost to that
     cut, under the same counting rule. A blackholed webhook does not hold any alert from a healthy
     email relay, since each transport drains its own queue (BACKLOG #5907 step 1), though an alert
-    still queued for the webhook is lost to the cut and counted per transport in a WARNING
+    still queued for the webhook is lost to the cut and counted per queue in a WARNING
     (NotifierAlertSink's docstring). A send still running at the cut is named by transport in
     NotifierAlertSink._cut_sends's WARNING. The cut does not end every send:
     NotifierAlertSink._cut_sends and the _BackgroundDispatcher docstring say which run on.
@@ -2089,8 +2089,9 @@ def _log_unwind_undelivered(notifier: NotifierAlertSink, close: _UnwindNotifierC
 
     Logged at least when that count is not zero; when a drain cancel reached a running send
     (NotifierAlertSink.sends_cut) at a zero count, since a send cut beside one that took the alert
-    leaves no count; and when the cut sends are unknown and the close did not finish. Only a drain
-    cancel adds to ``sends_cut``, so its rise is read whether or not the step saw its cut: a step
+    leaves no count; and when the cut sends are unknown and the close did not finish. Only a cancel
+    of a task that runs sends, the alert transport's own since BACKLOG #5907 step 1, adds to
+    ``sends_cut``, and the ERROR calls that the drain's cancel, so its rise is read whether or not the step saw its cut: a step
     the teardown cut and left running past its grace has not seen it yet. The reasons it names for
     what ended the close include at least the drain's own wait, with that wait, and the teardown's
     cut, with the step's bound. The teardown's cut is read from where :func:`_await_step` records
