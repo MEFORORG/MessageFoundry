@@ -1783,7 +1783,7 @@ an address, so `[0:0:0:0:0:0:0:1]` names `::1`; a name compares without regard t
 looser matches: an IPv4-mapped IPv6 address does not name its IPv4 address, and `127.1` is a name,
 not `127.0.0.1`. The lists named here refuse an entry when the settings load, naming the list and
 the entry's position (BACKLOG #5915), at least when it is unbracketed and holds more than one colon
-(write `::1` as `[::1]`, except in `allowed_db`, as the next paragraph says), when
+(write `::1` as `[::1]`, except in `allowed_db`, as the *How a pinned port is matched* paragraph says), when
 its brackets hold anything but an IPv6 literal, when a colon has no port after it, when its port is
 not a number from 1 to 65535 written in ASCII digits, when it carries a `%` zone id, when it is a
 URL or holds a `/` or `@`, or when its host holds anything but letters, combining marks, numbers
@@ -1804,8 +1804,8 @@ connection's `host` setting, an inbound connection's `bind_address`, `[inbound].
 `[logging].forward_host`. Each names an IPv6 literal bare, as `::1`. One holding a `[` or `]`,
 such as `[::1]`, is refused whatever the `[egress]` lists say, and `forward_host` with log
 forwarding off too, rather than having its brackets stripped. **No other host setting is
-checked.** At least `[logging].ntp_peer`, `[api].host` and `[alerts].email_smtp_host` still accept
-brackets, and this refusal says nothing about how they resolve. A full-width bracket, which the
+checked.** At least `[logging].ntp_peer`, `[security].listen_address` and
+`[alerts].email_smtp_host` still accept brackets, and this refusal says nothing about how they resolve. A full-width bracket, which the
 network layer's name encoding turns into `[` or `]`, counts as one in the four settings. A
 bracketed connection `host` or `forward_host` matches no allowlist entry, and resolvers disagree
 on these settings: with glibc `[::1]` resolves to nothing, while Windows reads it as `::1` and
@@ -1815,7 +1815,7 @@ value is substituted, at the egress check on an outbound connection and the sour
 inbound one, so at least by `messagefoundry check`, by a reload's build check and when a lane
 starts, and the refusal names the connection. A connection declared `deployed=False` is not
 built by the check, so none of those catches it until it is deployed. No refusal quotes the value. **The remedy is to
-write the address without brackets**, such as `host = "::1"`, and keep the brackets for the
+write the address without brackets**, such as `::1`, and keep the brackets for the
 `[egress]` entry that admits it, such as `[::1]:2575`.
 
 **How a pinned port is matched.** Ports compare as numbers on both sides, so a port that reaches the
