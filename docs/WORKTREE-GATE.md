@@ -165,13 +165,16 @@ refused, while the same message in single quotes is not. Two more rewrites came 
 quoting is not one plain span, such as `-C ''<path>` or `core.hooks""Path`, is spelled as the shell
 passes it, and a `GIT_CONFIG_KEY_<n>` or `GIT_CONFIG_PARAMETERS` assignment naming a disarm key is
 judged as the `-c` it is (BACKLOG #5588, #5655). Rule 3d also reads some worktree paths the way the
-shell splits and unquotes them (BACKLOG #5643). Rule 3c also refuses at least these section edits
-(BACKLOG #5588): removing the `core`, `include` or an `includeIf` section, renaming one of those to
-another name, and renaming any section onto `core`, `include`, an `includeIf` name or `alias`.
-Removing the `alias` section, or renaming it to another name, is not meant to be refused, because
-neither redirects a git command to something else; an option that takes a value before the names,
-such as `--file <path>`, can still make the gate refuse the rename. Each still misses
-spellings; the hook's notes beside each reading name at least some. The `Get-AddedCommandReadings` note in the
+shell splits and unquotes them (BACKLOG #5643). In their plain spellings, rule 3c refuses at least
+removing the `core`, `include` or an `includeIf` section, renaming one of those away, and renaming a
+section onto one of those or onto `alias` (BACKLOG #5588 added these, except the `includeIf` edits,
+which its key match already refused), and it misses spellings, at least a first section name holding
+`<`, `>` or a Bash-escaped space, and a quoted `includeIf` name holding a space. Removing the `alias`
+section, or renaming it away, is allowed in its plain spellings. That can un-shadow a same-named alias
+from the global or system scope, which the gate does not check. Some spellings of those alias edits
+are refused anyway, at least a rename to a name starting `alias.` and one with an option value between
+`--rename-section` and the names; the `$secPatterns` note in the hook says what that reading matches.
+Each reading above still misses spellings; the hook's notes beside each reading name at least some. The `Get-AddedCommandReadings` note in the
 hook is the source of record for what the rewrites are, what they read and what they miss;
 [`tests/test_worktree_gate_added_command_readings.py`](../tests/test_worktree_gate_added_command_readings.py)
 holds the measured rows and a differential test against a fixed baseline commit.
