@@ -121,7 +121,8 @@ try {
     $sessionKey = ConvertTo-SessionKey -SessionId ([string]$hook.session_id)
 
     # --- NEWEST WATCHER WINS -----------------------------------------------------------------------
-    # This hook arms on Stop -- every turn boundary -- and then polls for MaxWaitSeconds. With no guard
+    # This hook arms once per turn -- on UserPromptSubmit since the 2026-11-29 revival, on Stop before
+    # its 2026-10-01 retirement -- and then polls for MaxWaitSeconds. With no guard
     # a session that takes turns faster than 900s ACCUMULATES watchers, one per turn, each holding a
     # process for its full deadline. Measured 2026-09-18: 15 alive across 7 sessions, two sessions
     # holding 5 each, ~1.9 GB resident. Nothing was stuck -- the oldest was 902s against the 900s
@@ -145,6 +146,31 @@ try {
         [System.IO.Directory]::CreateDirectory($watchDir) | Out-Null
         $ownerFile = Join-Path $watchDir "$sessionKey.owner"
         [System.IO.File]::WriteAllText($ownerFile, $myToken)
+    }
+
+    # --- ARMED AT UserPromptSubmit: WHAT IS ALREADY HERE IS THE PROMPT'S, NOT MINE ------------------
+    # Since the 2026-11-29 revival the installer arms this watcher on UserPromptSubmit, where it starts
+    # beside that event's own drain. Mail already in the inbox at arm time is that drain's to show, and
+    # the drain writes its shown-markers only after it emits, a step whose time grows on a shared root.
+    # So a watcher that tested shown-markers alone would race it and could spend its one shot, mid-turn,
+    # on mail the prompt is already showing. Instead every file present at arm time is skipped, and only
+    # an ARRIVAL wakes the session. A timed sleep would only narrow that race, never close it. The cost:
+    # a skipped file that no drain shows this turn (over the prompt drain's caps, say) waits for the
+    # turn's Stop drain rather than waking the session.
+    #
+    # The drain it runs still sees UserPromptSubmit, so it stays NON-CONSUMING: a wake that never
+    # reaches the session must leave the mail for the next drain, never move it to seen/ unshown. It
+    # also honours shown-markers, so it cannot re-render what the prompt already showed. Its frame says
+    # the mail "arrived before this turn's prompt", which is false for a wake, so the delivery below
+    # leads with a line saying what this is. Rewriting the event to Stop would fix the frame by making
+    # the drain consume, which is the trade this file refuses.
+    $armEvent = [string]$hook.hook_event_name
+    $skip = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    if ($armEvent -eq 'UserPromptSubmit') {
+        foreach ($oldKey in $oldKeys) { Move-LegacyInbox -Root $root -Key $key -LegacyKey $oldKey }
+        if (Test-Path -LiteralPath $inboxDir) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $inboxDir -Filter *.json -File -EA SilentlyContinue)) { [void]$skip.Add($f.Name) }
+        }
     }
 
     $deadline = [DateTime]::UtcNow.AddSeconds($MaxWaitSeconds)
@@ -186,6 +212,7 @@ try {
             # it, and a one-shot watcher fires at most once anyway.
             $pending = @(Get-ChildItem -LiteralPath $inboxDir -Filter *.json -File -EA SilentlyContinue |
                 Where-Object {
+                    if ($skip.Contains($_.Name)) { return $false }
                     if (-not $sessionKey) { return $true }
                     $p = Split-MailFileName -Name $_.Name
                     if (-not $p) { return $false }   # a name we did not mint; the drain will not show it
@@ -197,15 +224,22 @@ try {
                 # Hand the same stdin straight through, so the drain resolves the identical box, applies
                 # the identical session filter, and writes the identical receipt.
                 $out = ($stdinRaw | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') 2>$null)
-                if (-not $out) { exit 0 }   # drain found nothing deliverable (expired, or filtered); stay quiet
-
                 $text = $null
-                try { $text = ($out | ConvertFrom-Json).hookSpecificOutput.additionalContext } catch { }
-                if (-not $text) { exit 0 }
-
-                # stderr, then exit 2. That pair IS the delivery.
-                [Console]::Error.WriteLine($text)
-                exit 2
+                if ($out) { try { $text = ($out | ConvertFrom-Json).hookSpecificOutput.additionalContext } catch { } }
+                if ($text) {
+                    if ($armEvent -eq 'UserPromptSubmit') {
+                        $text = "[mefor-mail] WAKE: this mail arrived AFTER your last prompt; mail-watch woke this session" +
+                        " to show it, and no prompt came with it. Where the lines below say it arrived before this" +
+                        " turn's prompt, they are wrong for a wake.`n" + $text
+                    }
+                    # stderr, then exit 2. That pair IS the delivery.
+                    [Console]::Error.WriteLine($text)
+                    exit 2
+                }
+                # Nothing deliverable: expired, or addressed to another session sharing this box. Skip
+                # those files and keep watching, so standing mail for someone else cannot spend this
+                # one-shot watcher on every poll of every turn.
+                foreach ($f in $pending) { [void]$skip.Add($f.Name) }
             }
         }
         Start-Sleep -Seconds $PollSeconds

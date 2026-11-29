@@ -494,3 +494,27 @@ Two results, and the second is the one that matters:
       approval as first given, and the wider wiring is within it. The ruling settles scope only. The
       #1028 gate question in the sentence before this note stays the owner's, and the `mail-watch.ps1`
       contradiction is settled separately, in its own RESOLVED note above.
+
+## Revived 2026-11-29: the urgent tier, opt-in pending a wake measurement
+
+> **REVIVED 2026-11-29 by owner ruling (BACKLOG #1215).** In the Manager's chat the owner was asked
+> *"Revive mail-watch?"*, with the recommendation *"revive it, armed when a prompt arrives; it would
+> be measured first"*, and chose *"Revive it, measure first"*. This reverses the 2026-10-01 ruling
+> above that retired the urgent mail tier. That ruling's demand gate, *"revisit only if someone hits
+> the latency in practice"*, was met on 2026-11-29, when a peer's reply sat unseen between turns.
+>
+> What changed, and what did not:
+>
+> - **The tier is OPT-IN, not a default row.** `scripts/coord/install-coordination.ps1` carries a
+>   second `mail-watch.ps1` row, on `UserPromptSubmit`, with `async`, `asyncRewake` and the
+>   `exit $LASTEXITCODE` wake shim. A run installs it only when `-Script mail-watch` names it; the
+>   installer's header states which runs keep and strip it. The row's comment names what this arming
+>   gives up against the `Stop` row, which the measurement must look for.
+> - **The old `Stop` row stays `Retired`**, so a root that still carries the `Stop` wiring has it
+>   stripped on its next run.
+> - **The arming event follows the rebuild path** recorded in [SESSION-MAIL.md](../SESSION-MAIL.md):
+>   `UserPromptSubmit`, which re-arms the one-shot watcher on every real turn.
+> - **The measurement has not run.** Nothing has yet shown that a rewake wakes a session sitting
+>   idle at a prompt, with nobody typing. `scripts/coord/mail-wake-probe.ps1` states the procedure
+>   in its header. Making the row a default is a later change, made only after a pass and its wake
+>   latency are recorded here.

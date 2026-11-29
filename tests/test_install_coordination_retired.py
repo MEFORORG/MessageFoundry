@@ -10,6 +10,11 @@ in a config root in place, and invisible to ``-Status``, which also walks only `
 
 So the row must still be stripped and still be reported, and it must never be added. Each test below
 runs the real installer against a fixture settings file, never a real config root.
+
+The owner revived the tier on 2026-11-29 ("Revive it, measure first"; ADR 0161). The Stop row stays
+retired; a second row arms the watcher on UserPromptSubmit and is OPT-IN until the wake measurement
+in ``scripts/coord/mail-wake-probe.ps1`` passes. The installer's header states which runs add, keep
+and strip it; the tests after the retired ones pin that.
 """
 
 from __future__ import annotations
@@ -119,21 +124,44 @@ def installed(tmp_path: Path) -> Path:
     return p
 
 
-def _status_line(out: str) -> str:
-    lines = [ln for ln in out.splitlines() if WATCH_REL in ln]
-    assert len(lines) == 1, f"expected one -Status line for {WATCH_REL}, got {lines}:\n{out}"
+def _status_line(out: str, event: str = "Stop") -> str:
+    lines = [ln for ln in out.splitlines() if WATCH_REL in ln and ln.split()[0] == event]
+    assert len(lines) == 1, (
+        f"expected one {event} -Status line for {WATCH_REL}, got {lines}:\n{out}"
+    )
     return lines[0]
+
+
+def _wake_entries(d: dict[str, Any], event: str) -> list[dict[str, Any]]:
+    return [
+        h
+        for g in (d.get("hooks") or {}).get(event) or []
+        for h in g.get("hooks") or []
+        if WAKE_MARKER in str(h.get("command") or "")
+    ]
+
+
+def _watch_rows() -> dict[str, str]:
+    """The $WIRING rows for the watcher, by event, after checking no other row is retired or opt-in."""
+    rows = [ln for ln in _SRC.splitlines() if re.search(r"^\s*@\{.*Script\s*=", ln)]
+    watch = [ln for ln in rows if WATCH_REL in ln]
+    by_event: dict[str, str] = {}
+    for ln in watch:
+        m = re.search(r'Event\s*=\s*"([^"]+)"', ln)
+        assert m, ln
+        by_event[m.group(1)] = ln
+    assert sorted(by_event) == ["Stop", "UserPromptSubmit"] and len(watch) == 2, watch
+    others = [ln for ln in rows if WATCH_REL not in ln]
+    assert others, "parsed no other $WIRING rows -- the row regex has drifted from the source"
+    assert not [ln for ln in others if "Retired" in ln or "OptIn" in ln], "only the urgent tier is"
+    return by_event
 
 
 def test_the_watch_row_is_kept_and_marked_retired() -> None:
     """Kept, so strip and -Status still find it; retired, so install never adds it."""
-    rows = [ln for ln in _SRC.splitlines() if re.search(r"^\s*@\{.*Script\s*=", ln)]
-    watch = [ln for ln in rows if WATCH_REL in ln]
-    assert len(watch) == 1, f"expected one $WIRING row for {WATCH_REL}, found {watch}"
-    assert re.search(r"Retired\s*=\s*\$true", watch[0]), watch[0]
-    others = [ln for ln in rows if WATCH_REL not in ln]
-    assert others, "parsed no other $WIRING rows -- the row regex has drifted from the source"
-    assert not [ln for ln in others if "Retired" in ln], "only the urgent tier is retired"
+    stop = _watch_rows()["Stop"]
+    assert re.search(r"Retired\s*=\s*\$true", stop), stop
+    assert "OptIn" not in stop, stop
 
 
 def test_the_fixture_really_carries_an_installed_wake_row(installed: Path) -> None:
@@ -165,10 +193,10 @@ def test_a_fresh_install_never_adds_the_retired_row(tmp_path: Path) -> None:
 
 
 def test_a_script_filter_naming_the_retired_row_strips_it(installed: Path) -> None:
-    """`-Script mail-watch` selects the row, so it is a valid request: strip, exit 0, add nothing."""
+    """`-Script mail-watch` selects the Stop row too, so the old arming is stripped, never re-added."""
     rc, out = _run(installed, "-Script", "mail-watch")
     assert rc == 0, out
-    assert _wake_count(_load(installed)) == 0
+    assert _wake_entries(_load(installed), "Stop") == []
 
 
 def test_uninstall_still_finds_the_retired_row(installed: Path) -> None:
@@ -193,3 +221,110 @@ def test_status_names_a_retired_row_once_it_is_stripped(installed: Path) -> None
     line = _status_line(out)
     assert "RETIRED" in line, line
     assert "STILL INSTALLED" not in line, line
+
+
+# --------------------------------------------------------------------------------------------------
+# The 2026-11-29 revival: an OPT-IN UserPromptSubmit row.
+# --------------------------------------------------------------------------------------------------
+
+
+def test_the_revived_row_is_opt_in_on_user_prompt_submit_with_the_wake_shim() -> None:
+    ups = _watch_rows()["UserPromptSubmit"]
+    for field in (r"OptIn\s*=\s*\$true", r"Async\s*=\s*\$true", r'Shim\s*=\s*"wake"'):
+        assert re.search(field, ups), f"{field} missing from {ups}"
+    assert "Retired" not in ups, ups
+
+
+def test_a_default_install_does_not_add_the_opt_in_row(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    rc, out = _run(settings)
+    assert rc == 0, out
+    d = _load(settings)
+    assert _wake_entries(d, "UserPromptSubmit") == []
+    assert [c for c in _commands(d) if MAIL_MARKER in c], (
+        "positive control: the drain was installed"
+    )
+
+
+def test_naming_it_adds_exactly_one_user_prompt_submit_row(installed: Path) -> None:
+    """One row, both async flags, the exit-code suffix; the old Stop row stripped, nothing else added."""
+    rc, out = _run(installed, "-Script", "mail-watch")
+    assert rc == 0, out
+    d = _load(installed)
+    entries = _wake_entries(d, "UserPromptSubmit")
+    assert len(entries) == 1, entries
+    (h,) = entries
+    assert h.get("async") is True and h.get("asyncRewake") is True, h
+    assert "exit $LASTEXITCODE" in str(h["command"]), h["command"]
+    assert WATCH_REL in str(h["command"]), h["command"]
+    assert _wake_count(d) == 1, "a wake row other than the UserPromptSubmit one survived"
+    assert "echo foreign-stop" in _commands(d)
+    assert set(d["hooks"]) == {"Stop", "UserPromptSubmit"}, "-Script mail-watch installed a sibling"
+    assert not [c for c in _commands(d) if MAIL_MARKER in c], (
+        "-Script mail-watch installed the drain"
+    )
+
+
+def test_a_broader_substring_does_not_opt_in(tmp_path: Path) -> None:
+    """`-Script mail` selects the drain; it must not opt a root into the watcher as a side effect."""
+    settings = tmp_path / "settings.json"
+    rc, out = _run(settings, "-Script", "mail")
+    assert rc == 0, out
+    d = _load(settings)
+    assert [c for c in _commands(d) if MAIL_MARKER in c], (
+        "positive control: the drain was installed"
+    )
+    assert _wake_count(d) == 0
+
+
+def test_naming_it_again_is_idempotent(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    assert _run(settings)[0] == 0
+    assert _run(settings, "-Script", "mail-watch")[0] == 0
+    first = settings.read_bytes()
+    rc, out = _run(settings, "-Script", "mail-watch")
+    assert rc == 0, out
+    assert settings.read_bytes() == first
+    assert len(_wake_entries(_load(settings), "UserPromptSubmit")) == 1
+
+
+def test_a_default_reinstall_leaves_an_opted_in_row_as_found(tmp_path: Path) -> None:
+    """An ordinary re-install, as after a hook change, must not silently end a running measurement."""
+    settings = tmp_path / "settings.json"
+    assert _run(settings, "-Script", "mail-watch")[0] == 0
+    rc, out = _run(settings)
+    assert rc == 0, out
+    assert len(_wake_entries(_load(settings), "UserPromptSubmit")) == 1, out
+
+
+def test_uninstall_naming_it_removes_it_alone(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    assert _run(settings)[0] == 0
+    before = _load(settings)
+    assert _run(settings, "-Script", "mail-watch")[0] == 0
+    assert len(_wake_entries(_load(settings), "UserPromptSubmit")) == 1, "positive control"
+    rc, out = _run(settings, "-Script", "mail-watch", "-Uninstall")
+    assert rc == 0, out
+    assert _load(settings) == before, "removing the watcher changed a sibling row"
+
+
+def test_a_full_uninstall_removes_it_too(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    assert _run(settings, "-Script", "mail-watch")[0] == 0
+    assert _wake_count(_load(settings)) == 1, "positive control"
+    rc, out = _run(settings, "-Uninstall")
+    assert rc == 0, out
+    assert _wake_count(_load(settings)) == 0
+
+
+def test_status_reports_the_opt_in_row_both_ways(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    assert _run(settings)[0] == 0
+    rc, out = _run(settings, "-Status")
+    assert rc == 0, out
+    line = _status_line(out, "UserPromptSubmit")
+    assert "OPT-IN, absent" in line and "MISSING" not in line, line
+    assert _run(settings, "-Script", "mail-watch")[0] == 0
+    rc, out = _run(settings, "-Status")
+    assert rc == 0, out
+    assert "OPT-IN, INSTALLED" in _status_line(out, "UserPromptSubmit")
