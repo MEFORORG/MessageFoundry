@@ -25,8 +25,8 @@ already-pseudonymized field is never re-flagged:
   punctuated NANP phone, an ``MR``/``MRN`` id type in a whole component, its first
   subcomponent or any subcomponent of component 5, 7 or 13, a routable IPv6 address, and a line
   whose segment id is
-  malformed; the IPv6 detector also reads the MSH header, MSH-2 past its encoding characters and
-  the fields from MSH-3 on that no rule rewrites), plus a dashed SSN or punctuated phone that the
+  malformed; the IPv6, dashed-SSN and punctuated-phone detectors also read the MSH header, MSH-2
+  past its encoding characters and the fields from MSH-3 on that no rule rewrites), plus a dashed SSN or punctuated phone that the
   message's own field separator cut
   across fields, when at least one of them is unmapped (BACKLOG #3465) — narrow by design to
   avoid the mass false-positives a broad digit-run search would produce on HL7 bodies (ADR 0030
@@ -37,8 +37,8 @@ already-pseudonymized field is never re-flagged:
   ``ssn`` or ``dln`` rule rewrites, which on the anonymizer's output holds the components the
   rule keeps as captured, a header field from MSH-3 on included (:func:`retarget_residue_hits`
   and :func:`kept_component_hits`, BACKLOG #3493, #5533, #5534).
-  In the header, that part is all the SSN and phone detectors read. The shape detectors that read
-  one field, and the token scan, read a value decoded from its HL7 escape sequences as well as as
+  In a header field a rule rewrites, that part is all the SSN and phone detectors read. The
+  shape detectors that read one field, and the token scan, read a value decoded from its HL7 escape sequences as well as as
   written, when the message has a parseable MSH that declares an escape character, so a shape or
   token written ``\\X2D\\`` for a dash is found too (BACKLOG #5532).
   docs/PHI.md section 9, *An escaped value is read decoded too*, lists at least the escaped
@@ -609,9 +609,9 @@ def unmapped_field_values(
     would be refused on the way out (BACKLOG #3004).
 
     The MSH control header is skipped whole: it carries routing/site data the field-anchored
-    site-code pass already covers, not patient PHI. It can still carry a network address, so
-    :func:`structural_phi_hits` reads it for a routable IPv6 address apart from this walk
-    (:func:`_header_ipv6_hits`, BACKLOG #5654). The header is the ONE line
+    site-code pass already covers, not patient PHI. It can still carry a network address, an SSN
+    or a phone number, so :func:`structural_phi_hits` reads it for those shapes apart from this
+    walk (:func:`_header_ipv6_hits`, :func:`_header_shape_hits`, BACKLOG #5654). The header is the ONE line
     ``read_message_seps`` takes the separators from, and no other. A header with fewer than
     :data:`_HEADER_MIN_FIELDS` split fields, such as a lone ``MSH|^~\\&``, is not skipped: it is
     refused, like every short header line (BACKLOG #3001). An ``MSH`` line
@@ -854,10 +854,14 @@ def _shape_forms(value: str, seps: Seps, field_sep: str) -> list[str]:
     invisible characters dropped (:func:`.surrogates.dropped`), and each part
     :func:`_escaped_parts` names read every way :func:`.surrogates.decoded_readings` reads it
     without splitting it again, ``\\H\\`` and ``\\N\\`` dropped and invisible characters
-    dropped among them. So ``123-45-67\\XAD\\89`` reads as a dashed SSN (BACKLOG #5654)."""
+    dropped among them. So ``123-45-67\\XAD\\89`` reads as a dashed SSN (BACKLOG #5654). Each
+    reading that is not ASCII is also read folded to compatibility form
+    (:func:`.surrogates.folded`), as a consumer that shows a fullwidth hyphen as ``-`` reads it,
+    so ``123<U+FF0D>45<U+FF0D>6789`` reads as a dashed SSN too (BACKLOG #5654)."""
     forms = [value, dropped(value, _separators(seps, field_sep) + _SHOWN_WHITESPACE)]
     for part in _escaped_parts(value, seps):
         forms += decoded_readings(part, seps, field_sep, resplit=False, keep=_SHOWN_WHITESPACE)
+    forms += [folded(form) for form in forms if not form.isascii()]
     return list(dict.fromkeys(forms))
 
 
@@ -1008,6 +1012,29 @@ def _header_ipv6_hits(text: str, mapped_paths: set[str]) -> list[str]:
     return hits
 
 
+def _header_shape_hits(text: str, mapped_paths: set[str]) -> list[str]:
+    """Dashed-SSN and punctuated-phone hits (:data:`_SPLITTABLE_SHAPES`) in the header the walk
+    skips, read field by field as :func:`_header_ipv6_hits` reads it: MSH-2 past its four encoding
+    characters, and each field from MSH-3 on that no rule rewrites, as written and decoded. So an
+    SSN in ``MSH-4`` is refused as one in a field the walk reads is (BACKLOG #5654). A field a
+    ``keep`` names is read too, since ``mapped_paths`` holds only the rules that rewrite."""
+    found = _split_at_header(text)
+    if found is None:
+        return []
+    seps, field_sep = found[0], found[1]
+    hits: list[str] = []
+    for address, value in _header_values(found):
+        if not value or address in mapped_paths:
+            continue
+        forms = _shape_forms(value, seps, field_sep)
+        hits.extend(
+            f"{reason} in {address}"
+            for pattern, reason in _SPLITTABLE_SHAPES
+            if any(pattern.search(form) for form in forms)
+        )
+    return hits
+
+
 def _header_values(found: tuple[Seps, str, list[str], int]) -> list[tuple[str, str]]:
     """``(address, value)`` for the header :func:`_walk` skips, given what
     :func:`_split_at_header` found: MSH-2 past its four encoding characters, then each field from
@@ -1050,8 +1077,9 @@ def structural_phi_hits(
     A dashed SSN or punctuated phone that the message's own field separator cuts across fields
     is a hit too, named by the fields it spans (:func:`_split_shape_hits`, BACKLOG #3465).
 
-    The header, which the walk skips, is read for a routable IPv6 address alone
-    (:func:`_header_ipv6_hits`, BACKLOG #5654).
+    The header, which the walk skips, is read for a routable IPv6 address
+    (:func:`_header_ipv6_hits`) and for a dashed SSN or punctuated phone
+    (:func:`_header_shape_hits`), but not for an MRN-typed identifier (BACKLOG #5654).
 
     A header that repeats an MSH-2 encoding character is a hit by itself (BACKLOG #5374): no field
     of such a message can be read, so an empty result would read as clean."""
@@ -1069,7 +1097,8 @@ def structural_phi_hits(
         hits.extend(
             f"{reason} in {address}" for reason in _structural_reasons(value, seps, field_sep)
         )
-    return _header_ipv6_hits(text, mapped_paths) + hits + split_hits
+    header = _header_ipv6_hits(text, mapped_paths) + _header_shape_hits(text, mapped_paths)
+    return header + hits + split_hits
 
 
 #: What a hit in the part of a field a retarget left reads as, after its shape label.

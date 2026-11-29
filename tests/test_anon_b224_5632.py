@@ -115,6 +115,10 @@ _ESCAPED_SITE_CODES = pytest.mark.parametrize(
         "\\X2D\\971234",
         "971234\\X2D\\",
         "971234\\X41\\",
+        "Call 971234, today\\.br\\",
+        "Call (971234) today\\.br\\",
+        "Ref 971234.\\H\\",
+        "Call 971234， today\\.br\\",
     ],
     ids=[
         "component-escape",
@@ -163,6 +167,10 @@ _ESCAPED_SITE_CODES = pytest.mark.parametrize(
         "after-hex-dash",
         "before-hex-dash",
         "before-hex-letter",
+        "comma-after-in-free-text",
+        "parentheses-in-free-text",
+        "full-stop-after",
+        "fullwidth-comma-after",
     ],
 )
 

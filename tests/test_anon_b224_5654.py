@@ -663,3 +663,76 @@ def test_a_header_field_a_rule_keeps_with_no_shape_passes(anon: ModuleType) -> N
     """The near-miss control: a kept header component with no shape in it is no hit."""
     rules = (*anon.DEFAULT_RULES, anon.FieldRule("MSH-6", anon.SurrogateKind.MRN))
     anon.anonymize_checked(_header_with(6, "F1^^^HOSP^MR"), salt=_KEPT_SALT, rules=rules)
+
+
+# --- A dashed SSN or a phone in a header field no rule rewrites (item A, PR 3186 finding 1) ---
+
+
+_HEADER_SHAPES = pytest.mark.parametrize(
+    ("field", "value", "shape"),
+    [
+        (4, "123-45-6789", "SSN"),
+        (4, "FAC^123\\X2D\\45\\X2D\\6789", "SSN"),
+        (5, "555-555-0199", "phone"),
+        (6, "(555) 555-0199", "phone"),
+        (2, "^~\\&123-45-6789", "SSN"),
+    ],
+    ids=["msh-4-ssn", "msh-4-ssn-escaped", "msh-5-phone", "msh-6-paren-phone", "msh-2-tail-ssn"],
+)
+
+
+@_NO_SCANNER
+@_SIDES
+@_HEADER_SHAPES
+def test_a_shape_in_a_header_field_no_rule_rewrites_is_refused(
+    anon: ModuleType, field: int, value: str, shape: str
+) -> None:
+    """The walk skips the header, so a dashed SSN or a phone in ``MSH-4`` passed while the same
+    value in any other unmapped field was refused (BACKLOG #5654)."""
+    raw = _header_with(field, value)
+    with pytest.raises(anon.LeakError, match=f"{shape}-shaped value in MSH-{field}") as caught:
+        anon.anonymize_checked(raw, salt=_KEPT_SALT)
+    assert value not in str(caught.value)
+
+
+@_NO_SCANNER
+@_SIDES
+def test_a_keep_on_a_header_field_leaves_it_in_the_shape_read(anon: ModuleType) -> None:
+    """A keep rewrites nothing, so a kept header field is still read for a shape, as a kept body
+    field is (item B)."""
+    rules = (*anon.DEFAULT_RULES, anon.FieldRule("MSH-4", anon.SurrogateKind.KEEP))
+    with pytest.raises(anon.LeakError, match="SSN-shaped value in MSH-4"):
+        anon.anonymize_checked(_header_with(4, "123-45-6789"), salt=_KEPT_SALT, rules=rules)
+
+
+@_LEAKS
+def test_a_rule_on_a_header_field_takes_it_out_of_the_shape_read(leak: ModuleType) -> None:
+    """A field a rule rewrites holds the rule's output, so the header read skips it; what the
+    rule keeps past component 1 is read by the kept-component scan instead."""
+    text = _header_with(4, "123-45-6789")
+    assert leak._header_shape_hits(text, set()) == ["unmapped SSN-shaped value in MSH-4"]
+    assert leak._header_shape_hits(text, {"MSH-4"}) == []
+
+
+@_NO_SCANNER
+@_SIDES
+def test_a_header_with_no_shape_passes(anon: ModuleType) -> None:
+    """The near-miss control: a dated control id and a dashed version are no shape."""
+    anon.anonymize_checked(_header_with(10, "2026-01-01-0001"), salt=_KEPT_SALT)
+
+
+# --- A dashed SSN or a phone written with a fullwidth hyphen (PR 3186 finding 3) ---------------
+
+
+@_NO_SCANNER
+@_SIDES
+@pytest.mark.parametrize(
+    "value",
+    ["123－45－6789", "555－555－0199", "123－45-67\\H\\89"],
+    ids=["ssn-fullwidth-hyphen", "phone-fullwidth-hyphen", "ssn-fullwidth-hyphen-highlight"],
+)
+def test_a_shape_a_folding_consumer_shows_dashed_is_refused(anon: ModuleType, value: str) -> None:
+    """A consumer that folds compatibility characters shows a fullwidth hyphen as ``-``, so the
+    shape detectors read each reading folded too (BACKLOG #5654)."""
+    with pytest.raises(anon.LeakError, match="shaped value in ZPD-4"):
+        anon.anonymize_checked(_zpd(value), salt=_KEPT_SALT)

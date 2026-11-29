@@ -715,7 +715,8 @@ def _reads_as_site_code(part: str, seps: Seps, field_sep: str) -> bool:
     Each reading must be a site code whole, by ``fullmatch``. A part with no escape character is
     not split on whitespace, so a site-code run inside a longer value, such as ``Call 971234
     today``, reads as no site code. A part that holds one is also read split on
-    whitespace and on escaped delimiters, so ``Call 971234 today\\.br\\`` reads as a site code,
+    whitespace, punctuation and escaped delimiters, so ``Call 971234 today\\.br\\`` and
+    ``Call 971234, today\\.br\\`` read as a site code (BACKLOG #5654),
     and :func:`scrub_site_codes` then replaces the whole part. A part that holds one is also read
     as written, split at the escape character, each piece trimmed and read whole, and each
     escape body further split at every character that is not a digit: a raw viewer, or a
@@ -1021,7 +1022,8 @@ def decoded_readings(
     as written themselves.
 
     With ``resplit`` each reading is also split again on the message's delimiters, its field
-    separator, its escape character, whitespace and every invisible character, and each piece is
+    separator, its escape character, whitespace, every invisible character and every other
+    character that is neither a letter nor a digit (:data:`_PUNCTUATION_CLASS`), and each piece is
     a reading too: a consumer that unescapes the part sees an escaped delimiter as a real one,
     stops at a control character such as ``\\X00\\``, and :func:`unescape` writes a break
     command such as ``\\.br\\`` as a space where the engine writes a line break. The site-code
@@ -1041,7 +1043,7 @@ def decoded_readings(
         if resplit:
             # An invisible character becomes a space first, so the one class splits on it too.
             spaced = "".join(" " if _is_invisible(c) else c for c in decoded)
-            candidates += re.split(f"[{breaks}{_TRIM_CLASS}]", spaced)
+            candidates += re.split(f"[{breaks}{_TRIM_CLASS}]|{_PUNCTUATION_CLASS}", spaced)
         forms.extend(trim(form) for form in candidates)
     return list(dict.fromkeys(forms))
 
@@ -1078,6 +1080,11 @@ _DEFAULT_IGNORABLE_RANGES: tuple[tuple[int, int], ...] = (
 #: The split class besides the delimiters: whitespace, which :func:`decoded_readings` maps every
 #: invisible character to before it splits.
 _TRIM_CLASS = "\\s"
+#: The other split class: any character that is neither a letter nor a digit, punctuation among
+#: them, so a code a comma or a full stop follows, as in ``Call 971234, today\\.br\\``, is split
+#: out of free text as one a space follows is (BACKLOG #5654). A site code is digits only, so a
+#: word split out of free text is no false hit.
+_PUNCTUATION_CLASS = "[\\W_]"
 
 
 def _is_invisible(char: str) -> bool:
