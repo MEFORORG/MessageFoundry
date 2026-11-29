@@ -11668,6 +11668,7 @@ def _enforce_windows_paths(
     refuse: Callable[[str], None],
     first_is_required: bool = False,
     above: Sequence[Path] = (),
+    unvetted: Callable[[str], None] | None = None,  # noqa: ARG001 - see below
 ) -> None:
     """Hand ``refuse`` a reason for each path in ``paths`` that does not read clean and pass the
     policy, and for each of ``above`` that the folder-in-a-chain rule refuses
@@ -11696,7 +11697,8 @@ def _enforce_windows_paths(
     there too; :func:`_check_trusted_paths` says what it does with any other failed read.
 
     Kept free of ctypes so the whole decision is testable on every platform. ``above`` is judged
-    even where ``paths`` is empty."""
+    even where ``paths`` is empty. ``unvetted`` is taken so this arm accepts the options
+    :func:`_check_trusted_paths` does, and is not used: here a failed read goes to ``refuse``."""
     if paths and probes.self_sid is None:
         refuse(
             f"{lead} {paths[0]}: this process's own user SID could not be read, so the owner "

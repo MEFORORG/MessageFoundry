@@ -946,4 +946,12 @@ def test_a_member_whose_lstat_fails_stays_on_the_list(
 
     monkeypatch.setattr(os, "lstat", refusing(real_lstat))
     monkeypatch.setattr(os, "stat", refusing(real_stat))
+    # Windows answers these natively, past os.stat, so they are told what a failed stat answers.
+    for name in ("exists", "is_dir", "is_file"):
+        real = getattr(Path, name)
+
+        def answer(self: Path, *args: Any, _real: Any = real, **kwargs: Any) -> bool:
+            return False if self == unreadable else bool(_real(self, *args, **kwargs))
+
+        monkeypatch.setattr(Path, name, answer)
     assert unreadable in config_source_trust_paths(tmp_path)
