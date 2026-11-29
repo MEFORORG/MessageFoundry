@@ -18,8 +18,12 @@ acknowledgements, at two strengths, because the engine gives two different guara
 * A **negative** acknowledgement (AE AR CE CR) is sent after the decode, NUL, parse or strict path
   has recorded an ERROR row, but the decode and parse paths record it with no control id, because
   none could be read. So a NAK cannot be matched to its row. It is counted instead: across each
-  batch the store must grow by at least the number of acknowledgements of either kind. That lower
-  bound holds under unrelated traffic, which only adds rows.
+  batch the store must grow by at least the number of acknowledgements of either kind. The count
+  is the whole store's, every connection's (:func:`store_total`), so it is a lower bound only:
+  unrelated traffic adds rows and cannot fail it, but it can hide a missing row the per-message
+  check could not ask for (an unqueryable control id), and a row removed during a batch, by a
+  purge or a delete, can fail it. Run a campaign against an engine nothing else sends to or purges
+  while it runs (BACKLOG #5567, S25-67).
 
 **Only HL7 v2 over MLLP is judged.** ``build_transport`` builds the MLLP transport alone and refuses
 every other driver kind as a setup error; :mod:`harness.fuzz.transport` says why.
@@ -30,8 +34,12 @@ counted twice, not once with a surplus row that would hide a missing one later.
 Replies are counted against frames. The engine's listener answers every complete frame it decodes,
 so an exchange must carry exactly one acknowledgement per complete frame sent (counted with the same
 decoder), then a clean close; an incomplete frame owes nothing, so a case whose framing a mutation
-broke may end in silence. An inbound configured with ``ack_mode = "none"`` never answers and is not
-a target for the MLLP transport. A timeout, a reset, a refused connection, a reply cut off
+broke may end in silence. A frame over the engine's default frame cap, and every frame after it,
+owes nothing either: the listener answers the frames before it and closes, and that close may reset
+the connection and lose some or all of those answers (:func:`judge`), so a pass there shows only
+that the answers that came back were well formed and in order, not that every frame before the cap
+was answered. An inbound configured with ``ack_mode = "none"`` never answers and is not a target
+for the MLLP transport. A timeout, a reset other than that one, a refused connection, a reply cut off
 mid-frame, bytes outside a reply frame, a frame whose trailer is not exactly FS CR (BACKLOG
 #5421) or a reply that is not an acknowledgement breaks the reply invariant. Any API call answering
 5xx breaks the API invariant, and ``/health`` must answer ``ok``.
@@ -46,7 +54,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 
-from harness.fuzz.transport import CLOSED, REPLY, Exchange
+from harness.fuzz.transport import CLOSED, REPLY, RESET, Exchange
 from messagefoundry.apiclient import ApiError, EngineClient
 from messagefoundry.mllpcodec import build_ack
 from messagefoundry.parsing import Peek
@@ -125,9 +133,13 @@ class Judgement:
     problem: str = ""
 
 
-def judge(exchange: Exchange, *, expected: int) -> Judgement:
+def judge(exchange: Exchange, *, expected: int, capped: bool = False) -> Judgement:
     """Hold an exchange to the reply invariant: one acknowledgement per complete frame sent, then a
-    clean close. ``expected`` is that frame count."""
+    clean close. ``expected`` is that frame count. ``capped``: the frames ended at one over the
+    engine's cap (:func:`~harness.fuzz.mutate.decode_frames`), where the listener closes with bytes
+    of the send unread. The kernel may then reset the connection and drop acknowledgements already
+    written, so a reset there passes with at most ``expected`` acknowledgements, read as answering
+    the first frames in order."""
     acks: list[Ack] = []
     for reply in exchange.replies:
         ack, problem = _read_ack(reply)
@@ -135,6 +147,8 @@ def judge(exchange: Exchange, *, expected: int) -> Judgement:
             return Judgement(tuple(acks), problem)
         assert ack is not None
         acks.append(ack)
+    if capped and exchange.outcome == RESET and len(acks) <= expected:
+        return Judgement(tuple(acks))
     if exchange.outcome not in (REPLY, CLOSED):
         return Judgement(tuple(acks), f"{exchange.outcome}: {exchange.detail}")
     if len(acks) != expected:
@@ -187,7 +201,8 @@ def rows_for(client: EngineClient, control_id: str) -> int:
 
 
 def store_total(client: EngineClient) -> int:
-    """How many messages the store holds, every status and connection."""
+    """How many messages the store holds, every status and connection: not only the fuzzed
+    inbound's. The module docstring says what that costs."""
     return api("GET /messages", lambda: client.list_messages(limit=1)).total
 
 

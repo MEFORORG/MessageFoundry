@@ -86,6 +86,9 @@ class WireMLLPDriver(MLLPDriver):
             try:
                 sock.sendall(wire)
                 sock.shutdown(socket.SHUT_WR)
+            except TimeoutError:
+                # Not a reset: the engine stopped reading, which judge must never pass at the cap.
+                return Exchange(TIMEOUT, detail="send timed out: the engine stopped reading")
             except OSError as exc:
                 return Exchange(RESET, detail=f"send failed: {exc}")
             return _read_replies(sock)

@@ -471,7 +471,8 @@ SITES: dict[str, Site] = {
         REVIEWED,
         "A listed file's name onto its folder's strict resolution, built only to compare against "
         "the root; nothing is opened through it. Under the Windows folder-swap race a file read "
-        "through a link can still read as inside: see the `_inside` docstring.",
+        "there is also judged by its open handle's final path (`FileSink._read`); an entry "
+        "recorded unread is judged by this path alone: see the `_inside` docstring.",
     ),
     # --- messagefoundry/ ---
     "messagefoundry/__main__.py::_cert_import": Site(3, OPERATOR, _CERT_OUT),
