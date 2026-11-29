@@ -446,3 +446,54 @@ async def test_sqlserver_a_sweep_whose_every_row_settled_takes_no_finalize_lock(
         store, conn, _released = _mssql(cur)
         assert await getattr(store, sweep)({"OB1"}, now=1.0) == 0, sweep
         assert cur.order == ["commit-read"] and conn.commits == 0, sweep
+
+
+# --- the reasons are sealed before the first row lock (BACKLOG #5724, review F2) -----------------
+
+
+def _recording_seal(calls: list[tuple[str, tuple[Any, ...]]]) -> Any:
+    """An ``_aenc`` that records each seal in the statement log, so a test can read whether a seal
+    ran before or after a locked read."""
+
+    async def aenc(value: str | None, *, aad: bytes) -> str | None:
+        calls.append(("SEAL", (aad,)))
+        return value
+
+    return aenc
+
+
+def _seals_around_first_lock(calls: list[tuple[str, tuple[Any, ...]]]) -> tuple[int, int]:
+    """``(seals before the first SELECT, seals after it)``."""
+    first_lock = next(i for i, (s, _a) in enumerate(calls) if s.startswith("SELECT"))
+    before = sum(1 for s, _a in calls[:first_lock] if s == "SEAL")
+    after = sum(1 for s, _a in calls[first_lock:] if s == "SEAL")
+    return before, after
+
+
+async def test_postgres_batch_seals_every_reason_before_the_first_row_lock() -> None:
+    """A slow key service must not run while a batch's rows are locked: every reason, one per
+    distinct id, is sealed before the first ``FOR UPDATE`` read, and none after it. ``_event`` is
+    stubbed here, so the event detail's own seal is not counted."""
+    for write in ("dead_letter_batch", "mark_batch_failed"):
+        conn = _PgConn({"c": "inflight", "a": "done", "b": "pending"})
+        store, _order = _pg_store(conn)
+        store._aenc = _recording_seal(conn.calls)  # type: ignore[method-assign]
+        args: tuple[Any, ...] = ("late", _AT_CAP) if write == "mark_batch_failed" else ("late",)
+
+        await getattr(store, write)(["c", "a", "b", "c"], *args, now=1.0)
+
+        assert _seals_around_first_lock(conn.calls) == (3, 0), write  # "c" twice, sealed once
+        assert {a[2] for _s, a in _pg_updates(conn)} == {"late"}, write
+
+
+async def test_sqlserver_batch_seals_every_reason_before_the_first_row_lock() -> None:
+    for write in ("dead_letter_batch", "mark_batch_failed"):
+        cur = _RowCursor({"c": "inflight", "a": "done", "b": "pending"})
+        store, _conn, _released = _mssql(cur)
+        store._aenc = _recording_seal(cur.calls)  # type: ignore[method-assign]
+        args: tuple[Any, ...] = ("late", _AT_CAP) if write == "mark_batch_failed" else ("late",)
+
+        await getattr(store, write)(["c", "a", "b"], *args, now=1.0)
+
+        assert _seals_around_first_lock(cur.calls) == (3, 0), write
+        assert [p[2] for _s, p in _updates(cur)] == ["late", "late"], write

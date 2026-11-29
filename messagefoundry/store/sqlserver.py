@@ -11906,8 +11906,9 @@ class SqlServerStore(ServerCipherWalk):
                 )
             return queue_open_fault(failed)
         if isinstance(exc, QueueTagError):
-            # BACKLOG #5724: the tag verdict stands whoever settled the row, but the audit row and
-            # alert say what this call's write did.
+            # BACKLOG #5724: the tag verdict stands whoever settled the row, so the audit row is
+            # written either way and its detail holds no outcome; only the WARNING and the alert
+            # say what this call's write did.
             await report_queue_tag_failure(
                 self,
                 self._cipher,
@@ -13143,6 +13144,14 @@ class SqlServerStore(ServerCipherWalk):
         # claim it. Nothing is dead: the fence rolled the DEAD write back.
         return FailOutcome()
 
+    async def _seal_reasons(self, outbox_ids: Sequence[str], error: str) -> dict[str, Any]:
+        """Seal one ``last_error`` per distinct id, each to its own row id, outside any transaction:
+        the batch dead-letters call this before they take a row lock (BACKLOG #5724)."""
+        return {
+            oid: await self._aenc(error, aad=cell_aad("queue", "last_error", oid))
+            for oid in dict.fromkeys(outbox_ids)
+        }
+
     async def mark_batch_failed(
         self,
         outbox_ids: Sequence[str],
@@ -13160,6 +13169,10 @@ class SqlServerStore(ServerCipherWalk):
         shared retry time still comes back when every member was skipped."""
         error = safe_text(error)  # PHI chokepoint (#120)
         now = time.time() if now is None else now
+        # Each member's reason sealed before the first row lock is taken, so a slow key service
+        # never runs while the batch's rows are locked (BACKLOG #5724, as #3929); a member gone or
+        # skipped below wastes its seal. Each event's detail is still sealed under the locks.
+        sealed = await self._seal_reasons(outbox_ids, error)
         async with self._fence_scope(), self._acquire() as conn, self._cursor(conn) as cur:
             try:
                 present: list[tuple[str, Any, Any, Any, Any]] = []
@@ -13220,7 +13233,7 @@ class SqlServerStore(ServerCipherWalk):
                     params = (
                         status,
                         next_at,
-                        await self._aenc(error, aad=cell_aad("queue", "last_error", outbox_id)),
+                        sealed[outbox_id],
                         now,
                         outbox_id,
                         *guard_params,
@@ -13278,6 +13291,8 @@ class SqlServerStore(ServerCipherWalk):
         # ADR 0157 C1: TERMINAL, once for the loop.
         output, guard, guard_params = self._resolve_guard()
         all_ids = tuple(outbox_ids)  # a rejection re-pends ALL N, as in mark_batch_done
+        # As mark_batch_failed: every reason sealed before the first row lock (BACKLOG #5724).
+        sealed = await self._seal_reasons(all_ids, error)
         async with self._fence_scope(), self._acquire() as conn, self._cursor(conn) as cur:
             try:
                 finalize: dict[str, None] = {}
@@ -13304,11 +13319,7 @@ class SqlServerStore(ServerCipherWalk):
                         (
                             OutboxStatus.DEAD.value,
                             now,
-                            (
-                                await self._aenc(
-                                    error, aad=cell_aad("queue", "last_error", outbox_id)
-                                )
-                            ),
+                            sealed[outbox_id],
                             now,
                             outbox_id,
                             *guard_params,
@@ -13742,8 +13753,8 @@ class SqlServerStore(ServerCipherWalk):
         # ADR 0157 C1: TERMINAL, and the sharpest of the set: a DEAD row is never re-claimed, so H2's
         # skip-and-complete cannot heal a false dead-letter the way it heals a false DONE.
         output, guard, guard_params = self._resolve_guard()
-        # Sealed before the row lock is taken, so no cipher round trip runs under it; a declined row
-        # wastes this seal.
+        # The reason is sealed before the row lock is taken, so that seal runs under no lock; the dead
+        # event's detail is still sealed under it, in _event. A declined row wastes the reason's seal.
         sealed = await self._aenc(error, aad=cell_aad("queue", "last_error", outbox_id))
         async with self._fence_scope(), self._acquire() as conn, self._cursor(conn) as cur:
             try:

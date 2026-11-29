@@ -16214,8 +16214,9 @@ class MessageStore:
                 )
             return queue_open_fault(failed)
         if isinstance(exc, QueueTagError):
-            # BACKLOG #5724: the tag verdict stands whoever settled the row, but the audit row and
-            # alert say what this call's write did.
+            # BACKLOG #5724: the tag verdict stands whoever settled the row, so the audit row is
+            # written either way and its detail holds no outcome; only the WARNING and the alert
+            # say what this call's write did.
             await report_queue_tag_failure(
                 self,
                 self._cipher,

@@ -409,6 +409,32 @@ async def test_a_failed_dead_letter_still_writes_the_audit_row() -> None:
 
 
 @pytest.mark.usefixtures("fresh_audit_memo")
+async def test_a_dead_letter_the_store_did_not_write_is_audited_and_said(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """BACKLOG #5724: a row already settled is not written; the audit still lands, the outcome is
+    returned, and a WARNING says the row was not written. The control writes and logs nothing."""
+
+    class _Declines(_DeadLetterSink):
+        async def dead_letter_now(
+            self, outbox_id: str, error: str, now: float | None = None
+        ) -> bool:
+            return False
+
+    caplog.set_level(logging.WARNING, logger="messagefoundry.store.cell_tag")
+    sink = _Declines()
+    err = CellTagError("messages", "raw", "dl-settled", "A")
+    assert await dead_letter_on_cell_tag(sink, "dl-3", err) is False
+    assert sink.audits == [MESSAGE_TAG_FAILED_ACTION]
+    (line,) = [r.getMessage() for r in caplog.records if "dl-3" in r.getMessage()]
+    assert "was not written by this call" in line and "dead-lettered" not in line
+    caplog.clear()
+    ok = _DeadLetterSink()
+    assert await dead_letter_on_cell_tag(ok, "dl-4", CellTagError("messages", "raw", "w", "A"))
+    assert not any("dl-4" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.usefixtures("fresh_audit_memo")
 async def test_the_handoff_wrapper_requires_a_keyword_only_routed_id() -> None:
     """BACKLOG #6698: a handoff that could take ``routed_id`` positionally is refused at decoration,
     so the wrapper never meets a call whose ``kwargs`` lack it."""
