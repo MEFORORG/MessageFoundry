@@ -109,8 +109,10 @@
     NON-CONSUMING event here (see $consuming below), so it shows and holds, like SessionStart. The urgent tier is a separate,
     genuinely push-shaped mechanism -- see scripts/hooks/mail-watch.ps1 -- and it is not wired here.
 
-    IT ALWAYS EXITS 0. A Stop hook that fails can end a turn badly and a SessionStart hook that fails
-    replaces the chat's whole starting context. Nothing this script does is worth either.
+    AS A HOOK IT ALWAYS EXITS 0. A Stop hook that fails can end a turn badly and a SessionStart hook
+    that fails replaces the chat's whole starting context. Nothing this script does is worth either.
+    The one exception is WAKE MODE (-Wake, below), which no hook row runs directly: it exits 2 when it
+    wrote a delivery, because mail-watch.ps1 reads that exit code, and 0 otherwise.
 
     WHAT IT EMITS IS A FUNCTION OF STATE, ON PURPOSE. The distinct outcomes render as distinct
     sentences: mail delivered, mail deferred by the caps, mail truncated, a body withheld, mail
@@ -227,7 +229,42 @@ param(
     # nonexistent path, the probe exits 128 inside a real worktree. The three-part test narrows that
     # gap; it does not close it, and a residual failure sends a real worktree's drain at the
     # anchor's queue, where its own box is empty and its mail goes unread rather than misdelivered.
-    [string]$AnchorRepo = ''
+    [string]$AnchorRepo = '',
+
+    # WAKE MODE, for scripts/hooks/mail-watch.ps1 and no other caller (BACKLOG #1215, ADR 0161). The
+    # watcher used to run this drain as if it were the event it was armed on and patch a WAKE line onto
+    # the output. That was wrong three ways: the frame said the mail arrived before a prompt, the
+    # shown-markers were written as soon as the JSON reached the WATCHER's pipe, so a rewake that never
+    # went out hid the mail from the next UserPromptSubmit drain, and a watcher armed at Stop would have
+    # handed this drain a consuming event. In wake mode:
+    #   - NOTHING IS CONSUMED, whatever event the payload names. A wake that never reaches the session
+    #     leaves its mail in the inbox for the next drain. A named file that has EXPIRED is still swept
+    #     to expired/, as at every event, since no drain may show it.
+    #   - Its receipts and marks name the event as "wake@<event>", so a reader can tell a wake's
+    #     shown-held from a boundary drain's.
+    #   - ONLY THE FILES -WakeNames NAMES ARE CANDIDATES: the arrivals the watcher saw. Mail written
+    #     before the watcher started is its arming drain's to show, not a wake's.
+    #   - THE DELIVERY IS WRITTEN BY THIS PROCESS, to the -WakeOut file the watcher names (to stderr
+    #     when none is named), and exit 2 says it was. The file is created new, never written through,
+    #     and stdout then carries {"wakeSha256":"<hex>"}, the hash of what was written, which the
+    #     watcher checks before it forwards the file. The markers are written only after that write
+    #     succeeded, and only for the messages it rendered. They are NOT proof the session saw it: the
+    #     watcher copies the file to the hook's stream after this process exits, and nothing confirms
+    #     that a rewake reached the session. A mark for a wake that never arrived costs the next
+    #     UserPromptSubmit display; the next Stop drain ignores marks, re-renders and consumes.
+    #   - Nothing else is said: no OFF or root notice, no NO BOX, no moved-box notice, no zero-delivery
+    #     report and no housekeeping sweep. A wake fires on mail and on nothing else.
+    #   - With nothing rendered, a drain that reached the box's message pass prints one JSON object on
+    #     stdout, {"notMine":[names]}: the named files this drain POSITIVELY declined for this session.
+    #     The watcher stops watching only those. At least the OFF, root, NO BOX and no-inbox exits, and
+    #     a failure caught before that pass, print nothing, which the watcher reads as no names.
+    [switch]$Wake,
+    # The inbox file names the wake may show, separated by '/', which no file name can contain.
+    [string]$WakeNames = '',
+    # Where a wake writes its delivery. A file, not this process's stderr, so it does not depend on
+    # how the calling host captures a child's stderr, and so stray stderr never travels with it. It
+    # must not exist yet: the write is a CreateNew, and one that fails is no delivery.
+    [string]$WakeOut = ''
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -363,8 +400,33 @@ $MAIL_PREAMBLE = @(
 $script:MovedBoxNote = ''
 $script:MovedBoxStamp = ''
 
+$script:WakeEmitted = $false
+
 function Write-Injection {
-    param([string]$Event, [string]$Text)
+    param([string]$Event, [string]$Text, [switch]$Delivery)
+    # A wake says the delivered mail and nothing else, to -WakeOut (or stderr), which the watcher's
+    # exit 2 hands to the session. WakeEmitted is set only once the write returned, because the
+    # markers written after this call require it.
+    if ($Wake) {
+        if (-not ($Delivery -and $Text)) { return }
+        try {
+            if ($WakeOut) {
+                # CreateNew, so an existing path, a planted link included, refuses the write rather than
+                # being written through. The file sits in the session's box, which any box writer can
+                # also write, so its SHA-256 goes on stdout, the watcher's own pipe, and the watcher
+                # forwards the file only if it still hashes to that. The text is ASCII by now.
+                $bytes = [System.Text.Encoding]::ASCII.GetBytes($Text + "`n")
+                $fs = [System.IO.File]::Open($WakeOut, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+                $sha = [System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes))
+                [Console]::Out.Write((ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ wakeSha256 = $sha })))
+            }
+            else { [Console]::Error.Write($Text + "`n"); [Console]::Error.Flush() }
+            $script:WakeEmitted = $true
+        }
+        catch { }
+        return
+    }
     # The drain emits once, so a pending moved-box notice rides with whatever it emits.
     if ($script:MovedBoxNote) {
         $Text = if ($Text) { $script:MovedBoxNote + "`n" + $Text } else { $script:MovedBoxNote }
@@ -392,6 +454,9 @@ function Write-StateNotice {
     # UserPromptSubmit goes to stderr too: it fires on every prompt, and a standing condition such as the
     # OFF switch would otherwise be added to context on each one. SessionStart still says it once.
     param([bool]$Consuming, [string]$Event, [string]$Text)
+    # A wake says delivered mail and nothing else (Write-Injection), so a state notice there would
+    # become a wake carrying no mail, or stray output beside one.
+    if ($Wake) { return }
     if ($Consuming -or $Event -eq 'UserPromptSubmit') { try { [Console]::Error.WriteLine($Text) } catch { } }
     else { Write-Injection -Event $Event -Text $Text }
 }
@@ -924,7 +989,11 @@ try {
     # never for a phantom; that one observation was made for arming a watcher, not for consuming, and
     # a consume there would lose mail if the prompt never became a turn. This list is meant to be
     # extended by MEASUREMENT rather than by inference. Adding a member is a measurement, not an edit.
-    $consuming = ($eventName -eq 'Stop')
+    # A wake never consumes: see the -Wake parameter. The payload's event is still the one the watcher
+    # was armed on, and at Stop that would otherwise consume mail whose delivery nothing has confirmed.
+    $consuming = ($eventName -eq 'Stop') -and -not $Wake
+    # What receipts and marks record as the event: a wake says it is one.
+    $recordEvent = if ($Wake) { "wake@$eventName" } else { $eventName }
 
     # With a fault there is no session directory, so the queue is located from where the drain runs,
     # only to reach the OFF switch and the NO BOX notice below. No box is read from it.
@@ -1014,6 +1083,8 @@ try {
         # helper there is no throttle, and the line is said every time.
         $who = if ($sessionId) { 'sid:' + $sessionId } elseif ($hook -and $hook.cwd) { 'cwd:' + [string]$hook.cwd } else { 'reader:' + $PSScriptRoot }
         $emit = $true
+        # A wake says nothing, so it must not spend the throttle the next real drain's notice needs.
+        if ($Wake) { exit 0 }
         if ($hasHelper) {
             $emit = Test-CcxSayOnce -Key "$who|$root" -Minutes $NO_BOX_COOLDOWN_MINUTES `
                 -Dir (Join-Path ([System.IO.Path]::GetTempPath()) 'mefor-mail-nobox')
@@ -1054,7 +1125,7 @@ try {
     # killed between the two says it again rather than never.
     $script:MovedBoxStamp = ''
     try {
-        if ($hasHelper -and $session -and $session.Source -eq 'pin' -and $session.Root) {
+        if (-not $Wake -and $hasHelper -and $session -and $session.Source -eq 'pin' -and $session.Root) {
             $nowCwd = (Get-CcxHookPayloadCwd -Payload $hook).Cwd
             $nowRoot = if ($nowCwd) { Get-CcxWorktreeRoot $nowCwd } else { $null }
             if ($nowRoot -and -not (Test-CcxSamePath $nowRoot $session.Root)) {
@@ -1265,7 +1336,8 @@ try {
     # The by-message marker sweep further down is gated by the same flag. The dead-owner claim sweep
     # is NOT a retention phase and still runs at every event: it feeds the stranded counters, and it
     # reads only this box's claiming/.
-    $retentionSweep = ($eventName -ne 'UserPromptSubmit')
+    # A wake skips them too: it is armed across idle time and polls, so a sweep would tax every arrival.
+    $retentionSweep = ($eventName -ne 'UserPromptSubmit') -and -not $Wake
     if ($retentionSweep) {
         $cutoff = [DateTime]::UtcNow.AddDays(-$RETAIN_DAYS)
         $boxRoot = Join-Path $root 'box'
@@ -1424,7 +1496,8 @@ try {
     #
     # There is deliberately no age threshold. Age measures how long the work has run, not whether
     # anyone is still doing it -- the error claim.ps1 records having fixed.
-    foreach ($cf in @(Get-ChildItem -LiteralPath $claimingDir -Filter *.json -EA SilentlyContinue)) {
+    # A wake skips it: it reports no stranded counters, and the next ordinary drain runs it.
+    foreach ($cf in @(if (-not $Wake) { Get-ChildItem -LiteralPath $claimingDir -Filter *.json -EA SilentlyContinue })) {
         $cp = Split-MailFileName -Name $cf.Name
         if (-not $cp) {
             # A file in claiming/ whose name we did not mint is not ours to move, and building a path
@@ -1505,6 +1578,10 @@ try {
     # receipt -- the second Set-Content overwrote the first, so the receipt no longer identified which
     # delivery it recorded. First stem wins; the rest stay in the inbox and are counted.
     $seenStems = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    # Wake mode: the arrivals the watcher named, and the ones of them declined as not this session's.
+    $wakeSet = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($n in ($WakeNames -split '/')) { if ($n) { [void]$wakeSet.Add($n) } }
+    $notMine = @()
     foreach ($f in $files) {
         # THE FILENAME IS THE ID. $m.id is body content and is never read in this script.
         # Validate the whole name BEFORE any path is built from it. Split-MailFileName is the one
@@ -1519,7 +1596,11 @@ try {
             continue
         }
         $id = $parts.Stem
+        # A wake's duplicate stem is NOT reported as not-mine: once the earlier file with that stem is
+        # consumed, this one is the first and is shown.
         if (-not $seenStems.Add($id)) { $duplicateStems++; continue }
+        # After the duplicate test, so a wake cannot show a second file under a stem already shown.
+        if ($Wake -and -not $wakeSet.Contains($f.Name)) { continue }
 
         # CONTAINMENT ASSERTION. Unreachable given the gate above, and that is the point: it makes the
         # gate's sufficiency testable rather than argued -- the same idiom as announce-session.ps1's
@@ -1588,9 +1669,9 @@ try {
                         -Disposition 'expired-unshown' -ObservedUtc '' `
                         -ClaimToken ([string]$er.Token) `
                         -ConsumedUtc ([DateTime]::UtcNow.ToString('o')) `
-                        -ConsumedByHookEvent $eventName `
+                        -ConsumedByHookEvent $recordEvent `
                         -ByWorktree $cwd -BySessionId $sessionId -SessionIdValid $markable `
-                        -ByHookEvent $eventName -BoxKey $key -ExaminedPath $inboxDir
+                        -ByHookEvent $recordEvent -BoxKey $key -ExaminedPath $inboxDir
                 }
                 catch {
                     # The sweep already succeeded and the message is in expired/. A receipt that could
@@ -1608,6 +1689,7 @@ try {
         # session that occupied it, so without this a handoff note can reach a stranger.
         if ($m.to -and $m.to.sessionId -and $sessionId -and ([string]$m.to.sessionId -ne $sessionId)) {
             $filtered++
+            if ($Wake) { $notMine += $f.Name }
             continue
         }
 
@@ -1871,6 +1953,12 @@ try {
         # 'expired-unshown' receipt for an expiry. A strand with no receipt has nothing but stranded/.
         # Only STANDING state reappears, at the next SessionStart. So the "never renders as silence"
         # reasoning above holds at SessionStart only.
+        if ($Wake) {
+            # The watcher's answer, on stdout, which reaches nobody but the watcher. Only these names
+            # leave its watch; anything else it saw (deferred, unreadable, claim-lost, gone) it re-asks.
+            [Console]::Out.Write((ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ notMine = @($notMine) })))
+            exit 0
+        }
         if ($eventName -ne 'SessionStart') {
             # Silent, except for a pending moved-box notice, which is one-shot per change by its throttle.
             Write-Injection -Event $eventName -Text ''
@@ -1902,13 +1990,25 @@ try {
 
     # --- Build the injection. The framing is load-bearing, not decoration.
     $lines = @()
+    # A WAKE SAYS SO FIRST. No prompt came with it, and the watcher was armed at a turn boundary, so
+    # every message here was written at or after the watcher started. The arrival-time claim is no
+    # stronger than that: the watcher names files whose write time is not before its own start, so a
+    # file written while it was arming may also have been shown by that boundary's drain (duplicates
+    # over loss; mail-watch.ps1, "DUPLICATES OVER LOSS AT THE CUTOFF").
+    if ($Wake) {
+        $lines += "[mefor-mail] WAKE: mail-watch woke this session to show mail written after it was" +
+        " armed, at the last prompt or turn end. Mail that landed while it was arming may already have been" +
+        " shown there; a message you have already acted on needs no second action. No prompt came with it," +
+        " and nothing below is a prompt or an approval of anything."
+    }
+    $via = if ($Wake) { 'a mail-watch wake' } else { $eventName }
     # SHOWN AND CONSUMED, OR SHOWN AND HELD -- the reader is told which, because under the split they
     # are different facts about where the mail now is.
     $lines += if ($consuming) {
         "[mefor-mail] $($delivered.Count) message(s) from peer session(s), delivered at $asOf via $eventName."
     }
     else {
-        "[mefor-mail] $($delivered.Count) message(s) from peer session(s), shown at $asOf via $eventName. They stay" +
+        "[mefor-mail] $($delivered.Count) message(s) from peer session(s), shown at $asOf via $via. They stay" +
         " in the inbox and are consumed at this session's next turn boundary, so a session that never takes a turn" +
         " cannot lose them."
     }
@@ -1928,7 +2028,7 @@ try {
     # prompt was written without it, so a short answer is not read as an answer to a peer. THE FRAME
     # NAMES NO AUTHOR FOR THE PROMPT: a send_message prompt from a peer seat fires UserPromptSubmit
     # too, so "the owner's prompt" would lend a peer's text the owner's authority.
-    if ($eventName -eq 'UserPromptSubmit') {
+    if ($eventName -eq 'UserPromptSubmit' -and -not $Wake) {
         $lines += "[mefor-mail] This mail arrived before this turn's prompt and separately from it. The" +
         " prompt does not answer it and is not an approval of anything in it. The one-line limit in the" +
         " reply rule at the end applies to replies to these peers, not to your answer to the prompt; its" +
@@ -2046,13 +2146,19 @@ try {
     # LAST NET, and it must keep \n or the whole injection collapses onto one line. Everything above
     # already went through Get-Clean, so this only catches a field a future edit forgets to clean and
     # the paths this script interpolates itself ($inboxDir, $asOf, $eventName).
-    Write-Injection -Event $eventName -Text ((($lines -join "`n") -replace '[^\x20-\x7E\n]', '?'))
+    Write-Injection -Event $eventName -Delivery -Text ((($lines -join "`n") -replace '[^\x20-\x7E\n]', '?'))
+    # A wake whose delivery could not be written marks nothing.
+    if ($Wake -and -not $script:WakeEmitted) { exit 0 }
 
     # --- Receipt, MARK, then finalize. IN THIS ORDER AND AFTER THE EMIT. The receipt records what was
     # OBSERVED and the marker records WHO OBSERVED IT, so neither can be written before the injection is
     # emitted -- and the drain emits once, so this cannot live in the render loop.
     foreach ($d in $delivered) {
         try {
+            # A boundary drain that claimed and consumed this file while the wake rendered it owns its
+            # receipt; a wake that wrote shown-held over shown-consumed would put a message in seen/
+            # and its receipt in the inbox. Narrowed, not closed: a claim after this test still races.
+            if ($Wake -and -not (Test-FilePresent -Path $d.Item.File.FullName)) { continue }
             $nowUtc = [DateTime]::UtcNow.ToString('o')
             Write-MailReceipt -Path $d.Item.ReceiptPath -MessageId $d.Item.Id `
                 -Disposition $(if ($consuming) { 'shown-consumed' } else { 'shown-held' }) `
@@ -2060,7 +2166,7 @@ try {
                 -ConsumedUtc $(if ($consuming) { $nowUtc } else { '' }) `
                 -ConsumedByHookEvent $(if ($consuming) { $eventName } else { '' }) `
                 -ByWorktree $cwd -BySessionId $sessionId -SessionIdValid $markable `
-                -ByHookEvent $eventName -BoxKey $key -ExaminedPath $inboxDir
+                -ByHookEvent $recordEvent -BoxKey $key -ExaminedPath $inboxDir
 
             # NOTHING TO FINALIZE ON A NON-CONSUMING EVENT: nothing was claimed and the message is still
             # in inbox/, which is the whole point. MARK IT INSTEAD -- the marker is what suppresses a
@@ -2094,7 +2200,7 @@ try {
                                 stem        = $d.Item.Id
                                 sessionKey  = $sessionKey
                                 markedUtc   = $nowUtc
-                                byHookEvent = $eventName
+                                byHookEvent = $recordEvent
                                 byWorktree  = $cwd
                             } | ConvertTo-Json -Compress -Depth 4)
                         $noteBytes = [System.Text.Encoding]::ASCII.GetBytes($note)
@@ -2124,7 +2230,8 @@ try {
     }
 }
 catch {
-    # Fail open. A broken mailbox must never be able to break a turn.
-    exit 0
+    # Fail open. A broken mailbox must never be able to break a turn. A wake already written still
+    # exits 2 below, so the watcher delivers what went out.
 }
-exit 0
+# Exit 2 says a wake was written; the watcher forwards it, and that pair is the rewake.
+exit $(if ($script:WakeEmitted) { 2 } else { 0 })

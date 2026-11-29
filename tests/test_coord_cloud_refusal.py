@@ -493,7 +493,7 @@ NOT_GUARDED = {
     # CLAUDE_CODE_REMOTE; it writes only a clone-local record of what this session was told.
     "hooks/runbook_done_prompt.py": "user-scope hook helper; clone-local state",
     "hooks/mail-drain.ps1": "user-scope hook",
-    "hooks/mail-watch.ps1": "user-scope hook, retired from the wiring",
+    "hooks/mail-watch.ps1": "user-scope hook, opt-in in the wiring",
     "hooks/wiki-write-prompt.ps1": "user-scope hook",
     # Run only by runbook-take-prompt.ps1, a user-scope hook that also refuses under
     # CLAUDE_CODE_REMOTE; it writes no spreadsheet.

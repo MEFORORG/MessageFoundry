@@ -2,8 +2,9 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """mail-watch.ps1 stands an older watcher down, and does so only on real evidence.
 
-The hook arms on Stop -- every turn boundary -- then polls for ``MaxWaitSeconds``. With no guard a
-session taking turns faster than 900s accumulates one watcher per turn, each holding a process for its
+The hook arms at every turn boundary -- on UserPromptSubmit and on Stop since the 2026-11-29 revival,
+on Stop alone when this was written -- then polls for ``MaxWaitSeconds``. With no guard a
+session taking turns faster than 900s accumulates watchers, each holding a process for its
 full deadline. Measured 2026-09-18: 15 alive across 7 sessions, two sessions holding 5 each, about
 1.9 GB resident. None was stuck; the oldest was 902s against the 900s deadline, so the population was
 BOUNDED and the ceiling was simply ``900s / turn_interval``.
@@ -64,6 +65,9 @@ def run_watch(
             "-PollSeconds",
             str(POLL),
         ],
+        # In the checkout, as the drain's tests run it: the watcher keys its box as the drain does,
+        # against the checkout the hook started in, so a run from elsewhere watches nothing.
+        cwd=str(repo_path),
         input=payload,
         capture_output=True,
         text=True,
@@ -114,6 +118,7 @@ def test_a_foreign_claim_stands_the_watcher_down_promptly(repo: Path) -> None:  
             "-PollSeconds",
             str(POLL),
         ],
+        cwd=str(repo),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -160,6 +165,7 @@ def test_a_malformed_claim_does_NOT_stand_the_watcher_down(repo: Path) -> None: 
             "-PollSeconds",
             str(POLL),
         ],
+        cwd=str(repo),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,

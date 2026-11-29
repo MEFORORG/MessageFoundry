@@ -39,8 +39,9 @@
     session falls back to the default drain until the next arming event. Re-arming is
     therefore a hook's job, not this script's.
 
-    IT DOES NOT DUPLICATE THE DRAIN. It waits for mail, then runs mail-drain.ps1 and rewakes with that
-    output. One definition of consume-and-receipt, not two -- if this rendered its own copy, the two
+    IT DOES NOT DUPLICATE THE DRAIN. It waits for mail, then runs mail-drain.ps1 in its wake mode
+    (-Wake), which renders, writes the delivery and marks what it showed, and exits 2 when it wrote
+    one. One definition of render-and-receipt, not two -- if this rendered its own copy, the two
     would drift and the copy that drifts is the one nobody tests.
 
     WHAT IT WAITS FOR IS "MAIL THIS SESSION HAS NOT BEEN SHOWN", NOT "A NON-EMPTY INBOX". Those were the
@@ -71,19 +72,47 @@ param(
     # How long to wait for mail before giving up quietly. Must stay comfortably under the hook's
     # configured timeout: a watcher killed at timeout is indistinguishable from one that found nothing.
     [int]$MaxWaitSeconds = 900,
-    [int]$PollSeconds = 3
+    [int]$PollSeconds = 3,
+    # How soon an unchanged set of pending files that the drain just showed nothing from is offered to
+    # it again. A changed or new file is offered at the next poll.
+    [int]$RetrySeconds = 30
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
 
+# The wake delivery file's name shape, in the session's box: <prefix><32 hex><suffix>.
+$WAKE_OUT_PREFIX = 'wake-out-'
+$WAKE_OUT_SUFFIX = '.tmp'
+
+# This watcher's own start time, the cutoff the arm-time snapshot below uses. The PROCESS start, not
+# the moment this line runs, so the window it opens includes pwsh's own startup: an earlier cutoff
+# can only turn a skip into a duplicate, never an arrival into a skip. Where the process start cannot
+# be read, the fallback is set 10 s early, so it too errs toward a duplicate; pwsh's own startup is
+# well under that (~267 ms bare, mail-drain.ps1's PreToolUse paragraph).
+$startUtc = [DateTime]::UtcNow.AddSeconds(-10)
+try { $startUtc = [System.Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime() } catch { }
+
 try {
-    $stdinRaw = ''
-    if ([Console]::IsInputRedirected) { $stdinRaw = [Console]::In.ReadToEnd() }
-    $hook = $null
-    try { $hook = $stdinRaw | ConvertFrom-Json } catch { }
+    # THE BOX IS KEYED EXACTLY AS THE DRAIN KEYS IT: on the worktree the session STARTED in, read from
+    # its pin by the one helper both hooks use (scripts/hooks/_hookinput.ps1), never on the payload's
+    # `cwd` as it stands. After EnterWorktree or a `cd` that `cwd` names another worktree, whose box is
+    # another session's mail; a watcher keyed there would wake this session with nothing the drain
+    # will show it but the moved-box notice. Read-only, as the drain reads it, and the same input
+    # reader, so a non-ASCII path decodes identically. A Reason means the drain will read no box, so
+    # there is nothing to watch.
+    $hookInput = Join-Path $PSScriptRoot '_hookinput.ps1'
+    if (-not (Test-Path -LiteralPath $hookInput -PathType Leaf)) { exit 0 }
+    . $hookInput
+    $stdinRaw = Read-CcxHookInput
+    $session = Resolve-CcxHookSession -Text $stdinRaw -ReadOnly -AllowOutside
+    if ($session.Reason) {
+        try { [Console]::Error.WriteLine("mail-watch: not watching, the drain would read no box: $($session.Reason)") } catch { }
+        exit 0
+    }
+    $hook = $session.Payload
     if (-not $hook) { exit 0 }
 
-    $cwd = if ($hook.cwd) { [string]$hook.cwd } else { (Get-Location).Path }
+    $cwd = if ($session.Dir) { [string]$session.Dir } else { (Get-Location).Path }
 
     $common = & git -C $cwd rev-parse --path-format=absolute --git-common-dir 2>$null
     if ($LASTEXITCODE -ne 0 -or -not $common) { exit 0 }
@@ -111,18 +140,31 @@ try {
     # The drain's box: a subdirectory cwd is raised to its worktree root (BACKLOG #7581).
     $boxPath = Resolve-BoxPath -Path $cwd
     $key = ConvertTo-BoxKey -Path $boxPath
-    $inboxDir = Join-Path $root "box/$key/inbox"
+    $boxDir = Join-Path $root "box/$key"
+    $inboxDir = Join-Path $boxDir 'inbox'
     # Mail queued under an older key (the path-only key, or a subdirectory's own key before #7581) is
     # moved into this box each pass, by the same function the drain uses, so the pending test below
     # sees it under the one box the drain will read.
     $oldKeys = Get-BoxReadKeys -Path $cwd -Resolved $boxPath
-    $shownDir = Join-Path $root "box/$key/shown"
+    $shownDir = Join-Path $boxDir 'shown'
+    # A wake's delivery file (see the drain call below) lives in this box, at its top level, which no
+    # sweep or listing reads: they enumerate the box's named subdirectories. One a killed watcher left
+    # holds a rendered body, so each arming removes this box's that are over an hour old. A live one
+    # lasts one drain run, a few seconds, so an hour cannot reach another watcher's file in use.
+    try {
+        $staleCut = [DateTime]::UtcNow.AddHours(-1)
+        foreach ($wf in @(Get-ChildItem -LiteralPath $boxDir -Filter "$WAKE_OUT_PREFIX*$WAKE_OUT_SUFFIX" -File -EA SilentlyContinue)) {
+            if ($wf.LastWriteTimeUtc -lt $staleCut) { Remove-Item -LiteralPath $wf.FullName -Force -EA SilentlyContinue }
+        }
+    }
+    catch { }
     # Validated before any path is built from it, exactly as the drain does; $null means UNMARKABLE.
     $sessionKey = ConvertTo-SessionKey -SessionId ([string]$hook.session_id)
 
     # --- NEWEST WATCHER WINS -----------------------------------------------------------------------
-    # This hook arms on Stop -- every turn boundary -- and then polls for MaxWaitSeconds. With no guard
-    # a session that takes turns faster than 900s ACCUMULATES watchers, one per turn, each holding a
+    # This hook arms at every turn boundary -- at UserPromptSubmit and at Stop since the 2026-11-29
+    # revival, at Stop alone before its 2026-10-01 retirement -- and then polls for MaxWaitSeconds. With
+    # no guard a session that takes turns faster than 900s ACCUMULATES watchers, each holding a
     # process for its full deadline. Measured 2026-09-18: 15 alive across 7 sessions, two sessions
     # holding 5 each, ~1.9 GB resident. Nothing was stuck -- the oldest was 902s against the 900s
     # deadline, so every one of them exited on time. The population was bounded and the ceiling was
@@ -130,8 +172,13 @@ try {
     #
     # They are not merely redundant, they are answering a question that has already been settled: this
     # watcher exists to wake an IDLE session, and the arrival of a newer watcher is proof the session
-    # took another turn and is no longer idle. Every watcher but the newest is polling on behalf of a
-    # state that ended.
+    # reached a later turn boundary, so the state the older one was armed for has ended. Every watcher
+    # but the newest is polling on behalf of it. Arming at both boundaries therefore still leaves one
+    # watcher per session: the Stop watcher stands the prompt's down, and the next prompt's stands the
+    # Stop one down. Except for an UNMARKABLE session id, which publishes no claim below, so nothing
+    # stands its watchers down and both armings accumulate. Each of those watchers also wakes the
+    # session on the same arrival, since such a session records no marks, so one message can cost as
+    # many rewakes as there are live watchers.
     #
     # So each watcher publishes a token and stands down when it stops being the published one. NOTHING
     # KILLS ANYTHING -- an older watcher notices and exits itself, within one PollSeconds. A hook that
@@ -145,6 +192,58 @@ try {
         [System.IO.Directory]::CreateDirectory($watchDir) | Out-Null
         $ownerFile = Join-Path $watchDir "$sessionKey.owner"
         [System.IO.File]::WriteAllText($ownerFile, $myToken)
+    }
+
+    # --- ARMED AT A TURN BOUNDARY: WHAT IS ALREADY HERE IS THAT DRAIN'S, NOT MINE ------------------
+    # Since the 2026-11-29 revival the installer arms this watcher on UserPromptSubmit and on Stop, where
+    # it starts beside that event's own drain. Mail already in the inbox at arm time is that drain's to
+    # show (and at Stop, to consume), and
+    # the drain writes its shown-markers only after it emits, a step whose time grows on a shared root.
+    # So a watcher that tested shown-markers alone would race it and could spend its one shot, mid-turn,
+    # on mail the prompt is already showing. Instead a file present at arm time is skipped, and only
+    # an ARRIVAL wakes the session. A timed sleep would only narrow that race, never close it. The cost:
+    # a skipped file that this boundary's drain does not show (over its caps, say) waits for the next
+    # boundary's drain rather than waking the session.
+    #
+    # DUPLICATES OVER LOSS AT THE CUTOFF (Manager decision d20261129T062131653-5f1d2f). Mail can land
+    # while this watcher is arming, after the boundary's drain listed the inbox but before this
+    # snapshot did. Skipping it would leave it to the NEXT boundary, which for an idle session may be
+    # never. So a file is skipped only if its LastWriteTimeUtc is BEFORE this watcher's own start
+    # ($startUtc). A file written at or after that time is an arrival, even when the boundary's drain
+    # listed it too, so mail landing during arming may be shown twice.
+    #
+    # A WRITE TIME IS NOT AN ARRIVAL TIME, so the skip holds only while the write time is the one the
+    # snapshot recorded: a file rewritten or touched after arm time is watched again. mail.ps1 writes a
+    # message under tmp/ and then moves it in, and a move keeps the write time, so it sets the write
+    # time again once the file is in the inbox. A send moved in during arming but touched after the
+    # snapshot is then an arrival. What this still does not cover, at least: a send that lands after
+    # the boundary drain's listing but before this process started, which needs that drain, started by
+    # the same event, to get through its own startup and list the inbox before this process exists;
+    # a write time stamped by a clock behind this PC's, as on a shared root
+    # (docs/COORD-SHARED-ROOT.md); and mail Move-LegacyInbox moves in from an older key, which keeps
+    # its old write time. Each of those waits for the next boundary.
+    #
+    # The drain runs in WAKE MODE (mail-drain.ps1, -Wake): it consumes nothing whatever the event, shows
+    # only the arrivals named to it, writes the delivery itself, and marks only what that delivery
+    # rendered, after it went out. So a wake that fails before its output leaves the mail unmarked for
+    # the next UserPromptSubmit drain, and its frame says it is a wake rather than a prompt's drain.
+    $armEvent = [string]$hook.hook_event_name
+    # Files this watcher does not watch: those the wake drain declined as not this session's (see the
+    # drain call below), by name; and those written before it started, by name AND write time.
+    $skip = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $armSkip = [System.Collections.Generic.Dictionary[string, long]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    # The pending set's signature: a new or rewritten file changes it.
+    $signature = { param($files) ($files | ForEach-Object { "$($_.Name)|$($_.LastWriteTimeUtc.Ticks)|$($_.Length)" }) -join '/' }
+    # The pending set the last fruitless drain run was asked about, and when it may be asked again.
+    $lastAsked = ''
+    $nextAsk = [DateTime]::MinValue
+    if ($armEvent -in @('UserPromptSubmit', 'Stop')) {
+        foreach ($oldKey in $oldKeys) { Move-LegacyInbox -Root $root -Key $key -LegacyKey $oldKey }
+        if (Test-Path -LiteralPath $inboxDir) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $inboxDir -Filter *.json -File -EA SilentlyContinue)) {
+                if ($f.LastWriteTimeUtc -lt $startUtc) { $armSkip[$f.Name] = $f.LastWriteTimeUtc.Ticks }
+            }
+        }
     }
 
     $deadline = [DateTime]::UtcNow.AddSeconds($MaxWaitSeconds)
@@ -186,26 +285,93 @@ try {
             # it, and a one-shot watcher fires at most once anyway.
             $pending = @(Get-ChildItem -LiteralPath $inboxDir -Filter *.json -File -EA SilentlyContinue |
                 Where-Object {
-                    if (-not $sessionKey) { return $true }
+                    if ($skip.Contains($_.Name)) { return $false }
+                    $armTicks = 0L
+                    if ($armSkip.TryGetValue($_.Name, [ref]$armTicks) -and $armTicks -eq $_.LastWriteTimeUtc.Ticks) { return $false }
                     $p = Split-MailFileName -Name $_.Name
                     if (-not $p) { return $false }   # a name we did not mint; the drain will not show it
+                    if (-not $sessionKey) { return $true }
                     # Test-FilePresent, not File.Exists -- this channel's one probe, for the reason its
                     # header gives. Its failure direction here is an extra wake, never a missed one.
                     -not (Test-FilePresent -Path (Join-Path $shownDir "$($p.Stem)--$sessionKey.marker"))
                 })
-            if ($pending.Count -gt 0) {
+            # At most 50 names per drain run: the drain shows fewer than that, and the names travel as
+            # one command-line argument, which has a length limit.
+            # The NEWEST 50: stems lead with a timestamp, so a backlog of stuck older files cannot keep
+            # a new arrival out of the set.
+            $pending = @($pending | Sort-Object Name | Select-Object -Last 50)
+            # The same unchanged set that a drain run just showed nothing from is asked again only after
+            # $RetrySeconds, so a file that stays unreadable costs a drain run per $RetrySeconds, not
+            # per poll. Any new or rewritten file changes the signature and is asked about at once.
+            $asking = & $signature $pending
+            if ($pending.Count -gt 0 -and -not ($asking -eq $lastAsked -and [DateTime]::UtcNow -lt $nextAsk)) {
+                # $OutputEncoding is what a pipe into a native command encodes with. The drain reads its
+                # stdin as UTF-8 bytes (_hookinput.ps1), so it is set to that here rather than left to
+                # the host's default, which is not UTF-8 under every PowerShell host.
+                $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
                 # Hand the same stdin straight through, so the drain resolves the identical box, applies
-                # the identical session filter, and writes the identical receipt.
-                $out = ($stdinRaw | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') 2>$null)
-                if (-not $out) { exit 0 }   # drain found nothing deliverable (expired, or filtered); stay quiet
-
-                $text = $null
-                try { $text = ($out | ConvertFrom-Json).hookSpecificOutput.additionalContext } catch { }
-                if (-not $text) { exit 0 }
-
-                # stderr, then exit 2. That pair IS the delivery.
-                [Console]::Error.WriteLine($text)
-                exit 2
+                # the identical session filter, and writes the identical receipt. In wake mode the drain
+                # writes the delivery to the -WakeOut file and marks the mail only after that write,
+                # and its exit 2 says it wrote one.
+                #
+                # THE DELIVERY COMES BACK IN A FILE (-WakeOut), NOT ON THE DRAIN'S STDERR, which is
+                # discarded. Only a run that exits 2 has its file copied to this hook's stderr. Inherited
+                # stderr would carry every earlier run's stray output (a parse error mid `git pull`, a
+                # binding error) into the hook's stream ahead of the wake, and a redirect of a child's
+                # stderr captures differently under different PowerShell hosts. The price: the drain
+                # marks the mail once the file is written, a moment before this copy reaches the hook's
+                # stream, and nothing confirms the rewake reached the session. Mail marked for a wake
+                # that never arrived is skipped by the next UserPromptSubmit drain; the next Stop drain
+                # ignores marks, re-renders it and consumes it.
+                $names = @($pending | ForEach-Object { $_.Name }) -join '/'
+                # IN THE SESSION'S OWN BOX, NOT %TEMP%. The file holds a rendered mail body, so a watcher
+                # killed between the drain's write and the finally below would leave it behind. In the
+                # box it is under the box's own access, and a later arming in the same box removes it
+                # once it is an hour old. A box that is never armed again keeps it: the drain's
+                # retention sweep reads only a box's subdirectories.
+                #
+                # ANY BOX WRITER CAN ALSO WRITE THIS FILE, on a shared root from another PC too, so it is
+                # never forwarded on trust. The drain creates it with CreateNew, so nothing already at the
+                # path is written through, and prints the SHA-256 of what it wrote on stdout, which only
+                # this process reads. A file that no longer hashes to that is not forwarded: the drain
+                # has marked that mail by then, so the next UserPromptSubmit drain skips it and the next
+                # Stop drain shows it.
+                $wakeFile = Join-Path $boxDir "$WAKE_OUT_PREFIX$([guid]::NewGuid().ToString('N'))$WAKE_OUT_SUFFIX"
+                $out = $null
+                # The finally runs on the `exit 2` too, so a delivered wake leaves no file behind.
+                try {
+                    $out = ($stdinRaw | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') -Wake -WakeNames $names -WakeOut $wakeFile 2>$null)
+                    if ($LASTEXITCODE -eq 2) {
+                        $said = $null
+                        try { $said = [string](($out -join '') | ConvertFrom-Json -EA Stop).wakeSha256 } catch { }
+                        $bytes = $null
+                        try { $bytes = [System.IO.File]::ReadAllBytes($wakeFile) } catch { }
+                        # Nothing is said on a mismatch: this process's stderr is the next wake's delivery.
+                        if ($said -and $bytes -and $bytes.Length -gt 0 -and
+                            [System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes)) -ceq $said) {
+                            # stderr, then exit 2. That pair IS the delivery.
+                            [Console]::Error.Write([System.Text.Encoding]::ASCII.GetString($bytes))
+                            [Console]::Error.Flush()
+                            exit 2
+                        }
+                    }
+                }
+                finally { Remove-Item -LiteralPath $wakeFile -Force -EA SilentlyContinue }
+                # Nothing shown. ONLY a file the drain POSITIVELY names as not this session's mail (for
+                # another session sharing this box) leaves the watch, so standing mail for someone else
+                # cannot run the drain on every poll. Anything else is asked again: a root that did not
+                # answer, a drain that timed out or crashed, a claim a sibling took, mail over the caps,
+                # a file still being written. Skipping those would blind this watcher to that mail for
+                # the rest of its window.
+                $answer = $null
+                if ($out) { try { $answer = ($out -join '') | ConvertFrom-Json -EA Stop } catch { } }
+                if ($answer -and $answer.PSObject.Properties['notMine']) {
+                    foreach ($n in @($answer.notMine)) { if ($n -is [string]) { [void]$skip.Add($n) } }
+                }
+                # The signature of what is still pending, so the not-mine names just dropped do not
+                # make the same stuck remainder look new at the next poll.
+                $lastAsked = & $signature @($pending | Where-Object { -not $skip.Contains($_.Name) })
+                $nextAsk = [DateTime]::UtcNow.AddSeconds($RetrySeconds)
             }
         }
         Start-Sleep -Seconds $PollSeconds

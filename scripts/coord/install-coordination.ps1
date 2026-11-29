@@ -41,7 +41,17 @@
       SessionStart, UserPromptSubmit        -> scripts/hooks/runbook-take-prompt.ps1 (a held batch the runbook reads FREE: give the session the --take command)
 
     RETIRED, STRIPPED ON EVERY RUN AND NEVER ADDED
-      Stop (async rewake)                   -> scripts/hooks/mail-watch.ps1          (the urgent mail tier; ADR 0161)
+      Stop (async rewake)                   -> scripts/hooks/mail-watch.ps1          (the urgent tier's old arming; ADR 0161)
+
+    OPT-IN, INSTALLED ONLY WHEN NAMED WITH -Script mail-watch
+      UserPromptSubmit, Stop (async rewake) -> scripts/hooks/mail-watch.ps1          (the urgent mail tier, revived
+                                                                                     2026-11-29 pending a wake
+                                                                                     measurement; ADR 0161)
+    An INSTALL that does not name them neither adds nor strips them, so a root they were installed on
+    for the measurement keeps them across an ordinary re-install. Any -Uninstall whose filters select
+    one removes it, named or not: at least a bare -Uninstall, -Only UserPromptSubmit -Uninstall and
+    -Only Stop -Uninstall do. They carry their own marker, so the retired Stop row strips only a
+    legacy entry.
 
     Idempotent: re-running replaces our own entries and leaves every other hook untouched.
 
@@ -50,6 +60,7 @@
     pwsh -NoProfile -File scripts\coord\install-coordination.ps1
     pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Uninstall
     pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Script announce-session -Uninstall
+    pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Script mail-watch -SettingsPath <one root>\settings.json
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -183,6 +194,15 @@ $WIKI_MARKER = "mefor-wiki"
 # (-Script runbook-take-prompt -Uninstall) without touching the other SessionStart and
 # UserPromptSubmit rows. It is on no Stop row, so -Only Stop does not reach it.
 $RUNBOOK_MARKER = "mefor-runbook"
+
+# An EIGHTH marker, for the urgent mail tier's opt-in rows (the 2026-11-29 revival). Not $WAKE_MARKER:
+# the retired Stop row strips every Stop entry carrying "mefor-wake" on every run, so a revived Stop
+# row under that marker would be stripped by the run that installs it. Same pairwise rule, re-checked:
+#   mefor-coord / mefor-announce / mefor-mail / mefor-wake / mefor-seat / mefor-wiki /
+#   mefor-batch-done / mefor-runbook / mefor-urgent
+# No one of them contains another in either direction. A legacy Stop entry, which carries
+# "mefor-wake" and not this marker, is still stripped by the retired row, so re-installs converge.
+$URGENT_MARKER = "mefor-urgent"
 
 # The shim. No installed copy: it locates the script in a checkout and runs it, so a `git pull` updates
 # the hook everywhere with nothing to fall stale. Silent and exit-0 outside a repo, because this file is
@@ -353,7 +373,9 @@ $WIRING = @(
     @{ Event = "SessionStart"; Matcher = $null; Script = "scripts/hooks/runbook-take-prompt.ps1"; Timeout = 20; Msg = "Checking the runbook for a held batch"; Marker = $RUNBOOK_MARKER; Shim = "std" }
     @{ Event = "UserPromptSubmit"; Matcher = $null; Script = "scripts/hooks/runbook-take-prompt.ps1"; Timeout = 20; Msg = "Checking the runbook for a held batch"; Marker = $RUNBOOK_MARKER; Shim = "std" }
 
-    # The URGENT tier: mail-watch.ps1, armed at Stop, which is the moment the session goes IDLE.
+    # The URGENT tier's OLD arming: mail-watch.ps1, armed at Stop, which is the moment the session goes
+    # IDLE. Retired under $WAKE_MARKER; the OptIn rows below are the revival, on UserPromptSubmit and
+    # on Stop, under $URGENT_MARKER, so this row still strips a legacy entry and never the revival's.
     #
     # WHY Stop AND NOT SessionStart. The drain above already covers arrival-before-you-got-here. The gap
     # this closes is mail landing while a session sits at a prompt with nobody typing -- measured, the
@@ -379,6 +401,40 @@ $WIRING = @(
     # still reports it, and the install loop never adds it. KEEP THIS ROW. Strip and -Status walk only
     # $WIRING, so deleting it would leave every copy already installed in place, and unreported.
     @{ Event = "Stop"; Matcher = $null; Script = "scripts/hooks/mail-watch.ps1"; Timeout = 1200; Msg = "Watching for urgent mail"; Marker = $WAKE_MARKER; Shim = "wake"; Async = $true; Retired = $true }
+
+    # The urgent tier REVIVED, by owner ruling 2026-11-29 ("Revive it, measure first"; ADR 0161), and
+    # armed at BOTH turn boundaries. UserPromptSubmit is the rebuild path docs/SESSION-MAIL.md names. Stop
+    # was added by Manager decision d20261129T044846600-500d24, under the owner's ruling of 2026-11-29
+    # (Revive it, measure first), because the ruling's purpose is the IDLE
+    # window and Stop is where it opens: it re-arms after every turn, a turn started by a wake
+    # included, and starts the 900s watch at idle rather than at the prompt. Two arming points do not
+    # mean two watchers: the newest watcher for a session wins (mail-watch.ps1), so the Stop watcher
+    # stands the prompt's down, and the next prompt's stands the Stop one down. EXCEPT for a session
+    # whose id is unmarkable (ConvertTo-SessionKey refuses it): it publishes no claim, so nothing stands
+    # down, and arming at both boundaries doubles what such a session accumulates. The async pair, the
+    # `exit $LASTEXITCODE` wake shim and the 1200s timeout carry over from the retired row above for
+    # the reasons it records.
+    #
+    # WHAT THIS ARMING COSTS, unmeasured and stated so the measurement looks for it. At least: each
+    # wake costs an extra model turn, and that turn's Stop drain then re-renders the same mail as it
+    # consumes it, because a wake shows and holds rather than consuming; output at Stop re-invokes the
+    # model, so that re-render is likely a second extra turn; an arrival DURING a turn wakes the running
+    # session mid-turn, for mail the turn's own Stop drain would have shown; mail written before a
+    # watcher starts is that boundary's drain's, so mail it leaves over its caps waits for the next
+    # boundary rather than waking anyone; mail written at or after the watcher starts is an arrival even
+    # when that boundary's drain also listed it, so mail landing while the watcher arms may be shown
+    # twice, once by the drain and once by a wake (Manager decision d20261129T062131653-5f1d2f,
+    # duplicates over loss); and an idle stretch longer than 900s has no watcher after that. A
+    # synchronous run of this hook would hold the prompt or the stop, and its exit 2 would block it;
+    # the async pair is what is meant to prevent that.
+    #
+    # OPT-IN UNTIL THE WAKE MEASUREMENT PASSES. Nothing has yet shown that a rewake reaches a session
+    # sitting IDLE at a prompt; scripts/coord/mail-wake-probe.ps1 states the procedure that would. So
+    # a run installs these rows only when -Script names them (mail-watch), and a run that does not name
+    # them leaves an installed copy exactly as it found it. Making them default rows is a later change,
+    # made once the measurement is recorded in ADR 0161.
+    @{ Event = "UserPromptSubmit"; Matcher = $null; Script = "scripts/hooks/mail-watch.ps1"; Timeout = 1200; Msg = "Watching for urgent mail"; Marker = $URGENT_MARKER; Shim = "wake"; Async = $true; OptIn = $true }
+    @{ Event = "Stop"; Matcher = $null; Script = "scripts/hooks/mail-watch.ps1"; Timeout = 1200; Msg = "Watching for urgent mail"; Marker = $URGENT_MARKER; Shim = "wake"; Async = $true; OptIn = $true }
 )
 
 # The unfiltered table, kept so a filter that matches nothing can tell the operator what DOES exist.
@@ -429,6 +485,16 @@ if (-not $WIRING) {
     exit 2
 }
 
+# An OptIn row is NAMED only when a -Script value contains its script's file stem (mail-watch), so a
+# broader substring such as `-Script mail`, which also selects the drain, does not opt a root in by
+# accident. An install leaves an unnamed OptIn row as found; the header says which runs strip it.
+foreach ($w in $WIRING) {
+    if ($w.OptIn) {
+        $w.Stem = [System.IO.Path]::GetFileNameWithoutExtension($w.Script)
+        $w.Named = @($Script | Where-Object { $_ -like "*$($w.Stem)*" }).Count -gt 0
+    }
+}
+
 function Read-Settings([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path)) { return [ordered]@{} }
     $raw = Get-Content -LiteralPath $Path -Raw
@@ -474,6 +540,12 @@ if ($Status) {
                 }
                 continue
             }
+            if ($w.OptIn) {
+                # Absent is this row's default, so it never reads MISSING.
+                $state = if ($ours.Count -gt 0) { "OPT-IN, INSTALLED" } else { "OPT-IN, absent (default; -Script $($w.Stem) installs it)" }
+                Write-Host ("    {0,-16} {1,-38} {2}" -f $w.Event, $w.Script, $state)
+                continue
+            }
             $state = if ($ours.Count -gt 0) { "INSTALLED" } else { "MISSING" }
             Write-Host ("    {0,-16} {1,-38} {2}" -f $w.Event, $w.Script, $state)
         }
@@ -493,6 +565,8 @@ foreach ($path in $SettingsPath) {
 
         # Strip our entries first -- this is both the uninstall path and the idempotency of re-install.
         foreach ($w in $WIRING) {
+            # An unnamed OptIn row is left as found, so an ordinary re-install keeps a measurement's copy.
+            if ($w.OptIn -and -not $w.Named -and -not $Uninstall) { continue }
             if ($settings.hooks[$w.Event]) {
                 $kept = @(@($settings.hooks[$w.Event]) | Where-Object { $_ -and -not (Test-IsOurs $_ $w.Marker) })
                 if ($kept.Count -gt 0) { $settings.hooks[$w.Event] = $kept } else { $settings.hooks.Remove($w.Event) }
@@ -503,6 +577,7 @@ foreach ($path in $SettingsPath) {
             foreach ($w in $WIRING) {
                 # A retired row was stripped above with the rest and is never added back.
                 if ($w.Retired) { continue }
+                if ($w.OptIn -and -not $w.Named) { continue }
                 $entry = [ordered]@{}
                 if ($w.Matcher) { $entry.matcher = $w.Matcher }
                 $entry.hooks = @(
@@ -558,6 +633,8 @@ Write-Host ("Roots examined: {0}   succeeded: {1}   failed: {2}   as of {3}" -f 
 if (-not $Uninstall) {
     foreach ($w in $WIRING) {
         if ($w.Retired) { Write-Host ("  {0,-16} -> {1}   RETIRED: stripped, not installed" -f $w.Event, $w.Script) }
+        elseif ($w.OptIn -and -not $w.Named) { Write-Host ("  {0,-16} -> {1}   OPT-IN: left as found; -Script {2} installs it" -f $w.Event, $w.Script, $w.Stem) }
+        elseif ($w.OptIn) { Write-Host ("  {0,-16} -> {1}   OPT-IN: installed" -f $w.Event, $w.Script) }
         else { Write-Host ("  {0,-16} -> {1}" -f $w.Event, $w.Script) }
     }
     Write-Host ""
