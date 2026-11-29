@@ -3684,11 +3684,13 @@ def test_a_repository_config_fsmonitor_command_is_not_run(
     assert not marker.exists()
 
 
-def test_the_walk_prunes_skip_dirs_by_name_when_git_is_not_on_path(
+def test_the_walk_fails_the_run_when_git_is_not_on_path(
     sf_main, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Where git cannot say what is tracked inside a work tree, the walk skips build and environment
-    directories by name, as it did before it asked git, rather than reading every one of them."""
+    directories by name, as it did before it asked git, rather than reading every one of them, and
+    the run fails as unreadable rather than passing the tracked files it skipped (BACKLOG #5585
+    step 4)."""
     root = _git_tree(
         tmp_path / "tree", {"ok.md": "fine\n"}, {"node_modules/leak.md": "contact ACME\n"}
     )
@@ -3701,8 +3703,10 @@ def test_the_walk_prunes_skip_dirs_by_name_when_git_is_not_on_path(
         pass
     else:
         pytest.skip("git is still found with an empty PATH here")
-    assert sf_main.main(["--path", str(root)]) == 0
-    assert "by name" in capsys.readouterr().err
+    assert sf_main.main(["--path", str(root)]) == 2
+    err = capsys.readouterr().err
+    assert "git could not list the tracked files (FileNotFoundError)" in err, err
+    assert "leak.md" not in err, "node_modules is still pruned by name, not read whole"
 
 
 def test_the_tracked_scan_lists_the_index_a_hook_names(
@@ -3821,3 +3825,38 @@ def test_a_path_run_over_a_binary_file_with_a_token_fails(
     (root / "blob.bin").write_bytes(b"\x00\x01\x02\xff\xfe\x00 plain bytes")
     assert sf_main.main(["--path", str(root)]) == 0
     assert "examined 1 file(s)" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        FileNotFoundError(errno.ENOENT, "git not found"),
+        subprocess.CalledProcessError(128, ["git", "ls-files"]),
+    ],
+    ids=["git-not-on-path", "git-fails"],
+)
+def test_a_walk_inside_a_work_tree_git_cannot_list_fails_the_run(
+    sf_main,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failure: Exception,
+) -> None:
+    """BACKLOG #5585 step 4. Where git could not list the tracked files inside a work tree, the walk
+    pruned build and environment directories by name, tracked files included, and the run exited 0
+    with only a stderr line, so a tracked file under ``build/`` went unscanned and the gate passed.
+    The run now fails as an instrument that could not see, naming the cause and the remedy."""
+    root = _git_tree(tmp_path / "tree", {"ok.md": "fine\n", "build/note.md": "fine\n"}, {})
+
+    def refuse(*_args: object, **_kwargs: object) -> list[str]:
+        raise failure
+
+    monkeypatch.setattr(sf_main, "_ls_files", refuse)
+    assert sf_main.main(["--path", str(root)]) == 2
+    err = capsys.readouterr().err
+    assert f"{root.as_posix()}/:0: git could not list the tracked files" in err.replace("\\", "/")
+    assert type(failure).__name__ in err, err
+    assert "put git on PATH" in err, err
+    # A content hit outranks the instrument failure, as an unreadable file's does.
+    (root / "leak.md").write_text("contact ACME\n", encoding="utf-8")
+    assert sf_main.main(["--path", str(root)]) == 1

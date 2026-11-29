@@ -2412,22 +2412,13 @@ def _tracked_under(root: Path) -> set[str] | None:
     ``None`` when no directory from ``root`` up holds a ``.git`` entry, and git is then not run: a
     pushed commit's snapshot written outside any work tree is such a root, and ``None`` prunes
     nothing (BACKLOG #5595). A snapshot inside a work tree is not told apart from the work tree. An
-    empty set when git tracks no file under ``root``, and when git is not on PATH or fails, such as
-    when it refuses the directory: the walk then prunes SKIP_DIRS by name, as it did before git was
-    asked, and in the failure case tracked files are pruned with them."""
+    empty set when git tracks no file under ``root``: the walk then prunes SKIP_DIRS by name. Raises
+    ``OSError`` or ``CalledProcessError`` when git is not on PATH or fails, such as when it refuses
+    the directory, and ``_walk`` fails the run for it (BACKLOG #5585 step 4)."""
     resolved = root.resolve()
     if not root.is_dir() or not any((d / ".git").exists() for d in (resolved, *resolved.parents)):
         return None
-    try:
-        tracked = {_path_key(p) for p in _ls_files(root)}
-    except (OSError, subprocess.CalledProcessError) as exc:
-        print(
-            f"scan_forbidden: git could not list the tracked files under {root} ({type(exc).__name__}),"
-            " so the walk skips the build and environment directories there by name, tracked or not.",
-            file=sys.stderr,
-        )
-        return set()
-    return tracked
+    return {_path_key(p) for p in _ls_files(root)}
 
 
 #: A file to judge: its openable path, its scan-root-relative posix path, and in ``--path`` mode
@@ -2463,18 +2454,34 @@ def _locations(path: Path) -> tuple[str, ...]:
 #: summary's unread count, since nothing was there to be set aside.
 _NO_ROOT = "does not exist, so its files were not scanned (fail closed)"
 
+#: How a --path hit for a root inside a work tree that git could not list ends. ``main`` leaves it
+#: out of the summary's unread count too: it names no one file, and the files it hid were never listed.
+_UNLISTED = (
+    ", so tracked files under its build, dist, venv and similar directories were not scanned (fail"
+    " closed); put git on PATH or fix what refused it, such as safe.directory, then scan again"
+)
+
 
 def _walk(raw: str, out: list[_Candidate], errors: list[str]) -> None:
     """Every file under the directory ``raw``, keyed by its root-relative posix path (BACKLOG #5585).
     SKIP_DIRS is pruned as ``_tracked_under`` answers: where git lists the tracked files, only for
-    files it does not list, so by name under a root git tracks nothing under; where git cannot list
-    them, by name, tracked files included; outside a work tree, not at all. ``.git`` is always
-    pruned. A directory the walk cannot list is reported in ``errors``, where ``rglob`` used to drop
-    it without a word, except one below the root whose listing raises ENOENT or ENOTDIR, which is
-    passed over as removed since it was listed, whatever the cause of that errno."""
+    files it does not list, so by name under a root git tracks nothing under; outside a work tree,
+    not at all. Where git cannot list them inside a work tree, by name, tracked files included, and
+    that is reported in ``errors``, so the run fails rather than passing over them unread (BACKLOG
+    #5585 step 4). ``.git`` is always pruned. A directory the walk cannot list is reported in
+    ``errors``, where ``rglob`` used to drop it without a word, except one below the root whose
+    listing raises ENOENT or ENOTDIR, which is passed over as removed since it was listed, whatever
+    the cause of that errno."""
     root = Path(raw)
     at_root = _locations(root)
-    tracked = _tracked_under(root)
+    try:
+        tracked = _tracked_under(root)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        # The type name only: git's message and the exception text can carry an absolute path.
+        errors.append(
+            f"{raw}/:0: git could not list the tracked files ({type(exc).__name__}){_UNLISTED}"
+        )
+        tracked = set()
     tracked_dirs = {
         "/".join(p.split("/")[:i]) for p in tracked or () for i in range(1, p.count("/") + 1)
     }
@@ -2661,9 +2668,10 @@ def _location_reason(posix: str, where: tuple[str, ...] = ()) -> str | None:
     which in ``--path`` mode starts below the root the caller named, so a file under a named
     docs/security whose relative path happened to match SKIP_PATHS or the vendored-bundle pattern
     was dropped unjudged and the run exited 0 (BACKLOG #5446). NOT before the SKIP_DIRS pruning in
-    ``_walk``, which still runs first: where git lists no tracked file there, or cannot list at all
-    (a planted ``.git`` can make it fail), a file under ``docs/security/build/`` or another skipped
-    directory is never listed, so never judged. That route is left open."""
+    ``_walk``, which still runs first: where git lists no tracked file there, a file under
+    ``docs/security/build/`` or another skipped directory is never listed, so never judged. That
+    route is left open. Where git cannot list at all (a planted ``.git`` can make it fail), the
+    file is not judged either, but the run fails as unreadable (BACKLOG #5585 step 4)."""
     judged = (_path_key(posix), *where)
     return next(filter(None, map(forbidden_path_reason, judged)), None)
 
@@ -3434,8 +3442,9 @@ def main(argv: list[str]) -> int:
         return 2
     scanned = 0
     # A walk hit for a directory the walk could not list is counted as unread; one for a named root
-    # that does not exist is not, since nothing was there. Both still fail the run as unreadable.
-    unread = sum(not h.endswith(_NO_ROOT) for h in hits)
+    # that does not exist is not, since nothing was there, nor one for a root git could not list
+    # (_UNLISTED). All of them still fail the run as unreadable.
+    unread = sum(not h.endswith((_NO_ROOT, _UNLISTED)) for h in hits)
     unreadable = len(hits)
     for abs_path, rel, where in candidates:
         # SKIP_DIRS is applied by the --path walk alone (_walk); the tracked and staged scans prune no
