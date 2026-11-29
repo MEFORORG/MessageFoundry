@@ -770,10 +770,11 @@ def _isa(
     return element.join([*fields, component]) + term
 
 
-def _main_reply_delimiters(reply: str) -> frozenset[str]:
+def _main_reply_delimiters(reply: str, encoding: str = "ascii") -> frozenset[str]:
     """origin/main's ``_reply_delimiters`` at this branch's base, copied as the reference the
     differential tests below compare an ``ISA``-led reply and a short LF-only ``MSH`` header
-    against."""
+    against. ``encoding`` is unused, as main's read took none; it lets this stand in for the
+    branch's read."""
     line = reply.lstrip(_LEADING_WS_STR).partition("\r")[0]
     if not line.startswith("MSH") or len(line) < 4:
         return frozenset()
@@ -844,7 +845,7 @@ def test_an_isa_reply_whose_replacement_would_hit_a_delimiter_is_refused(name: s
     ISA's own delimiters (ADR 0206) and the reply was sent. Mutation: return an empty set for an
     ``ISA`` reply in ``_reply_delimiters``. Red: the encode returns a reply."""
     reply = _ISA_SHAPES[name]
-    assert "?" in framing_mod._reply_delimiters(reply)
+    assert "?" in framing_mod._reply_delimiters(reply, "ascii")
     with pytest.raises(UnicodeError, match="collide with one of its own delimiters"):
         framing_mod.encode_reply_reporting(reply, "ascii", connection="IB_X12_Q")
 
@@ -853,7 +854,7 @@ def test_an_isa_reply_with_a_delimiter_the_charset_cannot_hold_is_refused() -> N
     """The other arm of the same check: an ISA16 the charset cannot encode would itself become
     ``?`` beside replaced data characters. Red on main, which sent it."""
     reply = _isa(component="\u00a7") + _TA1 + "中~"
-    assert "\u00a7" in framing_mod._reply_delimiters(reply)
+    assert "\u00a7" in framing_mod._reply_delimiters(reply, "ascii")
     with pytest.raises(UnicodeError, match="collide with one of its own delimiters"):
         framing_mod.encode_reply_reporting(reply, "ascii", connection="IB_X12_SECT")
 
@@ -863,8 +864,8 @@ def test_an_isa_reply_with_safe_delimiters_is_still_replaced_and_sent(name: str)
     """Control for the refusals above: a read ISA whose delimiters survive the encode is replaced
     and sent, so the read does not refuse every ISA reply holding an unencodable character."""
     reply = _ISA_SHAPES[name]
-    assert framing_mod._reply_delimiters(reply)
-    assert "?" not in framing_mod._reply_delimiters(reply)
+    assert framing_mod._reply_delimiters(reply, "ascii")
+    assert "?" not in framing_mod._reply_delimiters(reply, "ascii")
     body, replaced = framing_mod.encode_reply_reporting(reply, "ascii", connection="IB_X12_OK")
     assert replaced and body == reply.encode("ascii", errors="replace")
 
@@ -879,7 +880,11 @@ def test_an_isa_reply_the_offsets_do_not_bear_out_reads_and_encodes_as_on_main(n
     pins rather than wants: ``isa11-and-isa16-q`` names ``?`` twice, which the ISA read refuses as
     not distinct, so its ``?`` delimiters are not refused either."""
     reply = _ISA_SHAPES[name]
-    assert framing_mod._reply_delimiters(reply) == _main_reply_delimiters(reply) == frozenset()
+    assert (
+        framing_mod._reply_delimiters(reply, "ascii")
+        == _main_reply_delimiters(reply)
+        == frozenset()
+    )
     body, replaced = framing_mod.encode_reply_reporting(reply, "ascii", connection="IB_X12_MAIN")
     assert replaced and body == reply.encode("ascii", errors="replace")
 
@@ -890,16 +895,35 @@ def test_an_isa_reply_the_offsets_do_not_bear_out_reads_and_encodes_as_on_main(n
         pytest.param(_isa(component="?") + "中~", id="no-segment-after-the-isa"),
         pytest.param(_isa(component="?") + "T*1中~", id="one-letter-tag"),
         pytest.param(_isa(component="?") + _TA1 + "中", id="cut-short"),
+        pytest.param(_isa(component="?") + "TA1|x中~", id="tag-without-element-separator"),
         pytest.param(_isa(component="?", term="\u0085") + _TA1 + "中\u0085", id="nel-term"),
+        pytest.param(
+            _isa(component="", term="") + "\u0085\n" + _TA1 + "中\u0085\n", id="nel-at-isa16"
+        ),
     ],
 )
 def test_each_condition_the_isa_read_requires_declares_nothing_when_unmet(reply: str) -> None:
     """Negative controls for each condition :func:`framing_mod._isa_reply_delimiters` states, on an
-    ISA that otherwise declares ``?``: with the condition unmet, nothing is declared and the reply
-    is sent as on main."""
-    assert framing_mod._reply_delimiters(reply) == frozenset()
+    ISA that otherwise declares ``?`` (or, for ``nel-at-isa16``, a NEL read as ISA16): with the
+    condition unmet, nothing is declared and the reply is sent as on main."""
+    assert framing_mod._reply_delimiters(reply, "ascii") == frozenset()
     body, replaced = framing_mod.encode_reply_reporting(reply, "ascii", connection="IB_X12_NEG")
     assert replaced and body == reply.encode("ascii", errors="replace")
+
+
+def test_a_nel_terminator_the_charset_holds_is_read() -> None:
+    """The NEL set-aside reads the charset: latin-1 holds NEL, so an ISA declaring ``?`` with a
+    NEL terminator is refused there, and the misread ``nel-each`` shape, whose read delimiters all
+    encode and none is ``?``, is still replaced and sent. Mutation: drop the ``_encodes`` test from
+    the set-aside. Red: the refusal."""
+    reply = _isa(component="?", term="\u0085") + _TA1 + "中\u0085"
+    assert "?" in framing_mod._reply_delimiters(reply, "latin-1")
+    with pytest.raises(UnicodeError, match="collide with one of its own delimiters"):
+        framing_mod.encode_reply_reporting(reply, "latin-1", connection="IB_X12_L1")
+    misread = _ISA_SHAPES["nel-each"]
+    assert "?" not in framing_mod._reply_delimiters(misread, "latin-1")
+    body, replaced = framing_mod.encode_reply_reporting(misread, "latin-1", connection="IB_X12_L1")
+    assert replaced and body == misread.encode("latin-1", errors="replace")
 
 
 def test_control_the_main_reference_reads_an_msh_reply() -> None:
@@ -907,7 +931,9 @@ def test_control_the_main_reference_reads_an_msh_reply() -> None:
     branch's read both return the declared delimiters, so the copy is not a constant."""
     reply = "MSH|^~" + BS + "&|R" + CR
     expected = frozenset({"|", "^", "~", BS, "&", CR})
-    assert _main_reply_delimiters(reply) == framing_mod._reply_delimiters(reply) == expected
+    assert (
+        _main_reply_delimiters(reply) == framing_mod._reply_delimiters(reply, "ascii") == expected
+    )
 
 
 def _reply_outcome(reply: str, encoding: str) -> bytes | str:
@@ -973,7 +999,9 @@ def test_control_a_well_formed_lf_only_msh_declares_its_header_and_sends_as_main
     those and the LF, and a reply with an unencodable data character is replaced and sent, the
     same bytes main's read sends."""
     reply = "MSH|^~" + BS + "&|R|RF\nMSA|AA|C|中\n"
-    assert framing_mod._reply_delimiters(reply) == frozenset({"|", "^", "~", BS, "&", "\n"})
+    assert framing_mod._reply_delimiters(reply, "ascii") == frozenset(
+        {"|", "^", "~", BS, "&", "\n"}
+    )
     sent = reply.replace("中", "?").encode("ascii")
     assert framing_mod.encode_reply(reply, "ascii") == sent
     monkeypatch.setattr(framing_mod, "_reply_delimiters", _main_reply_delimiters)

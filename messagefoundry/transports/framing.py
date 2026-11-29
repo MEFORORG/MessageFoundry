@@ -284,7 +284,7 @@ def _encode_replacing(reply: str, encoding: str, connection: str) -> bytes:
     and both would read as one delimiter. An X12 reply's ISA declares its delimiters by offset, and
     the same refusal holds for the ones read there. That function says which headers and fields are
     read, and which replies declare nothing."""
-    delimiters = _reply_delimiters(reply)
+    delimiters = _reply_delimiters(reply, encoding)
     if _REPLACEMENT in delimiters or not all(_encodes(d, encoding) for d in delimiters):
         raise UnicodeError(
             "the reply holds characters its charset cannot encode, and the replacement would "
@@ -328,9 +328,10 @@ def _encodes(delimiter: str, encoding: str) -> bool:
     return True
 
 
-def _reply_delimiters(reply: str) -> frozenset[str]:
+def _reply_delimiters(reply: str, encoding: str) -> frozenset[str]:
     """The delimiters an HL7 ``reply``, or an ``ISA``-led X12 one, declares, plus its segment
-    terminator; empty for any other reply. Read only: nothing here changes the reply.
+    terminator; empty for any other reply. Read only: nothing here changes the reply. ``encoding``,
+    the charset the reply is to be sent in, is read only for an ``ISA``-led reply.
 
     An HL7 reply led by one of ``HEADER_IDS`` (``MSH``, ``BHS``, ``FHS``) is read on every segment
     that starts with one of them, each in the MSH-1/MSH-2 layout ``_extract_separators`` reads, so
@@ -366,7 +367,7 @@ def _reply_delimiters(reply: str) -> frozenset[str]:
     rather than indexing past its end."""
     body = reply.lstrip(_LEADING_WS_STR)
     if body.startswith("ISA"):
-        return _isa_reply_delimiters(body)
+        return _isa_reply_delimiters(body, encoding)
     if not body.startswith(HEADER_IDS):
         return frozenset()
     terminator = "\r" if "\r" in body else "\n"
@@ -384,7 +385,7 @@ def _reply_delimiters(reply: str) -> frozenset[str]:
     return frozenset(found)
 
 
-def _isa_reply_delimiters(body: str) -> frozenset[str]:
+def _isa_reply_delimiters(body: str, encoding: str) -> frozenset[str]:
     """The delimiters an ``ISA``-led X12 ``body`` declares, for :func:`_reply_delimiters`: the
     element separator, the component separator (ISA16), the segment terminator (both characters of
     a CR+LF one) and, from version 00501, the repetition separator (ISA11), read by offset as
@@ -400,27 +401,38 @@ def _isa_reply_delimiters(body: str) -> frozenset[str]:
 
     - ``discover_delimiters`` refuses the ISA (truncated, a separator out of place, delimiters not
       distinct, or the element separator or terminator inside an ISA element);
-    - the terminator is a non-ASCII character ``str.isspace`` reads as whitespace, such as NEL,
-      NBSP or U+2028: an empty ISA16 followed by such a line break reads as that just as well, and
-      a narrow charset cannot hold it. An ASCII one, such as CR, LF, tab or the X12 hex delimiters
-      FS to US, is read: misread there, it is still a character the charset holds and not ``?``,
-      so it refuses nothing a replacement would not have left intact;
+    - the terminator or ISA16 is a non-ASCII character ``str.isspace`` reads as whitespace, such
+      as NEL, NBSP or U+2028, that ``encoding`` cannot hold: an empty ISA16 followed by such a line
+      break reads as that just as well, and would be refused for a "delimiter" that is not one.
+      One the charset holds is read, and so is an ASCII one, such as CR, LF, tab or the X12 hex
+      delimiters FS to US: misread there, it is still a character the charset holds and not
+      ``?``, so it refuses nothing a replacement would not have left intact;
     - what follows the ISA, past cosmetic whitespace, is not a segment id, as the X12 validator's
       ``_SEGMENT_ID`` spells one (an upper-case letter, then one or two letters or digits),
       followed by the element separator;
     - the reply, past trailing cosmetic whitespace that is not part of the terminator, does not end
       with the terminator.
 
-    So a reply whose ISA is well formed but whose last segment is cut short, or that pads with a
-    character outside that whitespace, declares nothing and is sent with its characters replaced,
-    as before this read."""
+    So a reply whose ISA is well formed but whose last segment is cut short, that pads with a
+    character outside that whitespace, or whose real terminator is a NEL the charset cannot hold,
+    declares nothing and is sent with its characters replaced, as before this read."""
     try:
         delims = discover_delimiters(body, 0)
-    except X12PeekError:
+    except X12PeekError as exc:
+        # The class name only: the error's text can quote the reply's own characters.
+        logger.debug(
+            "an ISA-led reply's ISA did not parse (%s); none of its delimiters is read",
+            type(exc).__name__,
+        )
         return frozenset()
     terminator = delims.segment
-    if terminator[0].isspace() and not terminator[0].isascii():
-        return frozenset()
+    for offset_char in (terminator[0], delims.component):
+        if (
+            offset_char.isspace()
+            and not offset_char.isascii()
+            and not _encodes(offset_char, encoding)
+        ):
+            return frozenset()
     cosmetic = "".join(c for c in _SEGMENT_WHITESPACE if c not in terminator)
     rest = body[isa_end(0, delims) :].lstrip(cosmetic)
     tag = _SEGMENT_ID.match(rest)
