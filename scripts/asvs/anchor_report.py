@@ -63,6 +63,7 @@ import os
 import stat
 import subprocess  # nosec B404 - fixed argv, no shell; see _git
 import sys
+import traceback
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -320,16 +321,34 @@ def _refuse_unreadable(scorecard: Path, exc: BaseException) -> int:
     )
 
 
+#: How many of the innermost traceback frames a refusal names. Enough to reach the failing call
+#: through ``_measure`` and a helper or two; a bound so a deep stack cannot flood the log.
+_FRAMES_NAMED = 8
+
+
+def _where(exc: BaseException) -> str:
+    """The innermost frames as ``file:function:line``, innermost last.
+
+    A frame's location is CODE, not record content: a module's base name, a function name and a line
+    number. The directory is dropped because it is the runner's checkout path, which says nothing
+    about the defect.
+    """
+    frames = traceback.extract_tb(exc.__traceback__)[-_FRAMES_NAMED:]
+    return " > ".join(f"{Path(f.filename).name}:{f.name}:{f.lineno}" for f in frames) or "unknown"
+
+
 def _refuse_unfinished(exc: BaseException) -> int:
-    """Refuse a run that failed after the record loaded, naming the exception's TYPE only.
+    """Refuse a run that failed after the record loaded, naming the exception's TYPE and WHERE.
 
     Its message can quote a path or a line of what was being read, and this output goes to a public
     log, so it stays behind for the same reason :func:`_refuse_unreadable` withholds the reader's.
+    The frames are kept: the guard in :func:`main` is broad, so a defect in this module lands here
+    too, and a class name alone gives nobody a file or a line to start from.
     """
     return _refuse(
-        f"the report could not finish ({type(exc).__name__}). This run is not evidence about any "
-        "anchor, and the exception's own message is withheld because this output goes to a public "
-        "log."
+        f"the report could not finish ({type(exc).__name__}, at {_where(exc)}). This run is not "
+        "evidence about any anchor, and the exception's own message is withheld because this "
+        "output goes to a public log."
     )
 
 
@@ -448,7 +467,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         # BROAD for the reason the read boundary in _measure is: at least a missing or hung git, a
         # cited file that will not open and a console that cannot encode the report land here, and
-        # each would otherwise be a traceback and exit 1, a finding nobody measured.
+        # each would otherwise be a traceback and exit 1, a finding nobody measured. A defect in
+        # this module lands here too, which is why the refusal names the failing frames.
         return _refuse_unfinished(exc)
 
 

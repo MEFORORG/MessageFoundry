@@ -519,6 +519,27 @@ def test_a_directory_at_a_cited_path_is_still_missing(
     assert "file missing     : 1" in out, out
 
 
+def test_a_defect_after_the_record_loads_names_where_it_failed(
+    tree: tuple[Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RED when: a programming error after the load is reported only as a class name, with no file,
+    function or line, so the one place it could be located is a debugger nobody has attached."""
+    root, record = tree
+
+    def _defective_summarise(*_args: object, **_kwargs: object) -> list[str]:
+        raise KeyError(SENTINEL_ID)
+
+    monkeypatch.setattr("anchor_report.summarise", _defective_summarise)
+
+    code, out = _run(["--scorecard", str(record), "--root", str(root)], capsys)
+
+    _assert_instrument_refusal(code, out, "KeyError")
+    assert f"{Path(__file__).name}:_defective_summarise:" in out, out
+    assert "anchor_report.py:_measure:" in out, out
+
+
 def test_a_refusal_with_no_usable_stderr_still_exits_2(
     tree: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
