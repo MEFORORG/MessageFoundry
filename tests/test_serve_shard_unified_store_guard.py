@@ -132,8 +132,9 @@ def test_serve_shard_refuses_multi_engine_shard_config_on_sqlite(
     # Names what is wrong and both ways out — the register require_unified_store already sets.
     assert "requires a server-DB" in message
     assert "postgres" in message
-    # Not 'sqlserver': engine shards over it are refused too (BACKLOG #5984).
-    assert "'sqlserver'" not in message
+    # SQL Server is no remedy: engine shards over it are refused too (BACKLOG #5984).
+    assert "'sqlserver'" not in message and "Postgres or SQL Server" not in message
+    assert "SQL Server is refused" in message
     assert "run a single un-sharded engine" in message
     # And the entrypoint-specific half: why one shard of a multi-shard config is not a workaround.
     assert "serve --shard a" in message

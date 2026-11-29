@@ -70,6 +70,7 @@ from messagefoundry.pipeline.sharding import (
     require_unified_store,
     shard_ids,
 )
+from messagefoundry.store.base import backend_converges_transform_state
 
 if TYPE_CHECKING:
     from messagefoundry.pipeline.alerts import AlertSink
@@ -209,14 +210,6 @@ def build_shard_specs(
     return specs
 
 
-def _backend_converges_transform_state(backend: StoreBackend) -> bool:
-    """:func:`messagefoundry.store.base.backend_converges_transform_state`, imported only when a
-    fleet has more than one engine shard, so a single-engine-shard start imports no store module."""
-    from messagefoundry.store.base import backend_converges_transform_state
-
-    return backend_converges_transform_state(backend)
-
-
 def discover_shard_specs(
     config: str,
     *,
@@ -254,7 +247,7 @@ def discover_shard_specs(
     # BACKLOG #5984: each engine shard would refuse this graph over a store that cannot converge
     # transform state, so the fleet refuses once rather than restarting engine shards that cannot start.
     require_converging_transform_state(
-        store_backend, ids, converges=lambda: _backend_converges_transform_state(store_backend)
+        store_backend, ids, converges=lambda: backend_converges_transform_state(store_backend)
     )
     if registry_guard is not None:
         registry_guard(registry)

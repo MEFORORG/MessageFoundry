@@ -1794,7 +1794,9 @@ class Engine:
             require_converging_transform_state(
                 self.store.backend,
                 registry.all_shard_ids,
-                converges=lambda: self.store.converges_transform_state,
+                # getattr, as _start_state_convergence reads it: a store without the flag is refused
+                # with this WiringError, not an AttributeError.
+                converges=lambda: bool(getattr(self.store, "converges_transform_state", False)),
             )
         except ValueError as exc:
             raise WiringError(str(exc)) from exc
@@ -2147,13 +2149,9 @@ class Engine:
             log.warning(
                 "transform state does not converge across the processes sharing this store: the "
                 "%s backend has no state read-through, so a state_get on one cluster node does not "
-                "see state another process wrote until it restarts%s",
+                "see state another process wrote until it restarts; an active-passive promotion "
+                "re-reads it whole",
                 type(self.store).__name__,
-                (
-                    "; an active-passive promotion re-reads it whole"
-                    if self._coordinator.is_clustered()
-                    else ""
-                ),
             )
             return
         self._state_convergence = StateConvergenceRunner(
