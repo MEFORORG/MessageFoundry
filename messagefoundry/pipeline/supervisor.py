@@ -1197,10 +1197,11 @@ async def _run_supervisor(
     A cancellation of the task running this, such as a ``wait_for`` timeout, is the caller's: once
     the supervisor's drain ends, it is raised, not turned into a code. A failed drain outranks it
     and returns 3, as :meth:`Supervisor.run` ranks the two. Returning 3 withdraws no cancel
-    request, so a timeout or TaskGroup around this still reads each one pending. While SIGINT's
-    handler is ``asyncio.run``'s own, at least with ``install_signal_handlers`` False on the main
-    thread, a cancellation is read as a shutdown and returns a code: that handler turns a Ctrl-C
-    into a cancellation of the main task, which no other sign tells apart from the caller's.
+    request, so a scope around this still reads each one pending. Once ``asyncio.run``'s own
+    SIGINT handler for this loop has taken a Ctrl-C, at least with ``install_signal_handlers``
+    False on the main thread, a cancellation is read as a shutdown and returns a code: that
+    handler turns a Ctrl-C into a cancellation of its main task, which reaches this one too when
+    the main task awaits it.
 
     ``route`` is the one :func:`supervise` installed for both phases; without it, this installs its
     own handlers when ``install_signal_handlers``."""
@@ -1273,11 +1274,12 @@ async def _run_supervisor(
         if (
             current.cancelling() > baseline
             and supervisor.drain_failure is None
-            and not _sigint_is_asyncio_runs()
+            and not _ctrl_c_cancelled_this_loop()
         ):
             # The caller's own cancellation, not a shutdown this returns a code for. It is raised
-            # once the closing lines below are logged. While SIGINT's handler is asyncio.run's
-            # own, a Ctrl-C arrives as a cancellation like this one, so it is read as a shutdown.
+            # once the closing lines below are logged. Once asyncio.run's own SIGINT handler has
+            # taken a Ctrl-C on this loop, the Ctrl-C arrives as a cancellation like this one, so
+            # it is read as a shutdown.
             caller_cancel = exc
         else:
             logger.info("supervise: shutting down")
@@ -1420,13 +1422,22 @@ def _install_shutdown_handlers(
         undo.append(functools.partial(_restore_signal, sig, on_os_signal, previous))
 
 
-def _sigint_is_asyncio_runs() -> bool:
-    """Whether SIGINT's handler is ``asyncio.run``'s own (an :class:`asyncio.Runner`'s), which
-    turns a Ctrl-C into a cancellation of the main task."""
+def _ctrl_c_cancelled_this_loop() -> bool:
+    """Whether SIGINT's handler is ``asyncio.run``'s own (an :class:`asyncio.Runner`'s) for the
+    running loop, and has taken a Ctrl-C, which it turns into a cancellation of its main task."""
     handler = signal.getsignal(signal.SIGINT)
-    return isinstance(handler, functools.partial) and isinstance(
-        getattr(handler.func, "__self__", None), asyncio.Runner
-    )
+    if not isinstance(handler, functools.partial):
+        return False
+    runner = getattr(handler.func, "__self__", None)
+    main_task = handler.keywords.get("main_task")
+    if not isinstance(runner, asyncio.Runner) or not isinstance(main_task, asyncio.Future):
+        return False
+    if main_task.get_loop() is not asyncio.get_running_loop():
+        return False
+    # CPython's count of the Ctrl-Cs the runner took. Where it cannot be read, a cancellation is
+    # read as one, the result every cancellation had before BACKLOG #5894.
+    count = getattr(runner, "_interrupt_count", 1)
+    return not isinstance(count, int) or count > 0
 
 
 def _undo_all(undos: Sequence[Callable[[], None]]) -> None:
