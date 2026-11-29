@@ -568,9 +568,16 @@ def render(cell: dict[str, Any], live: dict[str, Any] | None = None) -> str:
             out.append(f"level = {int(cell[key])}")
         elif key == "reviewed_by" and isinstance(cell.get(key), dict) and cell[key]:
             out.append(f"reviewed_by = {_reviewed_by_table(cell[key])}")
-        elif key in _STAMPS and key not in cell and key not in (live or {}):
-            # A stamp neither side holds is written as nothing (BACKLOG #5867). One the record
-            # holds and the cell lacks still raises, rather than being dropped.
+        elif key in _STAMPS and key not in cell:
+            # A stamp is written as nothing only when the record was passed and lacks it too
+            # (BACKLOG #5867). With no record passed nothing shows the stamp absent there, and one
+            # the record holds would be dropped, so both refuse rather than write the cell without it.
+            if live is None or key in live:
+                raise ValueError(
+                    f"render: the cell has no {key!r}, and "
+                    + ("no record was passed" if live is None else "the record holds one")
+                    + "; refusing to write the cell without it"
+                )
             continue
         elif cell.get(key) or key not in _OPTIONAL_ORDERED:
             out.append(f"{key} = {toml_str(cell[key])}")
@@ -1064,11 +1071,6 @@ def main(argv: list[str] | None = None) -> int:
                     problems.append(
                         f"{c.get('id')}: declared anchor_repair but {what} differs from the "
                         "record; that is a rescore, not a repair"
-                        + (
-                            "; omit it and the repair carries the record's"
-                            if key in _STAMPS
-                            else ""
-                        )
                     )
         # THE REPAIR WITNESS IS THE PAYLOAD'S, AND IT NEVER MOVES BACKWARDS (BACKLOG #2865). A
         # declared repair must date itself, with a real date, not in the future, and no earlier

@@ -3825,7 +3825,6 @@ def test_a_repair_that_states_a_stamp_the_record_lacks_is_refused(
     assert rc == 1
     out = capsys.readouterr().out
     assert f"declared anchor_repair but {stamp!r} differs from the record" in out
-    assert "omit it and the repair carries the record's" in out
     assert rec.read_bytes() == before
 
 
@@ -3834,5 +3833,22 @@ def test_render_does_not_drop_a_stamp_the_record_holds() -> None:
     refused rather than writing the cell without it."""
     cell = _cell_111()
     del cell["verified_at"]
-    with pytest.raises(KeyError):
+    with pytest.raises(ValueError, match="'verified_at', and the record holds one"):
         render(cell, {"verified_at": "1" * 40})
+
+
+@pytest.mark.parametrize("stamp", sorted(_STAMP_LINES))
+def test_render_without_a_record_refuses_a_cell_missing_a_stamp(stamp: str) -> None:
+    """With no record passed, nothing shows the stamp absent there, so render refuses rather than
+    writing the cell stamp-less."""
+    cell = _cell_111()
+    del cell[stamp]
+    with pytest.raises(ValueError, match=f"the cell has no {stamp!r}, and no record was passed"):
+        render(cell)
+
+
+@pytest.mark.parametrize("stamp", sorted(_STAMP_LINES))
+def test_render_writes_no_stamp_the_passed_record_lacks(stamp: str) -> None:
+    cell = _cell_111()
+    del cell[stamp]
+    assert stamp not in tomllib.loads(render(cell, {"id": cell["id"]}))["cell"][0]
