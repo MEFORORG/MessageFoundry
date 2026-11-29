@@ -214,6 +214,9 @@ _PLACEHOLDERS = re.compile(r"\[redacted\]|<redacted>")
 _WORD = re.compile(r"[^\W_]+")
 #: Whether this process has logged a field scrub fault; see :func:`_scrub_field`.
 _FIELD_SCRUB_FAULT_LOGGED = False
+#: Whether this process has logged a fault that hid every text field of a record; apart from
+#: :data:`_FIELD_SCRUB_FAULT_LOGGED`, so one class of fault cannot silence the other.
+_RECORD_SCRUB_FAULT_LOGGED = False
 #: The record's free-text fields, the ones :func:`_tee_line` may cut to keep the line bounded.
 _TEXT_FIELDS = ("action", "actor", "channel_id", "client", "detail")
 
@@ -376,8 +379,9 @@ def _scrub_field(value: str, *, detail: bool = False) -> str:
         # value. The plain pass can redact a span those passes read differently, a name run that
         # takes a ``Bearer`` label with it, and leave the credential they would have caught. Those
         # passes read without the masked tails and the key-block mask (``scrub_log_text`` says
-        # why), so this bar is the chain as it read before them; the chain itself is held on the
-        # whole line, by ``sink_readings`` in :func:`_tee_line`.
+        # why), so this bar is the chain as it read before them. :func:`_finished` then holds the
+        # field, read alone, to what the chain leaves of it by ``sink_readings``; nothing reads the
+        # whole line.
         alone = scrub_log_text(json.dumps(written, ensure_ascii=False)[1:-1])
         if not _shows_no_more(json.dumps(result, ensure_ascii=False)[1:-1], _line_words(alone)):
             return whole
@@ -396,6 +400,18 @@ def _log_scrub_fault(exc: Exception) -> None:
         log.warning(
             "the audit tee's field scrub failed (%s); the text it was scrubbing is hidden whole, "
             "and further faults in this process are not logged",
+            type(exc).__name__,
+        )
+
+
+def _log_record_fault(exc: Exception) -> None:
+    """Log, once per process, a fault that hid every text field of a record, by type only."""
+    global _RECORD_SCRUB_FAULT_LOGGED
+    if not _RECORD_SCRUB_FAULT_LOGGED:
+        _RECORD_SCRUB_FAULT_LOGGED = True
+        log.warning(
+            "the audit tee's scrub failed (%s); every text field of the record ships as "
+            "[redacted], and further such faults in this process are not logged",
             type(exc).__name__,
         )
 
@@ -430,15 +446,27 @@ def _finished(key: str, written: str, scrubbed: str) -> str:
     shown = scrub_control_chars(json.dumps(settled, ensure_ascii=False)[1:-1])
     if settled == written and shown == written:  # escapes only lengthen, so nothing was escaped
         return written
-    # Both spellings: the chain can hide more of the scrubbed text than of the raw text, as where
-    # a placeholder and the line after it read as one credential value.
-    for text in dict.fromkeys((written, settled)):
-        member = json.dumps({key: text}, ensure_ascii=False)
-        if not all(
-            _shows_no_more(shown, _line_words(r)) for r in dict.fromkeys(sink_readings(member))
-        ):
-            return _FIELD_REDACTED
+    if not _within_bar(key, (written, settled), shown):
+        return _FIELD_REDACTED
     return settled
+
+
+def _within_bar(key: str, forms: tuple[str, ...], shown: str) -> bool:
+    """Whether ``shown``, a field's text as the line spells it, shows no word, counted, beyond
+    what each modelled sink leaves of each of ``forms`` as the one member ``key`` of a JSON
+    object (:func:`~messagefoundry.logging_setup.sink_readings`). The words of the member's own
+    key are taken off the bar, so they cannot widen what the field may show.
+
+    Every form is checked: the chain can hide more of the scrubbed text than of the raw text, as
+    where a placeholder and the line after it read as one credential value."""
+    own_line, own_text = _line_words(json.dumps({key: ""}, ensure_ascii=False))
+    for text in dict.fromkeys(forms):
+        member = json.dumps({key: text}, ensure_ascii=False)
+        for reading in dict.fromkeys(sink_readings(member)):
+            by_line, by_text = _line_words(reading)
+            if not _shows_no_more(shown, (by_line - own_line, by_text - own_text)):
+                return False
+    return True
 
 
 def _finished_detail(detail: str) -> str:
@@ -455,11 +483,53 @@ def _finished_detail(detail: str) -> str:
     # The bar in _finished is judged against the bounded text alone.
     candidate = bounded if kept is detail else _bounded_detail(kept, note, bounded)
     final = _finished("detail", bounded, candidate)
+    if _parses(bounded) and (final == _FIELD_REDACTED or not _parses(final)):
+        # The passes read a JSON detail as plain text, where a key and its value can read as one
+        # credential span, as ``"session": "ref"`` does, and the result no longer parses. Each
+        # value is then finished on its own, and the whole is held to the same bar.
+        return _finished_json_values("detail", bounded) or json.dumps(_FIELD_REDACTED)
     if final == _FIELD_REDACTED:
         return _bounded_detail(_FIELD_REDACTED, note, bounded)
-    if final != bounded and _parses(bounded) and not _parses(final):
-        return json.dumps(_FIELD_REDACTED)
     return final
+
+
+class _KeyChanged(Exception):
+    """A JSON detail's key that the passes would rewrite; see :func:`_finished_json_values`."""
+
+
+def _finished_json_values(key: str, text: str) -> str | None:
+    """``text``, a JSON text, with each string value in it finished on its own by
+    :func:`_finished`, re-encoded by ``json.dumps``'s defaults, except that a value whose pair
+    with its key the passes rewrite ships as :data:`_FIELD_REDACTED`. ``None`` where that result shows
+    a word, counted, beyond what the modelled sinks leave of ``text`` as the member ``key``
+    (:func:`_within_bar`), where a key in it is text the passes would rewrite, or where the nest
+    is too deep to walk. A value read alone loses the context of the key before it, so the bar
+    over the whole text is what holds it to the chain's reading."""
+
+    def walk(node: object) -> object:
+        if isinstance(node, str):
+            return _finished(key, node, _scrub_field(node))
+        if isinstance(node, list):
+            return [walk(v) for v in node]
+        if isinstance(node, dict):
+            if any(_settled(k) != k for k in node):
+                raise _KeyChanged
+            # A string value whose pair with its key the passes rewrite, as they do
+            # ``"password": "..."``, is hidden whole: read alone it would lose that key.
+            return {
+                k: _FIELD_REDACTED
+                if isinstance(v, str) and _settled(pair := json.dumps({k: v})) != pair
+                else walk(v)
+                for k, v in node.items()
+            }
+        return node
+
+    try:
+        candidate = json.dumps(walk(json.loads(text)))
+    except (_KeyChanged, RecursionError):
+        return None
+    shown = scrub_control_chars(json.dumps(candidate, ensure_ascii=False)[1:-1])
+    return candidate if _within_bar(key, (text,), shown) else None
 
 
 def _tee_line(record: dict[str, object]) -> str:
@@ -488,8 +558,13 @@ def _tee_line(record: dict[str, object]) -> str:
         key = max(spelled, key=lambda k: spelled[k])
         value = str(fields[key] or "")
         keep = len(value) * max(spelled[key] - excess, 0) // spelled[key]
-        cut = clamp_untrusted(value, window=keep)
+        # Cut from the record's own text, so a field cut twice carries one note counting all of
+        # what was dropped, not a note for the last cut alone.
+        cut = clamp_untrusted(str(record[key] or ""), window=keep)
         fields[key] = cut if len(cut) < len(value) else _FIELD_REDACTED
+    line = scrub_control_chars(json.dumps(fields, ensure_ascii=False))
+    if len(line) <= _REDACT_WINDOW:
+        return line
     hidden = {k: _FIELD_REDACTED for k in _TEXT_FIELDS if record[k] is not None}
     return scrub_control_chars(json.dumps({**record, **hidden}, ensure_ascii=False))
 
@@ -643,7 +718,7 @@ def emit_audit_tee(
             # ``is None``, not truthiness: the chain's MAC tells "" from None, so the copy must.
             scrubbed["detail"] = None if tee_detail is None else _finished_detail(tee_detail)
         except Exception as exc:  # noqa: BLE001 - no filter reads this line, so never ship it raw
-            _log_scrub_fault(exc)
+            _log_record_fault(exc)
             scrubbed = {
                 k: None if v is None else _FIELD_REDACTED
                 for k, v in {**texts, "detail": tee_detail}.items()

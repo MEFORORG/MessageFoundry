@@ -1059,11 +1059,17 @@ def test_a_seeded_fuzz_shows_no_word_the_chain_hides_and_always_parses() -> None
 
 
 def test_a_detail_hidden_whole_keeps_its_json_and_its_bound_note(monkeypatch) -> None:
-    """A JSON detail hidden whole stays JSON, and a long one keeps its bound note. Synthetic."""
+    """A JSON detail hidden whole stays JSON, and a long one keeps its bound note. Synthetic.
+    Since review round-05a577f4 a JSON detail the scrub hides whole is finished value by value,
+    so with every value hidden it ships its keys and no value."""
     from messagefoundry.redaction import safe_text_bound
 
     monkeypatch.setattr(audit_tee, "_finished", lambda *_a: audit_tee._FIELD_REDACTED)
-    assert json.loads(audit_tee._finished_detail(json.dumps({"e": "x"}))) == "[redacted]"
+    assert json.loads(audit_tee._finished_detail(json.dumps({"e": "x"}))) == {"e": "[redacted]"}
+    assert json.loads(audit_tee._finished_detail(json.dumps(["x", "y"]))) == [
+        "[redacted]",
+        "[redacted]",
+    ]
     long = "word " * 14000
     _head, note = safe_text_bound(long)
     assert note and audit_tee._finished_detail(long) == "[redacted]" + note
@@ -2128,3 +2134,62 @@ def test_a_private_key_body_in_actor_does_not_ship(monkeypatch, capsys) -> None:
     (line,) = _tee_lines([{"actor": _SYNTHETIC_KEY_BLOCK}], capsys)
     assert _KEY_BODY not in line
     assert json.loads(line.split("messagefoundry.audit: ", 1)[1])["row_hash"] == _HASH
+
+
+def test_a_json_detail_keeps_its_plain_keys_when_one_pair_reads_as_a_credential(
+    monkeypatch,
+) -> None:
+    """Review round-05a577f4: the passes read ``"session": "ref"`` in a JSON detail as one
+    credential span, the result did not parse, and the whole detail shipped as ``"[redacted]"``,
+    losing ``outcome`` too. Now only that pair's value is hidden. Synthetic values."""
+    cases: list[dict[str, str | None]] = [
+        {"detail": json.dumps({"outcome": "revoked", "session": "a1b2c3d4e5f6"})},
+        {"detail": json.dumps({"password": "hunter2", "path": "/x"})},
+    ]
+    first, second = (
+        json.loads(json.loads(ln)["detail"])
+        for ln in _raw_tee_lines(cases, monkeypatch, scrub=True)
+    )
+    assert first == {"outcome": "revoked", "session": "[redacted]"}
+    assert second == {"password": "[redacted]", "path": "/x"}
+
+
+def test_a_record_fault_logs_even_after_a_field_fault_was_logged(monkeypatch, caplog) -> None:
+    """Review round-05a577f4: a fault that hides every text field has its own once-per-process
+    warning, so an earlier single-field fault cannot silence it."""
+
+    def boom(_text: str) -> str:
+        raise RuntimeError("synthetic")
+
+    monkeypatch.setattr(audit_tee, "_FIELD_SCRUB_FAULT_LOGGED", True)
+    monkeypatch.setattr(audit_tee, "_RECORD_SCRUB_FAULT_LOGGED", False)
+    monkeypatch.setattr(audit_tee, "_chain_message_passes", boom)
+    with caplog.at_level(logging.WARNING, logger=audit_tee.log.name):
+        (line,) = _raw_tee_lines([{"actor": "alice"}], monkeypatch, scrub=True)
+    assert json.loads(line)["actor"] == "[redacted]"
+    (record,) = [r for r in caplog.records if "every text field" in r.getMessage()]
+    assert "RuntimeError" in record.getMessage() and record.exc_info is None
+
+
+def test_a_field_cut_more_than_once_counts_all_it_dropped() -> None:
+    """Review round-05a577f4: each later cut counted only its own drop. The note now counts what
+    the record's own text lost. Synthetic values."""
+    value = ("a b " + chr(0x7F)) * 20000
+    line = audit_tee._tee_line(
+        {
+            "event": "audit",
+            "ts": 1.0,
+            "action": "x",
+            "actor": value,
+            "channel_id": None,
+            "client": None,
+            "row_id": 1,
+            "seq": 1,
+            "row_hash": _HASH,
+            "detail": None,
+        }
+    )
+    actor = json.loads(line)["actor"]
+    match = re.search(r"dropped ([\d_]+) more", actor)
+    assert match is not None, actor[-120:]
+    assert int(match.group(1).replace("_", "")) >= len(value) - len(actor)
