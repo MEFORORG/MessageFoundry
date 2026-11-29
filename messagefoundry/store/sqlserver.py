@@ -2402,15 +2402,17 @@ def _append_channel_scope_exact(
     """:func:`_append_channel_scope` for a channel column on the database default collation
     (BACKLOG #5659). That compares case-insensitively on a default install, so a scope naming
     ``IB_A`` would also match a channel ``ib_a`` and return its rows. The scope stays an ``IN``
-    on the column, so a seek on the column can still serve it, and each name is matched again
-    under ``Latin1_General_100_BIN2``, which compares case- and accent-exactly. SQL Server still
+    on the column, with the equality a seek needs, and each name is matched again under
+    ``Latin1_General_100_BIN2``, which compares case- and accent-exactly. Whether the server's
+    plan seeks for this form is not measured here. SQL Server still
     pads trailing spaces for ``=`` under every collation, so ``IB_A `` passes a scope naming
     ``IB_A`` here and not on SQLite or Postgres. ``column`` is a code-controlled literal.
 
     Each name is bound once, never formatted: the ``IN`` reads a ``VALUES`` list whose rows are
     the bound names, and the binary match correlates on that same row, so a scope of n names costs
-    n parameters, as :func:`_append_channel_scope` does, and the 2100-parameter request limit
-    allows the scope size it allows there. The names were bound twice before, which halved it.
+    n parameters, as :func:`_append_channel_scope` does, so the 2100-parameter request limit,
+    less the caller's other parameters, allows the scope size it allows there. The names were
+    bound twice before, which halved it.
     ``VALUES`` is used rather than ``OPENJSON``, which would cost one parameter but fails below
     database compatibility level 130, a level the store still opens."""
     if not allowed_channels:

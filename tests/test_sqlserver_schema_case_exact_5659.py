@@ -56,13 +56,14 @@ def test_a_dead_letter_scope_also_matches_its_names_under_bin2() -> None:
 
 
 def test_a_scope_binds_each_name_once_so_2000_channels_fit_the_parameter_limit() -> None:
-    """The exact match bound every name twice, so 1,051 names went over SQL Server's 2,100
-    parameter limit where main had allowed 2,100 (the Lander's hold on PR 3454). A scope of
-    2,000 names now costs 2,000 parameters, as the plain scope does."""
+    """The exact match bound every name twice, so a scope of 1,051 names went over SQL Server's
+    2,100-parameter request limit, where on main a scope stayed under it up to 2,100 names less
+    the caller's other parameters (the Lander's hold on PR 3454). A scope of 2,000 names now costs
+    2,000 parameters, as the plain scope does. The SQL text meets a live server only on the
+    hosted SQL Server leg."""
     names = [f"IB_{i:04d}" for i in range(2000)]
     where, params = SqlServerStore._message_filter(None, None, None, None, names)
-    assert len(params) == 2000 and where.count("?") == len(params)
-    assert len(params) <= 2100
+    assert len(params) == 2000 and where.count("?") == len(params)  # 4,000 at the held head
     clauses: list[str] = []
     bound: list[object] = []
     sqlserver_module._append_channel_scope_exact(clauses, bound, "connection", names)

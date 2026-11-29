@@ -574,8 +574,8 @@ async def test_a_cancelled_batch_dead_letter_write_does_not_say_it_failed(
 @pytest.mark.parametrize(
     ("raised", "wording"),
     [
-        (OSError("synthetic store fault"), "the dead-letter write failed"),
-        (asyncio.CancelledError(), "outcome is unknown"),
+        (OSError, "the dead-letter write failed"),
+        (asyncio.CancelledError, "outcome is unknown"),
     ],
     ids=["failed", "cancelled"],
 )
@@ -583,13 +583,13 @@ async def test_the_single_row_dead_letter_write_line_words_how_it_raised(
     store: MessageStore,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
-    raised: BaseException,
+    raised: type[BaseException],
     wording: str,
 ) -> None:
     caplog.set_level(logging.WARNING, logger=LOGGER)
 
     async def raises(*_a: object, **_kw: object) -> bool:
-        raise raised
+        raise raised()  # a fresh instance per run, so no traceback outlives the test
 
     monkeypatch.setattr(store, "dead_letter_now", raises)
     body = _adt(1)
@@ -602,12 +602,12 @@ async def test_the_single_row_dead_letter_write_line_words_how_it_raised(
     runner._destinations[OUT] = cast(DestinationConnector, _Crashes())
     runner._retry[OUT] = RetryPolicy()
     runner._simulate[OUT] = False
-    with pytest.raises(type(raised)):
+    with pytest.raises(raised):
         await runner._process_delivery_item(OUT, item)
 
     lines = [r.getMessage() for r in caplog.records if "the dead-letter write" in r.getMessage()]
     (line,) = lines
     assert wording in line and "RuntimeError" in line and item.id in line
-    if isinstance(raised, asyncio.CancelledError):
+    if raised is asyncio.CancelledError:
         assert "failed" not in line
     _assert_no_token(caplog.records)
