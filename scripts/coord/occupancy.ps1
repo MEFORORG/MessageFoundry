@@ -358,7 +358,7 @@ function Get-NestedUnplaceableReason {
         }
     }
     catch {
-        return "cwd could not be checked for a deregistered checkout nested in the listed worktree $($MatchNorm): $($_.Exception.Message)"
+        return "cwd could not be checked for a deregistered checkout nested in the listed worktree $($MatchNorm): $($_.Exception.Message) Check the named record and its cwd, then run again"
     }
     return ''
 }
@@ -467,7 +467,7 @@ function Get-WorktreeOccupancy {
         # left every count, which is the shape this fence exists to refuse on. IsPathRooted accepts
         # both drive-relative forms; IsPathFullyQualified, as remove.ps1 uses, does not.
         if ($rawCwd -isnot [string] -or -not [System.IO.Path]::IsPathFullyQualified($rawCwd)) {
-            $faults += [pscustomobject]@{ File = $e.File; Why = 'cwd in the record is not a fully qualified path, so it cannot be placed in any worktree' }
+            $faults += [pscustomobject]@{ File = $e.File; Why = 'cwd in the record is not a fully qualified path, so it cannot be placed in any worktree. Check the named record, then run again' }
             continue
         }
         $recCwd = $rawCwd
@@ -507,7 +507,7 @@ function Get-WorktreeOccupancy {
             # throw. It is a fault now, so the run still refuses, through Available rather than a
             # crash; the row below also vetoes the worktree it sits in as UNREADABLE.
             if (Test-RecordStartedAtUnusable $e.Record) {
-                $faults += [pscustomobject]@{ File = $e.File; Why = "record's startedAt is present but not a usable time, so the session in it cannot be fenced" }
+                $faults += [pscustomobject]@{ File = $e.File; Why = "record's startedAt is present but not a usable time, so the session in it cannot be fenced. Check the named record, then run again" }
             }
             $placed += [pscustomobject]@{ Entry = $e; Match = $match }
             continue
@@ -555,18 +555,19 @@ function Get-WorktreeOccupancy {
         catch { $live = @{ State = "UNREADABLE"; Detail = "record could not be fenced: $($_.Exception.Message)" } }
 
         $matchNorm = ConvertTo-Norm $match.Path
-        $sid = [string](Get-RecordField $rec 'sessionId')
+        # Read in place, not through Get-RecordField, which unrolls [["<id>"]] on return: that record
+        # then read as the plain id, and the seat lock took it for the caller's own session.
+        $sidProp = $rec.PSObject.Properties['sessionId']
+        $sid = if ($sidProp) { [string]$sidProp.Value } else { '' }
         # A non-numeric pid would throw on this cast; keep it reportable rather than letting the cast
         # take the whole caller down. A pid held in a list reports 0, as origin/main's [int] cast of
-        # the array did, and vetoes as UNREADABLE: read through Get-RecordField it unrolls to the real
-        # pid, and a caller that drops its OWN process by this Pid, as the seat lock's handover does,
-        # would then take another session's record for its own (BACKLOG #5599).
+        # the array did, and the record keeps the state its own fence gave it: read through
+        # Get-RecordField the list unrolls to the real pid, and a caller that drops its OWN process
+        # by this Pid, as the seat lock's handover does, would then take another session's record
+        # for its own (BACKLOG #5599).
         $recPid = 0
         if (-not (Test-RecordFieldIsList $rec 'pid')) {
             try { $recPid = [int](Get-RecordField $rec 'pid') } catch { $recPid = 0 }
-        }
-        elseif (-not (Test-OccupancyVeto ([string]$live.State))) {
-            $live = @{ State = 'UNREADABLE'; Detail = "record's pid is a list, not one pid, so it cannot be fenced" }
         }
         # A startedAt that is missing, not a number or out of range reports '' rather than throwing
         # out of the whole roster (BACKLOG #5599, S33-78). One that is PRESENT but unusable, a list

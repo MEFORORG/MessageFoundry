@@ -33,6 +33,8 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -116,9 +118,10 @@ class Fixture:
         f.write_text(json.dumps(rec), encoding="utf-8")
         return f
 
-    def occupancy(self, *, strict: bool = False) -> dict[str, Any]:
+    def occupancy(self, *, strict: bool = False, stop: bool = False) -> dict[str, Any]:
         ps = (
             ("Set-StrictMode -Version Latest; " if strict else "")
+            + ("$ErrorActionPreference = 'Stop'; " if stop else "")
             + f". '{self.box / 'occupancy.ps1'}'; "
             f"Get-WorktreeOccupancy -Repo '{self.repo}' -ConfigRoot '{self.root}' "
             "| ConvertTo-Json -Depth 6"
@@ -508,11 +511,16 @@ def test_a_missing_or_unusable_cwd_is_a_fault(fx: Fixture, strict: bool) -> None
 _VETO = {"LIVE", "UNVERIFIED", "UNREADABLE"}
 
 
-def _own_start_ms() -> int:
-    """This pytest process's start, in ms, a second later: a record that reads LIVE for its pid."""
+def _start_ms(pid: int) -> int:
+    """A process's start, in ms, a second later: a record that reads LIVE for its pid."""
     import psutil
 
-    return int(psutil.Process(os.getpid()).create_time() * 1000) + 1000
+    return int(psutil.Process(pid).create_time() * 1000) + 1000
+
+
+def _own_start_ms() -> int:
+    """``_start_ms`` for this pytest process."""
+    return _start_ms(os.getpid())
 
 
 @pytest.mark.parametrize("strict", [False, True])
@@ -549,24 +557,19 @@ def test_an_array_pid_is_not_read_as_the_real_pid(fx: Fixture) -> None:
     """``pid: [n]`` came back from ``Get-RecordField`` as a bare n, so the row's Pid read as the real
     pid where origin/main's ``[int]`` cast of the array failed to 0. The seat lock excludes its own
     process by that Pid, so the record could be taken for the caller's own session. The row keeps
-    origin/main's 0, and vetoes as UNREADABLE whatever the pid's own fence says."""
+    origin/main's 0, and the state its own fence gave it: DEAD here, as on origin/main."""
     fx.write_session(cwd=fx.repo, session_id="d2d2d2d2-0202", pid=[never_live_pid()])
 
     occ = fx.occupancy()
 
     [row] = occ["Sessions"]
     assert row["Pid"] == 0, row
-    assert row["State"] in _VETO, row
+    assert row["State"] == "DEAD", row
 
 
-def test_the_seat_lock_does_not_take_an_array_pid_record_for_its_own_session(fx: Fixture) -> None:
-    """The hold's question on ``pid: [own]``, run. ``Get-SeatLockHandoverVeto`` drops a row whose Pid
-    is in its own process chain, which includes this pytest process. With the real pid in the row,
-    a LIVE record of ANOTHER session id in the tree was dropped as this session's own, and the
-    handover went ahead; origin/main read Pid 0 and vetoed it."""
-    fx.write_session(
-        cwd=fx.repo, session_id="d3d3d3d3-0303", pid=[os.getpid()], started_at=_own_start_ms()
-    )
+def _seat_lock_veto(fx: Fixture) -> str:
+    """``Get-SeatLockHandoverVeto``'s answer for the key ``ffffffff-0000``, in brackets: ``[]`` is a
+    clear. It reads the fixture registry and takes no lock."""
     seat_lock = ROOT / "scripts" / "worktree" / "seat-lock.ps1"
     ps = (
         "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'; "
@@ -582,7 +585,20 @@ def test_the_seat_lock_does_not_take_an_array_pid_record_for_its_own_session(fx:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
-    out = proc.stdout.strip()
+    return proc.stdout.strip()
+
+
+def test_the_seat_lock_does_not_take_an_array_pid_record_for_its_own_session(fx: Fixture) -> None:
+    """The hold's question on ``pid: [own]``, run. ``Get-SeatLockHandoverVeto`` drops a row whose Pid
+    is in its own process chain, which includes this pytest process. With the real pid in the row,
+    a LIVE record of ANOTHER session id in the tree was dropped as this session's own, and the
+    handover went ahead; origin/main read Pid 0 and vetoed it."""
+    fx.write_session(
+        cwd=fx.repo, session_id="d3d3d3d3-0303", pid=[os.getpid()], started_at=_own_start_ms()
+    )
+
+    out = _seat_lock_veto(fx)
+
     assert out.startswith("[another session is in this tree: d3d3d3d3"), out
 
 
@@ -628,3 +644,82 @@ def test_the_normalisation_fault_names_an_empty_side_and_a_remedy(fx: Fixture) -
     assert "no listed worktree" in why, why
     assert "''" not in why, why
     assert "Check the named record and both paths, then run again" in why, why
+
+
+# --- Lander hold at b054a441b84: the nested sessionId and the remedies ------------------------------
+
+
+@pytest.fixture
+def outside_pid() -> Iterator[int]:
+    """A live pid OUTSIDE the process chain of the pwsh under test: a child of this pytest process,
+    not one of that pwsh's ancestors. It is this fixture's own process, the only one it stops."""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(900)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        yield proc.pid
+    finally:
+        proc.kill()
+        proc.wait(timeout=30)
+
+
+def test_the_seat_lock_does_not_take_a_nested_array_session_id_for_its_own(
+    fx: Fixture, outside_pid: int
+) -> None:
+    """Item 1 of the hold. ``Get-RecordField`` unrolled ``[["<key>"]]`` to ``["<key>"]``, which casts
+    to the plain id, so ``Get-SeatLockHandoverVeto`` dropped a live peer's row as its own session and
+    the handover went ahead. origin/main reads ``System.Object[]`` there and vetoes. The plain-id
+    control clears, so the refusal comes from the sessionId, not from the pid or the fence."""
+    planted = fx.write_session(
+        cwd=fx.repo,
+        session_id="ffffffff-0000",
+        pid=outside_pid,
+        started_at=_start_ms(outside_pid),
+    )
+    assert _seat_lock_veto(fx) == "[]"
+
+    rec = json.loads(planted.read_text(encoding="utf-8"))
+    rec["sessionId"] = [["ffffffff-0000"]]
+    planted.write_text(json.dumps(rec), encoding="utf-8")
+
+    # LIVE, so the pid was outside the chain and its own fence passed; "System.O" is the short id.
+    assert _seat_lock_veto(fx) == "[another session is in this tree: System.O LIVE]"
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_missing_session_id_reads_as_empty(fx: Fixture, strict: bool) -> None:
+    """The in-place read of a MISSING sessionId answers '' and does not throw under StrictMode."""
+    fx.write_session(cwd=fx.repo, session_id="d7d7d7d7-0707", drop=("sessionId",))
+
+    occ = fx.occupancy(strict=strict)
+
+    assert occ["Available"] is True, occ["Detail"]
+    [row] = occ["Sessions"]
+    assert (row["SessionId"], row["Short"]) == ("", "?"), row
+
+
+def test_the_cwd_started_at_and_nested_check_faults_name_a_remedy(fx: Fixture) -> None:
+    """Item 4 of the hold. Each refusal here is one origin/main did not make, and its text named no
+    remedy. Under ErrorAction Stop, as in remove.ps1 and prune-merged.ps1, a NUL below the listed
+    worktree makes the nested check's ``Test-Path`` throw, so the record reaches that check's catch."""
+    relative = fx.write_session(cwd="relative\\dir", session_id="d8d8d8d8-0808")
+    no_time = fx.write_session(cwd=fx.repo, session_id="d9d9d9d9-0909", started_at=True)
+    nul = fx.write_session(cwd=f"{fx.repo}\\sub\0", session_id="dadadada-0a0a")
+
+    occ = fx.occupancy(stop=True)
+
+    assert occ["Available"] is False, occ
+    assert occ["RecordsUnplaceable"] == 3, occ["UnplaceableFiles"]
+    why = dict(f.split(" -- ", 1) for f in occ["UnplaceableFiles"])
+    assert why[str(relative)] == (
+        "cwd in the record is not a fully qualified path, so it cannot be placed in any worktree. "
+        "Check the named record, then run again"
+    )
+    assert why[str(no_time)] == (
+        "record's startedAt is present but not a usable time, so the session in it cannot be "
+        "fenced. Check the named record, then run again"
+    )
+    assert why[str(nul)].startswith("cwd could not be checked for a deregistered checkout nested")
+    assert why[str(nul)].endswith(" Check the named record and its cwd, then run again")

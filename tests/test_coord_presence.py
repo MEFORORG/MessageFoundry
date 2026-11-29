@@ -519,6 +519,11 @@ def test_a_record_the_fence_cannot_convert_makes_its_repository_unavailable(
     proc = run_raw(repo, config_root, "-Fleet", "-Json")  # run_raw asserts rc 0
     assert "UNAVAILABLE" in proc.stderr, proc.stderr
     assert "startedAt is present but not a usable time" in proc.stderr, proc.stderr
+    # The record IS placed, so the count is of faults, not of records that "could not be placed".
+    assert (
+        "1 fault(s) in session records that could not be placed or fenced, so the roster is "
+        "incomplete: " in proc.stderr
+    ), proc.stderr
     states = {r["Short"]: r["State"] for r in json.loads(proc.stdout)}
     assert "b8b8b8b8" in states, states
     # The record that used to throw is still listed, and in a veto state.
