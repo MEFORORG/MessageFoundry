@@ -123,7 +123,8 @@ class AnchorOutcome:
 #: THE DISCLOSURE RULE, stated once where the type is defined. The ASVS VOCABULARY is public: anchor,
 #: scorecard, verifier, stale. The CONTENT is not. A path-to-requirement map enumerates what is
 #: covered over a closed domain, so publishing it hands out the gaps by subtraction. This module
-#: therefore reports COUNTS and FILE PATHS and never a requirement identifier, a verdict, or a
+#: therefore reports COUNTS and FILE PATHS (and, on a refusal, an exception's class and the code
+#: locations it failed at) and never a requirement identifier, a verdict, or a
 #: coverage figure -- and there is deliberately no flag to opt back in, because the safe place to read
 #: per-row detail is the verifier, run where the record lives.
 #:
@@ -321,20 +322,33 @@ def _refuse_unreadable(scorecard: Path, exc: BaseException) -> int:
     )
 
 
-#: How many of the innermost traceback frames a refusal names. Enough to reach the failing call
-#: through ``_measure`` and a helper or two; a bound so a deep stack cannot flood the log.
+#: How many frames a refusal names. Past it, the two outermost (``main`` and ``_measure``) and the
+#: innermost rest are kept, so a deep stdlib tail cannot push this module's own frames out and a
+#: deep stack cannot flood the log.
 _FRAMES_NAMED = 8
 
 
 def _where(exc: BaseException) -> str:
-    """The innermost frames as ``file:function:line``, innermost last.
+    """The traceback's frames as ``file:function:line``, outermost first.
 
     A frame's location is CODE, not record content: a module's base name, a function name and a line
     number. The directory is dropped because it is the runner's checkout path, which says nothing
-    about the defect.
+    about the defect. Read from the frames directly rather than through ``traceback.extract_tb``,
+    which obeys ``sys.tracebacklimit`` (``0`` would name nothing) and reads every source line.
     """
-    frames = traceback.extract_tb(exc.__traceback__)[-_FRAMES_NAMED:]
-    return " > ".join(f"{Path(f.filename).name}:{f.name}:{f.lineno}" for f in frames) or "unknown"
+    # THIS RUNS INSIDE THE LAST-RESORT GUARD, so it must not raise: an exception here would escape
+    # main and exit 1, the findings code, which is the inversion the guard exists to prevent.
+    try:
+        names = [
+            f"{Path(frame.f_code.co_filename).name}:{frame.f_code.co_name}:"
+            f"{'?' if lineno is None else lineno}"
+            for frame, lineno in traceback.walk_tb(exc.__traceback__)
+        ]
+        if len(names) > _FRAMES_NAMED:
+            names = [*names[:2], "...", *names[2 - _FRAMES_NAMED :]]
+        return " > ".join(names) or "unknown"
+    except Exception:
+        return "unknown"
 
 
 def _refuse_unfinished(exc: BaseException) -> int:
@@ -342,7 +356,7 @@ def _refuse_unfinished(exc: BaseException) -> int:
 
     Its message can quote a path or a line of what was being read, and this output goes to a public
     log, so it stays behind for the same reason :func:`_refuse_unreadable` withholds the reader's.
-    The frames are kept: the guard in :func:`main` is broad, so a defect in this module lands here
+    The frames are named: the guard in :func:`main` is broad, so a defect in this module lands here
     too, and a class name alone gives nobody a file or a line to start from.
     """
     return _refuse(

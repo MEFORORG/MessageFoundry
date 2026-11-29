@@ -537,7 +537,66 @@ def test_a_defect_after_the_record_loads_names_where_it_failed(
 
     _assert_instrument_refusal(code, out, "KeyError")
     assert f"{Path(__file__).name}:_defective_summarise:" in out, out
+    assert "anchor_report.py:main:" in out, out
     assert "anchor_report.py:_measure:" in out, out
+    # The directory is the runner's checkout path, not a location in the code.
+    assert str(Path(__file__).parent) not in out, out
+    assert str(root.parent) not in out, out
+
+
+def test_a_deep_failure_keeps_the_outer_frames_and_the_failing_one(
+    tree: tuple[Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RED when: a deep stack loses either the failing call or this module's own entry frames, or
+    names every frame of it."""
+    root, record = tree
+
+    def _descend(depth: int) -> list[str]:
+        if depth == 0:
+            return _innermost_failure()
+        return _descend(depth - 1)
+
+    def _innermost_failure() -> list[str]:
+        raise KeyError(SENTINEL_ID)
+
+    monkeypatch.setattr("anchor_report.summarise", lambda *_a, **_k: _descend(20))
+    monkeypatch.setattr(sys, "tracebacklimit", 0, raising=False)
+
+    code, out = _run(["--scorecard", str(record), "--root", str(root)], capsys)
+
+    _assert_instrument_refusal(code, out, "KeyError")
+    where = out.split(", at ", 1)[1].split("). ", 1)[0]
+    frames = where.split(" > ")
+    assert frames[0].startswith("anchor_report.py:main:"), where
+    assert frames[1].startswith("anchor_report.py:_measure:"), where
+    assert frames[2] == "...", where
+    assert frames[-1].startswith(f"{Path(__file__).name}:_innermost_failure:"), where
+    assert len(frames) == 9, where
+
+
+def test_a_failure_to_name_the_frames_still_exits_2(
+    tree: tuple[Path, Path],
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RED when: the frame naming raises inside the last-resort guard and the run exits 1."""
+    root, record = tree
+
+    def _defective_summarise(*_args: object, **_kwargs: object) -> list[str]:
+        raise KeyError(SENTINEL_ID)
+
+    def _broken_walk(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError(SENTINEL_ID)
+
+    monkeypatch.setattr("anchor_report.summarise", _defective_summarise)
+    monkeypatch.setattr("anchor_report.traceback.walk_tb", _broken_walk)
+
+    code, out = _run(["--scorecard", str(record), "--root", str(root)], capsys)
+
+    _assert_instrument_refusal(code, out, "KeyError")
+    assert "at unknown" in out, out
 
 
 def test_a_refusal_with_no_usable_stderr_still_exits_2(
