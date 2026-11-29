@@ -349,7 +349,7 @@ def test_a_canonical_entry_elsewhere_is_ignored(monkeypatch: pytest.MonkeyPatch,
     ],
 )
 def test_a_non_canonical_path_exits_2(monkeypatch: pytest.MonkeyPatch, template: str) -> None:
-    """Each of these could otherwise be read as the required file, so the payload is refused."""
+    """Each of these could otherwise be read as the required file, so the entry is refused: exit 2."""
     entries = _active_entries()
     name = Path(str(entries[0]["path"])).name
     entries[0] = {**entries[0], "path": template.format(name=name)}
@@ -482,6 +482,108 @@ def test_every_stray_path_is_named(
     err = capsys.readouterr().err
     for stray in strays:
         assert f"workflow path {stray!r} is not canonical" in err, err
+
+
+def test_a_later_fault_does_not_drop_a_stray_or_a_finding(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A conflicting repeat and a malformed entry after a stray: all three are named, and the finding.
+
+    Raising at the first such fault would drop the strays already seen and the sweep's findings, so
+    each would surface only on a later run, once the one before it cleared.
+    """
+    entries = _active_entries()
+    disabled = Path(str(entries[0]["path"])).name
+    conflicted = Path(str(entries[1]["path"])).name
+    entries[0] = {**entries[0], "state": "disabled_manually"}
+    stray = ".github/workflows/a b.yml"
+    later = [
+        {**entries[1], "state": "disabled_manually"},
+        {"path": "   ", "state": "active"},
+    ]
+    _stub_gh(
+        monkeypatch,
+        json.dumps(
+            [{"workflows": [{"path": stray, "state": "active"}]}, {"workflows": [*entries, *later]}]
+        ),
+    )
+    assert main(["--repo", "owner/name"]) == 2
+    err = capsys.readouterr().err
+    assert f"workflow path {stray!r} is not canonical" in err, err
+    assert f"workflow {conflicted} is listed with conflicting states" in err, err
+    assert "lacks a usable `path` or `state`" in err, err
+    assert f"{disabled}  [state='disabled_manually']" in err, err
+
+
+def test_the_findings_print_before_the_faults(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """GitHub caps a step's error annotations, so strays printed first could crowd out a finding."""
+    entries = _active_entries()
+    name = Path(str(entries[0]["path"])).name
+    entries[0] = {**entries[0], "state": "disabled_manually"}
+    strays = [{"path": f".github/workflows/s {i}.yml", "state": "active"} for i in range(12)]
+    _stub_gh(monkeypatch, json.dumps([{"workflows": [*strays, *entries]}]))
+    assert main(["--repo", "owner/name"]) == 2
+    err = capsys.readouterr().err
+    assert err.index(f"{name}  [state='disabled_manually']") < err.index("is not canonical"), err
+
+
+def test_only_strays_is_not_reported_as_zero_workflows(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The API returned workflows, so the ZERO-workflows line would point at the wrong cause."""
+    strays = [".github/workflows/a b.yml", ".github/workflows/c d.yml"]
+    _stub_gh(
+        monkeypatch, json.dumps([{"workflows": [{"path": s, "state": "active"} for s in strays]}])
+    )
+    assert main(["--repo", "owner/name"]) == 2
+    err = capsys.readouterr().err
+    assert "ZERO workflows" not in err, err
+    assert "not present on the server" in err, err
+    for stray in strays:
+        assert f"workflow path {stray!r} is not canonical" in err, err
+
+
+def test_a_stray_repeated_by_a_page_shift_is_named_once(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One annotation per stray, so a page shift does not spend the step's annotation budget twice."""
+    odd = {"path": ".github/workflows/a b.yml", "state": "active"}
+    _stub_gh(
+        monkeypatch, json.dumps([{"workflows": [odd]}, {"workflows": [odd, *_active_entries()]}])
+    )
+    assert main(["--repo", "owner/name"]) == 2
+    assert capsys.readouterr().err.count("is not canonical") == 1
+
+
+def test_a_faulty_required_entry_does_not_hide_a_disabled_one(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A fault on one required file's entry leaves it absent; another file's disabled state still prints."""
+    entries = _active_entries()
+    disabled = Path(str(entries[1]["path"])).name
+    entries[0] = {**entries[0], "path": f".github/workflows/ {Path(str(entries[0]['path'])).name}"}
+    entries[1] = {**entries[1], "state": "disabled_manually"}
+    _stub_gh(monkeypatch, json.dumps([{"workflows": entries}]))
+    assert main(["--repo", "owner/name"]) == 2
+    err = capsys.readouterr().err
+    assert f"{disabled}  [state='disabled_manually']" in err, err
+    assert "not present on the server" in err, err
+
+
+def test_a_conflict_listed_active_first_still_reports_the_disabled_record(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The sweep reads the non-active record of a conflicting required file, not the first seen."""
+    entries = _active_entries()
+    name = Path(str(entries[0]["path"])).name
+    later = {**entries[0], "state": "disabled_manually"}
+    _stub_gh(monkeypatch, json.dumps([{"workflows": entries}, {"workflows": [later]}]))
+    assert main(["--repo", "owner/name"]) == 2
+    err = capsys.readouterr().err
+    assert f"{name}  [state='disabled_manually']" in err, err
+    assert f"workflow {name} is listed with conflicting states" in err, err
 
 
 def test_a_stray_path_with_no_finding_prints_no_success_line(

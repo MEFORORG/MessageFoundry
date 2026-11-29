@@ -162,19 +162,21 @@ def _direct_workflow_file(path: str) -> str | None:
 
 def _workflow_states(
     repo: str | None, states_json: Path | None, required: Collection[str]
-) -> tuple[dict[str, str], list[RuntimeError]]:
-    """``{filename: state}`` of the direct workflow files, and one refusal per path refused.
+) -> tuple[dict[str, str], list[str]]:
+    """``{filename: state}`` of the direct workflow files, and each distinct entry fault once.
 
-    A path that ``_direct_workflow_file`` refuses, even one directly in ``.github/workflows``, is
-    RETURNED as a refusal rather than raised, so one stray workflow cannot stop the sweep and hide a
-    real finding on the required files (BACKLOG #5869); the caller still exits 2 on any refusal.
-    Raises ``RuntimeError`` at least on an unreadable payload, a malformed entry, or a conflicting
-    repeat on a required file.
+    A FAULT is an entry that cannot be read safely: a malformed one, a path ``_direct_workflow_file``
+    refuses (even one directly in ``.github/workflows``), or a repeat that disagrees on a required
+    file. Each is the ``repr`` of the ``RuntimeError`` that names it. They are RETURNED rather than
+    raised so that one stray workflow cannot stop the sweep and hide a real finding on the required
+    files (BACKLOG #5869); the caller still exits 2 on any fault. Raises at least ``RuntimeError`` on
+    a payload of the wrong shape or a failed ``gh`` read, and ``ValueError`` or ``OSError`` on an
+    unreadable ``--states-json`` file.
 
     Keyed on the FILENAME rather than the display name: the display name is what ``workflow_run``
     matches on, but a required context resolves to a FILE, and two workflows may legitimately share a
     display name (this repo has two called "CodeQL"). ``required`` names the files a required context
-    resolves to, the only ones whose conflicting repeat is refused.
+    resolves to, the only ones whose conflicting repeat is a fault.
     """
     if states_json is not None:
         payload = json.loads(states_json.read_text(encoding="utf-8"))
@@ -183,27 +185,93 @@ def _workflow_states(
         # parse. gh requests 100 per page here, so that would start at more than 100 workflows.
         route = f"repos/{repo or '{owner}/{repo}'}/actions/workflows"
         payload = gh_api(["--paginate", "--slurp", route])
-    # A repeat that disagrees on a required file is refused.
     states: dict[str, str] = {}
-    refused: list[RuntimeError] = []
-    for path, state in map(_workflow_state, _workflow_entries(payload)):
+    # A dict, so an entry a page shift repeats is named once.
+    faults: dict[str, None] = {}
+    for entry in _workflow_entries(payload):
         try:
+            path, state = _workflow_state(entry)
             name = _direct_workflow_file(path)
         except RuntimeError as exc:
-            # A refused path contributes no state, so it cannot stand in for a required file: a
-            # mangled spelling of one leaves that file absent here, which the sweep reports.
-            refused.append(exc)
+            if type(exc) is not RuntimeError:
+                raise  # a RecursionError or the like is a broken read, not one bad entry
+            # A faulty entry contributes no state, so it cannot stand in for a required file.
+            faults[repr(exc)] = None
             continue
-        if name is not None and states.setdefault(name, state) != state and name in required:
-            raise RuntimeError(f"workflow {name} is listed with conflicting states")
-    return states, refused
+        if name is None:
+            continue
+        known = states.setdefault(name, state)
+        if known != state and name in required:
+            faults[repr(RuntimeError(f"workflow {name} is listed with conflicting states"))] = None
+            # Sweep the non-active record, so a disabled listing is still a finding beside the fault.
+            if known == _RUNNABLE:
+                states[name] = state
+    return states, list(faults)
 
 
-def _print_unread(exc: Exception) -> None:
-    """The one wording for a workflow state that could not be read, aborted or refused."""
+def _print_unread(detail: str) -> None:
+    """The one wording for a workflow state that could not be read: an abort or an entry's fault."""
     print(
-        f"::error::could not read workflow state ({exc!r}). Treating as a FAILURE.", file=sys.stderr
+        f"::error::could not read workflow state ({detail}). Treating as a FAILURE.",
+        file=sys.stderr,
     )
+
+
+def _sweep(
+    contexts: list[str],
+    resolved: dict[str, tuple[str, str] | None],
+    states: dict[str, str],
+) -> int:
+    """Print every finding on the required contexts, of both kinds; 1 if there is any, else 0."""
+    unreachable: list[str] = []
+    unresolved: list[str] = []
+    checked = 0
+    for ctx in contexts:
+        where = resolved[ctx]
+        if where is None:
+            unresolved.append(ctx)
+            continue
+        workflow = where[0]
+        state = states.get(workflow)
+        if state is None:
+            unresolved.append(f"{ctx} (workflow {workflow} not present on the server)")
+            continue
+        checked += 1
+        if state != _RUNNABLE:
+            # !r because the value is server data, and a raw newline would start a new `::` command.
+            unreachable.append(f"{ctx}  ->  {workflow}  [state={state!r}]")
+
+    # Liveness receipt: report what was EXAMINED. "no unreachable contexts" and "nothing was checked"
+    # are otherwise indistinguishable from the exit code.
+    print(f"required-workflow-state: checked {checked} of {len(contexts)} required contexts")
+
+    for item in unresolved:
+        print(
+            f"::error::required context resolves to no runnable workflow: {item}",
+            file=sys.stderr,
+        )
+
+    if unreachable:
+        # THE VAULT SHAPE, called out by name. When EVERY required context is unreachable, no pull
+        # request can merge at all, and the only visible symptom is that PRs hang — which reads as
+        # flakiness, not misconfiguration. Say the diagnosis out loud so nobody spends a day on it.
+        if len(unreachable) == checked and not unresolved:
+            print(
+                "::error::EVERY required context belongs to a non-active workflow. NO pull request can "
+                "merge — each required check will hang as 'Expected — waiting for status to be "
+                "reported' forever. This presents as 'CI is stuck'; it is branch protection pointing at "
+                "workflows GitHub will not run. Measured in this exact state on the vault repo "
+                "(2026-07-30), where every merge had silently been riding admin bypass.",
+                file=sys.stderr,
+            )
+        for item in unreachable:
+            print(f"::error::{item}", file=sys.stderr)
+        print(
+            "\nRe-enable the workflow (`gh workflow enable <file>`), or remove the context from branch "
+            "protection AND .github/required-contexts.txt — deliberately, in a reviewed diff.",
+            file=sys.stderr,
+        )
+    return 1 if unresolved or unreachable else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -240,18 +308,14 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         required = {where[0] for where in resolved.values() if where is not None}
-        states, refused = _workflow_states(args.repo, args.states_json, required)
+        states, faults = _workflow_states(args.repo, args.states_json, required)
     except (RuntimeError, ValueError, subprocess.SubprocessError, OSError) as exc:
         # FAIL CLOSED. "We could not read workflow state" must never read as "every workflow is fine" —
         # that is the same blindness this script exists to catch, one level up. ValueError covers both
         # JSONDecodeError and UnicodeDecodeError; RuntimeError covers RecursionError from deep JSON.
-        _print_unread(exc)
+        _print_unread(repr(exc))
         return 2
-    # Still exit 2 on a refused path, but only after the sweep, so a refusal cannot hide a finding.
-    floor = 2 if refused else 0
-    for refusal in refused:
-        _print_unread(refusal)
-    if not states:
+    if not states and not faults:
         print(
             "::error::the API returned ZERO workflows in .github/workflows — refusing to report "
             "success.",
@@ -259,62 +323,19 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    unreachable: list[str] = []
-    unresolved: list[str] = []
-    checked = 0
-    for ctx in contexts:
-        where = resolved[ctx]
-        if where is None:
-            unresolved.append(ctx)
-            continue
-        workflow = where[0]
-        state = states.get(workflow)
-        if state is None:
-            unresolved.append(f"{ctx} (workflow {workflow} not present on the server)")
-            continue
-        checked += 1
-        if state != _RUNNABLE:
-            # !r because the value is server data, and a raw newline would start a new `::` command.
-            unreachable.append(f"{ctx}  ->  {workflow}  [state={state!r}]")
-
-    # Liveness receipt: report what was EXAMINED. "no unreachable contexts" and "nothing was checked"
-    # are otherwise indistinguishable from the exit code.
-    print(f"required-workflow-state: checked {checked} of {len(contexts)} required contexts")
-
-    if unresolved:
-        for item in unresolved:
-            print(
-                f"::error::required context resolves to no runnable workflow: {item}",
-                file=sys.stderr,
-            )
-        return max(1, floor)
-
-    if unreachable:
-        # THE VAULT SHAPE, called out by name. When EVERY required context is unreachable, no pull
-        # request can merge at all, and the only visible symptom is that PRs hang — which reads as
-        # flakiness, not misconfiguration. Say the diagnosis out loud so nobody spends a day on it.
-        if len(unreachable) == checked:
-            print(
-                "::error::EVERY required context belongs to a non-active workflow. NO pull request can "
-                "merge — each required check will hang as 'Expected — waiting for status to be "
-                "reported' forever. This presents as 'CI is stuck'; it is branch protection pointing at "
-                "workflows GitHub will not run. Measured in this exact state on the vault repo "
-                "(2026-07-30), where every merge had silently been riding admin bypass.",
-                file=sys.stderr,
-            )
-        for item in unreachable:
-            print(f"::error::{item}", file=sys.stderr)
+    result = _sweep(contexts, resolved, states)
+    # After the findings, because GitHub caps a step's error annotations and strays printed first
+    # could push a real finding out of the summary.
+    for detail in faults:
+        _print_unread(detail)
+    if faults:
+        return 2
+    if result == 0:
         print(
-            "\nRe-enable the workflow (`gh workflow enable <file>`), or remove the context from branch "
-            "protection AND .github/required-contexts.txt — deliberately, in a reviewed diff.",
-            file=sys.stderr,
+            f"required-workflow-state: all {len(contexts)} required contexts belong to active "
+            "workflows."
         )
-        return max(1, floor)
-
-    if floor:
-        return floor
-    print(f"required-workflow-state: all {checked} required contexts belong to active workflows.")
-    return 0
+    return result
 
 
 if __name__ == "__main__":
