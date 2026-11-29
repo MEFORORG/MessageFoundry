@@ -5,14 +5,15 @@ by BOTH adapters (vault BACKLOG #5540, the C0 bytes #8392 items 1, 2 and 4 name)
 
 Item 1. A message that declares a C0 byte as its MSH-2 escape character got that byte past
    ``surrogates._no_control``, which exempts every declared delimiter, in sender text a rule
-   copies, such as the assigning authority (CX.4) an identifier rule keeps.
+   copies, such as the assigning authority (CX.4) an identifier rule keeps. Such a message is
+   now refused whole, with a body-free ``AnonError``.
 Item 2. An OBX-5 value the free-text rule preserves (a coded or numeric value that fits its OBX-2
    type) was written back unchecked, so a C0 byte in it reached the output.
 Item 4. A hex escape such as ``\\X07\\`` or ``\\X09\\`` holds no control byte as written, so no check
    saw it, and a reader that decodes it gets one.
 
-Each is refused with :class:`SurrogateSeparatorRefused`, naming the field and never the value. A
-control row beside each shows what still passes. Every value here is synthetic.
+Items 2 and 4 are refused with :class:`SurrogateSeparatorRefused`, naming the field and never
+the value. A control row beside each shows what still passes. Every value here is synthetic.
 """
 
 from __future__ import annotations
@@ -68,28 +69,33 @@ def _same_on_both(message: str) -> str:
 _C0_ESCAPES = ["\x07", "\x1b", "\x01", "\x1a"]
 
 
-@_SIDES
+_C0_ESCAPE_REFUSAL = "declares a C0 control character as its escape character"
+
+
+@pytest.mark.parametrize("anon", [engine_anon, tee_anon], ids=["engine", "tee"])
 @pytest.mark.parametrize("escape", _C0_ESCAPES, ids=lambda c: f"U+{ord(c):04X}")
-def test_a_declared_c0_escape_character_in_copied_text_is_refused(
-    anon: ModuleType, refused: type[Exception], escape: str
+@pytest.mark.parametrize("cx4", ["HOSP{e}H{e}A", "HOSP"], ids=["in-CX.4", "nowhere-else"])
+def test_a_message_that_declares_a_c0_escape_character_is_refused(
+    anon: ModuleType, escape: str, cx4: str
 ) -> None:
     """Item 1: the identifier rule keeps CX.4 as the sender wrote it, so an escape sequence there
-    carries the C0 escape character into the output."""
-    encoding = f"^~{escape}&"
-    with pytest.raises(refused, match="the surrogate for PID-3 would hold a C0") as caught:
-        anon.anonymize(_pid(f"HOSP{escape}H{escape}A", encoding), salt=_SALT)
+    carried the C0 escape character into the output. The message is refused whether or not a
+    ruled field holds the byte: MSH-2 itself, and every field no rule maps, would still carry it."""
+    with pytest.raises(anon.AnonError, match=_C0_ESCAPE_REFUSAL) as caught:
+        anon.anonymize(_pid(cx4.format(e=escape), f"^~{escape}&"), salt=_SALT)
     assert _NEEDLE not in str(caught.value)
     assert _MARK not in str(caught.value)
 
 
-@pytest.mark.parametrize("escape", _C0_ESCAPES, ids=lambda c: f"U+{ord(c):04X}")
-def test_a_declared_c0_escape_character_the_output_does_not_hold_is_not_refused(
-    escape: str,
+@pytest.mark.parametrize(
+    "encoding", ["\x07~\\&", "^\x1e\\&", "^~\\\x01"], ids=["comp", "rep", "sub"]
+)
+def test_a_declared_c0_separator_other_than_the_escape_character_is_not_refused(
+    encoding: str,
 ) -> None:
-    """Control: declaring a C0 escape character refuses nothing by itself. A message under it
-    whose ruled fields hold no such byte is emitted, alike on both adapters."""
-    out = _same_on_both(_pid("HOSP", f"^~{escape}&"))
-    assert _MARK in out
+    """Control: a C0 component, repetition or subcomponent separator is the message's structure,
+    so a message under one is emitted, alike on both adapters."""
+    assert _MARK in _same_on_both(_pid("HOSP", encoding))
 
 
 # --- item 2: an OBX-5 value the free-text rule preserves ----------------------------------------
@@ -152,6 +158,15 @@ _C0_HEX = [
     pytest.param("\\X7\\", id="X7-lone-digit"),
     pytest.param("\\x1b\\", id="x1b-lower"),
     pytest.param("\\X4107\\", id="X4107-second-pair"),
+    pytest.param("\\X07ZZ\\", id="X07-then-not-hex"),
+    # The engine's parser reads each pair with int(pair, 16), which takes a sign, white space and
+    # digits of other scripts.
+    pytest.param("\\X+7\\", id="X-plus-7"),
+    pytest.param("\\X 7\\", id="X-space-7"),
+    pytest.param("\\X-0\\", id="X-minus-0"),
+    pytest.param("\\X\u00a07\\", id="X-nbsp-7"),
+    pytest.param("\\X\uff17\\", id="X-fullwidth-7"),
+    pytest.param("\\X\u0660\u0667\\", id="X-arabic-indic-07"),
 ]
 
 
@@ -167,8 +182,12 @@ def test_a_c0_hex_escape_in_copied_text_is_refused(
     assert _MARK not in str(caught.value)
 
 
+#: A coded OBX-5 value holding white space is no bare token, so the allowlist redacts it whole.
+_C0_HEX_BARE = [p for p in _C0_HEX if not any(char.isspace() for char in str(p.values[0]))]
+
+
 @_SIDES
-@pytest.mark.parametrize("escape", _C0_HEX)
+@pytest.mark.parametrize("escape", _C0_HEX_BARE)
 def test_a_c0_hex_escape_in_a_preserved_obx5_value_is_refused(
     anon: ModuleType, refused: type[Exception], escape: str
 ) -> None:
@@ -187,15 +206,34 @@ def test_a_c0_hex_escape_is_refused_even_for_a_declared_c0_delimiter(
         anon.anonymize(_pid("HOSP\\X1F\\A", "\x1f~\\&"), salt=_SALT)
 
 
+@_SIDES
+@pytest.mark.parametrize("escape", ["A", "0", "b"], ids=["A", "0", "b"])
+def test_a_hex_escape_under_a_hex_digit_escape_character_is_refused(
+    anon: ModuleType, refused: type[Exception], escape: str
+) -> None:
+    """The escape character closes the hex body even when it is itself a hex digit, as the
+    engine's parser reads it: under escape ``A``, ``AX7A`` is the body ``X7``, a BEL."""
+    with pytest.raises(refused, match="PID-3 would hold a hex escape"):
+        anon.anonymize(_pid(f"HOSP{escape}X7{escape}Z", f"^~{escape}&"), salt=_SALT)
+
+
 @pytest.mark.parametrize(
-    "escape",
-    ["\\X41\\", "\\X7F\\", "\\.br\\", "\\T\\", "\\XZ7\\"],
-    ids=["X41-letter", "X7F-DEL", "br", "T", "X-not-hex"],
+    "value",
+    [
+        "HOSP\\X41\\A",
+        "HOSP\\X7F\\A",
+        "HOSP\\T\\A",
+        "HOSP\\XZ7\\A",
+        "HOSP\\X0G07\\A",
+        "HOSP\\E\\X07",
+        "HOSP\\X07",
+    ],
+    ids=["X41-letter", "X7F-DEL", "T", "X-not-hex", "X-bad-first-pair", "after-E", "unclosed"],
 )
-def test_an_escape_that_decodes_to_no_c0_byte_is_not_refused(escape: str) -> None:
-    """Control: a hex escape that decodes to a printable character or DEL, a formatting command
-    and a delimiter escape are not hex escapes to a C0 byte, so they pass, alike on both
-    adapters. ``\\.br\\`` decodes to a line break on the engine's parser; item 4 names only the
-    hex escapes, so it is not refused here."""
-    out = _same_on_both(_pid(f"HOSP{escape}A"))
-    assert f"HOSP{escape}A" in out
+def test_a_value_the_engine_decodes_to_no_c0_byte_is_not_refused(value: str) -> None:
+    """Control: a hex escape that decodes to a printable character or DEL, a delimiter escape, a
+    hex body whose first pair is not hex, ``X07`` written as text after ``\\E\\``, and an escape
+    no second one closes all decode to no C0 byte on the engine's parser, so they pass, alike on
+    both adapters."""
+    out = _same_on_both(_pid(value))
+    assert value in out
