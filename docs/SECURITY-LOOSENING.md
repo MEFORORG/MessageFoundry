@@ -2763,11 +2763,12 @@ count is above `0` (vault BACKLOG #2613).
   the first reading an app built without them takes.
 - **How to clear them:** remove each variable the entry names or counts from the registry value
   it names, NSSM's list or the service's own `Environment` value, and from the machine-wide
-  environment. Move each value to its new home and confirm the engine reads it there before you
-  remove the variable. For the machine-wide environment, the steps and their order are in
+  environment. Give each value its new home, and keep an offline copy of any key, before you
+  remove the variable. A start can confirm the new home only once the variable no longer reaches
+  the service, since until then the variable can still supply the value. For the machine-wide
+  environment, the steps, their order and what each confirmation shows are in
   [SERVICE.md](SERVICE.md#start--stop--status), under *To remove a variable from the
-  machine-wide environment*; a retired store key is an exception to *What is refused* there.
-  Let NSSM start the interpreter directly.
+  machine-wide environment*. Let NSSM start the interpreter directly.
 - **`secret_from_outside_service_lists`: another engine secret reaches the service from outside
   its lists.** An engine secret other than a store key is in the engine's own environment, the
   engine read its service's lists, and it did not read the secret there, so it came from
