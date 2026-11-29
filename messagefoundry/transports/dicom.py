@@ -822,16 +822,28 @@ def _safe_library_exc(exc: BaseException) -> str:
     handling a library failure, so a raise here would carry that failure's text past them. The class name is read by
     :func:`~messagefoundry.config.wiring._type_name`, since ``type(exc).__name__`` runs a metaclass's
     code, and anything else that fails on such a class withholds the message."""
+    text, failed = _screened_library_text(exc)
+    if failed is not None:
+        logger.debug("A DICOM exception's text was withheld: %s", failed)
+    return text
+
+
+def _screened_library_text(exc: BaseException) -> tuple[str, str | None]:
+    """:func:`_safe_library_exc`'s text, and the class name of what failed reading ``exc``'s, or
+    ``None``. It logs nothing, so a caller that is handling ``exc`` can log that name once the
+    ``except`` has ended: a host handler that fails in emit prints the exception being handled,
+    and its chain."""
     name = _type_name(exc)
+    failed: str | None = None
     try:
         if isinstance(exc, UnicodeError) or prints_a_codec_error(exc):
-            return safe_exc(exc)
+            return safe_exc(exc), None
         line = _screened_line(str(exc))
         if line is not None:
-            return f"{name}: {safe_text(line)}" if line else name
-    except Exception as failed:  # noqa: BLE001 - a third-party exception's str() or class
-        logger.debug("A DICOM exception's text was withheld: %s", _type_name(failed))
-    return f"{name}: {_MESSAGE_WITHHELD} (raised at {_raised_at(exc)})"
+            return (f"{name}: {safe_text(line)}" if line else name), None
+    except Exception as failure:  # noqa: BLE001 - a third-party exception's str() or class
+        failed = _type_name(failure)
+    return f"{name}: {_MESSAGE_WITHHELD} (raised at {_raised_at(exc)})", failed
 
 
 class _LibraryCause(Exception):
@@ -931,6 +943,7 @@ def _call_screened(call: Callable[[], None]) -> None:
     DICOMweb client keeps it."""
     out_of_memory = False
     fell_back = False
+    withheld: str | None = None
     try:
         call()
         return
@@ -959,8 +972,8 @@ def _call_screened(call: Callable[[], None]) -> None:
                 kind = DicomLibraryTimeoutError
             # Each field falls back to a constant on its own, so a failure building one keeps the
             # other.
-            text, failed_text, oom_text = _screen_field(
-                _safe_library_exc, exc, _SCREEN_FALLBACK_TEXT
+            (text, withheld), failed_text, oom_text = _screen_field(
+                _screened_library_text, exc, _SCREEN_FALLBACK
             )
             cause, failed_cause, oom_cause = _screen_field(_screened_cause, exc, _LibraryCause)
             out_of_memory = oom_text or oom_cause
@@ -973,6 +986,13 @@ def _call_screened(call: Callable[[], None]) -> None:
             # A field is bound only once built, so each one keeps its value or its constant.
             pass
     # Logged here, once the except has ended: a raise in a handler there would carry exc.
+    if withheld is not None and not out_of_memory:
+        try:
+            logger.debug("A DICOM exception's text was withheld: %s", withheld)
+        except MemoryError:
+            out_of_memory = True
+        except BaseException:  # noqa: BLE001 - a host's logging that raises
+            pass
     if fell_back and not out_of_memory:
         # Nothing is being handled here, so a host's logging that raises carries nothing of the
         # library's; it is still dropped, so a log fault cannot replace the screened error. The
@@ -995,6 +1015,8 @@ def _call_screened(call: Callable[[], None]) -> None:
 
 
 _SCREEN_FALLBACK_TEXT = "DICOM library error"
+# Built once, so the screen's fallback allocates nothing while it handles the library's exception.
+_SCREEN_FALLBACK: tuple[str, str | None] = (_SCREEN_FALLBACK_TEXT, None)
 
 
 def _screened_cause(exc: BaseException) -> type[_LibraryCause]:
@@ -3379,7 +3401,7 @@ class DicomScuDestination(DestinationConnector):
                 "(no accepted context or unencodable dataset)",
                 code="cstore-unsendable",
                 permanent=True,
-            ) from exc
+            ) from _screened_cause(exc)()
         except Exception as exc:  # noqa: BLE001 - a genuine DIMSE/transport error mid-store is transient
             # By its type: isinstance can read the exception's __class__, which runs its class's code.
             if issubclass(type(exc), AttributeError) and "SOPInstanceUID" not in dataset:
@@ -3388,15 +3410,15 @@ class DicomScuDestination(DestinationConnector):
                     "DICOM C-STORE client (SCU): outgoing object has no SOP Instance UID (no retry)",
                     code="bad-object",
                     permanent=True,
-                ) from exc
+                ) from _screened_cause(exc)()
             # No response either, so it counts toward the same bound as an empty status below.
             final = self._count_unanswered(_unanswered_key(object_bytes), len(object_bytes))
             if final is not None:
-                raise final from exc
+                raise final from _screened_cause(exc)()
             raise DeliveryError(
                 f"DICOM C-STORE client (SCU) to {self._host}:{self._port} failed: "
                 f"{_safe_library_exc(exc)}"
-            ) from exc
+            ) from _screened_cause(exc)()
         finally:
             self._release(assoc)
         if getattr(status_ds, "Status", None) is None:
@@ -3417,24 +3439,37 @@ class DicomScuDestination(DestinationConnector):
         A release that raises has left pynetdicom's reactor paused, so the association's thread,
         its socket and the peer's slot for it would stay up. So it is aborted, and an abort that
         raises is logged the same way."""
+        released = self._end_association(assoc.release, "release")
+        if not released:
+            self._end_association(assoc.abort, "abort")
+
+    def _end_association(self, end: Callable[[], None], step: str) -> bool:
+        """``end()``, and whether it returned. A failure is logged once its ``except`` has ended,
+        with the screened text read inside it, so a host handler that fails in emit prints none of
+        the library's exception: such a handler prints the exception being handled, and its chain.
+        Nothing here raises, so neither does :meth:`_release`."""
+        text: str | None = None
         try:
-            assoc.release()
+            end()
+            return True
         except Exception as exc:  # noqa: BLE001 - a third-party call; the outcome must survive it
+            text = _SCREEN_FALLBACK_TEXT
+            # Not contextlib.suppress, whose object would be built outside the guard.
+            try:  # noqa: SIM105
+                text, _failed = _screened_library_text(exc)
+            except BaseException:  # noqa: BLE001 - a raise here would carry exc out as context
+                pass
+        try:  # noqa: SIM105 - as above
             logger.warning(
-                "DICOM client (SCU) to %s:%s: the association release failed: %s",
+                "DICOM client (SCU) to %s:%s: the association %s failed: %s",
                 self._host,
                 self._port,
-                _safe_library_exc(exc),
+                step,
+                text,
             )
-            try:
-                assoc.abort()
-            except Exception as failed:  # noqa: BLE001 - as above
-                logger.warning(
-                    "DICOM client (SCU) to %s:%s: the association abort failed: %s",
-                    self._host,
-                    self._port,
-                    _safe_library_exc(failed),
-                )
+        except Exception:  # noqa: BLE001 - a host's logging that raises; the outcome must survive
+            pass
+        return False
 
     def _count_unanswered(self, key: int | None, size: int) -> NegativeAckError | None:
         """Count one store of an object over :data:`_ENGINE_SCP_ABORT_PAST_BYTES` that ended with no

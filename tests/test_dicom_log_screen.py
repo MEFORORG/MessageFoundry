@@ -1819,7 +1819,7 @@ def test_a_memory_error_holds_no_frame_below_the_screen() -> None:
 @pytest.mark.parametrize(
     ("step", "text_falls_back", "cause_falls_back"),
     [
-        ("_safe_library_exc", True, False),
+        ("_screened_library_text", True, False),
         ("_library_cause_class", False, True),
         ("_type_name", True, True),
     ],
@@ -1880,7 +1880,7 @@ def test_a_memory_error_while_the_screen_builds_its_text_leaves_as_a_memory_erro
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # A resource fault in the screen itself is still a resource fault, with nothing of exc on it.
-    monkeypatch.setattr(dicom_module, "_safe_library_exc", _raiser(MemoryError(_UID)))
+    monkeypatch.setattr(dicom_module, "_screened_library_text", _raiser(MemoryError(_UID)))
     with pytest.raises(MemoryError) as raised:
         dicom_module._call_screened(_raiser(RuntimeError(_UNPINNED)))
     assert type(raised.value) is MemoryError and raised.value.args == ()
@@ -1891,7 +1891,7 @@ def test_a_memory_error_while_the_screen_builds_its_text_leaves_as_a_memory_erro
 def test_a_screen_that_falls_back_logs_a_constant_line(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    monkeypatch.setattr(dicom_module, "_safe_library_exc", _raiser(RuntimeError(_UID)))
+    monkeypatch.setattr(dicom_module, "_screened_library_text", _raiser(RuntimeError(_UID)))
     with (
         caplog.at_level(logging.DEBUG, logger=dicom_module.logger.name),
         pytest.raises(dicom_module.DicomLibraryError),
@@ -1906,13 +1906,20 @@ def test_a_screen_that_falls_back_logs_a_constant_line(
 def test_a_fallback_whose_log_line_raises_leaks_no_library_exception(
     raised: type[BaseException], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A host's logging can raise, and the fallback's line is written while the library's exception
-    # is still being handled.
-    monkeypatch.setattr(dicom_module, "_safe_library_exc", _raiser(RuntimeError(_UID)))
-    monkeypatch.setattr(dicom_module.logger, "debug", _raiser(raised(_UID)))
+    # A host's logging can raise; the fallback's line must not replace the screened error.
+    monkeypatch.setattr(dicom_module, "_screened_library_text", _raiser(RuntimeError(_UID)))
+    calls: list[int] = []
+
+    def debug(*args: Any, **kwargs: Any) -> None:
+        calls.append(1)
+        raise raised(_UID)
+
+    monkeypatch.setattr(dicom_module.logger, "debug", debug)
     with pytest.raises((dicom_module.DicomLibraryError, MemoryError)) as caught:
         dicom_module._call_screened(_raiser(RuntimeError(_UNPINNED)))
-    assert isinstance(caught.value, raised if raised is MemoryError else Exception)  # CONTROL
+    assert calls == [1]  # CONTROL: the fallback line was written
+    expected = MemoryError if raised is MemoryError else dicom_module.DicomLibraryError
+    assert type(caught.value) is expected
     assert caught.value.__context__ is None
     assert _UID not in "".join(traceback.format_exception(caught.value))
 
@@ -1993,7 +2000,7 @@ def test_the_fallback_line_is_logged_with_no_library_exception_being_handled(
 ) -> None:
     # A host handler that fails in emit prints sys.exc_info()'s chain; while the library's
     # exception is handled, that chain would hold its text.
-    monkeypatch.setattr(dicom_module, "_safe_library_exc", _raiser(RuntimeError(_UID)))
+    monkeypatch.setattr(dicom_module, "_screened_library_text", _raiser(RuntimeError(_UID)))
     handled: list[BaseException | None] = []
     monkeypatch.setattr(
         dicom_module.logger, "debug", lambda *a, **k: handled.append(sys.exception())
@@ -2015,3 +2022,60 @@ def test_c_store_scrub_that_raises_leaves_no_library_exception(
         _scu(11112)._c_store(b"not a DICOM object " + _UID.encode())
     assert raised.value.__cause__ is None and raised.value.__context__ is None
     assert _UID not in "".join(traceback.format_exception(raised.value))
+
+
+def test_a_withheld_text_is_logged_with_no_library_exception_being_handled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Hostile(RuntimeError):
+        def __str__(self) -> str:
+            raise ValueError(_UID)
+
+    handled: list[BaseException | None] = []
+    monkeypatch.setattr(
+        dicom_module.logger, "debug", lambda *a, **k: handled.append(sys.exception())
+    )
+    with pytest.raises(dicom_module.DicomLibraryError) as caught:
+        dicom_module._call_screened(_raiser(Hostile()))
+    assert "[message withheld]" in str(caught.value)  # CONTROL: the text was withheld
+    assert handled == [None]
+
+
+def test_a_release_failure_is_logged_with_no_library_exception_being_handled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_dicom_scu import _scu
+
+    handled: list[BaseException | None] = []
+    texts: list[str] = []
+
+    def warning(msg: str, *args: Any, **kwargs: Any) -> None:
+        handled.append(sys.exception())
+        texts.append(msg % args)
+
+    class Assoc:
+        def release(self) -> None:
+            raise RuntimeError(_UNPINNED)
+
+        def abort(self) -> None:
+            raise RuntimeError(_UNPINNED)
+
+    monkeypatch.setattr(dicom_module.logger, "warning", warning)
+    _scu(11112)._release(Assoc())
+    assert len(texts) == 2  # CONTROL: the release and the abort were both logged
+    assert handled == [None, None]
+    assert not any(_UID in text for text in texts)
+
+
+def test_a_release_whose_log_raises_does_not_raise(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.test_dicom_scu import _scu
+
+    class Assoc:
+        def release(self) -> None:
+            raise RuntimeError(_UNPINNED)
+
+        def abort(self) -> None:
+            return None
+
+    monkeypatch.setattr(dicom_module.logger, "warning", _raiser(RuntimeError(_UID)))
+    _scu(11112)._release(Assoc())

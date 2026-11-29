@@ -400,8 +400,9 @@ numpy**), lazily imported so a SQLite-only install and a console peek-import sta
   `Exception` other than a delivery error or a `MemoryError` that reaches the screen from the SCU's library
   span, on a send and on Test Connection: at least the steps that build the SCU's AE, open the association,
   send the C-ECHO and read the peer's status. Not every exception raised on the span reaches the screen: an
-  arm may classify it first. At least the C-STORE step's own arm turns any exception raised while it sends,
-  a `TimeoutError` or a `MemoryError` included, into a retryable delivery error, as before the screen. A
+  arm may classify it first. At least the C-STORE step's own arms turn an `Exception` raised while it sends,
+  a `TimeoutError` or a `MemoryError` included, into a delivery error, retryable or permanent by its class,
+  as before the screen. A
   `TimeoutError` that reaches the screen leaves as `DicomLibraryTimeoutError`, a subclass that is still a
   `TimeoutError`, so Test Connection reports it with its fixed "timed out" detail, as before the screen.
   Those steps are mostly the libraries' own, and an engine fault raised there is screened the same way.
