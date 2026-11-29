@@ -68,9 +68,13 @@ server DB as production-ready.
 - **AC-2** — WHEN a config declares a single shard (or is untagged) on SQLite, THE SYSTEM SHALL run it
   unchanged (one process, one store).
   → `tests/test_sharding.py::test_require_unified_store_allows_single_or_no_shard_on_sqlite`
-- **AC-3** — WHERE `[store].backend` is a server DB (Postgres/SQL Server), THE SYSTEM SHALL permit `>1` shard
-  (all shards share the one database).
+- **AC-3** — WHERE `[store].backend` is a server DB (Postgres/SQL Server), THE no-split-store guard SHALL
+  pass `>1` engine shard (all engine shards share the one database).
   → `tests/test_sharding.py::test_require_unified_store_allows_multi_shard_on_server_db`
+  *Amended 2026-11-29 (BACKLOG #5984, decision d20261129T034300086-774279):* THE SYSTEM SHALL permit
+  `>1` engine shard only WHERE the store also converges transform state, which today is Postgres
+  alone; `require_converging_transform_state` refuses SQL Server at start.
+  → `tests/test_backlog5984_engine_shard_refusal.py`
 
 ## Options considered
 

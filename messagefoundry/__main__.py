@@ -335,8 +335,9 @@ def _build_parser() -> tuple[argparse.ArgumentParser, Dispatch]:
         help="run only the inbound connections tagged with this shard id (L3 multi-process "
         "sharding). Outbound/routers/handlers are shared; only intake is partitioned. Omit to run "
         "the whole graph. `messagefoundry supervise` sets this per subprocess. A config declaring "
-        "more than one shard requires a server-DB store (Postgres or SQL Server) so every shard "
-        "shares ONE unified database (ADR 0063); serve refuses it on a single-file backend.",
+        "more than one engine shard requires a Postgres store, so every engine shard shares ONE database "
+        "(ADR 0063) whose transform state converges (BACKLOG #5984); serve refuses it on SQLite "
+        "and SQL Server.",
     )
     serve.add_argument(
         "--allow-insecure-bind",

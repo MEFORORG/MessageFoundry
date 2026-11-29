@@ -64,7 +64,13 @@ from messagefoundry.config.settings import StoreBackend
 from messagefoundry.config.wiring import Registry, load_config
 from messagefoundry.controlchars import scrub_control_chars
 from messagefoundry.pipeline import _config_preflight
-from messagefoundry.pipeline.sharding import join_shard_names, require_unified_store, shard_ids
+from messagefoundry.pipeline.sharding import (
+    join_shard_names,
+    require_converging_transform_state,
+    require_unified_store,
+    shard_ids,
+)
+from messagefoundry.store.base import backend_converges_transform_state
 
 if TYPE_CHECKING:
     from messagefoundry.pipeline.alerts import AlertSink
@@ -221,7 +227,8 @@ def discover_shard_specs(
 
     Raises ``WiringError``/``FileNotFoundError`` from :func:`load_config` if the config is invalid,
     and ``ValueError`` if the graph declares no inbound connections (nothing to supervise), or if a
-    ``>1``-shard config is on SQLite (the no-split-store guard — see :func:`require_unified_store`).
+    ``>1``-shard config is on SQLite (the no-split-store guard — see :func:`require_unified_store`)
+    or on a store that cannot converge transform state (:func:`require_converging_transform_state`).
 
     ``registry_guard`` is called with the whole graph after those checks, and refuses it by raising
     ``WiringError``. It is for a refusal each engine shard would make of that same graph, so the
@@ -237,6 +244,11 @@ def discover_shard_specs(
     # No-split-store guard (ADR 0063): >1 shard on SQLite would fan the message store into one file per
     # shard. Refuse it here — a sharded deployment must share ONE unified server-DB store.
     require_unified_store(store_backend, ids)
+    # BACKLOG #5984: each engine shard would refuse this graph over a store that cannot converge
+    # transform state, so the fleet refuses once rather than restarting engine shards that cannot start.
+    require_converging_transform_state(
+        store_backend, ids, converges=lambda: backend_converges_transform_state(store_backend)
+    )
     if registry_guard is not None:
         registry_guard(registry)
     return build_shard_specs(

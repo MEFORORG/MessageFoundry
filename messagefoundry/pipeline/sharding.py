@@ -54,7 +54,7 @@ event loop and no process state, so they are safe to call from the loader, the e
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any
 
@@ -127,13 +127,47 @@ def require_unified_store(store_backend: StoreBackend, ids: Sequence[str]) -> No
     if not is_server_db and len(distinct) > 1:
         raise ValueError(
             f"multi-process engine sharding ({len(distinct)} engine shards: {join_shard_names(distinct)}) "
-            "requires a server-DB store (Postgres or SQL Server) so every engine shard shares ONE "
-            "unified database — a single-file "
+            "requires a server-DB store so every engine shard shares ONE unified database, and "
+            "today only Postgres qualifies — a single-file "
             f"store like {store_backend.value!r} would split the message store into one file per "
             "engine shard (fragmenting search / reporting / audit / replay), which is not allowed. Set "
-            "[store].backend = 'postgres' or 'sqlserver' (all engine shards connect to the same "
-            "database), or run a single un-sharded engine."
+            "[store].backend = 'postgres' (all engine shards connect to the same database, and SQL "
+            "Server is refused for more than one engine shard because it cannot share transform "
+            "state between them), or run a single un-sharded engine."
         )
+
+
+def require_converging_transform_state(
+    store_backend: StoreBackend, ids: Sequence[str], *, converges: Callable[[], bool]
+) -> None:
+    """Refuse a ``>1``-engine-shard config over a store that cannot converge transform state.
+
+    Each engine shard is its own process with its own transform-state cache (ADR 0005), so a
+    ``SetState`` one engine shard commits reaches a sibling's ``state_get`` only through the store's
+    ``converge_state_cache`` read-through. Only a store whose ``converges_transform_state`` is true
+    has one (Postgres, with its per-namespace ``state_version``). Over any other store a sibling would
+    serve the state it loaded at its own start, for as long as it runs, so the topology is refused
+    (BACKLOG #5984, decision d20261129T034300086-774279). Keyed on
+    the topology, not on whether the graph uses state, since no load can tell that. A single engine
+    shard is one process and is unaffected, as is a cluster, whose standby re-reads the cache on
+    promotion.
+
+    ``converges`` answers the store's ``converges_transform_state``; it is called only for more than
+    one engine shard, so a single-engine-shard start reads no flag. Raises :class:`ValueError`,
+    naming the cause and the remedy; otherwise a no-op."""
+    distinct = sorted(set(ids))
+    if len(distinct) <= 1 or converges():
+        return
+    raise ValueError(
+        f"this config runs {len(distinct)} engine shards ({join_shard_names(distinct)}) over the "
+        f"{store_backend.value!r} store, which cannot share transform state between processes: each "
+        "engine shard holds its own state cache, and this store has no state read-through, so "
+        "a state_get on one engine shard would not see a SetState another engine shard wrote "
+        "until it restarts. Refusing to start. Set "
+        "[store].backend = 'postgres', which converges transform state across engine shards with "
+        "a lag that has no upper limit (docs/CONFIGURATION.md), or "
+        "run the config as one engine (no shard tags, or a single engine shard)."
+    )
 
 
 def owner_shard_of_destination(dest: str, ids: Sequence[str]) -> str:

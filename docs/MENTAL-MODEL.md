@@ -441,7 +441,7 @@ One process runs all message work on one core (§8). When a node’s load outgro
 
 - **Intake is partitioned; the rest is shared.** A shard’s Registry holds only *its* inbounds but the **same** outbound Connections, Routers, Handlers, code sets and lookups — Routers and Handlers are pure, so sharing the definitions is sound. Delivery is the exception: each outbound lane is claimed by exactly **one** shard (a deterministic owner), because N concurrent claimers on a single FIFO lane could invert its order. A Handler on any shard may still Send to any outbound; the owning shard drains it.
 
-- **One store, always.** More than one shard **requires a server DB** (PostgreSQL or SQL Server) so every shard connects to the same database — a multi-shard config on a single-file store is refused at startup, before anything spawns. A store split into one file per shard was the original design and is now deprecated: it fragments search, dashboards, audit, dead-letter and replay across K databases.
+- **One store, always.** More than one engine shard **requires a server DB** so every engine shard connects to the same database — a multi-shard config on a single-file store is refused at startup, before anything spawns. Today only PostgreSQL qualifies: SQL Server is refused above one engine shard too, because each engine shard holds its own transform-state cache and only PostgreSQL converges it (BACKLOG #5984; [CONFIGURATION.md](CONFIGURATION.md)). A store split into one file per shard was the original design and is now deprecated: it fragments search, dashboards, audit, dead-letter and replay across K databases.
 
 - **Not the same thing as HA.** Engine sharding and \[cluster\] active-passive are mutually exclusive and refused together at startup — the leadership lease is store-wide, so leadership would transfer *across* shard ids.
 
@@ -453,7 +453,7 @@ inbound("IB_ACME_ADT", MLLP(port=2600), router="acme_adt_router", shard="a")
 python -P -X disable-remote-debug -m messagefoundry supervise --config ./config --base-port 8765   # one subprocess per engine shard id
 ```
 
-**What’s measured, and what isn’t.** On a consumer 8-core test box, supervise scaled roughly linearly — 1 → 2 → 4 shards at ~50 → 88.7 → 165.5 msg/s aggregate, about η ≈ 0.85 of a core per added shard. The portable result is that **speedup shape**, not the absolute rate: multiply η by *your* measured single-shard rate. Two honest caveats — that run used the since-deprecated per-shard SQLite store, and N shards actively sharing one server DB, while built and invariant-tested, is **not yet certified as a supported production topology** (it awaits a clean multi-engine no-loss bench). Until it is, size production multi-engine deployments as active-passive (§14). Detail: docs/SYSTEM-REQUIREMENTS.md and docs/benchmarks/TUNING-BASELINE.md.
+**What’s measured, and what isn’t.** On a consumer 8-core test box, supervise scaled roughly linearly — 1 → 2 → 4 shards at ~50 → 88.7 → 165.5 msg/s aggregate, about η ≈ 0.85 of a core per added shard. The portable result is that **speedup shape**, not the absolute rate: multiply η by *your* measured single-shard rate. Two honest caveats — that run used the since-deprecated per-shard SQLite store, and N shards actively sharing one server DB, while built and tested in parts, is **not yet certified as a supported production topology** (it awaits a clean multi-engine no-loss bench). Until it is, size production multi-engine deployments as active-passive (§14). More than one engine shard over SQL Server is refused at start (BACKLOG #5984), and the local certification bench, `harness/load/shardcert.py`, opens only a SQL Server store. So, with that bench as it is, the engine-shard no-loss and kill-and-recover certification has no live run while that refusal stands. Detail: docs/SYSTEM-REQUIREMENTS.md and docs/benchmarks/TUNING-BASELINE.md.
 
 ### Engine shards split the inbound Connections and share one message store
 
@@ -486,7 +486,7 @@ flowchart TB
     PROC_DEFAULT["Engine process: serve --shard default<br/>API port: base + 2"]:::core
   end
 
-  UNIFIED_STORE[("ONE message store<br/>one PostgreSQL or SQL Server database")]:::store
+  UNIFIED_STORE[("ONE message store<br/>one PostgreSQL database")]:::store
   OUTBOUND(["Outbound Connections, the same set in every engine process<br/>each has one owning engine shard, which delivers for it"]):::io
 
   SUPERVISE -.->|"starts"| PROC_A

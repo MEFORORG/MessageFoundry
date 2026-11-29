@@ -25,7 +25,7 @@ from typing import Any
 import pytest
 
 from messagefoundry.config.settings import EgressSettings
-from messagefoundry.config.wiring import load_config
+from messagefoundry.config.wiring import WiringError, load_config
 from messagefoundry.pipeline.alerts import LoggingAlertSink
 from messagefoundry.pipeline.cluster import NullCoordinator
 from messagefoundry.pipeline.engine import Engine
@@ -134,19 +134,18 @@ async def test_an_engine_shard_turns_on_convergence(tmp_path: Path) -> None:
         await eng.stop()
 
 
-async def test_an_engine_shard_over_a_store_that_cannot_converge_warns(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+async def test_an_engine_shard_over_a_store_that_cannot_converge_is_refused(
+    tmp_path: Path,
 ) -> None:
+    """It warned and ran on stale state before; it is refused now (decision
+    d20261129T034300086-774279). tests/test_backlog5984_engine_shard_refusal.py holds the rest."""
     cfgdir = tmp_path / "cfg"
     _graph(cfgdir, tmp_path, shards=("a", "b"))
     eng = await _engine(tmp_path)
-    eng.add_registry(filter_registry_for_shard(load_config(cfgdir), "a"))
-    caplog.set_level(logging.WARNING)
-    await eng.start()
     try:
-        assert eng._state_convergence is None
-        assert "transform state does not converge" in caplog.text
-        assert "promotion" not in caplog.text  # no promotion on an engine shard
+        with pytest.raises(WiringError, match="cannot share transform state"):
+            eng.add_registry(filter_registry_for_shard(load_config(cfgdir), "a"))
+        assert eng.registry_runner is None
     finally:
         await eng.stop()
 

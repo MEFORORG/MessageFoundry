@@ -2,26 +2,34 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 r"""N-active engine-shard CERTIFICATION bench (ADR 0073).
 
-Drives N **real** ``serve --shard`` engine processes against ONE unified server store, with the
-``harness/config/shardcert`` graph whose shards deliver to OVERLAPPING outbound destinations, and
-certifies the ADR 0073 invariants from the **sink/drain** signal (never a ``/stats``-poller peak):
+**No live certification (BACKLOG #5984).** More than one engine shard over SQL Server is refused at
+start, and this bench opens only a SQL Server store. So, with the bench as it is, this engine-shard
+no-loss and kill-and-recover certification has no live run while that refusal stands. The rest of
+this docstring describes a run, not what is certified now.
+
+A run drives N **real** ``serve --shard`` engine processes against ONE unified server store, with
+the ``harness/config/shardcert`` graph whose engine shards deliver to OVERLAPPING outbound
+destinations, and checks the ADR 0073 invariants from the **sink/drain** signal (never a
+``/stats``-poller peak):
 
 * **No acknowledged loss** — every accept-ACKed message reaches the sink (``acked ⊆ delivered``).
 * **Per-lane FIFO** — within each (source-shard, destination) lane the first-arrival order is
   monotonic (``lane_inversions == 0``), non-vacuously (``lanes_observed >= 2``).
 * **No duplicate delivery** — no message delivered to the same lane twice on a clean run
-  (``lane_repeats``); bounded at-least-once re-delivery is allowed only across a kill.
-* **Single delivery consumer per outbound lane** — proven indirectly-but-robustly by no-loss +
-  no-duplicate + no-stranded-INFLIGHT together: a mis-owned lane with no consumer would strand, and a
-  double-consumed lane would duplicate.
+  (``lane_repeats``); a kill run sets no limit on repeats.
+* **Single delivery consumer per outbound lane** — not certified. A lane with no consumer would
+  strand its rows and fail the run, but a double-consumed lane can pass every check.
 * **Ownership-scoped crash recovery** (kill leg) — SIGKILL one shard mid-load; on its supervisor-style
   restart it recovers ONLY its owned lanes (``reset_stale_inflight(owned=...)``) while siblings are
-  untouched, and the whole fleet drains with the invariants above intact.
+  untouched, and the whole fleet drains with the invariants above intact. This bench does
+  not check that the killed engine shard had in-flight rows, which rows its reset recovered, or
+  that the siblings' rows were untouched. At least ``tests/test_shard_recovery_sqlserver.py``
+  checks the last two, in one process.
 
-This is the **local correctness** half of the throughput plan's clean-4-engine-no-loss bench: it
-proves N-active is *safe* at a modest rate on one box. It does NOT establish the throughput/sizing
-number — that needs the isolated AWS two-box rig (per-process CPU, client isolation). See
-``OneDrive\...\aws-bench\n-active-4engine-certification-*``.
+This is the **local correctness** half of the throughput plan's clean-4-engine-no-loss bench: a run
+checks that N-active is *safe* at a modest rate on one box. It does NOT establish the
+throughput/sizing number — that needs the isolated AWS two-box rig (per-process CPU, client
+isolation). See ``OneDrive\...\aws-bench\n-active-4engine-certification-*``.
 """
 
 from __future__ import annotations

@@ -86,6 +86,7 @@ async def shards(tmp_path: Path) -> AsyncIterator[tuple[Engine, Engine]]:
             )
             stack.push_async_callback(eng.stop)
             engines.append(eng)
+            eng.store.converges_transform_state = True  # engine shards need it (BACKLOG #5984)
             eng.add_registry(filter_registry_for_shard(whole, shard))
         stack.push_async_callback(_settle_this_loops_row_writes)  # runs before the stops
         yield engines[0], engines[1]

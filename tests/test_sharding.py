@@ -271,6 +271,7 @@ async def test_engine_reload_reapplies_shard_filter(tmp_path: Path) -> None:
         egress_settings=EgressSettings(deny_by_default=False),
     )
     try:
+        eng.store.converges_transform_state = True  # engine shards need it (BACKLOG #5984)
         eng.add_registry(only_a(load_config(cfg)))
         await eng.start()
         assert eng.registry_runner is not None
@@ -325,6 +326,7 @@ async def test_engine_reload_accepts_reingress_to_a_foreign_shards_loopback(tmp_
         egress_settings=EgressSettings(deny_by_default=False),
     )
     try:
+        eng.store.converges_transform_state = True  # engine shards need it (BACKLOG #5984)
         eng.add_registry(only_b(load_config(cfg)))
         await eng.start()
         assert eng.registry_runner is not None

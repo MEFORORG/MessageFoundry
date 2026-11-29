@@ -2790,9 +2790,10 @@ _SCHEMA: list[str] = [
         created_at FLOAT NOT NULL, state_at FLOAT NOT NULL, proved_at FLOAT NULL,
         CONSTRAINT pk_keyring PRIMARY KEY (key_id, purpose, wrapped_by))""",
     # Cross-process upload-quota reservation (ASVS 2.3.4, BACKLOG #1112), one row per upload in
-    # flight (vault BACKLOG #3180) — see the SQLite `_SCHEMA` for the rationale. One of the two
-    # backends a real engine-sharded deployment runs (`require_unified_store` makes a server DB
-    # mandatory past one engine shard). No PHI (two ids, a size and a timestamp). BIN2 collation
+    # flight (vault BACKLOG #3180) — see the SQLite `_SCHEMA` for the rationale. Engine shards over
+    # SQL Server are refused at start until it converges transform state (BACKLOG #5984,
+    # `require_converging_transform_state`); at least a single engine still uses this table for the
+    # upload quota. No PHI (two ids, a size and a timestamp). BIN2 collation
     # matches the other id-keyed tables.
     # The table this one replaced held one row per uploader (vault BACKLOG #3180). Nothing reads
     # it. In _SCHEMA, so the drop moves _schema_hash() and a provisioning run carries it too.
@@ -10803,7 +10804,7 @@ class SqlServerStore(ServerCipherWalk):
         """No-op on the SQL Server backend (Track B Step 6b): this backend has no per-namespace state
         version, so it cannot read through another process's transform-state writes. Returns ``[]``.
         :attr:`converges_transform_state` is ``False`` here, so the engine never runs the convergence
-        loop over it and warns instead where several processes share the store (BACKLOG #5984). An
+        loop over it: a cluster node warns instead, and engine shards are refused at start (BACKLOG #5984). An
         active-passive promotion re-reads the whole cache through :meth:`reload_state_cache`."""
         return []
 

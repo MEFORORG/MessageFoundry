@@ -733,10 +733,10 @@ def anonymize(msg):
   router/transform run — exactly how `code_set()` resolves against an active set. A missing key returns
   `default` (state is sparse, not a referenced table). The cache holds each value encrypted and
   decodes it on every read, so each call returns a fresh copy: changing the returned object does not
-  change the stored state (BACKLOG #1174). **Non-linearization caveat:** a read reflects
-  committed state as of its invocation, but is **not** linearized with a concurrent sibling handler's
-  write — fine for read-mostly correlation; a race-sensitive read-modify-write within one namespace
-  needs author care.
+  change the stored state (BACKLOG #1174). **Non-linearization caveat:** a read returns
+  what this process's cache holds (a sibling engine shard's write arrives late), but is **not**
+  linearized with a concurrent sibling handler's write — fine for read-mostly correlation; a
+  race-sensitive read-modify-write within one namespace needs author care.
 - **Encryption at rest.** State values may carry PHI (MRN↔id), so they are AES-256-GCM-encrypted with
   the store cipher just like `messages.raw`, and covered by key rotation (`messagefoundry rotate-key`).
 - **Retention (TTL).** `[retention].state_max_age_days` ages out entries by the time they were last
@@ -749,7 +749,24 @@ def anonymize(msg):
   ([ADR 0005](adr/0005-transform-accessible-state.md)).
 - **SQL Server.** State writes ride the staged `transform_handoff`, which is implemented on the SQL
   Server backend, so the `state` table is **live** (parity with SQLite/Postgres); the read-through
-  cache refreshes post-commit. Cross-node state convergence is N/A (single-node backend).
+  cache refreshes post-commit. SQL Server has no per-namespace `state_version`, so its state cache
+  does not converge between processes: a cluster's promoted standby re-reads it whole before its
+  workers start, and still misses a write the prior leader commits while it winds down.
+- **Engine shards need Postgres (BACKLOG #5984).** Each engine shard holds its own state cache, and
+  only Postgres pulls a sibling's writes into it. So a config with more than one engine shard is
+  **refused at start** over any other store: `supervise` refuses the fleet before it spawns one, and
+  `serve --shard` refuses its graph. The error names the store and the engine shards. To fix it, set
+  `[store].backend = 'postgres'`, or run the config as one engine (no shard tags, or a single engine shard).
+  The refusal is keyed on the topology, not on whether a Handler uses state, since no load can tell.
+- **What converges, and what does not.** Postgres engine shards under `supervise` converge transform
+  state late. Each runs a pass over its siblings' writes, then waits `[cluster].heartbeat_seconds`
+  (default 10, used here with clustering off). At least until a later pass succeeds, `state_get` can
+  return a missing, old or removed value. Failed passes and overlapping local writes can repeat, so
+  the lag has no upper limit. A failed pass logs a WARNING and raises a `cluster:transform-state`
+  alert; one unreadable value can block every namespace. Several plain `serve` processes over one
+  store (no `[cluster]`, no `--shard`) do **not** converge, on any backend, Postgres included:
+  nothing refuses that start, and nothing warns. Run one `serve` per store. Engine shards over
+  Postgres are [not yet certified for production](SYSTEM-REQUIREMENTS.md#sizing-by-message-volume).
 
 `state_get` also resolves in **dry-run** / the IDE Test Bench / `messagefoundry check`: each simulated
 message gets a fresh in-memory view that accumulates that run's own declared writes (so a later handler

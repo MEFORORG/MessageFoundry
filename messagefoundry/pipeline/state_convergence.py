@@ -16,8 +16,8 @@ namespace **names** (never keys/values — those may be PHI). The engine spawns 
 process shares the store, in clustered mode (``coordinator.is_clustered()``) or on an engine shard of a
 multi-shard config, and only over a backend whose ``converge_state_cache`` really converges
 (``store.converges_transform_state``, Postgres alone today). Over SQL Server the converge is a no-op, so
-the engine warns instead of starting a loop whose start line would announce a convergence nothing
-performs (BACKLOG #5984). A lone process never pays for it.
+a cluster node warns instead of starting a loop whose start line would announce a convergence nothing
+performs, and an engine shard is refused at start (BACKLOG #5984). A lone process never pays for it.
 
 It mirrors :class:`~messagefoundry.pipeline.config_convergence.ConfigConvergenceRunner`'s shape
 (``start``/``stop``/``_run``/``_sleep``/``converge_once``, supervised + cooperatively cancellable) and

@@ -485,7 +485,7 @@ shape (transform cost, message size, disk, SQL-box sizing).
   the DB server's `max_connections` (**Postgres default ~100**; SQL Server is bounded by sessions/memory).
   At the default `pool_size = 40`, ~2 co-located engines already reach ~100 — **a config that connected at
   5 can fail to connect at 40.** Co-locating several server-DB engines (a sharded fan-out)? **Raise
-  `max_connections`, front the DB with a connection pooler (PgBouncer), or use SQL Server** (more sessions);
+  `max_connections`, or front the DB with a connection pooler (PgBouncer)** (SQL Server is not an option for engine shards: more than one is refused at start over it, [CONFIGURATION.md](CONFIGURATION.md#transform-state--cross-message-correlation-adr-0005));
   or size `pool_size` **down**. **Do NOT give each shard its own database/server** — that is a split store,
   which is disallowed ([ADR 0063](adr/0063-no-split-store-unified-store-for-sharding.md)); one unified store
   scales *vertically* (faster box/disk) + *cheaper-per-message*, never by fragmenting. Also budget the startup
