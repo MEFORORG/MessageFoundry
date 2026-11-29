@@ -239,7 +239,7 @@ if ($hookCwd -and (Test-Path -LiteralPath $hookCwd -PathType Container)) {
 # DO NOT restate its rule here. The age line below was briefly a THIRD copy of ConvertTo-UtcDateTime,
 # and the copy was the weakest of the three -- it dropped the [datetimeoffset] arm and the
 # DateTimeOffset parse. That function's own docstring says why one place to change it is the
-# difference between a fix and a hunt, and fleet.ps1's Get-AgeHours records the same measurement.
+# difference between a fix and a hunt, and fleet.ps1's Get-AsOfUtc records the same measurement.
 $rootsLib = Join-Path (Split-Path $PSScriptRoot -Parent) 'coord\config-roots.ps1'
 if (Test-Path -LiteralPath $rootsLib) { . $rootsLib }
 # Same contract: definitions only. seats/ and alloc/ are SHARED kinds and come from it.

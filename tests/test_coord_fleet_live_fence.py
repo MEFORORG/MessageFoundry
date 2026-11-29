@@ -268,6 +268,30 @@ def test_a_live_session_whose_newest_record_is_in_a_held_tree_is_not_hidden(flee
     assert got[(fleet.new_box, "sess-z")] == "RUNNING"
 
 
+def test_a_possibly_running_record_in_a_held_tree_keeps_its_verdict(fleet: Fleet) -> None:
+    """sess-u's own fence reads UNVERIFIED (a live pid, no startedAt), so it may still be running:
+    another live session in its tree must not turn it into SUPERSEDED."""
+    fleet.seat(fleet.new_box, "sess-s", _ago(7200))
+    fleet.seat(fleet.new_box, "sess-u", _ago(10))
+    fleet.live("sess-s")
+    rec = {"pid": os.getpid(), "sessionId": _sid("sess-u"), "cwd": fleet.top}
+    (fleet.registry / "sess-u.json").write_text(json.dumps(rec), encoding="utf-8")
+    got = fleet.states()
+    assert got[(fleet.new_box, "sess-u")] == "POSSIBLY RUNNING"
+    assert got[(fleet.new_box, "sess-s")] == "RUNNING"
+
+
+def test_a_zone_less_as_of_reads_as_utc(fleet: Fleet) -> None:
+    """ConvertFrom-Json gives a zone-less asOf an Unspecified kind. Read as local time on a host
+    west of UTC, two hours ago became hours in the future and outranked the real newest record."""
+    old = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 7200))
+    fleet.seat(fleet.new_box, "sess-zl", old)
+    fleet.seat(fleet.new_box, "sess-z", _ago(10))
+    got = fleet.states()
+    assert got[(fleet.new_box, "sess-zl")] == "SUPERSEDED"
+    assert got[(fleet.new_box, "sess-z")] == "INTERRUPTED"
+
+
 def test_each_row_names_its_own_records_worktree(fleet: Fleet) -> None:
     top, box = fleet.worktree("x")
     fleet.seat(fleet.new_box, "sess-a", _ago(60))

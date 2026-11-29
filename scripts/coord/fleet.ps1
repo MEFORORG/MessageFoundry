@@ -429,7 +429,11 @@ function Get-AsOfUtc($iso) {
     if (-not $iso) { return $null }
     try {
         if ($iso -is [DateTime]) {
-            if ($iso.Kind -eq [DateTimeKind]::Utc) { return $iso } else { return $iso.ToUniversalTime() }
+            # Unspecified reads as UTC, as the string arm below assumes: ConvertFrom-Json gives a
+            # zone-less asOf that kind, and ToUniversalTime would read it as local time.
+            if ($iso.Kind -eq [DateTimeKind]::Utc) { return $iso }
+            if ($iso.Kind -eq [DateTimeKind]::Unspecified) { return [DateTime]::SpecifyKind($iso, [DateTimeKind]::Utc) }
+            return $iso.ToUniversalTime()
         }
         return [DateTimeOffset]::Parse([string]$iso, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal).UtcDateTime
     } catch { return $null }
@@ -463,6 +467,7 @@ foreach ($r in $records) {
     $sk = [string](Get-RecordField $r.Rec 'sessionKey')
     $r | Add-Member -NotePropertyName Tree -NotePropertyValue $tree -Force
     $r | Add-Member -NotePropertyName SessionKey -NotePropertyValue $sk -Force
+    $r | Add-Member -NotePropertyName Sid -NotePropertyValue ([string](Get-RecordField $r.Rec 'sessionId')) -Force
     $r | Add-Member -NotePropertyName At -NotePropertyValue (Get-AsOfUtc (Get-RecordField $r.Rec 'asOf')) -Force
 }
 
@@ -493,8 +498,22 @@ $lookupFailures = @()
 # Seat records that name no session or no worktree. Each reads POSSIBLY RUNNING unless it is
 # closed, and the receipt names the file.
 $incompleteRecords = @()
-# The fence first, for every record, so a record's state can read whether ANOTHER session holds its
-# tree (BACKLOG #5872).
+# The records of each tree, so the supersession scan below reads only its own tree, and the named live
+# sessions of each tree. Ordinal keys: a tree is compared case-sensitively, and a default hashtable is
+# not.
+$recordsByTree = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]]::new([System.StringComparer]::Ordinal)
+foreach ($r in $records) {
+    $k = [string]$r.Tree
+    if (-not $recordsByTree.ContainsKey($k)) { $recordsByTree[$k] = [System.Collections.Generic.List[object]]::new() }
+    $recordsByTree[$k].Add($r)
+}
+$liveSidsByTree = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[string]]]::new([System.StringComparer]::Ordinal)
+foreach ($l in $liveInRepo) {
+    if (-not $l.SessionId) { continue }
+    $k = [string]$l.Box
+    if (-not $liveSidsByTree.ContainsKey($k)) { $liveSidsByTree[$k] = [System.Collections.Generic.List[string]]::new() }
+    $liveSidsByTree[$k].Add([string]$l.SessionId)
+}
 foreach ($r in $records) {
     $rec = $r.Rec
     # This loop reads seat-record fields through Get-RecordField, which answers `{}` under StrictMode
@@ -536,33 +555,6 @@ foreach ($r in $records) {
         # and innermost worktree. Any doubt answers no, which leaves a superseded record superseded.
         $holdsTree = $fence -eq 'LIVE' -and @($liveInRepo | Where-Object { $_.SessionId -ieq $sid -and $_.Box -ceq $r.Tree }).Count -gt 0
     }
-    $r | Add-Member -NotePropertyName Worktree -NotePropertyValue $wt -Force
-    $r | Add-Member -NotePropertyName Sid -NotePropertyValue $sid -Force
-    $r | Add-Member -NotePropertyName Incomplete -NotePropertyValue $incomplete -Force
-    $r | Add-Member -NotePropertyName IsHere -NotePropertyValue $isHere -Force
-    $r | Add-Member -NotePropertyName Fence -NotePropertyValue $fence -Force
-    $r | Add-Member -NotePropertyName HoldsTree -NotePropertyValue $holdsTree -Force
-}
-
-# The records of each tree, so the supersession scan below reads only its own tree. Ordinal keys: a
-# tree is compared case-sensitively, and a default hashtable is not.
-$recordsByTree = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]]::new([System.StringComparer]::Ordinal)
-foreach ($r in $records) {
-    $k = [string]$r.Tree
-    if (-not $recordsByTree.ContainsKey($k)) { $recordsByTree[$k] = [System.Collections.Generic.List[object]]::new() }
-    $recordsByTree[$k].Add($r)
-}
-
-# Every value the fence loop set is re-bound here from the record: a variable it set and this loop
-# did not would carry the last record's value into every row.
-foreach ($r in $records) {
-    $rec = $r.Rec
-    $wt = $r.Worktree
-    $sid = $r.Sid
-    $incomplete = $r.Incomplete
-    $isHere = $r.IsHere
-    $fence = $r.Fence
-    $holdsTree = $r.HoldsTree
 
     $lifecycle = if ($null -ne (Get-RecordField $rec 'lifecycle')) { [string](Get-RecordField $rec 'lifecycle') } else { 'open' }
     $ageH = Get-AgeHours $r.At
@@ -572,11 +564,14 @@ foreach ($r in $records) {
     # session that crossed the box-key change reads as two seats.
     # A legacy-box record whose own session also has a record in the new box is superseded outright:
     # the two can be minutes apart, and the new box is the one the writer keeps.
-    # A record whose own session the fence does not read LIVE, in a tree another named session is live
-    # in, is superseded however new it is, and ahead of HANDED: a replacement briefed into that
-    # checkout would share it with the live session (BACKLOG #5872). A session that names no id is the
-    # anonymous-record veto's, above.
-    $treeHeldByOther = $fence -ne 'LIVE' -and @($liveInRepo | Where-Object { $_.SessionId -and $_.SessionId -ine $sid -and $_.Box -ceq $r.Tree }).Count -gt 0
+    # A record whose own fence reads it gone, in a tree another named session is live in, is superseded
+    # however new it is, and ahead of HANDED: a replacement briefed into that checkout would share it
+    # with the live session (BACKLOG #5872). A record its fence reads live or possibly running keeps
+    # its own verdict, and a session that names no id is the anonymous-record veto's, above.
+    $treeHeldByOther = $false
+    if ($fence -notin @('LIVE', 'UNVERIFIED', 'UNREADABLE') -and $liveSidsByTree.ContainsKey([string]$r.Tree)) {
+        foreach ($l in $liveSidsByTree[[string]$r.Tree]) { if ($l -ine $sid) { $treeHeldByOther = $true; break } }
+    }
     $superseded = $treeHeldByOther
     # Another row already shows this session, so a RUNNING row here would be its second: this record
     # is a frozen copy, or a newer record names the session. The session's own open frozen copy does
