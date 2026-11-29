@@ -416,7 +416,7 @@ def _hook_label(hook: object, index: int) -> str:
         return f"entry {index}"
 
 
-def _check_update(update: dict) -> None:
+def _check_update(update: dict, event: str) -> None:
     """Refuse output merge_output would fault on part-way, so a refused update merges nothing."""
     for key in ("systemMessage", "stopReason", "reason"):
         if update.get(key) and not isinstance(update[key], str):
@@ -427,9 +427,11 @@ def _check_update(update: dict) -> None:
             raise ValueError("Hook output hookSpecificOutput is not an object")
         if specific.get("additionalContext") and not isinstance(specific["additionalContext"], str):
             raise ValueError("Hook output additionalContext is not text")
-        # Copied as it is, so even a falsy one that is not text would reach Codex.
+        # Copied as it is, so even a falsy one that is not text would reach Codex. Checked on
+        # PreToolUse only, where the reason goes out with a deny; elsewhere a stray one would fail
+        # the event and lose an earlier deny or block, or at SessionStart that hook's context.
         reason = specific.get("permissionDecisionReason")
-        if reason is not None and not isinstance(reason, str):
+        if event == "PreToolUse" and reason is not None and not isinstance(reason, str):
             raise ValueError("Hook output permissionDecisionReason is not text")
 
 
@@ -639,7 +641,7 @@ def dispatch(root: Path, payload: dict, phase: _Phase | None = None) -> dict:
                 update = _hook_update(root, hook, payload, env, event, deadline)
                 phase.kind = "output"
                 if update is not None:
-                    _check_update(update)
+                    _check_update(update, event)
                     result = _merged(result, update)
             except _HOOK_FAULTS as exc:
                 # A hook's exit 2 is a block, raised on every event but SessionStart. A fault is

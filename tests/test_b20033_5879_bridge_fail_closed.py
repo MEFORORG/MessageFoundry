@@ -556,3 +556,40 @@ def test_main_prints_the_fault_deny_and_exits_0(bridge, tmp_path, config, kind):
     assert completed.returncode == 0, completed.stderr
     _assert_fault_deny(bridge, json.loads(completed.stdout), kind)
     assert "PreToolUse fault" in completed.stderr
+
+
+# --- The reason text check runs on PreToolUse only ---------------------------------------------
+
+_STRAY_REASON = '{"hookSpecificOutput": {"permissionDecisionReason": [1]}}'
+
+
+@pytest.mark.parametrize(
+    "event,earlier,kept",
+    [
+        (
+            "PermissionRequest",
+            '{"hookSpecificOutput": {"decision": {"behavior": "deny"}}}',
+            lambda result: result["hookSpecificOutput"]["decision"] == {"behavior": "deny"},
+        ),
+        (
+            "PostToolUse",
+            '{"decision": "block", "reason": "no"}',
+            lambda r: r["decision"] == "block",
+        ),
+    ],
+    ids=["PermissionRequest", "PostToolUse"],
+)
+def test_a_stray_reason_elsewhere_keeps_an_earlier_deny_or_block(
+    bridge, tmp_path, event, earlier, kept
+):
+    _write(tmp_path, {"hooks": {event: [{"hooks": [_prints(earlier), _prints(_STRAY_REASON)]}]}})
+    payload = {"session_id": "x", "hook_event_name": event, "tool_name": "Bash"}
+    assert kept(bridge.hook_output(tmp_path, payload))
+
+
+def test_a_stray_reason_at_session_start_keeps_that_hooks_context(bridge, tmp_path):
+    text = '{"hookSpecificOutput": {"additionalContext": "mine", "permissionDecisionReason": [1]}}'
+    _write(tmp_path, {"hooks": {"SessionStart": [{"hooks": [_prints(text)]}]}})
+    result = bridge.dispatch(tmp_path, _SESSION_START)
+    assert "mine" in result["hookSpecificOutput"]["additionalContext"]
+    assert "systemMessage" not in result
