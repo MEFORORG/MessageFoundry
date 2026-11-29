@@ -365,11 +365,12 @@ def merge_output(result: dict, update: dict) -> None:
         # Codex does not support ask for PreToolUse. An explicit null ranks as absent, as no decision.
         # A reason is carried only if it is usable, a non-blank str, on every event, so a null, blank
         # or non-text one is no reason and never replaces one. A recognised decision that ranks up
-        # carries its own reason or none, never the weaker decision's. An unrecognised one always
-        # carries the bridge's own reason, never its own text: it may have meant allow, so its reason
-        # could tell the model a denied call was approved. On a tie the earlier one is kept, and so
-        # is its reason unless it had none or had the bridge's own and a later recognised deny has a
-        # real one.
+        # carries its own reason or none, never the weaker decision's. An unrecognised one stores
+        # the bridge's unknown-decision reason, never its own text: it may have meant allow, so its
+        # reason could tell the model a denied call was approved. A later recognised deny with a
+        # usable reason replaces that stored reason on a tie. On a tie the earlier one is kept, and
+        # so is its reason unless it had none or had the bridge's own and a later recognised deny
+        # has a real one.
         decision = source.get("permissionDecision")
         reason = source.get("permissionDecisionReason")
         if _rank(decision, _PERMISSION_RANKS, unknown=3) > _rank(
@@ -602,7 +603,8 @@ def dispatch(root: Path, payload: dict, phase: _Phase | None = None) -> dict:
     # its matcher does not match or its `hooks` is absent or empty. Outside SessionStart, at least
     # these raise: `hooks` present but not an object (null, false, 0, a list or a string included),
     # an event value present but not a list (null, false, 0, `{}` or a string included), a group
-    # that is not an object, a bad matcher, and a group `hooks` present but not a list.
+    # that is not an object, a bad matcher, and, in a group whose matcher matches, a `hooks`
+    # present but not a list.
     # Raising alone does not stop the tool, since Codex reads the bridge's non-zero exit as
     # non-blocking; on PreToolUse, hook_output turns the raise into a deny, and that is what keeps a
     # null PreToolUse list from skipping every guard.

@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""BACKLOG #5879's fixes on the Codex bridge: a present but falsy or wrongly typed hooks value
-raises from dispatch outside SessionStart, an unrecognised permissionDecision is emitted as deny,
-output that cannot be re-serialised is that hook's malformed output, and hook_output turns any
-PreToolUse fault into a fixed deny on exit 0. Disposable sources only."""
+"""BACKLOG #5879's fixes on the Codex bridge: a hooks value that is not an object, or an event
+value that is not a list, raises from dispatch outside SessionStart, an unrecognised
+permissionDecision is emitted as deny, output that cannot be re-serialised is that hook's
+malformed output, and hook_output turns any PreToolUse fault into a fixed deny on exit 0.
+Disposable sources only."""
 
 from __future__ import annotations
 
@@ -36,7 +37,7 @@ def _write(root: Path, config: object) -> None:
     (root / ".claude/settings.json").write_text(json.dumps(config), encoding="utf-8")
 
 
-# --- A present but falsy or wrongly typed hooks value is not "no hooks" ------------------------
+# --- A hooks value that is not an object, or an event value not a list, raises -----------------
 
 _FALSY: list[object] = [None, False, 0, [], ""]
 
@@ -56,7 +57,7 @@ def test_a_falsy_or_wrongly_typed_event_value_raises_outside_session_start(bridg
 
 
 def test_an_absent_key_is_no_hooks(bridge, tmp_path):
-    """Positive control: only an absent key means no hooks."""
+    """Positive control: an absent key, `{"hooks": {}}` and an empty event list run no hooks."""
     _write(tmp_path, {})
     assert bridge.dispatch(tmp_path, _PRE_TOOL) == {}
     _write(tmp_path, {"hooks": {}})
@@ -143,8 +144,8 @@ def test_an_unknown_allow_after_an_allow_carries_the_bridge_reason(bridge):
 
 
 def test_a_later_real_deny_replaces_an_unknown_decision_reason(bridge):
-    """An unknown decision "b" then a recognised deny "real" carries "real": on a tie a real deny's
-    reason replaces the bridge's own."""
+    """An unknown decision with reason "b", then a recognised deny with reason "real", carries
+    "real": on a tie a real deny's reason replaces the bridge's own."""
     result: dict = {}
     bridge.merge_output(result, _permission("block", permissionDecisionReason="b"))
     bridge.merge_output(result, _permission("deny", permissionDecisionReason="real"))
