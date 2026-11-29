@@ -810,15 +810,31 @@ _ISA_SHAPES = {
     "run-unencodable": "ISA" + "中" * 110,
     "run-q": "ISA" + "?" * 110 + "中",
     "leading-crlf": "\r\n" + _isa(component="?") + _TA1 + "中~",
+    "fs-term-q": _isa(component="?", term="\x1c") + _TA1 + "中\x1c",
+    "tab-term-q": _isa(component="?", term="\t") + _TA1 + "中\t",
+    "tab-each": _isa(component="", term="") + "~\t" + _TA1 + "中~\t",
 }
 
 
 #: The shapes above whose ISA the reply bears out and that declare ``?`` as one of its delimiters,
 #: so the replacement would write structure (BACKLOG #5799 added item 2, its X12 half).
-_ISA_REFUSED = ("isa16-q", "isa11-q", "element-q", "terminator-q", "pretty-lf", "leading-crlf")
+#: ``fs-term-q`` and ``tab-term-q`` end segments at an ASCII control or whitespace character, which
+#: the read does not set aside the way it sets aside NEL and U+2028.
+_ISA_REFUSED = (
+    "isa16-q",
+    "isa11-q",
+    "element-q",
+    "terminator-q",
+    "pretty-lf",
+    "leading-crlf",
+    "fs-term-q",
+    "tab-term-q",
+)
 #: Shapes whose ISA is read and whose delimiters are all encodable and none ``?``: still replaced
 #: and sent. ``isa11-q-00401`` holds ``?`` in ISA11, which before 00501 is data, not a delimiter.
-_ISA_DECLARED_AND_SENT = ("crlf", "isa11-q-00401")
+#: ``tab-each`` is ``nel-each`` with a tab: its empty ISA16 makes ``~`` read as ISA16 and the tab
+#: as the terminator, and since both encode and neither is ``?``, the misread refuses nothing.
+_ISA_DECLARED_AND_SENT = ("crlf", "isa11-q-00401", "tab-each")
 
 
 @pytest.mark.parametrize("name", _ISA_REFUSED)
