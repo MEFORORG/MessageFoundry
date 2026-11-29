@@ -1047,9 +1047,26 @@ def test_a_release_of_an_emptied_lock_says_how_to_clear_it(repo: Path, change: s
     out = _flat(proc)
     assert "LEFT" in proc.stdout, out
     assert "read but did not match" in out, out
-    assert "only after confirming that no session" in out, out
-    assert "Remove-Item -LiteralPath" in out, out
+    assert "only after confirming that nothing on any machine" in out, out
+    assert "docs/WORKTREES.md" in out, out
+    assert "Remove-Item" not in out, out
     assert "another holder" not in out, out
+
+
+def test_the_recorded_text_must_match_the_file_exactly(repo: Path) -> None:
+    """PowerShell's -ceq ignores NUL, so it would match a NUL-padded file. The second file is the
+    control: the same text with no padding is deleted."""
+    lock = _lock_file(repo)
+    script = (
+        f". '{LOCK}'\n"
+        f"[IO.File]::WriteAllText('{lock}', '{_HOLDER}' + [char]0)\n"
+        f"Write-Output \"PADDED=$(Remove-CoordLockFile '{lock}' -Wrote '{_HOLDER}')\"\n"
+        f"[IO.File]::WriteAllText('{lock}', '{_HOLDER}')\n"
+        f"Write-Output \"EXACT=$(Remove-CoordLockFile '{lock}' -Wrote '{_HOLDER}')\""
+    )
+    proc = _pwsh(script, timeout=60)
+    assert "PADDED=other" in proc.stdout, _flat(proc)
+    assert "EXACT=gone" in proc.stdout, _flat(proc)
 
 
 # A read handle without delete sharing, so every delete fails until the test closes it.

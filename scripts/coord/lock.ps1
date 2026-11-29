@@ -125,9 +125,10 @@ function Remove-CoordLockFile([string]$Path, [string]$Wrote, [switch]$Partial) {
         if ($null -ne $bytes -and -not ($Partial -and $first)) {
             $text = [System.Text.Encoding]::UTF8.GetString($bytes)
             # $Wrote is tested first because no record arrives as '', which an empty file would match.
+            # Equals, because -ceq ignores NUL.
             $mine = if ($Partial) { Test-CoordBytePrefix $bytes $wroteBytes }
-            elseif ($null -ne $judged) { $text -ceq $judged }
-            else { ($Wrote -and $text -ceq $Wrote) -or $text.StartsWith($owner, [System.StringComparison]::Ordinal) }
+            elseif ($null -ne $judged) { $text.Equals($judged) }
+            else { ($Wrote -and $text.Equals($Wrote)) -or $text.StartsWith($owner, [System.StringComparison]::Ordinal) }
             if (-not $mine) { return 'other' }
             $judged = $text
         }
@@ -334,21 +335,21 @@ function Exit-CoordLock {
     try { $removed = Remove-CoordLockFile $path -Wrote $wrote } catch { $removed = 'stuck' }
     if ($removed -eq 'gone') { return }
     $message = if ($removed -eq 'other') {
-        # A lock left alone may be live, so the advice asks for proof that nobody holds it, never for a
-        # bare removal. It never says whose the lock is, because it can be this process's own.
+        # A lock left alone may be live, so the advice asks for proof that nobody holds it, and gives no
+        # command to paste: the doc's command follows a re-read and checks its host. It never says whose
+        # the lock is, because it can be this process's own.
         $line = Read-CoordLockText $path
+        $proof = ''
         if ($line -match 'pid=(\S+) host=(\S+)') {
             $why = "it names pid $($Matches[1]) on host $($Matches[2])"
-            $proof = "pid $($Matches[1]) is no longer running on host $($Matches[2])"
+            $proof = "pid $($Matches[1]) is no longer running on host $($Matches[2]), and that "
         }
-        else {
-            $why = if ($null -ne $line) { "its line was read but did not match 'pid=<n> host=<name>'" }
-            else { "it could not be read again" }
-            $proof = "no session, on any machine that uses this clone, is running what it guards"
-        }
+        elseif ($null -ne $line) { $why = "its line was read but did not match 'pid=<n> host=<name>'" }
+        else { $why = "it could not be read again" }
         "Exit-CoordLock: left the lock at '$path' alone: $why, and it could not be confirmed as the lock " +
-        "being released. Remove it only after confirming that ${proof}: Remove-Item -LiteralPath '$path' " +
-        "(steps: docs/WORKTREES.md, 'Creating a worktree is serialised')"
+        "being released. Remove it only after confirming that ${proof}nothing on any machine that uses " +
+        "this clone is running what it guards. docs/WORKTREES.md, 'Creating a worktree is serialised', " +
+        "has the steps."
     }
     else {
         "Exit-CoordLock: could not remove the lock at '$path'. If no session is inside its critical " +
