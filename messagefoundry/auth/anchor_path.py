@@ -737,9 +737,16 @@ def windows_chain(
     volume_cause: Callable[[str], str | None] = _no_volume_cause,
     drive_target: Callable[[str], str | None] = _no_drive_target,
     last_is_folder: bool = False,
+    walk_reserved: bool = True,
 ) -> tuple[list[tuple[str, str]], WalkCause | None]:
     """The chain of ``(object path, kind)`` from the volume root to the anchor, and a cause when the
     walk could not finish. The cause is a :class:`WalkCause`, whose ``kind`` names no path.
+
+    ``walk_reserved=False`` turns off the walk into a device-prefixed path, link or ``subst``
+    target that holds a reserved name: such a text ends the walk at once with
+    :data:`_DEVICE_PATH`, :data:`_LINK_UNREAD` or :data:`_SUBST_UNREAD`, as before vault BACKLOG
+    #5197. A caller that reads a walk that ends at a missing folder as a clear, as the ODBC
+    file-keyword check does, passes it, so such a text is never cleared.
 
     ``last_is_folder`` says the open passes through the path's last name as a folder, as a caller
     that walks the folder holding a file, or a folder whose entries a driver opens, does. A DOS
@@ -813,14 +820,19 @@ def windows_chain(
 
     A path that reaches a share ends with :data:`SHARE_CAUSE`."""
     full = _strip_win_prefix(path)
-    held = _reserved_after_prefix(path) if full is None else None
+    held = _reserved_after_prefix(path) if full is None and walk_reserved else None
     if held is not None and not _drive_relative(held):
         # The open reads every name after the prefix as written, so the walk reads the folders
         # before the first reserved one, which Win32 opens as the same objects, and then refuses
         # definitely: a reserved name it cannot open by its own text, under a folder anyone can
         # write, must not pass on a pin (vault BACKLOG #5197).
         return _walk_chain(
-            held, probe, volume_cause, drive_target, last_is_folder=last_is_folder, verbatim=True
+            held,
+            probe,
+            volume_cause,
+            drive_target,
+            last_is_folder=last_is_folder,
+            verbatim=True,
         )
     # A prefixed drive with no separator after it (``\\?\C:``, ``\\.\C:``) is the volume device,
     # not a drive-relative path.
@@ -841,7 +853,13 @@ def windows_chain(
             return [], WalkCause.plain(_DEVICE_PATH)
         full = ntpath.join(base, full)
     return _walk_chain(
-        full, probe, volume_cause, drive_target, last_is_folder=last_is_folder, verbatim=False
+        full,
+        probe,
+        volume_cause,
+        drive_target,
+        last_is_folder=last_is_folder,
+        verbatim=False,
+        walk_reserved=walk_reserved,
     )
 
 
@@ -853,6 +871,7 @@ def _walk_chain(
     *,
     last_is_folder: bool,
     verbatim: bool,
+    walk_reserved: bool = True,
 ) -> tuple[list[tuple[str, str]], WalkCause | None]:
     """:func:`windows_chain`'s walk of ``full``, a rooted path with no prefix left to strip but a
     volume GUID's. ``verbatim`` says the open reads every name as written, as after a device
@@ -865,7 +884,13 @@ def _walk_chain(
     indeterminate, and a spelling cause is definite already."""
     mode = [verbatim]
     chain, cause = _walk_names(
-        full, probe, volume_cause, drive_target, last_is_folder=last_is_folder, verbatim=mode
+        full,
+        probe,
+        volume_cause,
+        drive_target,
+        last_is_folder=last_is_folder,
+        verbatim=mode,
+        walk_reserved=walk_reserved,
     )
     if mode[0] and cause is None:
         return chain, WalkCause.plain(_RESERVED)
@@ -880,6 +905,7 @@ def _walk_names(
     *,
     last_is_folder: bool,
     verbatim: list[bool],
+    walk_reserved: bool,
 ) -> tuple[list[tuple[str, str]], WalkCause | None]:
     """:func:`_walk_chain`'s loop. ``verbatim`` is its one-item flag, which a reserved link or
     ``subst`` target sets."""
@@ -931,7 +957,7 @@ def _walk_names(
                 return chain, WalkCause.plain(_TOO_MANY_HOPS)
             target = _strip_nt_target(substituted)
             if not target:
-                target = _reserved_nt_target(substituted)
+                target = _reserved_nt_target(substituted) if walk_reserved else None
                 if not target:
                     return chain, WalkCause(
                         f"the drive {drive} stands for a path this check does not read",
@@ -980,7 +1006,7 @@ def _walk_names(
                     return chain, WalkCause.plain(_TOO_MANY_HOPS)
                 spliced_target = _strip_nt_target(target or "")
                 if not spliced_target:
-                    spliced_target = _reserved_nt_target(target or "")
+                    spliced_target = _reserved_nt_target(target or "") if walk_reserved else None
                     if not spliced_target:
                         return chain, WalkCause(
                             f"the link {child!r} points at a path this check does not read",

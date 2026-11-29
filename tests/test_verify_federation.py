@@ -544,18 +544,32 @@ def test_a_context_that_does_not_build_skips_the_revocation_row(tmp_path: Path) 
     assert "fed.idp_tls" in rows["fed.idp_revocation"].detail
 
 
-def test_a_spelling_refusal_is_not_reported_as_a_replaceable_path() -> None:
-    """Vault BACKLOG #5197: a definite verdict whose only definite finding is path-wide (a DOS
-    device name as a folder, a reserved name after a prefix) names the move-and-respell fix, never
-    "replaceable through its path". A finding on an object in the chain still reads replaceable.
-    Red under the row that printed _PATH_WORDS[False] for both."""
+@pytest.mark.parametrize("writable_folder", [False, True])
+def test_a_spelling_refusal_is_not_reported_as_a_replaceable_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, writable_folder: bool
+) -> None:
+    """Vault BACKLOG #5197: the ``fed.idp_tls`` row of a definite verdict with a path-wide
+    spelling finding (a DOS device name as a folder, a reserved name after a prefix) names the
+    move-and-respell fix, never "replaceable through its path", with or without a replaceable
+    folder beside it. Red under the row that printed _PATH_WORDS[False] for both."""
+    from messagefoundry.auth import trust_anchors as ta
     from messagefoundry.auth.anchor_path import DIRECTORY, PATH, ChainFinding, PathVerdict
     from messagefoundry.verify import federation as fed
 
-    spelling = ChainFinding(r"C:\certs\NUL\ca.pem", PATH, True, "a DOS device name")
-    folder = ChainFinding(r"C:\certs", DIRECTORY, True, "Everyone can write to it")
-    words = fed._path_words(False, PathVerdict(False, (spelling,), "windows"))
-    assert "replaceable" not in words and "plain drive path with no device prefix" in words
-    mixed = PathVerdict(False, (spelling, folder), "windows")
-    assert fed._path_words(False, mixed) == "replaceable through its path"
-    assert fed._path_words(None, None) == "could not be settled"
+    findings = [ChainFinding(r"C:\certs\NUL\ca.pem", PATH, True, "a DOS device name")]
+    if writable_folder:
+        findings.append(ChainFinding(r"C:\certs", DIRECTORY, True, "Everyone can write to it"))
+    check = PathVerdict(False, tuple(findings), "windows", "S-1-5-18")
+    verdict = ta.AnchorVerdict("ab" * 32, True, None, False, check)
+    ca = tmp_path / "ca.pem"
+    ca.write_bytes(b"x")
+    monkeypatch.setattr(fed, "_idp_opener", lambda _s, **_k: None)
+    monkeypatch.setattr(ta, "evaluate_anchor", lambda _spec: verdict)
+    row, _opener = fed._tls_row(_settings(oidc_tls_ca_cert_file=str(ca)))
+    assert row.status is Status.MANUAL
+    for text in (row.detail, row.evidence or ""):
+        assert "replaceable" not in text, text
+        assert "plain drive path with no device prefix" in text, text
+    # The evidence separates its fields with "; ", so the words must not add a field of their own.
+    assert row.evidence is not None
+    assert len(row.evidence.split("; ")) == 5, row.evidence

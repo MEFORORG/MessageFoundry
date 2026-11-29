@@ -576,7 +576,9 @@ class AnchorVerdict:
     fingerprint: str
     acl_ok: bool | None  # None = the DACL could not be determined (refuses at enforce, unpinned)
     pin_ok: bool | None  # None = no pin configured
-    # False = another principal can replace the anchor through its path; None = could not tell.
+    # False = a definite path finding: another principal can replace the anchor through its path,
+    # or, on Windows, the path is spelled in a way the walk does not read (a ``path`` kind finding,
+    # anchor_path.DEFINITE_CAUSE_KINDS, vault BACKLOG #5197); None = could not tell.
     path_ok: bool | None = None
     path_check: PathVerdict | None = None  # the findings behind path_ok, for messages and audit
     # The exact bytes ``fingerprint`` was computed over. A consumer loads THESE, never the file again
@@ -1887,6 +1889,10 @@ def _indeterminate_fix(spec: AnchorSpec, verdict: AnchorVerdict) -> str:
         return "\n".join(_path_fix(spec, verdict))
     if mount is not None:
         return " ".join(_mount_fix(spec, verdict, mount, []))
+    if any(f.kind == PATH for f in _findings(verdict, insecure=True)):
+        # A definite spelling finding beside the unread read: no pin clears it, so the fix is the
+        # path's own move and respell, with no pin offer (vault BACKLOG #5197).
+        return "\n".join(_path_fix(spec, verdict))
     folder = (
         "the engine's data folder under C:\\ProgramData"
         if windows

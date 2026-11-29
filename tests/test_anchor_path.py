@@ -1134,6 +1134,24 @@ def test_an_overlay_anchor_refuses_at_enforce_unless_a_pin_matches(
     assert "set [x].pin to" not in str(err.value).lower()
 
 
+def test_a_spelling_refusal_beside_an_unread_acl_offers_no_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Vault BACKLOG #5197: at ``warn``, a definite spelling finding beside an ACL that could not
+    be read warns twice, and neither warning offers a pin, since no pin clears the spelling. Red
+    under the ACL warning's pin offer, which said to set the pin."""
+    p = _pem(tmp_path)
+    objects = {"C:\\": (DIRECTORY, CLEAN_DIR), "C:\\certs": (DIRECTORY, CLEAN_DIR)}
+    verdict = _win_chain_verdict(objects, r"C:\certs\NUL\ca.pem")
+    monkeypatch.setattr(ta, "dacl_is_owner_only", lambda _p: None)
+    monkeypatch.setattr(ta, "anchor_path_verdict", lambda _p: verdict)
+    with caplog.at_level("WARNING", logger=ta.log.name):
+        ta.enforce_anchor(AnchorSpec("t", "[x]", str(p), None, "[x].pin"), enforcing=False)
+    text = "\n".join(r.message for r in caplog.records)
+    assert "could not settle" in text and "a pin does not stand in for that" in text
+    assert "set [x].pin to" not in text, text
+
+
 @pytest.mark.parametrize(
     "anchor", [r"C:\certs\NUL\ca.pem", r"\\?\C:\writable\NUL\ca.pem", r"\\?\C:\certs\ca.pem."]
 )

@@ -342,25 +342,29 @@ _PATH_WORDS = {
     False: "replaceable through its path",
     None: "could not be settled",
 }
-#: What the row says for a definite finding about the path's spelling alone, with no object in the
-#: chain found replaceable (``anchor_path.DEFINITE_CAUSE_KINDS``, vault BACKLOG #5197). Nothing
-#: was found replaceable, so the row says how to clear it instead: no pin does.
+#: What the row says for a definite finding about the path's spelling
+#: (``anchor_path.DEFINITE_CAUSE_KINDS``, vault BACKLOG #5197), beside a replaceable folder or not.
+#: No pin and no fix to a folder's access list clears it, so the row names the engine's own fix,
+#: to move and respell the anchor. No semicolon: the row's evidence separates its fields with one.
 _SPELLING_WORDS = (
-    "spelled in a way the check does not read as the file the engine opens; move it to a folder "
-    "only administrators and the engine's account can change, named by a plain drive path with no "
-    "device prefix and no DOS device name or other reserved name on the way"
+    "spelled in a way the check does not read as the file the engine opens, so move it to a "
+    "folder only administrators and the engine's account can change, named by a plain drive path "
+    "with no device prefix and no DOS device name or other reserved name on the way"
 )
 
 
 def _path_words(path_ok: bool | None, check: PathVerdict | None) -> str:
-    """The row's words for the path verdict. A definite verdict whose only definite findings are
-    path-wide (kind ``path``) is a spelling refusal, not a replaceable path."""
+    """The row's words for the path verdict. A definite verdict with any path-wide definite finding
+    (kind ``path``) is a spelling refusal, whatever else was found: the engine's fix for it is the
+    move and respell, as its own refusal says."""
     from messagefoundry.auth.anchor_path import PATH
 
-    if path_ok is False and check is not None:
-        definite = [f for f in check.findings if f.insecure]
-        if definite and all(f.kind == PATH for f in definite):
-            return _SPELLING_WORDS
+    if (
+        path_ok is False
+        and check is not None
+        and any(f.insecure and f.kind == PATH for f in check.findings)
+    ):
+        return _SPELLING_WORDS
     return _PATH_WORDS[path_ok]
 
 
