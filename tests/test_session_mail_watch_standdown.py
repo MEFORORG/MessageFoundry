@@ -2,9 +2,9 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """mail-watch.ps1 stands an older watcher down, and does so only on real evidence.
 
-The hook arms once per turn -- on UserPromptSubmit since the 2026-11-29 revival, on Stop when this
-was written -- then polls for ``MaxWaitSeconds``. With no guard a
-session taking turns faster than 900s accumulates one watcher per turn, each holding a process for its
+The hook arms at every turn boundary -- on UserPromptSubmit and on Stop since the 2026-11-29 revival,
+on Stop alone when this was written -- then polls for ``MaxWaitSeconds``. With no guard a
+session taking turns faster than 900s accumulates watchers, each holding a process for its
 full deadline. Measured 2026-09-18: 15 alive across 7 sessions, two sessions holding 5 each, about
 1.9 GB resident. None was stuck; the oldest was 902s against the 900s deadline, so the population was
 BOUNDED and the ceiling was simply ``900s / turn_interval``.

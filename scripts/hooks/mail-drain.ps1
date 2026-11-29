@@ -236,7 +236,10 @@ param(
     # went out hid the mail from the next UserPromptSubmit drain, and a watcher armed at Stop would have
     # handed this drain a consuming event. In wake mode:
     #   - NOTHING IS CONSUMED, whatever event the payload names. A wake that never reaches the session
-    #     leaves its mail in the inbox for the next drain.
+    #     leaves its mail in the inbox for the next drain. A named file that has EXPIRED is still swept
+    #     to expired/, as at every event, since no drain may show it.
+    #   - Its receipts and marks name the event as "wake@<event>", so a reader can tell a wake's
+    #     shown-held from a boundary drain's.
     #   - ONLY THE FILES -WakeNames NAMES ARE CANDIDATES: the arrivals the watcher saw. Mail that was
     #     already waiting when the watcher armed is its arming drain's to show, not a wake's.
     #   - THE DELIVERY GOES TO STDERR, written by this process, and exit 2 says it did. The watcher
@@ -962,6 +965,8 @@ try {
     # A wake never consumes: see the -Wake parameter. The payload's event is still the one the watcher
     # was armed on, and at Stop that would otherwise consume mail whose delivery nothing has confirmed.
     $consuming = ($eventName -eq 'Stop') -and -not $Wake
+    # What receipts and marks record as the event: a wake says it is one.
+    $recordEvent = if ($Wake) { "wake@$eventName" } else { $eventName }
 
     # With a fault there is no session directory, so the queue is located from where the drain runs,
     # only to reach the OFF switch and the NO BOX notice below. No box is read from it.
@@ -1562,12 +1567,9 @@ try {
             continue
         }
         $id = $parts.Stem
-        # A wake's duplicate stem is declined for good: the first file with that stem is the one shown.
-        if (-not $seenStems.Add($id)) {
-            $duplicateStems++
-            if ($Wake -and $wakeSet.Contains($f.Name)) { $notMine += $f.Name }
-            continue
-        }
+        # A wake's duplicate stem is NOT reported as not-mine: once the earlier file with that stem is
+        # consumed, this one is the first and is shown.
+        if (-not $seenStems.Add($id)) { $duplicateStems++; continue }
         # After the duplicate test, so a wake cannot show a second file under a stem already shown.
         if ($Wake -and -not $wakeSet.Contains($f.Name)) { continue }
 
@@ -1638,9 +1640,9 @@ try {
                         -Disposition 'expired-unshown' -ObservedUtc '' `
                         -ClaimToken ([string]$er.Token) `
                         -ConsumedUtc ([DateTime]::UtcNow.ToString('o')) `
-                        -ConsumedByHookEvent $eventName `
+                        -ConsumedByHookEvent $recordEvent `
                         -ByWorktree $cwd -BySessionId $sessionId -SessionIdValid $markable `
-                        -ByHookEvent $eventName -BoxKey $key -ExaminedPath $inboxDir
+                        -ByHookEvent $recordEvent -BoxKey $key -ExaminedPath $inboxDir
                 }
                 catch {
                     # The sweep already succeeded and the message is in expired/. A receipt that could
@@ -2119,6 +2121,10 @@ try {
     # emitted -- and the drain emits once, so this cannot live in the render loop.
     foreach ($d in $delivered) {
         try {
+            # A boundary drain that claimed and consumed this file while the wake rendered it owns its
+            # receipt; a wake that wrote shown-held over shown-consumed would put a message in seen/
+            # and its receipt in the inbox. Narrowed, not closed: a claim after this test still races.
+            if ($Wake -and -not (Test-Path -LiteralPath $d.Item.File.FullName)) { continue }
             $nowUtc = [DateTime]::UtcNow.ToString('o')
             Write-MailReceipt -Path $d.Item.ReceiptPath -MessageId $d.Item.Id `
                 -Disposition $(if ($consuming) { 'shown-consumed' } else { 'shown-held' }) `
@@ -2126,7 +2132,7 @@ try {
                 -ConsumedUtc $(if ($consuming) { $nowUtc } else { '' }) `
                 -ConsumedByHookEvent $(if ($consuming) { $eventName } else { '' }) `
                 -ByWorktree $cwd -BySessionId $sessionId -SessionIdValid $markable `
-                -ByHookEvent $eventName -BoxKey $key -ExaminedPath $inboxDir
+                -ByHookEvent $recordEvent -BoxKey $key -ExaminedPath $inboxDir
 
             # NOTHING TO FINALIZE ON A NON-CONSUMING EVENT: nothing was claimed and the message is still
             # in inbox/, which is the whole point. MARK IT INSTEAD -- the marker is what suppresses a
@@ -2160,7 +2166,7 @@ try {
                                 stem        = $d.Item.Id
                                 sessionKey  = $sessionKey
                                 markedUtc   = $nowUtc
-                                byHookEvent = $eventName
+                                byHookEvent = $recordEvent
                                 byWorktree  = $cwd
                             } | ConvertTo-Json -Compress -Depth 4)
                         $noteBytes = [System.Text.Encoding]::ASCII.GetBytes($note)

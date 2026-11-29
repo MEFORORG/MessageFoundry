@@ -72,7 +72,10 @@ param(
     # How long to wait for mail before giving up quietly. Must stay comfortably under the hook's
     # configured timeout: a watcher killed at timeout is indistinguishable from one that found nothing.
     [int]$MaxWaitSeconds = 900,
-    [int]$PollSeconds = 3
+    [int]$PollSeconds = 3,
+    # How soon an unchanged set of pending files that the drain just showed nothing from is offered to
+    # it again. A changed or new file is offered at the next poll.
+    [int]$RetrySeconds = 30
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -183,6 +186,9 @@ try {
     # Files this watcher does not watch: those present at arm time, and those the wake drain declined
     # as not this session's (see the drain call below).
     $skip = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    # The pending set the last fruitless drain run was asked about, and when it may be asked again.
+    $lastAsked = ''
+    $nextAsk = [DateTime]::MinValue
     if ($armEvent -in @('UserPromptSubmit', 'Stop')) {
         foreach ($oldKey in $oldKeys) { Move-LegacyInbox -Root $root -Key $key -LegacyKey $oldKey }
         if (Test-Path -LiteralPath $inboxDir) {
@@ -230,35 +236,58 @@ try {
             $pending = @(Get-ChildItem -LiteralPath $inboxDir -Filter *.json -File -EA SilentlyContinue |
                 Where-Object {
                     if ($skip.Contains($_.Name)) { return $false }
-                    if (-not $sessionKey) { return $true }
                     $p = Split-MailFileName -Name $_.Name
                     if (-not $p) { return $false }   # a name we did not mint; the drain will not show it
+                    if (-not $sessionKey) { return $true }
                     # Test-FilePresent, not File.Exists -- this channel's one probe, for the reason its
                     # header gives. Its failure direction here is an extra wake, never a missed one.
                     -not (Test-FilePresent -Path (Join-Path $shownDir "$($p.Stem)--$sessionKey.marker"))
                 })
-            if ($pending.Count -gt 0) {
+            # At most 50 names per drain run: the drain shows fewer than that, and the names travel as
+            # one command-line argument, which has a length limit.
+            $pending = @($pending | Sort-Object Name | Select-Object -First 50)
+            # The same unchanged set that a drain run just showed nothing from is asked again only after
+            # $RetrySeconds, so a file that stays unreadable costs a drain run per $RetrySeconds, not
+            # per poll. Any new or rewritten file changes the signature and is asked about at once.
+            $asking = ($pending | ForEach-Object { "$($_.Name)|$($_.LastWriteTimeUtc.Ticks)|$($_.Length)" }) -join '/'
+            if ($pending.Count -gt 0 -and -not ($asking -eq $lastAsked -and [DateTime]::UtcNow -lt $nextAsk)) {
                 # Hand the same stdin straight through, so the drain resolves the identical box, applies
-                # the identical session filter, and writes the identical receipt. Its stderr is NOT
-                # redirected: in wake mode the drain writes the delivery there itself, straight to this
-                # hook's stream, and marks the mail only after that write, so a delivery that never
-                # went out leaves nothing marked. Its exit 2 says it wrote one.
+                # the identical session filter, and writes the identical receipt. In wake mode the drain
+                # writes the delivery to its stderr and marks the mail only after that write, and its
+                # exit 2 says it wrote one.
+                #
+                # ITS STDERR GOES TO A FILE, NOT STRAIGHT TO THIS HOOK'S STREAM, and only a run that
+                # exits 2 has its file copied to this hook's stderr. Inherited, every earlier run's stray
+                # stderr (a parse error mid `git pull`, a binding error) would sit in the hook's stream
+                # and be injected ahead of the wake. The price: the marks are written when the delivery
+                # reaches that file, a moment before this copy reaches the hook's stream. A watcher that
+                # dies between the two leaves mail marked but unshown, which the next UserPromptSubmit
+                # drain then skips; the next Stop drain ignores marks, re-renders it and consumes it.
                 $names = @($pending | ForEach-Object { $_.Name }) -join '/'
-                $out = ($stdinRaw | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') -Wake -WakeNames $names)
-                # stderr, then exit 2. That pair IS the delivery.
-                if ($LASTEXITCODE -eq 2) { exit 2 }
+                $errFile = [System.IO.Path]::GetTempFileName()
+                try {
+                    $out = ($stdinRaw | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') -Wake -WakeNames $names 2> $errFile)
+                    if ($LASTEXITCODE -eq 2) {
+                        # stderr, then exit 2. That pair IS the delivery.
+                        [Console]::Error.Write([System.IO.File]::ReadAllText($errFile))
+                        [Console]::Error.Flush()
+                        exit 2
+                    }
+                }
+                finally { Remove-Item -LiteralPath $errFile -Force -EA SilentlyContinue }
                 # Nothing shown. ONLY a file the drain POSITIVELY names as not this session's mail (for
-                # another session sharing this box, or a duplicate of a stem it shows) leaves the
-                # watch, so standing mail for someone else cannot run the drain on every poll. Anything
-                # else is asked again next poll: a root that did not answer, a drain that timed out or
-                # crashed, a claim a sibling took, mail over the caps. Skipping those would blind this
-                # watcher to that mail for the rest of its window. The cost is a drain run per poll
-                # while such a file stays, a file the drain cannot read included.
+                # another session sharing this box) leaves the watch, so standing mail for someone else
+                # cannot run the drain on every poll. Anything else is asked again: a root that did not
+                # answer, a drain that timed out or crashed, a claim a sibling took, mail over the caps,
+                # a file still being written. Skipping those would blind this watcher to that mail for
+                # the rest of its window.
                 $answer = $null
                 if ($out) { try { $answer = ($out -join '') | ConvertFrom-Json -EA Stop } catch { } }
                 if ($answer -and $answer.PSObject.Properties['notMine']) {
                     foreach ($n in @($answer.notMine)) { if ($n -is [string]) { [void]$skip.Add($n) } }
                 }
+                $lastAsked = $asking
+                $nextAsk = [DateTime]::UtcNow.AddSeconds($RetrySeconds)
             }
         }
         Start-Sleep -Seconds $PollSeconds
