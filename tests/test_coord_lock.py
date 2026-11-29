@@ -385,7 +385,9 @@ def test_a_delete_pending_lock_is_waited_out(repo: Path, tmp_path: Path) -> None
     barrier.mkdir()
     release = tmp_path / "release"
     attempted = tmp_path / "attempted"
-    with _delete_pending(_lock_file(repo), release), ThreadPoolExecutor(max_workers=1) as pool:
+    # The pool first, so it exits last: a failed assertion releases the pending name before the pool
+    # waits on a claimant that is waiting on that name.
+    with ThreadPoolExecutor(max_workers=1) as pool, _delete_pending(_lock_file(repo), release):
         claim = pool.submit(
             acquire, repo, timeout=30, barrier=barrier, prove_owned=True, attempted=attempted
         )
@@ -557,3 +559,208 @@ def test_lock_is_shared_between_the_primary_and_its_worktrees(repo: Path, tmp_pa
         assert "Timed out" in contender.stderr
     finally:
         holder.wait(timeout=60)
+
+
+# --------------------------------------------------------------------------------------------------
+# BACKLOG #5873 remainder (#8307 items 1 and 10): contention codes, a missing stream, other
+# platforms, and a release or cleanup delete that fails once
+# --------------------------------------------------------------------------------------------------
+
+_HOLDER = "pid=999999 host=OTHERBOX at=2026-07-29T00:00:00.0000000Z"
+
+
+def _signed(hresult: int) -> int:
+    """An HRESULT as the signed Int32 .NET carries."""
+    return hresult - (1 << 32) if hresult >= 1 << 31 else hresult
+
+
+@pytest.mark.parametrize(
+    ("hresult", "contention"),
+    [(0x80070021, True), (0x800700B7, True), (0x80070070, False)],
+    ids=["lock-violation", "already-exists", "disk-full"],
+)
+def test_a_taken_name_code_waits_and_any_other_code_fails_at_once(
+    repo: Path, hresult: int, contention: bool
+) -> None:
+    """LOCK_VIOLATION and ALREADY_EXISTS mean a taken name, as coord-root.ps1 and coord-race.ps1
+    read them, so they wait for the holder. DISK_FULL is the control: it must not wait."""
+    held = _lock_file(repo)
+    held.write_text(_HOLDER, encoding="utf-8")
+    script = (
+        f". '{LOCK}'\n"
+        "function Open-CoordLockFile([string]$Path) { "
+        f"throw [IO.IOException]::new('simulated create failure', [int]{_signed(hresult)}) }}\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 1 -Repo '{repo}'; Write-Output 'ACQUIRED'"
+    )
+    proc = _pwsh(script, timeout=60)
+    assert "ACQUIRED" not in proc.stdout, proc.stdout
+    if contention:
+        assert "Timed out" in proc.stderr, proc.stderr
+        assert "pid=999999" in proc.stderr, proc.stderr
+    else:
+        assert "Timed out" not in proc.stderr, proc.stderr
+        assert "simulated create failure" in proc.stderr, proc.stderr
+    assert held.read_text(encoding="utf-8") == _HOLDER
+
+
+def test_a_create_that_returns_no_stream_leaves_the_holders_file(repo: Path) -> None:
+    """No stream is no proof this call made the file, so the cleanup must not delete it."""
+    held = _lock_file(repo)
+    held.write_text(_HOLDER, encoding="utf-8")
+    script = (
+        f". '{LOCK}'\n"
+        "function Open-CoordLockFile([string]$Path) { }\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 1 -Repo '{repo}'; Write-Output 'ACQUIRED'"
+    )
+    proc = _pwsh(script, timeout=60)
+    assert "ACQUIRED" not in proc.stdout, proc.stdout
+    assert "returned no stream" in proc.stderr, proc.stderr
+    assert held.exists(), "the cleanup deleted another holder's lock"
+    assert held.read_text(encoding="utf-8") == _HOLDER
+
+
+def test_off_windows_a_failed_create_with_no_file_fails_at_once(repo: Path) -> None:
+    """Off Windows the code is an errno, so a taken name is told by the file being there.
+
+    $env:OS stands in for the platform. With nothing at the path, a full disk must not spin to the
+    timeout and be reported as a wedged holder. It gets exactly one more try.
+    """
+    script = (
+        f". '{LOCK}'\n"
+        "$env:OS = 'Linux'\n"
+        "$script:attempts = 0\n"
+        "function Open-CoordLockFile([string]$Path) { $script:attempts++; "
+        "throw [IO.IOException]::new('simulated disk full') }\n"
+        f"try {{ Enter-CoordLock -Name 't' -TimeoutSeconds 5 -Repo '{repo}' }}\n"
+        "catch { Write-Output $_.Exception.Message }\n"
+        'Write-Output "ATTEMPTS=$script:attempts"'
+    )
+    proc = _pwsh(script, timeout=60)
+    assert "simulated disk full" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert "Timed out" not in proc.stdout, proc.stdout
+    assert "ATTEMPTS=2" in proc.stdout, proc.stdout
+
+
+def test_off_windows_a_taken_name_still_waits_and_names_the_holder(repo: Path) -> None:
+    """The control for the test above: a file at the path is contention there too."""
+    held = _lock_file(repo)
+    held.write_text(_HOLDER, encoding="utf-8")
+    script = (
+        f". '{LOCK}'\n"
+        "$env:OS = 'Linux'\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 1 -Repo '{repo}'; Write-Output 'ACQUIRED'"
+    )
+    proc = _pwsh(script, timeout=60)
+    assert "ACQUIRED" not in proc.stdout, proc.stdout
+    assert "Timed out" in proc.stderr, proc.stderr
+    assert "pid=999999" in proc.stderr, proc.stderr
+    assert held.read_text(encoding="utf-8") == _HOLDER
+
+
+def test_a_failed_holder_record_does_not_spin_on_its_own_file(repo: Path) -> None:
+    """The row's own claim, reached without the Open-CoordLockFile seam.
+
+    The holder line's timestamp is the step that fails: Get-Date throws an IOException once, while
+    the file this call made is there and still empty. The failure must surface, and the file must go.
+    """
+    lock = _lock_file(repo)
+    script = (
+        f". '{LOCK}'\n"
+        "$script:thrown = $false\n"
+        "function Get-Date { "
+        f"if (-not $script:thrown -and (Test-Path -LiteralPath '{lock}') -and "
+        f"(Get-Item -LiteralPath '{lock}').Length -eq 0) {{ "
+        "$script:thrown = $true; throw [IO.IOException]::new('simulated record failure') }; "
+        "Microsoft.PowerShell.Utility\\Get-Date @args }\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 3 -Repo '{repo}'; Write-Output 'ACQUIRED'"
+    )
+    proc = _pwsh(script, timeout=60)
+    assert "ACQUIRED" not in proc.stdout, proc.stdout
+    assert "Timed out" not in proc.stderr, proc.stderr
+    assert "simulated record failure" in proc.stderr, proc.stderr
+    assert not lock.exists(), "the file this call made would wedge every later caller"
+
+
+# Opens a file for reading WITHOUT delete sharing, the way a waiter reading the holder line or a
+# scanner can, and closes it on another thread after a delay. A delete fails while it is open.
+_READER = r"""
+Add-Type -TypeDefinition @'
+using System.IO; using System.Threading;
+public static class B5Reader {
+    public static void Hold(string p, int ms) {
+        var fs = new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        var t = new Thread(() => { Thread.Sleep(ms); fs.Dispose(); });
+        t.IsBackground = false; t.Start();
+    }
+}
+public class B5SharedFailingStream : FileStream {
+    public B5SharedFailingStream(string p)
+        : base(p, FileMode.CreateNew, FileAccess.Write, FileShare.ReadWrite) { }
+    public override void Write(byte[] b, int o, int c) { throw new IOException("simulated disk full on write"); }
+}
+'@
+"""
+
+
+def test_a_release_that_is_blocked_for_a_moment_still_frees_the_lock(repo: Path) -> None:
+    """One failed delete left the lock behind for good, silently, naming a holder that had let go."""
+    script = (
+        f". '{LOCK}'; {_READER}\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}'\n"
+        "[B5Reader]::Hold($l, 600)\n"
+        "Exit-CoordLock $l\n"
+        "if (Test-Path -LiteralPath $l) { Write-Output 'LEFT' } else { Write-Output 'RELEASED' }"
+    )
+    proc = _pwsh(script, timeout=60)
+    assert "RELEASED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    following = acquire(repo)
+    assert "ACQUIRED" in following.stdout, following.stderr
+
+
+def test_a_release_that_stays_blocked_warns_and_does_not_throw(repo: Path) -> None:
+    """A lock it could not remove wedges every later caller, so the release must say so."""
+    script = (
+        f". '{LOCK}'; {_READER}\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}'\n"
+        "[B5Reader]::Hold($l, 2500)\n"
+        "Exit-CoordLock $l\n"
+        "Write-Output 'RETURNED'"
+    )
+    proc = _pwsh(script, timeout=60)
+    out = proc.stdout + proc.stderr
+    assert "RETURNED" in proc.stdout, out
+    assert "could not remove the lock" in out, out
+    assert "Remove-Item -LiteralPath" in out, out
+
+
+def test_a_release_retry_never_deletes_a_lock_another_session_took(repo: Path) -> None:
+    """The first attempt runs on the caller's word. A retry deletes only a file that names it."""
+    held = _lock_file(repo)
+    held.write_text(_HOLDER, encoding="utf-8")
+    script = (
+        f". '{LOCK}'; {_READER}\n"
+        f"[B5Reader]::Hold('{held}', 600)\n"
+        f"Exit-CoordLock '{held}'\n"
+        "Write-Output 'RETURNED'"
+    )
+    proc = _pwsh(script, timeout=60)
+    assert "RETURNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert held.exists(), "a retry deleted a lock that no longer named this process"
+    assert held.read_text(encoding="utf-8") == _HOLDER
+
+
+def test_a_cleanup_delete_that_is_blocked_for_a_moment_still_removes_its_own_file(
+    repo: Path,
+) -> None:
+    """The failed-write cleanup had one attempt too, and its miss wedged the lock the same way."""
+    script = (
+        f". '{LOCK}'; {_READER}\n"
+        "function Open-CoordLockFile([string]$Path) { "
+        "$s = New-Object B5SharedFailingStream $Path; [B5Reader]::Hold($Path, 600); $s }\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}'; Write-Output 'ACQUIRED'"
+    )
+    proc = _pwsh(script, timeout=60)
+    assert "ACQUIRED" not in proc.stdout, proc.stdout
+    assert "simulated disk full on write" in proc.stderr, proc.stderr
+    assert "Could not remove" not in proc.stdout + proc.stderr, proc.stdout + proc.stderr
+    assert not _lock_file(repo).exists(), "the orphaned lock would wedge every later caller"
