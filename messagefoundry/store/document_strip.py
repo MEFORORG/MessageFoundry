@@ -15,30 +15,33 @@ store backends and the retention runner without a cycle.
 The pass is shaped the same way on every backend, by :func:`run_strip_pass` (BACKLOG #5651). It
 scans candidates in keyset batches of at most :data:`STRIP_BATCH_ROWS` rows, ordered by
 ``(received_at, id)`` so the scan stays on the ``(received_at, id)`` index. The read is bounded by
-the loosest finite cutoff only: a row older than that but on a connection with a tighter window is
-still read, body included, and then skipped by :func:`cutoff_for`, and so is one on a keep-forever
-connection, except on PostgreSQL, whose read leaves those connections out. It runs the
+the loosest finite cutoff only, except on PostgreSQL: a row older than that but on a connection with
+a tighter or a keep-forever window is still read, body included, and then skipped by
+:func:`cutoff_for`. PostgreSQL's read applies each row's own connection cutoff, so it does not read
+those rows; :func:`cutoff_for` still re-checks each row it does read. It runs the
 decrypt, strip and encrypt of a batch through :func:`transform_strip_batch` in a worker thread,
 holding no pooled connection, so the crypto never runs on the event loop. A backend supplies only
 the batch read and the guarded write.
 
-It writes each row back only by ``id`` AND ``documents_pruned IS NULL`` AND ``raw`` equal, byte for
-byte, to the stored cell the batch read, AND with no queue row ``pending``/``inflight``, the same
-in-flight guard the read applied. A body purge that emptied ``raw``, a key rotation that re-sealed it,
-or another strip that pruned it, committed between the read and the write, therefore fails the guard:
+It writes each row back only by ``id`` AND ``documents_pruned IS NULL`` AND ``raw`` equal to the
+stored cell the batch read (byte for byte on SQLite and SQL Server; on PostgreSQL by the SHA-256 of
+the cell, so a statement does not carry each body twice), AND with no queue row
+``pending``/``inflight``, the same in-flight guard the read applied. A body purge that emptied
+``raw``, a key rotation that re-sealed it, or another strip that pruned it, committed between the
+read and the write, therefore fails the guard:
 the row is left as the other writer left it, and the strip never writes old content back over it. It
-counts a row only when its own guarded update changed it. This compare-and-swap is the strip's only
-protection against a concurrent writer. On SQLite and SQL Server it takes no row locks of its own.
-On PostgreSQL the write first locks the batch's message rows in ``(received_at, id)`` order, then
-writes them with a few guarded UPDATEs rather than one per row, and compares the SHA-256 of the
-stored cell rather than the cell itself, so a statement does not carry each body twice.
+counts a row only when its own guarded update changed it. On SQLite and SQL Server this
+compare-and-swap is the strip's only protection against a concurrent writer, and it takes no row
+locks of its own. On PostgreSQL the write also locks each run of the batch's message rows in
+``(received_at, id)`` order, then writes that run with one guarded UPDATE, under READ COMMITTED, so
+the UPDATE's snapshot is taken after its locks are held; the limit below says what the lock adds.
 
 **Its limit.** The queue check is a ``NOT EXISTS`` inside each UPDATE statement, so it sees what was
 committed when that statement ran. On PostgreSQL and SQL Server, a replay that re-pends one of the
 message's queue rows after that statement and before the batch commits can still have the message
 stripped, and the replay then re-processes the stripped body. On PostgreSQL the UPDATE runs after
-the row locks are held, so a replay that already held the message row when the write began is
-seen once it commits; one that re-pends the queue row but has not yet reached the message row
+its run's row locks are held, so a replay that held the message row when the lock reached it
+is seen once it commits; one that has re-pended the queue row but not yet reached the message row
 still is not. SQLite's single writer cannot interleave them.
 
 A row that fails on its own, in its decrypt or its strip, is logged and skipped, and so is a row

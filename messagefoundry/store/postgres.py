@@ -13066,10 +13066,10 @@ class PostgresStore(ServerCipherWalk):
                     )
         return purged
 
-    #: The most characters, not encoded bytes, of new cells one strip write-back UPDATE carries
-    #: (BACKLOG #5651). Even at 4 UTF-8 bytes a character that is far under PostgreSQL's 1 GiB limit
-    #: on an array datum and on a Bind message, and it keeps one statement small against the pool's
-    #: command timeout.
+    #: How many characters, not encoded bytes, of stored and new cells one strip write-back
+    #: statement takes on (BACKLOG #5651): the server hashes each stored cell and the client sends
+    #: each new one. A run of rows closes before it would pass this, so it is a target rather than a
+    #: ceiling: a row larger than it goes alone, in a statement of that row's own size.
     _STRIP_WRITE_CHARS = 16 * 2**20
 
     async def strip_embedded_documents(
@@ -13088,21 +13088,15 @@ class PostgresStore(ServerCipherWalk):
         cutoff AND not in-flight). Returns a :class:`StripResult` (counts + bytes; no PHI)."""
         stamp = time.time() if now is None else now
         inflight = [OutboxStatus.PENDING.value, OutboxStatus.INFLIGHT.value]
-        # BACKLOG #5651 step 11: a keep-forever connection's rows are never stripped, so the scan
-        # leaves them out rather than reading their bodies to skip each one. With a keep-forever
-        # global window only the connections given a finite cutoff can be stripped, so the read
-        # names those; otherwise it leaves out the ones set to keep forever. channel_id is NOT
-        # NULL, so <> ALL of an empty list keeps every row. The = ANY test is on channel_id || '',
-        # which no index matches: on the bare column the planner can take ix_messages_channel and
-        # sort, so each batch re-reads every remaining row of the named connections (measured on
-        # PostgreSQL 16; tests/test_embedded_document_pruning.py pins the plan on the live leg).
-        cutoffs = connection_cutoffs or {}
-        if older_than == float("-inf"):
-            channel_sql = "(m.channel_id || '') = ANY($6::text[])"
-            channels = sorted(c for c, cutoff in cutoffs.items() if cutoff != float("-inf"))
-        else:
-            channel_sql = "m.channel_id <> ALL($6::text[])"
-            channels = sorted(c for c, cutoff in cutoffs.items() if cutoff == float("-inf"))
+        # BACKLOG #5651 step 11: each row's own connection cutoff, as purge_message_bodies applies
+        # it, so the read leaves out a keep-forever connection's rows and a tighter connection's
+        # rows that are not yet due, rather than reading their bodies to skip each one. A CASE on
+        # channel_id matches no index, so the scan stays on ix_messages_received (pinned on the
+        # live leg by tests/test_embedded_document_pruning.py); cutoff_for still re-checks each row.
+        own_cutoff, cutoff_params, _ = _pg_cutoff_case(
+            "m.channel_id", older_than, connection_cutoffs, start=6
+        )
+        budget = self._settings.command_timeout or None
 
         async def fetch(scan_cutoff: float, after: StripCursor, limit: int) -> list[Any]:
             # BACKLOG #5651: one keyset batch on (received_at, id), so the scan stays on
@@ -13114,8 +13108,8 @@ class PostgresStore(ServerCipherWalk):
                 "SELECT m.id, m.channel_id, m.raw, m.received_at FROM messages m"
                 " WHERE m.received_at < $1"
                 " AND m.received_at >= $3 AND (m.received_at > $3 OR m.id > $4)"
+                f" AND m.received_at < {own_cutoff}"
                 " AND m.raw <> '' AND m.documents_pruned IS NULL"
-                f" AND {channel_sql}"
                 " AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.message_id = m.id"
                 " AND q.status = ANY($2::text[])) ORDER BY m.received_at, m.id LIMIT $5",
                 scan_cutoff,
@@ -13123,14 +13117,14 @@ class PostgresStore(ServerCipherWalk):
                 at,
                 last_id,
                 limit,
-                channels,
+                *cutoff_params,
             )
 
         def chunks(updates: Sequence[StripUpdate]) -> Iterator[Sequence[StripUpdate]]:
-            # Consecutive runs of at most _STRIP_WRITE_CHARS of new cells, at least one row each.
+            # Consecutive runs of rows, closed before they pass _STRIP_WRITE_CHARS, one row at least.
             start = size = 0
             for i, u in enumerate(updates):
-                cost = len(u.new_cell)
+                cost = len(u.stored) + len(u.new_cell)
                 if i > start and size + cost > self._STRIP_WRITE_CHARS:
                     yield updates[start:i]
                     start, size = i, 0
@@ -13139,22 +13133,21 @@ class PostgresStore(ServerCipherWalk):
                 yield updates[start:]
 
         async def write(updates: Sequence[StripUpdate]) -> list[StripUpdate]:
-            # The compare-and-swap guard, and its limit, are document_strip's: its module docstring
-            # states both. Here (BACKLOG #5651 step 12) the batch's rows are first locked in keyset
-            # order, the order the per-row UPDATEs took them in, and then written by a few guarded
-            # UPDATEs rather than one per row. Each UPDATE starts after the locks are held, so its
-            # in-flight check sees every replay that committed before its row was locked, as a
-            # per-row UPDATE did. The guard compares the SHA-256 of the stored cell, so a statement
-            # carries each row's new cell and not its stored one as well; the size cap counts new
-            # cells, and a row over it goes alone. A failure rolls back the whole batch.
+            # document_strip's module docstring states the guard, this lock and their limit. Each
+            # run of rows is locked, then written, so its UPDATE's snapshot is taken after its
+            # locks are held; READ COMMITTED is pinned because only then does it take a fresh one.
+            # A statement gets one command_timeout per row, the budget the per-row UPDATEs it
+            # replaced had between them. A failure rolls back the whole batch.
             if not updates:
                 return []
             digests = await asyncio.to_thread(_strip_comparands, updates)
             ids: set[str] = set()
-            async with self._timed_acquire() as conn, conn.transaction():
-                await conn.execute(_PG_STRIP_LOCK_SQL, [u.message_id for u in updates])
+            async with self._timed_acquire() as conn, conn.transaction(isolation="read_committed"):
                 at = 0
                 for chunk in chunks(updates):
+                    timeout = budget * len(chunk) if budget else None
+                    chunk_ids = [u.message_id for u in chunk]
+                    await conn.execute(_PG_STRIP_LOCK_SQL, chunk_ids, timeout=timeout)
                     changed = await conn.fetch(
                         "UPDATE messages m SET raw = u.new_cell, documents_pruned = $1"
                         " FROM ROWS FROM (pg_catalog.unnest($2::text[]),"
@@ -13165,10 +13158,11 @@ class PostgresStore(ServerCipherWalk):
                         " AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.message_id = m.id"
                         " AND q.status = ANY($5::text[])) RETURNING m.id",
                         stamp,
-                        [u.message_id for u in chunk],
+                        chunk_ids,
                         [u.new_cell for u in chunk],
                         digests[at : at + len(chunk)],
                         inflight,
+                        timeout=timeout,
                     )
                     at += len(chunk)
                     ids.update(r["id"] for r in changed)
