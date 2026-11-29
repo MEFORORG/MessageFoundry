@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""``replay`` counts an ``inflight`` sibling as stuck and locks before it counts (BACKLOG #5730).
+
+SQLite runs for real. Postgres and SQL Server run against recording fakes, so these tests pin the
+statements each one sends, their order, and how SQL Server counts. Nothing here drives a concurrent
+delivery against a real Postgres or SQL Server, so the race on those two is argued, not measured.
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+
+from messagefoundry.store import MessageStatus, MessageStore, OutboxStatus
+from messagefoundry.store.postgres import PostgresStore
+from messagefoundry.store.sqlserver import SqlServerStore
+from tests._store_audit import no_operator_audit
+
+
+@pytest.fixture
+async def store(tmp_path: Any) -> AsyncIterator[MessageStore]:
+    s = await MessageStore.open(tmp_path / "replay.db")
+    yield s
+    await s.close()
+
+
+async def _set_status(store: MessageStore, row_id: str, status: OutboxStatus) -> None:
+    await store._db.execute("UPDATE queue SET status=? WHERE id=?", (status.value, row_id))
+    await store._db.commit()
+
+
+async def test_sqlite_inflight_sibling_keeps_the_delivered_leg_delivered(
+    store: MessageStore,
+) -> None:
+    mid = await store.enqueue_message(
+        channel_id="c", raw="a", deliveries=[("d1", "p"), ("d2", "q")], now=1.0
+    )
+    rows = {r["destination_name"]: r["id"] for r in await store.outbox_for(mid)}
+    await _set_status(store, rows["d1"], OutboxStatus.DONE)
+    await _set_status(store, rows["d2"], OutboxStatus.INFLIGHT)
+    before = (await store.get_message(mid) or {})["status"]
+
+    assert await store.replay(mid, now=2.0, audit=no_operator_audit) == 0
+    after = {r["destination_name"]: r["status"] for r in await store.outbox_for(mid)}
+    assert after == {"d1": OutboxStatus.DONE.value, "d2": OutboxStatus.INFLIGHT.value}
+    assert (await store.get_message(mid) or {})["status"] == before
+
+
+async def test_sqlite_inflight_sibling_still_recovers_a_dead_one(store: MessageStore) -> None:
+    mid = await store.enqueue_message(
+        channel_id="c", raw="a", deliveries=[("d1", "p"), ("d2", "q")], now=1.0
+    )
+    rows = {r["destination_name"]: r["id"] for r in await store.outbox_for(mid)}
+    await _set_status(store, rows["d1"], OutboxStatus.DEAD)
+    await _set_status(store, rows["d2"], OutboxStatus.INFLIGHT)
+
+    assert await store.replay(mid, now=2.0, audit=no_operator_audit) == 1
+    after = {r["destination_name"]: r["status"] for r in await store.outbox_for(mid)}
+    assert after == {"d1": OutboxStatus.PENDING.value, "d2": OutboxStatus.INFLIGHT.value}
+    assert (await store.get_message(mid) or {})["status"] == MessageStatus.ROUTED.value
+
+
+def _postgres_fake(stuck: int, requeued: int) -> tuple[PostgresStore, Any, list[str], list[Any]]:
+    calls: list[str] = []
+    isolation: list[Any] = []
+    conn = AsyncMock()
+
+    async def fetch(sql: str, *_args: Any) -> list[Any]:
+        calls.append(sql)
+        return []
+
+    async def fetchrow(sql: str, *args: Any) -> Any:
+        calls.append(sql)
+        if "COUNT(*)" in sql:
+            assert OutboxStatus.INFLIGHT.value in args[1]
+            return {"n": stuck}
+        return None
+
+    async def execute(sql: str, *_args: Any) -> str:
+        calls.append(sql)
+        return f"UPDATE {requeued}" if sql.startswith("UPDATE queue") else "UPDATE 1"
+
+    conn.fetch.side_effect = fetch
+    conn.fetchrow.side_effect = fetchrow
+    conn.execute.side_effect = execute
+
+    @asynccontextmanager
+    async def transaction(**kwargs: Any) -> AsyncIterator[None]:
+        isolation.append(kwargs.get("isolation"))
+        yield
+
+    conn.transaction = transaction
+
+    @asynccontextmanager
+    async def acquire() -> AsyncIterator[Any]:
+        yield conn
+
+    async def lock(_conn: Any, ids: Any) -> None:
+        calls.append(f"finalize-lock {sorted(ids)}")
+
+    pg = PostgresStore.__new__(PostgresStore)
+    pg._timed_acquire = acquire  # type: ignore[method-assign,assignment]
+    pg._event = AsyncMock()  # type: ignore[method-assign]
+    pg._lock_finalize_batch = lock  # type: ignore[method-assign,assignment]
+    pg._append_operator_audit = AsyncMock()  # type: ignore[method-assign]
+    return pg, conn, calls, isolation
+
+
+async def test_postgres_locks_rows_then_finalize_before_it_counts() -> None:
+    pg, _conn, calls, isolation = _postgres_fake(stuck=1, requeued=1)
+    assert await pg.replay("m1", now=5.0, audit=no_operator_audit) == 1
+    assert isolation == ["read_committed"]
+    assert calls[0] == "SELECT id FROM queue WHERE message_id=$1 ORDER BY seq FOR UPDATE"
+    assert calls[1] == "finalize-lock ['m1']"
+    assert "COUNT(*)" in calls[2]
+    status_writes = [c for c in calls if c.startswith("UPDATE messages SET status")]
+    assert len(status_writes) == 1
+    assert calls.index(status_writes[0]) > 1
+
+
+async def test_postgres_inflight_only_message_resends_nothing() -> None:
+    pg, _conn, calls, _isolation = _postgres_fake(stuck=1, requeued=0)
+    assert await pg.replay("m1", now=5.0, audit=no_operator_audit) == 0
+    assert not any(c.startswith("DELETE FROM delivered_keys") for c in calls)
+    assert not any(c.startswith("UPDATE messages") for c in calls)
+    pg._event.assert_not_awaited()  # type: ignore[attr-defined]
+
+
+class _SqlServerCursor:
+    """Answers each statement replay sends; the UPDATE's OUTPUT rowset is ``output``, and its
+    ``rowcount`` is the -1 ``SET NOCOUNT ON`` gives."""
+
+    def __init__(self, calls: list[str], *, stuck: int, output: list[tuple[str]]) -> None:
+        self.calls = calls
+        self.stuck = stuck
+        self.output = output
+        self.rowcount = -1
+        self._last = ""
+
+    async def execute(self, sql: str, _params: Any = ()) -> None:
+        self.calls.append(sql if "UPDLOCK" not in sql else f"lock {_params[0]}")
+        self._last = sql
+
+    async def fetchall(self) -> list[Any]:
+        if self._last.startswith("SELECT id, seq FROM queue"):
+            return [("q2", 2), ("q1", 1)]
+        if self._last.startswith("UPDATE queue"):
+            return self.output
+        return []
+
+    async def fetchone(self) -> Any:
+        return (self.stuck,) if "COUNT(*)" in self._last else None
+
+
+def _sqlserver_fake(*, stuck: int, output: list[tuple[str]]) -> tuple[SqlServerStore, list[str]]:
+    calls: list[str] = []
+    cur = _SqlServerCursor(calls, stuck=stuck, output=output)
+
+    @asynccontextmanager
+    async def acquire() -> AsyncIterator[Any]:
+        yield object()
+
+    @asynccontextmanager
+    async def cursor(_conn: Any) -> AsyncIterator[Any]:
+        yield cur
+
+    async def lock(_cur: Any, ids: Any) -> None:
+        calls.append(f"finalize-lock {sorted(ids)}")
+
+    ms = SqlServerStore.__new__(SqlServerStore)
+    ms._acquire = acquire  # type: ignore[method-assign]
+    ms._cursor = cursor  # type: ignore[method-assign,assignment]
+    ms._commit = AsyncMock()  # type: ignore[method-assign]
+    ms._event = AsyncMock()  # type: ignore[method-assign]
+    ms._lock_finalize_batch = lock  # type: ignore[method-assign,assignment]
+    ms._append_operator_audit = AsyncMock()  # type: ignore[method-assign]
+    return ms, calls
+
+
+async def test_sqlserver_minus_one_rowcount_is_not_a_replay() -> None:
+    ms, calls = _sqlserver_fake(stuck=1, output=[])
+    assert await ms.replay("m1", now=5.0, audit=no_operator_audit) == 0
+    assert not any(c.startswith("UPDATE messages") for c in calls)
+    ms._event.assert_not_awaited()  # type: ignore[attr-defined]
+    assert ms._append_operator_audit.await_args.args[3] == 0  # type: ignore[attr-defined]
+
+
+async def test_sqlserver_locks_rows_in_seq_order_then_finalize_before_it_counts() -> None:
+    ms, calls = _sqlserver_fake(stuck=1, output=[("q1",)])
+    assert await ms.replay("m1", now=5.0, audit=no_operator_audit) == 1
+    assert calls[1:4] == ["lock q1", "lock q2", "finalize-lock ['m1']"]
+    assert "COUNT(*)" in calls[4] and "IN (?, ?, ?)" in calls[4]
+    update = next(c for c in calls if c.startswith("UPDATE queue"))
+    assert " OUTPUT inserted.id WHERE " in update
+    assert any(c.startswith("UPDATE messages SET status") for c in calls)

@@ -14092,15 +14092,38 @@ class SqlServerStore(ServerCipherWalk):
         idempotency entry of a row the UPDATE skipped. Mirrors :meth:`MessageStore.replay`, whose
         docstring carries the reasoning — including why the ``stuck`` count deliberately does not.
         A pass-through completion marker is skipped the same way (:data:`_NOT_PT_MARKER`, #1580).
-        ``audit``'s row commits with the replay (BACKLOG #2624)."""
+        ``audit``'s row commits with the replay (BACKLOG #2624).
+
+        BACKLOG #5730: the message's queue rows are locked first under ``UPDLOCK``, one keyed read
+        at a time in ``seq`` order, then its finalize applock is taken, and only then is the
+        ``stuck`` count read, ``inflight`` included. So no row changes status between the count and
+        the write, and no finalizer that read the queue before this commit can write a terminal
+        status over the one written here; the order is the one the other writers take (rows, then
+        the applock, then the message row). The re-queue count is the UPDATE's OUTPUT rowset, never
+        ``cursor.rowcount``, which ``SET NOCOUNT ON`` would turn to -1, a nonzero count that would
+        flip the status and write a ``replayed`` event for a replay that re-queued nothing."""
         audit = require_mutation_audit(audit, "store.replay")  # BACKLOG #5069
         now = time.time() if now is None else now
         async with AuditedWrite(now) as written, self._acquire() as conn:
             try:
                 async with self._cursor(conn) as cur:
+                    # A plain read names the rows (it takes no lock under RCSI); each is then
+                    # locked by id in seq order, the order a FIFO lane's batch locks them in.
+                    await cur.execute("SELECT id, seq FROM queue WHERE message_id=?", (message_id,))
+                    for row_id, _seq in sorted(await cur.fetchall(), key=lambda r: r[1]):
+                        await cur.execute(
+                            "SELECT id FROM queue WITH (UPDLOCK, ROWLOCK) WHERE id=?", (row_id,)
+                        )
+                        await cur.fetchall()
+                    await self._lock_finalize_batch(cur, (message_id,))
                     await cur.execute(
-                        "SELECT COUNT(*) FROM queue WHERE message_id=? AND status IN (?, ?)",
-                        (message_id, OutboxStatus.DEAD.value, OutboxStatus.PENDING.value),
+                        "SELECT COUNT(*) FROM queue WHERE message_id=? AND status IN (?, ?, ?)",
+                        (
+                            message_id,
+                            OutboxStatus.DEAD.value,
+                            OutboxStatus.PENDING.value,
+                            OutboxStatus.INFLIGHT.value,
+                        ),
                     )
                     row = await cur.fetchone()
                     stuck = int(row[0]) if row and row[0] is not None else 0
@@ -14122,12 +14145,12 @@ class SqlServerStore(ServerCipherWalk):
                     placeholders = ",".join("?" * len(replay_from))
                     await cur.execute(
                         "UPDATE queue SET status=?, attempts=0, worker_deaths=0, next_attempt_at=?,"
-                        " last_error=NULL, updated_at=? WHERE message_id=?"
+                        " last_error=NULL, updated_at=? OUTPUT inserted.id WHERE message_id=?"
                         f" AND status IN ({placeholders})"
                         f" AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER}",
                         (OutboxStatus.PENDING.value, now, now, message_id, *replay_from),
                     )
-                    count = cur.rowcount
+                    count = len(await cur.fetchall())
                     if (
                         count
                     ):  # no rows => errored/filtered/unrouted: don't falsify it or strand it (M-2)
@@ -14149,14 +14172,14 @@ class SqlServerStore(ServerCipherWalk):
                         await self._event(
                             cur, message_id, "replayed", None, f"{count} destination(s)", now
                         )
-                    await self._append_operator_audit(cur, written, audit, int(count))
+                    await self._append_operator_audit(cur, written, audit, count)
                     await self._commit(conn)
             except Exception:
                 # BACKLOG #2624: the transaction may hold the audit applock and an
                 # audit row. After the cursor closes, so a detached close cannot race it.
                 await self._rollback_or_discard(conn)
                 raise
-        return int(count)
+        return count
 
     async def get_resend_record(self, resend_key: str) -> ResendKeyRecord | None:
         """The ``resend_log`` row an idempotency key claimed, or ``None`` when the key is unused.

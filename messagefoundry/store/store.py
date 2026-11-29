@@ -18457,6 +18457,13 @@ class MessageStore:
         Excluding it would fall through to RE-SEND and re-transmit the message's *delivered* siblings,
         which the operator did not ask for — a worse outcome than doing nothing.
 
+        **An ``inflight`` row counts as stuck too** (BACKLOG #5730), though RECOVER never re-queues
+        it. A message whose sibling a worker holds is still moving: leaving that row out of the count
+        made such a message read as fully delivered, so RE-SEND re-pended its delivered legs while
+        the sibling was still being delivered. With it counted, RECOVER re-queues any ``dead`` or
+        ``pending`` row and leaves the ``inflight`` one to its worker, and a message with nothing else
+        stuck returns 0.
+
         **A pass-through completion marker is never re-queued either** (:data:`_NOT_PT_MARKER`,
         BACKLOG #1580). It is bookkeeping on an inbound-only lane that no delivery worker drains, so a
         re-pended marker held a delivered parent at ``ROUTED`` until the startup sweep flipped it to
@@ -18471,8 +18478,13 @@ class MessageStore:
         now = time.time() if now is None else now
         async with AuditedWrite(now) as written, _writer_guard(self._db, self._lock):
             cur = await self._db.execute(
-                "SELECT COUNT(*) AS n FROM queue WHERE message_id=? AND status IN (?, ?)",
-                (message_id, OutboxStatus.DEAD.value, OutboxStatus.PENDING.value),
+                "SELECT COUNT(*) AS n FROM queue WHERE message_id=? AND status IN (?, ?, ?)",
+                (
+                    message_id,
+                    OutboxStatus.DEAD.value,
+                    OutboxStatus.PENDING.value,
+                    OutboxStatus.INFLIGHT.value,
+                ),
             )
             row = await cur.fetchone()
             stuck = int(row["n"]) if row else 0

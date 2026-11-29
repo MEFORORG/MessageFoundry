@@ -8970,14 +8970,30 @@ class PostgresStore(ServerCipherWalk):
         idempotency entry of a row the UPDATE skipped. Mirrors :meth:`MessageStore.replay`, whose
         docstring carries the reasoning — including why the ``stuck`` count deliberately does not.
         A pass-through completion marker is skipped the same way (:data:`_NOT_PT_MARKER`, #1580).
-        ``audit``'s row commits with the replay (BACKLOG #2624)."""
+        ``audit``'s row commits with the replay (BACKLOG #2624).
+
+        BACKLOG #5730: the message's queue rows are locked first, in ``seq`` order, then its finalize
+        lock is taken, and only then is the ``stuck`` count read, ``inflight`` included. So no row
+        changes status between the count and the write, and no finalizer that read the queue before
+        this commit can write a terminal status over the one written here; the order is the one the
+        other writers take (rows, then the finalize lock, then the message row). The transaction is
+        pinned to READ COMMITTED, as the finalizer's is, because its statements wait on those locks
+        and each must then read what committed meanwhile (BACKLOG #5674)."""
         audit = require_mutation_audit(audit, "store.replay")  # BACKLOG #5069
         now = time.time() if now is None else now
-        async with AuditedWrite(now) as written, self._timed_acquire() as conn, conn.transaction():
+        async with (
+            AuditedWrite(now) as written,
+            self._timed_acquire() as conn,
+            conn.transaction(isolation=_FINALIZE_ISOLATION),
+        ):
+            await conn.fetch(
+                "SELECT id FROM queue WHERE message_id=$1 ORDER BY seq FOR UPDATE", message_id
+            )
+            await self._lock_finalize_batch(conn, (message_id,))
             stuck_row = await conn.fetchrow(
                 "SELECT COUNT(*) AS n FROM queue WHERE message_id=$1 AND status = ANY($2::text[])",
                 message_id,
-                [OutboxStatus.DEAD.value, OutboxStatus.PENDING.value],
+                [OutboxStatus.DEAD.value, OutboxStatus.PENDING.value, OutboxStatus.INFLIGHT.value],
             )
             stuck = int(stuck_row["n"]) if stuck_row else 0
             replay_from = (
