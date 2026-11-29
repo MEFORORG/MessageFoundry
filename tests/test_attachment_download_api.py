@@ -1167,6 +1167,56 @@ async def test_gzip_of_a_non_svg_document_is_served_byte_for_byte(
     assert "sanitized-svg" not in (row["detail"] or "")
 
 
+@pytest.mark.parametrize(
+    ("chunks", "dropped"),
+    [
+        (["U1lOVEhF", "VElDLWRhbWFnZWQ="], " AND seq=1"),  # decodable leftover: main served it
+        (["U1lOVEhFVElD", "LWRhbWFnZWQ"], " AND seq=0"),  # undecodable leftover: main's 422
+        (["U1lOVEhF", "VElDLWRhbWFnZWQ="], ""),  # no chunks left: main served nothing, as a 200
+    ],
+    ids=["decodable-leftover", "undecodable-leftover", "no-chunks"],
+)
+async def test_damaged_stored_chunks_are_refused_and_audited_as_a_refusal(
+    engine: Engine,
+    client: httpx.AsyncClient,
+    caplog: pytest.LogCaptureFixture,
+    chunks: list[str],
+    dropped: str,
+) -> None:
+    """Hold item C on PR 3461: stored chunks that do not make up their document (an
+    AttachmentIntegrityError, BACKLOG #5728) are a 422 with an ``attachment_download_refused`` row
+    and a WARNING, as the route's other refusals are, never the plain 404 a missing attachment gets,
+    which writes neither."""
+    ref = await engine.store.put_attachment(chunks, "application/pdf")
+    mid = await engine.store.enqueue_ingress(channel_id="ch1", raw=ADT, attachment_refs=[ref])
+    db: Any = engine.store._db  # type: ignore[attr-defined]
+    await db.execute(f"DELETE FROM attachment_chunk WHERE attachment_id=?{dropped}", (ref,))
+    await db.commit()
+    with caplog.at_level(logging.WARNING):
+        r = await client.get(f"/messages/{mid}/attachments/{ref}")
+    assert r.status_code == 422
+    assert r.json()["detail"] == "attachment content is damaged"
+    logged = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "attachment download refused: damaged" in logged
+    assert "U1lOVEhF" not in logged
+    await _assert_one_refusal_row(engine, mid, ref, "damaged")
+
+
+async def test_an_attachment_gone_since_the_linkage_read_is_still_a_404(
+    engine: Engine, client: httpx.AsyncClient
+) -> None:
+    """The control for the test above: a plain KeyError, a header gone, stays the 404."""
+    mid, ref = await _seed_streaming(engine)
+    db: Any = engine.store._db  # type: ignore[attr-defined]
+    await db.execute("DELETE FROM attachment_chunk WHERE attachment_id=?", (ref,))
+    await db.execute("DELETE FROM attachment WHERE id=?", (ref,))
+    await db.commit()
+    r = await client.get(f"/messages/{mid}/attachments/{ref}")
+    assert r.status_code == 404
+    audit = await engine.store.list_audit()
+    assert not [a for a in audit if a["action"].startswith("attachment_download")]
+
+
 # NOTE: test_runbook_documents_the_shipped_download_safety_mechanism moved to tests/test_off_loopback_runbook.py (2026-07-26). They asserted against
 # the deny-listed off-loopback runbook, so on the public mirror they failed at runtime and took
 # this whole module's required test leg red — while the rest of this file guards shipped

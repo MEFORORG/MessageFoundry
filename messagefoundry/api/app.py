@@ -577,6 +577,7 @@ from messagefoundry.store.row_seal import (
 )
 from messagefoundry.store.store import (
     VIEWED_EVENT,
+    AttachmentIntegrityError,
     AuditAppend,
     MessageOrigin,
     OperatorAudit,
@@ -9060,8 +9061,9 @@ def create_app(
         delivery buffer-once posture); an SVG is then sanitized or refused (see the comment below).
         Every download is audited (``record_view`` + an
         ``attachment_download`` row in the tamper-evident chain, docs/PHI.md §6) BEFORE the bytes leave.
-        The handler's two 422 refusals (an undecodable stored value, an SVG it cannot sanitize) write
-        an ``attachment_download_refused`` row naming its ``reason`` instead.
+        The handler's three 422 refusals (stored chunks that do not make up the document, an
+        undecodable stored value, an SVG it cannot sanitize) write an ``attachment_download_refused``
+        row naming its ``reason`` instead.
         The document bytes/base64 are **never logged**."""
         # 404 (not 403) outside the caller's channel scope — don't reveal a message in another tenant's
         # channel (per-channel RBAC), mirroring get_message.
@@ -9076,14 +9078,6 @@ def create_app(
         match = next((a for a in linked if a["attachment_id"] == attachment_id), None)
         if match is None:
             raise HTTPException(404, f"no such attachment for message: {attachment_id}")
-        # Reconstruct the verbatim base64 (Approach B) then base64-decode ONCE to the original document
-        # bytes. read_attachment raises KeyError only on a corrupt/GC'd blob a live linkage points at.
-        try:
-            verbatim = "".join(
-                [chunk async for chunk in engine.store.read_attachment(attachment_id)]
-            )
-        except KeyError as exc:
-            raise HTTPException(404, f"attachment content unavailable: {attachment_id}") from exc
         audit_detail = {"message_id": message_id, "attachment_id": attachment_id}
 
         async def audit(action: str, **extra: str) -> None:
@@ -9097,7 +9091,7 @@ def create_app(
             )
 
         async def refuse(reason: str, answer: str) -> NoReturn:
-            # Each of this handler's two 422s is an attempted PHI read by an authorized actor, so it
+            # Each of this handler's three 422s is an attempted PHI read by an authorized actor, so it
             # goes in the tamper-evident chain under its own action (BACKLOG #2387). No reader
             # filtering on attachment_download then counts it as a document that left. No
             # record_view, since nothing was viewed. Callers call this after their except block
@@ -9112,6 +9106,23 @@ def create_app(
                 attachment_id,
             )
             raise HTTPException(422, answer)
+
+        # Reconstruct the verbatim base64 (Approach B) then base64-decode ONCE to the original document
+        # bytes. A plain KeyError is an attachment gone since the linkage read, a 404. An
+        # AttachmentIntegrityError, a KeyError too, is stored chunks that do not make up the
+        # document: refused below, after this except ends, and audited as the other 422s are
+        # (BACKLOG #5728).
+        verbatim: str | None
+        try:
+            verbatim = "".join(
+                [chunk async for chunk in engine.store.read_attachment(attachment_id)]
+            )
+        except AttachmentIntegrityError:
+            verbatim = None
+        except KeyError as exc:
+            raise HTTPException(404, f"attachment content unavailable: {attachment_id}") from exc
+        if verbatim is None:
+            await refuse("damaged", "attachment content is damaged")
 
         try:
             body: bytes | None = base64.b64decode("".join(verbatim.split()), validate=True)

@@ -832,9 +832,12 @@ them.
 - *Closed 2026-10-07 (BACKLOG #2387).* This bullet read: a refused download writes a WARNING log
   line and no audit row, as the route's other 422 does for an undecodable stored value, and whether
   a refusal belongs in the tamper-evident chain is open. That bullet was wrong in one respect: the
-  undecodable 422 wrote no log line either. Both 422s now log a content-free WARNING and write one
-  `attachment_download_refused` row. It names the acting user, the channel, the id pair and a
-  `reason` of `svg_unsanitizable` or `undecodable`, and never a byte of the document. It is its own
+  undecodable 422 wrote no log line either. Every 422 the handler raises now logs a content-free
+  WARNING and writes one `attachment_download_refused` row. It names the acting user, the channel,
+  the id pair and a `reason` of `svg_unsanitizable`, `undecodable` or `damaged`, and never a byte
+  of the document. `damaged` is stored chunks that do not make up the document: a missing chunk,
+  or a length or content hash that does not match (`AttachmentIntegrityError`, BACKLOG #5728). An
+  attachment gone since the linkage read is still a 404 and writes neither. It is its own
   action, so a reader filtering on `attachment_download` never counts a refusal as a document that
   left. A refusal writes no `record_view`, since nothing was viewed.
 - No real browser has been run against the download.
