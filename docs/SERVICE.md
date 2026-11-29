@@ -602,7 +602,7 @@ the host reads the variable, take steps 1, 2 and 4 for each of them.
    A shell's own copy may differ, at least where a user-scope variable of the same name overrides
    it or the shell started before the value last changed. Keep an offline copy of any key,
    written from `$value` straight to the offline medium without printing it, for the reason the
-   paragraph *While a list holds a value* below gives. Close the shell once the steps are done.
+   paragraph *While a list holds a value* below gives. Close the shell once step 2 is done, before step 3 restarts the host, so `$value` is not left in it.
    For `MEFOR_STORE_ENCRYPTION_KEY`, also note the `key_id` that `GET /security/posture`
    reports now, the fingerprint of the key the running store uses (`active_key_id` in
    `messagefoundry/store/crypto.py`). **If you cannot read it, stop.** Under
@@ -641,9 +641,13 @@ the host reads the variable, take steps 1, 2 and 4 for each of them.
    - **For `MEFOR_STORE_ENCRYPTION_KEY`:** `GET /security/posture` reports `encryption_enabled`
      true and the `key_id` you noted in step 1, so the store opened under the key it used before.
      If it reports a different `key_id`, or `encryption_enabled` false, stop the service before it
-     writes more. Where step 2 protected the key into a key file, then write a new one from the
-     offline copy as the paragraph *If a start refuses on the store key file* below says; for any
-     other case this page names no further step.
+     writes more. A new key file does not fix this where the service read another key source, so
+     first find which source the service read: the `[store].key_provider` it ran under and the
+     key file path or variable that provider reads (`messagefoundry/store/keyprovider.py`). Do
+     not start the service again until you know. Write a new key file from the offline copy, as
+     the paragraph *If a start refuses on the store key file* below says, only where the
+     service read that key file and the file is the fault; for any other source this page names
+     no further step.
    - **For any other variable,** this page names no report that confirms its new home. A start
      does not show that a file you put in the secrets directory is read.
 
@@ -959,7 +963,12 @@ DPAPI key file.** `serve` and `supervise` refuse to start when the store key is 
 NSSM environment.
 
 - **DPAPI-protected key file (Windows).** Keep the key in a file that Windows DPAPI binds to *this
-  machine*, so a copied file is useless elsewhere and no plaintext key is in the environment:
+  machine*, so a copied file is useless elsewhere and no plaintext key is in the environment.
+  **Read this before you run the block below, and before you unset anything.** The block mints a
+  fresh key with `--generate`. Where `MEFOR_STORE_ENCRYPTION_KEY` already holds the key your data
+  is under, do not use `--generate`, and do not unset that variable until the key you hold is protected
+  into the file: `--generate` mints a different key, and data under the old one can then no
+  longer be read. Protect the key you hold instead, as the paragraph after the block says.
 
   ```powershell
   # mint + protect a fresh key (machine scope, so the service account can read it at startup).
@@ -1091,7 +1100,10 @@ NSSM environment.
 > `[secrets].provider = "env"` reference is not read from the directory. For a reference whose
 > name starts with `MEFOR_VALUE_`, the
 > [SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#store_key_in_service_environment-service_environment_unobservable-and-secret_in_service_environment-secrets-in-the-windows-services-environment)
-> section says what to do instead; for any other, this page names no protected route. For a credential that neither the directory nor a
+> section says what to do instead; for any other name, use `[secrets].provider = "vault"`, which applies engine-wide, as the
+> bullet above says, or drop the reference and put the credential in the secrets directory
+> under the setting it stands for, only where that setting is one the directory supplies. The
+> engine does not name such a reference, so this page names no check that confirms the move. For a credential that neither the directory nor a
 > reference field supplies, such as one a library reads for itself, this page names no protected
 > route. **Do not export a secret from a service-start wrapper.**
 > It lands in the engine's environment; what the engine reads, names and refuses there, and what
