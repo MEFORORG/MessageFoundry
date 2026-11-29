@@ -891,14 +891,14 @@ async def test_a_batch_member_with_a_stored_cr_takes_the_whole_batch_to_the_poli
         assert all(err.startswith(f"{stored}internal error: ValueError") for _, err in rows)
 
 
-@_DAMAGES
+@pytest.mark.parametrize("damage", [_lose_a_chunk, _lengthen_the_header], ids=["seq", "total"])
 @pytest.mark.parametrize("policy", [InternalErrorPolicy.STOP, InternalErrorPolicy.CONTINUE])
 async def test_a_batch_member_that_fails_its_integrity_check_takes_the_whole_batch_to_the_policy(
     store: MessageStore,
     damage: Callable[[MessageStore, str], Awaitable[None]],
-    cause: str,  # the store's 200-character bound on a stored error cuts it off here
     policy: InternalErrorPolicy,
 ) -> None:
+    # The cause is not asserted: the store's 200-character bound on a stored error cuts it off.
     # BACKLOG #5728, vault BACKLOG #5100: a corrupt store is not a fault one member owns, so the
     # middle member's integrity failure is not refused alone with its siblings sent. The whole batch
     # takes the internal-error policy, as for a stored CR: STOP stops the lane and re-pends all

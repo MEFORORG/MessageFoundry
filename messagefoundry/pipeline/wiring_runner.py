@@ -11907,8 +11907,8 @@ class RegistryRunner:
         IDENTICAL frame. **Fail-loud:** a held attachment whose read fails (a ``KeyError`` from the
         read other than the one below, or a ``StreamingAttachmentsUnsupported``) is turned into a
         :class:`DeliveryError` so the row takes the normal ERROR/retry path and the connector
-        **never** receives an un-hydrated handle (which would deliver ``mfdoc:v1:ref:…`` into the partner's ``OBX-5.5`` = silent
-        corruption). A failure the payload itself causes, an
+        **never** receives an un-hydrated handle (which would deliver ``mfdoc:v1:ref:…`` into the
+        partner's ``OBX-5.5`` = silent corruption). A failure the payload itself causes, an
         :class:`~messagefoundry.parsing.binary.UnreattachableDocumentError`, is a permanent
         :class:`NegativeAckError` instead, since no retry could clear it (vault BACKLOG #2809). Any
         other ``ValueError`` propagates to the outbound's internal-error policy, a stored document
@@ -12602,10 +12602,9 @@ class RegistryRunner:
             # that member with it rather than leaving it in two dispositions. A refusal that is not
             # permanent, or one that must stop the lane, is the whole batch's, as in the frame check.
             # Any other fault takes the whole batch to its arm below: a DeliveryError or a
-            # _StoreReadFault re-pends it, and any other, such as a stored CR (ADR 0105) or an
-            # AttachmentIntegrityError (BACKLOG #5728), goes to the internal-error arm. Each arm names
-            # the member by its outbox id (vault BACKLOG #5100), and a frame check's fault does the
-            # same.
+            # _StoreReadFault re-pends it, and any other, such as a stored CR (ADR 0105), goes to the
+            # internal-error arm (_hydrate_payload says which). Each arm names the member by its
+            # outbox id (vault BACKLOG #5100), and a frame check's fault does the same.
             hydrated_items: list[OutboxItem] = []
             hydrated: list[str] = []
             unhydratable: list[_RefusedMember] = []
