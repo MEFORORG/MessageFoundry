@@ -148,17 +148,30 @@ def frames(wire: bytes) -> list[bytes]:
     return decode_frames(wire)[0]
 
 
-def decode_frames(wire: bytes) -> tuple[list[bytes], bool]:
-    """:func:`frames`, and whether the list ended at a frame over the cap. There the listener
+def decode_frames(wire: bytes) -> tuple[list[bytes], int | None]:
+    """:func:`frames`, and where the list ended at a frame over the cap: the offset in ``wire`` of
+    the start block opening that frame, or None when no frame is over it. There the listener
     closes with bytes of the send unread, so the connection may be reset and acknowledgements it
-    already wrote lost (:func:`~harness.fuzz.invariants.judge`)."""
+    already wrote lost (:func:`~harness.fuzz.invariants.judge`), but only once the send has gone
+    past that offset."""
     found: list[bytes] = []
     try:
         for payload in MLLPDecoder(max_frame_bytes=DEFAULT_MAX_FRAME_BYTES).feed(wire):
             found.append(payload)
     except MLLPFrameError:
-        return found, True  # the listener closes here; what it answered before stands
-    return found, False
+        # The listener closes here; what it answered before stands.
+        return found, _frame_start(wire, len(found))
+    return found, None
+
+
+def _frame_start(wire: bytes, index: int) -> int:
+    """The offset of the start block opening frame ``index`` (from 0), found as the decoder finds
+    frames: a start block opens one, and the first end block after it closes it, so a start block
+    inside a frame is data and bytes between frames are skipped."""
+    pos = 0
+    for _ in range(index):
+        pos = wire.index(EB, wire.index(SB, pos) + 1) + 1
+    return wire.index(SB, pos)
 
 
 def first_frame(wire: bytes) -> bytes | None:

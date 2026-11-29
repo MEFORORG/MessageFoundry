@@ -47,7 +47,7 @@ from harness.fuzz import (
     run,
 )
 from harness.fuzz.invariants import DISPOSITIONS, queryable
-from harness.fuzz.mutate import frames
+from harness.fuzz.mutate import decode_frames, frames
 from harness.fuzz.transport import CLOSED, MALFORMED, REPLY, RESET, WireMLLPDriver, _read_replies
 from harness.scenarios._core import control_id_of
 from messagefoundry.api.models import Health, MessageList, MessageSummary
@@ -1190,7 +1190,7 @@ class _ResetAfterCapTransport(_CappedEngineTransport):
 
     def send(self, data: bytes) -> Exchange:
         exchange = super().send(data)
-        return Exchange(RESET, exchange.replies[:1], "[WinError 10054] reset by peer")
+        return Exchange(RESET, exchange.replies[:1], "[WinError 10054] reset by peer", len(data))
 
 
 def test_a_reset_after_a_frame_over_the_cap_is_not_a_reply_failure(tmp_path: Path) -> None:
@@ -1232,12 +1232,84 @@ def test_a_send_the_engine_stops_reading_is_a_timeout_not_a_reset() -> None:
             for conn in held:
                 conn.close()
     assert exchange.outcome == "timeout", exchange
-    assert invariants.judge(exchange, expected=0, capped=True).problem.startswith("timeout")
+    assert invariants.judge(exchange, expected=0, cap_at=0).problem.startswith("timeout")
 
 
 def test_a_reset_is_still_a_failure_without_an_over_cap_frame_or_with_surplus_replies() -> None:
     ack = _plain_ack(frames(_first(3, "none").data)[0])
-    reset = Exchange(RESET, (ack, ack), "reset")
+    reset = Exchange(RESET, (ack, ack), "reset", sent=100)
     assert invariants.judge(reset, expected=2).problem.startswith("reset")
-    assert invariants.judge(reset, expected=1, capped=True).problem.startswith("reset")
-    assert invariants.judge(reset, expected=2, capped=True).problem == ""
+    assert invariants.judge(reset, expected=1, cap_at=10).problem.startswith("reset")
+    assert invariants.judge(reset, expected=2, cap_at=10).problem == ""
+
+
+def test_decode_frames_gives_the_offset_of_the_over_cap_frames_start() -> None:
+    """judge passes a capped reset only past this offset, so it must name the start block of the
+    over-cap frame itself: after the answered frames and any junk between frames."""
+    small = _first(3, "none").data
+    junk = b"\r\njunk"
+    found, cap_at = decode_frames(small + junk + small + _over_cap() + small)
+    assert found == frames(small) * 2
+    assert cap_at == 2 * len(small) + len(junk)
+    assert decode_frames(_over_cap()) == ([], 0)
+    assert decode_frames(small + small) == (frames(small) * 2, None)
+
+
+def test_a_capped_reset_passes_only_once_the_send_is_past_the_over_cap_frames_start() -> None:
+    """On main any reset failed. A reset at the cap may lose acknowledgements already written, but
+    only a reset that came after the send reached the over-cap frame can be that one: a reset on
+    connect, or one before the frame starts, is the engine failing, not the cap."""
+    ack = _plain_ack(frames(_first(3, "none").data)[0])
+    cap_at = 500
+    on_connect = Exchange(RESET, (), "send failed: reset by peer", sent=0)
+    assert invariants.judge(on_connect, expected=1, cap_at=cap_at).problem.startswith("reset")
+    before = Exchange(RESET, (ack,), "reset by peer", sent=cap_at)
+    assert invariants.judge(before, expected=1, cap_at=cap_at).problem.startswith("reset")
+    after = Exchange(RESET, (ack,), "reset by peer", sent=cap_at + 1)
+    assert invariants.judge(after, expected=1, cap_at=cap_at).problem == ""
+
+
+class _ResetOnConnectTransport(_CappedEngineTransport):
+    """An engine that resets every connection before reading a byte of the send."""
+
+    def send(self, data: bytes) -> Exchange:
+        self.sent.append(data)
+        return Exchange(RESET, (), "send failed: [WinError 10054] reset by peer", sent=0)
+
+
+def test_a_reset_on_connect_fails_a_case_holding_a_frame_over_the_cap(tmp_path: Path) -> None:
+    """The case holds an over-cap frame, but the engine reset the connection before the send got
+    anywhere near it, so the reset is not the cap's and breaks the reply invariant."""
+    kept = tmp_path / "fuzz-seed3-iter0.mllp.bin"
+    kept.write_bytes(_first(3, "none").data + _over_cap())
+    transport = _ResetOnConnectTransport()
+    client = _FakeClient(transport)
+    config = FuzzConfig(out_dir=tmp_path / "out", settle=0.0, seed=3)
+    result = replay(cast(EngineClient, client), transport, [kept], config, emit=lambda _: None)
+    assert not result.ok
+    reasons = [f.reason for f in result.failures]
+    assert any(r.startswith("reset: send failed") for r in reasons), reasons
+
+
+def test_the_wire_driver_counts_every_byte_it_sent() -> None:
+    """judge reads ``sent`` to place a reset against the over-cap frame, so a send the engine read
+    to the end must count all of it."""
+    wire = _first(3, "none").data * 3
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(5.0)
+        port = server.getsockname()[1]
+
+        def drain() -> None:
+            conn, _ = server.accept()
+            with conn:
+                while conn.recv(65536):
+                    pass
+
+        drainer = threading.Thread(target=drain)
+        drainer.start()
+        try:
+            exchange = WireMLLPDriver("127.0.0.1", port, timeout=5.0).exchange(wire)
+        finally:
+            drainer.join(5.0)
+    assert exchange.outcome == CLOSED, exchange
+    assert exchange.sent == len(wire)

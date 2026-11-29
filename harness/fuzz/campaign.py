@@ -271,8 +271,8 @@ class _Session:
         """Send one case; return its acknowledgement count and its broken invariants."""
         self.result.cases += 1
         self.result.layers[case.layer] += 1
-        sent_frames, capped = decode_frames(case.data)
-        verdict = judge(self.transport.send(case.data), expected=len(sent_frames), capped=capped)
+        sent_frames, cap_at = decode_frames(case.data)
+        verdict = judge(self.transport.send(case.data), expected=len(sent_frames), cap_at=cap_at)
         # judge passed the acknowledgements as answering the first frames in order. Fewer than the
         # frames only where a reset at the cap lost the rest, which judge alone lets pass.
         unanswered = sent_frames[len(verdict.acks) :]

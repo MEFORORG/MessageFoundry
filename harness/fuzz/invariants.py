@@ -36,7 +36,9 @@ so an exchange must carry exactly one acknowledgement per complete frame sent (c
 decoder), then a clean close; an incomplete frame owes nothing, so a case whose framing a mutation
 broke may end in silence. A frame over the engine's default frame cap, and every frame after it,
 owes nothing either: the listener answers the frames before it and closes, and that close may reset
-the connection and lose some or all of those answers (:func:`judge`). On that capped reset the
+the connection and lose some or all of those answers (:func:`judge`). That capped reset is one the
+transport reports after its send got past the over-cap frame's start block; a reset before that, one
+on connect included, is not one. On that capped reset the
 transport's byte-exact reply framing check does not run (``harness.fuzz.transport._read_replies``
 and ``WireMLLPDriver.exchange`` return on the reset before it), so a pass there does not show that
 every frame before the cap was answered, nor that the bytes that arrived were exactly framed
@@ -140,13 +142,16 @@ class Judgement:
     problem: str = ""
 
 
-def judge(exchange: Exchange, *, expected: int, capped: bool = False) -> Judgement:
+def judge(exchange: Exchange, *, expected: int, cap_at: int | None = None) -> Judgement:
     """Hold an exchange to the reply invariant: one acknowledgement per complete frame sent, then a
-    clean close. ``expected`` is that frame count. ``capped``: the frames ended at one over the
-    engine's cap (:func:`~harness.fuzz.mutate.decode_frames`), where the listener closes with bytes
-    of the send unread. The kernel may then reset the connection and drop acknowledgements already
-    written, so a reset there passes with at most ``expected`` acknowledgements, read as answering
-    the first frames in order."""
+    clean close. ``expected`` is that frame count. ``cap_at``: where the frames ended at one over
+    the engine's cap, the offset of that frame's start block in the send
+    (:func:`~harness.fuzz.mutate.decode_frames`); None when no frame is over it. Past that offset
+    the listener closes with bytes of the send unread, and the kernel may then reset the
+    connection and drop acknowledgements already written. So a reset passes there, with at most
+    ``expected`` acknowledgements read as answering the first frames in order, only once the send
+    has gone past that offset (``exchange.sent``). A reset before it, one on connect included,
+    fails as any other reset does."""
     acks: list[Ack] = []
     for reply in exchange.replies:
         ack, problem = _read_ack(reply)
@@ -154,7 +159,8 @@ def judge(exchange: Exchange, *, expected: int, capped: bool = False) -> Judgeme
             return Judgement(tuple(acks), problem)
         assert ack is not None
         acks.append(ack)
-    if capped and exchange.outcome == RESET and len(acks) <= expected:
+    past_cap = cap_at is not None and exchange.sent > cap_at
+    if past_cap and exchange.outcome == RESET and len(acks) <= expected:
         return Judgement(tuple(acks))
     if exchange.outcome not in (REPLY, CLOSED):
         return Judgement(tuple(acks), f"{exchange.outcome}: {exchange.detail}")
