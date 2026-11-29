@@ -164,9 +164,10 @@ _RUN_ON_THE_LEASE_HOLDER: Final = "run the activation on the node that holds the
 
 class DrProfileNotLeading(RuntimeError):
     """The ``activate_profile`` callback refused because this cluster node does not hold the
-    lease, before it changed any lane (BACKLOG #5906). The engine raises it at least from its own
-    read before the preflight and from the runner's refusals of the reload, the lease read and the
-    stopped-graph read, so this module does not import the runner. Its abort keeps kind
+    lease (BACKLOG #5906). The engine raises it at least from its own read before the preflight
+    and from the runner's refusals of the reload, the lease read and the stopped-graph read, before
+    the reload changed any lane, and from a listener's bind, after which the reload rolled back,
+    so this module does not import the runner. Its abort keeps kind
     ``profile``, the step that refused."""
 
 
@@ -180,8 +181,8 @@ class DrProfileGraphStopped(RuntimeError):
 class DrActivationError(RuntimeError):
     """Activation (or release) was refused. Carries a ``kind`` (at least ``seed``/``key``/``vip``/
     ``profile``/``state``/``lease``/``audit``/``error``, the last for an error no abort path
-    caught; ``lease`` for a cluster node that does not hold the lease, read before the seed verify,
-    the store step and the hook step, BACKLOG #5906) so the
+    caught; ``lease`` for a cluster node that does not hold the lease, read at least before the
+    seed verify, the store step, the seed marker and the hook step, BACKLOG #5906) so the
     caller (the API endpoint) can map it to an HTTP error and the operator sees the failing phase.
     ``audit`` is the one kind that is not an abort: the box's
     posture already changed and the audit row recording that could not be written, so the call
@@ -608,7 +609,7 @@ class DrCoordinator:
         seed = archive or self._settings.seed_archive
         if archive:
             seed = await self._confine_request_archive(archive, actor, now)
-        await self._refuse_if_not_leading(actor, now)
+        await self._refuse_if_not_leading(actor, now, before="seed_checks")
 
         # (1) Cold-seed restore-verify — FAIL-CLOSED, BEFORE any VIP step (AC-9/AC-14). A missing
         # seed path is itself an abort: a DR box must never promote onto an unverified store.
@@ -641,7 +642,7 @@ class DrCoordinator:
         # Ownership-scoped when sharded (ADR 0073) — see _owned_lanes in __init__.
         # Read again: the seed checks above can take a while (BACKLOG #5906). Before the step is
         # marked, so an interrupted abort row does not name a step that never began.
-        await self._refuse_if_not_leading(actor, now)
+        await self._refuse_if_not_leading(actor, now, before="store_recovery")
         progress.step = "store"
         try:
             await self._store.reset_stale_inflight(
@@ -1616,7 +1617,7 @@ class DrCoordinator:
         actor: str,
         now: float,
         *,
-        before: Literal["store_recovery", "seed_marker", "takeover_hook"] = "store_recovery",
+        before: Literal["seed_checks", "store_recovery", "seed_marker", "takeover_hook"],
     ) -> None:
         """Abort with kind ``lease`` (a 503) when this is a cluster node that does not hold the
         lease (BACKLOG #5906), before a step that would recover the shared store's in-flight rows,
@@ -1630,6 +1631,7 @@ class DrCoordinator:
                 " The store recovery had already run, re-pending the in-flight rows it recovers"
             )
             ran = {
+                "seed_checks": "",
                 "store_recovery": "",
                 "seed_marker": f"{recovered}; the seed marker was not written and the takeover "
                 "hook did not run.",

@@ -493,7 +493,8 @@ def _dr_profile_not_leading() -> DrProfileNotLeading:
     """The DR profile step's lease refusal (BACKLOG #5906), in its own words: a follower's graph
     has already stopped, and a DR activation is not a reload to retry on the leader."""
     return DrProfileNotLeading(
-        "this node does not hold the cluster lease, so the DR profile step applied nothing"
+        "this node does not hold the cluster lease, so the DR profile step stopped at a lease "
+        "read and applied no graph"
     )
 
 
@@ -3161,9 +3162,7 @@ class Engine:
                 # Leadership can be lost DURING the (potentially slow) bring-up — a fence mid-start. If
                 # so, tear straight back down within the same lock so a demoted node never keeps the
                 # graph running for a whole extra poll cycle.
-                if not self._coordinator.is_leader() or (
-                    lease_refused and self._registry_runner.has_residual_state
-                ):
+                if lease_refused or not self._coordinator.is_leader():
                     await self._stop_graph()
             elif self._coordinator.is_leader() and running:
                 # ADR 0157 D2 — RE-STAMP the held epoch. _start_graph is the ONLY other push site, so a

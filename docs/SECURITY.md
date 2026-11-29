@@ -3064,7 +3064,8 @@ it, so the request is not spent and can be approved on the leader; the refusal w
 `approval.node_refused` row against the approver. If the flag goes false after that check and
 before the runner's second read, below, the reload itself refuses, and the approval is then
 marked failed and answers 422, as every refused release does. If it goes false after that second
-read, the release is not refused and runs on this node, as an inline reload would. A release on
+read, it is refused at a listener's bind, as below, unless it goes false only after the last
+bind. A release on
 the leader, or on this node once its graph has stopped, is not refused for the lease. A dry run
 there is not refused for the lease: it swaps nothing and never asks for it. An inline reload
 reads the flag first in `Engine.reload_detail`, before its target check. When it reads false the
@@ -3073,26 +3074,32 @@ the reload is then refused before the settings preflight and the config load. A 
 false during the target check is left to the runner's reads. A released reload skips that first read, so its refusal still follows its digest
 check. The runner then reads the flag twice: once it holds the reload lock, and again before the
 reload stops any listener. Each read is point in time, so what they guarantee is at least this: a
-reload is refused when the flag reads false at any read, and a flag that goes false after the
-runner's second read is not refused. That reload then
-binds listeners and resumes lanes on the node, and `Engine._stop_graph` takes them down only once
-the reload ends, since it waits on the same lock. A cluster convergence pass on such a node is
+reload is refused when the flag reads false at any read. Each listener's bind reads the flag
+again right before it binds and right after (BACKLOG #5906): a flag that goes false after the
+runner's second read is refused at the next bind, a listener that bound after the loss is
+released, the reload rolls back, and on such a node the rollback binds none of the previous
+graph's listeners. A flag that goes false only after the last bind is not refused: that reload
+resumes lanes on the node, and `Engine._stop_graph` takes them down only once the reload ends,
+since it waits on the same lock. A promotion's bring-up reads the flag before each of its store
+steps and before its graph start, and its start binds through the same bind reads. A cluster convergence pass on such a node is
 refused the same way, before it loads the config, and retried each interval; the first pass of
 such a run logs at INFO with no traceback, the rest at DEBUG. A DR activation's reload would be
 refused too, and its `dr_activation_aborted` row names the lease. Only an embedder that skips the
 settings check reaches that, since the service settings refuse `[dr]` together with `[cluster]`.
 There the activation reads the lease after its archive confinement, again before its store
-recovery and again before any takeover hook, and aborts with kind `lease` (**503**) at the first
-read that finds the flag false or finds this node a cluster follower. The read before the hook
-comes after the store recovery and the seed marker, and its reason says so. A lease lost after
+recovery, again before its seed marker and again before any takeover hook, and aborts with kind
+`lease` (**503**) at the first read that finds the flag false or finds this node a cluster
+follower. The reads before the marker and before the hook come after the store recovery, and
+their reasons say what ran. A lease lost after
 the last of those reads, once any takeover hook has run, is refused at the profile step with kind
 `profile` in at least these cases: when the engine's read before the preflight finds it; when
 the runner's two reads of a reload find it, after the preflight has read the anchors and written
 their rows; and when the graph stopped during the step, as a demotion's teardown stops it, which
-the runner reads once its reload holds the lock every teardown also holds. At least this is still
-not refused: a lease lost after the runner's second read while the graph keeps running, whose
-reload binds and resumes lanes, so the activation is recorded active though the teardown then
-takes them down once the reload releases the lock.
+the runner reads once its reload holds the lock every teardown also holds; and when a listener's
+bind reads it, before or after binding, which rolls the reload back. At least this is still not
+refused: a lease lost after the profile reload's last bind while the graph keeps running, whose
+reload resumes lanes, so the activation is recorded active though the teardown then takes them
+down once the reload releases the lock.
 
 **The same store fault would not read as a refused anchor on an operator start or on a connection
 test (vault BACKLOG #3746).** A start or restart whose CA check the store stopped would answer

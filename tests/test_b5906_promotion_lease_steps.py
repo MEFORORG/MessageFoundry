@@ -422,6 +422,37 @@ async def test_the_reconcile_tears_down_a_start_refused_at_a_bind(
         await eng.stop()
 
 
+async def test_the_reconcile_tears_down_a_refused_start_even_with_the_lease_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lost during the bind and back during the release: the reconcile reads a leader again, and
+    still tears down what the refused start built, rather than leave it for the next start."""
+    eng, coord = await _follower(tmp_path)
+    try:
+        start, stop = FileSource.start, FileSource.stop
+        stopped: list[bool] = []
+
+        async def losing_start(self: FileSource, *args: Any, **kwargs: Any) -> None:
+            await start(self, *args, **kwargs)
+            coord.leader = False
+
+        async def regaining_stop(self: FileSource) -> None:
+            await stop(self)
+            stopped.append(True)
+            coord.leader = True
+
+        monkeypatch.setattr(FileSource, "start", losing_start)
+        monkeypatch.setattr(FileSource, "stop", regaining_stop)
+        coord.leader = True
+        await eng._reconcile_graph()
+        runner = eng._registry_runner
+        assert runner is not None and stopped and coord.leader  # the lease is back
+        assert not runner.running and not runner.has_residual_state
+    finally:
+        monkeypatch.undo()
+        await eng.stop()
+
+
 # --- the DR activation: read before the seed marker too ------------------------------------------
 
 

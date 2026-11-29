@@ -653,7 +653,9 @@ class RunnerNotRunningError(RuntimeError):
 class RunnerLeaseLostError(RunnerNotRunningError):
     """A start or restart CONTROL, or a reload (:meth:`for_reload`), reached a cluster node whose
     coordinator no longer reads it as leader while its graph still runs, in the window before
-    ``Engine._stop_graph`` tears it down (BACKLOG #5906, #8214 item 16). "The lease" here is what
+    ``Engine._stop_graph`` tears it down (BACKLOG #5906, #8214 item 16). A listener's bind raises
+    it too, on a graph that is not yet running as well, such as during a promotion's start
+    (:meth:`RegistryRunner._start_inbound_unsafe`). "The lease" here is what
     :attr:`RegistryRunner.lease_lost` reads. A start there would bring intake or delivery up on a
     node about to stand by, against the shared store the new leader drives. A subclass, so every
     handler of :class:`RunnerNotRunningError` takes it, at least the control route's 503; its own
@@ -6647,13 +6649,20 @@ class RegistryRunner:
             # still reaches the listener and retries its stop; dropped here, it would stay bound
             # with nothing holding it.
             self._sources[name] = source
-            if not isinstance(exc, Exception):
-                raise
-            log.exception(
+            task = asyncio.current_task()
+            if not isinstance(exc, Exception) and (
+                not isinstance(exc, asyncio.CancelledError)
+                or (task is not None and task.cancelling())
+            ):
+                raise  # this caller was cancelled, or a non-Exception exit
+            # A failed stop, a CancelledError the source raised itself included. The text is
+            # scrubbed, as a teardown's failed stop is: a poll source's error can name a path.
+            log.error(
                 "inbound %r: lease lost during the bind (%s), and the listener could not be "
-                "released; it is left registered, so the graph's teardown stops it",
+                "released (%s); it is left registered, so the graph's teardown stops it",
                 name,
                 self._lease_state(),
+                safe_exc(exc),
             )
             raise RunnerLeaseLostError(
                 name,
@@ -10476,7 +10485,8 @@ class RegistryRunner:
                     try:
                         await self._checked_inbound_start(name)  # vault BACKLOG #2371
                     except RunnerLeaseLostError:
-                        unbound.append(name)
+                        if name not in self._sources:  # a failed release stays registered
+                            unbound.append(name)
                     except Exception:
                         log.exception("rollback: could not restart inbound %r", name)
                 if unbound:

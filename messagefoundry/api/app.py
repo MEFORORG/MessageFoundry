@@ -2384,7 +2384,9 @@ def _build_approval_gate(
         # Past the claim the same refusal is compensated to 'failed' and that approval is spent.
         # A point in time read: leadership lost after it and before the runner's second read is
         # refused by the reload itself, and the approval is then marked failed; leadership lost
-        # after that second read is not refused (RegistryRunner.reload).
+        # after that second read is refused at a listener's bind, and the reload rolls back, so
+        # it is marked failed too, unless it was lost only after the last bind
+        # (RegistryRunner.reload).
         rr = engine.registry_runner
         if rr is not None and rr.lease_lost:
             raise ApprovalError(503, _LEASE_LOST_RELEASE_DETAIL)
