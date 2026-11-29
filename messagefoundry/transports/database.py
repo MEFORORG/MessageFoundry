@@ -1054,8 +1054,16 @@ def _windows_path_verdict(
         return kind, target
 
     try:
+        # A missing folder clears the value here (_PathEnds), so a reserved-name text is refused
+        # as written rather than walked into, where a missing folder would clear it (vault
+        # BACKLOG #5197).
         _chain, cause = windows_chain(
-            path, cwd, probing, volume_cause=volume_cause, drive_target=drive_target
+            path,
+            cwd,
+            probing,
+            volume_cause=volume_cause,
+            drive_target=drive_target,
+            walk_reserved=False,
         )
     except _LeavesHost as leaves:
         _not_cleared(leaves.kind, path)

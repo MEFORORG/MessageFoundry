@@ -58,9 +58,16 @@ byte-identical behaviour (no preflight runs, no audit rows, no new settings effe
    replace the anchor, so ``enforce`` refuses to load it. A configured SHA-256 pin that matches the
    bytes read lets it load anyway, with a warning and the audit row: since item 5 those bytes are the
    bytes the context loads, so the pin already defeats a substitution. ``warn`` warns and loads.
-   The refusal names both fixes: move the anchor, or set the pin. Under a mount the check cannot
-   vouch for, it names no move, and offers the pin only where the path is not also replaceable and
-   the anchor's consumer loads the verified bytes.
+   A Windows path whose spelling the walk does not read as the object the open reaches is not
+   such a read: the causes in :data:`~messagefoundry.auth.anchor_path.DEFINITE_CAUSE_KINDS`, at
+   least a device prefix the walk does not read, a DOS device name it would open as the device,
+   and a reserved name after a device prefix that the walk reaches, are definite findings, which
+   no pin escapes (vault BACKLOG #5197). Their refusal offers no pin: it names one fix, to move
+   the anchor and name it by a plain spelling. A walk that stops first, at a share or at a name or
+   volume the host could not read, stays indeterminate.
+   The refusal of an indeterminate read names both fixes: move the anchor, or set the pin. Under a
+   mount the check cannot vouch for, it names no move, and offers the pin only where the path is
+   not also replaceable and the anchor's consumer loads the verified bytes.
 7. **The per-connection inbound CAs** (BACKLOG #1142, slice 3). Every inbound connection whose server
    context requires a peer certificate (``tls`` and ``tls_ca_file`` set: MLLP, the HTTP listener and
    the DICOM SCP) gets the same checks. The connector loads its CA through
@@ -378,6 +385,7 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol, runtime_chec
 from messagefoundry.audit_write import AUDIT_WRITE_DEFECTS
 from messagefoundry.auth.anchor_path import (
     LINK,
+    PATH,
     ChainFinding,
     PathVerdict,
     anchor_path_verdict,
@@ -598,7 +606,9 @@ class AnchorVerdict:
     fingerprint: str
     acl_ok: bool | None  # None = the DACL could not be determined (refuses at enforce, unpinned)
     pin_ok: bool | None  # None = no pin configured
-    # False = another principal can replace the anchor through its path; None = could not tell.
+    # False = a definite path finding: another principal can replace the anchor through its path,
+    # or, on Windows, the path is spelled in a way the walk does not read (a ``path`` kind finding,
+    # anchor_path.DEFINITE_CAUSE_KINDS, vault BACKLOG #5197); None = could not tell.
     path_ok: bool | None = None
     path_check: PathVerdict | None = None  # the findings behind path_ok, for messages and audit
     # The exact bytes ``fingerprint`` was computed over. A consumer loads THESE, never the file again
@@ -1775,6 +1785,17 @@ def _path_fix(spec: AnchorSpec, verdict: AnchorVerdict) -> list[str]:
         objects.setdefault(f.path, f.kind)
     move = "Fix: move the anchor into a folder that only administrators and the engine's account "
     if check is not None and check.platform == "windows":
+        if any(f.kind == PATH for f in bad):
+            # A path-wide definite finding: no command on an object clears it, only another
+            # spelling or another folder does (vault BACKLOG #5197).
+            return [
+                move + "can change, such as the engine's data folder under C:\\ProgramData, and "
+                "name it by a plain drive path with no device prefix. Keep every name on the way, "
+                "a link's or subst drive's target included, a plain name: at least no DOS device "
+                "name such as NUL or COM1, no trailing dot or space, no colon, wildcard or other "
+                "character Windows reserves, and no drive with no separator after it, such as "
+                "C:ca.pem. A link or subst drive on the way must point at a plain drive path too."
+            ]
         lines = [
             move + "can change, such as the engine's data folder under C:\\ProgramData. Or, "
             "from an elevated PowerShell, for each object named above:"
@@ -1835,11 +1856,28 @@ def _path_fix(spec: AnchorSpec, verdict: AnchorVerdict) -> list[str]:
 
 
 def _path_message(spec: AnchorSpec, verdict: AnchorVerdict) -> str:
-    lines = [
-        f"{spec.setting}: the trust anchor {spec.path!r} can be replaced through its path, and "
-        "anyone who replaces it can substitute the anchor and defeat the TLS check that trusts it:"
-    ]
-    lines += [f"  {f.kind} {f.path!r}: {f.reason}" for f in _findings(verdict, insecure=True)]
+    bad = _findings(verdict, insecure=True)
+    replaceable = [f for f in bad if f.kind != PATH]
+    unwalkable = [f for f in bad if f.kind == PATH]
+    lines: list[str] = []
+    if replaceable or not unwalkable:
+        lines.append(
+            f"{spec.setting}: the trust anchor {spec.path!r} can be replaced through its path, and "
+            "anyone who replaces it can substitute the anchor and defeat the TLS check that "
+            "trusts it:"
+        )
+        lines += [f"  {f.kind} {f.path!r}: {f.reason}" for f in replaceable]
+    if unwalkable:
+        # A definite path-wide finding (anchor_path.DEFINITE_CAUSE_KINDS): the walk cannot open
+        # an object the way the open reads it, so no pin stands in for the read (vault BACKLOG
+        # #5197).
+        lines.append(
+            f"{spec.setting}: the trust anchor {spec.path!r} is reached through a spelling, in "
+            "the path or in a link or subst drive on it, that the check does not read as the "
+            "object the TLS context reads, so it cannot say who can replace it, and a pin does "
+            "not stand in for that:"
+        )
+        lines += [f"  {f.kind} {f.path!r}: {f.reason}" for f in unwalkable]
     check = verdict.path_check
     if check is not None and check.engine:
         lines.append(
@@ -1881,6 +1919,10 @@ def _indeterminate_fix(spec: AnchorSpec, verdict: AnchorVerdict) -> str:
         return "\n".join(_path_fix(spec, verdict))
     if mount is not None:
         return " ".join(_mount_fix(spec, verdict, mount, []))
+    if any(f.kind == PATH for f in _findings(verdict, insecure=True)):
+        # A definite spelling finding beside the unread read: no pin clears it, so the fix is the
+        # path's own move and respell, with no pin offer (vault BACKLOG #5197).
+        return "\n".join(_path_fix(spec, verdict))
     folder = (
         "the engine's data folder under C:\\ProgramData"
         if windows
