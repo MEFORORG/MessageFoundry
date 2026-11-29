@@ -150,3 +150,38 @@ def test_the_tee_line_hides_what_origin_main_hid_on_every_sink(
     (line,) = audit_lines
     for reading in sink_readings(line):
         assert secret not in reading
+
+
+#: The tee actors ``secretscrub.dsn_readings_as_before_batch_20010``'s docstring cites, each id
+#: naming the reading that ships ``Kv5Sec7`` without the switch. The first is the one the
+#: Lander's hold on engine PR 3397 names; code review found the second.
+_TEE_ACTORS_THE_SWITCH_HIDES = (
+    pytest.param(
+        "x postgres://ops@srv:@Kv9\x0cZq@db.invalid x\x1cpassword: Kv5Sec7 PID|1||12345678 failed",
+        id="host_lead",
+    ),
+    pytest.param(
+        "x postgres://a@b@srv:Kv9\x0cZq@db.invalid x\x07password: Kv5Sec7 PID|1||12345678 failed",
+        id="more_at",
+    ),
+)
+
+
+@pytest.mark.parametrize("actor", _TEE_ACTORS_THE_SWITCH_HIDES)
+def test_the_tee_keeps_hidden_what_the_switch_keeps_hidden(
+    actor: str, audit_lines: list[str]
+) -> None:
+    emit_audit_tee(
+        action="auth.login",
+        actor=actor,
+        channel_id=None,
+        detail=None,
+        ts=1.0,
+        row_id=1,
+        seq=1,
+        row_hash="a" * 64,
+    )
+    (line,) = audit_lines
+    assert "Kv5Sec7" not in line
+    for reading in sink_readings(line):
+        assert "Kv5Sec7" not in reading

@@ -3025,11 +3025,11 @@ def dsn_readings_as_before_batch_20010() -> Iterator[None]:
     ``new_dsn_readings`` False reads them. For the audit tee's field scrub and line choice
     (``store/audit_tee.py``), which compare readings of a value with its C0 controls written, read
     as spaces, removed and JSON-escaped, and withhold a field, or ship the line from before the
-    field scrub, where those readings disagree. It was added while the batch also had a JDBC
-    member-tail pass, which those readings each took differently, so the tee withheld or shipped
-    where ``origin/main`` did not, and a value ``origin/main`` hid printed (the Lander's second
-    hold on engine PR 3397, and code review). That pass is gone; the switch stays, so the tee's
-    comparisons read the widened pass as ``origin/main`` does."""
+    field scrub, where those readings disagree. Without the switch, the two widened readings
+    (``more_at`` and ``host_lead``) make the audit tee ship values ``origin/main``
+    (``b72b32490c8``) hides, on its shipped line and every handler sink: ``Kv5Sec7``, on each tee
+    actor in ``_TEE_ACTORS_THE_SWITCH_HIDES``, one through each of the two readings
+    (``tests/test_b20010_dsn_member_tail_label_whitespace.py``)."""
     token = _BATCH_20010_DSN_READINGS.set(False)
     try:
         yield
