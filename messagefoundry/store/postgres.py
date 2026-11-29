@@ -9175,6 +9175,12 @@ class PostgresStore(ServerCipherWalk):
                     body = decoded
                     # #123 stored-body path: another delivery of the SAME logged message — outbound row
                     # on the ORIGIN message_id + flip the ORIGIN to ROUTED (finalizer recomputes).
+                    # Under the origin's finalize lock, after the lane lock (lane < finalize), the
+                    # lock the finalizer holds while it reads the queue and writes the status
+                    # (BACKLOG #5691): without it a finalizer that read the queue before this row
+                    # was visible could still write a terminal status over ROUTED once this
+                    # commits, with the resend pending.
+                    await self._lock_finalize_batch(conn, (message_id,))
                     outbox_id = await self._insert_outbound_row(
                         conn, message_id, src_channel, to, body, now
                     )
