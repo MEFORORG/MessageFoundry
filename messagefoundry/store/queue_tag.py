@@ -832,9 +832,10 @@ async def report_queue_tag_failure(
     The caller has usually dead-lettered the row, so the lane has moved on and the message is
     ``ERROR``. A caller whose dead-letter write failed reports the tag failure all the same, with
     ``outcome`` saying so (BACKLOG #5735). The audit row and the alert name the row by a short id
-    prefix and its stage, never a row value. An audit or alert failure is logged at ERROR by its
-    type, with no exception text, and swallowed: reporting must never undo the dead-letter, and an
-    audit row already written stays (BACKLOG #5723). The audit detail's ``cause`` is
+    prefix and its stage, never a row value. An audit write failure is logged at ERROR by its type,
+    with no exception text, and swallowed; the cipher's hook failures are swallowed at a lower level
+    (see ``Cipher.report_tag_failure``). Reporting must never undo the dead-letter, and an audit row
+    already written stays (BACKLOG #5723). The audit detail's ``cause`` is
     ``error.cause``, whose values :data:`QUEUE_TAG_CAUSES` defines (BACKLOG #5884)."""
     row_id = str(row["id"])
     ref = row_id[:_ROW_REF_LEN]
