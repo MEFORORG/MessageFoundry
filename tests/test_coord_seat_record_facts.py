@@ -156,7 +156,7 @@ def test_a_path_git_would_quote_is_recorded_as_its_real_name(repo: Path) -> None
 
 
 def test_a_touched_path_git_would_quote_is_recorded_as_its_real_name(repo: Path) -> None:
-    """touchedPaths scopes the reader's landed probe, so a quoted name would scope it to nothing."""
+    """A quoted name is not the name of any file in the tree."""
     git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
     git(repo, "switch", "-qc", "feature")
     name = "café notes.txt"
@@ -175,6 +175,15 @@ def test_a_touched_path_with_a_leading_space_keeps_it(repo: Path) -> None:
     git(repo, "add", "-A")
     git(repo, "commit", "-qm", "touch")
     assert declare(repo)["touchedPaths"] == [" lead.txt"]
+
+
+def test_a_file_named_head_does_not_empty_the_touched_paths(repo: Path) -> None:
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(repo, "switch", "-qc", "feature")
+    (repo / "HEAD").write_text("x\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "touch")
+    assert declare(repo)["touchedPaths"] == ["HEAD"]
 
 
 def test_a_touched_rename_records_both_of_its_paths(repo: Path) -> None:

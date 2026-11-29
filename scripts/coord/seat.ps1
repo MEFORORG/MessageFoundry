@@ -617,11 +617,11 @@ function Read-GitStatusZ {
 }
 
 function Split-GitZ {
-    # The NUL-separated names a -z read returns. -z stops git escaping control characters, and these
-    # names are printed into a successor's briefing, so a newline in one must not become a line of
-    # its own. '?' is also the one-character wildcard, so a name used as a pathspec still matches.
+    # The NUL-separated names a -z read returns. -z stops git escaping control and non-ASCII
+    # characters, and these names are printed into a successor's briefing, so a line or paragraph
+    # separator in one must not become a line of its own, nor a format character reorder the line.
     param([string]$Text)
-    return @($Text.Split([char]0) | Where-Object { $_ } | ForEach-Object { $_ -replace '\p{Cc}', '?' })
+    return @($Text.Split([char]0, [System.StringSplitOptions]::RemoveEmptyEntries) -replace '[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]', '?')
 }
 
 function Get-GitFacts {
@@ -649,11 +649,12 @@ function Get-GitFacts {
     #
     # -z because without it git quotes and octal-escapes a name holding a non-ASCII letter, and
     # Invoke-Git's Trim eats a leading space of the first name, so the record named a path that does
-    # not exist and the probe scoped to it found nothing (BACKLOG #5874). --no-renames so a rename
+    # not exist (BACKLOG #5874). The trailing `--` keeps a file named HEAD from making the revision
+    # ambiguous, which git refuses and this would record as nothing touched. --no-renames so a rename
     # records the path it deletes as well as the one it adds, whatever diff.renames says.
     $touched = @()
     if ($mergeBase) {
-        $t = Read-GitRaw -Dir $Wt -GitArgs @('diff', '--name-only', '--no-renames', '-z', $mergeBase, 'HEAD')
+        $t = Read-GitRaw -Dir $Wt -GitArgs @('diff', '--name-only', '--no-renames', '-z', $mergeBase, 'HEAD', '--')
         if ($t) { $touched = @(Split-GitZ $t) }
     }
 
