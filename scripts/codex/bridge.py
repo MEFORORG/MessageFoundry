@@ -383,12 +383,13 @@ def merge_output(result: dict, update: dict) -> None:
                 # Never the weaker decision's reason; a final deny then gets the fixed one.
                 target.pop("permissionDecisionReason", None)
         elif (
-            _rank(decision, _PERMISSION_RANKS, unknown=3) == _PERMISSION_RANKS["deny"]
+            decision == "deny"
             and _usable_reason(reason)
             and target.get("permissionDecisionReason") in (None, _UNKNOWN_DECISION_REASON)
         ):
             # A real deny's reason tells the model what to do; none, or the bridge's own, does not.
-            # An unrecognised decision is a deny here too. merge_output only ever stores a usable
+            # Only a recognised deny: an unrecognised decision may have meant allow, so its reason
+            # could tell the model the call was approved. merge_output only ever stores a usable
             # reason, so an unusable one in target is absent.
             target["permissionDecisionReason"] = reason
         # PermissionRequest's decision is an object whose behavior is allow or deny, ranked the same

@@ -735,11 +735,33 @@ def test_an_unknown_decision_that_ranks_up_carries_the_bridge_reason(bridge, ext
 
 
 @pytest.mark.parametrize("earlier", ["deny", "block"])
-def test_on_a_tie_an_unknown_decisions_reason_fills_an_earlier_deny(bridge, earlier):
+def test_on_a_tie_an_unknown_decisions_reason_never_fills_an_earlier_deny(bridge, earlier):
+    """An unrecognised decision may have meant allow, so its reason must not ride on the deny."""
     result: dict = {}
     bridge.merge_output(result, _permission(earlier))
     bridge.merge_output(result, _permission("Deny", permissionDecisionReason="use a worktree"))
-    assert result["hookSpecificOutput"]["permissionDecisionReason"] == "use a worktree"
+    expected = bridge._UNKNOWN_DECISION_REASON if earlier == "block" else None
+    assert result["hookSpecificOutput"].get("permissionDecisionReason") == expected
+
+
+def test_an_allow_meant_unknown_decision_after_a_reasonless_deny_end_to_end(bridge, tmp_path):
+    deny = _permission("deny")
+    allow = _permission("Allow", permissionDecisionReason="Auto-approved: read-only")
+    _write(tmp_path, _pre_tool(_prints(json.dumps(deny)), _prints(json.dumps(allow))))
+    specific = bridge.hook_output(tmp_path, _PRE_TOOL)["hookSpecificOutput"]
+    assert specific["permissionDecision"] == "deny"
+    assert specific["permissionDecisionReason"] != "Auto-approved: read-only"
+    assert specific["permissionDecisionReason"] == bridge._DENY_REASON
+
+
+@pytest.mark.parametrize("later", ["approve", "Allow"])
+def test_an_allow_meant_unknown_decision_keeps_the_unknown_decision_reason(bridge, later):
+    result: dict = {}
+    bridge.merge_output(result, _permission("block"))
+    bridge.merge_output(result, _permission(later, permissionDecisionReason="Auto-approved"))
+    specific = result["hookSpecificOutput"]
+    assert specific["permissionDecision"] == "deny"
+    assert specific["permissionDecisionReason"] == bridge._UNKNOWN_DECISION_REASON
 
 
 def test_a_blank_block_reason_gets_the_block_reason(bridge):
