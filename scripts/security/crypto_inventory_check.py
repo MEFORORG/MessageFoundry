@@ -3333,6 +3333,16 @@ POWERSHELL_OPERATION_INVENTORY: dict[str, frozenset[str]] = {
     # Fixed-length file names for a session's worktree pin and a notice's throttle stamp, from a
     # session id or a notice key.
     "scripts/hooks/_hookinput.ps1": frozenset({"hash:SHA256"}),
+    # An integrity check on the wake delivery file, not a secret and not a signature. In wake mode
+    # the drain writes the delivery text to a file in the session's box and prints its SHA-256 on
+    # stdout, the watcher's own pipe; mail-watch.ps1 hashes the file it reads back and forwards it
+    # only on an exact match, so a file another box writer changed after the write is not forwarded.
+    # It proves only that the bytes read back are the bytes the drain wrote; whoever can run code as
+    # this session can also run the drain, and the text is mail, framed as data either way.
+    "scripts/hooks/mail-drain.ps1": frozenset({"hash:SHA256"}),
+    # The other half of the same check: the SHA-256 of the wake file it read back, compared with the
+    # one the drain printed.
+    "scripts/hooks/mail-watch.ps1": frozenset({"hash:SHA256"}),
     # Three CSPRNG bytes as the suffix of a decision record id, after its millisecond UTC stamp, so
     # two records written in the same millisecond are unlikely to collide (24 bits, so not
     # impossible). A collision costs at least a record: the log's reader keys records by id, and
