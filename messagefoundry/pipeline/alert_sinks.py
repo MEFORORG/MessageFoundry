@@ -1393,6 +1393,18 @@ def _take_queued(queue: asyncio.Queue[Any]) -> int:
             taken += 1
 
 
+def _textless(exc: BaseException) -> BaseException:
+    """A fresh exception standing for ``exc`` with none of its text, for a close to raise where
+    ``exc``'s message or chain can carry alert content (CLAUDE.md section 9). A ``SystemExit``
+    keeps an int code, a ``KeyboardInterrupt`` stays one, and anything else becomes a
+    ``RuntimeError`` naming only the type."""
+    if isinstance(exc, SystemExit):
+        return SystemExit(exc.code if isinstance(exc.code, int) else 1)
+    if isinstance(exc, KeyboardInterrupt):
+        return KeyboardInterrupt()
+    return RuntimeError(f"an alert transport's queue task ended with {type(exc).__name__}")
+
+
 class _Lane:
     """One transport's bounded queue and the task that drains it (BACKLOG #5907 step 1)."""
 
@@ -1489,6 +1501,10 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         # BACKLOG #5907: how many sends were still running when a drain cancel reached them, over
         # the sink's life (sends_cut).
         self._sends_cut = 0
+        # BACKLOG #5907 step 1: how many aclose() calls are running, so start() refuses to run
+        # inside one (a start there left the alerts emitted during the close where nothing sent
+        # them).
+        self._closes_running = 0
         # BACKLOG #5909: set by stop_control, so a rule firing after the shutdown clear logs why.
         self._control_stopped = False
         # Vault BACKLOG #3849: told (transport name, event) after each send that returned without
@@ -2780,8 +2796,17 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         The transports' own queues (BACKLOG #5907 step 1) are drained after the shared one: each
         takes a sentinel behind what it holds and its task is waited for. A close cut before they
         end cancels every transport's task still running, whose running send is cut as
-        :meth:`_cut_sends` says, and logs per transport how many alerts were still queued."""
+        :meth:`_cut_sends` says, and logs per transport how many alerts were still queued.
+        A :meth:`start` while this runs raises ``RuntimeError``."""
         drain = self._task
+        self._closes_running += 1
+        try:
+            await self._aclose(drain)
+        finally:
+            self._closes_running -= 1
+
+    async def _aclose(self, drain: asyncio.Task[None] | None) -> None:
+        """The body of :meth:`aclose`, which holds :attr:`_closes_running` around it."""
         try:
             await super().aclose()
             await self._close_lanes()
@@ -2885,10 +2910,19 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         return [lane.transport for lane in self._lanes]
 
     def start(self) -> None:
-        """Start the shared drain and each transport's own task (BACKLOG #5907 step 1)."""
+        """Start the shared drain and each transport's own task (BACKLOG #5907 step 1).
+
+        A task that has ended, cancelled from elsewhere, is started again, the shared drain
+        included, so nothing emitted after this start sits on a queue no task drains. Raises
+        ``RuntimeError`` while :meth:`aclose` runs: the close would take the alerts a start
+        there routed, or leave them on a transport queue with no task."""
+        if self._closes_running:
+            raise RuntimeError("NotifierAlertSink.start() called while its aclose() is running")
+        if self._task is not None and self._task.done():
+            self._task = None
         super().start()
         for lane in self._lanes:
-            if lane.task is None:
+            if lane.task is None or lane.task.done():
                 lane.task = asyncio.create_task(
                     self._run_lane(lane), name=f"alert transport lane {lane.transport.name}"
                 )
@@ -2912,7 +2946,8 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
         """Drain every transport's queue and wait for its task to end (BACKLOG #5907 step 1): each
         takes a sentinel behind the alerts it holds, all at once, so one full queue does not hold
         another's sentinel back, and a task that ends without taking its sentinel does not hold
-        the close. Once every task has ended, an exception one ended with is raised, and a task
+        the close. Once every task has ended, an exception one ended with is logged by type and
+        raised as a fresh one with none of its text (:func:`_textless`), and a task
         that ended cancelled is logged and raises ``CancelledError``, as the shared drain's cancel
         does from its close. So api.app's startup unwind, when it cannot read the cut-send count,
         still reads that close as one that did not finish and may have cut a send
@@ -2930,10 +2965,17 @@ class NotifierAlertSink(_BackgroundDispatcher[dict[str, Any]]):
                 )
                 if escaped is None:
                     escaped = asyncio.CancelledError()
-            elif (exc := task.exception()) is not None and escaped is None:
-                escaped = exc
+            elif (exc := task.exception()) is not None:
+                # The type only: an exception's text or chain can carry alert content.
+                log.warning(
+                    "alert transport %s's queue task ended with %s",
+                    lane.transport.name,
+                    type(exc).__name__,
+                )
+                if escaped is None:
+                    escaped = _textless(exc)
         if escaped is not None:
-            raise escaped
+            raise escaped from None
 
     @staticmethod
     async def _close_lane(lane: _Lane, task: asyncio.Task[None]) -> None:

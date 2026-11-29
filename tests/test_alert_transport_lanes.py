@@ -287,3 +287,97 @@ async def test_a_close_of_a_sink_never_started_keeps_its_queue_for_a_later_start
     await asyncio.wait_for(sink.aclose(), 5.0)
     assert [e["connection"] for e in good.events] == ["OB_N0"]
     assert sink.undelivered == 0
+
+
+async def test_a_start_after_the_shared_drain_was_cancelled_elsewhere_restarts_it() -> None:
+    """The red at 18b6d0b4c21: start() restarted only the transport tasks, so an alert emitted
+    after the shared drain was cancelled from elsewhere sat on the shared queue unsent."""
+    good = _Recording("email")
+    sink = NotifierAlertSink([good])
+    sink.start()
+    drain = sink._task
+    assert drain is not None
+    drain.cancel()
+    await asyncio.gather(drain, return_exceptions=True)
+    sink.start()
+    assert sink._task is not None and sink._task is not drain
+    sink.connection_stopped("OB_R0", detail="probe")
+    await _wait_for(lambda: len(good.events) == 1)
+    await asyncio.wait_for(sink.aclose(), 5.0)
+    assert [e["connection"] for e in good.events] == ["OB_R0"]
+    assert sink.undelivered == 0
+
+
+async def test_a_start_after_a_transport_task_was_cancelled_elsewhere_restarts_it() -> None:
+    """start() restarts a transport task that ended, not only one never started, so that
+    transport's alerts are sent again rather than dropped."""
+    a, good = _Recording("webhook"), _Recording("email")
+    sink = NotifierAlertSink([a, good])
+    sink.start()
+    lane = sink._lanes[0].task
+    assert lane is not None
+    lane.cancel()
+    await asyncio.gather(lane, return_exceptions=True)
+    sink.start()
+    sink.connection_stopped("OB_T0", detail="probe")
+    await _wait_for(lambda: len(a.events) == 1 and len(good.events) == 1)
+    await asyncio.wait_for(sink.aclose(), 5.0)
+    assert sink.transport_dropped == {"webhook": 0, "email": 0}
+
+
+async def test_a_start_during_a_close_fails_loudly() -> None:
+    """The red at 18b6d0b4c21: a start() while the close waited on a transport started a fresh
+    shared drain, and the alerts it routed were taken by the close or left on a transport queue
+    no task drained. The start now raises, and the close still delivers what it held."""
+    release = asyncio.Event()
+
+    class _Slow(_Recording):
+        async def send(self, event: dict[str, Any], **kw: Any) -> None:
+            await release.wait()
+            await super().send(event, **kw)
+
+    slow = _Slow("email")
+    sink = NotifierAlertSink([slow])
+    sink.start()
+    drain = sink._task
+    assert drain is not None
+    sink.connection_stopped("OB_S0", detail="probe")
+    close = asyncio.create_task(sink.aclose())
+    try:
+        await _wait_for(drain.done)  # the close is waiting on the transport now
+        with pytest.raises(RuntimeError, match="aclose"):
+            sink.start()
+        assert sink._task is None
+    finally:
+        release.set()
+    await asyncio.wait_for(close, 5.0)
+    assert [e["connection"] for e in slow.events] == ["OB_S0"]
+    sink.start()  # once the close has ended, a start works again
+    sink.connection_stopped("OB_S1", detail="probe")
+    await asyncio.wait_for(sink.aclose(), 5.0)
+    assert [e["connection"] for e in slow.events] == ["OB_S0", "OB_S1"]
+
+
+async def test_a_close_raises_a_transport_task_exception_without_its_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The red at 18b6d0b4c21: the close re-raised the exception a transport task ended with,
+    text and all, and that text can carry alert content (CLAUDE.md section 9). It is logged by
+    type and raised as a fresh exception with no text and no chain."""
+    good = _Recording("email")
+    sink = NotifierAlertSink([good])
+
+    async def _boom(transport: Any, item: Any) -> None:
+        raise ValueError("SECRET-PATIENT-TEXT")
+
+    sink._send = _boom  # type: ignore[method-assign]
+    sink.start()
+    sink.connection_stopped("OB_B0", detail="probe")
+    with pytest.raises(RuntimeError) as raised:
+        await asyncio.wait_for(sink.aclose(), 5.0)
+    exc = raised.value
+    assert "SECRET-PATIENT-TEXT" not in str(exc)
+    assert "ValueError" in str(exc)
+    assert exc.__cause__ is None and exc.__suppress_context__
+    assert "alert transport email's queue task ended with ValueError" in caplog.text
+    assert "SECRET-PATIENT-TEXT" not in caplog.text
