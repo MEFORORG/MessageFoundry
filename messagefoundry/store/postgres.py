@@ -5528,8 +5528,9 @@ class PostgresStore(ServerCipherWalk):
         ``FOR UPDATE SKIP LOCKED`` CTE so concurrent workers don't block or double-claim. An
         undecryptable payload is dead-lettered and dropped (poison-row containment), not raised.
         The items come back in ``next_attempt_at`` order, and a negative ``limit`` is refused with
-        :class:`ValueError`, as on SQLite (BACKLOG #5723 item 1). If opening the claimed rows raises
-        an ``Exception``, the claimed rows still ``inflight`` are set aside before it propagates
+        :class:`ValueError`, as on SQLite (BACKLOG #5723 item 1). If opening a claimed row raises an
+        ``Exception`` other than a :class:`CipherError`, or a dead-letter or set-aside raises, the
+        claimed rows this node still owns ``inflight`` are set aside before the error propagates
         (BACKLOG #5723). A cancellation is not caught, and leaves them ``inflight``, as does a
         failure of that write, until an expired-lease reclaim, which runs in clustered mode only,
         or the next start re-pends them."""
@@ -5587,12 +5588,25 @@ class PostgresStore(ServerCipherWalk):
                         await self._set_aside_claimed([row], now)
         except Exception:
             # BACKLOG #5723, as on SQLite: a failed set-aside or an engine fault must not leave the
-            # rest of the batch inflight. The write is inflight-guarded, so a row already
-            # dead-lettered or set aside keeps its state. The opened bodies are dropped first, so
-            # the raised error's traceback does not hold them (BACKLOG #5884).
+            # rest of the batch inflight. The write is guarded on inflight and on this node's
+            # owner, so a row already dead-lettered or set aside keeps its state, and a row an
+            # expired-lease reclaim handed to another claimer is not re-pended under it. The
+            # opened bodies are dropped first, so the raised error's traceback does not hold them
+            # (BACKLOG #5884).
             items.clear()
             try:
-                await self.reschedule_claimed([r["id"] for r in rows], set_aside_deadline(now), now)
+                async with self._timed_acquire() as conn, conn.transaction():
+                    await conn.execute(
+                        "UPDATE queue SET status=$1, attempts=GREATEST(attempts - 1, 0),"
+                        " next_attempt_at=$2, updated_at=$3, owner=NULL, lease_expires_at=NULL"
+                        " WHERE id = ANY($4::text[]) AND status=$5 AND owner=$6",
+                        OutboxStatus.PENDING.value,
+                        set_aside_deadline(now),
+                        now,
+                        [r["id"] for r in rows],
+                        OutboxStatus.INFLIGHT.value,
+                        self._owner,
+                    )
             except Exception as failed:  # noqa: BLE001 -- the claim's own error is the one raised
                 log.error(
                     "could not set aside %d claimed queue row(s) after a failed claim (%s);"
@@ -9557,9 +9571,12 @@ class PostgresStore(ServerCipherWalk):
                     failures=failures,
                 )
                 out.append(d)
-        finally:
-            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694 item 2).
+        except Exception:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694
+            # item 2). Not on a cancellation: an off-loop open may still be appending.
             await report_cell_tag_failures(self, failures)
+            raise
+        await report_cell_tag_failures(self, failures)
         return out
 
     async def count_messages(
@@ -9620,9 +9637,12 @@ class PostgresStore(ServerCipherWalk):
             result = await asyncio.to_thread(
                 self._scan_rows, spec, newest_first(rows), limit, failures
             )
-        finally:
-            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694 item 2).
+        except Exception:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694
+            # item 2). Not on a cancellation: an off-loop open may still be appending.
             await report_cell_tag_failures(self, failures)
+            raise
+        await report_cell_tag_failures(self, failures)
         return result
 
     def _scan_rows(

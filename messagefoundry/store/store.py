@@ -16060,11 +16060,13 @@ class MessageStore:
 
         A negative ``limit`` is refused with :class:`ValueError`: SQLite reads ``LIMIT -1`` as no
         limit, which would claim every due row at the stage (BACKLOG #5723 item 1). The items come
-        back in ``next_attempt_at`` order, the order the claim picked them in. If opening the
-        claimed rows raises an ``Exception``, the claimed rows still ``inflight`` are set aside
-        before it propagates (BACKLOG #5723), so rows already opened are not left ``inflight``. A
-        cancellation is not caught, and leaves them ``inflight``, as does a failure of that write,
-        until ``reset_stale_inflight`` at the next start."""
+        back in ``next_attempt_at`` order, the order the claim picked them in. A row that does not
+        open is dead-lettered or set aside and the claim goes on; when that handling itself raises
+        an ``Exception`` (a failed set-aside write, or an engine fault it does not contain), the
+        claimed rows still ``inflight`` are set aside before the error propagates (BACKLOG #5723),
+        so rows already opened are not left ``inflight``. A cancellation is not caught, and leaves
+        them ``inflight``, as does a failure of that write, until ``reset_stale_inflight`` at the
+        next start."""
         if limit < 0:
             raise ValueError(f"claim_ready limit must not be negative, got {limit}")
         now = time.time() if now is None else now
@@ -19156,9 +19158,12 @@ class MessageStore:
                     failures=failures,
                 )
                 out.append(d)
-        finally:
-            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694 item 2).
+        except Exception:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694
+            # item 2). Not on a cancellation: an off-loop open may still be appending.
             await report_cell_tag_failures(self, failures)
+            raise
+        await report_cell_tag_failures(self, failures)
         return out
 
     async def count_messages(
@@ -19231,9 +19236,12 @@ class MessageStore:
         failures: list[CellTagError] = []
         try:
             result = await asyncio.to_thread(self._scan_rows, spec, candidates, limit, failures)
-        finally:
-            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694 item 2).
+        except Exception:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694
+            # item 2). Not on a cancellation: an off-loop open may still be appending.
             await report_cell_tag_failures(self, failures)
+            raise
+        await report_cell_tag_failures(self, failures)
         return result
 
     def _scan_rows(

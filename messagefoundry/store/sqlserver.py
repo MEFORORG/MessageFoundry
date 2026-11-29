@@ -11815,10 +11815,12 @@ class SqlServerStore(ServerCipherWalk):
         ROWLOCK`` is the T-SQL ``FOR UPDATE SKIP LOCKED`` analog so concurrent workers skip rather than
         block or double-claim. An undecryptable payload is dead-lettered and dropped (poison-row
         containment), not raised. A negative ``limit`` is refused with :class:`ValueError`, as on
-        SQLite (BACKLOG #5723 item 1). If opening the claimed rows raises an ``Exception``, the
-        claimed rows still ``inflight`` are set aside before it propagates (BACKLOG #5723); a
-        cancellation is not caught, and leaves them ``inflight``, as does a failure of that write,
-        until ``reset_stale_inflight`` at the next start."""
+        SQLite (BACKLOG #5723 item 1). If opening a claimed row raises an ``Exception`` other than a
+        :class:`CipherError`, or a dead-letter or set-aside raises, the claimed rows still
+        ``inflight`` are set aside before the error propagates (BACKLOG #5723); a cancellation is
+        not caught, and leaves them ``inflight``, as does a failure of that write, until
+        ``reset_stale_inflight`` at the next start. The items come back in ``OUTPUT`` order, which
+        SQL Server does not promise is ``next_attempt_at`` order."""
         if limit < 0:
             raise ValueError(f"claim_ready limit must not be negative, got {limit}")
         now = time.time() if now is None else now
@@ -14726,9 +14728,12 @@ class SqlServerStore(ServerCipherWalk):
                     channel_id=r["channel_id"],
                     failures=failures,
                 )
-        finally:
-            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694 item 2).
+        except Exception:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694
+            # item 2). Not on a cancellation: an off-loop open may still be appending.
             await report_cell_tag_failures(self, failures)
+            raise
+        await report_cell_tag_failures(self, failures)
         return rows
 
     async def count_messages(
@@ -14788,9 +14793,12 @@ class SqlServerStore(ServerCipherWalk):
             result = await asyncio.to_thread(
                 self._scan_rows, spec, newest_first(rows), limit, failures
             )
-        finally:
-            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694 item 2).
+        except Exception:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694
+            # item 2). Not on a cancellation: an off-loop open may still be appending.
             await report_cell_tag_failures(self, failures)
+            raise
+        await report_cell_tag_failures(self, failures)
         return result
 
     def _scan_rows(

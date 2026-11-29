@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import pathlib
 import sqlite3
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -54,14 +55,18 @@ async def test_sqlite_claim_ready_releases_the_batch_when_the_set_aside_fails(
 
         monkeypatch.setattr(store, "dead_letter_now", _disk_error)
         monkeypatch.setattr(store, "_set_aside_claimed", _disk_error)
+        claimed_at = time.time() + 1.0
         with pytest.raises(sqlite3.OperationalError):
-            await store.claim_ready(10, destination_name=_DEST)
-        statuses = [
-            str(r[0])
-            for r in _side(db, "SELECT status FROM queue WHERE destination_name=?", (_DEST,))
-        ]
-        # The opened row, the failing row and the unread row all go back to pending.
-        assert statuses == [OutboxStatus.PENDING.value] * 3, statuses
+            await store.claim_ready(10, now=claimed_at, destination_name=_DEST)
+        rows = _side(
+            db,
+            "SELECT status, attempts, next_attempt_at FROM queue WHERE destination_name=?",
+            (_DEST,),
+        )
+        # The opened row, the failing row and the unread row all go back to pending, with the
+        # claim's attempt undone and a backoff past the claim, so none is re-claimed at once.
+        assert [(str(s), int(a)) for s, a, _n in rows] == [(OutboxStatus.PENDING.value, 0)] * 3
+        assert all(float(n) > claimed_at for _s, _a, n in rows), rows
     finally:
         await store.close()
 
@@ -140,8 +145,22 @@ def _pg_stub(rows: list[dict[str, Any]], *, set_aside_fails: bool) -> SimpleName
         if set_aside_fails:
             raise OSError("connection reset")
 
-    async def reschedule_claimed(ids: list[str], _at: float, _now: float | None = None) -> None:
-        calls.append(list(ids))
+    class _PgConn:
+        @asynccontextmanager
+        async def _txn(self) -> AsyncIterator[None]:
+            yield
+
+        def transaction(self) -> Any:
+            return self._txn()
+
+        async def execute(self, sql: str, *args: Any) -> None:
+            # The release names this node's owner, so a reclaimed row is not re-pended.
+            assert "owner=$6" in sql and args[5] == "node-a"
+            calls.append(list(args[3]))
+
+    @asynccontextmanager
+    async def _timed_acquire() -> AsyncIterator[_PgConn]:
+        yield _PgConn()
 
     return SimpleNamespace(
         _settings=SimpleNamespace(lease_ttl_seconds=30.0),
@@ -153,7 +172,7 @@ def _pg_stub(rows: list[dict[str, Any]], *, set_aside_fails: bool) -> SimpleName
         _outbox_item=_outbox_item,
         _dead_letter_unopenable=_dead_letter_unopenable,
         _set_aside_claimed=_set_aside_claimed,
-        reschedule_claimed=reschedule_claimed,
+        _timed_acquire=_timed_acquire,
         calls=calls,
     )
 
