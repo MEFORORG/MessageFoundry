@@ -16,6 +16,7 @@ is still dead-lettered and reported (the control). SQLite; the server backends m
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import pathlib
@@ -626,15 +627,18 @@ class _FakeServer:
     """Stands in for the server store's dead-letter and audit writes on an instance built with no
     pool, so the shared classifier runs with no database."""
 
-    def __init__(self, fail_with: BaseException | None) -> None:
+    def __init__(self, fail_with: BaseException | None, *, writes: bool = True) -> None:
         self.fail_with = fail_with
+        self.writes = writes  # False: the row was already settled, as the real store reports it
         self.dead_lettered: list[str] = []
         self.audited: list[str] = []
 
-    async def dead_letter_now(self, outbox_id: str, error: str, now: float | None = None) -> None:
+    async def dead_letter_now(self, outbox_id: str, error: str, now: float | None = None) -> bool:
         if self.fail_with is not None:
             raise self.fail_with
-        self.dead_lettered.append(outbox_id)
+        if self.writes:
+            self.dead_lettered.append(outbox_id)
+        return self.writes
 
     async def record_audit(self, action: str, **_kw: Any) -> None:
         self.audited.append(action)
@@ -688,6 +692,102 @@ async def test_the_server_classifier_matches_sqlite(backend: str) -> None:
     fake = _FakeServer(TypeError("bug"))  # an engine bug stays loud
     with pytest.raises(TypeError):
         await _classify(backend, _server_store(backend, fake), QueueTagError("t"))
+
+
+@pytest.mark.parametrize("backend", ["sqlserver", "postgres"])
+async def test_the_server_classifier_says_when_the_dead_letter_was_not_written(
+    backend: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """BACKLOG #5724, review F7: a row the store declined to write is still audited, and the
+    WARNING says it was not settled by this call. The control is the written case, which says it
+    was dead-lettered. Lane B review F4: the not-written WARNING never carries the word
+    ``dead-lettered``, so a search for it finds only rows written."""
+    from messagefoundry.store.queue_tag import QueueTagError  # noqa: PLC0415
+
+    caplog.set_level(logging.WARNING)
+    for writes, wording in (
+        (True, "and was dead-lettered"),
+        (False, "and was not settled by this call"),
+    ):
+        caplog.clear()
+        fake = _FakeServer(None, writes=writes)
+        assert await _classify(backend, _server_store(backend, fake), QueueTagError("t")) is None
+        assert fake.audited == [QUEUE_TAG_FAILED_ACTION], writes
+        warned = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        assert any(wording in m for m in warned), (writes, warned)
+        if writes:
+            assert not any("not settled by this call" in m for m in warned), warned
+        else:
+            assert not any("dead-lettered" in m for m in warned), warned
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "sqlserver", "postgres"])
+async def test_the_unopenable_warning_follows_the_write(
+    backend: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Lane B review F2: the undecryptable-row WARNING is written after the dead-letter write and
+    says what it did, for a cipher error that is not a tag failure too. Nothing is logged before
+    the write; a row this call did not write never says ``dead-lettered``; a write that raises
+    still names the row and the fault."""
+    caplog.set_level(logging.WARNING)
+    exc = CipherError("does not open")
+    for fail_with, writes, wording in (
+        (None, True, "was dead-lettered"),
+        (None, False, "was not settled by this call"),
+        (
+            OSError("disk"),
+            True,
+            "is held back from delivery: its dead-letter write raised, so whether it was written"
+            " is unknown (OSError)",
+        ),
+    ):
+        caplog.clear()
+        fake = _FakeServer(fail_with, writes=writes)
+        before: list[int] = []
+
+        async def write(
+            outbox_id: str,
+            error: str,
+            _fake: _FakeServer = fake,
+            _before: list[int] = before,
+            **_kw: Any,
+        ) -> bool:
+            _before.append(len([r for r in caplog.records if r.levelno >= logging.WARNING]))
+            return await _fake.dead_letter_now(outbox_id, error)
+
+        if backend == "sqlite":
+            store: Any = MessageStore.__new__(MessageStore)
+            store._cipher = make_cipher(generate_key(), write_v2=True)
+            store.dead_letter_now = write
+            row = {"id": "row-1", "message_id": "m", "stage": "outbound", "channel_id": "IB"}
+            result = await store._dead_letter_unopenable(row, exc)
+        else:
+            store = _server_store(backend, fake)
+            store.dead_letter_now = write
+            result = await _classify(backend, store, exc)
+        assert (result is None) == (fail_with is None), (backend, result)
+        assert before == [0], before  # nothing logged ahead of the write
+        warned = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        line = [m for m in warned if "undecryptable queue row row-1 (CipherError)" in m]
+        assert len(line) == 1 and wording in line[0], (backend, writes, warned)
+        if not (fail_with is None and writes):
+            assert not any("dead-lettered" in m for m in warned), warned
+
+
+def test_the_unwritten_outcomes_never_say_dead_lettered() -> None:
+    """Lane B review F4: the wiring runner promises that a search for ``dead-lettered`` finds only
+    rows written. The two outcomes a queue-tag report carries when this call did not write the row,
+    or its write raised, keep that promise; the default, used only when the row was written, is the
+    control."""
+    from messagefoundry.store import queue_tag  # noqa: PLC0415
+
+    for outcome in (
+        queue_tag.UNOPENABLE_NOT_WRITTEN_OUTCOME,
+        queue_tag.UNOPENABLE_WRITE_FAILED_OUTCOME,
+    ):
+        assert "dead-lettered" not in outcome, outcome
+    default = inspect.signature(queue_tag.report_queue_tag_failure).parameters["outcome"].default
+    assert "dead-lettered" in default
 
 
 @pytest.mark.parametrize("backend", ["sqlserver", "postgres"])

@@ -1673,7 +1673,7 @@ class Engine:
     ) -> tuple[int, int]:
         """Wait until the staged queue is drained — the fail-back hand-back gate (#61, ADR 0048).
 
-        Returns ``(depth, held)``: the NOT-DONE rows left across ingress/routed/outbound when the
+        Returns ``(depth, held)``: the NOT-DONE rows left across ingress/routed/outbound/response when the
         wait ended, and how many of them are PENDING on outbounds the engine parks
         (:meth:`RegistryRunner.engine_parked_outbounds`, the DR run-profile's among them). Held
         rows cannot drain here, so the wait ends once ``depth <= held`` rather than sitting out its

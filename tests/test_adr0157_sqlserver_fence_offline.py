@@ -102,9 +102,8 @@ _EXPECTED: dict[str, tuple[int, int]] = {
     # Its dead-letter at the cap (vault BACKLOG #4607 step 6). Its increment sets no status.
     "record_worker_death": (1, 1),
     # --- Bring-up sweeps + operator paths: unguarded, allowlisted. ---
-    "dead_letter_missing_destinations": (1, 0),
-    "dead_letter_missing_handlers": (1, 0),
-    "dead_letter_missing_inbounds": (1, 0),
+    # The three missing-lane sweeps share this one write (BACKLOG #5729).
+    "_dead_letter_orphans": (1, 0),
     "replay": (1, 0),
     "replay_dead": (1, 0),
     "cancel_queued": (1, 0),
@@ -134,13 +133,11 @@ _UNGUARDED_REASONS: dict[str, str] = {
         "Startup and promotion recovery. On promotion it runs on the successor, by definition unfenced,"
         " and it is the backstop when D1's re-pend fails."
     ),
-    "dead_letter_missing_destinations": (
-        "ADR 0157 D11: writes over PENDING rows, where D1's re-pend is meaningless. Runs only from"
-        " _start_graph, and the successor re-runs the identical sweep."
-    ),
-    "dead_letter_missing_handlers": "ADR 0157 D11: the twin of dead_letter_missing_destinations.",
-    "dead_letter_missing_inbounds": (
-        "ADR 0157 D11: the third lane key, same standing as its two siblings, same _start_graph caller."
+    "_dead_letter_orphans": (
+        "ADR 0157 D11, for all three missing-lane sweeps: writes over PENDING rows, where D1's re-pend"
+        " is meaningless. Runs only from _start_graph, and the successor re-runs the identical sweep."
+        " It carries a status term instead (BACKLOG #5729), safe because it has no fence for a miss"
+        " to be confused with."
     ),
     "replay": "Operator action. Guarding it would leave an operator on a standby unable to act.",
     "replay_dead": "Operator action: revives a DEAD row to PENDING, which is re-pend direction.",
@@ -254,7 +251,8 @@ _SELECT_ROW: dict[str, tuple[Any, ...]] = {
         3,
         "inflight",
     ),
-    "SELECT message_id, destination_name FROM queue WHERE id=?": ("m1", "OB1"),
+    # dead_letter_now's and dead_letter_batch's locked read takes the status (BACKLOG #5724).
+    "SELECT message_id, destination_name, status FROM queue": ("m1", "OB1", "inflight"),
     # ingress_handoff's guard read: a payload that is not a three-part ref takes the corrupt-ref
     # DEAD branch, which is one of the two fenced writes there.
     # It selects the queue tag's columns first (BACKLOG #2593), then the payload.
@@ -351,6 +349,13 @@ def _store(cur: _Cursor, conn: _Conn, *, epoch: int | None) -> tuple[SqlServerSt
     store._record_delivered_key = noop  # type: ignore[method-assign]
     store._event = noop  # type: ignore[method-assign]
     store._maybe_finalize = noop  # type: ignore[method-assign]
+
+    async def no_rows(*_a: Any, **_k: Any) -> list[Any]:
+        # The batch dead-letters' unlocked pre-read (BACKLOG #5724) finds nothing open here, so
+        # each member's reason is sealed under its lock instead, as before that read existed.
+        return []
+
+    store._fetchall = no_rows  # type: ignore[method-assign]
     return store, released
 
 
@@ -530,7 +535,7 @@ async def test_a_one_shot_iterable_still_resolves_every_member() -> None:
 
 async def test_every_single_row_resolve_is_fenced_and_returns_its_no_op_value() -> None:
     expected: dict[str, tuple[tuple[Any, ...], dict[str, Any], Any]] = {
-        "dead_letter_now": (("row-1", "boom"), {}, None),
+        "dead_letter_now": (("row-1", "boom"), {}, False),
         "complete_with_response": (("row-1",), {"body": "AA", "outcome": "ok"}, None),
         "ingress_handoff": (
             (),

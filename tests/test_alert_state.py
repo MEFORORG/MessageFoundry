@@ -490,7 +490,7 @@ async def test_suspended_until_after_binds_in_order_on_the_server_stores() -> No
         limit=5, allowed_channels=["OB_X"], suspended_until_after=1000.0
     )
     sql, params = seen.pop()
-    assert params == (5, "OB_X", 1000.0)
+    assert params == (5, "OB_X", 1000.0)  # the exact scope binds each name once (#5659)
     assert sql.count("?") == 3 and sql.index("connection IN") < sql.index("suspended_until > ?")
 
 
