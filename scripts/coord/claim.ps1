@@ -423,9 +423,10 @@ function Add-HistoryLine([string]$Line) {
 #
 # THE CACHE KEY IS CASE-FOLDED AND THE LISTING CHECK IS NOT. Get-OwningGitCommonDir folds case, so on
 # a case-sensitive filesystem two repositories can share a key. The exact check below is what stops
-# one answering for the other: a holder spelled differently from the listing reads `present`. Nothing
-# here can tell whether a case-only difference is the same directory, so it never counts as a match.
-# Only the drive letter folds, because it is case-insensitive on every volume.
+# one answering for the other: a holder spelled differently from the listing reads `present`. Only the
+# drive letter folds, because it is case-insensitive on every volume. One exception, and it only ever
+# reports a session: where the disk shows that the two spellings are one directory, an occupant the
+# answer places there reads `occupied` (Resolve-OnDiskSpelling).
 $script:OccupancyProbes = @{}
 $script:OccupancyLoaded = $null   # $null = not looked up yet. Whether occupancy.ps1 loaded cannot change.
 
@@ -454,16 +455,51 @@ function Get-OccupancyForHolder([string]$HeldPath) {
             if ($occ -and $occ.Available) {
                 # Ordinal, because a PowerShell @{} would fold case again.
                 $listed = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
-                foreach ($w in @($occ.Worktrees)) { [void]$listed.Add((ConvertTo-ExactPathKey $w.Path)) }
-                $script:OccupancyProbes[$key] = [pscustomobject]@{ Answer = $occ; Listed = $listed }
+                $folded = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                foreach ($w in @($occ.Worktrees)) {
+                    $k = ConvertTo-ExactPathKey $w.Path
+                    [void]$listed.Add($k)
+                    [void]$folded.Add($k)
+                }
+                $script:OccupancyProbes[$key] = [pscustomobject]@{ Answer = $occ; Listed = $listed; Folded = $folded }
             }
         }
         $probe = $script:OccupancyProbes[$key]
-        # Zero occupants means something only for a worktree the answer actually lists.
-        if ($probe -and $probe.Listed.Contains((ConvertTo-ExactPathKey $HeldPath))) { return $probe.Answer }
-        return $false
+        if (-not $probe) { return $false }
+        $exact = ConvertTo-ExactPathKey $HeldPath
+        if ($probe.Listed.Contains($exact)) { return [pscustomobject]@{ Answer = $probe.Answer; Exact = $true } }
+        # A listing that differs from the holder by case alone, which a directory renamed by case
+        # gives: git keeps the old spelling. It may answer only where both spellings resolve on disk
+        # to one directory, and only with an occupant (Get-HolderPresence). Zero occupants still needs
+        # the exact spelling, so a stand-in for a case-sensitive volume keeps reading `present`.
+        if (-not $probe.Folded.Contains($exact)) { return $false }
+        $alike = @($probe.Listed | Where-Object { [string]::Equals($_, $exact, [System.StringComparison]::OrdinalIgnoreCase) })
+        if ($alike.Count -ne 1) { return $false }
+        if (-not (Resolve-OnDiskSpelling $HeldPath) -or -not (Test-Path -LiteralPath $alike[0] -PathType Container)) { return $false }
+        return [pscustomobject]@{ Answer = $probe.Answer; Exact = $false }
     }
     catch { return $false }
+}
+
+# The spelling a directory has on disk, found one component at a time, or $null where any component
+# is missing or matches more than one entry when case is ignored. Where it resolves, any spelling that
+# differs from it by case alone and exists names the same directory: at every level only one entry
+# can answer to either of them.
+function Resolve-OnDiskSpelling([string]$Path) {
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path)
+        $root = [System.IO.Path]::GetPathRoot($full)
+        if (-not $root -or -not (Test-Path -LiteralPath $full -PathType Container)) { return $null }
+        $cur = $root
+        foreach ($part in ($full.Substring($root.Length) -split '[\\/]' | Where-Object { $_ })) {
+            $hits = @([System.IO.Directory]::EnumerateFileSystemEntries($cur) |
+                    Where-Object { [string]::Equals([System.IO.Path]::GetFileName($_), $part, [System.StringComparison]::OrdinalIgnoreCase) })
+            if ($hits.Count -ne 1) { return $null }
+            $cur = $hits[0]
+        }
+        return ConvertTo-ExactPathKey $cur
+    }
+    catch { return $null }
 }
 
 # WHAT THE NEWEST SEAT RECORD IN THE HOLDER WORKTREE'S BOX READS. seat.ps1 -Close writes lifecycle
@@ -539,14 +575,17 @@ function Get-HolderPresence([string]$HeldPath, $Record = $null) {
             $quiet = [int]((Get-Date) - [System.DateTimeOffset]::FromUnixTimeSeconds([long]$ct).LocalDateTime).TotalHours
             $occ = Get-OccupancyForHolder $HeldPath
             if ($occ) {
-                $who = @(Get-WorktreeOccupants -Occupancy $occ -Path $HeldPath)
-                if ($who.Count -eq 0) {
+                $who = @(Get-WorktreeOccupants -Occupancy $occ.Answer -Path $HeldPath)
+                if ($who.Count -gt 0) {
+                    return [pscustomobject]@{ State = 'occupied'; QuietHours = $quiet; Occupants = $who.Count }
+                }
+                if ($occ.Exact) {
                     return [pscustomobject]@{ State = 'unoccupied'; QuietHours = $quiet; Occupants = 0 }
                 }
-                return [pscustomobject]@{ State = 'occupied'; QuietHours = $quiet; Occupants = $who.Count }
             }
-            # PROBE UNAVAILABLE, OR ITS ANSWER DOES NOT LIST THIS PATH -> `present`, which keeps its PRE-#1348 meaning exactly: the path is
-            # there and that is all this function knows. It still refuses.
+            # PROBE UNAVAILABLE, OR ITS ANSWER DOES NOT LIST THIS PATH, OR LISTS IT BY CASE ALONE WITH NO
+            # OCCUPANT -> `present`, which keeps its PRE-#1348 meaning exactly: the path is there and that
+            # is all this function knows. It still refuses.
             #
             # THIS SPLIT IS A BUG FIX, NOT A TIDY-UP. The first version of #1348 returned `present`
             # for BOTH "the probe looked and found an occupant" and "the probe could not look", and
@@ -558,7 +597,8 @@ function Get-HolderPresence([string]$HeldPath, $Record = $null) {
             # One state cannot mean both "I measured this" and "I could not measure this", and the
             # deny text is where that conflation becomes a false statement to an operator. `occupied`
             # is now the only state that claims a session, and it is reachable only through a probe
-            # that returned Available with a vetoing occupant for this exact path.
+            # that returned Available with a vetoing occupant for this path, spelled exactly or by
+            # case alone where the disk shows one directory.
             return [pscustomobject]@{ State = 'present'; QuietHours = $quiet; Occupants = $null }
         }
         # Present on disk but no commit to date it by -- a brand-new worktree looks exactly like this.

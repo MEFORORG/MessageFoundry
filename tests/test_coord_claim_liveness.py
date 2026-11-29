@@ -454,12 +454,16 @@ def test_an_unavailable_probe_never_claims_a_live_session(repo: Path, tmp_path: 
 # --------------------------------------------------------------------------------------------------
 
 
-def other_repo_holding(repo: Path, tmp_path: Path, key: str) -> Path:
-    """A checkout of a DIFFERENT repository holding ``key``, with a session placed in it.
+def plant_live_session(tmp_path: Path, cwd: Path) -> None:
+    """A session record for ``cwd`` run by this test process: its pid is running, and a record with
+    no ``startedAt`` fences as UNVERIFIED, which is a veto state."""
+    record = {"cwd": str(cwd), "pid": os.getpid(), "sessionId": "planted-live-session"}
+    sessions = tmp_path / "fakehome" / ".claude" / "sessions"
+    (sessions / f"{os.getpid()}.json").write_text(json.dumps(record), encoding="utf-8")
 
-    The session is this test process: its pid is running, and a record with no ``startedAt`` fences
-    as UNVERIFIED, which is a veto state.
-    """
+
+def other_repo_holding(repo: Path, tmp_path: Path, key: str) -> Path:
+    """A checkout of a DIFFERENT repository holding ``key``, with a session placed in it."""
     other = tmp_path / "other-repo"
     other.mkdir()
     subprocess.run(["git", "init", "-q", "-b", "main", str(other)], check=True, capture_output=True)
@@ -471,9 +475,7 @@ def other_repo_holding(repo: Path, tmp_path: Path, key: str) -> Path:
     # The route by which one registry holds another repository's worktree: without this key the
     # claim would be written to the other repository's own registry and never listed here.
     git(other, "config", "mefor.claimsRoot", str(repo))
-    record = {"cwd": str(other), "pid": os.getpid(), "sessionId": "planted-live-session"}
-    sessions = tmp_path / "fakehome" / ".claude" / "sessions"
-    (sessions / f"{os.getpid()}.json").write_text(json.dumps(record), encoding="utf-8")
+    plant_live_session(tmp_path, other)
     assert claim(repo, "-Take", key, "-AsWorktree", str(other), "-Note", "n").returncode == 0
     return other
 
@@ -492,6 +494,48 @@ def test_a_live_holder_in_another_repository_is_not_reported_unoccupied(
     out = claim(repo_with_occupancy, "-List").stdout
     assert "DIRECTORY ONLY" not in out, out
     assert "LIVE SESSION in the holder" in out, out
+
+
+def case_renamed_holder(repo: Path, tmp_path: Path, key: str, live: bool) -> Path:
+    """A worktree renamed by case after ``git worktree add``, then holding ``key``.
+
+    git keeps the old spelling in its listing, while the claim records the new one, so the two differ
+    by case alone and name one directory. ``live`` plants a session record for it.
+    """
+    old = tmp_path / "peer-wt"
+    git(repo, "worktree", "add", "-q", "-b", "peer-branch", str(old))
+    new = tmp_path / "PEER-WT"
+    old.rename(new)
+    if live:
+        plant_live_session(tmp_path, new)
+    assert claim(new, "-Take", key, "-Note", "n").returncode == 0
+    assert "peer-wt" in git(repo, "worktree", "list", "--porcelain")
+    return new
+
+
+def test_a_live_holder_renamed_by_case_is_reported_occupied(
+    repo_with_occupancy: Path, tmp_path: Path
+) -> None:
+    """#8307 item 2: the session the probe placed must not read OCCUPANCY UNKNOWN."""
+    case_renamed_holder(repo_with_occupancy, tmp_path, "k", live=True)
+    out = claim(repo_with_occupancy, "-List").stdout
+    assert "PEER-WT" in out, out
+    assert "LIVE SESSION in the holder" in out, out
+    assert "OCCUPANCY UNKNOWN" not in out, out
+    proc = claim(repo_with_occupancy, "-Take", "k", "-Note", "mine now")
+    assert proc.returncode != 0, "an occupied holder must still block a take"
+
+
+def test_a_holder_renamed_by_case_with_no_session_still_reads_present(
+    repo_with_occupancy: Path, tmp_path: Path
+) -> None:
+    """Only an occupant crosses a case-only difference. Zero occupants still needs the exact
+    spelling, so the probe's silence is not read as a directory with nobody in it."""
+    case_renamed_holder(repo_with_occupancy, tmp_path, "k", live=False)
+    out = claim(repo_with_occupancy, "-List").stdout
+    assert "PEER-WT" in out, out
+    assert "OCCUPANCY UNKNOWN" in out, out
+    assert "DIRECTORY ONLY" not in out, out
 
 
 def test_a_probe_answering_for_the_wrong_repository_reads_present_never_unoccupied(
