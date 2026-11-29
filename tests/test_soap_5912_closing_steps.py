@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""BACKLOG #5912 closing steps 6, 9 and 11: the SOAP fault classifier's Body anchor steps over a
-Body start tag inside markup, a code element holding only whitespace reads as one that holds no
-code, and the fallback reuses the first-child read's Fault close-tag search where that search
-stepped over no markup. Synthetic replies only."""
+"""BACKLOG #5912 closing steps 6, 9, 11 and 22: the SOAP fault classifier's Body anchor steps over
+a Body start tag inside markup, a code element holding only whitespace reads as one that holds no
+code, the fallback reuses the first-child read's Fault close-tag search where that search
+stepped over no markup, and terminated comment or processing-instruction text inside the code
+does not decide the Sender or Receiver class (with the step 21 re-read gate that follows from
+it). Synthetic replies only."""
 
 from __future__ import annotations
 
@@ -15,6 +17,7 @@ import pytest
 from messagefoundry.transports import soap
 from messagefoundry.transports.base import NegativeAckError
 from messagefoundry.transports.soap import _classify_soap, _fault_code
+from tests.test_soap_fault_scan_linear import _ref_fault_code
 
 
 def _outcome(failure: object) -> str:
@@ -238,28 +241,22 @@ _MARKUP_TEXT_IN_THE_CODE = {
 }
 
 
-def _unwrapped(body: str) -> str:
-    """``body`` with the comment and processing-instruction delimiters removed, so their text is
-    plain code text, as the classifier read it before step 22."""
-    for delimiter in ("<!--", "-->", "<?", "?>"):
-        body = body.replace(delimiter, "")
-    return body
-
-
 @pytest.mark.parametrize(
     ("body", "outcome"),
     list(_MARKUP_TEXT_IN_THE_CODE.values()),
     ids=list(_MARKUP_TEXT_IN_THE_CODE),
 )
-def test_markup_text_inside_the_code_does_not_decide_the_class(body: str, outcome: str) -> None:
-    """BACKLOG #5912 closing step 22: ``soap:Server<!-- was Client -->`` read as Sender. The code
-    read itself is unchanged: ``_fault_code`` still returns the raw text. Control: with the markup
-    delimiters removed, its text decides, and the outcome differs, so each shape exercises the
-    fix."""
+def test_markup_text_inside_the_code_does_not_decide_the_class(
+    body: str, outcome: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5912 closing step 22: ``soap:Server<!-- was Client -->`` read as Sender. For these
+    shapes ``_fault_code`` returns the raw text, markup included. Control: the same body with the
+    strip patched out reads the other outcome, so each shape exercises the fix."""
     raw = _fault_code(body)
     assert "<!--" in raw or "<?" in raw
-    control = _unwrapped(body)
-    assert _outcome(_classify_soap(200, control)) != outcome, "the shape must exercise the fix"
+    with monkeypatch.context() as patch:
+        patch.setattr(soap, "_scan_markup", lambda text: (text, False))
+        assert _outcome(_classify_soap(200, body)) != outcome, "the shape must exercise the fix"
     assert _outcome(_classify_soap(200, body)) == outcome
     assert _outcome(_classify_soap(500, body)) == outcome
 
@@ -275,8 +272,9 @@ _TEXT_THE_STRIP_KEEPS = {
         "<Fault><faultcode>soap:Server<![CDATA[ Client ]]></faultcode></Fault>",
         "soap-sender",
     ),
-    "unterminated-comment-after-the-code": (
-        "<Fault><faultcode>soap:Server<!-- </faultcode></Fault>",
+    # The class word is in the unterminated opener's text, so it decides only if that is kept.
+    "unterminated-comment-holding-the-class": (
+        "<Fault><faultcode>soap:Busy<!-- Server </faultcode></Fault>",
         "transient",
     ),
 }
@@ -300,12 +298,13 @@ def test_a_class_word_in_a_comment_does_not_stop_the_step_21_re_read() -> None:
     )
     control = body.replace("<!-- Client -->", "<!-- x -->")
     assert _fault_code(control) == "soap:Server"
-    assert _fault_code(body) == "soap:Server"
+    assert _fault_code(body) == "soap:Server" == _ref_fault_code(body)
     assert _outcome(_classify_soap(200, body)) == "transient"
 
 
-#: The strip's stated limit: a comment holding a ``</`` or another ``<`` is cut, or empties the
-#: code, in the code read, before the strip runs, so its text can still decide, as on main.
+#: The strip's stated limits, as the ``_classify_soap`` docstring states them: a comment holding
+#: a ``</`` is cut there, and its text before it can still decide; one holding another ``<``
+#: empties the code, so the fault reads as unrecognized.
 _BEYOND_THE_STRIP = {
     "comment-holding-the-own-close": (
         "<faultcode>soap:Server<!-- Client </faultcode> --></faultcode>",

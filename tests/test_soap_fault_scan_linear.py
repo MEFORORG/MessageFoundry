@@ -669,8 +669,8 @@ def test_a_code_element_whose_own_close_is_in_markup_with_no_real_close_keeps_it
 
 
 def _main_outcome(body: str) -> str:
-    """The outcome with the re-read and the closing step 22 strip patched out: origin/main's
-    first-child read and class read."""
+    """The outcome with the closing step 21 re-read and the closing step 22 strip patched out:
+    the first-child read and class read before step 21, not origin/main, which has the re-read."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(soap, "_child_code_text", soap._code_text)
         patch.setattr(soap, "_scan_markup", lambda text: (text, False))

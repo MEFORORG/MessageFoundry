@@ -592,11 +592,13 @@ def _classify_soap(status: int, body: str) -> DeliveryError | None:
     BACKLOG #5912 closing step 22: the class is read from the code text with each terminated
     comment and processing instruction left out (:func:`_scan_markup`), so a class word inside one,
     ``soap:Server<!-- was Client -->`` say, does not decide. A CDATA section and an opener with no
-    terminator stay in, as text. Which text is the code is :func:`_fault_code`'s, unchanged, so
-    the strip sees only what that read took: at least a comment or processing instruction holding
-    a ``</`` or another ``<`` is cut or empties the code there, as before step 22, and its text can
-    still decide. The strip covers only the class: the WS-Security code search below still reads
-    the raw reply, a comment inside the code element included."""
+    terminator stay in, as text. Which element is the code is :func:`_fault_code`'s; step 22
+    changed only when the step 21 re-read runs (:func:`_child_code_text`). The strip sees only
+    the text that read took, so at least: a comment or processing instruction holding a ``</`` is
+    cut there, and its text before that ``</`` can still decide; one holding another ``<``
+    empties the code, so the fault reads as unrecognized, whatever the code. The strip covers only
+    the Sender or Receiver class: the WS-Security code search below still reads the raw reply, a
+    comment inside the code element included."""
     fault, start = _find_fault(body)
     if fault:
         if _WSSE_FAULT_RE.search(body, start):
