@@ -730,7 +730,7 @@ def test_a_release_that_stays_blocked_warns_and_does_not_throw(repo: Path) -> No
     script = (
         f". '{LOCK}'; {_READER}\n"
         f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}'\n"
-        "[B5Reader]::Hold($l, 4000)\n"
+        "[B5Reader]::Hold($l, 8000)\n"
         "Exit-CoordLock $l\n"
         "Write-Output 'RETURNED'"
     )
@@ -741,8 +741,9 @@ def test_a_release_that_stays_blocked_warns_and_does_not_throw(repo: Path) -> No
     assert "Remove-Item -LiteralPath" in out, out
 
 
-def test_a_release_retry_never_deletes_a_lock_another_session_took(repo: Path) -> None:
-    """The first attempt runs on the caller's word. A retry deletes only a file that names it."""
+def test_a_release_leaves_another_holders_lock_alone_and_says_so(repo: Path) -> None:
+    """A release reads the file before it deletes, and the read is not blocked by a reader that
+    blocks the delete. A file that names another process is left, and the release warns."""
     held = _lock_file(repo)
     held.write_text(_HOLDER, encoding="utf-8")
     script = (
@@ -752,9 +753,35 @@ def test_a_release_retry_never_deletes_a_lock_another_session_took(repo: Path) -
         "Write-Output 'RETURNED'"
     )
     proc = _pwsh(script, timeout=60)
-    assert "RETURNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
-    assert held.exists(), "a retry deleted a lock that no longer named this process"
+    out = proc.stdout + proc.stderr
+    assert "RETURNED" in proc.stdout, out
+    assert "left the lock" in out, out
+    assert held.exists(), "the release deleted a lock that names another process"
     assert held.read_text(encoding="utf-8") == _HOLDER
+
+
+def test_a_lock_taken_and_released_from_a_child_script_under_strict_mode(
+    repo: Path, tmp_path: Path
+) -> None:
+    """$script: names the child script's scope there, where lock.ps1 kept no record. Neither the
+    take nor the release may throw on that, and the release must still free the lock."""
+    child = tmp_path / "child.ps1"
+    child.write_text(
+        "Set-StrictMode -Version Latest\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}'\n"
+        "Write-Output 'ACQUIRED'\n"
+        "Exit-CoordLock $l\n"
+        "Write-Output 'EXITED'\n",
+        encoding="utf-8",
+    )
+    script = (
+        f". '{LOCK}'\n"
+        f"& '{child}'\n"
+        f"if (Test-Path -LiteralPath '{_lock_file(repo)}') {{ 'LEFT' }} else {{ 'RELEASED' }}"
+    )
+    proc = _pwsh(script, timeout=60)
+    assert "EXITED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert "RELEASED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
 
 
 def test_a_release_never_deletes_a_lock_that_took_its_place(repo: Path) -> None:

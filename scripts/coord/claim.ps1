@@ -595,9 +595,10 @@ function Get-HolderPresence([string]$HeldPath, $Record = $null) {
                     return [pscustomobject]@{ State = 'unoccupied'; QuietHours = $quiet; Occupants = 0 }
                 }
             }
-            # PROBE UNAVAILABLE, OR ITS ANSWER DOES NOT LIST THIS PATH, OR LISTS IT BY CASE ALONE WITH NO
-            # OCCUPANT -> `present`, which keeps its PRE-#1348 meaning exactly: the path is there and that
-            # is all this function knows. It still refuses.
+            # NO ANSWER IT CAN USE -> `present`. At least: the probe is unavailable, its answer does not
+            # list this path, or it lists the path by case alone with no occupant or where the disk does
+            # not show one directory. `present` keeps its PRE-#1348 meaning exactly: the path is there
+            # and that is all this function knows. It still refuses.
             #
             # THIS SPLIT IS A BUG FIX, NOT A TIDY-UP. The first version of #1348 returned `present`
             # for BOTH "the probe looked and found an occupant" and "the probe could not look", and
@@ -985,7 +986,7 @@ function Show-List {
                     $age = "  [held ${hrs}h; LIVE SESSION in the holder, last committed $($live.QuietHours)h ago]"
                     if ($live.QuietHours -ge 12) { $age += " -- QUIET but OCCUPIED, ask before releasing" }
                 }
-                # The probe gave no answer it could use for this path -- no Claude config root, it failed, it does not list the path, or it lists the path by case alone with no occupant. Says what it knows
+                # The probe gave no answer it could use for this path -- Get-HolderPresence names at least the cases. Says what it knows
                 # and no more: the path is there. It must NOT claim a session it never looked for.
                 'present' {
                     $age = "  [held ${hrs}h; holder present, last committed $($live.QuietHours)h ago; OCCUPANCY UNKNOWN -- the session probe gave no answer it could use for this path]"

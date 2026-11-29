@@ -45,47 +45,70 @@ function Open-CoordLockFile([string]$Path) {
 # from matching pid=123.
 function Get-CoordLockOwner { return "pid=$PID host=$env:COMPUTERNAME " }
 
-# A lock file's text, or $null where it cannot be read. Opened with delete sharing, so this file's own
+# A lock file's bytes, or $null where it cannot be read. Opened with delete sharing, so this file's own
 # reads never make the holder's release fail.
-function Read-CoordLockText([string]$Path) {
+function Read-CoordLockBytes([string]$Path) {
     try {
         $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
         $fs = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
-        try { return [System.IO.StreamReader]::new($fs).ReadToEnd() } finally { $fs.Dispose() }
+        try {
+            $buf = [System.IO.MemoryStream]::new()
+            $fs.CopyTo($buf)
+            return , $buf.ToArray()
+        }
+        finally { $fs.Dispose() }
     }
     catch { return $null }
 }
 
+function Read-CoordLockText([string]$Path) {
+    $bytes = Read-CoordLockBytes $Path
+    if ($null -eq $bytes) { return $null }
+    return [System.Text.Encoding]::UTF8.GetString($bytes)
+}
+
+# Bytes, because a write that stopped inside a multi-byte character decodes to text that is no prefix.
+function Test-CoordBytePrefix([byte[]]$Prefix, [byte[]]$Whole) {
+    if ($Prefix.Length -gt $Whole.Length) { return $false }
+    for ($i = 0; $i -lt $Prefix.Length; $i++) { if ($Prefix[$i] -ne $Whole[$i]) { return $false } }
+    return $true
+}
+
 # What each successful Enter-CoordLock in this scope wrote, by full path, so a release can tell its own
-# lock from one that took its place.
+# lock from one that took its place. Every use is guarded: $script: is dynamic, so a script that did
+# not dot-source this file can be the scope it names.
 $script:CoordLockWrote = @{}
 
-# Deletes a lock file this process made. Returns $true once no lock of this caller's is at the path.
+# Deletes a lock file this process made. Returns 'gone' once no file is at the path, 'other' when the
+# file there is not this caller's and so is left alone, and 'stuck' when it could not be deleted.
 #
 # One failed delete used to leave the lock behind for good, naming a holder that had let go: a delete
 # fails while another process has the file open without delete sharing, such as a scanner, or while
 # the file is read-only. So it retries for 2 s, clearing read-only as Remove-Item -Force did. Before
 # every attempt it reads the file and deletes only one that is still this caller's, so a lock someone
 # removed by hand and another session then took is never deleted. Ownership is the exact text the
-# call wrote ($Wrote), a prefix of it for a write that failed part way (-Partial), or, with no
+# call wrote ($Wrote), a byte prefix of it for a write that failed part way (-Partial), or, with no
 # $Wrote, a line that names this process. A file it cannot read is deleted on the caller's word only
 # on the first attempt, as the single attempt always did, and waited on after that.
 function Remove-CoordLockFile([string]$Path, [string]$Wrote, [switch]$Partial) {
+    # One resolution for the reads, the delete and Test-Path alike.
+    try { $Path = [System.IO.Path]::GetFullPath($Path) } catch { return 'stuck' }
     $owner = Get-CoordLockOwner
-    $ordinal = [System.StringComparison]::Ordinal
+    $wroteBytes = [System.Text.Encoding]::UTF8.GetBytes($Wrote)
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $first = $true
     while ($true) {
-        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $true }
-        $text = Read-CoordLockText $Path
-        if ($null -ne $text) {
-            $mine = if ($Partial) { $Wrote.StartsWith($text, $ordinal) }
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'gone' }
+        $bytes = Read-CoordLockBytes $Path
+        if ($null -ne $bytes) {
+            $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+            $mine = if ($Partial) { Test-CoordBytePrefix $bytes $wroteBytes }
             elseif ($Wrote) { $text -ceq $Wrote }
-            else { $text.StartsWith($owner, $ordinal) }
-            if (-not $mine) { return $true }
+            else { $text.StartsWith($owner, [System.StringComparison]::Ordinal) }
+            if (-not $mine) { return 'other' }
         }
-        if ($null -ne $text -or $first) {
-            try { [System.IO.File]::Delete($Path); return $true }
+        if ($null -ne $bytes -or $first) {
+            try { [System.IO.File]::Delete($Path); return 'gone' }
             catch [System.IO.IOException], [System.UnauthorizedAccessException] {
                 try {
                     $attrs = [System.IO.File]::GetAttributes($Path)
@@ -95,10 +118,10 @@ function Remove-CoordLockFile([string]$Path, [string]$Wrote, [switch]$Partial) {
                 }
                 catch { Write-Verbose "lock attributes not read: $_" }
             }
-            catch { return $false }
+            catch { return 'stuck' }
         }
         $first = $false
-        if ($clock.Elapsed.TotalSeconds -ge 2) { return $false }
+        if ($clock.Elapsed.TotalSeconds -ge 2) { return 'stuck' }
         Start-Sleep -Milliseconds 50
     }
 }
@@ -154,6 +177,7 @@ function Enter-CoordLock {
             # clear and fails at once. Each path reports the denial: the text in a file being deleted
             # names no holder.
             $now = $clock.Elapsed.TotalSeconds
+            $ioAbsent = 0
             if ($null -eq $deniedAt) { $deniedAt = $now }
             $isDirectory = Test-Path -LiteralPath $lock -PathType Container
             $isFile = Test-Path -LiteralPath $lock -PathType Leaf
@@ -236,12 +260,21 @@ function Enter-CoordLock {
             if (-not $recorded) {
                 try { $fs.Dispose() } catch { Write-Verbose "lock stream close failed: $_" }
                 # This call's file holds at most a prefix of the line, empty where nothing was written.
-                if (-not (Remove-CoordLockFile $lock -Wrote $whoText -Partial)) {
+                $removed = Remove-CoordLockFile $lock -Wrote $whoText -Partial
+                if ($removed -eq 'other') {
+                    Write-Warning "Left the '$safe' lock at '$lock' alone: its text is not what this call wrote, so it may be another holder's."
+                }
+                elseif ($removed -ne 'gone') {
                     Write-Warning "Could not remove the '$safe' lock this call created. Remove it by hand: $lock"
                 }
             }
         }
-        $script:CoordLockWrote[[System.IO.Path]::GetFullPath($lock)] = $whoText
+        # A missing record only costs Exit-CoordLock the exact match; it falls back to the owner line.
+        try {
+            if ($null -eq $script:CoordLockWrote) { $script:CoordLockWrote = @{} }
+            $script:CoordLockWrote[[System.IO.Path]::GetFullPath($lock)] = $whoText
+        }
+        catch { Write-Verbose "lock record not kept: $_" }
         return $lock
     }
 }
@@ -257,14 +290,23 @@ function Exit-CoordLock {
     try { $path = [System.IO.Path]::GetFullPath($PSCmdlet.GetUnresolvedProviderPathFromPSPath($LockPath)) }
     catch { Write-Verbose "lock path not resolved: $_" }
     $wrote = $null
-    if ($script:CoordLockWrote) {
-        $wrote = $script:CoordLockWrote[$path]
-        $script:CoordLockWrote.Remove($path)
-    }
-    if (Remove-CoordLockFile $path -Wrote $wrote) { return }
     try {
-        Write-Warning ("Exit-CoordLock: could not remove the lock at '$LockPath'. If no session is " +
-            "inside its critical section, remove it by hand: Remove-Item -LiteralPath '$LockPath'")
+        if ($script:CoordLockWrote) {
+            $wrote = $script:CoordLockWrote[$path]
+            $script:CoordLockWrote.Remove($path)
+        }
+    }
+    catch { $wrote = $null }
+    $removed = 'stuck'
+    try { $removed = Remove-CoordLockFile $path -Wrote $wrote } catch { $removed = 'stuck' }
+    if ($removed -eq 'gone') { return }
+    $why = if ($removed -eq 'other') {
+        "left the lock at '$path' alone: its text does not name this caller, so it may be another holder's."
+    }
+    else { "could not remove the lock at '$path'." }
+    try {
+        Write-Warning ("Exit-CoordLock: $why If no session is inside its critical section, " +
+            "remove it by hand: Remove-Item -LiteralPath '$path'")
     }
     catch { }
 }
