@@ -400,12 +400,16 @@ async def _revoked_unanswered(store: MessageStore, service: AuthService, token: 
     assert await store.list_audit(action="auth.session_rotation_failed") == []
 
 
-@pytest.mark.parametrize("exc", [asyncio.CancelledError()], ids=["cancelled"])
+@pytest.mark.parametrize(
+    "exc",
+    [CipherError("synthetic: not the audit row"), asyncio.CancelledError()],
+    ids=["cipher_error_elsewhere", "cancelled"],
+)
 async def test_any_other_exception_after_the_stamp_revokes_then_reraises(
     monkeypatch: pytest.MonkeyPatch, exc: BaseException
 ) -> None:
-    """A cancel at the second stamp, after the first armed the window and before the rotation,
-    revokes the stamped OLD hash, then re-raises, with no refused-rotation row."""
+    """The second stamp raises after the first armed the window, before the rotation. The window
+    revokes the stamped OLD hash, re-raises, and writes no refused-rotation row."""
     store, service = await _service()
     try:
         token, secret, t1 = await _pre_mfa(service, monkeypatch)
