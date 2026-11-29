@@ -1119,12 +1119,13 @@ question is not whether the work finished but whether something durable has repl
 > already protects it — a CLOSED status glyph, or a do-not-rebuild banner naming the landing.
 
 A do-not-rebuild banner does not count where any line of the banner carries an OPEN status symbol,
-or a banner line opens with a symbol the script does not know. It still counts where neither
-stands, so at least an item marked open only in words, such as `**PARTIAL**` with no status symbol,
-supersedes on it. An item whose number stands more than once supersedes only when every copy
-protects it. A banner line opening with an unknown symbol holds the item; the report names the
-symbol and says to correct the ledger row, or to add the symbol to the script's lists where the
-vault has adopted it as a status. The script's `Get-BannerState` and its item index state the
+or a banner line opens with an unknown symbol in Unicode's Other Symbol category (most emoji). It
+still counts where neither stands, so at least an item marked open only in words, such as
+`**PARTIAL**` with no status symbol, supersedes on it. An item whose number stands more than once
+supersedes only when every copy protects it. A banner line opening with such an unknown symbol
+holds the item; the report names the symbol and says to correct the ledger row, or to add the
+symbol to the script's lists where the vault has adopted it as a status. An unknown symbol of
+another category, at least an arrow or a letter, is not held on. The script's `Get-BannerState` and its item index state the
 exact rules (BACKLOG #5480, items 1 to 3).
 
 Nothing else is ever proposed for release. Not age, not quiet, not a note saying the work is done.

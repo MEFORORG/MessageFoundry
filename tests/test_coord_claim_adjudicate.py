@@ -1806,6 +1806,36 @@ def test_a_hold_that_is_not_a_plain_open_names_the_ledger_remedy(
         assert false_text not in proc.stdout, (false_text, proc.stdout)
 
 
+@pytest.mark.parametrize(
+    "archive,live,plain",
+    [
+        # Copies that disagree, one protecting the item: the row is the ledger's to correct.
+        (f"> {SHIPPED} SHIPPED", f"> {PRIORITIZED} reopened", False),
+        # No copy protects it and none carries an unknown symbol: open work, the branch decision.
+        ("plain prose", f"> {PRIORITIZED} open", True),
+    ],
+)
+def test_disagreeing_copies_name_the_ledger_remedy_and_open_ones_the_branch(
+    repo: Path, tmp_path: Path, archive: str, live: str, plain: bool
+) -> None:
+    """Hold item 5: only a hold with no protecting copy and no unknown symbol keeps the branch
+    decision; copies that disagree name each file's state and the ledger remedy instead."""
+    _publish(repo, "docs/archive/backlog/BACKLOG-CLOSED.md", f"# C\n\n## 84. T\n\n{archive}\n\nb\n")
+    backlog(repo, f"## 84. T\n\n{live}\n\nbody\n")
+    unmerged_branch(repo, "seat")
+    write_claim(repo, "84", tmp_path / "gone", "seat")
+    proc = adjudicate(repo)
+    assert proc.returncode == 0, proc.stderr
+    line = _key_line(proc.stdout, "84")
+    assert "BACKLOG-CLOSED.md reads" in line and "docs/BACKLOG.md reads" in line, line
+    if plain:
+        assert "release all 1" in proc.stdout, proc.stdout
+        assert "Correct the ledger row" not in proc.stdout, proc.stdout
+    else:
+        assert "disagree" in proc.stdout and "Correct the ledger row" in proc.stdout, proc.stdout
+        assert "abandon" not in proc.stdout, proc.stdout
+
+
 def _ps_codepoints(line_marker: str) -> set[str]:
     """The code points written on the one script line holding ``line_marker``."""
     text = ADJUDICATE.read_text(encoding="utf-8")

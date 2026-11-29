@@ -66,18 +66,18 @@
 
     * A LANDING PHRASE IN AN OPEN BANNER (BACKLOG #5480 item 1). The do-not-rebuild phrases
       supersede only where no line of the banner run carries an OPEN status symbol anywhere and no
-      banner line opens with a symbol this tool does not know; Get-BannerState states the rule and
-      its reason. An item marked open only
-      in words is the #1010 shape to this test, so at least a `**PARTIAL**` banner with no status
-      symbol and a landing phrase supersedes, as on origin/main.
+      banner line opens with an unknown symbol (below); Get-BannerState states the rule and its
+      reason. An item marked open only in words is the #1010 shape to this test, so at least a
+      `**PARTIAL**` banner with no status symbol and a landing phrase supersedes, as on origin/main.
 
     A HOLD THE LEDGER ROW MUST CLEAR (BACKLOG #5480). A banner-shaped line that opens with a symbol
-    outside the status and decoration lists holds the item, whatever else the banner says, because
-    a status the vault adds later is likelier open than closed. Its BLOCKING line names the symbol
-    and says to correct the ledger row: give it a status this grammar knows, or, where the vault
-    has adopted the symbol as a status, add it to the lists here and in owed_ledger_acts.py. The
-    same remedy is printed for the other holds that are not a plain OPEN: an open symbol only in
-    the banner's prose, no status at all, and copies or readings of the item that disagree.
+    in Unicode's Other Symbol category (most emoji), outside the status and decoration lists, holds
+    the item whatever else the banner says, because a status the vault adds later is likelier open
+    than closed. An unknown symbol of another category, at least an arrow or a letter, is not held
+    on. Its BLOCKING line names the symbol and says to correct the ledger row: give it a status this
+    grammar knows, or, where the vault has adopted the symbol as a status, add it to the lists here
+    and in owed_ledger_acts.py. The same remedy is printed where the item's copies or readings
+    disagree, some protecting it and some not.
 
     A STALE LEDGER (BACKLOG #5480 items 5 and 10). A ledger checkout that has not fetched errs BOTH
     ways: a banner it has not fetched reads as absent, which holds a claim that is safe to release,
@@ -274,7 +274,6 @@ if ($LedgerRepo) {
     $ledgerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LedgerRepo)
     $ledgerRoot = (@(Invoke-NamespaceGit $ledgerPath @('rev-parse', '--path-format=absolute', '--show-toplevel') "-LedgerRepo $ledgerPath as a git repository" "not read") -join '').Trim()
     $ledgerPinned = Resolve-PinnedMain $ledgerRoot
-    # One token, so the BLOCKING roll-up's strip of the why-string's lead stays anchored.
     $ledgerAt = "ledger:$($ledgerPinned.Ref)@$($ledgerPinned.Sha.Substring(0, [Math]::Min(12, $ledgerPinned.Sha.Length)))"
     $remedy = " Check that -LedgerRepo names a checkout of the ledger repository (the vault)."
 }
@@ -878,30 +877,28 @@ foreach ($f in $files) {
                     else { "'$branch' carries $($parts[0].Text)" }
         # EACH KEY SAYS WHAT HOLDS IT (BACKLOG #5480, Lander hold on 64695101cd3). The copies note is
         # this key's own and names each file's state, so a branch roll-up cannot lend one key's copies
-        # to another. A PLAIN OPEN is every copy, in both readings, on an OPEN status line: the claim
-        # is doing its job there, and the branch decision applies. Every other hold -- an unknown
-        # symbol, an open symbol only in prose, no status at all, or copies and readings that
-        # disagree -- is a ledger row that does not read as one status. Its text names the cause and
-        # the remedy, correcting the row, and says nothing about the work or the branch.
+        # to another. A PLAIN OPEN is a hold where no copy protects the item and none carries an
+        # unknown symbol: an OPEN status, an open symbol in prose, or no status at all, each of which
+        # the vault's own reading takes as open. Nothing protects it, and the branch decision applies.
+        # The other holds -- an unknown symbol, or copies and readings that disagree, some protecting
+        # the item -- are a ledger row that does not read as one status. Their text names the cause
+        # and the remedy, correcting the row, and says nothing about the work or the branch.
         $byFile = New-OrdinalMap
         foreach ($j in $judged) {
             if (-not $byFile.Contains($j.File)) { $byFile[$j.File] = [System.Collections.Generic.List[string]]::new() }
             if (-not $byFile[$j.File].Contains($j.State)) { $byFile[$j.File].Add($j.State) }
         }
-        $perFile = @(foreach ($cf in $byFile.Keys) { "$cf reads " + ($byFile[$cf] -join ' in one reading and ') })
+        # A file's distinct states, across its copies and both readings.
+        $perFile = @(foreach ($cf in $byFile.Keys) { "$cf reads " + ($byFile[$cf] -join ' and ') })
         $copiesOwn = if ($nCopies -gt 1) { " (the item stands $nCopies times: " + ($perFile -join '; ') + "; every copy is read)" } else { "" }
-        $odd = @($judged | Where-Object { $_.State -cnotlike 'OPEN/*' })
-        $plain = -not $odd.Count
+        $unknownCopy = @($judged | Where-Object { $_.State -clike 'UNKNOWN-STATUS/*' })
+        $plain = ($holding.Count -eq $judged.Count) -and -not $unknownCopy.Count
         $tail = "so the key is unclaimable by any future session while nothing on $ledgerAt protects it"
         if (-not $plain) {
-            $cause = if (@($judged | ForEach-Object State | Select-Object -Unique).Count -gt 1) {
+            $cause = if ($holding.Count -lt $judged.Count) {
                 "its copies or readings disagree (" + ($perFile -join '; ') + "), and a release needs every one to protect the item"
-            } elseif ($odd[0].State -clike 'UNKNOWN-STATUS/*') {
-                "a banner line opens with $($odd[0].State.Substring(15)), a symbol outside this tool's status and decoration lists, which holds the item whatever else the banner says"
-            } elseif ($odd[0].State -clike 'OPEN-IN-PROSE/*') {
-                "an open status symbol stands in the banner's prose with no status line this tool counts, which blocks a landing phrase"
             } else {
-                "no copy carries a status line or a landing phrase this tool counts"
+                "a banner line opens with $($unknownCopy[0].State.Substring(15)), a symbol in Unicode's Other Symbol category outside this tool's status and decoration lists, which holds the item whatever else the banner says"
             }
             $tail = "$cause. Correct the ledger row on $ledgerAt so every copy carries the item's status in a line the ledger grammar reads, then adjudicate again"
         }
@@ -1020,7 +1017,7 @@ if ($blk.Count) {
             Write-Host ("      one decision for the branch -- land it, or abandon it and release all {0}." -f $grp.Count)
         }
         elseif ($open.Count) {
-            Write-Host ("      for the {0} key(s) that read OPEN ({1}), one decision for the branch -- land it, or abandon it and release them; the others wait on their ledger row." -f $open.Count, ($open -join ', '))
+            Write-Host ("      for the {0} key(s) that read open ({1}), one decision for the branch -- land it, or abandon it and release them; the others wait on their ledger row." -f $open.Count, ($open -join ', '))
         }
         else { Write-Host "      no branch decision until each ledger row above is corrected." }
         Write-Host ""
