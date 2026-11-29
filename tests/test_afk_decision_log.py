@@ -442,7 +442,7 @@ def test_the_sandbox_does_not_pass_the_coord_root_or_agent_through(
         # reversal would be charged to no seat's budget.
         pytest.param(
             ("-Log", "-Item", "1", "-Class", "B", "-Seat", "  ", "-Recommendation", "x"),
-            "needs Seat",
+            "needs Seat. -Seat was given blank",
             id="whitespace-seat",
         ),
         pytest.param(("-Log", "-Kind", "rating", "-Ref", "x1"), "", id="bad-ref"),

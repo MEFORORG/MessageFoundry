@@ -402,6 +402,27 @@ def test_an_unread_vault_marks_the_digest_incomplete(sb: Sandbox) -> None:
 
 
 @pytest.mark.timeout(GUARDED_TIMEOUT_S)
+def test_end_to_end_reversals_logged_under_an_alias_are_charged_to_its_seat(sb: Sandbox) -> None:
+    """BACKLOG #5597 step 1: decisions LOGGED through decision.ps1 under `mgr`, then reversed, are
+    charged to the manager's budget and rate in the digest, as the gate reads them."""
+    utc_day_with_room()
+    dids: list[str] = []
+    for seat, item in (("mgr", "1"), ("mgr", "2"), ("manager", "3")):
+        args = ("-Log", "-Item", item, "-Class", "B", "-Seat", seat, "-Recommendation", "go")
+        logged = sb.run(DECISION, *no_host_usage(sb, (*args, "-Alternative", "stop")))
+        assert logged.returncode == 11, logged.stderr
+        dids.append(logged.stdout.split()[1])
+    for did in dids[:2]:
+        args = ("-Log", "-Kind", "outcome", "-Ref", did, "-Outcome", "reversed", "-Seat", "lander")
+        assert sb.run(DECISION, *args).returncode == 0
+    proc = sb.run(DIGEST, *no_host_usage(sb, ("-Sample", "0")))
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    out = proc.stdout
+    assert "| manager | B | 0 | 0 | review path, 0/60 samples | 3 | 2 | 66.7% BREACH |" in out, out
+    assert "| manager | 2 of 2 in the trailing 24 hours; CLOSED" in out, out
+
+
+@pytest.mark.timeout(GUARDED_TIMEOUT_S)
 def test_end_to_end_a_logged_decision_is_sampled_and_rated(sb: Sandbox) -> None:
     """The owner's flow: log now, run the digest with no -Day, rate what it drew."""
     day = utc_day_with_room()
