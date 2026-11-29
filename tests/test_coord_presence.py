@@ -514,7 +514,10 @@ def test_a_record_the_fence_cannot_convert_makes_its_repository_unavailable(
     proc = run_raw(repo, config_root, "-Fleet", "-Json")  # run_raw asserts rc 0
     assert "UNAVAILABLE" in proc.stderr, proc.stderr
     assert "startedAt is present but not a usable time" in proc.stderr, proc.stderr
-    assert "b8b8b8b8" in [r["Short"] for r in json.loads(proc.stdout)]
+    states = {r["Short"]: r["State"] for r in json.loads(proc.stdout)}
+    assert "b8b8b8b8" in states, states
+    # The record that used to throw is still listed, and in a veto state.
+    assert states.get("c9c9c9c9") == "UNREADABLE", states
 
 
 def test_a_scan_that_throws_is_an_unavailable_repository_not_a_crash(

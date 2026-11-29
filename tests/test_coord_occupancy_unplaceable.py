@@ -393,6 +393,63 @@ def test_a_record_missing_only_kind_and_entrypoint_leaves_the_fence_available(fx
     assert [s["SessionId"] for s in occ["Sessions"]] == ["babababa-6767"]
 
 
+# --- Spellings: no fault origin/main gave may be lost (round-3 findings on the #5599 branch) ------
+
+
+def test_a_cwd_whose_dotdot_moves_it_to_another_worktree_is_a_fault(fx: Fixture) -> None:
+    """``<wa>\\..\\<wb>`` places in wa as written and sits in wb on disk. origin/main placed it in wa
+    by its spelling, so wa kept a veto, and Available stayed true. Placing by the canonical form
+    alone moved the row to wb and left wa clearable. Now the record stays placed in wa AND is a
+    fault, so neither worktree can be cleared: at least as strict as origin/main."""
+    wa, wb = fx.sibling("wa"), fx.sibling("wb")
+    _git(fx.repo, "worktree", "add", "-q", "-b", "wa-branch", str(wa))
+    _git(fx.repo, "worktree", "add", "-q", "-b", "wb-branch", str(wb))
+    planted = fx.write_session(cwd=f"{wa}\\..\\{wb.name}", session_id="c1c1c1c1-0101")
+
+    occ = fx.occupancy()
+
+    assert occ["Available"] is False, occ
+    assert occ["RecordsUnplaceable"] == 1, occ["UnplaceableFiles"]
+    assert str(planted) in " ".join(occ["UnplaceableFiles"])
+    assert [s["Worktree"] for s in occ["Sessions"]] == [wa.name]
+
+
+def test_a_gone_sibling_spelled_with_dotdot_is_a_fault(fx: Fixture) -> None:
+    """``<parent>\\x\\..\\<primary>-gone`` matches no worktree either way. Its raw spelling fails the
+    ``<primary>-`` name test, so origin/main dropped it from every count (Available true), and so did
+    a check fed only the raw spelling. The canonical spelling names a gone sibling: a fault."""
+    gone = fx.sibling("gone")
+    planted = fx.write_session(
+        cwd=f"{fx.repo.parent}\\x\\..\\{gone.name}", session_id="c2c2c2c2-0202"
+    )
+
+    occ = fx.occupancy()
+
+    assert occ["Available"] is False, occ
+    assert occ["RecordsUnplaceable"] == 1, occ["UnplaceableFiles"]
+    assert str(planted) in " ".join(occ["UnplaceableFiles"])
+    assert occ["Sessions"] == []
+
+
+def test_a_drive_relative_cwd_is_a_fault(fx: Fixture) -> None:
+    """``\\Users\\...`` and ``C:foo`` are rooted but not fully qualified: they resolve against the
+    caller's own drive and directory. origin/main faulted the first only when the caller's drive
+    happened to hold the checkout, and dropped ``C:foo``; IsPathRooted let both through to be placed
+    or dropped. IsPathFullyQualified faults both, wherever the caller runs."""
+    repo = str(fx.repo)
+    assert repo[1] == ":", repo
+    no_drive = fx.write_session(cwd=repo[2:], session_id="c3c3c3c3-0303")
+    drive_relative = fx.write_session(cwd=f"{repo[:2]}somewhere", session_id="c4c4c4c4-0404")
+
+    occ = fx.occupancy()
+
+    assert occ["Available"] is False, occ
+    assert occ["RecordsUnplaceable"] == 2, occ["UnplaceableFiles"]
+    named = " ".join(occ["UnplaceableFiles"])
+    assert str(no_drive) in named and str(drive_relative) in named, named
+    assert occ["Sessions"] == []
+
+
 def test_the_nested_check_does_not_throw_on_a_drive_that_no_longer_exists(fx: Fixture) -> None:
     """git keeps listing a worktree whose drive is gone (a disconnected mapped or subst drive), so
     a record under it reaches the nested check. Join-Path throws on a missing drive, which took the

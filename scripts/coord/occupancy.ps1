@@ -35,9 +35,11 @@
     from, any particular worktree: it could be a session sitting in the very tree the caller is about to
     delete. A file caught HALF-WRITTEN is exactly this shape, which makes it the signature of a session
     that launched seconds ago. Refusing the whole run is the only answer that cannot destroy one; the
-    remedy is to look at the named file and re-run. Since BACKLOG #5599 at least two more shapes
-    qualify too: a cwd that is not an absolute path string, and a record placed in a worktree whose
-    startedAt is present but not a usable time, which used to throw out of this function instead.
+    remedy is to look at the named file and re-run. Since BACKLOG #5599 at least three more shapes
+    qualify too: a cwd that is not a fully qualified path string, a cwd whose `.` and `..` segments
+    move it into a different worktree, or out of one, once resolved, and a record placed in a
+    worktree whose startedAt is present but not a usable time, which used to throw out of this
+    function instead.
     The third shape also covers a checkout nested INSIDE a listed worktree.
 
     THE THIRD SHAPE IS THE STATE THE INCIDENT PRODUCED. prune-merged.ps1's header records a run that
@@ -252,6 +254,20 @@ function Get-UnplaceableCwdReason {
     return ''
 }
 
+# The worktree (from $WtIndex, keyed by normalised path) whose root is $CwdNorm or an ancestor of it,
+# the LONGEST such root winning; $null when none is.
+function Get-LongestWorktreeMatch([hashtable]$WtIndex, [string]$CwdNorm) {
+    $best = $null
+    $bestLen = -1
+    foreach ($k in $WtIndex.Keys) {
+        if (($CwdNorm -eq $k -or $CwdNorm.StartsWith("$k/")) -and $k.Length -gt $bestLen) {
+            $best = $WtIndex[$k]
+            $bestLen = $k.Length
+        }
+    }
+    return $best
+}
+
 # Why a record whose cwd matched a registered worktree BY PATH PREFIX is still a fault (BACKLOG #5599).
 # Returns '' when the match stands.
 #
@@ -408,16 +424,19 @@ function Get-WorktreeOccupancy {
             $faults += [pscustomobject]@{ File = $e.File; Why = 'no cwd in the record, so it cannot be placed in any worktree' }
             continue
         }
-        # A cwd that is not an absolute path string -- a JSON true or a number, cast to 'True' or '5',
-        # or a relative path -- matched no worktree and left every count, which is the shape this
-        # fence exists to refuse on.
-        if ($rawCwd -isnot [string] -or -not [System.IO.Path]::IsPathRooted($rawCwd)) {
-            $faults += [pscustomobject]@{ File = $e.File; Why = 'cwd in the record is not an absolute path, so it cannot be placed in any worktree' }
+        # A cwd that is not a fully qualified path string -- a JSON true or a number, cast to 'True'
+        # or '5', a relative path, or a drive-relative one such as `\Users\...` or `C:foo`, which
+        # resolves against whatever drive and directory the CALLER has -- matched no worktree and
+        # left every count, which is the shape this fence exists to refuse on. IsPathRooted accepts
+        # both drive-relative forms; IsPathFullyQualified, as remove.ps1 uses, does not.
+        if ($rawCwd -isnot [string] -or -not [System.IO.Path]::IsPathFullyQualified($rawCwd)) {
+            $faults += [pscustomobject]@{ File = $e.File; Why = 'cwd in the record is not a fully qualified path, so it cannot be placed in any worktree' }
             continue
         }
         $recCwd = $rawCwd
-        # One canonical spelling for the match AND the nested check, so `..` and `.` segments cannot
-        # place the record in one worktree while the check reads another.
+        # The canonical spelling, with `.` and `..` collapsed, for the nested check and as a second
+        # opinion on the match. PLACEMENT stays on the raw spelling, as before BACKLOG #5599, so no
+        # worktree loses a veto the raw spelling gave it.
         $cwdFull = $recCwd
         try { $cwdFull = [System.IO.Path]::GetFullPath($recCwd) } catch { $cwdFull = $recCwd }
 
@@ -425,12 +444,17 @@ function Get-WorktreeOccupancy {
         # descendant of it -- a session cd'd into a subdirectory is still that worktree's session.
         # LONGEST match wins, or a nested worktree (.claude/worktrees/x) folds into the primary and
         # gets reported as colliding in a checkout it is nowhere near.
-        $cwdNorm = ConvertTo-Norm $cwdFull
-        $match = $null
-        foreach ($k in $wtIndex.Keys) {
-            if ($cwdNorm -eq $k -or $cwdNorm.StartsWith("$k/")) {
-                if (-not $match -or $k.Length -gt (ConvertTo-Norm $match.Path).Length) { $match = $wtIndex[$k] }
-            }
+        $match = Get-LongestWorktreeMatch -WtIndex $wtIndex -CwdNorm (ConvertTo-Norm $recCwd)
+        $canonMatch = Get-LongestWorktreeMatch -WtIndex $wtIndex -CwdNorm (ConvertTo-Norm $cwdFull)
+        $matchKey = if ($match) { ConvertTo-Norm $match.Path } else { '' }
+        $canonKey = if ($canonMatch) { ConvertTo-Norm $canonMatch.Path } else { '' }
+        if ($matchKey -ne $canonKey) {
+            # `<a>\..\<b>` places in <a> by its spelling and sits in <b> on disk. Either worktree could
+            # hold the session, so the record is a fault and neither can be cleared; it stays placed
+            # where the raw spelling put it, so <a> keeps the veto it had before.
+            $faults += [pscustomobject]@{ File = $e.File; Why = "cwd places in '$matchKey' as written but in '$canonKey' once its . and .. segments are resolved, so it cannot be attributed to one worktree and clears none" }
+            if ($match) { $placed += [pscustomobject]@{ Entry = $e; Match = $match } }
+            continue
         }
         if ($match) {
             # A deregistered checkout nested in the match is a FAULT, so the fence goes unavailable
@@ -454,7 +478,12 @@ function Get-WorktreeOccupancy {
         # repo's session is none of this fence's business and must not cost a refusal. A checkout of
         # THIS repo that git has stopped listing is a session the fence cannot see, and every worktree
         # it then clears is cleared on an incomplete roster.
-        $why = Get-UnplaceableCwdReason -Cwd $recCwd -PrimaryNorm $primaryNorm -RepoCommonNorm $repoCommonNorm
+        # Asked of BOTH spellings: the canonical one catches a gone `<primary>-<slug>` written with
+        # `..`, and the raw one keeps every fault the raw spelling gave before BACKLOG #5599.
+        $why = Get-UnplaceableCwdReason -Cwd $cwdFull -PrimaryNorm $primaryNorm -RepoCommonNorm $repoCommonNorm
+        if (-not $why -and $cwdFull -ne $recCwd) {
+            $why = Get-UnplaceableCwdReason -Cwd $recCwd -PrimaryNorm $primaryNorm -RepoCommonNorm $repoCommonNorm
+        }
         if ($why) { $faults += [pscustomobject]@{ File = $e.File; Why = $why } }
     }
 
