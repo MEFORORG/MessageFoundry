@@ -1142,3 +1142,63 @@ fleet, so never take them*.
   CONFLICTING` first: a PR that conflicts *after* its checks ran keeps them passing but stale.
   BACKLOG #1417 recorded the stale-payload defect and PR 731 was built against a workflow that no
   longer exists; see that item's 2026-09-04 amendment before acting on either.
+
+## CLAUDE.md section 5 history, moved 2026-11-28, kept verbatim
+
+These blocks moved out of `CLAUDE.md` section 5 on 2026-11-28, word for word, to offset the text
+the same change added for the empower added classes 2 to 4: the owner ruled on 2026-11-25 that section
+5 has no net growth (fleet wiki note 20261125T205648099Z-vstih0). Each is a correction notice, an earlier wording, a list item naming a retired
+rule, or evidence for a rule; every rule it sat beside stays in `CLAUDE.md`.
+Only the line breaks and indent were joined.
+
+Read each as `CLAUDE.md` at `7a5b150de6d`. There, *this rule*, *this paragraph*, *this read*, *this
+line*, *that sentence* and *the bold sentence* mean the passage the heading names, and *the next
+paragraph* means the one after it in `CLAUDE.md`. Where a block and `CLAUDE.md` now disagree,
+`CLAUDE.md` wins.
+
+### After *THE LANDER MAY RESOLVE A CONFLICT THAT TOUCHES CODE*, in *The KORUS roster*
+
+**CORRECTED 2026-09-29:** the roster row's Must-not cell read *"Resolve a conflict that touches code, or decide which of two deliberate changes to an item survives."* Only the first clause was removed.
+
+### End of the repair-Builder paragraph, in *The KORUS roster*
+
+**CHANGED 2026-11-26:** this rule required 2 hours of author silence, a mail to the author with no reply, and an author not live, and allowed one repair per PR (decision d20261029T165610526-c13ae6, under the owner's delegation of 2026-10-29; window cut from 4 hours to 2 by the owner ruling of 2026-11-03 in the next paragraph).
+
+### End of the Repair Manager transfer paragraph, in *The KORUS roster*
+
+**CHANGED 2026-11-26:** the transfer and the `hold-ack` expiry were 2 hours; in `scripts/coord/held_pr_turns.py` only `ACK_TTL` was. `HOLD_TTL` is new on 2026-11-26: before it, an unacknowledged hold never expired in the script.
+
+### In the ledger ruling R5 paragraph, in *The KORUS roster*, in source order
+
+**CORRECTED 2026-11-17:** this paragraph opened *"No new process machinery until 2026-12-02"*, under ledger ruling R5: no new gate, hook, required context, seat or method rule, except a fix for a red `main` or a security control, while existing machinery was still repaired and review effort was not touched.
+
+The drafting Manager reads R5 as not freezing R1-R9 themselves, so building what they require is carrying them out, not new machinery; that reading is recorded beside the signed text and is not part of the signature.
+
+### In the paragraph closing *The KORUS roster*, on `failure-signal.yml`
+
+**CORRECTED 2026-09-26:** this read "no workflow reads that label back"; `ci-red-report.yml` (PR 1240) reads it.
+
+### *A Builder gets one turn*, item 5
+
+**This line once said a seat cannot declare itself**, and that was self-confirming: a Builder told it cannot declare does not try.
+
+### The merge bullet under *Branch, commit one layer, open the PR*, after *still goes to the owner for a ruling*
+
+**CORRECTED 2026-10-12:** that sentence read *"a finding that names a defect the merge would ship goes back to the owner for a ruling."* **CORRECTED 2026-11-15:** the bold sentence read *"The Lander may merge when the open findings are filed as rows and none changes behaviour or weakens a control (owner ruling 2026-10-12, in session)."*
+
+### End of the merge bullet's ledger ruling R2 paragraph
+
+**CORRECTED 2026-11-15:** this paragraph read *"changes how the findings are filed, and nothing else in this bullet"* and *"The merge permission, and what goes to the owner, are unchanged."* This change left what goes to the owner as it was; the filing condition and the order changed.
+
+### Section 5 opening, two items of the list of retired rules
+
+- `/clear` and `/compact` as the fix for a stuck session;
+- routing owner questions through a Liaison.
+
+### The Lander auto-merge safeguards, in *The KORUS roster*, after *a required context with no check run on the head yet is pending*
+
+On engine PR 2232 on 2026-10-11 that is what happened twice: the `CI gate` roll-up had not started at either attempt.
+
+### *A cloud session is a Builder in its own session*, the evidence for the 30-minute wait
+
+On probe PR [2497](https://github.com/MEFORORG/MessageFoundry/pull/2497) (2026-10-22), an answer from a local Manager's watch reached the cloud session 29 seconds after its question.
