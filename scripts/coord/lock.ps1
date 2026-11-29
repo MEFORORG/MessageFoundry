@@ -43,7 +43,8 @@ function Open-CoordLockFile([string]$Path) {
 
 # The start of the line a lock file records, which names this process. The trailing space keeps pid=12
 # from matching pid=123.
-function Get-CoordLockOwner { return "pid=$PID host=$env:COMPUTERNAME " }
+# MachineName, not $env:COMPUTERNAME, which is inherited, can be overwritten, and is unset off Windows.
+function Get-CoordLockOwner { return "pid=$PID host=$([Environment]::MachineName) " }
 
 # A lock file's bytes, or $null where it cannot be read. Opened with delete sharing, so this file's own
 # reads never make the holder's release fail.
@@ -85,11 +86,15 @@ $script:CoordLockWrote = @{}
 # One failed delete used to leave the lock behind for good, naming a holder that had let go: a delete
 # fails while another process has the file open without delete sharing, such as a scanner, or while
 # the file is read-only. So it retries for 2 s, clearing read-only as Remove-Item -Force did. Before
-# every attempt it reads the file and deletes only one that is still this caller's, so a lock someone
-# removed by hand and another session then took is never deleted. Ownership is the exact text the
-# call wrote ($Wrote), a byte prefix of it for a write that failed part way (-Partial), or, with no
-# $Wrote, a line that names this process. A file it cannot read is deleted on the caller's word only
-# on the first attempt, as the single attempt always did, and waited on after that.
+# every attempt it reads the file and deletes it only when the read shows it is this caller's.
+# Ownership is the exact text the call wrote ($Wrote), a byte prefix of it for a write that failed
+# part way (-Partial), or, with no $Wrote, a line that names this process.
+#
+# THIS NARROWS A STEAL, IT DOES NOT PREVENT ONE. At least two ways remain for a lock someone removed
+# by hand and another session then took to be deleted here: the read and the delete are two calls,
+# so a replacement made between them is deleted unread; and a file it cannot read is deleted on the
+# caller's word on the first attempt, as the single attempt always did (it is waited on after that).
+# Off Windows FileShare.None is advisory, so a new holder's file can read as empty or unreadable.
 function Remove-CoordLockFile([string]$Path, [string]$Wrote, [switch]$Partial) {
     # One resolution for the reads, the delete and Test-Path alike.
     try { $Path = [System.IO.Path]::GetFullPath($Path) } catch { return 'stuck' }
@@ -208,15 +213,27 @@ function Enter-CoordLock {
             $deniedAt = $null
             $absentAt = $null
             if ($clock.Elapsed.TotalSeconds -gt $TimeoutSeconds) {
-                $held = Read-CoordLockText $lock
-                $held = if ([string]::IsNullOrWhiteSpace($held)) { "(unreadable)" } else { $held.Trim() }
+                # The last real error always goes in, because the wait may not have been on a holder
+                # at all. A holder is named only from a line read from a file at the path.
+                $last = "  last error: $($io.Message)"
+                $isFile = Test-Path -LiteralPath $lock -PathType Leaf
+                $held = if ($isFile) { Read-CoordLockText $lock } else { $null }
+                if ([string]::IsNullOrWhiteSpace($held)) {
+                    $seen = if ($isFile) { "A file is at the lock path, but no holder line could be read from it" }
+                    else { "No file is at the lock path" }
+                    throw (
+                        "Timed out after ${TimeoutSeconds}s waiting for the '$safe' lock at '$lock'.`n" +
+                        "  $seen, so no holder is named.`n" +
+                        $last)
+                }
                 throw (
                     "Timed out after ${TimeoutSeconds}s waiting for the '$safe' lock.`n" +
-                    "  held by: $held`n" +
+                    "  held by: $($held.Trim())`n" +
                     "  NOT stealing it -- there is no reliable way to prove that session is gone, and`n" +
                     "  breaking the lock re-opens the race it exists to prevent.`n" +
                     "  If you are certain that session is dead, delete it by hand:`n" +
-                    "      Remove-Item -LiteralPath '$lock'")
+                    "      Remove-Item -LiteralPath '$lock'`n" +
+                    $last)
             }
             Start-Sleep -Milliseconds 200
             continue
@@ -302,8 +319,10 @@ function Exit-CoordLock {
             "Remove-Item -LiteralPath '$path'"
         }
         else {
-            "Exit-CoordLock: left the lock at '$path' alone: it does not name this caller, and its holder " +
-            "line could not be read, so leave it until its holder can be named and confirmed gone."
+            $how = if ($null -ne $line) { "its line was read but did not match 'pid=<n> host=<name>'" }
+            else { "it could not be read again" }
+            "Exit-CoordLock: left the lock at '$path' alone: it does not name this caller, and $how, so " +
+            "leave it until its holder can be named and confirmed gone."
         }
     }
     else {

@@ -630,10 +630,12 @@ def test_a_create_that_returns_no_stream_leaves_the_holders_file(repo: Path) -> 
 def test_a_taken_name_code_with_no_file_waits_until_the_timeout(
     repo: Path, platform: str, error: str
 ) -> None:
-    """As on main: with nothing at the path, the wait still ends at the timeout and never earlier.
+    """With nothing at the path, the wait ends at the timeout and never earlier.
 
     Off Windows the code is an errno, and $env:OS stands in for the platform, so every IOException
-    waits there. On Windows a taken-name code waits whether or not a file is at the path.
+    waits there, as on main. On Windows a taken-name code waits whether or not a file is at the path;
+    main threw 0x21 and 0xB7 at once (#8307 item 1). The timeout carries the last real error and,
+    with no file at the path, names no holder.
     """
     script = (
         f". '{LOCK}'\n"
@@ -644,7 +646,56 @@ def test_a_taken_name_code_with_no_file_waits_until_the_timeout(
     )
     proc = _pwsh(script, timeout=60)
     assert "Timed out after 2s" in proc.stdout, f"{proc.stdout}{proc.stderr}"
-    assert "simulated disk full" not in proc.stdout, proc.stdout
+    assert "last error: simulated disk full" in proc.stdout, proc.stdout
+    assert "No file is at the lock path, so no holder is named" in proc.stdout, proc.stdout
+    assert "held by" not in proc.stdout, proc.stdout
+
+
+def test_the_holder_line_names_the_machine_not_an_overwritten_variable(repo: Path) -> None:
+    """CLAUDE.md section 5: the host comes from [Environment]::MachineName, not $env:COMPUTERNAME."""
+    script = (
+        f". '{LOCK}'\n"
+        "$env:COMPUTERNAME = 'SPOOFED'\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}'\n"
+        "$line = Get-Content -LiteralPath $l -Raw\n"
+        'if ($line -cmatch "^pid=$PID host=$([regex]::Escape([Environment]::MachineName)) at=") '
+        "{ Write-Output 'MACHINE' }\n"
+        "Exit-CoordLock $l\n"
+        "if (-not (Test-Path -LiteralPath $l)) { Write-Output 'RELEASED' }"
+    )
+    proc = _pwsh(script, timeout=60)
+    assert "MACHINE" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert "RELEASED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+
+
+def test_a_release_says_a_line_that_names_no_holder_was_read_but_did_not_match(
+    repo: Path,
+) -> None:
+    """The file was read; only the match failed, so the warning must not say it was unreadable."""
+    held = _lock_file(repo)
+    held.write_text("not a holder line", encoding="utf-8")
+    script = f". '{LOCK}'\nExit-CoordLock '{held}'\nWrite-Output 'RETURNED'"
+    proc = _pwsh(script, timeout=60)
+    out = proc.stdout + proc.stderr
+    assert "RETURNED" in proc.stdout, out
+    assert "read but did not match" in out, out
+    assert "could not be read" not in out, out
+    assert held.read_text(encoding="utf-8") == "not a holder line"
+
+
+def test_a_timeout_on_a_file_with_no_holder_line_names_no_holder(repo: Path) -> None:
+    """An empty file at the path is contention, but it names nobody, so the timeout must not."""
+    _lock_file(repo).write_text("", encoding="utf-8")
+    script = (
+        f". '{LOCK}'\n"
+        f"try {{ Enter-CoordLock -Name 't' -TimeoutSeconds 1 -Repo '{repo}' }}\n"
+        "catch { Write-Output $_.Exception.Message }"
+    )
+    proc = _pwsh(script, timeout=60)
+    assert "Timed out after 1s" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert "no holder line could be read" in proc.stdout, proc.stdout
+    assert "last error:" in proc.stdout, proc.stdout
+    assert "held by" not in proc.stdout, proc.stdout
 
 
 def test_a_name_that_vanishes_and_reappears_within_the_timeout_is_acquired(repo: Path) -> None:
