@@ -10463,9 +10463,9 @@ def _folders_above_directory(directory: Path) -> frozenset[Path]:
     real folder it names: none is listed as a folder above a link's paths (docs/SERVICE.md, vault
     BACKLOG #3106). A config directory that is a link has the folders above its real folder
     listed, as the folders above any other link's target are. The given path's ``..`` is folded
-    first (``os.path.abspath``), on every platform: ``Path.absolute`` keeps it, and ``a/b/../cfg``
-    would leave ``a/b``, which is not above the config directory, off the list."""
-    given = Path(os.path.abspath(directory))
+    first, as the open folds it (:func:`_folded_as_opened`): ``Path.absolute`` keeps it, and
+    ``a/b/../cfg`` would leave ``a/b``, which is not above the config directory, off the list."""
+    given = _folded_as_opened(directory)
     folders = set(given.parents)
     if not _is_link(given):
         try:
@@ -10479,6 +10479,24 @@ def _folders_above_directory(directory: Path) -> frozenset[Path]:
                 type(exc).__name__,
             )
     return frozenset(folders)
+
+
+def _folded_as_opened(directory: Path) -> Path:
+    """``directory`` made absolute with each ``..`` folded as an open of it folds it. On Windows that
+    is the text (``os.path.abspath``), since Win32 folds ``..`` before it follows any link. On POSIX
+    the kernel takes ``..`` as the parent of the folder the path reached so far, links followed, so
+    the part before each ``..`` is resolved first (``os.path.realpath``) and its parent taken; the
+    part after the last ``..`` is kept as written, so a link there is still seen as one."""
+    if os.name == "nt":
+        return Path(os.path.abspath(directory))
+    parts = directory.absolute().parts
+    folded = parts[0]
+    for name in parts[1:]:
+        if name == "..":
+            folded = os.path.dirname(os.path.realpath(folded))
+        elif name != ".":
+            folded = os.path.join(folded, name)
+    return Path(folded)
 
 
 def _unread_entry(path: Path) -> bool:

@@ -859,10 +859,12 @@ POSIX_TRUSTED_FS = frozenset({"ext2", "ext3", "ext4", "xfs", "btrfs", "tmpfs"})
 
 
 def _posix_owner_finding(
-    obj: str, st: PosixStat, kind: str, trusted: frozenset[int]
+    obj: str, st: PosixStat, kind: str, owner_uids: frozenset[int]
 ) -> ChainFinding | None:
     """The chain rule's owner finding for one object: it must be owned by root or the engine."""
-    if st.uid in trusted:
+    # Not named "trusted": CodeQL's clear-text-logging query read that word as a secret and
+    # followed it into a refusal's log line (alert 265; ADR 0034's 2026-10-03 amendment, rule 1).
+    if st.uid in owner_uids:
         return None
     return ChainFinding(
         obj, kind, True, f"it is owned by uid {st.uid}, not root or the engine", owner=True
@@ -887,9 +889,9 @@ def posix_folder_findings(path: str, st: PosixStat, *, euid: int) -> list[ChainF
     means the folder passes. :func:`posix_path_verdict` applies the same owner and write tests."""
     if not stat.S_ISDIR(st.mode):
         return [ChainFinding(path, DIRECTORY, True, "it is not a directory")]
-    trusted = frozenset({0} if euid == 0 else {0, euid})
+    owner_uids = frozenset({0} if euid == 0 else {0, euid})
     found = (
-        _posix_owner_finding(path, st, DIRECTORY, trusted),
+        _posix_owner_finding(path, st, DIRECTORY, owner_uids),
         _posix_folder_write_finding(path, st),
     )
     return [finding for finding in found if finding is not None]

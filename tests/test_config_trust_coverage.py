@@ -600,6 +600,26 @@ def test_a_relative_config_path_with_dot_dot_vets_the_folder_it_names(
     assert str(writable) in str(excinfo.value)
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX folds '..' after a link, not as text")
+def test_a_dot_dot_after_a_link_is_folded_as_the_kernel_folds_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_windows_readers: FakeReaders
+) -> None:
+    """``b/../cfg`` with ``b`` a link to ``opt/x/y`` opens ``opt/x/cfg``. Folded as text it read as
+    ``home/cfg``, so ``opt/x``, which is above the real config directory and which #3106 leaves to
+    the layout, was judged as a folder above the target and refused the load."""
+    monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+    home, real_x = tmp_path / "home", tmp_path / "opt" / "x"
+    (real_x / "y").mkdir(parents=True)
+    home.mkdir()
+    (home / "b").symlink_to(real_x / "y", target_is_directory=True)
+    _link_module_into(real_x / "cfg", real_x / "shared")
+    monkeypatch.chdir(home)
+    above_config = real_x.resolve()
+    fake_windows_readers(lambda path: path == above_config)
+    assert above_config not in wiring._config_source_trust_lists(Path("b/../cfg"))[1]
+    assert "o" in load_config(Path("b/../cfg")).outbound
+
+
 def test_windows_loads_a_linked_module_when_every_folder_above_is_clean(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_windows_readers: FakeReaders
 ) -> None:
