@@ -212,7 +212,8 @@ deployments may never be cited to relax one. Option 3 buys a copy that drifts.
 - **A narrower contract is a later step, not this one.** It would be cleaner for the engine to use
   only `python -m harness` and its exit code. The command cannot carry the gate yet.
   `tests/test_shard_cert_sqlserver.py` runs a kill leg and asserts per-lane results that
-  `python -m harness shardcert` does not expose. The failover tests use a profile from
+  `python -m harness shardcert` does not expose. (Since BACKLOG #5984 the engine-shard
+  certification legs are skipped.) The failover tests use a profile from
   `tests/_failover_load_support.py`. And `benchmark.yml` runs `--failover` under `set +e`, so no
   job gates on that exit code today.
 
@@ -554,8 +555,9 @@ Steps marked **OWNER** are the owner's alone.
 | The co-change rate stays near 20 of 36 after step 2 narrows the surface | The seam is not real yet. Stop after step 4 and leave the harness in tree until it is. |
 
 **What this ADR must not break.** The reliability and count-and-log invariants in `CLAUDE.md`
-section 2 are certified by the load, failover and engine-shard legs. No step above may remove one
-of those legs from the engine's merge gate, even for one pull request.
+section 2 are certified by the load, failover and engine-shard legs. (Since BACKLOG #5984 the
+engine-shard certification legs are skipped.) No step above may remove one of those legs from the
+engine's merge gate, even for one pull request.
 
 ## Acceptance Criteria
 

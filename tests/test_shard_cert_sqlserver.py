@@ -1,25 +1,32 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""N-active engine-shard CERTIFICATION under load against a REAL SQL Server (ADR 0073) — the live
-proof that N ``serve --shard`` processes on ONE unified server store are SAFE.
+"""N-active engine-shard CERTIFICATION under load against a REAL SQL Server (ADR 0073). Both
+certification legs are skipped while more than one engine shard over SQL Server is refused.
+
+**No live certification (BACKLOG #5984).** More than one engine shard over SQL Server is refused at
+start, and the bench, ``harness/load/shardcert.py``, opens only a SQL Server store. So this
+engine-shard no-loss and kill-and-recover certification has no live run while that refusal stands.
+This module is not current evidence that N ``serve --shard`` processes on ONE unified server store
+are safe. :func:`test_shardcert_fleet_is_refused_at_start` checks the refusal live instead.
 
 **Gated**: skipped unless ``MEFOR_TEST_SQLSERVER`` is set (plus ``MEFOR_STORE_*`` connection env), like
-:mod:`tests.test_load_failover_sqlserver`. Runs 4 real ``serve --shard`` subprocesses against one
-shared SQL Server store with the ``harness/config/shardcert`` graph (shards deliver to OVERLAPPING
-outbound destinations), drives MLLP load, and certifies the ADR 0073 invariants from the sink/drain
-signal:
+:mod:`tests.test_load_failover_sqlserver`. When the certification legs run, each starts 4 real
+``serve --shard`` subprocesses against one shared SQL Server store with the
+``harness/config/shardcert`` graph (engine shards deliver to OVERLAPPING outbound destinations),
+drives MLLP load, and checks the ADR 0073 invariants from the sink/drain signal:
 
 * **baseline** — no kill: zero acknowledged loss, per-lane FIFO (non-vacuous), no duplicate delivery,
-  no stranded INFLIGHT, clean drain. Proves the single-delivery-consumer-per-outbound-lane assignment
-  drains every shared destination exactly once across the fleet.
+  no stranded INFLIGHT, clean drain. Checks that the single-delivery-consumer-per-outbound-lane
+  assignment drains every shared destination exactly once across the fleet.
 * **kill leg** — SIGKILL the shard owning the most lanes mid-load, restart it (supervisor-style); its
   startup ownership-scoped ``reset_stale_inflight(owned=...)`` recovers ONLY its lanes while siblings
   are untouched, and the whole fleet drains with the same invariants (bounded at-least-once dups
   allowed across the crash).
 
-This is the LOCAL CORRECTNESS half of the throughput plan's clean-4-engine-no-loss bench — it proves
-safety at a modest rate on one box. The throughput/sizing number needs the isolated AWS two-box rig
-(per-process CPU, client isolation); see ``harness/load/shardcert.py`` + the AWS bench handoff.
+The two legs are the LOCAL CORRECTNESS half of the throughput plan's clean-4-engine-no-loss bench.
+When they run, they check safety at a modest rate on one box. The throughput/sizing number needs the
+isolated AWS two-box rig (per-process CPU, client isolation); see ``harness/load/shardcert.py`` +
+the AWS bench handoff.
 """
 
 from __future__ import annotations

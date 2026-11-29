@@ -293,10 +293,13 @@ and the N-concurrently-active reliability runtime is built by
 sibling's) and each outbound lane has a **single delivery consumer** (deterministic rendezvous
 ownership, so per-lane FIFO holds across shards). Sharding and `[cluster]` active-passive are
 mutually exclusive (refused at startup); a shard-set change requires a coordinated fleet restart
-(reload refuses it). **Certification status:** the mechanism is built and invariant-tested, but
+(reload refuses it). **Certification status:** the mechanism is built and tested in parts, but
 N-active on one store is not yet certified as a supported production topology — that flips only after
 the clean 4-engine no-loss bench (sustained, zero loss, per-lane FIFO). Until then, treat
 multi-engine deployments as **active-passive** (one active writer per store) for production sizing.
+More than one engine shard over SQL Server is refused at start (BACKLOG #5984), and the
+certification bench opens only a SQL Server store. So the engine-shard no-loss and
+kill-and-recover certification has no live run while that refusal stands.
 
 > **Connection-count guidance.** On a server-DB store, the pre-ADR-0066 `per_lane` topology ran a
 > claim loop per connection per stage against the shared queue; at very high connection counts the
