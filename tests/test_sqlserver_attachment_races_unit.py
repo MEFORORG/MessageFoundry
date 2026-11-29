@@ -20,6 +20,8 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
+import pytest
+
 from messagefoundry.store.sqlserver import SqlServerStore
 
 _REF = "a" * 64
@@ -242,3 +244,40 @@ async def test_the_sweep_probes_one_header_at_a_time_with_a_locking_read() -> No
         "attachment_chunk",
     ]
     assert all("FROM attachment WITH (HOLDLOCK) WHERE id=?)" in sql for sql in deletes[1:])
+
+
+async def test_a_failed_sweep_rolls_back_through_the_discarding_rollback_after_the_cursor() -> None:
+    """Red before this fix (BACKLOG #5696): a failed sweep called a bare ``conn.rollback()`` inside
+    the cursor while the probes' HOLDLOCK locks were held, so a rollback that failed too recycled a
+    connection whose transaction may still be open. It now uses ``_rollback_or_discard`` after the
+    cursor closes, as ``put_attachment`` does."""
+
+    class _Deadlocked(Exception):
+        pass
+
+    class _FailingCursor(_SweepCursor):
+        async def execute(self, sql: str, *params: Any) -> None:
+            if "WITH (HOLDLOCK)" in sql:
+                raise _Deadlocked("chosen as the deadlock victim")
+            await super().execute(sql, *params)
+
+    cur = _FailingCursor(zero=["b" * 64], orphans=["c" * 64])
+    store, commits = _sweeper(cur)
+    events: list[str] = []
+
+    @asynccontextmanager
+    async def _cursor(conn: Any) -> AsyncIterator[_SweepCursor]:
+        try:
+            yield cur
+        finally:
+            events.append("cursor closed")
+
+    async def _rollback_or_discard(conn: Any, *, within: float | None = None) -> None:
+        events.append("rollback_or_discard")
+
+    store._cursor = _cursor  # type: ignore[method-assign]
+    store._rollback_or_discard = _rollback_or_discard  # type: ignore[method-assign]
+    with pytest.raises(_Deadlocked):
+        await store.sweep_orphan_attachments()
+    assert events == ["cursor closed", "rollback_or_discard"]
+    assert commits == []

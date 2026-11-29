@@ -288,6 +288,7 @@ from messagefoundry.store.queue_tag import (
 from messagefoundry.store.sealed_cache import point_in_time
 from messagefoundry.store.store import (
     REINGRESS_PEEK_FAILED,
+    AttachmentIntegrityError,
     ConnectionEventWrite,
     OwnedLanes,
     reingress_token_refusal,
@@ -369,7 +370,8 @@ content-free error the store keeps, and the refusal, with no traceback, whose cl
 the log line reads (BACKLOG #3043)."""
 
 #: The :class:`NegativeAckError` code of a payload that itself breaks the re-attach of its detached
-#: document (vault BACKLOG #2809): :meth:`RegistryRunner._hydrate_payload` raises it.
+#: document (vault BACKLOG #2809), or of a stored document whose read fails its integrity check
+#: (BACKLOG #5728): :meth:`RegistryRunner._hydrate_payload` raises it.
 _REATTACH_CODE = "reattach"
 
 #: The :class:`NegativeAckError` code of a batch member whose first line, an MSH, BHS or FHS, names
@@ -11908,8 +11910,9 @@ class RegistryRunner:
         row takes the normal ERROR/retry path and the connector **never** receives an un-hydrated
         handle (which would deliver ``mfdoc:v1:ref:…`` into the partner's ``OBX-5.5`` = silent
         corruption). A failure the payload itself causes, an
-        :class:`~messagefoundry.parsing.binary.UnreattachableDocumentError`, is a permanent
-        :class:`NegativeAckError` instead, since no retry could clear it (vault BACKLOG #2809). Any
+        :class:`~messagefoundry.parsing.binary.UnreattachableDocumentError`, or a read's
+        :class:`~messagefoundry.store.store.AttachmentIntegrityError`, is a permanent
+        :class:`NegativeAckError` instead (vault BACKLOG #2809, BACKLOG #5728). Any
         other ``ValueError`` propagates to the outbound's internal-error policy, a stored document
         holding a CR or LF included: no payload can cause one, so it is store corruption or an
         engine bug.
@@ -11945,17 +11948,20 @@ class RegistryRunner:
 
         try:
             return await reattach_documents_in_hl7(payload, _reader, bound=bound)
+        except AttachmentIntegrityError as exc:
+            # The stored chunks fail the read's integrity check (BACKLOG #5728). Refused
+            # permanently, so the row dead-letters at once rather than re-pending through the
+            # whole retry budget, which with max_attempts=None never ends and on a FIFO lane holds
+            # the lane. Caught before KeyError, its base class.
+            refused = f"document re-attach failed: {safe_exc(exc)}"
         except (DocRefError, KeyError, StreamingAttachmentsUnsupported) as exc:
-            # A held attachment whose read fails with KeyError, or an unsupported backend at read
-            # time — surface as a retryable DeliveryError (the message reached NEITHER wire nor
-            # peer), exactly like the encoding-override / raw-separators pre-send failures. An
+            # A held attachment whose read fails with any other KeyError, or an unsupported backend
+            # at read time — surface as a retryable DeliveryError (the message reached NEITHER wire
+            # nor peer), exactly like the encoding-override / raw-separators pre-send failures. An
             # attachment GC'd with its header is not held, so it is the permanent refusal below.
-            # The KeyError can be a race with the links read, which a retry may clear. It can also
-            # be a permanently lost chunk (read_attachment finds a seq missing, or a byte total that
-            # differs from the header's), which no retry clears but which takes this same retryable
-            # path: the row re-pends with backoff until the retry policy dead-letters it, which
-            # with max_attempts=None it never does, and on a FIFO lane it holds the lane meanwhile.
-            # The buildup/stall alerts make a stuck lane loud.
+            # The KeyError can be a race with the links read, which a retry may clear. The row
+            # re-pends with backoff (or dead-letters per policy); the buildup/stall alerts make a
+            # stuck lane loud.
             raise DeliveryError(f"document re-attach failed: {safe_exc(exc)}") from exc
         except UnreattachableDocumentError as exc:
             # Only failures the MESSAGE causes, at least: the payload does not parse as HL7 (vault
@@ -12886,7 +12892,8 @@ class RegistryRunner:
         follows the refusal's code (``_MEMBER_REFUSAL_REASONS``): a ``framing`` member is one its
         frame cannot carry (ADR 0205 rule 1), a ``multiple-messages`` one holds more than one
         message (ADR 0209), an ``encoding`` one is not in the charset, a ``reattach`` one is a
-        payload that itself breaks its document's re-attach (vault BACKLOG #2809), a
+        payload that itself breaks its document's re-attach (vault BACKLOG #2809) or one whose
+        document's read fails its integrity check (BACKLOG #5728), a
         ``colliding-delimiters`` one has a header that cannot be written (BACKLOG #5972), and any other reads as
         refused by the frame check, with its code beside it."""
         for outbox_id, error, exc in refused:

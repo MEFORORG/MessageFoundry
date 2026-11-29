@@ -1372,6 +1372,12 @@ def inheriting_children(children: Iterable[tuple[str, str]]) -> list[tuple[str, 
 ATTACHMENT_READ_PAGE = 4
 
 
+class AttachmentIntegrityError(KeyError):
+    """:func:`read_attachment_pages` found an attachment's stored chunks do not make up the
+    document its header and content address name (BACKLOG #5728). A :class:`KeyError`, so a caller
+    that catches one still catches this; delivery refuses it permanently instead of retrying it."""
+
+
 async def read_attachment_pages(
     cipher: Cipher,
     ref: str,
@@ -1387,10 +1393,11 @@ async def read_attachment_pages(
     a worker thread.
 
     Each page is its own read, so a garbage collection can land between two of them, or between
-    the header read that gave ``total_bytes`` and the first. Raises :class:`KeyError` on a missing
-    ``seq``, as soon as the chunks pass ``total_bytes``, and, after the last chunk, when their UTF-8
-    byte count falls short of it or their SHA-256 is not ``ref``, the content address the put gave
-    them. A consumer must not act on the content before iteration ends."""
+    the header read that gave ``total_bytes`` and the first. Raises
+    :class:`AttachmentIntegrityError` on a missing ``seq``, as soon as the chunks pass
+    ``total_bytes``, and, after the last chunk, when their UTF-8 byte count falls short of it or
+    their SHA-256 is not ``ref``, the content address the put gave them. A consumer must not act on
+    the content before iteration ends."""
 
     hasher = hashlib.sha256()
 
@@ -1412,7 +1419,9 @@ async def read_attachment_pages(
         page = await fetch_page(expected)
         for offset, (seq, _) in enumerate(page):
             if seq != expected + offset:
-                raise KeyError(f"attachment {ref!r} incomplete: chunk {expected + offset} missing")
+                raise AttachmentIntegrityError(
+                    f"attachment {ref!r} incomplete: chunk {expected + offset} missing"
+                )
         if page:
             # A Transit call off the bounded Transit pools would hold a default-executor thread
             # for its round trip, with no drain at stop (BACKLOG #3929).
@@ -1424,7 +1433,7 @@ async def read_attachment_pages(
                 seen += size
                 if seen > total_bytes:
                     # Refused here, so rows past the header's length are not all read and held.
-                    raise KeyError(
+                    raise AttachmentIntegrityError(
                         f"attachment {ref!r} damaged: its chunks pass its {total_bytes} bytes"
                     )
                 yield plain
@@ -1435,9 +1444,13 @@ async def read_attachment_pages(
         if len(page) < ATTACHMENT_READ_PAGE or seen == total_bytes:
             break
     if seen != total_bytes:
-        raise KeyError(f"attachment {ref!r} incomplete: {seen} of {total_bytes} bytes")
+        raise AttachmentIntegrityError(
+            f"attachment {ref!r} incomplete: {seen} of {total_bytes} bytes"
+        )
     if hasher.hexdigest() != ref.lower():
-        raise KeyError(f"attachment {ref!r} damaged: its content does not match its address")
+        raise AttachmentIntegrityError(
+            f"attachment {ref!r} damaged: its content does not match its address"
+        )
 
 
 @dataclass(frozen=True)

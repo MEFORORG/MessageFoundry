@@ -30,7 +30,7 @@ import hashlib
 import logging
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -474,6 +474,76 @@ async def test_a_reattach_the_payload_breaks_dead_letters_the_row(
     assert status == OutboxStatus.DEAD.value
     # The permanent refusal, not the internal-error arm.
     assert last_error.startswith("NegativeAckError: document re-attach failed:")
+
+
+async def _lose_a_chunk(store: MessageStore, ref: str) -> None:
+    await store._db.execute("DELETE FROM attachment_chunk WHERE attachment_id=? AND seq=0", (ref,))
+    await store._db.commit()
+
+
+async def _lengthen_the_header(store: MessageStore, ref: str) -> None:
+    await store._db.execute("UPDATE attachment SET total_bytes=total_bytes+1 WHERE id=?", (ref,))
+    await store._db.commit()
+
+
+@pytest.mark.parametrize("damage", [_lose_a_chunk, _lengthen_the_header], ids=["seq", "total"])
+async def test_an_attachment_that_fails_its_integrity_check_dead_letters_at_once(
+    store: MessageStore, damage: Callable[[MessageStore, str], Awaitable[None]]
+) -> None:
+    # BACKLOG #5728: no retry restores a stored document whose chunks fail the read's integrity
+    # check, so the row dead-letters on its first attempt rather than re-pending forever under
+    # max_attempts=None, holding its FIFO lane.
+    ref = await _store_doc(store, _big_b64(600))
+    await damage(store, ref)
+    skeleton = _hl7_with_value(make_doc_ref(ref, "application/pdf"))
+    mid = await store.enqueue_message(
+        channel_id="c1", raw=skeleton, deliveries=[(DEST, skeleton)], now=100.0
+    )
+    runner = RegistryRunner(Registry(), store, egress=EgressSettings(deny_by_default=False))
+    col = _Collector()
+    runner._destinations[DEST] = col
+    runner._retry[DEST] = RetryPolicy(max_attempts=None, backoff_seconds=0.01)
+
+    item = await store.claim_next_fifo(DEST)
+    assert item is not None
+    _outcome, retry_until = await runner._process_delivery_item(DEST, item)
+
+    assert retry_until is None
+    assert col.deliveries == []
+    ((status, last_error),) = await _outbox_rows(store, mid)
+    assert status == OutboxStatus.DEAD.value
+    assert last_error.startswith("NegativeAckError: document re-attach failed:")
+
+
+async def test_a_held_attachment_read_keyerror_still_retries(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The control: any other KeyError from the read, such as a race with the links read, is still
+    # the retryable DeliveryError, so the row re-pends rather than dead-letters.
+    ref = await _store_doc(store, _big_b64(600))
+    skeleton = _hl7_with_value(make_doc_ref(ref, "application/pdf"))
+    mid = await store.enqueue_message(
+        channel_id="c1", raw=skeleton, deliveries=[(DEST, skeleton)], now=100.0
+    )
+
+    async def _gone(ref: str):  # type: ignore[no-untyped-def]
+        raise KeyError(f"attachment {ref!r} not found")
+        yield ""  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(store, "read_attachment", _gone)
+    runner = RegistryRunner(Registry(), store, egress=EgressSettings(deny_by_default=False))
+    col = _Collector()
+    runner._destinations[DEST] = col
+    runner._retry[DEST] = RetryPolicy(max_attempts=None, backoff_seconds=0.01)
+
+    item = await store.claim_next_fifo(DEST)
+    assert item is not None
+    _outcome, retry_until = await runner._process_delivery_item(DEST, item)
+
+    assert retry_until is not None
+    assert col.deliveries == []
+    ((status, _last_error),) = await _outbox_rows(store, mid)
+    assert status != OutboxStatus.DEAD.value
 
 
 @pytest.mark.parametrize("policy", [InternalErrorPolicy.STOP, InternalErrorPolicy.CONTINUE])
