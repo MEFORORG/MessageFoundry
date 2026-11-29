@@ -221,8 +221,8 @@ async def test_a_failed_dead_letter_write_still_reports_the_tag_failure(
         assert await claim(store) == []
         assert _rows(db) == [("pending", 0), ("pending", 0)]  # set aside, not left inflight
         # One audit row per row the claim opened: claim_ready opens both tampered rows, the per-lane
-        # claims only the head. The write failed after the report, so a later claim that opens the
-        # row again reports it again (the known double-report path); this claim reports once each.
+        # claims only the head. The row is set aside, so a later claim that opens it again reports
+        # it again; this one reports each row once.
         assert _audited(db) == (2 if claim is _claim_ready else 1)
     finally:
         await store.close()
