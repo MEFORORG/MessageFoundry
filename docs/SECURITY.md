@@ -5156,7 +5156,7 @@ What clears a 423 on a stored preset depends on its cause, which the log line na
 
 - **A missing key**, where the log says the store opened with no key or names a key the store does
   not hold: configure that key in `[store]` first. Do not re-save the preset while the store has
-  no key. With `[diagnostics].audit_all_authz = false`, that re-save answers 500 but stores the new
+  no key. With `[security].audit_all_authorization_decisions = false`, that re-save answers 500 but stores the new
   criteria unsealed, and once the key is back the store refuses that cell.
 - **A key-service refusal**, such as a Vault 403 or 504: restore the engine's access to the key
   service, and do not delete the preset. The preset opens again once the key service answers.
@@ -5198,7 +5198,7 @@ answers. The route's own alert, under either subject, names a
 12-character prefix of a preset id of the shape the store writes, else the fixed token
 `<non-conforming id>`, and no key. The route's audit row and log lines, listed above, name the id unmasked. On
 a store a key wrote and that is reopened with no key, the keyed audit chain refuses the route's
-row. With `[diagnostics].audit_all_authz = false`, the only records are then the route's ERROR
+row. With `[security].audit_all_authorization_decisions = false`, the only records are then the route's ERROR
 lines and the alert. With the default, `true`, the grant's own audit write fails first: the
 request answers 500, with no refusal line and no alert.
 

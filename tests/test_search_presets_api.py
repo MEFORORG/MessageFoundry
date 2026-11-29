@@ -803,6 +803,7 @@ async def test_a_transit_key_service_refusal_on_the_criteria_answers_423_and_rai
             "key_id": "mf-store-secret:vault:v3",
         }
     ]
+    assert caplog.records  # the source the absence below is read from holds the refusal's records
     alerts = [
         rec
         for rec in caplog.records
