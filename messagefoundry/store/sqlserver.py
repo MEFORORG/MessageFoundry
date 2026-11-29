@@ -38,7 +38,6 @@ import logging
 import math
 import queue
 import re
-import sys
 import time
 from collections.abc import (
     AsyncIterator,
@@ -88,7 +87,7 @@ from messagefoundry.odbc_call_gate import raw_closer as _raw_closer
 from messagefoundry.odbc_call_gate import raw_cursor as _raw_cursor
 from messagefoundry.odbc_call_gate import require_call_gate as _require_call_gate
 from messagefoundry.odbc_dsn import odbc_brace, odbc_connection_string
-from messagefoundry.odbc_env import disable_driver_manager_pooling
+from messagefoundry.odbc_env import disable_driver_manager_pooling, is_odbc_connect
 from messagefoundry.redaction import codec_safe_str, json_loads_or_refusal, safe_exc, safe_text
 from messagefoundry.store import server_schema_verify
 from messagefoundry.store.audit_exclusion import AuditExclusion
@@ -3626,8 +3625,9 @@ class _PinGatedExecutor(ThreadPoolExecutor):
     ``pyodbc.connect``, so this is where a pool connect can be refused before it dials. Every
     other call runs as before.
 
-    **The gate depends on that shape.** It refuses a call only when :func:`_is_odbc_connect`
-    reads it as ``pyodbc.connect``, bare or as a ``functools.partial``, as it reaches ``submit``
+    **The gate depends on that shape.** It refuses a call only when
+    :func:`~messagefoundry.odbc_env.is_odbc_connect` reads it as ``pyodbc.connect``, bare or as a
+    ``functools.partial``, as it reaches ``submit``
     through the event loop's ``run_in_executor``. An aioodbc whose pool stopped handing this
     executor to its connects, that dialled off it, or that wrapped the connect in another
     callable, would dial with no refusal.
@@ -3644,19 +3644,9 @@ class _PinGatedExecutor(ThreadPoolExecutor):
         self._pin_spec = spec
 
     def submit[**P, T](self, fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Future[T]:
-        if _is_odbc_connect(fn):
+        if is_odbc_connect(fn):
             _refuse_connect(self._pin_spec)
         return super().submit(fn, *args, **kwargs)
-
-
-def _is_odbc_connect(fn: Callable[..., Any]) -> bool:
-    """Whether ``fn`` is ``pyodbc.connect``, bare or as the ``functools.partial`` aioodbc 0.5.0
-    submits. Before pyodbc is imported nothing can submit it."""
-    pyodbc = sys.modules.get("pyodbc")
-    if pyodbc is None:
-        return False
-    target = fn.func if isinstance(fn, partial) else fn
-    return target is getattr(pyodbc, "connect", None)
 
 
 #: The two database options the store wants ON, each with the statement that turns it on. RCSI's

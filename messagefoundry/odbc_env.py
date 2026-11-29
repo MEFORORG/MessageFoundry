@@ -25,7 +25,12 @@ the engine's reach. The live sqlserver-store test is what shows a closed session
 
 from __future__ import annotations
 
-__all__ = ["disable_driver_manager_pooling"]
+import sys
+from collections.abc import Callable
+from functools import partial
+from typing import Any
+
+__all__ = ["disable_driver_manager_pooling", "is_odbc_connect"]
 
 
 def disable_driver_manager_pooling() -> None:
@@ -35,3 +40,16 @@ def disable_driver_manager_pooling() -> None:
     except ImportError:  # the [sqlserver] extra is absent, so nothing here can connect over ODBC
         return
     pyodbc.pooling = False
+
+
+def is_odbc_connect(fn: Callable[..., Any]) -> bool:
+    """Whether ``fn`` is ``pyodbc.connect``, bare or as the ``functools.partial`` aioodbc 0.5.0
+    submits to its pool's executor. Before pyodbc is imported nothing can submit it. The executor
+    gates that refuse a pool connect key on this: the SQL Server store pin's
+    (``store/sqlserver.py``, ``_PinGatedExecutor``) and a generic DATABASE connection's ``sslca``
+    re-check (``transports/database.py``, ``_CaGatedExecutor``)."""
+    pyodbc = sys.modules.get("pyodbc")
+    if pyodbc is None:
+        return False
+    target = fn.func if isinstance(fn, partial) else fn
+    return target is getattr(pyodbc, "connect", None)
