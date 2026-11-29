@@ -1182,7 +1182,7 @@ def test_scrub_log_text_is_the_handler_chain_without_the_control_scrub() -> None
 def test_a_field_scrub_fault_returns_the_field_redacted(monkeypatch, caplog) -> None:
     """Fail closed: a fault in the passes makes ``_scrub_field`` return the field as the
     placeholder, logged once, by type and never with the value. A fault in the later passes
-    hides every text field of the record (BACKLOG #5649)."""
+    hides the field it was finishing (BACKLOG #5649)."""
 
     def boom(_text: str) -> str:
         raise RuntimeError("synthetic DOE JANE")
@@ -2175,8 +2175,8 @@ def test_a_json_detail_keeps_its_plain_keys_when_one_pair_reads_as_a_credential(
 
 
 def test_a_record_fault_logs_even_after_a_field_fault_was_logged(monkeypatch, caplog) -> None:
-    """Review round-05a577f4: a fault that hides every text field has its own once-per-process
-    warning, so an earlier single-field fault cannot silence it."""
+    """Review round-05a577f4: a fault while finishing a field has its own once-per-process
+    warning, so an earlier field scrub fault cannot silence it."""
 
     def boom(_text: str, *_args: object) -> str:
         raise RuntimeError("synthetic")
@@ -2187,7 +2187,7 @@ def test_a_record_fault_logs_even_after_a_field_fault_was_logged(monkeypatch, ca
     with caplog.at_level(logging.WARNING, logger=audit_tee.log.name):
         (line,) = _raw_tee_lines([{"actor": "alice"}], monkeypatch, scrub=True)
     assert json.loads(line)["actor"] == "[redacted]"
-    (record,) = [r for r in caplog.records if "every text field" in r.getMessage()]
+    (record,) = [r for r in caplog.records if "the field it was finishing" in r.getMessage()]
     assert "RuntimeError" in record.getMessage() and record.exc_info is None
 
 
@@ -2289,6 +2289,56 @@ def test_a_filter_added_to_the_shipped_chain_reaches_the_tee(monkeypatch) -> Non
     monkeypatch.setattr(logging_setup, "_shipped_filters", lambda: (*real(), _Extra()))
     assert logging_setup._chain_message_passes("a zqxsecret b") == "a [gone] b"
     assert audit_tee._settled("a zqxsecret b") == "a [gone] b"
+
+
+def test_a_fault_finishing_the_detail_keeps_the_other_fields(monkeypatch) -> None:
+    """Review round-7129f38c27: one guard over every field hid action, actor, channel_id and
+    client when only the detail faulted. Each field is now guarded on its own. Synthetic."""
+
+    def boom(_detail: str) -> str:
+        raise RuntimeError("synthetic")
+
+    monkeypatch.setattr(audit_tee, "_RECORD_SCRUB_FAULT_LOGGED", True)
+    monkeypatch.setattr(audit_tee, "_finished_detail", boom)
+    (line,) = _raw_tee_lines(
+        [{"actor": "alice", "channel_id": "IB_A", "client": "10.0.0.9", "detail": "x"}],
+        monkeypatch,
+        scrub=True,
+    )
+    shipped = json.loads(line)
+    assert shipped["detail"] == "[redacted]"
+    assert (shipped["action"], shipped["actor"], shipped["channel_id"], shipped["client"]) == (
+        "auth.login_failed",
+        "alice",
+        "IB_A",
+        "10.0.0.9",
+    )
+
+
+def test_the_line_bound_never_turns_a_null_field_into_text() -> None:
+    """Review round-7129f38c27: the cut could pick a ``None`` field and write ``[redacted]`` in
+    it, which lengthens the line. The fallback then rebuilt the record, so this also passes on
+    the parent; it guards the null on the shipped line. Synthetic values."""
+    record: dict[str, object] = {
+        "event": "audit",
+        "ts": 1.0,
+        "action": "x",
+        "actor": None,
+        "channel_id": None,
+        "client": None,
+        "row_id": 1,
+        "seq": 1,
+        "row_hash": "h" * 70000,
+        "detail": None,
+    }
+    shipped = json.loads(audit_tee._tee_line(record))
+    assert (shipped["actor"], shipped["channel_id"], shipped["client"], shipped["detail"]) == (
+        None,
+        None,
+        None,
+        None,
+    )
+    assert shipped["row_hash"] == "h" * 70000
 
 
 def test_a_cut_to_fit_the_line_does_not_say_unscanned() -> None:

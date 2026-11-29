@@ -216,7 +216,7 @@ _PLACEHOLDERS = re.compile(r"\[redacted\]|<redacted>")
 _WORD = re.compile(r"[^\W_]+")
 #: Whether this process has logged a field scrub fault; see :func:`_scrub_field`.
 _FIELD_SCRUB_FAULT_LOGGED = False
-#: Whether this process has logged a fault that hid every text field of a record; apart from
+#: Whether this process has logged a fault that hid a whole field in emit_audit_tee; apart from
 #: :data:`_FIELD_SCRUB_FAULT_LOGGED`, so one class of fault cannot silence the other.
 _RECORD_SCRUB_FAULT_LOGGED = False
 #: The end of :func:`~messagefoundry.redaction.clamp_untrusted`'s note, and what :func:`_tee_line`
@@ -413,13 +413,13 @@ def _log_scrub_fault(exc: Exception) -> None:
 
 
 def _log_record_fault(exc: Exception) -> None:
-    """Log, once per process, a fault that hid every text field of a record, by type only."""
+    """Log, once per process, a fault that hid one field of a record whole, by type only."""
     global _RECORD_SCRUB_FAULT_LOGGED
     if not _RECORD_SCRUB_FAULT_LOGGED:
         _RECORD_SCRUB_FAULT_LOGGED = True
         log.warning(
-            "the audit tee's scrub failed (%s); every text field of the record ships as "
-            "[redacted], and further such faults in this process are not logged",
+            "the audit tee's scrub failed (%s); the field it was finishing ships as [redacted], "
+            "and further such faults in this process are not logged",
             type(exc).__name__,
         )
 
@@ -529,11 +529,8 @@ def _same_shape(text: str, result: str) -> bool:
 def _pair_rewritten(key: str, value: object) -> bool:
     """Whether the passes rewrite ``{key: value}`` as a JSON text, with or without
     ``ensure_ascii``. ``value`` can be any JSON value."""
-    for ensure_ascii in (False, True):
-        pair = json.dumps({key: value}, ensure_ascii=ensure_ascii)
-        if _settled(pair) != pair:
-            return True
-    return False
+    spellings = (json.dumps({key: value}, ensure_ascii=a) for a in (False, True))
+    return any(_settled(pair) != pair for pair in dict.fromkeys(spellings))
 
 
 class _KeyChanged(Exception):
@@ -584,7 +581,8 @@ def _finished_json_values(key: str, text: str) -> str | None:
     except (_KeyChanged, RecursionError):
         return None
     shown = scrub_control_chars(json.dumps(candidate, ensure_ascii=False)[1:-1])
-    return candidate if _within_bar(key, (text,), shown) else None
+    # Both forms, as _finished holds a field: the chain can hide more of one than of the other.
+    return candidate if _within_bar(key, (text, candidate), shown) else None
 
 
 def _tee_line(record: dict[str, object]) -> str:
@@ -596,9 +594,10 @@ def _tee_line(record: dict[str, object]) -> str:
     cut falls at whitespace and appends its note, which here ends ``cut to fit the line]``, not
     ``unscanned]``, since :func:`_finished` scanned the text it drops. So a field with no
     whitespace before the cut ships as the note alone. A field the cut cannot shorten ships as
-    :data:`_FIELD_REDACTED`. If the line is still over the window after one round per text field
-    and one more, every text field that is not ``None`` ships as :data:`_FIELD_REDACTED`. Each key stays present, so the
-    line still parses and keeps its anchors. A cut ``detail`` that was a JSON text may no longer
+    :data:`_FIELD_REDACTED`. A ``None`` field is never cut, and among fields of equal length
+    ``action`` is cut last. If the line is still over the window after one round per text field
+    and one more, every text field that is not ``None`` ships as :data:`_FIELD_REDACTED`. Each
+    key stays present, so the line still parses and keeps its anchors. A cut ``detail`` that was a JSON text may no longer
     parse as JSON on its own."""
     fields = dict(record)
     for _ in range(len(_TEXT_FIELDS) + 1):
@@ -606,12 +605,16 @@ def _tee_line(record: dict[str, object]) -> str:
         excess = len(line) - _REDACT_WINDOW
         if excess <= 0:
             return line
-        # By length on the line, where one control can take six characters.
+        # By length on the line, where one control can take six characters. A None field is
+        # never cut, so it keeps its null; among equals the engine's own action is cut last.
         spelled = {
             k: len(scrub_control_chars(json.dumps(fields[k], ensure_ascii=False)))
             for k in _TEXT_FIELDS
+            if fields[k] is not None
         }
-        key = max(spelled, key=lambda k: spelled[k])
+        if not spelled:
+            break
+        key = max(spelled, key=lambda k: (spelled[k], k != "action"))
         value = str(fields[key] or "")
         keep = len(value) * max(spelled[key] - excess, 0) // spelled[key]
         # Cut from the record's own text, so a field cut twice carries one note counting all of
@@ -657,8 +660,8 @@ def emit_audit_tee(
     **One residual, stated because "the head hash carries nothing" is too strong.** In
     the keyless posture ``row_hash`` is a plain SHA-256 over a canonical list. So a reader of the
     log can TEST guesses offline, one hash per guess (``seq`` travels in the record too).
-    The same holds for at least any field the C0 scrub below rewrote or shipped as
-    ``[redacted]``, ``actor`` included.
+    The same holds for at least any field the field scrub or the line bound below rewrote, cut
+    or shipped as ``[redacted]``, ``actor`` included.
     It does not arise for a row written by a process that holds a key, where the digest is
     an HMAC under a DEK-derived subkey or a Transit MAC. Keyless is not the shipped default. A row
     written without a key keeps its plain SHA-256: no later open re-keys it, and a keyed process
@@ -679,8 +682,8 @@ def emit_audit_tee(
     them as making the audit log unmodifiable.
 
     ``client`` (ADR 0150) is the caller's network address, or ``None`` for an engine-internal write. It
-    is forwarded verbatim unless the field scrub below finds text to redact in it, which it can
-    rewrite or hide as ``[redacted]`` — it is an infrastructure identifier, not message content, and the whole point
+    is forwarded verbatim unless at least the field scrub below finds text to redact in it, which
+    it can rewrite or hide as ``[redacted]``, or the line bound cuts or hides it — it is an infrastructure identifier, not message content, and the whole point
     of the off-box copy is that attribution survives a host/DB compromise, which it cannot do if the
     "from where" is dropped on the way out. It is emitted as a discrete field (never folded into
     ``detail``) so a SIEM can index it without parsing the redacted blob.
@@ -720,8 +723,8 @@ def emit_audit_tee(
     the line is logged through :func:`~messagefoundry.logging_setup._log_finished_audit_line`, the
     one call whose message the handlers' text passes leave alone; that function says what the
     check does not stop. Its control characters are escaped when it is built, with
-    escapes valid inside a JSON string (:mod:`messagefoundry.controlchars`). A fault in the scrub
-    hides the text fields whole and never ships them raw.
+    escapes valid inside a JSON string (:mod:`messagefoundry.controlchars`). A fault while finishing
+    a field hides that field whole and never ships it raw; the other fields still ship.
 
     **A C0 control in a text field is read before it is encoded (BACKLOG #3045).** ``json.dumps``
     escapes the 32 C0 controls, and each escape ends in a word character, so a pattern needing a
@@ -748,9 +751,10 @@ def emit_audit_tee(
     line as text, such as ``GET /logs/tail`` or a support bundle, is outside this guarantee.
 
     Best-effort: a logging failure must never fail the audit write (already committed), so it is
-    caught and logged, not raised. It runs synchronously on the caller's thread, so a handler
-    that blocks, such as a synchronous syslog send, blocks the event loop wherever it is called
-    (BACKLOG #5649, S01-90). Callers are meant to call it **after commit**, so only what persisted
+    caught and logged, not raised. It runs synchronously on the caller's thread, so its scrub
+    and any handler that writes there, such as the stdout or file handler, run on the event loop
+    wherever it is called (BACKLOG #5649, S01-90); the shipped forwarder hands its records to a
+    queue and sends from its own thread. Callers are meant to call it **after commit**, so only what persisted
     is forwarded, and **outside the write lock**, so that block does not also hold the lock;
     ``record_audit`` does both. Nothing here enforces either."""
     # On the engine's key epoch rows only, the line copies the row's detail with any withheld
@@ -770,20 +774,21 @@ def emit_audit_tee(
         "client": client,
     }
     try:
-        scrubbed: dict[str, str | None]
-        try:
-            scrubbed = {
-                k: None if v is None else _finished(k, v, _scrub_field(v)) for k, v in texts.items()
-            }
-            # PHI chokepoint: redact HL7-shaped content + bound length before it ships off-box.
-            # ``is None``, not truthiness: the chain's MAC tells "" from None, so the copy must.
-            scrubbed["detail"] = None if tee_detail is None else _finished_detail(tee_detail)
-        except Exception as exc:  # noqa: BLE001 - no filter reads this line, so never ship it raw
-            _log_record_fault(exc)
-            scrubbed = {
-                k: None if v is None else _FIELD_REDACTED
-                for k, v in {**texts, "detail": tee_detail}.items()
-            }
+        scrubbed: dict[str, str | None] = {}
+        # Each field guarded on its own, so a fault in one hides that field and keeps the rest.
+        # ``is None``, not truthiness: the chain's MAC tells "" from None, so the copy must.
+        for k, v in {**texts, "detail": tee_detail}.items():
+            try:
+                if v is None:
+                    scrubbed[k] = None
+                elif k == "detail":
+                    # PHI chokepoint: redact HL7-shaped content + bound length before it ships.
+                    scrubbed[k] = _finished_detail(v)
+                else:
+                    scrubbed[k] = _finished(k, v, _scrub_field(v))
+            except Exception as exc:  # noqa: BLE001 - no filter reads this line; never ship raw
+                _log_record_fault(exc)
+                scrubbed[k] = _FIELD_REDACTED
         line = _tee_line(
             {
                 "event": "audit",
