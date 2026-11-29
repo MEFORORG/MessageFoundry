@@ -10813,7 +10813,7 @@ class SqlServerStore(ServerCipherWalk):
         """No-op on the SQL Server backend (Track B Step 6b): this backend has no per-namespace state
         version, so it cannot read through another process's transform-state writes. Returns ``[]``.
         :attr:`converges_transform_state` is ``False`` here, so the engine never runs the convergence
-        loop over it and warns instead where several processes share the store (BACKLOG #5984). An
+        loop over it: a cluster node warns instead, and engine shards are refused at start (BACKLOG #5984). An
         active-passive promotion re-reads the whole cache through :meth:`reload_state_cache`."""
         return []
 

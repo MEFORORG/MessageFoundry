@@ -1781,6 +1781,24 @@ class Engine:
                 "config, start), not a per-engine-shard reload"
             )
 
+    def _refuse_non_converging_engine_shards(self, registry: Registry) -> None:
+        """Raise ``WiringError`` when ``registry`` is one engine shard of a multi-shard config and
+        this store cannot converge transform state (BACKLOG #5984, decision
+        d20261129T034300086-774279). A no-op for one engine. A reload cannot otherwise reach a
+        sharded graph: :meth:`_refuse_shard_universe_change` refuses any change to
+        ``all_shard_ids``, ``None`` included. Over SQLite, ``serve --shard`` refuses earlier, through
+        ``require_unified_store``."""
+        if registry.all_shard_ids is None:
+            return
+        try:
+            require_converging_transform_state(
+                self.store.backend,
+                registry.all_shard_ids,
+                converges=lambda: self.store.converges_transform_state,
+            )
+        except ValueError as exc:
+            raise WiringError(str(exc)) from exc
+
     async def _first_load(self, registry: Registry, env_values: dict[str, Any]) -> RegistryRunner:
         """Install and start the runner for ``registry`` on an engine with none, for
         :meth:`reload_detail`, which holds ``_first_load_lock`` across this call. On a cluster it
@@ -1849,21 +1867,13 @@ class Engine:
         return runner
 
     def add_registry(self, registry: Registry) -> RegistryRunner:
-        """Run a code-first Connection/Router/Handler graph (one runner for the whole graph)."""
-        # BACKLOG #5984: an engine shard of a multi-shard config over a store that cannot converge
-        # transform state is refused here, before a runner exists, at the start's load and a first
-        # load. A reload cannot reach a sharded graph another way: it refuses any change to
-        # all_shard_ids, None included. Over SQLite, `serve --shard` refuses earlier through
-        # require_unified_store; this covers the engine whichever way it got the graph.
-        if registry.all_shard_ids is not None:
-            try:
-                require_converging_transform_state(
-                    converges=bool(getattr(self.store, "converges_transform_state", False)),
-                    store_backend=self.store.backend.value,
-                    ids=registry.all_shard_ids,
-                )
-            except ValueError as exc:
-                raise WiringError(str(exc)) from exc
+        """Run a code-first Connection/Router/Handler graph (one runner for the whole graph).
+
+        Raises ``WiringError`` for an engine shard of a multi-shard config over a store that cannot
+        converge transform state (:meth:`_refuse_non_converging_engine_shards`)."""
+        # BACKLOG #5984: before a runner exists. A reload checks earlier, right after its shard
+        # filter, so its dry run and a first load refuse before any other step.
+        self._refuse_non_converging_engine_shards(registry)
         # ADR 0087 (#197): render [sandbox] into the runner's policy + the (config_dir, env) source a
         # subprocess worker uses to re-load the graph. mode=off (the default) makes _sandbox_for a
         # no-op — byte-identical, no child ever spawned; mode=subprocess or mode=isolated spawns one
@@ -2129,15 +2139,15 @@ class Engine:
         the store, and only over a backend whose ``converge_state_cache`` really converges. Elsewhere it
         warns once instead, so no log line announces a convergence the store does not perform (BACKLOG
         #5984). That warning is a cluster node's: an engine shard over such a store never gets here,
-        since :meth:`add_registry` refuses its graph. Reuses the cluster heartbeat interval (owner
-        decision) and the engine's alert sink."""
+        since :meth:`_refuse_non_converging_engine_shards` refuses its graph. Reuses the cluster
+        heartbeat interval (owner decision) and the engine's alert sink."""
         if not self._shares_transform_state():
             return
         if not getattr(self.store, "converges_transform_state", False):
             log.warning(
                 "transform state does not converge across the processes sharing this store: the "
-                "%s backend has no state read-through, so a state_get on one cluster node or engine "
-                "shard does not see state another process wrote until it restarts%s",
+                "%s backend has no state read-through, so a state_get on one cluster node does not "
+                "see state another process wrote until it restarts%s",
                 type(self.store).__name__,
                 (
                     "; an active-passive promotion re-reads it whole"
@@ -4119,6 +4129,7 @@ class Engine:
             # (outbound/routers/handlers stay shared). Pure + cheap (sharding.filter_registry_for_shard).
             registry = self._registry_filter(registry)
             self._refuse_shard_universe_change(registry)
+            self._refuse_non_converging_engine_shards(registry)
         # KEPT, and NOT redundant with the load-time rule (BACKLOG #1648). `load_config` above now
         # refuses an empty graph inside `Registry.validate`, but that fires BEFORE
         # `self._registry_filter` — so on a `serve --shard X` process the filter can empty a graph the

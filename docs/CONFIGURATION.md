@@ -756,7 +756,7 @@ def anonymize(msg):
   only Postgres pulls a sibling's writes into it. So a config with more than one engine shard is
   **refused at start** over any other store: `supervise` refuses the fleet before it spawns one, and
   `serve --shard` refuses its graph. The error names the store and the engine shards. To fix it, set
-  `[store].backend = 'postgres'`, or run the config as one engine (no shard tags, or a single shard).
+  `[store].backend = 'postgres'`, or run the config as one engine (no shard tags, or a single engine shard).
   The refusal is keyed on the topology, not on whether a Handler uses state, since no load can tell.
 
 `state_get` also resolves in **dry-run** / the IDE Test Bench / `messagefoundry check`: each simulated

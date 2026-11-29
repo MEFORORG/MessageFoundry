@@ -75,7 +75,8 @@ async def test_an_engine_shard_over_sql_server_is_refused_and_one_engine_is_not(
             sharded.add_registry(filter_registry_for_shard(registry, "a"))
         assert "'sqlserver' store" in str(caught.value)
         assert sharded.registry_runner is None
-        # The control: the same graph as one engine over the same store is accepted.
+        # The control: the same graph as one engine over the same store is accepted. Neither
+        # engine started, so nothing but the store needs closing.
         whole = Engine(
             store, poll_interval=0.05, egress_settings=EgressSettings(deny_by_default=False)
         )

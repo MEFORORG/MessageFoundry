@@ -54,7 +54,7 @@ event loop and no process state, so they are safe to call from the loader, the e
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any
 
@@ -131,13 +131,14 @@ def require_unified_store(store_backend: StoreBackend, ids: Sequence[str]) -> No
             "unified database — a single-file "
             f"store like {store_backend.value!r} would split the message store into one file per "
             "engine shard (fragmenting search / reporting / audit / replay), which is not allowed. Set "
-            "[store].backend = 'postgres' or 'sqlserver' (all engine shards connect to the same "
-            "database), or run a single un-sharded engine."
+            "[store].backend = 'postgres' (all engine shards connect to the same database, and only "
+            "Postgres converges transform state across them; see require_converging_transform_state), "
+            "or run a single un-sharded engine."
         )
 
 
 def require_converging_transform_state(
-    *, converges: bool, store_backend: str, ids: Sequence[str]
+    store_backend: StoreBackend, ids: Sequence[str], *, converges: Callable[[], bool]
 ) -> None:
     """Refuse a ``>1``-engine-shard config over a store that cannot converge transform state.
 
@@ -151,19 +152,20 @@ def require_converging_transform_state(
     shard is one process and is unaffected, as is a cluster, whose standby re-reads the cache on
     promotion.
 
-    ``converges`` is the store's ``converges_transform_state`` and ``store_backend`` its name for the
-    message. Raises :class:`ValueError`, naming the cause and the remedy; otherwise a no-op."""
+    ``converges`` answers the store's ``converges_transform_state``; it is called only for more than
+    one engine shard, so a single-engine-shard start reads no flag. Raises :class:`ValueError`,
+    naming the cause and the remedy; otherwise a no-op."""
     distinct = sorted(set(ids))
-    if converges or len(distinct) <= 1:
+    if len(distinct) <= 1 or converges():
         return
     raise ValueError(
         f"this config runs {len(distinct)} engine shards ({join_shard_names(distinct)}) over the "
-        f"{store_backend!r} store, which cannot share transform state between processes: each "
+        f"{store_backend.value!r} store, which cannot share transform state between processes: each "
         "engine shard holds its own state cache, and this store has no state read-through, so "
         "a state_get on one engine shard would not see a SetState another engine shard wrote "
         "until it restarts. Refusing to start rather than run on stale state. Set "
         "[store].backend = 'postgres', which converges transform state across engine shards, or "
-        "run the config as one engine (no shard tags, or a single shard)."
+        "run the config as one engine (no shard tags, or a single engine shard)."
     )
 
 

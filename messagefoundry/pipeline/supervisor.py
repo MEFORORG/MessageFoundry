@@ -209,24 +209,12 @@ def build_shard_specs(
     return specs
 
 
-def backend_converges_transform_state(backend: StoreBackend) -> bool:
-    """The ``converges_transform_state`` flag of ``backend``'s store class, read without opening a
-    store, so the supervisor judges a fleet by the same flag each engine shard's store carries
-    (BACKLOG #5984). The store modules import their drivers lazily, so this needs none. A backend
-    this does not know counts as not converging, which refuses rather than runs."""
-    if backend is StoreBackend.POSTGRES:
-        from messagefoundry.store.postgres import PostgresStore
+def _backend_converges_transform_state(backend: StoreBackend) -> bool:
+    """:func:`messagefoundry.store.base.backend_converges_transform_state`, imported only when a
+    fleet has more than one engine shard, so a single-engine-shard start imports no store module."""
+    from messagefoundry.store.base import backend_converges_transform_state
 
-        return PostgresStore.converges_transform_state
-    if backend is StoreBackend.SQLSERVER:
-        from messagefoundry.store.sqlserver import SqlServerStore
-
-        return SqlServerStore.converges_transform_state
-    if backend is StoreBackend.SQLITE:
-        from messagefoundry.store.store import MessageStore
-
-        return MessageStore.converges_transform_state
-    return False
+    return backend_converges_transform_state(backend)
 
 
 def discover_shard_specs(
@@ -266,9 +254,7 @@ def discover_shard_specs(
     # BACKLOG #5984: each engine shard would refuse this graph over a store that cannot converge
     # transform state, so the fleet refuses once rather than restarting engine shards that cannot start.
     require_converging_transform_state(
-        converges=backend_converges_transform_state(store_backend),
-        store_backend=store_backend.value,
-        ids=ids,
+        store_backend, ids, converges=lambda: _backend_converges_transform_state(store_backend)
     )
     if registry_guard is not None:
         registry_guard(registry)

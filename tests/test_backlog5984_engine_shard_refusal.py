@@ -30,6 +30,7 @@ from messagefoundry.pipeline.sharding import (
     filter_registry_for_shard,
     require_converging_transform_state,
 )
+from messagefoundry.store.base import backend_converges_transform_state
 from messagefoundry.store.postgres import PostgresStore
 from messagefoundry.store.sqlserver import SqlServerStore
 from messagefoundry.store.store import MessageStore
@@ -114,10 +115,10 @@ async def test_the_same_engine_shard_over_a_converging_store_starts(tmp_path: Pa
     """The control: the refusal keys on the store's flag, not on sharding as such."""
     cfg = _graph(tmp_path / "cfg", tmp_path, ("a", "b"))
     eng = await _engine(tmp_path)
-    eng.store.converges_transform_state = True  # the Postgres profile
-    eng.add_registry(filter_registry_for_shard(load_config(cfg), "a"))
-    await eng.start()
     try:
+        eng.store.converges_transform_state = True  # the Postgres profile
+        eng.add_registry(filter_registry_for_shard(load_config(cfg), "a"))
+        await eng.start()
         assert eng.registry_runner is not None and eng.registry_runner.running
     finally:
         await eng.stop()
@@ -130,12 +131,12 @@ async def test_one_engine_over_sqlite_still_starts(
     """An untagged config and a single-shard config are one process, so nothing is refused."""
     cfg = _graph(tmp_path / "cfg", tmp_path, shards)
     eng = await _engine(tmp_path)
-    reg = load_config(cfg)
-    if shards[0] is not None:
-        reg = filter_registry_for_shard(reg, shards[0])
-    eng.add_registry(reg)
-    await eng.start()
     try:
+        reg = load_config(cfg)
+        if shards[0] is not None:
+            reg = filter_registry_for_shard(reg, shards[0])
+        eng.add_registry(reg)
+        await eng.start()
         assert eng.registry_runner is not None and eng.registry_runner.running
     finally:
         await eng.stop()
@@ -145,11 +146,11 @@ async def test_a_cluster_node_over_a_non_converging_store_still_starts(tmp_path:
     """The decision refuses engine shards; a cluster's standby re-reads the cache on promotion."""
     cfg = _graph(tmp_path / "cfg", tmp_path, (None,))
     eng = await _engine(tmp_path, coordinator=_ClusterCoordinator())
-    assert eng.store.converges_transform_state is False
-    eng.add_registry(load_config(cfg))
-    await eng.start()
     try:
-        assert eng.registry_runner is not None
+        assert eng.store.converges_transform_state is False
+        eng.add_registry(load_config(cfg))
+        await eng.start()
+        assert eng.registry_runner is not None and eng.registry_runner.running  # the leader's graph
     finally:
         await eng.stop()
 
@@ -181,15 +182,15 @@ def test_supervise_still_builds_a_postgres_fleet_and_a_single_sql_server_shard(
     assert [s.shard for s in specs] == ["a"]
 
 
-def test_the_supervisor_reads_each_store_class_flag() -> None:
+def test_the_offline_twin_reads_each_store_class_flag() -> None:
     """One authority: the supervisor answers from the flag each store class carries."""
-    assert supervisor.backend_converges_transform_state(StoreBackend.POSTGRES) is (
+    assert backend_converges_transform_state(StoreBackend.POSTGRES) is (
         PostgresStore.converges_transform_state
     )
-    assert supervisor.backend_converges_transform_state(StoreBackend.SQLSERVER) is (
+    assert backend_converges_transform_state(StoreBackend.SQLSERVER) is (
         SqlServerStore.converges_transform_state
     )
-    assert supervisor.backend_converges_transform_state(StoreBackend.SQLITE) is (
+    assert backend_converges_transform_state(StoreBackend.SQLITE) is (
         MessageStore.converges_transform_state
     )
     # What the refusal rests on today; a SQL Server state_version would flip the middle one.
@@ -198,11 +199,31 @@ def test_the_supervisor_reads_each_store_class_flag() -> None:
     assert MessageStore.converges_transform_state is False
 
 
-def test_the_guard_is_a_no_op_for_one_shard_or_a_converging_store() -> None:
-    require_converging_transform_state(converges=False, store_backend="sqlserver", ids=["a"])
-    require_converging_transform_state(converges=False, store_backend="sqlserver", ids=["a", "a"])
-    require_converging_transform_state(converges=True, store_backend="postgres", ids=["a", "b"])
+def test_the_guard_is_a_no_op_for_one_engine_shard_or_a_converging_store() -> None:
+    def never() -> bool:
+        raise AssertionError("one engine shard must not read the flag")
+
+    require_converging_transform_state(StoreBackend.SQLSERVER, ["a"], converges=never)
+    require_converging_transform_state(StoreBackend.SQLSERVER, ["a", "a"], converges=never)
+    require_converging_transform_state(StoreBackend.POSTGRES, ["a", "b"], converges=lambda: True)
     with pytest.raises(ValueError, match="3 engine shards"):
         require_converging_transform_state(
-            converges=False, store_backend="sqlserver", ids=["c", "a", "b"]
+            StoreBackend.SQLSERVER, ["c", "a", "b"], converges=lambda: False
         )
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_a_first_load_reload_refuses_an_engine_shard_before_any_other_step(
+    tmp_path: Path, dry_run: bool
+) -> None:
+    """`serve --shard a` started with no graph: a reload (dry run included) refuses right after the
+    shard filter, so a dry run cannot report success for a graph the real reload refuses."""
+    cfg = _graph(tmp_path / "cfg", tmp_path, ("a", "b"))
+    eng = await _engine(tmp_path, registry_filter=lambda reg: filter_registry_for_shard(reg, "a"))
+    try:
+        await eng.start()
+        with pytest.raises(WiringError, match="cannot share transform state"):
+            await eng.reload(cfg, dry_run=dry_run)
+        assert eng.registry_runner is None
+    finally:
+        await eng.stop()

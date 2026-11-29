@@ -29,6 +29,8 @@ import os
 import pytest
 
 from harness.load.shardcert import ShardCertReport, run_shardcert
+from messagefoundry.config.settings import StoreBackend
+from messagefoundry.store.base import backend_converges_transform_state
 from tests._rig_store import reset_accounts
 
 pytestmark = pytest.mark.skipif(
@@ -40,10 +42,12 @@ pytestmark = pytest.mark.skipif(
 #: BACKLOG #5984 (decision d20261129T034300086-774279): every ``serve --shard`` over SQL Server is
 #: refused at start until SQL Server carries a ``state_version`` and a real transform-state converge,
 #: so the two certification legs below have no fleet to certify. The refusal itself is pinned live by
-#: tests/test_sqlserver_engine_shard_state_refusal.py. Lift this skip with the converge.
-_FLEET_REFUSED = pytest.mark.skip(
+#: tests/test_sqlserver_engine_shard_state_refusal.py. Keyed on the store's own flag, so these legs
+#: run again the moment a SQL Server converge sets it.
+_FLEET_REFUSED = pytest.mark.skipif(
+    not backend_converges_transform_state(StoreBackend.SQLSERVER),
     reason="engine shards over SQL Server are refused at start until a SQL Server transform-state "
-    "converge is built (BACKLOG #5984)"
+    "converge is built (BACKLOG #5984)",
 )
 
 

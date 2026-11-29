@@ -215,6 +215,7 @@ __all__ = [
     "SchemaNotProvisionedError",
     "SchemaProvisionResult",
     "StoreGrantsMissingError",
+    "backend_converges_transform_state",
     "backend_supports_reference_sets",
     "check_walk_identifiers",
     "make_spec",
@@ -356,9 +357,9 @@ class QueueStore(StoreLifecycle, Protocol):
     #: Whether :meth:`converge_state_cache` really pulls another process's transform-state writes into
     #: this handle's cache (BACKLOG #5984). ``True`` only on Postgres, the one backend with the
     #: per-namespace ``state_version`` bump. SQLite and SQL Server leave it ``False``: their converge is
-    #: a no-op, so the engine never starts a ``StateConvergenceRunner`` over them, and where several
-    #: processes share the store (a cluster or engine shards) it warns that transform state does not
-    #: converge, rather than announcing a convergence nothing performs.
+    #: a no-op, so the engine never starts a ``StateConvergenceRunner`` over them. A cluster node over
+    #: one warns that transform state does not converge, rather than announcing a convergence nothing
+    #: performs, and a config with more than one engine shard over one is refused at start.
     converges_transform_state: bool = False
 
     #: Whether this backend ships the streaming-attachment substrate (#149, ADR 0105): the
@@ -5607,6 +5608,25 @@ def backend_supports_reference_sets(backend: StoreBackend) -> bool:
         from messagefoundry.store.sqlserver import SqlServerStore  # lazy: driver lives in .open
 
         return bool(SqlServerStore.supports_reference_sets)
+    return False
+
+
+def backend_converges_transform_state(backend: StoreBackend) -> bool:
+    """Does ``backend``'s store converge transform state across processes? The OFFLINE twin of
+    :attr:`QueueStore.converges_transform_state`, read off the store class as
+    :func:`backend_supports_reference_sets` reads its flag, so ``supervise`` refuses a fleet by the
+    same flag each engine shard's store carries (BACKLOG #5984). An unknown backend returns
+    ``False``, which refuses rather than runs."""
+    if backend is StoreBackend.SQLITE:
+        return bool(MessageStore.converges_transform_state)
+    if backend is StoreBackend.POSTGRES:
+        from messagefoundry.store.postgres import PostgresStore  # lazy: driver lives in .open
+
+        return bool(PostgresStore.converges_transform_state)
+    if backend is StoreBackend.SQLSERVER:
+        from messagefoundry.store.sqlserver import SqlServerStore  # lazy: driver lives in .open
+
+        return bool(SqlServerStore.converges_transform_state)
     return False
 
 
