@@ -181,18 +181,18 @@ def latest_reports(reports: Iterable[Report]) -> list[Report]:
     alone refused.
     """
     latest: dict[tuple[str, str, str], Report] = {}
-    newest: dict[tuple[str, str, str], tuple[int, int, Report]] = {}
+    newest: dict[tuple[str, str, str], Report] = {}
     for report in reports:
         key = report.lineage()
         held = latest.get(key)
         if held is None or report.id > held.id:
             latest[key] = report
-        if report.run is not None:
-            rank = (report.run, report.id, report)
-            if key not in newest or rank[:2] > newest[key][:2]:
-                newest[key] = rank
-    kept = {id(r): r for r in latest.values()}
-    kept.update((id(r), r) for _run, _id, r in newest.values())
+        top = newest.get(key)
+        if report.run is not None and (
+            top is None or (report.run, report.id) > (top.run or 0, top.id)
+        ):
+            newest[key] = report
+    kept = {id(r): r for r in [*latest.values(), *newest.values()]}
     return list(kept.values())
 
 
