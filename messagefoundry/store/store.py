@@ -16155,6 +16155,7 @@ class MessageStore:
         try:
             for row in rows:
                 open_error = failed = None
+                reported = False
                 try:
                     try:
                         items.append(await self._outbox_item_from_row(row))
@@ -16164,6 +16165,7 @@ class MessageStore:
                         # so it never tries to join a group batch (Hazard A — a claim's dead-letter
                         # must not group).
                         if await self._dead_letter_unopenable(row, exc) is not None:
+                            reported = True  # any tag-failure report owed here has run
                             await self._set_aside_claimed([row], now)
                 except CLAIM_ROW_SETTLED_ERRORS as caught:
                     failed = caught
@@ -16178,6 +16180,7 @@ class MessageStore:
                         row,
                         failed,
                         open_error=open_error,
+                        reported=reported,
                         dead_letter=lambda rid, err: self.mark_failed(
                             rid, err, no_retry(), now, _standalone=True
                         ),

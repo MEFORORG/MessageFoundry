@@ -277,6 +277,7 @@ async def settle_unsettled_claim(
     error: Exception,
     *,
     open_error: BaseException | None,
+    reported: bool = False,
     dead_letter: Callable[[str, str], Awaitable[_DeadLetterOutcome]],
 ) -> None:
     """Settle one row of an unordered claim (``claim_ready``) whose open, or the handling of its
@@ -299,21 +300,15 @@ async def settle_unsettled_claim(
     (:data:`UNOPENABLE_WRITE_FAILED_OUTCOME`, BACKLOG #5724), so a failing fallback does not drop
     the integrity signal. The DEAD write's
     event reason names the open's error type and ``error``'s type, and says no more about where
-    ``error`` was raised. A row that ``mark_failed`` declines is left as it is, and its tag failure
-    is reported here, with an outcome saying the claim's writes left it so, unless ``error`` was
-    raised inside the claim's own tag-failure report, which then ran first. At least two cases
-    decline. One is a row already resolved, its dead-letter committed before the error. When the
-    error followed that commit before the claim's report ran, this report is the row's only audit
-    row and alert. When the claim's report raised it, that report had attempted the audit row,
-    unless it raised before that, for example on a row whose ``stage`` it could not read; that tag
-    failure is then left with no audit row or alert. Any error its alert step raises propagates, as
-    from every caller but this function, and reaches this function as ``error``; that row is then
-    left with no alert, and with an audit row only if that write succeeded. The other, on a server
-    store, is a DEAD write its epoch fence refused, which leaves the row to the new leader. A row
-    whose ``mark_failed`` raises an error of a type in :data:`CLAIM_ROW_SETTLED_ERRORS` is reported
-    here whether or not the claim's own report wrote an audit row for it first, so it can have two;
-    an error of any other type from ``mark_failed`` propagates out of the claim, with no report
-    here. This report sets ``contain_alert`` (BACKLOG #5723),
+    ``error`` was raised. A row ``mark_failed`` declines is not written by it: at least, it was
+    already resolved or gone, or a server store's epoch fence rolled the write back and tried to
+    re-pend it. When ``reported`` is set, the claim's handling returned a fault, so any tag-failure
+    report it owed has run and none is made here. When ``error`` was raised inside that report, its
+    audit row is not attempted again; only the alert is, and not for a declined row. That tag
+    failure has no audit row if the report raised before attempting it. Every other tag failure is
+    reported here in full. An error from ``mark_failed`` of a type outside
+    :data:`CLAIM_ROW_SETTLED_ERRORS` is re-raised after any report due here. This report sets
+    ``contain_alert`` (BACKLOG #5723),
     so an alert error of a :data:`PROGRAMMING_ERRORS` type reaches the handler below as a new
     instance of a built-in type with no text, and the report itself logs any other alert error by
     its type and swallows it. If this report raises an error of a type in
@@ -326,8 +321,9 @@ async def settle_unsettled_claim(
     still hands an open error of any type to its unopenable-row path, as before), any error after a
     no-verdict fault (BACKLOG #5735: it says nothing about the row), and any error of a type not in
     :data:`PROGRAMMING_ERRORS`. A row still
-    ``inflight`` is re-pended by ``reset_stale_inflight`` at the next start, or, on PostgreSQL with
-    ``[cluster].enabled``, where that start does not run it, by the claim's lease expiry; a claim that raised left every row of its batch so before.
+    ``inflight`` is re-pended by ``reset_stale_inflight``, at start on a single-node engine and, on
+    clustered SQL Server, when a node becomes leader; on clustered PostgreSQL, by at least its lease
+    expiry; a claim that raised left every row of its batch so before.
 
     Each case writes an ERROR line naming the row id, the error's type and where it was raised,
     never its text, which can echo a stored value. The claim itself still raises the first such
@@ -339,10 +335,10 @@ async def settle_unsettled_claim(
         and isinstance(open_error, CipherError)
         and not is_transient_open_failure(open_error)
     )
-    if not poison:
+    if open_error is None or not poison:
         _log.error(
             "claimed queue row %s could not be settled (%s at %s); this step does not dead-letter it"
-            " and it is left as the claim's writes left it, and the claim goes on with its other rows",
+            " and it is left as the claim's writes left it",
             row_id,
             name,
             _raised_at(error),
@@ -350,8 +346,7 @@ async def settle_unsettled_claim(
         return
     _log.error(
         "claimed queue row %s does not open and its handling raised a programming error (%s at %s);"
-        " settling it through mark_failed (a no-op if it is already resolved), and the claim goes"
-        " on with its other rows",
+        " settling it through mark_failed (a no-op if it is already resolved)",
         row_id,
         name,
         _raised_at(error),
@@ -361,29 +356,35 @@ async def settle_unsettled_claim(
     reason = (
         f"payload could not be opened ({type(open_error).__name__}); its handling raised {name}"
     )
+    declined = False
+    unsettled: Exception | None = None
     try:
-        outcome = await dead_letter(row_id, reason)
-    except CLAIM_ROW_SETTLED_ERRORS as failed:
+        wrote = bool((await dead_letter(row_id, reason)).dead)
+    except Exception as failed:  # noqa: BLE001 -- reported first; an unsettled type is re-raised
         _log.error(
-            "could not dead-letter claimed queue row %s (%s); it is left as the claim's writes"
-            " left it",
+            "the fallback dead-letter write of claimed queue row %s raised (%s), so whether it was"
+            " written is unknown",
             row_id,
             type(failed).__name__,
         )
-        report_outcome: str | None = UNOPENABLE_WRITE_FAILED_OUTCOME
+        report_outcome = UNOPENABLE_WRITE_FAILED_OUTCOME
+        if not isinstance(failed, CLAIM_ROW_SETTLED_ERRORS):
+            unsettled = failed
     else:
-        if outcome.dead:
-            report_outcome = "was dead-lettered"
-        elif _raised_in_report(error):
-            report_outcome = None  # the claim's own report ran, and raised this error
-        else:
-            # Declined: at least a dead-letter that committed and then raised before the claim's
-            # report ran, which leaves this the row's only audit row and alert.
-            report_outcome = "was left as the claim's writes left it"
-    if isinstance(open_error, QueueTagError) and report_outcome is not None:
+        log_unopenable(_log, row_id, open_error, wrote=wrote)
+        declined = not wrote
+        report_outcome = "was dead-lettered" if wrote else UNOPENABLE_NOT_WRITTEN_OUTCOME
+    in_report = _raised_in_report(error)
+    if isinstance(open_error, QueueTagError) and not reported and not (declined and in_report):
         try:
             await report_queue_tag_failure(
-                store, cipher, row, error=open_error, outcome=report_outcome, contain_alert=True
+                store,
+                cipher,
+                row,
+                error=open_error,
+                outcome=report_outcome,
+                audit=not in_report,
+                contain_alert=True,
             )
         except CLAIM_ROW_SETTLED_ERRORS as failed:
             _log.error(
@@ -391,6 +392,11 @@ async def settle_unsettled_claim(
                 row_id,
                 type(failed).__name__,
             )
+    if unsettled is not None:
+        try:
+            raise unsettled
+        finally:
+            unsettled = None
 
 
 #: The audit action written when a claimed queue row is refused by :func:`open_queue_cell` or a
@@ -828,8 +834,7 @@ def open_queue_cell(cipher: Cipher, row: Any) -> str:
 
 #: The ``outcome`` a queue-tag report carries when this call's dead-letter write wrote nothing
 #: (BACKLOG #5724): another writer had already settled the row, it was gone, or the epoch fence
-#: rolled the write back. :func:`settle_unsettled_claim` words its own declined write differently.
-#: Neither this nor :data:`UNOPENABLE_WRITE_FAILED_OUTCOME` contains the
+#: rolled the write back. Neither this nor :data:`UNOPENABLE_WRITE_FAILED_OUTCOME` contains the
 #: word ``dead-lettered``, so a search for it finds only rows that were written, as the runner's
 #: refusal lines promise.
 UNOPENABLE_NOT_WRITTEN_OUTCOME: Final = (
@@ -910,6 +915,7 @@ async def report_queue_tag_failure(
     *,
     error: QueueTagError,
     outcome: str = "was dead-lettered",
+    audit: bool = True,
     contain_alert: bool = False,
 ) -> None:
     """Record that ``row`` was refused with ``error``: a WARNING, a :data:`QUEUE_TAG_FAILED_ACTION`
@@ -921,7 +927,8 @@ async def report_queue_tag_failure(
     prefix and its stage, never a row value. An audit write failure is logged at ERROR by its type,
     with no exception text, and swallowed. The audit
     detail's ``cause`` is ``error.cause``, whose values :data:`QUEUE_TAG_CAUSES` defines (BACKLOG
-    #5884).
+    #5884). ``audit=False`` skips the audit row, for a repeat report whose first attempt already
+    ran.
 
     An error the alert step raises propagates, unless ``contain_alert`` is set. Only
     :func:`settle_unsettled_claim` sets it. The owner ruled on 2026-11-29 for claim_ready ("Accept,
@@ -934,14 +941,15 @@ async def report_queue_tag_failure(
     ref = row_id[:_ROW_REF_LEN]
     stage = row["stage"]  # outside the try, so a missing column is not logged as the audit's
     try:
-        await store.record_audit(
-            QUEUE_TAG_FAILED_ACTION,
-            actor="system",
-            channel_id=row["channel_id"],
-            detail=json.dumps(
-                {"cause": error.cause, "queue_row": ref, "stage": stage}, sort_keys=True
-            ),
-        )
+        if audit:
+            await store.record_audit(
+                QUEUE_TAG_FAILED_ACTION,
+                actor="system",
+                channel_id=row["channel_id"],
+                detail=json.dumps(
+                    {"cause": error.cause, "queue_row": ref, "stage": stage}, sort_keys=True
+                ),
+            )
     except Exception as exc:  # noqa: BLE001 -- the dead-letter stands whatever the audit write does
         # Class and an error code only, as cell_tag's audit failure, and no exc_info: the error's
         # traceback and __context__ reach the claim frame, whose locals can hold other rows' opened
@@ -987,7 +995,7 @@ def _raised_in_report(error: BaseException) -> bool:
     """Whether ``error`` was raised inside :func:`report_queue_tag_failure`, read from its
     traceback by this module's file and that function's name: the claim's own tag-failure report
     then ran, and had attempted its audit row unless it raised before that, so
-    :func:`settle_unsettled_claim` does not report that row again (BACKLOG #5723)."""
+    :func:`settle_unsettled_claim` does not attempt that row's audit row again (BACKLOG #5723)."""
     return any(
         frame.f_code.co_filename == __file__ and frame.f_code.co_name == "report_queue_tag_failure"
         for frame, _ in traceback.walk_tb(error.__traceback__)

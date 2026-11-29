@@ -11969,12 +11969,14 @@ class SqlServerStore(ServerCipherWalk):
             for row in rows:
                 d = dict(zip(columns, row))  # noqa: B905
                 open_error = failed = None
+                reported = False
                 try:
                     try:
                         payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
                     except CipherError as exc:
                         open_error = exc
                         if await self._dead_letter_unopenable(d, stage, exc) is not None:
+                            reported = True  # any tag-failure report owed here has run
                             await self._set_aside_claimed([d], now)
                         continue
                     items.append(
@@ -12001,6 +12003,7 @@ class SqlServerStore(ServerCipherWalk):
                         {**d, "stage": stage},
                         failed,
                         open_error=open_error,
+                        reported=reported,
                         dead_letter=lambda rid, err: self.mark_failed(rid, err, no_retry(), now),
                     )
                     if unsettled is None:

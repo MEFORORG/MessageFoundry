@@ -5615,12 +5615,14 @@ class PostgresStore(ServerCipherWalk):
         try:
             for row in rows:
                 open_error = failed = None
+                reported = False
                 try:
                     try:
                         items.append(await cipher_call(self._cipher, self._outbox_item, row))
                     except CipherError as exc:
                         open_error = exc
                         if await self._dead_letter_unopenable(row, exc) is not None:
+                            reported = True  # any tag-failure report owed here has run
                             await self._set_aside_claimed([row], now)
                 except CLAIM_ROW_SETTLED_ERRORS as caught:
                     failed = caught
@@ -5634,6 +5636,7 @@ class PostgresStore(ServerCipherWalk):
                         row,
                         failed,
                         open_error=open_error,
+                        reported=reported,
                         dead_letter=lambda rid, err: self.mark_failed(rid, err, no_retry(), now),
                     )
                     if unsettled is None:

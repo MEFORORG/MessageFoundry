@@ -12,9 +12,10 @@
   whose open or settling raised an error of a `PROGRAMMING_ERRORS` type or a `CipherError` is
   left as the claim's writes left it and is not dead-lettered here, at least an engine error in
   the open itself on PostgreSQL and SQL Server and any such error after a key service gave no
-  verdict; one still `inflight` stays so until the next start or, on PostgreSQL with
-  `[cluster].enabled`, its lease expiry re-pends it. An error of any other type, a database error for example, still propagates out
-  of the claim as before.
+  verdict; one still `inflight` stays so until recovery re-pends it: at start on a single-node
+  engine, when a node becomes leader on clustered SQL Server, or at least by lease expiry on
+  clustered PostgreSQL. An error of any other type, a database error for example, still
+  propagates out of the claim as before.
   Each case writes an ERROR line with the row id, the error's type and where it was raised. The
   claim still raises the first such error when none of its rows opened; when healthy rows come
   back with it, the ERROR line is the only signal. That includes an error the alert step of the
