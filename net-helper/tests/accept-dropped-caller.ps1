@@ -18,16 +18,8 @@ $assembly = (Add-Type -Path $sources -PassThru)[0].Assembly
 $server = $assembly.GetType('MessageFoundry.NetHelper.PipeServer', $true)
 $accept = $server.GetMethod('Accept', [System.Reflection.BindingFlags]'NonPublic, Static')
 if (-not $accept) { throw 'PipeServer.Accept was not found' }
-
-# This script drives Accept, not Run, which serves a fixed pipe name forever. So it pins, as text with comments
-# removed, that Accept holds the source's only accept call and that Run goes back to accepting when Accept
-# returns false.
-$code = (Get-Content -Raw -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'PipeServer.cs')) -replace '//[^\r\n]*', ''
-if ($code -notmatch 'if \(!Accept\(pipe\)\)\s*\{\s*continue;\s*\}') { throw 'PipeServer.Run no longer continues when Accept returns false' }
-if (([regex]::Matches($code, 'WaitForConnection|ConnectNamedPipe')).Count -ne 1 -or
-    $code -notmatch 'static bool Accept\(NamedPipeServerStream pipe\)\s*\{\s*try\s*\{\s*pipe\.WaitForConnection\(\);') {
-    throw 'the pipe is accepted somewhere other than the start of PipeServer.Accept'
-}
+$serveOne = $server.GetMethod('ServeOne', [System.Reflection.BindingFlags]'NonPublic, Static')
+if (-not $serveOne) { throw 'PipeServer.ServeOne was not found' }
 
 # Accept runs on the thread pool, bound to the pipe, so that a regression fails bounded instead of blocking.
 function Invoke-Accept($pipe) {
@@ -72,4 +64,53 @@ try {
     $pipe.Dispose()
 }
 
-Write-Host 'an early close was logged and dropped, and the same instance accepted the next caller'
+# A whole turn of Run's loop, which is where the unfixed helper stopped: it accepted before its try, so the
+# early close escaped Run. ServeOne is driven on this thread, and it does not block here: the early caller is
+# already gone, so its accept fails at once, whether or not anything catches the failure. A null config is
+# enough, since a turn that accepts nobody never reads it.
+$pipe = [System.IO.Pipes.NamedPipeServerStream]::new($name + '-turn', [System.IO.Pipes.PipeDirection]::InOut, 1,
+    [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]'Asynchronous, FirstPipeInstance')
+try {
+    $early = [System.IO.Pipes.NamedPipeClientStream]::new('.', $name + '-turn', [System.IO.Pipes.PipeDirection]::InOut)
+    $early.Connect(5000)
+    $early.Dispose()
+
+    $logged = [System.IO.StringWriter]::new()
+    [Console]::SetOut($logged)
+    try {
+        $null = $serveOne.Invoke($null, @($pipe, $null))
+    } catch {
+        throw "a turn of Run's loop threw after an early close, which would stop the helper: $($_.Exception.InnerException.Message)"
+    } finally {
+        [Console]::SetOut($stdout)
+    }
+    if ($logged.ToString() -notmatch 'WARN outcome=dropped reason="caller closed before it was accepted') {
+        throw "the turn did not log the early close: '$logged'"
+    }
+
+    $next = [System.IO.Pipes.NamedPipeClientStream]::new('.', $name + '-turn', [System.IO.Pipes.PipeDirection]::InOut)
+    try {
+        $connecting = $next.ConnectAsync(5000)
+        if ((Invoke-Accept $pipe) -ne $true) { throw 'after the turn, the same instance did not accept the next caller' }
+        if (-not $connecting.Wait(5000)) { throw 'the next caller did not finish connecting' }
+    } finally {
+        $next.Dispose()
+    }
+} finally {
+    $pipe.Dispose()
+}
+
+# Run itself serves a fixed pipe name forever, so it is not driven. This pins, as text with comments removed,
+# that Run's loop is one ServeOne call, that ServeOne starts with Accept, and that Accept holds the source's
+# only accept call.
+$code = (Get-Content -Raw -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'PipeServer.cs')) -replace '//[^\r\n]*', ''
+if ($code -notmatch 'while \(true\)\s*\{\s*ServeOne\(pipe, config\);\s*\}') { throw 'PipeServer.Run no longer loops on ServeOne alone' }
+if ($code -notmatch 'static void ServeOne\(NamedPipeServerStream pipe, HelperConfig config\)\s*\{\s*if \(!Accept\(pipe\)\)\s*\{\s*return;\s*\}') {
+    throw 'PipeServer.ServeOne no longer starts with Accept'
+}
+if (([regex]::Matches($code, 'WaitForConnection|ConnectNamedPipe')).Count -ne 1 -or
+    $code -notmatch 'static bool Accept\(NamedPipeServerStream pipe\)\s*\{\s*try\s*\{\s*pipe\.WaitForConnection\(\);') {
+    throw 'the pipe is accepted somewhere other than the start of PipeServer.Accept'
+}
+
+Write-Host 'an early close was logged and dropped, by Accept and by a whole turn of the loop, and the same instance accepted the next caller'

@@ -66,25 +66,33 @@ namespace MessageFoundry.NetHelper
                 Log.Info("listening on " + PipePath);
                 while (true)
                 {
-                    if (!Accept(pipe))
-                    {
-                        continue;
-                    }
-
-                    try
-                    {
-                        Serve(pipe, config);
-                    }
-                    catch (IOException ex)
-                    {
-                        // The caller went away. An operation that already ran stays applied and was logged.
-                        Log.Warn("connection dropped: " + ex.Message);
-                    }
-                    finally
-                    {
-                        Reset(pipe);
-                    }
+                    ServeOne(pipe, config);
                 }
+            }
+        }
+
+        // One turn of Run's loop: accept a caller, serve it, and return the pipe to listening. A caller that
+        // closed before the accept ends the turn with nothing served. Split out of Run so that
+        // tests/accept-dropped-caller.ps1 can drive a whole turn on a pipe of its own.
+        private static void ServeOne(NamedPipeServerStream pipe, HelperConfig config)
+        {
+            if (!Accept(pipe))
+            {
+                return;
+            }
+
+            try
+            {
+                Serve(pipe, config);
+            }
+            catch (IOException ex)
+            {
+                // The caller went away. An operation that already ran stays applied and was logged.
+                Log.Warn("connection dropped: " + ex.Message);
+            }
+            finally
+            {
+                Reset(pipe);
             }
         }
 
