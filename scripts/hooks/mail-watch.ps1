@@ -80,6 +80,12 @@ param(
 
 $ErrorActionPreference = 'SilentlyContinue'
 
+# This watcher's own start time, the cutoff the arm-time snapshot below uses. The PROCESS start, not
+# the moment this line runs, so the window it opens includes pwsh's own startup: an earlier cutoff
+# can only turn a skip into a duplicate, never an arrival into a skip.
+$startUtc = [DateTime]::UtcNow
+try { $startUtc = [System.Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime() } catch { }
+
 try {
     # THE BOX IS KEYED EXACTLY AS THE DRAIN KEYS IT: on the worktree the session STARTED in, read from
     # its pin by the one helper both hooks use (scripts/hooks/_hookinput.ps1), never on the payload's
@@ -174,10 +180,17 @@ try {
     # show (and at Stop, to consume), and
     # the drain writes its shown-markers only after it emits, a step whose time grows on a shared root.
     # So a watcher that tested shown-markers alone would race it and could spend its one shot, mid-turn,
-    # on mail the prompt is already showing. Instead every file present at arm time is skipped, and only
+    # on mail the prompt is already showing. Instead a file present at arm time is skipped, and only
     # an ARRIVAL wakes the session. A timed sleep would only narrow that race, never close it. The cost:
     # a skipped file that this boundary's drain does not show (over its caps, say) waits for the next
     # boundary's drain rather than waking the session.
+    #
+    # DUPLICATES OVER LOSS AT THE CUTOFF (Manager decision d20261129T062131653-5f1d2f). Mail can land
+    # while this watcher is arming, after the boundary's drain listed the inbox but before this
+    # snapshot did. Skipping it would leave it to the NEXT boundary, which for an idle session may be
+    # never. So a file is skipped only if its LastWriteTimeUtc is BEFORE this watcher's own start
+    # ($startUtc). A file written at or after that time is an arrival, even when the boundary's drain
+    # listed it too, so mail landing during arming may be shown twice but is never skipped.
     #
     # The drain runs in WAKE MODE (mail-drain.ps1, -Wake): it consumes nothing whatever the event, shows
     # only the arrivals named to it, writes the delivery itself, and marks only what that delivery
@@ -193,7 +206,9 @@ try {
     if ($armEvent -in @('UserPromptSubmit', 'Stop')) {
         foreach ($oldKey in $oldKeys) { Move-LegacyInbox -Root $root -Key $key -LegacyKey $oldKey }
         if (Test-Path -LiteralPath $inboxDir) {
-            foreach ($f in @(Get-ChildItem -LiteralPath $inboxDir -Filter *.json -File -EA SilentlyContinue)) { [void]$skip.Add($f.Name) }
+            foreach ($f in @(Get-ChildItem -LiteralPath $inboxDir -Filter *.json -File -EA SilentlyContinue)) {
+                if ($f.LastWriteTimeUtc -lt $startUtc) { [void]$skip.Add($f.Name) }
+            }
         }
     }
 

@@ -7,6 +7,9 @@ event's own drain. The properties pinned here, each with a control where one is 
 
 - Mail already in the inbox at arm time is the prompt drain's, so it must not spend the one-shot
   watcher. The control is the same mail with no event, which still wakes (the earlier behaviour).
+  The cutoff is the watcher's own start time, not the listing: a file in the arm-time listing whose
+  write time is at or after that start is an arrival, so mail landing during arming may be shown
+  twice but is never skipped.
 - A wake leads with a line saying it is a wake, because the drain's UserPromptSubmit frame says the
   mail arrived before the prompt. The drain stays non-consuming, so a wake that never reaches the
   session leaves the mail in the inbox for the next drain.
@@ -114,6 +117,45 @@ def test_mail_waiting_at_a_turn_boundary_arming_does_not_wake(
     rc, err = _finish(_start(repo, event, max_wait=5))
     assert rc == 0, err
     assert "already waiting" not in err
+
+
+def _set_write_time(repo_path: Path, offset_seconds: float) -> None:
+    """Set every inbox file's write time ``offset_seconds`` from now, before the watcher starts."""
+    stamp = time.time() + offset_seconds
+    boxes = list((mail_root(repo_path) / "box").glob("*"))
+    assert len(boxes) == 1, boxes
+    files = list((boxes[0] / "inbox").glob("*.json"))
+    assert files, "seed wrote nothing"
+    for f in files:
+        os.utime(f, (stamp, stamp))
+
+
+@pytest.mark.parametrize("event", ["UserPromptSubmit", "Stop"])
+def test_a_file_written_after_the_watcher_starts_wakes_even_if_present_at_arm_time(
+    repo: Path, tmp_path: Path, event: str
+) -> None:
+    """Duplicates over loss (Manager decision d20261129T062131653-5f1d2f).
+
+    Mail landing while the watcher arms is in the arm-time listing, but its write time is not before
+    the watcher's own start. A write time in the future stands in for that race deterministically:
+    the file is present when the snapshot runs and still counts as an arrival.
+    """
+    seed(repo, tmp_path, [{"body": "landed while arming"}])
+    _set_write_time(repo, 120)
+    rc, err = _finish(_start(repo, event, max_wait=15))
+    assert rc == 2, err
+    assert "landed while arming" in err, err
+
+
+@pytest.mark.parametrize("event", ["UserPromptSubmit", "Stop"])
+def test_control_a_file_written_before_the_watcher_starts_does_not_wake(
+    repo: Path, tmp_path: Path, event: str
+) -> None:
+    seed(repo, tmp_path, [{"body": "written before"}])
+    _set_write_time(repo, -120)
+    rc, err = _finish(_start(repo, event, max_wait=5))
+    assert rc == 0, err
+    assert "written before" not in err
 
 
 def _wait_owned_by(repo_path: Path, proc: subprocess.Popen[str]) -> None:

@@ -240,8 +240,8 @@ param(
     #     to expired/, as at every event, since no drain may show it.
     #   - Its receipts and marks name the event as "wake@<event>", so a reader can tell a wake's
     #     shown-held from a boundary drain's.
-    #   - ONLY THE FILES -WakeNames NAMES ARE CANDIDATES: the arrivals the watcher saw. Mail that was
-    #     already waiting when the watcher armed is its arming drain's to show, not a wake's.
+    #   - ONLY THE FILES -WakeNames NAMES ARE CANDIDATES: the arrivals the watcher saw. Mail written
+    #     before the watcher started is its arming drain's to show, not a wake's.
     #   - THE DELIVERY IS WRITTEN BY THIS PROCESS, to the -WakeOut file the watcher names (to stderr
     #     when none is named), and exit 2 says it was. The markers are written only after that write
     #     succeeded, and only for the messages it rendered. They are NOT proof the session saw it: the
@@ -1973,8 +1973,10 @@ try {
     # --- Build the injection. The framing is load-bearing, not decoration.
     $lines = @()
     # A WAKE SAYS SO FIRST. No prompt came with it, and the watcher was armed at a turn boundary, so
-    # every message here arrived after the drain that ran there. The arrival-time claim is no stronger
-    # than that: the watcher names files it did not see at arm time.
+    # every message here was written at or after the watcher started. The arrival-time claim is no
+    # stronger than that: the watcher names files whose write time is not before its own start, so a
+    # file written while it was arming may also have been shown by that boundary's drain (duplicates
+    # over loss; mail-watch.ps1, "DUPLICATES OVER LOSS AT THE CUTOFF").
     if ($Wake) {
         $lines += "[mefor-mail] WAKE: mail-watch woke this session to show mail that arrived after it was" +
         " armed, at the last prompt or turn end. No prompt came with it, and nothing below is a prompt or" +

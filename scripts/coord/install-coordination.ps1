@@ -419,9 +419,12 @@ $WIRING = @(
     # wake costs an extra model turn, and that turn's Stop drain then re-renders the same mail as it
     # consumes it, because a wake shows and holds rather than consuming; output at Stop re-invokes the
     # model, so that re-render is likely a second extra turn; an arrival DURING a turn wakes the running
-    # session mid-turn, for mail the turn's own Stop drain would have shown; mail waiting when a watcher
-    # arms is that boundary's drain's, so mail it leaves over its caps waits for the next boundary
-    # rather than waking anyone; and an idle stretch longer than 900s has no watcher after that. A
+    # session mid-turn, for mail the turn's own Stop drain would have shown; mail written before a
+    # watcher starts is that boundary's drain's, so mail it leaves over its caps waits for the next
+    # boundary rather than waking anyone; mail written at or after the watcher starts is an arrival even
+    # when that boundary's drain also listed it, so mail landing while the watcher arms may be shown
+    # twice, once by the drain and once by a wake (Manager decision d20261129T062131653-5f1d2f,
+    # duplicates over loss); and an idle stretch longer than 900s has no watcher after that. A
     # synchronous run of this hook would hold the prompt or the stop, and its exit 2 would block it;
     # the async pair is what is meant to prevent that.
     #
