@@ -22,8 +22,9 @@ and timeouts. Removing or changing a source handler affects the next call.
 The bridge combines context. Among the hooks of one event that complete, it keeps
 a `hookSpecificOutput.permissionDecision` of deny over ask or allow, and a
 top-level `decision: block` or `continue: false` over later hooks.
-PermissionRequest's `hookSpecificOutput.decision` is not ranked: the last hook
-that sets it wins, so a later allow replaces an earlier deny. For how the other
+PermissionRequest's `hookSpecificOutput.decision` is ranked by its `behavior`:
+deny over a malformed or unknown decision, and either over allow, so a later
+allow never replaces an earlier deny. For how the other
 `hookSpecificOutput` keys merge, see `merge_output` in `scripts/codex/bridge.py`.
 The known gap below covers a fault.
 
@@ -35,7 +36,9 @@ adapter; alias matching alone cannot translate an edit payload.
 New event types appear as unmapped at startup. Unsupported handler types and
 failed commands report errors. The bridge does not silently claim they ran.
 A failed SessionStart hook, exit 2 included, is reported in `systemMessage` and
-the other hooks' context is kept, as in Claude Code.
+the other hooks' context is kept, as in Claude Code. So is a malformed
+SessionStart hook entry or matcher group, and a hook timeout that is not a
+positive number. On other events these still fail the event.
 
 The bridge does not fail closed on a fault; this is a known gap. At least these
 end the bridge or its launcher with a non-zero exit, and no deny or block
@@ -48,8 +51,8 @@ that 1 is not measured here. The assumed behaviour is that Codex treats an exit
 other than 0 or 2 as a non-blocking error, so the event is not blocked: a
 PreToolUse fault lets the tool run, a PostToolUse fault loses the event's
 feedback, and an event with no tool, such as Stop or UserPromptSubmit, proceeds.
-A hook's deliberate exit 2 leaves the registered line as 2 when it is run
-directly, because `invoke.ps1` ends its process with 2 for it.
+On any event but SessionStart, a hook's deliberate exit 2 leaves the registered
+line as 2 when it is run directly, because `invoke.ps1` ends its process with 2 for it.
 Whether Codex's own launcher keeps that 2 is unverified; an outer
 `pwsh -Command` shell would report it as 1.
 

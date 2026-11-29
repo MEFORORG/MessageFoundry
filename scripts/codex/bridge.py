@@ -12,6 +12,7 @@ import argparse
 import base64
 import functools
 import json
+import math
 import os
 import re
 import shutil
@@ -175,6 +176,16 @@ class HookBlocked(Exception):
     """A hook exited 2."""
 
 
+def _positive_seconds(value: object) -> bool:
+    """A timeout that is a real, finite, positive number of seconds; a bool is not one."""
+    return (
+        isinstance(value, int | float)
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )
+
+
 def outer_timeout(root: Path, event: str) -> float:
     """The timeout .codex/config.toml gives the bridge's own entry for this event, or the default."""
     try:
@@ -187,14 +198,23 @@ def outer_timeout(root: Path, event: str) -> float:
             and isinstance(hook.get("timeout"), int | float)
             and not isinstance(hook.get("timeout"), bool)
         ]
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, AttributeError) as exc:
-        # The bridge never needed this file before; an unreadable one must not fail every event.
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError, AttributeError, TypeError) as exc:
+        # The bridge never needed this file before; an unreadable or wrongly shaped one must not
+        # fail every event.
         print(
             f"Codex bridge: .codex/config.toml unreadable, using the default: {exc}",
             file=sys.stderr,
         )
         return DEFAULT_OUTER_TIMEOUT
-    return min(timeouts, default=DEFAULT_OUTER_TIMEOUT)
+    # A cap of zero or less, or one that is not finite, is no budget Codex could keep.
+    usable = [value for value in timeouts if _positive_seconds(value)]
+    if len(usable) != len(timeouts):
+        print(
+            "Codex bridge: .codex/config.toml gives the bridge a timeout that is not a positive "
+            "finite number; that entry is ignored",
+            file=sys.stderr,
+        )
+    return min(usable, default=DEFAULT_OUTER_TIMEOUT)
 
 
 def find_bash() -> str:
@@ -211,9 +231,11 @@ def find_bash() -> str:
         # git.exe sits at several depths. bin/bash.exe first: it is the wrapper Git for Windows
         # launches, which puts /usr/bin on PATH. usr/bin/bash.exe started directly does not, so a
         # hook's own `bash` or coreutils could then resolve elsewhere, WSL's bash.exe included.
-        # Up to the install root only; a walk to the drive root would try C:\bin, which any user
-        # may create.
+        # Up to the install root only, and never the drive root itself, even for a git.exe one or
+        # two levels below it: that would try C:\bin, which any user may create.
         for parent in Path(git).resolve().parents[:3]:
+            if parent.parent == parent:
+                break
             candidates += [parent / "bin/bash.exe", parent / "usr/bin/bash.exe"]
     # System32's and WindowsApps' bash.exe launch WSL, which does not see this environment.
     if found and not re.search(r"[\\/](system32|windowsapps)[\\/]", found, re.IGNORECASE):
@@ -268,12 +290,17 @@ def run_hook(
         stdout, stderr = process.communicate(json.dumps(payload), timeout=timeout)
     except subprocess.TimeoutExpired:
         if os.name == "nt":
-            subprocess.run(  # nosec B603 B607 - fixed command, our own child's pid
-                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                capture_output=True,
-                timeout=10,
-                check=False,
-            )
+            try:
+                subprocess.run(  # nosec B603 B607 - fixed command, our own child's pid
+                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                # The direct child is still killed below, and the hook's own timeout, not this
+                # error, still reaches the caller.
+                print(f"Codex bridge: taskkill failed: {exc}", file=sys.stderr)
         process.kill()
         try:
             process.communicate(timeout=KILL_DRAIN_TIMEOUT)
@@ -319,7 +346,7 @@ def merge_output(result: dict, update: dict) -> None:
         for key, value in source.items():
             if key == "additionalContext":
                 target[key] = "\n".join(filter(None, (target.get(key), value)))
-            elif key not in ("permissionDecision", "permissionDecisionReason"):
+            elif key not in ("permissionDecision", "permissionDecisionReason", "decision"):
                 target[key] = value
         ranks = {None: 0, "allow": 1, "ask": 2, "deny": 3}
         if ranks.get(source.get("permissionDecision"), 0) > ranks.get(
@@ -328,6 +355,28 @@ def merge_output(result: dict, update: dict) -> None:
             target["permissionDecision"] = source["permissionDecision"]
             if "permissionDecisionReason" in source:
                 target["permissionDecisionReason"] = source["permissionDecisionReason"]
+        # PermissionRequest's decision is an object whose behavior is allow or deny. A later hook's
+        # allow must never replace an earlier deny. An unrecognised decision outranks an allow, so
+        # a malformed answer is passed on for Codex to reject rather than overwritten by an allow.
+        if "decision" in source and _behavior_rank(source["decision"]) > _behavior_rank(
+            target.get("decision")
+        ):
+            target["decision"] = source["decision"]
+
+
+def _behavior_rank(decision: object) -> int:
+    if decision is None:
+        return 0
+    behavior = decision.get("behavior") if isinstance(decision, dict) else None
+    return {"allow": 1, "deny": 3}.get(behavior, 2) if isinstance(behavior, str) else 2
+
+
+def _hook_label(hook: object) -> str:
+    """The hook's command line for a fault message; a malformed entry is named as it stands."""
+    try:
+        return " ".join(str(part) for part in (hook["command"], *hook.get("args", [])))  # type: ignore[index,attr-defined]
+    except (KeyError, TypeError, AttributeError):
+        return repr(hook)
 
 
 def dispatch(root: Path, payload: dict) -> dict:
@@ -371,27 +420,41 @@ def dispatch(root: Path, payload: dict) -> dict:
         }
     )
     for group in config.get("hooks", {}).get(event, []):
-        matcher = group.get("matcher", "")
-        if matcher not in ("", "*") and not any(
-            re.search(matcher, value) for value in discriminator
-        ):
+        try:
+            matcher = group.get("matcher", "")
+            if matcher not in ("", "*") and not any(
+                re.search(matcher, value) for value in discriminator
+            ):
+                continue
+            hooks = list(group.get("hooks", []))
+        except (AttributeError, TypeError, re.error) as exc:
+            # A malformed matcher group is as non-blocking at SessionStart as a failed hook.
+            if event != "SessionStart":
+                raise
+            message = f"Codex bridge: SessionStart hook group {group!r} is malformed: {exc}"
+            print(message, file=sys.stderr)
+            merge_output(result, {"systemMessage": message})
             continue
-        for hook in group.get("hooks", []):
-            if hook.get("type") != "command" or hook.get("async"):
-                raise ValueError(
-                    f"Unsupported Claude hook transport: {hook.get('type')}, async={hook.get('async', False)}"
-                )
-            if deadline is None:
-                # Read only once a hook will run, so an event with none skips the file. The margin
-                # never takes more than half the budget, or a short cap would run nothing.
-                cap = outer_timeout(root, event)
-                deadline = time.monotonic() + cap - min(OUTER_TIMEOUT_MARGIN, cap / 2)
+        for hook in hooks:
             try:
+                # Inside the try, so a malformed entry at SessionStart keeps every other hook's
+                # context, as a failed one does.
+                if hook.get("type") != "command" or hook.get("async"):
+                    raise ValueError(
+                        f"Unsupported Claude hook transport: {hook.get('type')}, async={hook.get('async', False)}"
+                    )
+                if deadline is None:
+                    # Read only once a hook will run, so an event with none skips the file. The
+                    # margin never takes more than half the budget, or a short cap would run nothing.
+                    cap = outer_timeout(root, event)
+                    deadline = time.monotonic() + cap - min(OUTER_TIMEOUT_MARGIN, cap / 2)
                 argv = hook_argv(root, hook)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(argv, 0)
                 limit = hook.get("timeout", 30)
+                if limit is not None and not _positive_seconds(limit):
+                    raise ValueError(f"Claude hook timeout must be a positive number: {limit!r}")
                 completed = run_hook(
                     argv, payload, root, env, remaining if limit is None else min(limit, remaining)
                 )
@@ -400,7 +463,15 @@ def dispatch(root: Path, payload: dict) -> dict:
                 if completed.returncode == 2:
                     raise HookBlocked(completed.stderr or "Claude hook blocked this event")
                 completed.check_returncode()
-            except (OSError, ValueError, subprocess.SubprocessError, HookBlocked) as exc:
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+                subprocess.SubprocessError,
+                HookBlocked,
+            ) as exc:
                 # A failed SessionStart hook, exit 2 included, is a non-blocking error in Claude
                 # Code: the session starts with every other hook's context. Elsewhere it propagates.
                 # Run as `python bridge.py hook` or `pwsh -File invoke.ps1 hook`, a hook's exit 2
@@ -408,7 +479,7 @@ def dispatch(root: Path, payload: dict) -> dict:
                 # docs/CODEX.md states what the registered line returns.
                 if event != "SessionStart":
                     raise
-                label = " ".join(str(part) for part in (hook["command"], *hook.get("args", [])))
+                label = _hook_label(hook)
                 message = f"Codex bridge: SessionStart hook {label!r} failed: {exc}"
                 print(message, file=sys.stderr)
                 merge_output(result, {"systemMessage": message})
