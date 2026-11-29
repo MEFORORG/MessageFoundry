@@ -19,10 +19,8 @@ from messagefoundry.config.settings import LoggingSettings
     [
         "255.255.255.255",
         "255.255.255.255.",
-        "[255.255.255.255]",
         # Code review round 1: the IPv4-mapped spelling reaches the same IPv4 send.
         "::ffff:255.255.255.255",
-        "[::ffff:255.255.255.255]",
     ],
 )
 def test_the_limited_broadcast_address_is_refused(host: str) -> None:
@@ -30,6 +28,14 @@ def test_the_limited_broadcast_address_is_refused(host: str) -> None:
         LoggingSettings(forward_host=host)
     text = str(ei.value)
     assert "[logging].forward_host" in text and "broadcast" in text
+
+
+@pytest.mark.parametrize("host", ["[255.255.255.255]", "[::ffff:255.255.255.255]"])
+def test_a_bracketed_broadcast_address_stays_refused(host: str) -> None:
+    """BACKLOG #5915 step 8 refuses every bracketed forward_host at its field check, which runs
+    before this broadcast check, so these spellings are still refused, for their brackets."""
+    with pytest.raises(ValidationError, match=r"\[logging\]\.forward_host is written in brackets"):
+        LoggingSettings(forward_host=host)
 
 
 @pytest.mark.parametrize(

@@ -426,7 +426,7 @@ the [ADR 0154 amendment of 2026-11-04](adr/0154-synchronous-captured-downstream-
 
 | Setting | Dir | Default | Meaning |
 |---------|-----|---------|---------|
-| `host` | out | — (required) | the downstream peer to dial. **Inbound takes no host** — passing one is a wiring error; the listen interface is the service-level `[inbound].bind_host` (see below). |
+| `host` | out | — (required) | the downstream peer to dial. **Inbound takes no host** — passing one is a wiring error; the listen interface is the service-level `[inbound].bind_host` (see below). Write an IPv6 address bare, as `::1`: a `host` written in brackets, such as `[::1]`, is refused on every connector, and so is a bracketed `bind_address` ([CONFIGURATION.md `[egress]`](CONFIGURATION.md#egress) says when and why). |
 | `port` | both | — (required) | bind/connect port |
 | `encoding` | both | `utf-8` | charset used for MLLP framing. **In:** [one rule](#an-inbound-encoding-follows-one-rule-on-every-source) |
 | `max_connections` | in | `256` | cap on concurrent client connections (connection-flood guard). Counts **sockets, not hosts** — see `max_connections_per_host` below for the peer-scoped term. `None`/`0` = unlimited. |
