@@ -1164,8 +1164,8 @@ names, meant to be de-identified first, and `reconcile/capture.py` records whate
 sends it. So what the harness carries is only as clean as what its operator gives it.
 
 It holds at least four of the classes above, and one of its own. This section is a floor, not a
-full list. No harness module imports `ctypes`, or an archive or compression library, itself. That
-is a claim about imports only. At least `sinks/dimse.py` inflates a compressed data set a peer
+full list. No harness module imports an archive or compression library itself. That is a claim
+about imports only. At least `sinks/dimse.py` inflates a compressed data set a peer
 sends it, through the engine's own bounded inflate helper.
 
 **Process starts.** 8 harness modules start a process, each from an argument list:
@@ -1228,6 +1228,12 @@ real messages, so never point one at them.
   code runs. What holds it is the permissions on the folder the harness is installed in, and
   nothing else.
 - `acceptance/probes.py` imports `pyodbc`, by a name fixed in the code, to list the ODBC drivers.
+
+**Native library calls.** 1 harness module imports `ctypes`:
+
+- `sinks/file.py` loads `kernel32` by name, on Windows only, and calls its
+  `GetFinalPathNameByHandleW` on the handle of each file it has read, to judge the file by where
+  that handle really is. It passes the call a buffer it sizes itself, and reads no other symbol.
 
 **Config modules.** 1 harness module calls the engine's config loader in its own process:
 
@@ -1357,9 +1363,9 @@ reads the code and fails when one of these no longer matches it:
   when a file its `innerHTML` sentence names is missing or writes no HTML into its page;
 - section 10: the count of HTML writes. It also checks that the console's Python starts no
   process, imports no `ctypes` or archive library, and imports nothing by name;
-- section 11: the harness's process-start table and its form column, the import-by-name list and
-  the config-loader list, each with its count, and the parser table. A new `ctypes` or archive
-  import under `harness/` fails too. So does a new assignment to an attribute of an imported
+- section 11: the harness's process-start table and its form column, the import-by-name list,
+  the config-loader list and the native-library list, each with its count, and the parser table. A
+  new archive import under `harness/` fails too. So does a new assignment to an attribute of an imported
   module, or one the section does not name.
 
 The checks read TypeScript and JavaScript by pattern, so a call named in a trailing comment counts.
