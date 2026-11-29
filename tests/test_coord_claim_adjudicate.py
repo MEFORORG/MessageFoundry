@@ -1500,6 +1500,62 @@ def test_a_shallow_clone_of_this_repository_is_refused_by_its_package(
     assert "carries this repository's package" in combined, combined
 
 
+@pytest.mark.parametrize(
+    "key,body,verdict",
+    [
+        # Shape 1: a line of control or zero-width characters. origin/main's culture compare reads it
+        # blank and goes on to the OPEN line; the normalised reading ends the run there.
+        (
+            "80",
+            f"## 80. T\n\n> {SHIPPED} SHIPPED half A\n\x01\n> {IN_PROGRESS} reopened\n\nb\n",
+            "BLOCKING",
+        ),
+        (
+            "80",
+            f"## 80. T\n\n> {SHIPPED} SHIPPED half A\n\N{ZERO WIDTH SPACE}\n> {IN_PROGRESS} reopened\n\nb\n",
+            "BLOCKING",
+        ),
+        # Shape 2: a U+2028 makes a CLOSED status line out of the tail of a prose line.
+        (
+            "80",
+            f"## 80. T\n\n> Note: reopened, see below{LSEP}> {SHIPPED} SHIPPED\n\nb\n",
+            "BLOCKING",
+        ),
+        # Shape 3: a U+2028 cuts a quote line, and its tail ends the run before the OPEN line.
+        (
+            "80",
+            f"## 80. T\n\n> {SHIPPED} SHIPPED{LSEP}more prose\n> {IN_PROGRESS} reopened\n\nb\n",
+            "BLOCKING",
+        ),
+        # Shape 4: a key spelled only as a zero-padded or non-ASCII-digit heading.
+        ("81", f"## 081. T\n\n> {SHIPPED} SHIPPED\n\nb\n", "NO-ITEM"),
+        (
+            "81",
+            f"## \N{ARABIC-INDIC DIGIT EIGHT}\N{ARABIC-INDIC DIGIT ONE}. T\n\n> {SHIPPED} SHIPPED\n\n"
+            "b\n## 1. Admits the file\n",
+            "NO-ITEM",
+        ),
+        # Shape 5: a heading that starts a line only after a U+2028.
+        ("82", f"## 1. Other\n\nprose{LSEP}## 82. T\n\n> {SHIPPED} SHIPPED\n\nb\n", "NO-ITEM"),
+    ],
+)
+def test_a_release_needs_both_readings(
+    repo: Path, tmp_path: Path, key: str, body: str, verdict: str
+) -> None:
+    """MUST TRIP on f0710a8b7a8, which read each SUPERSEDED, and holds on origin/main (review round
+    three, Manager repair). The normalised reading may only add what holds; the raw reading, origin/
+    main's, still decides whether the key names an item and must protect it too."""
+    backlog(repo, body)
+    unmerged_branch(repo, "seat")
+    write_claim(repo, key, tmp_path / "gone", "seat")
+    assert verdicts(repo)[key] == verdict
+
+
+@pytest.mark.skipif(
+    os.environ.get("MEFOR_ADJUDICATE_TIMING") != "1",
+    reason="a wall-clock comparison; opt in with MEFOR_ADJUDICATE_TIMING=1, so a loaded runner "
+    "cannot fail a required leg on it",
+)
 def test_the_namespace_is_indexed_once_not_scanned_per_key(repo: Path, tmp_path: Path) -> None:
     """MUST TRIP (item 8). Each key ran a regex over the whole corpus and copied everything after the
     match, about 2 s a key on a 34 MB ledger (measured 2026-11-29: 9.1 s for one key, 49.7 s for

@@ -364,16 +364,25 @@ if (-not $backlogFiles.Count) {
 # source either. A file that could not be READ refuses too: dropping it silently would turn its
 # items into NO-ITEM the same way. The test is the index below: a file joins when it gave an item.
 #
-# ONE SET OF LINES FOR EVERY RULE BELOW. owed_ledger_acts.py splits the ledger with Python's
-# splitlines(), which breaks at U+2028, U+2029, U+0085, \v, \f and \x1c-\x1e as well as \r and \n.
-# Each such break becomes `\n` here once, at load, so the heading index, the banner run and the
-# status lines all read the lines that file reads; a heading or a status line after a U+2028 is a
-# line of its own there and here alike.
+# TWO READINGS, AND A RELEASE NEEDS BOTH (BACKLOG #5480, Manager repair after review round three).
+#
+# RAW is origin/main's reading: the text split on `\n` only, PowerShell's blank test, and a key that
+# matches a heading's digits exactly as written. NORMALISED is owed_ledger_acts.py's: Python's
+# splitlines() breaks (U+2028, U+2029, U+0085, \v, \f, \x1c-\x1e, as well as \r and \n) turned into
+# `\n` once at load, Python's blank test, and headings keyed by numeric value.
+#
+# Each reading is right where the other is not, and each alone released open work somewhere the
+# other held it: the raw one past a U+2028 that hides an OPEN line, the normalised one where a
+# control-character line ends the banner run early or a U+2028 makes a CLOSED line. So the raw
+# reading alone decides whether the key names an item at all -- no new key, none origin/main read
+# NO-ITEM -- and the normalised reading may only ADD copies and lines that hold. An item supersedes
+# only when every copy in BOTH readings protects it.
 $LINE_BREAK = [regex]'\r\n|[\n\r\v\f\x1c\x1d\x1e\x85  ]'
-$loaded = [ordered]@{}
+$loaded = @{ raw = [ordered]@{}; norm = [ordered]@{} }
 foreach ($bf in $backlogFiles) {
     $text = (Invoke-NamespaceGit $ledgerRoot @('show', "${ledgerSha}:$bf") "${ledgerRef}:$bf in $ledgerRoot" "only partly read") -join "`n"
-    $loaded[$bf] = $LINE_BREAK.Replace($text, "`n")
+    $loaded.raw[$bf] = $text
+    $loaded.norm[$bf] = $LINE_BREAK.Replace($text, "`n")
 }
 
 # EVERY ITEM HEADING, INDEXED ONCE (BACKLOG #5480 item 8). A per-key regex over the whole corpus,
@@ -392,43 +401,48 @@ foreach ($bf in $backlogFiles) {
 # item's. `^##\s` then `\s*\d+\.\s` is the per-key pattern `^##\s+N\.\s` split in two. A
 # `Regex.Match(text, startat)` per heading was tried first and rescanned the text from each start.
 #
-# KEYED BY THE NUMBER, NOT ITS SPELLING. owed_ledger_acts.py keys a row by int(), so `## 079.` and
-# `## 79.` are copies of one row there, and the every-copy rule must see both here too. Each digit is
-# read as its value, which int() also does for a non-ASCII decimal digit, and leading zeros are
-# dropped -- from the heading and from the claim's key alike.
+# KEYED BY THE NUMBER IN THE NORMALISED READING, BY ITS SPELLING IN THE RAW ONE. owed_ledger_acts.py
+# keys a row by int(), so `## 079.` and `## 79.` are copies of one row there; the normalised index
+# reads each digit as its value, as int() does for a non-ASCII decimal digit, and drops leading
+# zeros. The raw index keeps the digits as written, origin/main's key, so a spelling origin/main
+# never matched cannot make a key resolve.
 function ConvertTo-ItemNumber([string]$Digits) {
     $t = (-join @(foreach ($c in $Digits.ToCharArray()) { [int][char]::GetNumericValue($c) })).TrimStart('0')
     if ($t) { $t } else { '0' }
 }
-$itemIndex = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]]::new([StringComparer]::Ordinal)
 $heading = [regex]'(?m)^##\s(?:\s*(?<n>\d+)\.\s)?'
-$corpus = @{}
-foreach ($f in $loaded.Keys) {
-    $text = $loaded[$f]
-    $starts = [System.Collections.Generic.List[int]]::new()
-    $items = [System.Collections.Generic.List[object]]::new()
-    foreach ($h in $heading.Matches($text)) {
-        $starts.Add($h.Index)
-        if ($h.Groups['n'].Success) { $items.Add($h) }
-    }
-    if (-not $items.Count) { continue }
-    $corpus[$f] = $text
-    foreach ($m in $items) {
-        # The block runs to the first heading starting at or after this heading's own end.
-        $j = $starts.BinarySearch($m.Index + $m.Length)
-        if ($j -lt 0) { $j = -bnot $j }
-        $end = if ($j -lt $starts.Count) { $starts[$j] } else { $text.Length }
-        $n = ConvertTo-ItemNumber $m.Groups['n'].Value
-        if (-not $itemIndex.ContainsKey($n)) { $itemIndex[$n] = [System.Collections.Generic.List[object]]::new() }
-        $itemIndex[$n].Add([pscustomobject]@{ File = $f; Start = $m.Index; Length = $end - $m.Index })
+$itemIndex = @{}
+$corpus = @{ raw = @{}; norm = @{} }
+foreach ($mode in 'raw', 'norm') {
+    $itemIndex[$mode] = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]]::new([StringComparer]::Ordinal)
+    foreach ($f in $loaded[$mode].Keys) {
+        $text = $loaded[$mode][$f]
+        $starts = [System.Collections.Generic.List[int]]::new()
+        $items = [System.Collections.Generic.List[object]]::new()
+        foreach ($h in $heading.Matches($text)) {
+            $starts.Add($h.Index)
+            if ($h.Groups['n'].Success) { $items.Add($h) }
+        }
+        if (-not $items.Count) { continue }
+        $corpus[$mode][$f] = $text
+        foreach ($m in $items) {
+            # The block runs to the first heading starting at or after this heading's own end.
+            $j = $starts.BinarySearch($m.Index + $m.Length)
+            if ($j -lt 0) { $j = -bnot $j }
+            $end = if ($j -lt $starts.Count) { $starts[$j] } else { $text.Length }
+            $n = if ($mode -eq 'raw') { $m.Groups['n'].Value } else { ConvertTo-ItemNumber $m.Groups['n'].Value }
+            if (-not $itemIndex[$mode].ContainsKey($n)) { $itemIndex[$mode][$n] = [System.Collections.Generic.List[object]]::new() }
+            $itemIndex[$mode][$n].Add([pscustomobject]@{ File = $f; Start = $m.Index; Length = $end - $m.Index })
+        }
     }
 }
-if (-not $corpus.Count) {
+# A file joins the corpus, as origin/main admitted it, when its RAW text holds an item heading.
+if (-not $corpus.raw.Count) {
     throw ("no backlog item heading found in the backlog file(s) on $ledgerRef ($ledgerSha) in " +
         "$ledgerRoot ($($backlogFiles -join ', ')), so there is no ledger there to adjudicate any " +
         "key against. Refusing rather than report every key NO-ITEM.$remedy")
 }
-$corpusFiles = @($corpus.Keys | Sort-Object)
+$corpusFiles = @($corpus.raw.Keys | Sort-Object)
 
 # The status vocabulary is backlog_status_check.py's, not this file's, restated as
 # owed_ledger_acts.py restates it; tests/test_coord_claim_adjudicate.py holds the codepoints equal to
@@ -467,9 +481,13 @@ foreach ($cp in @(0x26A0, 0x1F6E0, 0x1F4CC, 0x1F4D0, 0x2B06, 0x1F50E, 0x1F7E2, 0
 # costs a stale claim and a closed one misread costs a duplicate build.
 $BANNER_SHAPE = [regex]'^(?<ind>\s*)>\s(?<g>[\uD800-\uDBFF][\uDC00-\uDFFF]|[^\x00-\x7F])\uFE0F?(?<sp>[ \t])?'
 
-# Blank as Python's strip() reads it: .NET whitespace, plus \x1f, which Python counts and .NET does
-# not (\x1c-\x1e are line breaks by now).
-function Test-BlankLine([string]$Line) { -not ($Line -creplace '[\s\x1f]', '') }
+# Blank, per reading. NORMALISED: as Python's strip() reads it, .NET whitespace plus \x1f, which
+# Python counts and .NET does not (\x1c-\x1e are line breaks by then). RAW: origin/main's own test,
+# a culture-aware compare that also reads a line of control or zero-width characters as blank.
+function Test-BlankLine([string]$Line, [string]$Mode) {
+    if ($Mode -eq 'raw') { return ($Line.Trim() -eq '') }
+    -not ($Line -creplace '[\s\x1f]', '')
+}
 
 # A do-not-rebuild banner is prose, so it is matched on the few phrasings that assert the LANDING
 # ITSELF. A bare "do not build" is deliberately absent: a note reading "DO NOT BUILD half B" is
@@ -483,19 +501,20 @@ $LANDED_BANNER = @(
     'HAS LANDED ON `?origin/main'
 )
 
-function Get-ItemBlock([string]$ItemKey) {
-    # Every block the key names, each with the file it came from; empty when it names none. Only a
-    # whole-number key can name a backlog item; anything else belongs to a different namespace and
-    # must not be pattern-matched into this one.
+function Get-ItemBlock([string]$ItemKey, [string]$Mode) {
+    # Every block the key names in one reading, each with its file and reading; empty when it names
+    # none. Only a whole-number key can name a backlog item; anything else belongs to a different
+    # namespace and must not be pattern-matched into this one.
     if ($ItemKey -notmatch '^\d+$') { return @() }
+    $lookup = if ($Mode -eq 'raw') { $ItemKey } else { ConvertTo-ItemNumber $ItemKey }
     $hits = $null
-    if (-not $itemIndex.TryGetValue((ConvertTo-ItemNumber $ItemKey), [ref]$hits)) { return @() }
+    if (-not $itemIndex[$Mode].TryGetValue($lookup, [ref]$hits)) { return @() }
     @(foreach ($h in $hits) {
-            [pscustomobject]@{ File = $h.File; Text = $corpus[$h.File].Substring($h.Start, $h.Length) }
+            [pscustomobject]@{ File = $h.File; Mode = $Mode; Text = $corpus[$Mode][$h.File].Substring($h.Start, $h.Length) }
         })
 }
 
-function Get-LeadingQuote([string]$Block) {
+function Get-LeadingQuote([string]$Block, [string]$Mode) {
     # The banner run: the contiguous blockquote lines that OPEN the item, blank lines allowed between
     # quoted paragraphs. Bounded at the first ordinary prose line, because a blockquote deeper in the
     # body is a citation or an aside and is not the item's status.
@@ -509,13 +528,13 @@ function Get-LeadingQuote([string]$Block) {
     for ($i = 1; $i -lt $lines.Count; $i++) {
         $l = $lines[$i]
         if ($l -match '^\s*>') { $out.Add($l); continue }
-        if (Test-BlankLine $l) { continue }
+        if (Test-BlankLine $l $Mode) { continue }
         break
     }
     return ($out -join "`n")
 }
 
-function Get-BannerState([string]$Block) {
+function Get-BannerState([string]$Block, [string]$Mode) {
     # One block's banner state, whether it protects the item, and the observation it rests on.
     #
     # AN OPEN STATUS LINE WINS OVER A LANDING PHRASE (BACKLOG #5480 item 1). A landing phrase is prose,
@@ -539,13 +558,13 @@ function Get-BannerState([string]$Block) {
     # status grammar, so it gets no grammar's benefit of the doubt: `> **PARTIAL** <in-progress glyph>
     # half B open. Half A HAS LANDED ON origin/main; DO NOT REBUILD it.` opens with no status line and
     # is still open work.
-    $lead = Get-LeadingQuote $Block
+    $lead = Get-LeadingQuote $Block $Mode
     $closed = [System.Collections.Generic.List[string]]::new()
     $open = [System.Collections.Generic.List[string]]::new()
     $unknown = [System.Collections.Generic.List[string]]::new()
     $pastVault = $false
     foreach ($l in ($lead -split "`n")) {
-        if (-not (Test-BlankLine $l) -and -not $l.StartsWith('>', [StringComparison]::Ordinal)) { $pastVault = $true }
+        if (-not (Test-BlankLine $l $Mode) -and -not $l.StartsWith('>', [StringComparison]::Ordinal)) { $pastVault = $true }
         $m = $BANNER_SHAPE.Match($l)
         if (-not $m.Success) { continue }
         $g = $m.Groups['g'].Value
@@ -706,7 +725,10 @@ foreach ($f in $files) {
         continue
     }
 
-    $blocks = @(Get-ItemBlock $k)
+    # The raw reading alone says whether the key names an item; the normalised one only adds copies.
+    $rawBlocks = @(Get-ItemBlock $k 'raw')
+    $normBlocks = @(Get-ItemBlock $k 'norm')
+    $blocks = if ($rawBlocks.Count) { @($rawBlocks) + @($normBlocks) } else { @() }
     # @() re-wraps what PowerShell unrolled on return. Without it a SINGLE citation reaches
     # ConvertTo-Json as a bare object rather than a one-element array, so a JSON consumer that
     # iterates `citations` gets field NAMES when there is one hit and records when there are two --
@@ -720,14 +742,16 @@ foreach ($f in $files) {
         continue
     }
 
-    # Every copy is judged, and the first that does not protect the item decides (item 2).
+    # Every copy in both readings is judged, and the first that does not protect the item decides
+    # (item 2). The count is the larger reading's, since each copy stands once in each reading.
     $judged = @(foreach ($b in $blocks) {
-            $s = Get-BannerState $b.Text
+            $s = Get-BannerState $b.Text $b.Mode
             [pscustomobject]@{ File = $b.File; State = $s.State; Why = $s.Why; Protects = $s.Protects }
         })
     $holding = @($judged | Where-Object { -not $_.Protects })
-    $copies = if ($judged.Count -gt 1) {
-        " (the item stands $($judged.Count) times, in " + ((@($judged | ForEach-Object File) | Select-Object -Unique) -join ', ') + ", and every copy is read)"
+    $nCopies = [Math]::Max($rawBlocks.Count, $normBlocks.Count)
+    $copies = if ($nCopies -gt 1) {
+        " (the item stands $nCopies times, in " + ((@($judged | ForEach-Object File) | Select-Object -Unique) -join ', ') + ", and every copy is read)"
     } else { "" }
 
     if (-not $holding.Count) {
