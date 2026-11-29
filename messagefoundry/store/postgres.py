@@ -5532,8 +5532,9 @@ class PostgresStore(ServerCipherWalk):
         ``Exception`` other than a :class:`CipherError`, or a dead-letter or set-aside raises, the
         claimed rows this node still owns ``inflight`` are set aside before the error propagates
         (BACKLOG #5723). A cancellation is not caught, and leaves them ``inflight``, as does a
-        failure of that write, until an expired-lease reclaim, which runs in clustered mode only,
-        or the next start re-pends them."""
+        failure of that write. Single-node, the next start's ``reset_stale_inflight`` re-pends
+        them. In clustered mode that start-time reset is skipped, and the leader's expired-lease
+        reclaim re-pends them instead, once their lease runs out."""
         if limit < 0:
             raise ValueError(f"claim_ready limit must not be negative, got {limit}")
         now = time.time() if now is None else now
@@ -5610,8 +5611,8 @@ class PostgresStore(ServerCipherWalk):
             except Exception as failed:  # noqa: BLE001 -- the claim's own error is the one raised
                 log.error(
                     "could not set aside %d claimed queue row(s) after a failed claim (%s);"
-                    " they stay inflight until an expired-lease reclaim (clustered mode only)"
-                    " or the next start",
+                    " they stay inflight until the next start (single-node) or the leader's"
+                    " expired-lease reclaim (clustered mode, where the start-time reset is skipped)",
                     len(rows),
                     type(failed).__name__,
                 )
@@ -6232,8 +6233,9 @@ class PostgresStore(ServerCipherWalk):
         (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim. If this write fails
         too, its error propagates out of the claim. ``claim_ready`` first tries once more to set
         aside the claimed rows this node still owns ``inflight`` (BACKLOG #5723); in the other
-        per-lane claims, and in ``claim_ready`` when that write fails as well, an expired-lease
-        reclaim, which runs in clustered mode only, or the next start re-pends them."""
+        per-lane claims, and in ``claim_ready`` when that write fails as well, the next start's
+        ``reset_stale_inflight`` re-pends them single-node. In clustered mode that start-time
+        reset is skipped, and the leader's expired-lease reclaim re-pends them instead."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
             " dead-lettered, for a reason the claim could not settle",

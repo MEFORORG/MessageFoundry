@@ -4,7 +4,8 @@
   is not a `CipherError`. The claimed rows still `inflight` (on PostgreSQL, only those this node
   owns) are set aside with a short backoff before the error propagates. A cancellation is not
   caught; it, or a failure of that write, leaves the rows `inflight` until the next start, or on
-  PostgreSQL in clustered mode until an expired-lease reclaim. A negative claim limit is refused
+  PostgreSQL in clustered mode, where the start-time reset is skipped, until the leader's
+  expired-lease reclaim re-pends them. A negative claim limit is refused
   with `ValueError` on all three; SQLite used to claim every due row. On SQLite and PostgreSQL the
   claim returns its items in `next_attempt_at` order (BACKLOG #5723).
 - The parity body read (`outbox_payloads_for`) on SQLite and PostgreSQL opens a dead row's payload
