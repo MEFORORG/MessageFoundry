@@ -174,7 +174,9 @@ try {
     # but the newest is polling on behalf of it. Arming at both boundaries therefore still leaves one
     # watcher per session: the Stop watcher stands the prompt's down, and the next prompt's stands the
     # Stop one down. Except for an UNMARKABLE session id, which publishes no claim below, so nothing
-    # stands its watchers down and both armings accumulate.
+    # stands its watchers down and both armings accumulate. Each of those watchers also wakes the
+    # session on the same arrival, since such a session records no marks, so one message can cost as
+    # many rewakes as there are live watchers.
     #
     # So each watcher publishes a token and stands down when it stops being the published one. NOTHING
     # KILLS ANYTHING -- an older watcher notices and exits itself, within one PollSeconds. A hook that
@@ -206,16 +208,30 @@ try {
     # snapshot did. Skipping it would leave it to the NEXT boundary, which for an idle session may be
     # never. So a file is skipped only if its LastWriteTimeUtc is BEFORE this watcher's own start
     # ($startUtc). A file written at or after that time is an arrival, even when the boundary's drain
-    # listed it too, so mail landing during arming may be shown twice but is never skipped.
+    # listed it too, so mail landing during arming may be shown twice.
+    #
+    # A WRITE TIME IS NOT AN ARRIVAL TIME, so the skip holds only while the write time is the one the
+    # snapshot recorded: a file rewritten or touched after arm time is watched again. mail.ps1 writes a
+    # message under tmp/ and then moves it in, and a move keeps the write time, so it sets the write
+    # time again once the file is in the inbox. A send moved in during arming but touched after the
+    # snapshot is then an arrival. What this still does not cover, at least: a send that lands after
+    # the boundary drain's listing but before this process started, which needs that drain, started by
+    # the same event, to get through its own startup and list the inbox before this process exists;
+    # a write time stamped by a clock behind this PC's, as on a shared root
+    # (docs/COORD-SHARED-ROOT.md); and mail Move-LegacyInbox moves in from an older key, which keeps
+    # its old write time. Each of those waits for the next boundary.
     #
     # The drain runs in WAKE MODE (mail-drain.ps1, -Wake): it consumes nothing whatever the event, shows
     # only the arrivals named to it, writes the delivery itself, and marks only what that delivery
     # rendered, after it went out. So a wake that fails before its output leaves the mail unmarked for
     # the next UserPromptSubmit drain, and its frame says it is a wake rather than a prompt's drain.
     $armEvent = [string]$hook.hook_event_name
-    # Files this watcher does not watch: those present at arm time, and those the wake drain declined
-    # as not this session's (see the drain call below).
+    # Files this watcher does not watch: those the wake drain declined as not this session's (see the
+    # drain call below), by name; and those written before it started, by name AND write time.
     $skip = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $armSkip = [System.Collections.Generic.Dictionary[string, long]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    # The pending set's signature: a new or rewritten file changes it.
+    $signature = { param($files) ($files | ForEach-Object { "$($_.Name)|$($_.LastWriteTimeUtc.Ticks)|$($_.Length)" }) -join '/' }
     # The pending set the last fruitless drain run was asked about, and when it may be asked again.
     $lastAsked = ''
     $nextAsk = [DateTime]::MinValue
@@ -223,7 +239,7 @@ try {
         foreach ($oldKey in $oldKeys) { Move-LegacyInbox -Root $root -Key $key -LegacyKey $oldKey }
         if (Test-Path -LiteralPath $inboxDir) {
             foreach ($f in @(Get-ChildItem -LiteralPath $inboxDir -Filter *.json -File -EA SilentlyContinue)) {
-                if ($f.LastWriteTimeUtc -lt $startUtc) { [void]$skip.Add($f.Name) }
+                if ($f.LastWriteTimeUtc -lt $startUtc) { $armSkip[$f.Name] = $f.LastWriteTimeUtc.Ticks }
             }
         }
     }
@@ -268,6 +284,8 @@ try {
             $pending = @(Get-ChildItem -LiteralPath $inboxDir -Filter *.json -File -EA SilentlyContinue |
                 Where-Object {
                     if ($skip.Contains($_.Name)) { return $false }
+                    $armTicks = 0L
+                    if ($armSkip.TryGetValue($_.Name, [ref]$armTicks) -and $armTicks -eq $_.LastWriteTimeUtc.Ticks) { return $false }
                     $p = Split-MailFileName -Name $_.Name
                     if (-not $p) { return $false }   # a name we did not mint; the drain will not show it
                     if (-not $sessionKey) { return $true }
@@ -283,8 +301,12 @@ try {
             # The same unchanged set that a drain run just showed nothing from is asked again only after
             # $RetrySeconds, so a file that stays unreadable costs a drain run per $RetrySeconds, not
             # per poll. Any new or rewritten file changes the signature and is asked about at once.
-            $asking = ($pending | ForEach-Object { "$($_.Name)|$($_.LastWriteTimeUtc.Ticks)|$($_.Length)" }) -join '/'
+            $asking = & $signature $pending
             if ($pending.Count -gt 0 -and -not ($asking -eq $lastAsked -and [DateTime]::UtcNow -lt $nextAsk)) {
+                # $OutputEncoding is what a pipe into a native command encodes with. The drain reads its
+                # stdin as UTF-8 bytes (_hookinput.ps1), so it is set to that here rather than left to
+                # the host's default, which is not UTF-8 under every PowerShell host.
+                $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
                 # Hand the same stdin straight through, so the drain resolves the identical box, applies
                 # the identical session filter, and writes the identical receipt. In wake mode the drain
                 # writes the delivery to the -WakeOut file and marks the mail only after that write,
@@ -302,8 +324,9 @@ try {
                 $names = @($pending | ForEach-Object { $_.Name }) -join '/'
                 # IN THE SESSION'S OWN BOX, NOT %TEMP%. The file holds a rendered mail body, so a watcher
                 # killed between the drain's write and the finally below would leave it behind. In the
-                # box it sits beside the inbox copy of the same mail, under the box's own access, and
-                # the arm-time sweep above removes it; in %TEMP% nothing would. The name is unguessable
+                # box it is under the box's own access, and a later arming in the same box removes it
+                # once it is an hour old. A box that is never armed again keeps it: the drain's
+                # retention sweep reads only a box's subdirectories. The name is unguessable
                 # and CreateNew refuses one that already exists, so nothing planted is written through
                 # or deleted: a create that fails runs no drain this pass, and the set is asked again.
                 $wakeFile = Join-Path $boxDir "$WAKE_OUT_PREFIX$([guid]::NewGuid().ToString('N'))$WAKE_OUT_SUFFIX"
@@ -343,8 +366,7 @@ try {
                 }
                 # The signature of what is still pending, so the not-mine names just dropped do not
                 # make the same stuck remainder look new at the next poll.
-                $lastAsked = (@($pending | Where-Object { -not $skip.Contains($_.Name) }) |
-                    ForEach-Object { "$($_.Name)|$($_.LastWriteTimeUtc.Ticks)|$($_.Length)" }) -join '/'
+                $lastAsked = & $signature @($pending | Where-Object { -not $skip.Contains($_.Name) })
                 $nextAsk = [DateTime]::UtcNow.AddSeconds($RetrySeconds)
             }
         }

@@ -158,6 +158,27 @@ def test_control_a_file_written_before_the_watcher_starts_does_not_wake(
     assert "written before" not in err
 
 
+def test_a_file_skipped_at_arm_time_is_watched_again_once_its_write_time_changes(
+    repo: Path, tmp_path: Path
+) -> None:
+    """The arm-time skip holds only while the write time is the one the snapshot saw.
+
+    mail.ps1 stamps a send's write time after its move into the inbox, so a send moved in during
+    arming but stamped after the snapshot is an arrival; a rewritten file is one too.
+    """
+    seed(repo, tmp_path, [{"body": "stamped after the snapshot"}])
+    _set_write_time(repo, -120)
+    proc = _start(repo, "Stop", max_wait=30)
+    try:
+        _wait_armed(repo)
+        assert proc.poll() is None, "the watcher woke on mail written before it started"
+        _set_write_time(repo, 0)
+    finally:
+        rc, err = _finish(proc)
+    assert rc == 2, err
+    assert "stamped after the snapshot" in err, err
+
+
 def _wait_owned_by(repo_path: Path, proc: subprocess.Popen[str]) -> None:
     """Until the session's claim names ``proc``: that watcher has armed and taken the session."""
     owner = mail_root(repo_path) / "watch" / f"{SELF_ID}.owner"
