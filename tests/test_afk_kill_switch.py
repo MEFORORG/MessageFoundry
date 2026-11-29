@@ -563,6 +563,10 @@ def test_an_array_holding_one_usable_payload_gives_no_skill_instruction(sb: Sand
     payload = {"hook_event_name": "SessionStart", "source": "startup", "cwd": str(sb.repo)}
     proc = sb.run(KILL, "-Banner", stdin=json.dumps([payload]), KORUS_SEAT="", KORUS_AGENT="")
     assert proc.returncode == 0 and proc.stdout == "", (proc.stdout, proc.stderr)
+    # Refused for being an array, not for some other fault further on.
+    assert "no skill instruction, because the hook input is not a JSON object" in proc.stderr, (
+        proc.stderr
+    )
 
 
 def test_a_roster_with_no_alias_map_gives_no_instruction_and_says_so(sb: Sandbox) -> None:

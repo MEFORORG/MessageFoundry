@@ -265,6 +265,7 @@ def _prompt_in_primary(
     repo: Path, payload: dict[str, str] | None = None, stdin: BinaryIO | None = None
 ) -> subprocess.CompletedProcess[str]:
     """Run the hook in ``repo`` with ``payload`` as its input, or with ``stdin`` as the handle."""
+    assert (payload is None) != (stdin is None), "pass exactly one of payload and stdin"
     proc = subprocess.run(
         ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(HOOK)],
         cwd=str(repo),
