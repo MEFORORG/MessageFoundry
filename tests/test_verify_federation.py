@@ -542,3 +542,20 @@ def test_a_context_that_does_not_build_skips_the_revocation_row(tmp_path: Path) 
     assert rows["fed.idp_tls"].status is Status.FAIL
     assert rows["fed.idp_revocation"].status is Status.SKIP
     assert "fed.idp_tls" in rows["fed.idp_revocation"].detail
+
+
+def test_a_spelling_refusal_is_not_reported_as_a_replaceable_path() -> None:
+    """Vault BACKLOG #5197: a definite verdict whose only definite finding is path-wide (a DOS
+    device name as a folder, a reserved name after a prefix) names the move-and-respell fix, never
+    "replaceable through its path". A finding on an object in the chain still reads replaceable.
+    Red under the row that printed _PATH_WORDS[False] for both."""
+    from messagefoundry.auth.anchor_path import DIRECTORY, PATH, ChainFinding, PathVerdict
+    from messagefoundry.verify import federation as fed
+
+    spelling = ChainFinding(r"C:\certs\NUL\ca.pem", PATH, True, "a DOS device name")
+    folder = ChainFinding(r"C:\certs", DIRECTORY, True, "Everyone can write to it")
+    words = fed._path_words(False, PathVerdict(False, (spelling,), "windows"))
+    assert "replaceable" not in words and "plain drive path with no device prefix" in words
+    mixed = PathVerdict(False, (spelling, folder), "windows")
+    assert fed._path_words(False, mixed) == "replaceable through its path"
+    assert fed._path_words(None, None) == "could not be settled"

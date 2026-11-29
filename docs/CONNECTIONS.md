@@ -2393,7 +2393,9 @@ unreadable name. An `SSLCA`
 value of that kind is refused by the file-keyword check first, in either mode. A `tls_ca_file`
 takes no file-keyword check, so the anchor check is the only one it meets. Where that check reads
 the file but cannot judge its path, it audits `path_indeterminate`. At `warn` it then warns and
-does not refuse. At `enforce` it refuses, unless a matching pin lets it through as above. A file
+does not refuse. At `enforce` it refuses, unless a matching pin lets it through as above. A
+spelling the walk does not read is `path_insecure` instead, as above: it warns at `warn`, and at
+`enforce` it refuses whatever the pin. A file
 the check cannot read at all is refused in either mode, and so is a pin that does not match.
 
 An `SSLKEY` file, and an `SSLCERT` file when no `SSLKEY` is set, takes the key-wrap check

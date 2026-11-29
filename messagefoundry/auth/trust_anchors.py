@@ -62,11 +62,12 @@ byte-identical behaviour (no preflight runs, no audit rows, no new settings effe
    such a read: the causes in :data:`~messagefoundry.auth.anchor_path.DEFINITE_CAUSE_KINDS`, at
    least a device prefix the walk does not read, a DOS device name it would open as the device,
    and a reserved name after a device prefix that the walk reaches, are definite findings, which
-   no pin escapes (vault BACKLOG #5197). A walk that stops first, at a share or at a name or
+   no pin escapes (vault BACKLOG #5197). Their refusal offers no pin: it names one fix, to move
+   the anchor and name it by a plain spelling. A walk that stops first, at a share or at a name or
    volume the host could not read, stays indeterminate.
-   The refusal names both fixes: move the anchor, or set the pin. Under a mount the check cannot
-   vouch for, it names no move, and offers the pin only where the path is not also replaceable and
-   the anchor's consumer loads the verified bytes.
+   The refusal of an indeterminate read names both fixes: move the anchor, or set the pin. Under a
+   mount the check cannot vouch for, it names no move, and offers the pin only where the path is
+   not also replaceable and the anchor's consumer loads the verified bytes.
 7. **The per-connection inbound CAs** (BACKLOG #1142, slice 3). Every inbound connection whose server
    context requires a peer certificate (``tls`` and ``tls_ca_file`` set: MLLP, the HTTP listener and
    the DICOM SCP) gets the same checks. The connector loads its CA through

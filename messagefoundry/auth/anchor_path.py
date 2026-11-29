@@ -700,11 +700,12 @@ _SUBST_UNREAD = "a drive stands for a path this check does not read"
 #: one, so a matching pin cannot load the anchor past them at ``enforce`` (vault BACKLOG #5197).
 #: Each comes from the spelling of the path, of the working directory a relative path is joined
 #: to, or of a link or ``subst`` target on it, which the walk does not read as the object the open
-#: reaches, so no read the host could make would settle it, and the anchor can be named another
-#: way, or run from another directory. A share, a name the probe could not read, a volume
-#: or drive the walk cannot judge, and too many links stay indeterminate: those are about what
-#: the host could not read, not about the spelling. That over-refuses at least a spelling Win32
-#: would open as the same object, such as a folder ``x.`` it trims to ``x``.
+#: reaches, so no read the host could make would settle it. At least a share, a name the probe
+#: could not read, a volume or drive the walk cannot judge, a folder that is not a directory,
+#: and too many links stay indeterminate: those are about what the host could not read, not about
+#: the spelling. Every cause not in this set is indeterminate. This over-refuses at least a
+#: spelling Win32 would open as the same object, such as a folder ``x.`` it trims to ``x``, and a
+#: link into a namespace the walk does not read, which may have no other spelling.
 DEFINITE_CAUSE_KINDS = frozenset(
     {
         _DEVICE_NAME,
