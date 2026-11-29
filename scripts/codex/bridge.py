@@ -271,7 +271,7 @@ def hook_argv(root: Path, hook: dict) -> list[str]:
         return ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command]
     if shell is None:
         return ["sh", "-c", command]
-    raise ValueError(f"Unsupported Claude hook shell: {shell}")
+    raise ValueError("Unsupported Claude hook shell: shell is not bash or powershell")
 
 
 def run_hook(
@@ -369,9 +369,14 @@ def merge_output(result: dict, update: dict) -> None:
                 target["permissionDecisionReason"] = source["permissionDecisionReason"]
             elif not known:
                 # Never the weaker decision's reason, and never the raw value.
-                target["permissionDecisionReason"] = (
-                    "Codex bridge: a hook returned an unrecognised permissionDecision"
-                )
+                target["permissionDecisionReason"] = _UNKNOWN_DECISION_REASON
+        elif (
+            decision == "deny"
+            and target.get("permissionDecisionReason") == _UNKNOWN_DECISION_REASON
+            and "permissionDecisionReason" in source
+        ):
+            # A real deny's reason tells the model what to do; the bridge's own does not.
+            target["permissionDecisionReason"] = source["permissionDecisionReason"]
         # PermissionRequest's decision is an object whose behavior is allow or deny, ranked the same
         # way; a malformed one is passed on, having no neutral value. On a tie the later one wins
         # whole, as before ranking, so its updatedInput or interrupt is kept.
@@ -382,6 +387,7 @@ def merge_output(result: dict, update: dict) -> None:
 
 
 _PERMISSION_RANKS = {"allow": 1, "ask": 2, "deny": 3}
+_UNKNOWN_DECISION_REASON = "Codex bridge: a hook returned an unrecognised permissionDecision"
 _BEHAVIOR_RANKS = {"allow": 1, "deny": 3}
 
 
@@ -420,13 +426,25 @@ def _check_update(update: dict) -> None:
             raise ValueError("Hook output hookSpecificOutput is not an object")
         if specific.get("additionalContext") and not isinstance(specific["additionalContext"], str):
             raise ValueError("Hook output additionalContext is not text")
-    # json.loads can parse nesting a little deeper than json.dumps can write, so output that parsed
-    # could still fail main's serialisation and lose every hook's context. The raw value is never
-    # echoed into the message.
+
+
+def _merged(result: dict, update: dict) -> dict:
+    """result with update merged in, refused whole if main could not serialise it.
+
+    json.loads can parse nesting a little deeper than json.dumps can write, so output that parsed
+    could still fail main's serialisation and lose every hook's context. The trial merge serialises
+    only what main would print, so a deep value merge_output drops or replaces does not refuse the
+    hook. The raw value is never echoed into the message.
+    """
+    trial = {**result}
+    if "hookSpecificOutput" in trial:
+        trial["hookSpecificOutput"] = {**trial["hookSpecificOutput"]}
+    merge_output(trial, update)
     try:
-        json.dumps(update)
+        json.dumps(trial)
     except RecursionError:
         raise ValueError("Hook output cannot be re-serialised: it is nested too deep") from None
+    return trial
 
 
 def dispatch(root: Path, payload: dict) -> dict:
@@ -494,7 +512,9 @@ def dispatch(root: Path, payload: dict) -> dict:
                 re.search(matcher, value) for value in discriminator
             ):
                 continue
-            hooks = list(group.get("hooks", []))
+            hooks = group.get("hooks", [])
+            if not isinstance(hooks, list):
+                raise TypeError(f"group {group_index}'s hooks is not a list")
         except (AttributeError, TypeError, re.error) as exc:
             if event != "SessionStart":
                 raise
@@ -510,7 +530,7 @@ def dispatch(root: Path, payload: dict) -> dict:
                 update = _hook_update(root, hook, payload, env, event, deadline)
                 if update is not None:
                     _check_update(update)
-                    merge_output(result, update)
+                    result = _merged(result, update)
             except _HOOK_FAULTS as exc:
                 # Run as `python bridge.py hook` or `pwsh -File invoke.ps1 hook`, a hook's exit 2
                 # and a fault `__main__` catches both exit 2, with no deny or block output.
