@@ -3,9 +3,9 @@
 r"""N-active engine-shard CERTIFICATION bench (ADR 0073).
 
 **No live certification (BACKLOG #5984).** More than one engine shard over SQL Server is refused at
-start, and this bench opens only a SQL Server store. So this engine-shard no-loss and
-kill-and-recover certification has no live run while that refusal stands. The rest of this
-docstring says what a run checks, not what is certified now.
+start, and this bench opens only a SQL Server store. So, with the bench as it is, this engine-shard
+no-loss and kill-and-recover certification has no live run while that refusal stands. The rest of
+this docstring describes a run, not what is certified now.
 
 A run drives N **real** ``serve --shard`` engine processes against ONE unified server store, with
 the ``harness/config/shardcert`` graph whose engine shards deliver to OVERLAPPING outbound
@@ -22,7 +22,8 @@ destinations, and checks the ADR 0073 invariants from the **sink/drain** signal 
   double-consumed lane would duplicate.
 * **Ownership-scoped crash recovery** (kill leg) — SIGKILL one shard mid-load; on its supervisor-style
   restart it recovers ONLY its owned lanes (``reset_stale_inflight(owned=...)``) while siblings are
-  untouched, and the whole fleet drains with the invariants above intact.
+  untouched, and the whole fleet drains with the invariants above intact. A run exercises that
+  scoping, but no check shows that the siblings' rows were untouched.
 
 This is the **local correctness** half of the throughput plan's clean-4-engine-no-loss bench: a run
 checks that N-active is *safe* at a modest rate on one box. It does NOT establish the

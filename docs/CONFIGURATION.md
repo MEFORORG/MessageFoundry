@@ -761,9 +761,10 @@ def anonymize(msg):
 - **What is safe, and what is not.** Postgres engine shards under `supervise` converge transform
   state on a timer, not at once. Each engine shard runs a pass that reads its siblings' writes, then
   waits `[cluster].heartbeat_seconds` (default 10, and used here with clustering off) before the
-  next pass. A `state_get` can miss a sibling's write until a later pass succeeds, and for longer
-  when its own engine shard writes the same namespace during that pass. A failed pass keeps the old
-  cache. Several plain `serve` processes over one store (no `[cluster]`, no `--shard`) do **not**
+  next pass. A `state_get` can miss a sibling's write until a later pass succeeds. A failed pass
+  keeps the old cache. If its own engine shard writes the same namespace during a pass, that pass
+  can keep an old value or a removed key. This can repeat on each pass, so the lag has no upper
+  limit. Several plain `serve` processes over one store (no `[cluster]`, no `--shard`) do **not**
   converge, on any backend, Postgres included: no process reads a sibling's writes into its own
   cache, nothing refuses that start, and nothing warns. Run one `serve` per store, or use
   `supervise` with Postgres.

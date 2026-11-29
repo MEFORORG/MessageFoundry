@@ -4,10 +4,11 @@
 certification legs are skipped while more than one engine shard over SQL Server is refused.
 
 **No live certification (BACKLOG #5984).** More than one engine shard over SQL Server is refused at
-start, and the bench, ``harness/load/shardcert.py``, opens only a SQL Server store. So this
-engine-shard no-loss and kill-and-recover certification has no live run while that refusal stands.
-This module is not current evidence that N ``serve --shard`` processes on ONE unified server store
-are safe. :func:`test_shardcert_fleet_is_refused_at_start` checks the refusal live instead.
+start, and the bench, ``harness/load/shardcert.py``, opens only a SQL Server store. So, with the
+bench as it is, this engine-shard no-loss and kill-and-recover certification has no live run while
+that refusal stands. This module is not current evidence that N ``serve --shard`` processes on ONE
+unified server store are safe. :func:`test_shardcert_fleet_is_refused_at_start` checks the refusal
+live instead.
 
 **Gated**: skipped unless ``MEFOR_TEST_SQLSERVER`` is set (plus ``MEFOR_STORE_*`` connection env), like
 :mod:`tests.test_load_failover_sqlserver`. When the certification legs run, each starts 4 real
@@ -21,7 +22,8 @@ drives MLLP load, and checks the ADR 0073 invariants from the sink/drain signal:
 * **kill leg** — SIGKILL the shard owning the most lanes mid-load, restart it (supervisor-style); its
   startup ownership-scoped ``reset_stale_inflight(owned=...)`` recovers ONLY its lanes while siblings
   are untouched, and the whole fleet drains with the same invariants (bounded at-least-once dups
-  allowed across the crash).
+  allowed across the crash). The leg exercises that scoping, but no check shows that the siblings'
+  rows were untouched.
 
 The two legs are the LOCAL CORRECTNESS half of the throughput plan's clean-4-engine-no-loss bench.
 When they run, they check safety at a modest rate on one box. The throughput/sizing number needs the

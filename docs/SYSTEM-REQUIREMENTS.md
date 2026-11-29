@@ -298,8 +298,8 @@ N-active on one store is not yet certified as a supported production topology â€
 the clean 4-engine no-loss bench (sustained, zero loss, per-lane FIFO). Until then, treat
 multi-engine deployments as **active-passive** (one active writer per store) for production sizing.
 More than one engine shard over SQL Server is refused at start (BACKLOG #5984), and the
-certification bench opens only a SQL Server store. So the engine-shard no-loss and
-kill-and-recover certification has no live run while that refusal stands.
+certification bench opens only a SQL Server store. So, with that bench as it is, the engine-shard
+no-loss and kill-and-recover certification has no live run while that refusal stands.
 
 > **Connection-count guidance.** On a server-DB store, the pre-ADR-0066 `per_lane` topology ran a
 > claim loop per connection per stage against the shared queue; at very high connection counts the
