@@ -1105,8 +1105,8 @@ def _endpoint_server(
 
 
 def _os_roots(monkeypatch: pytest.MonkeyPatch, path: Path, *roots: x509.Certificate) -> None:
-    """Make ``roots`` the OS trust store for this test, through ``SSL_CERT_FILE``, which the
-    default context's root load reads. rest.py's shared opener is emptied for the test too, so
+    """Add ``roots`` to the OS trust store for this test, through ``SSL_CERT_FILE``, which the
+    default context's root load reads; it adds them and does not replace the OS store. rest.py's shared opener is emptied for the test too, so
     one built while the stand-in roots are set is dropped at teardown rather than reused."""
     monkeypatch.setenv("SSL_CERT_FILE", _pem(path, *roots))
     monkeypatch.setattr(rest, "_shared_opener", None)
@@ -1118,8 +1118,9 @@ def test_a_tls_crl_that_lists_the_endpoint_leaf_refuses_the_handshake(
 ) -> None:
     """The row's claim, measured on a handshake in each mode: with ``[tls].crl_file`` listing the
     endpoint's leaf, the context the broker dials with refuses it, so the key is never sent.
-    ``pinned`` trusts the CA as ``[tls].internal_ca_file``; ``augment`` adds it to the OS roots;
-    ``system`` trusts it only as an OS root, the CRL-only shape a public-CA endpoint would take.
+    ``pinned`` trusts the CA as ``[tls].internal_ca_file``; ``augment`` takes it from that file
+    too, but this test also trusts the CA as a stand-in OS root in every mode, so adding it to the
+    real OS roots under ``augment`` is not exercised here; ``system`` trusts it only as that root, the CRL-only shape a public-CA endpoint would take.
     ``pinned`` and the other two build their contexts on different branches. The control is a
     leaf the CRL does not list, which completes, so the refusal is the CRL's and not a context
     that refuses everything. The broker is built on warn, so a context with no CRL still reaches
