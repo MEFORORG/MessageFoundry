@@ -125,7 +125,7 @@ async def test_postgres_dead_now_reads_under_a_lock_and_declines_a_resolved_row(
         conn = _PgConn({"a": status})
         store, order = _pg_store(conn)
 
-        await store.dead_letter_now("a", "late", now=1.0)
+        assert await store.dead_letter_now("a", "late", now=1.0) is False, status
 
         assert conn.calls[0][0].endswith("FOR UPDATE"), status
         assert _pg_updates(conn) == [] and order == [], status
@@ -137,7 +137,7 @@ async def test_postgres_dead_now_still_lands_on_an_open_row() -> None:
         conn = _PgConn({"a": status})
         store, order = _pg_store(conn)
 
-        await store.dead_letter_now("a", "late", now=1.0)
+        assert await store.dead_letter_now("a", "late", now=1.0) is True, status
 
         assert [a[4] for _s, a in _pg_updates(conn)] == ["a"], status
         assert order == ["event:dead:m-a", "finalize:m-a"], status
@@ -158,6 +158,8 @@ async def test_postgres_batch_locks_in_the_callers_order_and_declines() -> None:
         assert all(s.endswith("FOR UPDATE") for s, _a in reads), write
         assert [a[4] for _s, a in _pg_updates(conn)] == ["c", "b"], write
         assert order == ["event:dead:m-c", "event:dead:m-b", "finalize:m-b", "finalize:m-c"], write
+        if write == "dead_letter_batch":
+            assert outcome == 2, write  # the count of rows it wrote
         if write == "mark_batch_failed":
             assert (outcome.head_id, outcome.dead, outcome.dead_messages) == (
                 "c",
@@ -186,6 +188,8 @@ async def test_postgres_a_batch_with_every_member_resolved_writes_nothing() -> N
         outcome = await getattr(store, write)(["a", "b"], *args, now=1.0)
 
         assert _pg_updates(conn) == [] and order == [], write
+        if write == "dead_letter_batch":
+            assert outcome == 0, write
         if write == "mark_batch_failed":
             assert (outcome.dead, outcome.dead_messages, outcome.retry_at) == (0, (), None)
 
@@ -327,12 +331,12 @@ async def test_sqlserver_dead_now_reads_under_updlock_and_declines_a_resolved_ro
             cur = _RowCursor({"a": status})
             store, conn, released = _mssql(cur, epoch=epoch)
 
-            await store.dead_letter_now("a", "late", now=1.0)
+            assert await store.dead_letter_now("a", "late", now=1.0) is False
 
             assert "WITH (UPDLOCK, ROWLOCK)" in cur.calls[0][0], (epoch, status)
-            assert _updates(cur) == [] and cur.order == [], (epoch, status)
+            assert _updates(cur) == [] and cur.order == ["commit-read"], (epoch, status)
             assert released == [] and store.fenced_writes == 0, (epoch, status)
-            assert conn.commits == 1, (epoch, status)
+            assert conn.commits == 0 and store.committed_txns == 0, (epoch, status)
 
 
 async def test_sqlserver_a_fence_miss_on_an_open_row_still_fires_after_the_lock() -> None:
@@ -341,7 +345,7 @@ async def test_sqlserver_a_fence_miss_on_an_open_row_still_fires_after_the_lock(
     cur = _RowCursor({"a": "inflight"}, misses=frozenset({"a"}))
     store, conn, released = _mssql(cur, epoch=5)
 
-    await store.dead_letter_now("a", "late", now=1.0)
+    assert await store.dead_letter_now("a", "late", now=1.0) is False  # the fence, not a write
 
     assert released == [["a"]] and store.fenced_writes == 1 and conn.commits == 0
 
@@ -365,6 +369,8 @@ async def test_sqlserver_batch_locks_in_the_callers_order_and_declines() -> None
             "finalize:m-c",
         ], write
         assert released == [], write
+        if write == "dead_letter_batch":
+            assert outcome == 2, write  # the count of rows it wrote
         if write == "mark_batch_failed":
             assert (outcome.head_id, outcome.dead, outcome.dead_messages) == (
                 "c",

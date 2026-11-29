@@ -404,12 +404,15 @@ def _warn_unsealable_orphans(skipped: list[Any], lane: str, what: str, missing: 
     )
 
 
-def _log_dead_orphans(killed: Sequence[Any], lane: str | int, what: str, missing: str) -> int:
-    """WARN about the rows a committed startup sweep dead-lettered, and return their count. Shared
-    by all three backends; ``lane`` indexes each row (a column name, or a tuple position on SQL
-    Server). Lane names are joined with ``str()``, so a NULL one cannot raise after the commit."""
+def _log_dead_orphans(
+    killed: Sequence[Any], lane: str | int, what: str, missing: str, *, logger: logging.Logger
+) -> int:
+    """WARN on ``logger``, the backend's own, about the rows a committed startup sweep
+    dead-lettered, and return their count. Shared by all three backends; ``lane`` indexes each row
+    (a column name, or a tuple position on SQL Server). Lane names are joined with ``str()``, so a
+    NULL one cannot raise after the commit."""
     if killed:
-        log.warning(
+        logger.warning(
             "dead-lettered %d orphaned %s row(s) at startup for missing %s(s): %s",
             len(killed),
             what,
@@ -16683,8 +16686,9 @@ class MessageStore:
         now: float | None = None,
         *,
         _standalone: bool = False,
-    ) -> None:
+    ) -> bool:
         """Force a row terminal (``DEAD``) immediately without consuming a retry — **fail-fast**.
+        Returns whether it wrote: ``False`` for a vanished or resolved row (see the base contract).
 
         For a delivery that can never succeed as-is and must not hold the FIFO lane: a permanent
         partner reject (``AR``), an internal/code error under the error-and-continue policy, or an
@@ -16701,13 +16705,13 @@ class MessageStore:
         )  # PHI chokepoint (#120) — incl. the f"undecryptable payload: {exc}" callers
         now = time.time() if now is None else now
 
-        async def _body() -> None:
+        async def _body() -> bool:
             row = await self._row(outbox_id)
             # ADR 0157 Amendment D (BACKLOG #5724), as mark_failed's DEAD branch: a row already DONE,
             # DEAD or CANCELLED is left as it is, so a late failure cannot turn a delivered row DEAD
             # and its message ERROR. Read under the writer lock.
             if row is None or row["status"] in _RESOLVED_STATUSES:
-                raise _AbortMember(None)
+                raise _AbortMember(False)
             await self._db.execute(
                 "UPDATE queue SET status=?, next_attempt_at=?, last_error=?, updated_at=? WHERE id=?",
                 (
@@ -16720,6 +16724,7 @@ class MessageStore:
             )
             await self._event(row["message_id"], "dead", row["destination_name"], error, now)
             await self._maybe_finalize_message(row["message_id"], now)
+            return True
 
         if _standalone:
             # Inline immediate commit (mirrors the disabled path) — never enrol in the committer.
@@ -16727,12 +16732,12 @@ class MessageStore:
             # _run_grouped would have left this arm with the `except Exception` shape it copied.
             try:
                 async with _writer_txn(self._db, self._lock):
-                    await _body()
+                    wrote = await _body()
                     await self._commit()
             except _AbortMember:
-                pass  # vanished or resolved row: _writer_txn rolled it back under the lock
-            return
-        await self._run_grouped(_body)
+                return False  # vanished or resolved row: _writer_txn rolled it back under the lock
+            return wrote
+        return bool(await self._run_grouped(_body))
 
     async def record_worker_death(
         self, outbox_id: str, cap: int, error: str, now: float | None = None
@@ -18040,17 +18045,19 @@ class MessageStore:
 
     async def dead_letter_batch(
         self, outbox_ids: Sequence[str], error: str, now: float | None = None
-    ) -> None:
+    ) -> int:
         """Force N outbound rows terminal (``DEAD``) in ONE transaction — the batch counterpart of
         :meth:`dead_letter_now` (ADR 0082 ratified decision #1). A **permanent** partner reject (``AR``)
         of the envelope can never succeed as-is, so all N dead-letter together (atomic, no retry
         consumed), preserving the atomic-batch guarantee; the operator replays the dead-lettered batch.
         The finalizer runs once per distinct ``message_id``; a vanished member is skipped, and so is a
-        member already DONE, DEAD or CANCELLED, which keeps its state (ADR 0157 Amendment D)."""
+        member already DONE, DEAD or CANCELLED, which keeps its state (ADR 0157 Amendment D).
+        Returns the count of rows written."""
         error = safe_text(error)  # PHI chokepoint (#120)
         now = time.time() if now is None else now
 
-        async def _body() -> None:
+        async def _body() -> int:
+            written = 0
             finalize: dict[str, None] = {}
             for outbox_id in outbox_ids:
                 row = await self._row(outbox_id)
@@ -18069,11 +18076,13 @@ class MessageStore:
                     ),
                 )
                 await self._event(row["message_id"], "dead", row["destination_name"], error, now)
+                written += 1
                 finalize[row["message_id"]] = None
             for message_id in sorted(finalize):  # H-8 canonical order (see below)
                 await self._maybe_finalize_message(message_id, now)
+            return written
 
-        await self._run_grouped(_body)
+        return int(await self._run_grouped(_body))
 
     @staticmethod
     def _lane_col(stage: str) -> str:
@@ -18263,7 +18272,7 @@ class MessageStore:
         if killed:  # a sweep that only skipped wrote nothing to commit
             await self._commit()
         _warn_unsealable_orphans(skipped, lane, what, missing)
-        return _log_dead_orphans(killed, lane, what, missing)
+        return _log_dead_orphans(killed, lane, what, missing, logger=log)
 
     async def dead_letter_missing_destinations(
         self, valid_names: set[str], now: float | None = None

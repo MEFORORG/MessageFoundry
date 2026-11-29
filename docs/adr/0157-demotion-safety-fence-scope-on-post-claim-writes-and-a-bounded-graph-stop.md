@@ -1495,6 +1495,12 @@ delivered row DEAD and its processed message ERROR. None of those UPDATEs gained
 on Postgres and SQL Server a miss is still the fence alone (C3), and C2 is not contradicted: an
 INFLIGHT or PENDING row is still written.
 
+**The callers can tell.** `dead_letter_now` now returns whether it wrote and
+`dead_letter_batch` the count it wrote: `False` or 0 for a resolved or vanished row and for a write
+the fence rolled back. The delivery worker's permanent-refusal lines say a row was dead-lettered
+only for a row actually written. On SQL Server a call that wrote nothing ends in a read-only
+release (A1).
+
 **Batch members.** The server backends lock members one keyed read at a time in the caller's
 order, the order `mark_batch_done`'s UPDATEs lock the same rows in. **The head is the first member
 still open**, because a resolved member has left the batch: its attempts decide nothing, on either
@@ -1505,10 +1511,13 @@ nothing is written, and the DEAD branch reports `dead=0` with no retry time.
 `dead_letter_missing_destinations`, `_handlers` and `_inbounds` sweeps already carried a status
 term on each UPDATE, read from the command tag or `OUTPUT` (BACKLOG #3929). They took every
 affected message's finalize lock before any UPDATE, which inverted the order `mark_done`,
-`dead_letter_now` and `cancel_queued` take, a row lock before its message's finalize lock. Now one
-shared helper per backend runs the UPDATEs first, in `seq` order, the order a FIFO lane's batch
-reaches `mark_batch_done` in, then takes the finalize locks in canonical order only for the
-messages actually changed, then finalizes each of them once. **That does not remove every
+`dead_letter_now` and `cancel_queued` take, a row lock before its message's finalize lock. Now
+each sweep runs its UPDATEs first, in `seq` order, the order a FIFO lane's batch reaches
+`mark_batch_done` in, then takes the finalize locks in canonical order only for the messages
+actually changed, then finalizes each of them once. On SQL Server one helper,
+`_dead_letter_orphans`, does all three steps. On Postgres the helper of that name runs the UPDATEs
+and events, and each sweep takes the finalize locks and finalizes in its own transaction, so the
+census of finalizing transactions (BACKLOG #5674) still sees the pinned isolation. **That does not remove every
 deadlock:** a writer that locks several rows out of `seq` order, at least a batch on an unordered
 lane, can still deadlock against a sweep, and the server then aborts one of the two.
 

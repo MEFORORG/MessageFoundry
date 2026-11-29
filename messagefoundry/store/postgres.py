@@ -6269,9 +6269,9 @@ class PostgresStore(ServerCipherWalk):
             )
         return opened
 
-    async def dead_letter_now(self, outbox_id: str, error: str, now: float | None = None) -> None:
+    async def dead_letter_now(self, outbox_id: str, error: str, now: float | None = None) -> bool:
         """Force one row terminal (``DEAD``) immediately — fail-fast, no retry consumed. Serializes
-        the finalize per message (H-8)."""
+        the finalize per message (H-8). Returns whether it wrote; see the base contract."""
         error = safe_text(
             error
         )  # PHI chokepoint (#120) — incl. the f"undecryptable payload: {exc}" callers
@@ -6287,7 +6287,7 @@ class PostgresStore(ServerCipherWalk):
                 # miss there is still the epoch fence alone.
                 row = await conn.fetchrow("SELECT * FROM queue WHERE id=$1 FOR UPDATE", outbox_id)
                 if row is None or row["status"] in _RESOLVED_STATUSES:
-                    return
+                    return False
                 await self._exec_terminal(
                     conn,
                     "dead_letter_now",
@@ -6306,11 +6306,12 @@ class PostgresStore(ServerCipherWalk):
                     conn, row["message_id"], "dead", row["destination_name"], error, now
                 )
                 await self._maybe_finalize_message(conn, row["message_id"], now)
+                return True
         except _FencedWrite as exc:
             # The sharpest of the terminal writes: a DEAD row is never re-claimed, so H2's
             # skip-and-complete cannot heal a false dead-letter the way it heals a false DONE.
             await self._after_fenced_write(exc)
-            return
+            return False
 
     async def record_worker_death(
         self, outbox_id: str, cap: int, error: str, now: float | None = None
@@ -8143,10 +8144,11 @@ class PostgresStore(ServerCipherWalk):
 
     async def dead_letter_batch(
         self, outbox_ids: Sequence[str], error: str, now: float | None = None
-    ) -> None:
+    ) -> int:
         """Force N outbound rows terminal (``DEAD``) in one transaction — the batch counterpart of
         :meth:`dead_letter_now` (ADR 0082 decision #1: a permanent envelope reject dead-letters all N).
-        A member already DONE, DEAD or CANCELLED keeps its state (ADR 0157 Amendment D)."""
+        A member already DONE, DEAD or CANCELLED keeps its state (ADR 0157 Amendment D). Returns the
+        count written."""
         error = safe_text(error)  # PHI chokepoint (#120)
         now = time.time() if now is None else now
         guard, guard_args = self._resolve_guard(
@@ -8158,6 +8160,7 @@ class PostgresStore(ServerCipherWalk):
                 conn.transaction(isolation=_FINALIZE_ISOLATION),
             ):
                 finalize: dict[str, None] = {}
+                written = 0
                 for outbox_id in outbox_ids:
                     # BACKLOG #5724: locked in the caller's order, as mark_batch_failed reads them.
                     row = await conn.fetchrow(
@@ -8182,12 +8185,14 @@ class PostgresStore(ServerCipherWalk):
                     await self._event(
                         conn, row["message_id"], "dead", row["destination_name"], error, now
                     )
+                    written += 1
                     finalize[row["message_id"]] = None
                 for message_id in sorted(finalize):  # H-8 canonical order (see below)
                     await self._maybe_finalize_message(conn, message_id, now)
+                return written
         except _FencedWrite as exc:
             await self._after_fenced_write(exc)
-            return
+            return 0
 
     async def pending_depth(
         self, name: str, *, stage: str = Stage.OUTBOUND.value
@@ -8755,7 +8760,8 @@ class PostgresStore(ServerCipherWalk):
         Postgres then aborts one of the two (SQLSTATE 40P01). One UPDATE per row, because each
         ``last_error`` is sealed to its own row id. Lane names are joined with ``str()``, so a NULL
         one cannot raise after the commit."""
-        # Sealed first, so no cipher call runs while an earlier UPDATE's row lock is held.
+        # Each reason sealed first, so no reason seal runs while an earlier UPDATE's row lock is
+        # held. Each dead event's detail is still sealed after its UPDATE, under those locks.
         sealed = [
             (row, await self._aenc(error, aad=cell_aad("queue", "last_error", row["id"])))
             for row in sorted(orphans, key=lambda r: r["seq"])
@@ -8812,7 +8818,7 @@ class PostgresStore(ServerCipherWalk):
                 await self._lock_finalize_batch(conn, message_ids)
                 for message_id in message_ids:
                     await self._maybe_finalize_message(conn, message_id, now)
-        return _log_dead_orphans(killed, "destination_name", "outbox", "destination")
+        return _log_dead_orphans(killed, "destination_name", "outbox", "destination", logger=log)
 
     async def dead_letter_missing_handlers(
         self, valid_names: set[str], now: float | None = None
@@ -8845,7 +8851,7 @@ class PostgresStore(ServerCipherWalk):
                 await self._lock_finalize_batch(conn, message_ids)
                 for message_id in message_ids:
                     await self._maybe_finalize_message(conn, message_id, now)
-        return _log_dead_orphans(killed, "handler_name", "routed", "handler")
+        return _log_dead_orphans(killed, "handler_name", "routed", "handler", logger=log)
 
     async def dead_letter_missing_inbounds(
         self, valid_names: set[str], now: float | None = None
@@ -8881,7 +8887,9 @@ class PostgresStore(ServerCipherWalk):
                 await self._lock_finalize_batch(conn, message_ids)
                 for message_id in message_ids:
                     await self._maybe_finalize_message(conn, message_id, now)
-        return _log_dead_orphans(killed, "channel_id", "ingress/routed/response", "inbound")
+        return _log_dead_orphans(
+            killed, "channel_id", "ingress/routed/response", "inbound", logger=log
+        )
 
     async def replay(
         self,

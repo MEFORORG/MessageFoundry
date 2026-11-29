@@ -10779,7 +10779,7 @@ class SqlServerStore(ServerCipherWalk):
             except Exception:
                 await conn.rollback()
                 raise
-        return _log_dead_orphans(dead, 2, "routed", "handler")
+        return _log_dead_orphans(dead, 2, "routed", "handler", logger=log)
 
     async def dead_letter_missing_inbounds(
         self, valid_names: set[str], now: float | None = None
@@ -10819,7 +10819,7 @@ class SqlServerStore(ServerCipherWalk):
             except Exception:
                 await conn.rollback()
                 raise
-        return _log_dead_orphans(dead, 2, "ingress/routed/response", "inbound")
+        return _log_dead_orphans(dead, 2, "ingress/routed/response", "inbound", logger=log)
 
     # --- retention / purge + maintenance (PHI.md §8) -------------------------
     # The RetentionRunner drives these once the staged pipeline is enabled. Bodies are blanked to ''
@@ -13237,7 +13237,8 @@ class SqlServerStore(ServerCipherWalk):
                         finalize[message_id] = None
                 for message_id in sorted(finalize):  # H-8 canonical order (see below)
                     await self._maybe_finalize(cur, message_id, now)
-                await self._commit(conn)
+                # Every member skipped, nothing written: a read-only release (A1).
+                await (self._commit if changed else self._commit_read)(conn)
                 return FailOutcome(
                     retry_at=next_at if retrying else None,
                     dead=0 if retrying else changed,
@@ -13253,10 +13254,11 @@ class SqlServerStore(ServerCipherWalk):
 
     async def dead_letter_batch(
         self, outbox_ids: Sequence[str], error: str, now: float | None = None
-    ) -> None:
+    ) -> int:
         """Force N outbound rows terminal (``DEAD``) in one transaction — the batch counterpart of
         :meth:`dead_letter_now` (ADR 0082 decision #1: a permanent envelope reject dead-letters all N).
-        A member already DONE, DEAD or CANCELLED keeps its state (ADR 0157 Amendment D)."""
+        A member already DONE, DEAD or CANCELLED keeps its state (ADR 0157 Amendment D). Returns the
+        count written."""
         error = safe_text(error)  # PHI chokepoint (#120)
         now = time.time() if now is None else now
         # ADR 0157 C1: TERMINAL, once for the loop.
@@ -13265,6 +13267,7 @@ class SqlServerStore(ServerCipherWalk):
         async with self._fence_scope(), self._acquire() as conn, self._cursor(conn) as cur:
             try:
                 finalize: dict[str, None] = {}
+                written = 0
                 for outbox_id in all_ids:
                     # BACKLOG #5724: locked in the caller's order, as mark_batch_failed reads them.
                     await cur.execute(
@@ -13299,13 +13302,18 @@ class SqlServerStore(ServerCipherWalk):
                         checked=bool(guard),
                     )
                     await self._event(cur, message_id, "dead", destination_name, error, now)
+                    written += 1
                     finalize[message_id] = None
                 for message_id in sorted(finalize):  # H-8 canonical order (see below)
                     await self._maybe_finalize(cur, message_id, now)
-                await self._commit(conn)
+                # Every member resolved or gone, nothing written: a read-only release (A1).
+                await (self._commit if written else self._commit_read)(conn)
+                return written
             except Exception:
                 await conn.rollback()
                 raise
+        # Reached only when _fence_scope swallowed a rejected write (D1 re-pended).
+        return 0
 
     # --- recovery / replay ---------------------------------------------------
 
@@ -13709,9 +13717,10 @@ class SqlServerStore(ServerCipherWalk):
             )
         return reclaimed
 
-    async def dead_letter_now(self, outbox_id: str, error: str, now: float | None = None) -> None:
+    async def dead_letter_now(self, outbox_id: str, error: str, now: float | None = None) -> bool:
         """Force one row terminal (``DEAD``) immediately — fail-fast, no retry consumed. See the
-        :meth:`~messagefoundry.store.base.QueueStore.dead_letter_now` contract."""
+        :meth:`~messagefoundry.store.base.QueueStore.dead_letter_now` contract, which says what
+        it returns."""
         error = safe_text(
             error
         )  # PHI chokepoint (#120) — incl. f"undecryptable payload: {exc}" callers; ciphered below (H4)
@@ -13731,8 +13740,8 @@ class SqlServerStore(ServerCipherWalk):
                 )
                 row = await cur.fetchone()
                 if row is None or row[2] in _RESOLVED_STATUSES:
-                    await self._commit(conn)
-                    return
+                    await self._commit_read(conn)  # nothing written: a read-only release (A1)
+                    return False
                 message_id, destination_name = row[0], row[1]
                 await self._exec_terminal(
                     cur,
@@ -13753,9 +13762,12 @@ class SqlServerStore(ServerCipherWalk):
                 await self._event(cur, message_id, "dead", destination_name, error, now)
                 await self._maybe_finalize(cur, message_id, now)
                 await self._commit(conn)
+                return True
             except Exception:
                 await conn.rollback()
                 raise
+        # Reached only when _fence_scope swallowed a rejected write (D1 re-pended).
+        return False
 
     async def record_worker_death(
         self, outbox_id: str, cap: int, error: str, now: float | None = None
@@ -13893,7 +13905,7 @@ class SqlServerStore(ServerCipherWalk):
             except Exception:
                 await conn.rollback()
                 raise
-        return _log_dead_orphans(dead, 2, "outbound", "destination")
+        return _log_dead_orphans(dead, 2, "outbound", "destination", logger=log)
 
     async def replay(
         self,

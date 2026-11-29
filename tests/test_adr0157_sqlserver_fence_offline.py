@@ -528,7 +528,7 @@ async def test_a_one_shot_iterable_still_resolves_every_member() -> None:
 
 async def test_every_single_row_resolve_is_fenced_and_returns_its_no_op_value() -> None:
     expected: dict[str, tuple[tuple[Any, ...], dict[str, Any], Any]] = {
-        "dead_letter_now": (("row-1", "boom"), {}, None),
+        "dead_letter_now": (("row-1", "boom"), {}, False),
         "complete_with_response": (("row-1",), {"body": "AA", "outcome": "ok"}, None),
         "ingress_handoff": (
             (),
