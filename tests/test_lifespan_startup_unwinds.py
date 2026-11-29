@@ -494,7 +494,8 @@ async def test_an_alert_the_email_took_counts_as_delivered_whatever_the_webhook_
     if webhook_kind == "hangs-until-cut":
         assert webhook.entered.is_set()  # the control: the webhook did hang
         assert (
-            "alert transport(s) webhook still sending when the drain was cancelled" in caplog.text
+            "alert transport(s) webhook still sending when its queue task was cancelled"
+            in caplog.text
         )
         assert "did not drain" in caplog.text  # the unwind still logs the cut
         assert "cutting it" not in caplog.text  # the notifier's own wait cut it, not the teardown
@@ -1036,7 +1037,7 @@ _ZERO_COUNT_CUTS = {
     "readable, cancelled elsewhere": (
         NotifierAlertSink,
         True,
-        "the alert notifier's drain was cancelled, ending 1 running send(s); ",
+        "an alert transport's queue task was cancelled, ending 1 running send(s); ",
     ),
     "unreadable, cancelled elsewhere": (
         _UnreadableCountSink,

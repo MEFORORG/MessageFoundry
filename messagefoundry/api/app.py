@@ -2089,9 +2089,9 @@ def _log_unwind_undelivered(notifier: NotifierAlertSink, close: _UnwindNotifierC
 
     Logged at least when that count is not zero; when a drain cancel reached a running send
     (NotifierAlertSink.sends_cut) at a zero count, since a send cut beside one that took the alert
-    leaves no count; and when the cut sends are unknown and the close did not finish. Only a cancel
-    of a task that runs sends, the alert transport's own since BACKLOG #5907 step 1, adds to
-    ``sends_cut``, and the ERROR calls that the drain's cancel, so its rise is read whether or not the step saw its cut: a step
+    leaves no count; and when the cut sends are unknown and the close did not finish. Only a
+    cancel of an alert transport's queue task, the task that runs its sends since BACKLOG #5907
+    step 1, adds to ``sends_cut``, so its rise is read whether or not the step saw its cut: a step
     the teardown cut and left running past its grace has not seen it yet. The reasons it names for
     what ended the close include at least the drain's own wait, with that wait, and the teardown's
     cut, with the step's bound. The teardown's cut is read from where :func:`_await_step` records
@@ -2129,7 +2129,9 @@ def _log_unwind_undelivered(notifier: NotifierAlertSink, close: _UnwindNotifierC
             f"cutting {cut_sends} running send(s); "
         )
     elif sends_cut:
-        reason = f"the alert notifier's drain was cancelled, ending {sends_cut} running send(s); "
+        reason = (
+            f"an alert transport's queue task was cancelled, ending {sends_cut} running send(s); "
+        )
     elif unknown_cut and close.failed:
         reason = "the alert notifier's close failed, so the number of sends it cut is unknown; "
     elif unknown_cut:

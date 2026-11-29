@@ -74,8 +74,8 @@ async def test_a_full_transport_queue_drops_visibly_and_only_for_that_transport(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A transport whose queue is full refuses the alert for itself alone: counted in
-    transport_dropped, logged as a WARNING naming the transport, never the alert's free text, and the
-    healthy transport still gets every alert."""
+    transport_dropped, logged as a WARNING naming the transport, never the alert's free text,
+    and the healthy transport still gets every alert."""
     hung, good = _Hung("webhook"), _Recording("email")
     sink = NotifierAlertSink([hung, good], lane_max_queue=2)
     sink.start()
@@ -141,7 +141,7 @@ async def test_a_clean_close_drains_every_transport_queue() -> None:
 
 
 def test_a_lane_bound_below_one_is_refused() -> None:
-    """asyncio.Queue reads a bound of 0 or less as none, which would undo the per-transport bound."""
+    """asyncio.Queue reads a bound of 0 or less as none, which would undo the transport bound."""
     with pytest.raises(ValueError, match="lane_max_queue"):
         NotifierAlertSink([_Recording("email")], lane_max_queue=0)
 
@@ -194,7 +194,7 @@ async def test_a_lane_cancelled_elsewhere_does_not_fail_the_close_or_cut_its_sib
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(sink.aclose(), 5.0)  # raises the cancel, and does not hang
     assert [e["connection"] for e in good.events] == ["OB_X0", "OB_X1"]
-    assert "alert transport webhook's queue task had been cancelled" in caplog.text
+    assert "alert transport webhook's queue task ended cancelled" in caplog.text
     assert "1 alert(s) still queued for alert transport webhook were not sent" in caplog.text
     assert sink.undelivered == 0
 
@@ -218,10 +218,72 @@ async def test_an_alert_emitted_after_the_shared_drain_ended_is_counted(
     assert drain is not None
     sink.connection_stopped("OB_L0", detail="probe")
     close = asyncio.create_task(sink.aclose())
-    await _wait_for(drain.done)
-    sink.connection_stopped("OB_L1", detail="probe")  # after the shared drain ended
-    release.set()
+    try:
+        await _wait_for(drain.done)
+        sink.connection_stopped("OB_L1", detail="probe")  # after the shared drain ended
+    finally:
+        release.set()  # whatever failed, so the close is not left waiting on the send
     await asyncio.wait_for(close, 5.0)
     assert [e["connection"] for e in slow.events] == ["OB_L0"]
     assert "1 alert(s) still on the alert notifier's queue were not sent" in caplog.text
     assert sink.undelivered == 1
+
+
+async def test_a_cancel_of_the_shared_drain_reaches_each_transport_and_counts_what_is_left(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The shared drain cancelled from elsewhere cuts each transport's running send and counts
+    what was still queued, as a cancel of the drain did when it ran the sends itself."""
+    hung, good = _Hung("webhook"), _Recording("email")
+    sink = NotifierAlertSink([hung, good])
+    sink.start()
+    drain = sink._task
+    assert drain is not None
+    try:
+        sink.connection_stopped("OB_D0", detail="probe")
+        sink.connection_stopped("OB_D1", detail="probe")
+        await asyncio.wait_for(hung.entered.wait(), 5.0)
+        await _wait_for(lambda: len(good.events) == 2)
+        drain.cancel()
+        await asyncio.wait_for(asyncio.gather(drain, return_exceptions=True), 5.0)
+        assert drain.cancelled()
+        assert hung.cancelled == 1
+        assert sink.sends_cut == 1
+        assert all(lane.task is None for lane in sink._lanes)
+        assert "1 alert(s) still queued for alert transport webhook were not sent" in caplog.text
+    finally:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(sink.aclose(), 5.0)  # the cancelled drain's own cancel
+
+
+async def test_an_alert_for_a_transport_whose_task_ended_is_dropped_visibly(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A transport whose queue task was cancelled from elsewhere drains nothing, so an alert for it
+    is dropped and logged at once rather than queued where nothing would send it."""
+    a, good = _Recording("webhook"), _Recording("email")
+    sink = NotifierAlertSink([a, good])
+    sink.start()
+    lane = sink._lanes[0].task
+    assert lane is not None
+    lane.cancel()
+    await asyncio.gather(lane, return_exceptions=True)
+    sink.connection_stopped("OB_G0", detail="probe")
+    await _wait_for(lambda: len(good.events) == 1)
+    assert sink.transport_dropped == {"webhook": 1, "email": 0}
+    assert "alert transport webhook queue task has ended; dropping" in caplog.text
+    assert sink._lanes[0].queue.empty()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(sink.aclose(), 5.0)
+
+
+async def test_a_close_of_a_sink_never_started_keeps_its_queue_for_a_later_start() -> None:
+    """A close before start() leaves what was emitted queued, so a later start() still sends it."""
+    good = _Recording("email")
+    sink = NotifierAlertSink([good])
+    sink.connection_stopped("OB_N0", detail="probe")
+    await sink.aclose()
+    sink.start()
+    await asyncio.wait_for(sink.aclose(), 5.0)
+    assert [e["connection"] for e in good.events] == ["OB_N0"]
+    assert sink.undelivered == 0
