@@ -334,6 +334,20 @@ def test_an_unbalanced_call_stops_the_scan_loudly(mod: ModuleType) -> None:
             "for-of over a pushed array",
             "const R = []\nR.unshift(x)\nfor (const r of R) { await agent(r) }\n",
         ),
+        # A `var` is a property of the global object, so `globalThis.R` IS `R`. The member test
+        # skipped `x.R` as some other object's property and priced these at the literal's length.
+        (
+            "pushed through globalThis",
+            "var R = []\nglobalThis.R.push(x)\nawait parallel(R.map(r => () => agent(r)))\n",
+        ),
+        (
+            "pushed through this",
+            "var R = [1]\nthis.R.push(x)\nawait parallel(R.map(r => () => agent(r)))\n",
+        ),
+        (
+            "reassigned through window",
+            "var R = [1]\nwindow.R = found\nawait parallel(R.map(r => () => agent(r)))\n",
+        ),
     ],
 )
 def test_a_literal_whose_length_can_change_is_not_an_exact_width(
@@ -358,6 +372,7 @@ def test_a_literal_nothing_changes_keeps_its_exact_width(mod: ModuleType) -> Non
         "if (R.length == 3) { log(R[0], R?.join(', '), [...R]) }\n"
         "for (const x of R) { log(x) }\n"
         "const f = R => 1\n"
+        "log(globalThis.R.length, row.R.push(1))\n"
         "await parallel(R.filter(Boolean) && R.map(r => () => agent(r)))\n"
     )
     cost = mod.price_script(script)
