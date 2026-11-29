@@ -348,6 +348,8 @@ def test_mail_shown_at_user_prompt_submit_is_reshown_once_and_consumed_at_stop(
     frame = next(ln for ln in first.splitlines() if UPS_SCOPE_NOTICE in ln)
     assert "before this turn's prompt" in frame
     assert "owner" not in frame.lower(), f"the frame names an author for the prompt: {frame}"
+    # Only the one-line limit is scoped to peer replies; the no-digest half still binds the answer.
+    assert "relaying peer mail applies to both" in frame, frame
     again = injection(run_drain(repo, event="UserPromptSubmit", session_id=SESSION_A))
     assert "arrived while idle" not in again, "a second prompt re-showed held mail"
     # Held, not lost: an empty second injection must be suppression, not a drain that died.
