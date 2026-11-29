@@ -1738,3 +1738,41 @@ async def test_a_library_timeout_on_test_connection_is_still_a_timeout(
     assert isinstance(raised.value, dicom_module.DicomLibraryError)  # CONTROL: still screened
     assert _UID not in safe_exc(raised.value)
     _assert_stands_for(raised.value.__cause__, "TimeoutError")
+
+
+def test_a_class_with_a_hostile_class_property_is_still_screened() -> None:
+    # The arm picks the timeout subclass by the exception's type, so no class code runs there.
+    class Hostile(Exception):
+        @property  # type: ignore[misc]
+        def __class__(self) -> type:
+            raise RuntimeError("the class's own code ran")
+
+    with pytest.raises(dicom_module.DicomLibraryError) as raised:
+        dicom_module._call_screened(_raiser(Hostile(_UNPINNED)))
+    assert not isinstance(raised.value, TimeoutError)
+    assert raised.value.__context__ is None
+    assert _UID not in "".join(traceback.format_exception(raised.value))
+
+
+@pytest.mark.parametrize("exc", [KeyError(), RuntimeError(_REFUSAL)], ids=["empty", "pinned"])
+def test_a_screened_error_names_where_it_was_raised(exc: BaseException) -> None:
+    # The attached frames are gone, so a kept or empty message names its place in the text.
+    with pytest.raises(dicom_module.DicomLibraryError) as raised:
+        dicom_module._call_screened(_raiser(exc))
+    assert type(exc).__name__ in str(raised.value)  # CONTROL
+    assert "in fail)" in str(raised.value)
+
+
+@pytest.mark.usefixtures("_no_gc")
+def test_a_memory_error_holds_no_frame_below_the_screen() -> None:
+    held: list[weakref.ref[_Held]] = []
+
+    def fail() -> None:
+        local = _Held()
+        held.append(weakref.ref(local))
+        raise MemoryError()
+
+    with pytest.raises(MemoryError) as raised:
+        dicom_module._call_screened(fail)
+    assert type(raised.value) is MemoryError  # CONTROL: still alive and unscreened
+    assert held and held[0]() is None
