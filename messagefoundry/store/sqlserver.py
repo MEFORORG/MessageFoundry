@@ -16450,10 +16450,11 @@ class SqlServerStore(ServerCipherWalk):
                 continue
             if written is not None:
                 resealed += 1
-                # Each re-encrypted TOTP secret is an AES-GCM invocation under the active key
-                # (ASVS 11.3.4), charged after each committed record, so an interrupted pass
-                # leaves at most the one record in flight to the reserve-ahead (BACKLOG #5738).
-                await self._charge_bound_batch()
+            # Each re-encrypted TOTP secret is an AES-GCM invocation under the active key
+            # (ASVS 11.3.4), charged after each record, so an interrupted pass leaves at most the
+            # one record in flight to the reserve-ahead (BACKLOG #5738). Charged when the write
+            # was not made too: a compare-and-set that lost had already spent the re-encrypt.
+            await self._charge_bound_batch()
         return resealed, refused
 
     async def count_unsealed_users(self) -> int:

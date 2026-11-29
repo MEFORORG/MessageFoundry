@@ -9,6 +9,10 @@ Two defects, one test each, each with its control:
   ``checkpoint_cipher_invocations``, which takes the lock.
 * The work filter used ``NOT LIKE``, which SQLite folds for ASCII case, so a record whose seal
   prefix differed from the active one only in case was skipped, neither moved nor counted refused.
+* The charge ran only after a record was written, so a compare-and-set that lost, after the TOTP
+  re-encrypt had already spent its invocation, went uncharged (engine PR 2989 open finding 5). Each
+  backend now charges after every record it did not refuse; the server copies are driven here with
+  their reads and writes stubbed, since their live suites need a server.
 
 The Postgres and SQL Server copies take the same change; their live suites run the pass.
 """
@@ -23,8 +27,10 @@ from typing import Any
 import pytest
 
 from messagefoundry.store.crypto import generate_key, make_cipher
+from messagefoundry.store.postgres import PostgresStore
 from messagefoundry.store.row_seal import SEAL_PREFIX, RowSealer
-from messagefoundry.store.store import MessageStore
+from messagefoundry.store.sqlserver import SqlServerStore
+from messagefoundry.store.store import MessageStore, UserAuthzRecord
 from tests._session_seal_contract import _user
 
 
@@ -83,3 +89,59 @@ async def test_a_seal_prefix_differing_only_in_case_is_not_skipped(
         db.execute("UPDATE users SET authz_seal=? WHERE id=?", (folded, "c-1"))
     # Selected and refused (its seal names no key this store holds), never silently passed over.
     assert await store.reseal_user_records() == (0, 1)
+
+
+async def test_a_lost_compare_and_set_is_still_charged(
+    keyed: tuple[MessageStore, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, _ = keyed
+    for uid in ("l-1", "l-2"):
+        await _user(store, uid)
+    _rotate_sealer(store)
+    applied: list[str] = []
+    charged: list[str] = []
+
+    async def lost_write(user_id: str, change: Any, **_kwargs: Any) -> None:
+        # Apply the change, as the real writer does before its compare, then lose the compare.
+        record = await store._read_user_record(user_id)
+        assert record is not None
+        assert change(record) is not None
+        applied.append(user_id)
+
+    async def checkpoint(**_kwargs: Any) -> None:
+        charged.append("checkpoint")
+
+    monkeypatch.setattr(store, "_write_user", lost_write)
+    monkeypatch.setattr(store, "checkpoint_cipher_invocations", checkpoint)
+    assert await store.reseal_user_records() == (0, 0)
+    assert applied == ["l-1", "l-2"]
+    assert charged == ["checkpoint"] * 2
+
+
+@pytest.mark.parametrize("cls", [PostgresStore, SqlServerStore])
+async def test_a_server_store_charges_a_lost_compare_and_set(cls: type[Any]) -> None:
+    store = cls.__new__(cls)
+    store._row_sealer = RowSealer(bytes(32))
+    store._cipher = make_cipher(generate_key(), write_v2=True)
+    calls: list[str] = []
+
+    async def fetchall(*_args: Any) -> list[dict[str, str]]:
+        return [{"id": "won"}, {"id": "lost"}]
+
+    async def write_user_txn(user_id: str, _change: Any) -> UserAuthzRecord | None:
+        calls.append(f"write {user_id}")
+        return cast_record() if user_id == "won" else None
+
+    async def charge() -> None:
+        calls.append("charge")
+
+    store._fetchall = fetchall
+    store._write_user_txn = write_user_txn
+    store._charge_bound_batch = charge
+    assert await store.reseal_user_records() == (1, 0)
+    assert calls == ["write won", "charge", "write lost", "charge"]
+
+
+def cast_record() -> Any:
+    """A stand-in for the written record; the pass only tests it against ``None``."""
+    return object()
