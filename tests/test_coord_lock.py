@@ -627,26 +627,49 @@ def test_a_create_that_returns_no_stream_leaves_the_holders_file(repo: Path) -> 
     ],
     ids=["off-windows", "windows-lock-violation"],
 )
-def test_a_failed_create_with_no_file_fails_at_once(repo: Path, platform: str, error: str) -> None:
-    """A taken name is a file at the path, whatever the code says.
+def test_a_taken_name_code_with_no_file_waits_until_the_timeout(
+    repo: Path, platform: str, error: str
+) -> None:
+    """As on main: with nothing at the path, the wait still ends at the timeout and never earlier.
 
-    Off Windows the code is an errno, and $env:OS stands in for the platform. On Windows a code
-    that usually means a taken name can come from elsewhere. With nothing at the path, neither may
-    spin to the timeout and be reported as a wedged holder. Each gets three more tries.
+    Off Windows the code is an errno, and $env:OS stands in for the platform, so every IOException
+    waits there. On Windows a taken-name code waits whether or not a file is at the path.
     """
     script = (
         f". '{LOCK}'\n"
         f"$env:OS = '{platform}'\n"
-        "$script:attempts = 0\n"
-        f"function Open-CoordLockFile([string]$Path) {{ $script:attempts++; throw {error} }}\n"
-        f"try {{ Enter-CoordLock -Name 't' -TimeoutSeconds 5 -Repo '{repo}' }}\n"
-        "catch { Write-Output $_.Exception.Message }\n"
-        'Write-Output "ATTEMPTS=$script:attempts"'
+        f"function Open-CoordLockFile([string]$Path) {{ throw {error} }}\n"
+        f"try {{ Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}' }}\n"
+        "catch { Write-Output $_.Exception.Message }"
     )
     proc = _pwsh(script, timeout=60)
-    assert "simulated disk full" in proc.stdout, f"{proc.stdout}{proc.stderr}"
-    assert "Timed out" not in proc.stdout, proc.stdout
-    assert "ATTEMPTS=4" in proc.stdout, proc.stdout
+    assert "Timed out after 2s" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert "simulated disk full" not in proc.stdout, proc.stdout
+
+
+def test_a_name_that_vanishes_and_reappears_within_the_timeout_is_acquired(repo: Path) -> None:
+    """Taken-name codes while the file comes and goes, then a free name: the call must keep trying
+    at the normal interval and acquire, never throw early on a name it saw empty."""
+    lock = _lock_file(repo)
+    script = (
+        f". '{LOCK}'\n"
+        "$realOpen = ${function:Open-CoordLockFile}\n"
+        "$script:attempts = 0\n"
+        "function Open-CoordLockFile([string]$Path) { $script:attempts++\n"
+        f"  if ($script:attempts -eq 3) {{ [IO.File]::WriteAllText($Path, '{_HOLDER}') }}\n"
+        "  if ($script:attempts -eq 4) { [IO.File]::Delete($Path) }\n"
+        "  if ($script:attempts -lt 9) "
+        f"{{ throw [IO.IOException]::new('simulated taken', [int]{_signed(0x80070050)}) }}\n"
+        "  & $realOpen $Path }\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 20 -Repo '{repo}'\n"
+        "if ((Get-Content -LiteralPath $l -Raw) -match \"pid=$PID \") { Write-Output 'OWNED' }\n"
+        'Write-Output "ATTEMPTS=$script:attempts"\n'
+        "Exit-CoordLock $l"
+    )
+    proc = _pwsh(script, timeout=90)
+    assert "OWNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    assert "ATTEMPTS=9" in proc.stdout, proc.stdout
+    assert not lock.exists()
 
 
 def test_off_windows_a_taken_name_still_waits_and_names_the_holder(repo: Path) -> None:
@@ -756,6 +779,9 @@ def test_a_release_leaves_another_holders_lock_alone_and_says_so(repo: Path) -> 
     out = proc.stdout + proc.stderr
     assert "RETURNED" in proc.stdout, out
     assert "left the lock" in out, out
+    assert "pid 999999 on host OTHERBOX" in out, out
+    assert "only after confirming that pid 999999 is no longer running on host OTHERBOX" in out, out
+    assert "remove it by hand" not in out, out
     assert held.exists(), "the release deleted a lock that names another process"
     assert held.read_text(encoding="utf-8") == _HOLDER
 

@@ -162,7 +162,6 @@ function Enter-CoordLock {
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $deniedAt = $null
     $absentAt = $null
-    $ioAbsent = 0
     while ($true) {
         try {
             $fs = Open-CoordLockFile $lock
@@ -177,7 +176,6 @@ function Enter-CoordLock {
             # clear and fails at once. Each path reports the denial: the text in a file being deleted
             # names no holder.
             $now = $clock.Elapsed.TotalSeconds
-            $ioAbsent = 0
             if ($null -eq $deniedAt) { $deniedAt = $now }
             $isDirectory = Test-Path -LiteralPath $lock -PathType Container
             $isFile = Test-Path -LiteralPath $lock -PathType Leaf
@@ -203,17 +201,10 @@ function Enter-CoordLock {
             $io = if ($_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
             # Windows codes FILE_EXISTS, SHARING_VIOLATION, LOCK_VIOLATION, ALREADY_EXISTS: the codes
             # coord-root.ps1 reads as sharing and coord-race.ps1 reads as a lost race. Elsewhere
-            # HResult carries an errno, so no code is read there.
+            # HResult carries an errno, so no code is read there and every IOException waits, as on
+            # main, until the timeout. A name seen empty waits the same way and is never thrown on
+            # early: a holder may let go and another take the name between any two reads.
             if ($env:OS -eq 'Windows_NT' -and ($io.HResult -band 0xFFFF) -notin 0x50, 0x20, 0x21, 0xB7) { throw }
-            # On every platform a taken name is also a file at the path. A name seen empty is tried
-            # again at once, at most three times in a row, for a holder that let go between the
-            # create and this read.
-            if (-not (Test-Path -LiteralPath $lock)) {
-                $ioAbsent++
-                if ($ioAbsent -gt 3) { throw }
-                continue
-            }
-            $ioAbsent = 0
             $deniedAt = $null
             $absentAt = $null
             if ($clock.Elapsed.TotalSeconds -gt $TimeoutSeconds) {
@@ -300,13 +291,24 @@ function Exit-CoordLock {
     $removed = 'stuck'
     try { $removed = Remove-CoordLockFile $path -Wrote $wrote } catch { $removed = 'stuck' }
     if ($removed -eq 'gone') { return }
-    $why = if ($removed -eq 'other') {
-        "left the lock at '$path' alone: its text does not name this caller, so it may be another holder's."
+    $message = if ($removed -eq 'other') {
+        # Another holder's lock is very likely live, so the advice names it and asks for proof that it
+        # is gone, never for a bare removal.
+        $line = Read-CoordLockText $path
+        $holder = if ($line -match 'pid=(\S+) host=(\S+)') { "pid $($Matches[1]) on host $($Matches[2])" } else { $null }
+        if ($holder) {
+            "Exit-CoordLock: left the lock at '$path' alone: it names another holder, $holder. Remove it " +
+            "only after confirming that pid $($Matches[1]) is no longer running on host $($Matches[2]): " +
+            "Remove-Item -LiteralPath '$path'"
+        }
+        else {
+            "Exit-CoordLock: left the lock at '$path' alone: it does not name this caller, and its holder " +
+            "line could not be read, so leave it until its holder can be named and confirmed gone."
+        }
     }
-    else { "could not remove the lock at '$path'." }
-    try {
-        Write-Warning ("Exit-CoordLock: $why If no session is inside its critical section, " +
-            "remove it by hand: Remove-Item -LiteralPath '$path'")
+    else {
+        "Exit-CoordLock: could not remove the lock at '$path'. If no session is inside its critical " +
+        "section, remove it by hand: Remove-Item -LiteralPath '$path'"
     }
-    catch { }
+    try { Write-Warning $message } catch { }
 }
