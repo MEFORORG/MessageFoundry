@@ -319,6 +319,7 @@ _NO_KEY: dict[str, str] = {
     "scripts/webconsole_seam_snapshot.py": _KEYLESS,
     "scripts/security/build_password_corpus.py": _KEYLESS,
     "scripts/security/build_cla_action_provenance.py": _KEYLESS,
+    "scripts/security/scan_forbidden.py": _KEYLESS,
 }
 
 

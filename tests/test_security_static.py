@@ -2540,6 +2540,9 @@ _CRYPTO_SITES_OUTSIDE_THE_PACKAGE = {
     # detect change and holds no key -- see crypto_inventory_check.py's INVENTORY entry for the same
     # file, which this duplicates and which names the digests.
     "scripts/security/build_cla_action_provenance.py": frozenset({"hashlib"}),
+    # BACKLOG #5583: the leak scan's sha256: allowlist pin. A change detector over a vetted file
+    # -- see crypto_inventory_check.py's INVENTORY entry for the same file, which this duplicates.
+    "scripts/security/scan_forbidden.py": frozenset({"hashlib"}),
     # BACKLOG #1426: `secrets.token_hex` names a symbol that CANNOT be on the ref, for the negative
     # arm of the subject-exists screen's own control. ABSENCE is the property bought here, not
     # unpredictability -- a random 128-bit tail is the cheapest way to be sure the name was never
