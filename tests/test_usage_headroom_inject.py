@@ -228,6 +228,16 @@ def test_the_countdown_still_prints_in_the_last_minute(tmp_path: Path) -> None:
     assert "resets in 0h00m" in ctx, ctx
 
 
+def test_a_reading_with_no_reset_time_prints_no_countdown(tmp_path: Path) -> None:
+    """No reset time means no seconds_to_reset. Casting that $null to [long] gave 0, printed as
+    "resets in 0h00m": a countdown nothing measured (BACKLOG #5877)."""
+    state = tmp_path / "s"
+    collect(state, {"session_id": "f", "rate_limits": {"seven_day": {"used_percentage": 41.2}}})
+    ctx = context_of(state)
+    assert "41.2%" in ctx, ctx
+    assert "resets in" not in ctx, ctx
+
+
 def test_a_document_still_carrying_five_hour_prints_no_line_for_it(tmp_path: Path) -> None:
     """Anthropic removed the five-hour limit. An older latest.json may still name it, and the block
     must carry only the weekly line, whose number is the positive control."""
