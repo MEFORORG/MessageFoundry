@@ -65,8 +65,7 @@ def _wake(
 
 
 def _markers(repo: Path, key: str) -> list[str]:
-    d = mail_root(repo) / "box" / key / "shown"
-    return sorted(p.name for p in d.iterdir()) if d.is_dir() else []
+    return box_files(repo, key, "shown", "*")
 
 
 def test_a_wake_shows_only_the_named_arrivals_under_a_wake_frame(

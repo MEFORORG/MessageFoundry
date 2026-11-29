@@ -352,18 +352,16 @@ def test_a_reinstall_converges_a_root_holding_legacy_and_revived_stop_entries(
 ) -> None:
     """The retired row strips the legacy Stop entry and only it, whichever kind of run comes next."""
     assert _run(installed, "-Script", "mail-watch")[0] == 0
-    d = _load(installed)
-    d["hooks"]["Stop"].append(_INSTALLED_WAKE_ENTRY)  # a legacy entry beside the revival
-    installed.write_text(json.dumps(d), encoding="utf-8")
-    assert _wake_count(_load(installed)) == 1, "positive control"
     for args in ((), ("-Script", "mail-watch")):
+        d = _load(installed)
+        d["hooks"]["Stop"].append(_INSTALLED_WAKE_ENTRY)  # a legacy entry beside the revival
+        installed.write_text(json.dumps(d), encoding="utf-8")
+        assert _wake_count(_load(installed)) == 1, "positive control"
         rc, out = _run(installed, *args)
         assert rc == 0, out
         d = _load(installed)
         assert _wake_count(d) == 0, (args, out)
         assert [len(_urgent_entries(d, e)) for e in OPT_IN_EVENTS] == [1, 1], (args, out)
-        d["hooks"]["Stop"].append(_INSTALLED_WAKE_ENTRY)
-        installed.write_text(json.dumps(d), encoding="utf-8")
 
 
 def test_uninstall_naming_it_removes_it_alone(tmp_path: Path) -> None:

@@ -180,9 +180,9 @@ try {
     # rendered, after it went out. So a wake that fails before its output leaves the mail unmarked for
     # the next UserPromptSubmit drain, and its frame says it is a wake rather than a prompt's drain.
     $armEvent = [string]$hook.hook_event_name
+    # Files this watcher does not watch: those present at arm time, and those the wake drain declined
+    # as not this session's (see the drain call below).
     $skip = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    # Files the wake drain declined as not this session's; see the drain call below.
-    $notMine = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     if ($armEvent -in @('UserPromptSubmit', 'Stop')) {
         foreach ($oldKey in $oldKeys) { Move-LegacyInbox -Root $root -Key $key -LegacyKey $oldKey }
         if (Test-Path -LiteralPath $inboxDir) {
@@ -229,7 +229,7 @@ try {
             # it, and a one-shot watcher fires at most once anyway.
             $pending = @(Get-ChildItem -LiteralPath $inboxDir -Filter *.json -File -EA SilentlyContinue |
                 Where-Object {
-                    if ($skip.Contains($_.Name) -or $notMine.Contains($_.Name)) { return $false }
+                    if ($skip.Contains($_.Name)) { return $false }
                     if (-not $sessionKey) { return $true }
                     $p = Split-MailFileName -Name $_.Name
                     if (-not $p) { return $false }   # a name we did not mint; the drain will not show it
@@ -257,7 +257,7 @@ try {
                 $answer = $null
                 if ($out) { try { $answer = ($out -join '') | ConvertFrom-Json -EA Stop } catch { } }
                 if ($answer -and $answer.PSObject.Properties['notMine']) {
-                    foreach ($n in @($answer.notMine)) { if ($n -is [string]) { [void]$notMine.Add($n) } }
+                    foreach ($n in @($answer.notMine)) { if ($n -is [string]) { [void]$skip.Add($n) } }
                 }
             }
         }
