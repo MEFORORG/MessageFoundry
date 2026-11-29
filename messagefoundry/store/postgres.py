@@ -2214,7 +2214,8 @@ class PostgresStore(ServerCipherWalk):
         # so it rides the composite helpers below, not this id-keyed list (like state/reference).
         # The `shared_body` table (store-once-deliver-many) is cipher-covered (`body`, hash-keyed) on the
         # SQLite backend; on Postgres it is schema-only this increment (body_ref stays NULL → the table is
-        # always empty), so it needs no rotation pass here until the dedup insert is wired (CI-verified).
+        # always empty). It is hash-keyed, so it rides no id-keyed loop; reencrypt_to_active rotates it
+        # on its own pass anyway, since the payload read opens it (BACKLOG #5611).
     )
 
     def __init__(
@@ -4386,6 +4387,18 @@ class PostgresStore(ServerCipherWalk):
             active_like,
             min(batch, _ATTACHMENT_CHUNK_BATCH),
             value_col="ciphertext",
+        )
+        # `shared_body` is keyed by its content address `hash` (BACKLOG #5611). Nothing on this
+        # backend fills it today (the _CIPHER_COLUMNS note), but the payload read opens a row here
+        # whenever `queue.body_ref` names one, so a row under a retired key would be lost when that
+        # key is dropped. A body can be MiB-shaped like a chunk, so it takes the chunk batch.
+        total += await self._reencrypt_composite(
+            cipher,
+            "shared_body",
+            ("hash",),
+            active_like,
+            min(batch, _ATTACHMENT_CHUNK_BATCH),
+            value_col="body",
         )
         # BIGSERIAL-id tables bind to insert-time-known natural columns (id_keyed=True) — their own
         # composite rotation passes rebind the same AAD across a v1 to v4 or retired to active rotation.

@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""BACKLOG #5738: ``reseal_user_records`` (the ``rotate-key`` user pass) on the SQLite store.
+"""BACKLOG #5738: ``reseal_user_records`` (the ``rotate-key`` user pass).
 
-Two defects, one test each, each with its control:
+Three defects, each with its test:
 
 * The AES-GCM invocation bound was charged once, after the whole loop, and outside the writer lock
   the charge's commit needs. It is now charged after each committed record, through
@@ -13,8 +13,6 @@ Two defects, one test each, each with its control:
   re-encrypt had already spent its invocation, went uncharged (engine PR 2989 open finding 5). Each
   backend now charges after every record it did not refuse; the server copies are driven here with
   their reads and writes stubbed, since their live suites need a server.
-
-The Postgres and SQL Server copies take the same change; their live suites run the pass.
 """
 
 from __future__ import annotations

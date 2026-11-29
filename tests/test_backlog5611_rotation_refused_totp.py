@@ -94,14 +94,23 @@ async def test_the_attachment_chunk_pass_batches_at_most_16(tmp_path: Path) -> N
 def _stubbed(cls: type[Any], fetched: list[str], rows_for: dict[str, list[dict[str, str]]]) -> Any:
     """A server store whose every pass but the cell loops is stubbed. ``fetched`` collects each
     read's SQL, and the first read whose SQL names a table in ``rows_for`` returns its rows;
-    ``store.written`` collects each write a SQL Server cursor makes."""
+    ``store.written`` collects each write a SQL Server cursor makes, ``store.params`` each read's
+    parameters and ``store.composite`` each Postgres composite pass's arguments."""
     store = object.__new__(cls)
     store._row_sealer = None
     store._cipher = make_cipher(generate_key(), write_v2=True)
     written: list[tuple[str, Any]] = []
     store.written = written
+    params: list[Any] = []
+    store.params = params
+    composite: list[tuple[Any, ...]] = []
+    store.composite = composite
 
     async def zero(*_args: Any, **_kwargs: Any) -> int:
+        return 0
+
+    async def composite_pass(*args: Any, **kwargs: Any) -> int:
+        composite.append((*args[1:], kwargs.get("value_col")))
         return 0
 
     async def none(*_args: Any, **_kwargs: Any) -> None:
@@ -113,8 +122,9 @@ def _stubbed(cls: type[Any], fetched: list[str], rows_for: dict[str, list[dict[s
     async def pair(*_args: Any, **_kwargs: Any) -> tuple[int, int]:
         return 0, 0
 
-    async def fetchall(sql: str, *_params: Any) -> list[dict[str, str]]:
+    async def fetchall(sql: str, *read_params: Any) -> list[dict[str, str]]:
         fetched.append(sql)
+        params.append(read_params)
         for name in list(rows_for):
             if f"FROM {name} " in sql:
                 return rows_for.pop(name)
@@ -141,7 +151,7 @@ def _stubbed(cls: type[Any], fetched: list[str], rows_for: dict[str, list[dict[s
     store.reseal_role_records = pair
     store.reseal_approval_records = pair
     store._reencrypt_tagged_to_active = zero
-    store._reencrypt_composite = zero
+    store._reencrypt_composite = composite_pass
     store._reencrypt_identity_composite = zero
     store._reseal_rotation_fingerprints_to_active = zero
     store._charge_bound_batch = none
@@ -175,3 +185,14 @@ async def test_sql_server_rotates_shared_body() -> None:
     assert store.written == [
         ("UPDATE shared_body SET body=? WHERE hash=?", ("resealed:mfenc:v1:old:x", "h1"))
     ]
+    reads = [p for sql, p in zip(fetched, store.params, strict=True) if "FROM shared_body " in sql]
+    assert reads and all(p[0][0] == 16 for p in reads)  # the chunk batch, not the default 500
+
+
+async def test_postgres_rotates_shared_body_at_the_chunk_batch() -> None:
+    store = _stubbed(PostgresStore, [], {})
+    await store.reencrypt_to_active(batch=500)
+    shared = [c for c in store.composite if c[0] == "shared_body"]
+    assert len(shared) == 1
+    _table, key_cols, _like, batch, value_col = shared[0]
+    assert (key_cols, batch, value_col) == (("hash",), 16, "body")

@@ -13574,8 +13574,8 @@ def _rotate_key(args: argparse.Namespace) -> int:
         # the open's cache warm-up, is corrupt, and its message says so (BACKLOG #2308). The store
         # pass also refuses here, from a pre-flight read before any of its writes, when a user, role,
         # open approval or directory-map seal names a key this run does not hold (#5635): going on
-        # would re-encrypt such a user's TOTP secret, which its seal covers, and strand the record
-        # under every key. Its message names the tables and seal key ids.
+        # would report a finished rotation while such a record stays sealed under that key, which
+        # dropping would strand. Its message names the tables and seal key ids.
         print(f"error: rotation aborted — {exc}", file=sys.stderr)
         return 1
     except could_not_start as exc:

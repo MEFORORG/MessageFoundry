@@ -11041,10 +11041,13 @@ class SqlServerStore(ServerCipherWalk):
         # #5611). The schema note says nothing on this backend fills it today, but the payload read
         # opens a row here whenever `queue.body_ref` names one, so a row under a retired key would be
         # lost when that key is dropped. The hash is over the plaintext, so a re-seal never moves it.
+        # A body can be MiB-shaped like a chunk, so it takes the chunk batch. The open's sweep does
+        # not seal this surface here, so outside the opt-out a plaintext row is selected and its decrypt
+        # refuses it, stopping the run.
         while True:
             rows = await self._fetchall(
                 f"SELECT TOP (?) hash, body FROM shared_body WHERE {self._rotation_scan('body')}",
-                (batch, active_like),
+                (min(batch, _ATTACHMENT_CHUNK_BATCH), active_like),
             )
             if not rows:
                 break

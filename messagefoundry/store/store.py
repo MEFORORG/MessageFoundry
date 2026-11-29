@@ -5678,8 +5678,9 @@ def rotation_reseal(
 ) -> UserChange:
     """``rotate-key``'s change to one user record (BACKLOG #2592): the TOTP secret re-encrypted under
     the active key when it is not already, and the record re-sealed under the active key. The seal
-    covers the secret's bytes, so the generic re-encrypt loops leave ``users.totp_secret`` to this
-    pass, which re-encrypts it and re-seals in one write after the old seal has been checked.
+    covers the secret's bytes, so the generic re-encrypt loops leave a sealed account's
+    ``users.totp_secret`` to this pass, which re-encrypts it and re-seals in one write after the old
+    seal has been checked; they rotate only an unsealed account's secret (BACKLOG #5611).
     ``None`` (nothing written) for a record already sealed under the active key over an active-key
     secret."""
 
@@ -5737,8 +5738,8 @@ RESEALED_SEAL_COLUMNS: Final = (
 
 def unheld_seal_refusal(outcome: ResealOutcome, *, before_writes: bool) -> CipherError:
     """The refusal ``reencrypt_to_active`` raises when a user, role, open approval or directory-map
-    seal names a key this run does not hold (vault BACKLOG #5635). Going on would re-encrypt such a
-    user's TOTP secret, which the user's seal covers, and leave the record verifying under no key.
+    seal names a key this run does not hold (vault BACKLOG #5635). Going on would report a finished
+    rotation while such a record stays sealed under that key, which dropping would strand.
     A ``CipherError``, as a cell no supplied key opens is, so ``rotate-key`` aborts with exit 1,
     rolls no audit range, writes no stamp and leaves its rotation record open.
 
@@ -5787,8 +5788,9 @@ def report_user_reseal(resealed: int, refused: int) -> None:
         log.info("re-sealed %d user record(s) under the active key (rotation)", resealed)
     if refused:
         log.warning(
-            "%d user record(s) failed their integrity seal and were left as they are; each is"
-            " refused on every read (BACKLOG #2592)",
+            "%d user record(s) failed their integrity seal and were left as they are, any TOTP"
+            " secret included under its prior key; each is refused on every read (BACKLOG #2592,"
+            " #5611)",
             refused,
         )
 
@@ -13759,8 +13761,10 @@ class MessageStore:
         unsealed surface. Rewrites values that are
         plaintext or under a *retired* key; skips values already under the active key (idempotent) and
         NULL/blank ones. A value no configured key can decrypt raises (rotation needs the prior key
-        supplied via ``MEFOR_STORE_ENCRYPTION_KEYS_RETIRED``) — it never silently drops PHI. Returns the
-        number of values rewritten."""
+        supplied via ``MEFOR_STORE_ENCRYPTION_KEYS_RETIRED``) — it never silently drops PHI. At least
+        one kind of value is left under its prior key: the TOTP secret of an account whose seal the user
+        re-seal pass refused, which ``report_user_reseal`` logs (BACKLOG #5611). Returns the number of
+        values rewritten."""
         cipher = self._cipher
         self._reseal_outcome = ResealOutcome()  # this run's alone (vault BACKLOG #5635)
         self._refused_by_pass = None
