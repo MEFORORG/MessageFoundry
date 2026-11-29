@@ -90,7 +90,7 @@ class Fixture:
         *,
         cwd: Path | str | bool | int,
         session_id: str,
-        pid: int | None = None,
+        pid: int | list[int] | None = None,
         drop: tuple[str, ...] = (),
         started_at: object = 1767225600000,
     ) -> Path:
@@ -501,3 +501,130 @@ def test_a_missing_or_unusable_cwd_is_a_fault(fx: Fixture, strict: bool) -> None
     for f in planted:
         assert str(f) in named, named
     assert occ["Sessions"] == []
+
+
+# --- Lander hold at 47f97de776b: array fields and the fault texts ------------------------------------
+
+_VETO = {"LIVE", "UNVERIFIED", "UNREADABLE"}
+
+
+def _own_start_ms() -> int:
+    """This pytest process's start, in ms, a second later: a record that reads LIVE for its pid."""
+    import psutil
+
+    return int(psutil.Process(os.getpid()).create_time() * 1000) + 1000
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("pid_kind", ["dead", "reused"])
+@pytest.mark.parametrize(
+    "started_at", [[], [None], [1767225600000]], ids=["empty", "null", "number"]
+)
+def test_an_array_started_at_is_a_fault_and_its_row_vetoes(
+    fx: Fixture, started_at: list[Any], pid_kind: str, strict: bool
+) -> None:
+    """Item 1 of the hold. ``Get-RecordField`` returns its value, and PowerShell unrolls an array on
+    return, so ``[]`` and ``[null]`` read as a MISSING startedAt and ``[n]`` as a plain number: no
+    fault, and a dead or reused pid cleared the worktree. origin/main's ``[int64]`` cast threw on all
+    three, and that throw was a refusal for every destructive caller. An array is present but never a
+    usable time: a fault, and its row vetoes. The reused pid is this pytest process, which started
+    long after the record's time, so its own fence reads it STALE, or UNVERIFIED with no time."""
+    pid = never_live_pid() if pid_kind == "dead" else os.getpid()
+    planted = fx.write_session(
+        cwd=fx.repo, session_id="d1d1d1d1-0101", pid=pid, started_at=started_at
+    )
+
+    occ = fx.occupancy(strict=strict)
+
+    assert occ["Available"] is False, occ
+    assert occ["RecordsUnplaceable"] == 1, occ["UnplaceableFiles"]
+    assert str(planted) in " ".join(occ["UnplaceableFiles"]), occ
+    assert "startedAt is present but not a usable time" in " ".join(occ["UnplaceableFiles"])
+    [row] = occ["Sessions"]
+    assert row["State"] in _VETO, row
+    assert row["StartedAt"] == "", row
+
+
+def test_an_array_pid_is_not_read_as_the_real_pid(fx: Fixture) -> None:
+    """``pid: [n]`` came back from ``Get-RecordField`` as a bare n, so the row's Pid read as the real
+    pid where origin/main's ``[int]`` cast of the array failed to 0. The seat lock excludes its own
+    process by that Pid, so the record could be taken for the caller's own session. The row keeps
+    origin/main's 0, and vetoes as UNREADABLE whatever the pid's own fence says."""
+    fx.write_session(cwd=fx.repo, session_id="d2d2d2d2-0202", pid=[never_live_pid()])
+
+    occ = fx.occupancy()
+
+    [row] = occ["Sessions"]
+    assert row["Pid"] == 0, row
+    assert row["State"] in _VETO, row
+
+
+def test_the_seat_lock_does_not_take_an_array_pid_record_for_its_own_session(fx: Fixture) -> None:
+    """The hold's question on ``pid: [own]``, run. ``Get-SeatLockHandoverVeto`` drops a row whose Pid
+    is in its own process chain, which includes this pytest process. With the real pid in the row,
+    a LIVE record of ANOTHER session id in the tree was dropped as this session's own, and the
+    handover went ahead; origin/main read Pid 0 and vetoed it."""
+    fx.write_session(
+        cwd=fx.repo, session_id="d3d3d3d3-0303", pid=[os.getpid()], started_at=_own_start_ms()
+    )
+    seat_lock = ROOT / "scripts" / "worktree" / "seat-lock.ps1"
+    ps = (
+        "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'; "
+        f". '{seat_lock}'; "
+        f"$v = Get-SeatLockHandoverVeto -Worktree '{fx.repo}' -SessionKey 'ffffffff-0000' "
+        f"-ConfigRoot '{fx.root}'; '[' + $v + ']'"
+    )
+    proc = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", ps],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    out = proc.stdout.strip()
+    assert out.startswith("[another session is in this tree: d3d3d3d3"), out
+
+
+def test_the_detail_counts_faults_not_records(fx: Fixture) -> None:
+    """Item 4 of the hold. A placed record whose startedAt is unusable was reported as one that
+    "could not be placed", and one record can carry two faults, so the count is of faults."""
+    fx.write_session(cwd=fx.repo, session_id="d4d4d4d4-0404", started_at="abc")
+
+    occ = fx.occupancy()
+
+    assert occ["Available"] is False, occ
+    assert occ["Detail"].startswith(
+        "1 fault(s) in session records that could not be placed or fenced, so the roster is "
+        "incomplete and no worktree can be cleared: "
+    ), occ["Detail"]
+
+
+def test_the_nested_fault_says_git_does_not_list_it_under_this_path(fx: Fixture) -> None:
+    """Item 2 of the hold. git may still list the nested checkout under another spelling, such as a
+    junction or an 8.3 name, so "no longer carries" was false there, and the text named no remedy."""
+    inner = fx.repo / ".claude" / "worktrees" / "inner4"
+    _deregister(fx, inner, "inner4-branch")
+    fx.write_session(cwd=inner, session_id="d5d5d5d5-0505")
+
+    why = " ".join(fx.occupancy()["UnplaceableFiles"])
+
+    assert "no longer carries" not in why, why
+    assert "git does not list that checkout under this path" in why, why
+    assert "a junction or an 8.3 name" in why, why
+    assert "Check the named record and that path, then run again" in why, why
+
+
+def test_the_normalisation_fault_names_an_empty_side_and_a_remedy(fx: Fixture) -> None:
+    """Item 3 of the hold. More than `.` and `..` segments move a path once it is normalised (a
+    trailing space, a doubled separator), and an empty side printed as ``''``."""
+    wn = fx.sibling("wn")
+    _git(fx.repo, "worktree", "add", "-q", "-b", "wn-branch", str(wn))
+    fx.write_session(cwd=f"{wn}\\..\\elsewhere", session_id="d6d6d6d6-0606")
+
+    why = " ".join(fx.occupancy()["UnplaceableFiles"])
+
+    assert "once the path is normalised" in why, why
+    assert "no listed worktree" in why, why
+    assert "''" not in why, why
+    assert "Check the named record and both paths, then run again" in why, why

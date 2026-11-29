@@ -56,7 +56,7 @@
     (BACKLOG #5599).
 
     RecordsExamined and RecordsUnplaceable deliberately OVERLAP: the first counts what parsed, the
-    second counts what cannot be placed, and a cwd-less record is both.
+    second counts faults in records that cannot be placed or fenced, and a cwd-less record is both.
 
     ONLY A POSITIVE ANSWER IS TRUSTWORTHY (see session-registry.ps1). There is no heartbeat on this
     host, so nothing here can prove a session is GONE. Occupancy may therefore only ever VETO an
@@ -268,6 +268,33 @@ function Get-LongestWorktreeMatch([hashtable]$WtIndex, [string]$CwdNorm) {
     return $best
 }
 
+# Whether a record's field holds a list, such as a JSON array, rather than one value (BACKLOG #5599).
+# Answered here from the value read in place, never by handing the value back: PowerShell unrolls an
+# array a function returns, so Get-RecordField answers [] and [null] as $null, a MISSING field, and
+# [n] as a bare n. A string is not a list.
+function Test-RecordFieldIsList($Record, [string]$Name) {
+    if ($null -eq $Record) { return $false }
+    if ($Record -is [System.Collections.IDictionary]) {
+        if (-not $Record.Contains($Name)) { return $false }
+        $v = $Record[$Name]
+    }
+    else {
+        $p = $Record.PSObject.Properties[$Name]
+        if (-not $p) { return $false }
+        $v = $p.Value
+    }
+    return ($v -is [System.Collections.IEnumerable] -and $v -isnot [string])
+}
+
+# Whether a record's startedAt is PRESENT but not a usable time: a list, whatever it holds, or a value
+# Get-RecordStartedUtc cannot read. origin/main's [int64] cast threw on all of these, and that throw
+# was a refusal for every destructive caller (BACKLOG #5599). A missing or JSON null startedAt is
+# absent, not unusable, as it was on origin/main.
+function Test-RecordStartedAtUnusable($Record) {
+    if (Test-RecordFieldIsList $Record 'startedAt') { return $true }
+    return ($null -ne (Get-RecordField $Record 'startedAt') -and $null -eq (Get-RecordStartedUtc $Record))
+}
+
 # Why a record whose cwd matched a registered worktree BY PATH PREFIX is still a fault (BACKLOG #5599).
 # Returns '' when the match stands.
 #
@@ -297,10 +324,11 @@ function Get-LongestWorktreeMatch([hashtable]$WtIndex, [string]$CwdNorm) {
 # never reaches the matched worktree itself, so a listed worktree whose own .git has gone is not
 # misread as a nested checkout. It uses .NET path calls rather than Join-Path and Split-Path, which
 # throw on a drive that no longer exists. A throw that reaches the catch below is a fault. NOT EVERY
-# FAILED READ GETS THERE: Get-OwningGitCommonDir catches its own throws and answers '', so a nested
-# .git file that cannot be read, is empty, or holds no `gitdir:` line reads as no checkout of this
-# repository. The walk carries on above it, and when nothing else between names this repository the
-# match stands and the record PASSES. At least these are NOT caught either: a deregistered nested
+# FAILED READ GETS THERE: Get-OwningGitCommonDir catches its own throws and answers '', so at least a
+# nested .git file that cannot be read, is empty, holds no `gitdir:` line, holds a blank gitdir value,
+# or holds a relative pointer that cannot be resolved reads as no checkout of this repository. The
+# walk carries on above it, and when nothing else between names this repository the match stands and
+# the record PASSES. At least these are NOT caught either: a deregistered nested
 # checkout whose .git file is gone too, and a cwd spelled through a junction or a subst drive that
 # the canonical form does not resolve.
 function Get-NestedUnplaceableReason {
@@ -320,7 +348,7 @@ function Get-NestedUnplaceableReason {
             if (-not $n.StartsWith("$MatchNorm/")) { break }
             if ((Test-Path -LiteralPath ([System.IO.Path]::Combine($dir, '.git'))) -and
                 (Get-OwningGitCommonDir $dir -Here) -eq $RepoCommonNorm) {
-                return ('cwd is inside {0}, a checkout of this repository nested in the listed worktree {1} that `git worktree list` no longer carries. The session is placed in {1} for its veto, but no worktree has a roster entry for {0}, so none can be cleared' -f $n, $MatchNorm)
+                return ('cwd is inside {0}, a checkout of this repository nested in the listed worktree {1}, and git does not list that checkout under this path: it may be deregistered, or listed under another spelling such as a junction or an 8.3 name. The session is placed in {1} for its veto, but no worktree has a roster entry for {0}, so none can be cleared. Check the named record and that path, then run again' -f $n, $MatchNorm)
             }
             $parent = [System.IO.Path]::GetDirectoryName($dir)
             if (-not $parent -or $parent -eq $dir) { break }
@@ -346,11 +374,13 @@ Returns a pscustomobject:
     Detail           [string] why it is unavailable, '' when it is available
     RootsExamined     [int]    config roots holding a sessions registry
     RecordsExamined   [int]    records that PARSED across those roots
-    RecordsUnplaceable[int]    records that cannot be placed or fenced -- at least those that will not
-                               parse, carry no usable cwd, name a checkout of this repo that git no
-                               longer lists, or are placed with an unusable startedAt -- any at all =>
-                               Available false
-    UnplaceableFiles  [array]  each one's path and why, so the operator can go and look
+    RecordsUnplaceable[int]    a count of FAULTS, not of records: one record can carry two, such as a
+                               deregistered nested checkout and an unusable startedAt. A fault is a
+                               record that cannot be placed or fenced -- at least one that will not
+                               parse, carries no usable cwd, names a checkout of this repo that git does
+                               not list under its path, or is placed with an unusable startedAt -- and
+                               any at all => Available false
+    UnplaceableFiles  [array]  each fault's file and why, so the operator can go and look
     Worktrees         [array]  every worktree of this .git (Path/Branch/Locked/LockReason/...), or the
                                -Worktrees list the caller passed
     PrimaryPath       [string] the trunk checkout (git reports it first)
@@ -407,7 +437,8 @@ function Get-WorktreeOccupancy {
     # UNPLACEABLE, which is a superset of unparseable: a record that parses but carries no cwd cannot be
     # attributed to -- or ruled out of -- any worktree either, and it used to be dropped by a bare
     # `continue`. The two counters deliberately overlap: RecordsExamined counts what PARSED,
-    # RecordsUnplaceable counts what cannot be PLACED, and a cwd-less record is both.
+    # RecordsUnplaceable counts FAULTS in records that cannot be placed or fenced, and a cwd-less
+    # record is both.
     $faults = @($all | Where-Object { $_.Unreadable } |
             ForEach-Object { [pscustomobject]@{ File = $_.File; Why = "unparseable: $($_.Error)" } })
 
@@ -456,7 +487,9 @@ function Get-WorktreeOccupancy {
             # `<a>\..\<b>` places in <a> by its spelling and sits in <b> on disk. Either worktree could
             # hold the session, so the record is a fault and neither can be cleared; it stays placed
             # where the raw spelling put it, so <a> keeps the veto it had before.
-            $faults += [pscustomobject]@{ File = $e.File; Why = "cwd places in '$matchKey' as written but in '$canonKey' once its . and .. segments are resolved, so it cannot be attributed to one worktree and clears none" }
+            $asWritten = if ($matchKey) { "'$matchKey'" } else { 'no listed worktree' }
+            $normalised = if ($canonKey) { "'$canonKey'" } else { 'no listed worktree' }
+            $faults += [pscustomobject]@{ File = $e.File; Why = "cwd places in $asWritten as written but in $normalised once the path is normalised, so it cannot be attributed to one worktree and clears none. Check the named record and both paths, then run again" }
             if ($match) { $placed += [pscustomobject]@{ Entry = $e; Match = $match } }
             continue
         }
@@ -471,7 +504,7 @@ function Get-WorktreeOccupancy {
             # BACKLOG #5599 (S33-78), and every destructive caller refused the whole run on that
             # throw. It is a fault now, so the run still refuses, through Available rather than a
             # crash; the row below also vetoes the worktree it sits in as UNREADABLE.
-            if ($null -ne (Get-RecordField $e.Record 'startedAt') -and $null -eq (Get-RecordStartedUtc $e.Record)) {
+            if (Test-RecordStartedAtUnusable $e.Record) {
                 $faults += [pscustomobject]@{ File = $e.File; Why = "record's startedAt is present but not a usable time, so the session in it cannot be fenced" }
             }
             $placed += [pscustomobject]@{ Entry = $e; Match = $match }
@@ -499,7 +532,7 @@ function Get-WorktreeOccupancy {
     elseif ($faults.Count -gt 0) {
         # See the header: an unplaceable record could name ANY worktree, so it clears none of them, and
         # a half-written file is what a session that just launched looks like.
-        $detail = "$($faults.Count) session record(s) could not be placed, so the roster is incomplete and no worktree can be cleared: $(($faults | ForEach-Object { "$($_.File) ($($_.Why))" }) -join '; ')"
+        $detail = "$($faults.Count) fault(s) in session records that could not be placed or fenced, so the roster is incomplete and no worktree can be cleared: $(($faults | ForEach-Object { "$($_.File) ($($_.Why))" }) -join '; ')"
     }
     elseif ($records.Count -eq 0) {
         $detail = "$($roots.Count) config root(s) examined, but not one readable session record in them"
@@ -522,16 +555,25 @@ function Get-WorktreeOccupancy {
         $matchNorm = ConvertTo-Norm $match.Path
         $sid = [string](Get-RecordField $rec 'sessionId')
         # A non-numeric pid would throw on this cast; keep it reportable rather than letting the cast
-        # take the whole caller down.
+        # take the whole caller down. A pid held in a list reports 0, as origin/main's [int] cast of
+        # the array did, and vetoes as UNREADABLE: read through Get-RecordField it unrolls to the real
+        # pid, and a caller that drops its OWN process by this Pid, as the seat lock's handover does,
+        # would then take another session's record for its own (BACKLOG #5599).
         $recPid = 0
-        try { $recPid = [int](Get-RecordField $rec 'pid') } catch { $recPid = 0 }
+        if (-not (Test-RecordFieldIsList $rec 'pid')) {
+            try { $recPid = [int](Get-RecordField $rec 'pid') } catch { $recPid = 0 }
+        }
+        elseif (-not (Test-OccupancyVeto ([string]$live.State))) {
+            $live = @{ State = 'UNREADABLE'; Detail = "record's pid is a list, not one pid, so it cannot be fenced" }
+        }
         # A startedAt that is missing, not a number or out of range reports '' rather than throwing
-        # out of the whole roster (BACKLOG #5599, S33-78). One that is PRESENT but unusable is also a
-        # fault (see the placement loop), and VETOES the worktree it was placed in as UNREADABLE,
-        # whatever its pid says.
-        $startedUtc = Get-RecordStartedUtc $rec
+        # out of the whole roster (BACKLOG #5599, S33-78). One that is PRESENT but unusable, a list
+        # included, is also a fault (see the placement loop), and VETOES the worktree it was placed in
+        # as UNREADABLE, whatever its pid says.
+        $startedUnusable = Test-RecordStartedAtUnusable $rec
+        $startedUtc = if ($startedUnusable) { $null } else { Get-RecordStartedUtc $rec }
         $started = if ($null -ne $startedUtc) { $startedUtc.ToLocalTime().ToString("o") } else { '' }
-        if ($null -eq $startedUtc -and $null -ne (Get-RecordField $rec 'startedAt') -and -not (Test-OccupancyVeto ([string]$live.State))) {
+        if ($startedUnusable -and -not (Test-OccupancyVeto ([string]$live.State))) {
             $live = @{ State = 'UNREADABLE'; Detail = "record's startedAt is present but not a usable time, so it cannot be fenced" }
         }
         $sessions += [pscustomobject]@{
