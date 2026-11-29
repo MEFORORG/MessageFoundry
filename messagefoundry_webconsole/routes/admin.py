@@ -34,11 +34,10 @@ from messagefoundry.api.auth_models import (
     UserUpdateRequest,
 )
 from messagefoundry.api.security import (
-    account_read_errors,
     initial_credential_window_hours,
+    is_account_read_refusal,
     pending_credential_deadline,
 )
-from messagefoundry.audit_write import AUDIT_WRITE_DEFECTS
 from messagefoundry.auth import Identity, Permission
 from messagefoundry.auth.identity import ALL_CHANNELS
 from messagefoundry.auth.permissions import CUSTOM_ROLE_FORBIDDEN_PERMISSIONS
@@ -237,14 +236,54 @@ async def _after_group_save(request: Request, service: AuthService, to: str) -> 
 
 
 def _refusal_status(exc: Exception) -> int:
-    """The status a create or reset form page answers with when the JSON handler refused (BACKLOG
-    #2359). A server-side status passes through: the 503 these routes raise means no generated
-    credential cleared the site's own policy (ADR 0197 Amendment A), a setting the administrator
-    cannot fix by editing the form. Every other refusal is about the request, and keeps the
-    console's 400."""
-    if isinstance(exc, HTTPException) and exc.status_code >= status.HTTP_500_INTERNAL_SERVER_ERROR:
+    """The status a user form page answers with when the JSON handler refused (BACKLOG #2359). A
+    server-side status passes through: the 503 these routes raise means no generated credential
+    cleared the site's own policy (ADR 0197 Amendment A), a setting the administrator cannot fix by
+    editing the form. So does a 423, a record its checked read refused (BACKLOG #5559 added item
+    7), which no edit of the form repairs either. Every other refusal is about the request, and
+    keeps the console's 400."""
+    if isinstance(exc, HTTPException) and (
+        exc.status_code >= status.HTTP_500_INTERNAL_SERVER_ERROR
+        or exc.status_code == status.HTTP_423_LOCKED
+    ):
         return exc.status_code
     return status.HTTP_400_BAD_REQUEST
+
+
+def _refused_page(
+    user_id: str,
+    read: HTTPException,
+    *,
+    action_error: str | None = None,
+    action_status: int = status.HTTP_400_BAD_REQUEST,
+) -> HTMLResponse:
+    """A console page in place of a user page whose checked read of the account was refused other
+    than with a 404 (BACKLOG #5559 added items 4 and 7), so a browser gets HTML, not a JSON body.
+
+    With no ``action_error`` it answers the read's own status and headers, a 503's
+    ``Retry-After`` included. With one, the page was being re-rendered for an action the handler
+    refused, and that refusal stays the answer, with its own status: the read only failed to show
+    the account beside it, so a 423 or a 503 from the read does not replace it. The read's headers
+    ride along only when its status is the one answered. A read refused with the action's own
+    text is shown once."""
+    refusal = str(read.detail)
+    if action_error is None:
+        code = read.status_code
+    else:
+        code = action_status
+        _log.warning(
+            "the page for a refused action on account %s was not shown: its read answered %s; "
+            "the action's own refusal is answered",
+            scrub_log_argument(user_id),
+            read.status_code,
+        )
+        if action_error == refusal:
+            action_error = None
+    return HTMLResponse(
+        pages.user_refused_page(user_id, refusal, action_error=action_error),
+        status_code=code,
+        headers=dict(read.headers or {}) if code == read.status_code else None,
+    )
 
 
 def _username_rule_reason(exc: ValidationError) -> str | None:
@@ -328,10 +367,10 @@ def register(app: FastAPI, deps: UiDeps) -> None:
 
         The action's one-time output was already issued and is shown nowhere else, so no
         ``Exception`` from a read made only to label it replaces the page that hands it over: the
-        page names the account by its id. A refusal, ``HTTPException`` or one of
-        ``account_read_errors()`` other than ``AUDIT_WRITE_DEFECTS``, logs a WARNING naming the
-        account and the status or the exception's type, then a DEBUG line with the traceback's
-        frames. Any other exception, a listed defect included, logs one ERROR naming the account,
+        page names the account by its id. A refusal, ``HTTPException`` or an exception
+        ``is_account_read_refusal`` reads as one, logs a WARNING naming the account and the
+        status or the exception's type, then a DEBUG line with the traceback's frames. Any other
+        exception, a defect that function names included, logs one ERROR naming the account,
         the exception's type and the frames. Frames are code-object names and line numbers alone,
         read without opening a source file, and no line carries the exception's message, which
         can hold the record's values (docs/PHI.md). None of these lines is rate-limited."""
@@ -342,7 +381,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             _fallback_refused(user_id, f"answered {exc.status_code}", exc)
         except Exception as exc:
             # Broad on purpose: the credential was issued, and the docstring says why.
-            if isinstance(exc, account_read_errors()) and not isinstance(exc, AUDIT_WRITE_DEFECTS):
+            if is_account_read_refusal(exc):
                 _fallback_refused(user_id, f"failed ({type(exc).__name__})", exc)
             elif _log.isEnabledFor(logging.ERROR):
                 _log.error(
@@ -369,7 +408,15 @@ def register(app: FastAPI, deps: UiDeps) -> None:
     ) -> HTMLResponse:
         # ``checked``: a record this request already read through :func:`_checked` and has not
         # changed since, so a refusal decided from it does not read the account a second time.
-        user = checked if checked is not None else await _checked(user_id, service)
+        if checked is not None:
+            user = checked
+        else:
+            try:
+                user = await _checked(user_id, service)
+            except HTTPException as exc:
+                if exc.status_code == status.HTTP_404_NOT_FOUND:
+                    raise
+                return _refused_page(user_id, exc, action_error=error, action_status=status_code)
         all_roles = await admin.list_roles(service=service, _=identity)
         return HTMLResponse(
             pages.user_detail_page(
@@ -551,10 +598,12 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         except (ValidationError, HTTPException) as exc:
             if isinstance(exc, HTTPException) and exc.status_code == status.HTTP_404_NOT_FOUND:
                 raise
-            # A 423 (BACKLOG #5520) needs no case of its own: the detail page reads the account
-            # through the checked read (BACKLOG #5559), which answers 423 for the same record.
+            # A 423 (BACKLOG #5520) needs no case of its own: it keeps its status, and the detail
+            # page's checked read (BACKLOG #5559) answers it as a page.
             detail = "invalid input" if isinstance(exc, ValidationError) else str(exc.detail)
-            return await _user_detail(user_id, service, identity, error=detail, status_code=400)
+            return await _user_detail(
+                user_id, service, identity, error=detail, status_code=_refusal_status(exc)
+            )
         return RedirectResponse(f"/ui/users/{user_id}", status_code=303)
 
     @app.post("/ui/users/{user_id}/roles")
@@ -581,7 +630,9 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             if isinstance(exc, HTTPException) and exc.status_code == status.HTTP_404_NOT_FOUND:
                 raise
             detail = "invalid input" if isinstance(exc, ValidationError) else str(exc.detail)
-            return await _user_detail(user_id, service, identity, error=detail, status_code=400)
+            return await _user_detail(
+                user_id, service, identity, error=detail, status_code=_refusal_status(exc)
+            )
         return RedirectResponse(f"/ui/users/{user_id}", status_code=303)
 
     @app.post("/ui/users/{user_id}/channel-scope")
@@ -610,8 +661,13 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             )
         # Checked (BACKLOG #5559): a missing account is the 404 every path here answered, and a
         # record that fails its seal is refused before anything is decided from it. The
-        # directory-scope check below reuses it.
-        user = await _checked(user_id, service)
+        # directory-scope check below reuses it. A refusal other than the 404 answers as a page.
+        try:
+            user = await _checked(user_id, service)
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_404_NOT_FOUND:
+                raise
+            return _refused_page(user_id, exc)
         form = dict(await _form_pairs(request))
         names = [ln.strip() for ln in form.get("channels", "").splitlines() if ln.strip()]
         # The tri-state scope_mode keeps deny-all distinguishable from all-channels — an empty
@@ -728,7 +784,12 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             # The tick check runs before the model, so a ticked resubmit can still fail here on a
             # bad connection name. Keeping the draft stops the edits being lost one step later.
             return await _user_detail(
-                user_id, service, identity, error=detail, status_code=400, scope_draft=channels
+                user_id,
+                service,
+                identity,
+                error=detail,
+                status_code=_refusal_status(exc),
+                scope_draft=channels,
             )
         return RedirectResponse(f"/ui/users/{user_id}", status_code=303)
 
@@ -901,7 +962,13 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         subject: str = "",
         status_code: int = 200,
     ) -> HTMLResponse:
-        view = await _federated_view(user_id, service)
+        try:
+            view = await _federated_view(user_id, service)
+        except HTTPException as exc:
+            # As on the detail page (BACKLOG #5559 added items 4 and 7).
+            if exc.status_code == status.HTTP_404_NOT_FOUND:
+                raise
+            return _refused_page(user_id, exc, action_error=error, action_status=status_code)
         return HTMLResponse(
             pages.federated_identity_page(
                 view,
@@ -1023,7 +1090,12 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         service: AuthService = Depends(_service),
         identity: Identity = Depends(require_ui_step_up(Permission.USERS_MANAGE)),
     ) -> HTMLResponse:
-        view = await _federated_view(user_id, service)
+        try:
+            view = await _federated_view(user_id, service)
+        except HTTPException as exc:
+            if exc.status_code == status.HTTP_404_NOT_FOUND:
+                raise
+            return _refused_page(user_id, exc)
         return HTMLResponse(
             pages.federated_unlink_confirm_page(view, is_self=view.user_id == identity.user_id)
         )
@@ -1104,8 +1176,10 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         try:
             await _checked(user_id, service)
         except HTTPException as exc:
-            if exc.status_code != status.HTTP_423_LOCKED:
+            if exc.status_code == status.HTTP_404_NOT_FOUND:
                 raise
+            if exc.status_code != status.HTTP_423_LOCKED:
+                return _refused_page(user_id, exc)
         else:
             # Encoded as the list's link to this page is, so the path spelling is not put back raw.
             return RedirectResponse(f"/ui/users/{_seg(user_id)}", status_code=303)
@@ -1126,25 +1200,13 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         except HTTPException as exc:
             if exc.status_code == status.HTTP_404_NOT_FOUND:
                 raise
-            try:
-                return await _user_detail(
-                    user_id, service, identity, error=str(exc.detail), status_code=400
-                )
-            except HTTPException as page_exc:
-                # BACKLOG #5559: the delete confirmation offers the delete for a record that fails
-                # its seal, whose detail page answers 423. The delete's own refusal is the answer, and
-                # it stays the answer when the page's read is refused on an HTTP refusal from the
-                # re-render (a 503 Vault Outage, say), which would replace it. An account gone
-                # since answers 404.
-                if page_exc.status_code == status.HTTP_404_NOT_FOUND:
-                    raise
-                _log.warning(
-                    "the page for a refused delete of account %s was not shown: it answered %s; "
-                    "the delete's own refusal is answered",
-                    scrub_log_argument(user_id),
-                    page_exc.status_code,
-                )
-                raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc.detail)) from exc
+            # BACKLOG #5559: the delete confirmation offers the delete for a record that fails its
+            # seal, whose detail page the re-render cannot show. The delete's own refusal stays the
+            # answer, as a page, whatever the re-render's read answers (``_refused_page``); an
+            # account gone since answers 404.
+            return await _user_detail(
+                user_id, service, identity, error=str(exc.detail), status_code=_refusal_status(exc)
+            )
         return RedirectResponse("/ui/users", status_code=303)
 
     # --- roles ------------------------------------------------------------

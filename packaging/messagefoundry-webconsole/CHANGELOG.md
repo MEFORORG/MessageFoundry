@@ -30,6 +30,21 @@ this line.**
   `OperationInterrupted` handler renders it for a `/ui` path, at least after the shutdown drain
   cancels an outliving operation while its request still waits. A seam change: the hook moves the
   engine UI seam. (`BACKLOG #5903`)
+- **The TOTP enroll page says when an enrolment code is owed.** Where the page offers the
+  Continue to the confirm re-auth, a directory account that owes an ADR 0207 enrolment code now
+  reads the notice there, before the re-auth, rather than first meeting the field on the confirm
+  form. (`BACKLOG #5931`)
+
+### Changed
+
+- **A refused account read on a user page answers a console page, not raw JSON.** The detail page,
+  the federated identity screen and its unlink confirmation, the channel-scope save, the delete
+  confirmation and every user action's re-render now answer a 423 or a 503 from the checked
+  account read as a page with the same status, a 503 keeping its `Retry-After`. A re-render keeps
+  the refused action's own message and status, rather than the read's, on every user action, not
+  only the delete. A 404 answers as before. The console reads the refusal-versus-defect rule
+  through `api.security.is_account_read_refusal`, which replaces `account_read_errors`. A seam
+  change. (`BACKLOG #5559`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 

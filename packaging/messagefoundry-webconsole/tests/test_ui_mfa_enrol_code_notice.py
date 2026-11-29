@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""BACKLOG #5931 step 3: the TOTP enroll page states the ADR 0207 enrolment code before the re-auth.
+
+Under the default action binding the enroll page carries the code-less Continue to the confirm
+re-auth, and the enrolment-code field first appears on the confirm form after it. The field cannot
+ride the Continue: that post carries no TOTP code, so the verify gate sends it to the re-auth
+unread. So the enroll page states the notice instead, and says the confirm form will ask for the
+code. Before this, a directory operator learnt the code was owed only after the second re-auth.
+"""
+
+from __future__ import annotations
+
+import pytest
+from _ui_clients import SAME_ORIGIN, cookie_login, mint_bound_proof, provision, ui_client
+
+from messagefoundry.auth.service import AuthService
+from messagefoundry.config.settings import AuthSettings
+from messagefoundry.pipeline import Engine
+from messagefoundry_webconsole._html import text
+from messagefoundry_webconsole.pages.account import ENROLMENT_CODE_NOTICE, mfa_enroll_page
+
+#: The notice as a page carries it, escaped.
+_NOTICE = str(text(ENROLMENT_CODE_NOTICE))
+
+
+@pytest.mark.parametrize("owed", [True, False], ids=["owed", "control-not-owed"])
+async def test_the_enroll_page_states_an_owed_enrolment_code_before_the_reauth(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, owed: bool
+) -> None:
+    """RED on main for ``owed``: the route read the requirement only for the code form, so the
+    Continue page said nothing of the code. The page still holds no field to type either code
+    into, since the Continue would drop it. Control: a session that owes no code sees no
+    notice."""
+    service = AuthService(
+        engine.store,
+        AuthSettings(admin_write_min_interval_seconds=0, require_mfa=False),
+    )
+    await service.initialize()
+    await provision(service, "op", ["operator"])
+
+    async def required(token: str | None, identity: object) -> bool:
+        return owed
+
+    monkeypatch.setattr(service, "enrolment_code_required", required)
+    async with ui_client(engine, service) as c:
+        await cookie_login(c, "op")
+        await mint_bound_proof(c, "/ui/account/mfa/enroll")
+        r = await c.post("/ui/account/mfa/enroll", headers=SAME_ORIGIN)
+    assert r.status_code == 200, r.text
+    assert ">Continue<" in r.text and 'name="code"' not in r.text
+    assert 'name="enrolment_code"' not in r.text
+    assert (_NOTICE in r.text) is owed
+    assert ("and your enrolment code" in r.text) is owed
+
+
+def test_the_code_form_enroll_page_carries_the_field_not_a_second_notice() -> None:
+    """With the code form (the confirm proof already held), the field is on the page itself, so
+    the Continue's notice is not added. Control: the Continue page with the code owed."""
+    form = str(mfa_enroll_page("S", "otpauth://x", enrolment_code=True, code_form=True))
+    cont = str(mfa_enroll_page("S", "otpauth://x", enrolment_code=True, code_form=False))
+    assert 'name="enrolment_code"' in form and "and your enrolment code" not in form
+    assert _NOTICE in cont and 'name="enrolment_code"' not in cont

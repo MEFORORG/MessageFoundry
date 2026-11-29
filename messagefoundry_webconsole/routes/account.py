@@ -21,11 +21,10 @@ from messagefoundry.api.auth_models import (
     PasswordChangeRequest,
 )
 from messagefoundry.api.security import (
-    account_read_errors,
     client_ip,
+    is_account_read_refusal,
     pending_credential_deadline_for,
 )
-from messagefoundry.audit_write import AUDIT_WRITE_DEFECTS
 from messagefoundry.auth import AuthProvider, Identity
 from messagefoundry.auth import webauthn as webauthn_mod
 from messagefoundry.auth.service import (
@@ -479,15 +478,15 @@ def register(app: FastAPI, deps: UiDeps) -> None:
     async def _checked_profile_email(identity: Identity, service: AuthService) -> str | None:
         """The caller's profile ``email``, read through the JSON plane's checked account read
         (``AdminHandlers.checked_user``), never a store row nobody checked (BACKLOG #5559). When
-        that read raises ``HTTPException`` or one of ``account_read_errors()`` other than
-        ``AUDIT_WRITE_DEFECTS``, the form offers no suggestion and a WARNING names the account.
-        Any other exception raises."""
+        that read raises ``HTTPException`` or an exception ``is_account_read_refusal`` reads as a
+        refusal, the form offers no suggestion and a WARNING names the account. Any other
+        exception raises."""
         try:
             user = await admin.checked_user(service=service, user_id=identity.user_id)
         except HTTPException as exc:
             reason = f"answered {exc.status_code}"
-        except account_read_errors() as exc:
-            if isinstance(exc, AUDIT_WRITE_DEFECTS):
+        except Exception as exc:
+            if not is_account_read_refusal(exc):
                 raise
             reason = f"failed ({type(exc).__name__})"
         else:
@@ -582,9 +581,12 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         # binding the enroll proof was just spent and no confirm proof is held, so the page carries
         # the Continue button to the confirm re-auth rather than the code form (BACKLOG #5931).
         # ADR 0207: the form carries the enrolment-code field when this session's first factor
-        # owes one.
+        # owes one. With the Continue button in the form's place, the page says so instead, so the
+        # operator learns before the confirm re-auth that its form will ask for the code (BACKLOG
+        # #5931 step 3). The field itself cannot ride the Continue: that post carries no TOTP
+        # code, so the gate sends it to the re-auth unread.
         code_form = await _confirm_proof_held(request)
-        owed = code_form and await service.enrolment_code_required(session_token(request), identity)
+        owed = await service.enrolment_code_required(session_token(request), identity)
         return HTMLResponse(
             pages.mfa_enroll_page(
                 enroll.secret, enroll.otpauth_uri, enrolment_code=owed, code_form=code_form

@@ -43,6 +43,7 @@ __all__ = [
     "user_delete_confirm_page",
     "user_detail_page",
     "user_new_page",
+    "user_refused_page",
     "users_page",
 ]
 
@@ -302,6 +303,26 @@ def user_delete_confirm_page(user_id: str, *, is_self: bool) -> Markup:
         class_="card detail-card",
     )
     return page(f"Delete account {user_id}", body, active="users")
+
+
+def user_refused_page(user_id: str, refusal: str, *, action_error: str | None = None) -> Markup:
+    """The page a user page answers in place of a refused read of the account (BACKLOG #5559 added
+    items 4 and 7): the read's own refusal text, under the account's id, so a browser gets a console
+    page rather than a JSON body. With ``action_error``, the refusal of the action the page was
+    re-rendering for leads, since that refusal is the answer and the read only failed to show the
+    account beside it. The account is named by id alone: the read showed nothing of the record, so
+    nothing here may read as its name or roles."""
+    lead: object = _banner(action_error) if action_error else Markup("")
+    shown = f"The account's page could not be shown: {refusal}" if action_error else refusal
+    body = el(
+        "div",
+        el("h1", f"Account {user_id}"),
+        lead,
+        el("p", shown, class_="muted" if action_error else "banner"),
+        el("p", el("a", "Back to users", href="/ui/users")),
+        class_="card detail-card",
+    )
+    return page(f"Account {user_id}", body, active="users")
 
 
 def users_page(users: Sequence[UserListEntry], *, can_delete: bool = False) -> Markup:

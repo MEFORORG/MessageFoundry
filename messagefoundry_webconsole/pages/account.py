@@ -1170,12 +1170,20 @@ def mfa_enroll_page(
     and, with ``code_form``, the confirm-code form. No QR image — the /ui surface is zero-dependency
     (ADR 0065), so the secret is entered manually or the URI pasted; the desktop console renders the
     QR. ``enrolment_code`` adds the ADR 0207 field, for a session that owes one. ``code_form=False``
-    puts the Continue button to the confirm re-auth in the form's place (:func:`_mfa_code_form`)."""
-    confirm = _mfa_code_form(
-        enrolment_code,
-        None
-        if code_form
-        else "Next, confirm it's you, then enter a code from your authenticator to turn MFA on.",
+    puts the Continue button to the confirm re-auth in the form's place (:func:`_mfa_code_form`);
+    with ``enrolment_code`` too, the page states the notice and that the confirm form will ask for
+    the code, since the field cannot ride the Continue (BACKLOG #5931 step 3)."""
+    prompt = "Next, confirm it's you, then enter a code from your authenticator to turn MFA on."
+    if enrolment_code:
+        prompt = (
+            "Next, confirm it's you, then enter a code from your authenticator and your "
+            "enrolment code to turn MFA on."
+        )
+    confirm = _mfa_code_form(enrolment_code, None if code_form else prompt)
+    notice = (
+        el("p", ENROLMENT_CODE_NOTICE, class_="muted")
+        if enrolment_code and not code_form
+        else Markup("")
     )
     lead = (
         "Add this secret to your authenticator app (manual entry), then prove a live code. "
@@ -1192,6 +1200,7 @@ def mfa_enroll_page(
         ),
         el("p", "Secret: ", el("code", secret)),
         el("p", "URI: ", el("code", otpauth_uri)),
+        notice,
         confirm,
         el("p", el("a", "← My account", href="/ui/account")),
         class_="card",

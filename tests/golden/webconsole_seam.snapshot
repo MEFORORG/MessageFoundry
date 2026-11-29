@@ -7,7 +7,7 @@
 # by hand (BACKLOG #1220) - so a newly rendered DTO is covered with nobody editing a list.
 
 ## ENGINE_UI_SEAM
-605d329d7e840bb8
+4033184244d47e90
 
 ## dataclass messagefoundry.api._ui_seam.UiDeps
 engine_seam
@@ -119,7 +119,6 @@ federated_identity_view
 ## api.security surface (imported directly by the console, outside UiDeps)
 ConfigWriteNotRecorded: (detail: 'str') -> 'None'
 RepeatedCredentialError: (credential: 'str', detail: 'str') -> 'None'
-account_read_errors: () -> 'tuple[type[Exception], ...]'
 alert_directory_administrator_granted: (state: 'Any', outcome: 'LoginOutcome', *, via: 'str') -> 'None'
 authorization_header: (request: 'Request') -> 'str'
 client_ip: (conn: 'HTTPConnection') -> 'str | None'
@@ -127,6 +126,7 @@ enforce_phi_read_hop: (request: 'Request') -> 'None'
 enforce_phi_read_pacing: (request: 'Request', identity: 'Identity') -> 'None'
 get_auth: (request: 'Request') -> 'AuthService | None'
 initial_credential_window_hours: (auth: 'AuthService') -> 'float | None'
+is_account_read_refusal: (exc: 'BaseException') -> 'bool'
 mark_route_gate: (gate: 'G') -> 'G'
 pending_credential_deadline: (auth: 'AuthService', user: 'UserRecord | None') -> 'float | None'
 pending_credential_deadline_for: (auth: 'AuthService', user_id: 'str') -> 'float | None'

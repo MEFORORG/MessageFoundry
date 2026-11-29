@@ -382,13 +382,16 @@ def initial_credential_window_hours(auth: AuthService) -> float | None:
     return None if deadline is None else deadline / 3600.0
 
 
-def account_read_errors() -> tuple[type[Exception], ...]:
-    """The refusals the checked account read the console makes through ``AdminHandlers.checked_user``
-    can raise past the 404, 423 and 503 its handler answers (BACKLOG #5559):
+def is_account_read_refusal(exc: BaseException) -> bool:
+    """Whether ``exc``, raised by the checked account read the console makes through
+    ``AdminHandlers.checked_user`` past the 404, 423 and 503 its handler answers, is a refusal
+    rather than a defect (BACKLOG #5559 added items 6 and 10). A refusal is one of
     :func:`~messagefoundry.store.base.sealed_read_errors`, a refused store call or a record that
-    cannot be decrypted. As that function says, a caller that must not read a bug as a refusal
-    re-raises :data:`~messagefoundry.audit_write.AUDIT_WRITE_DEFECTS` first."""
-    return sealed_read_errors()
+    cannot be decrypted, that is not one of :data:`~messagefoundry.audit_write.AUDIT_WRITE_DEFECTS`,
+    which that function asks a caller to re-raise first. The one statement of that rule for the
+    console, so its callers do not each pair the two sets, and the defect set is read on this side
+    of the seam."""
+    return isinstance(exc, sealed_read_errors()) and not isinstance(exc, AUDIT_WRITE_DEFECTS)
 
 
 #: The 503 detail a route gives when it needs an auth service and none is attached. The gates give
