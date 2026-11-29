@@ -121,6 +121,22 @@ def test_a_missing_contexts_key_is_a_distinct_failure(
     assert "Treating as a FAILURE" in (r.stdout + r.stderr)
 
 
+def test_an_unenforced_protection_is_refused_rather_than_matched(
+    payload: dict[str, Any], tmp_path: Path
+) -> None:
+    """BACKLOG #5465 at the caller. With enforcement off, the contexts listed are not required.
+
+    Before the fix the reader returned them anyway, so a file naming the same set read as an exact
+    match and exited 0 while classic protection enforced nothing.
+    """
+    d = copy.deepcopy(payload)
+    _set_server(d, _declared())
+    d["protection"]["required_status_checks"]["enforcement_level"] = "off"
+    r = _run(d, tmp_path)
+    assert r.returncode == 2, f"an unenforced set must refuse:\n{r.stdout}\n{r.stderr}"
+    assert "matches the server exactly" not in r.stdout
+
+
 def test_the_canonical_file_is_the_one_being_read() -> None:
     """Guards the seam itself: if the script stops reading the register, every arm above goes quiet."""
     assert _CANONICAL.exists()
@@ -274,6 +290,7 @@ def test_the_reader_unions_contexts_and_checks() -> None:
         (_branch(contexts=[], checks=[]), "lists no context"),
         (_branch(contexts=[]), "lists no context"),
         (_branch(enforcement_level="off", contexts=["CI gate"]), "enforcement_level is off"),
+        (_branch(enforcement_level="off", contexts=[], checks=[]), "enforcement_level is off"),
         (
             {
                 "protected": False,
