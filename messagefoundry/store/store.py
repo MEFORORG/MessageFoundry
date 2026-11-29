@@ -200,10 +200,12 @@ from messagefoundry.store.queue_tag import (
     queue_open_fault,
     queue_payload_aad,
     queue_row_aad,
+    release_after_engine_fault,
     release_unreturned,
     report_queue_tag_failure,
     reseal_unless_tag_failure,
     set_aside_deadline,
+    set_aside_faulted_row,
     unopenable_log_text,
 )
 from messagefoundry.store.row_seal import (
@@ -16083,12 +16085,17 @@ class MessageStore:
         A negative ``limit`` is refused with :class:`ValueError`: SQLite reads ``LIMIT -1`` as no
         limit, which would claim every due row at the stage (BACKLOG #5723 item 1). The items come
         back in ``next_attempt_at`` order, the order the claim picked them in. A row that does not
-        open is dead-lettered or set aside and the claim goes on; when that handling itself raises
-        an ``Exception`` (a failed set-aside write, or an engine fault it does not contain), the
-        claimed rows still ``inflight`` are set aside before the error propagates (BACKLOG #5723),
-        so rows already opened are not left ``inflight``. A cancellation is not caught, and leaves
-        them ``inflight``, as does a failure of that write, until ``reset_stale_inflight`` at the
-        next start."""
+        open is dead-lettered or set aside and the claim goes on; on this backend that includes an
+        error in the engine's own code raised while opening it. When the dead-letter or set-aside
+        itself raises an ``Exception``, such as a failed write, that one row is set aside and the
+        claim still goes on (:func:`~messagefoundry.store.queue_tag.set_aside_faulted_row`,
+        BACKLOG #5723), so a row that faults every time never withholds the healthy rows claimed
+        with it. An error in the engine's own code raised there
+        (:data:`~messagefoundry.store.queue_tag.PROGRAMMING_ERRORS`) still propagates, after that
+        row is set aside and the claim's other rows are released at once
+        (:func:`~messagefoundry.store.queue_tag.release_after_engine_fault`), so the next claim
+        delivers them. A cancellation is not caught, and leaves the rows ``inflight``, as does a
+        failure of those writes, until ``reset_stale_inflight`` at the next start."""
         if limit < 0:
             raise ValueError(f"claim_ready limit must not be negative, got {limit}")
         now = time.time() if now is None else now
@@ -16126,8 +16133,9 @@ class MessageStore:
         # the batch INFLIGHT and, with the worker re-raising, silently stop the destination from
         # draining (review H-1). Dead-letter the bad row and deliver the rest.
         items: list[OutboxItem] = []
-        try:
-            for row in rows:
+        for row in rows:
+            fault_name = ""
+            try:
                 try:
                     items.append(await self._outbox_item_from_row(row))
                 except Exception as exc:
@@ -16136,23 +16144,20 @@ class MessageStore:
                     # not group).
                     if await self._dead_letter_unopenable(row, exc) is not None:
                         await self._set_aside_claimed([row], now)
-        except Exception:
-            # BACKLOG #5723: a failed set-aside or an engine fault must not strand the rest of the
-            # batch inflight. The write is inflight-guarded, so a row already dead-lettered or set
-            # aside keeps its state. A failure here is logged and the claim's own error raised. The
-            # opened bodies are dropped first, so that error's traceback does not hold them
-            # (BACKLOG #5884).
-            items.clear()
-            try:
-                await self.reschedule_claimed(ids, set_aside_deadline(now), now)
-            except Exception as failed:  # noqa: BLE001 -- the claim's own error is the one raised
-                log.error(
-                    "could not set aside %d claimed queue row(s) after a failed claim (%s);"
-                    " they stay inflight until the next start",
-                    len(ids),
-                    type(failed).__name__,
-                )
-            raise
+            except PROGRAMMING_ERRORS:
+                # BACKLOG #5723: an engine error stays loud (BACKLOG #5735), with only this row set
+                # aside and the rest released at once. The opened bodies are dropped first, so the
+                # error's traceback does not hold them (BACKLOG #5884).
+                items.clear()
+                await release_after_engine_fault(self, row["id"], ids, now)
+                raise
+            except Exception as failed:
+                fault_name = type(failed).__name__
+            if fault_name:
+                # BACKLOG #5723: a failed write sets aside this one row, and the claim goes on, so
+                # the batch's healthy rows are still delivered. Outside the handler, so the
+                # contained error is not chained onto anything raised here.
+                await set_aside_faulted_row(self, row["id"], now, fault_name)
         return items
 
     async def _outbox_item_from_row(self, row: aiosqlite.Row) -> OutboxItem:
@@ -16254,10 +16259,10 @@ class MessageStore:
         mode: under ``"pooled"`` at least an unordered lane and a batch window's extra members
         are claimed through them. None of their callers binds ``infra_fault_policy``, so such a
         row is retried for as long as the fault lasts, with no cap or alert; only
-        ``claim_fifo_heads`` hands a fault to T17. If this write fails too, its error propagates
-        out of the claim. ``claim_ready`` first tries once more to set aside every claimed row
-        still ``inflight`` (BACKLOG #5723); in ``claim_next_fifo`` and ``claim_next_fifo_batch``,
-        and in ``claim_ready`` when that write fails as well, the rows stay ``inflight`` until
+        ``claim_fifo_heads`` hands a fault to T17. If this write fails too, ``claim_ready``
+        tries once more to set aside that one row and goes on with the rest of its claim
+        (BACKLOG #5723); ``claim_next_fifo`` and ``claim_next_fifo_batch`` let the error
+        propagate. Where that last write fails, the rows stay ``inflight`` until
         ``reset_stale_inflight`` at the next start."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"

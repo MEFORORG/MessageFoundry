@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""The unordered claim releases its batch when opening it raises, keeps its own order, and
-refuses a negative limit (BACKLOG #5723). The parity body read opens a dead row's payload before
-its last_error cell, and on SQL Server ends the read transaction it opened (BACKLOG #5736).
+"""The unordered claim sets aside only the row whose handling raises and delivers the rest of
+its batch, keeps its own order, and refuses a negative limit (BACKLOG #5723). The parity body
+read opens a dead row's payload before its last_error cell, and on SQL Server ends the read
+transaction it opened (BACKLOG #5736).
 
 SQLite runs for real. Postgres ``claim_ready`` and SQL Server ``outbox_payloads_for`` run on a
 stub object, because the server backends need a live database here; the stub supplies only the
@@ -42,13 +43,21 @@ async def _open(tmp_path: pathlib.Path, n: int) -> tuple[MessageStore, _OutageCi
     return store, cipher, db
 
 
-async def test_sqlite_claim_ready_releases_the_batch_when_the_set_aside_fails(
+async def test_sqlite_claim_ready_sets_aside_only_the_row_whose_set_aside_fails(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store, cipher, db = await _open(tmp_path, 3)
+    store, _cipher, db = await _open(tmp_path, 3)
     try:
-        cipher.healthy_opens = 1  # the first row opens; the second does not
-        cipher.fault = lambda: CipherError("bad cell")
+        ids = [
+            str(r[0])
+            for r in _side(
+                db, "SELECT id FROM queue WHERE destination_name=? ORDER BY rowid", (_DEST,)
+            )
+        ]
+        for rank, row_id in enumerate(ids):
+            _side(db, "UPDATE queue SET next_attempt_at=? WHERE id=?", (1.0 + rank, row_id))
+        # Only the second row's payload does not open.
+        _side(db, "UPDATE queue SET payload='not a sealed cell' WHERE id=?", (ids[1],))
 
         async def _disk_error(*_a: Any, **_k: Any) -> None:
             raise sqlite3.OperationalError("disk I/O error")
@@ -56,17 +65,94 @@ async def test_sqlite_claim_ready_releases_the_batch_when_the_set_aside_fails(
         monkeypatch.setattr(store, "dead_letter_now", _disk_error)
         monkeypatch.setattr(store, "_set_aside_claimed", _disk_error)
         claimed_at = time.time() + 1.0
-        with pytest.raises(sqlite3.OperationalError):
-            await store.claim_ready(10, now=claimed_at, destination_name=_DEST)
-        rows = _side(
-            db,
-            "SELECT status, attempts, next_attempt_at FROM queue WHERE destination_name=?",
-            (_DEST,),
+        items = await store.claim_ready(10, now=claimed_at, destination_name=_DEST)
+        # The healthy rows are delivered; only the failing row goes back to pending, with the
+        # claim's attempt undone and a backoff past the claim, so it is not re-claimed at once.
+        assert [i.id for i in items] == [ids[0], ids[2]]
+        by_id = {
+            str(i): (str(s), int(a), float(n))
+            for i, s, a, n in _side(
+                db,
+                "SELECT id, status, attempts, next_attempt_at FROM queue WHERE destination_name=?",
+                (_DEST,),
+            )
+        }
+        assert by_id[ids[0]][:2] == (OutboxStatus.INFLIGHT.value, 1)
+        assert by_id[ids[2]][:2] == (OutboxStatus.INFLIGHT.value, 1)
+        assert by_id[ids[1]][:2] == (OutboxStatus.PENDING.value, 0)
+        assert by_id[ids[1]][2] > claimed_at
+    finally:
+        await store.close()
+
+
+async def test_sqlite_claim_ready_delivers_past_a_poison_row_whose_dead_letter_raises(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Lander's case on PR 3444: a poison row P whose payload does not open and whose
+    dead-letter path raises, then a healthy row C enqueued after it. The claim that takes both
+    must still deliver C, and P must not be left inflight."""
+    store, _cipher, db = await _open(tmp_path, 1)
+    try:
+        (p_id,) = (str(r[0]) for r in _side(db, "SELECT id FROM queue"))
+        _side(db, "UPDATE queue SET payload='not a sealed cell' WHERE id=?", (p_id,))
+
+        async def _disk_error(*_a: Any, **_k: Any) -> None:
+            raise sqlite3.OperationalError("disk I/O error")
+
+        # The dead-letter write fails, and so does the set-aside it falls back to.
+        monkeypatch.setattr(store, "dead_letter_now", _disk_error)
+        monkeypatch.setattr(store, "_set_aside_claimed", _disk_error)
+        first_at = time.time() + 1.0
+        assert await store.claim_ready(10, now=first_at, destination_name=_DEST) == []
+        await store.enqueue_message(channel_id="IB", raw="MSH|r", deliveries=[(_DEST, "C")])
+        (c_id,) = (str(r[0]) for r in _side(db, "SELECT id FROM queue WHERE id<>?", (p_id,)))
+        # Past P's backoff, so the second claim takes P and C together.
+        second_at = first_at + 60.0
+        items = await store.claim_ready(10, now=second_at, destination_name=_DEST)
+        assert [i.id for i in items] == [c_id]
+        (p_state,) = _side(db, "SELECT status, next_attempt_at FROM queue WHERE id=?", (p_id,))
+        assert str(p_state[0]) == OutboxStatus.PENDING.value
+        assert float(p_state[1]) > second_at
+    finally:
+        await store.close()
+
+
+async def test_sqlite_claim_ready_engine_error_stays_loud_and_releases_the_healthy_rows(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An engine error in the dead-letter path still propagates (BACKLOG #5735), but only the
+    poison row is set aside: the healthy row claimed with it is due again at once, so the next
+    claim delivers it."""
+    store, _cipher, db = await _open(tmp_path, 2)
+    try:
+        p_id, c_id = (
+            str(r[0])
+            for r in _side(
+                db, "SELECT id FROM queue WHERE destination_name=? ORDER BY rowid", (_DEST,)
+            )
         )
-        # The opened row, the failing row and the unread row all go back to pending, with the
-        # claim's attempt undone and a backoff past the claim, so none is re-claimed at once.
-        assert [(str(s), int(a)) for s, a, _n in rows] == [(OutboxStatus.PENDING.value, 0)] * 3
-        assert all(float(n) > claimed_at for _s, _a, n in rows), rows
+        _side(db, "UPDATE queue SET next_attempt_at=1.0 WHERE id=?", (p_id,))
+        _side(db, "UPDATE queue SET next_attempt_at=2.0 WHERE id=?", (c_id,))
+        _side(db, "UPDATE queue SET payload='not a sealed cell' WHERE id=?", (p_id,))
+
+        async def _engine_fault(*_a: Any, **_k: Any) -> None:
+            raise TypeError("dead_letter_now() got an unexpected keyword argument")
+
+        monkeypatch.setattr(store, "dead_letter_now", _engine_fault)
+        claimed_at = time.time() + 1.0
+        with pytest.raises(TypeError):
+            await store.claim_ready(10, now=claimed_at, destination_name=_DEST)
+        by_id = {
+            str(i): (str(s), int(a), float(n))
+            for i, s, a, n in _side(
+                db, "SELECT id, status, attempts, next_attempt_at FROM queue", ()
+            )
+        }
+        assert by_id[p_id][:2] == (OutboxStatus.PENDING.value, 0)
+        assert by_id[p_id][2] > claimed_at
+        assert by_id[c_id] == (OutboxStatus.PENDING.value, 0, 2.0)
+        items = await store.claim_ready(10, now=claimed_at, destination_name=_DEST)
+        assert [i.id for i in items] == [c_id]
     finally:
         await store.close()
 
@@ -145,24 +231,14 @@ def _pg_stub(rows: list[dict[str, Any]], *, set_aside_fails: bool) -> SimpleName
         if set_aside_fails:
             raise OSError("connection reset")
 
-    class _PgConn:
-        @asynccontextmanager
-        async def _txn(self) -> AsyncIterator[None]:
-            yield
+    async def reschedule_claimed(ids: list[str], _at: float, _now: float | None = None) -> None:
+        calls.append(list(ids))
 
-        def transaction(self) -> Any:
-            return self._txn()
-
-        async def execute(self, sql: str, *args: Any) -> None:
-            # The release names this node's owner, so a reclaimed row is not re-pended.
-            assert "owner=$6" in sql and args[5] == "node-a"
-            calls.append(list(args[3]))
-
-    @asynccontextmanager
-    async def _timed_acquire() -> AsyncIterator[_PgConn]:
-        yield _PgConn()
+    async def release_claimed(ids: list[str], _now: float | None = None) -> None:
+        calls.append(["released", *ids])
 
     return SimpleNamespace(
+        release_claimed=release_claimed,
         _settings=SimpleNamespace(lease_ttl_seconds=30.0),
         _owner="node-a",
         _leader_epoch=None,
@@ -172,21 +248,54 @@ def _pg_stub(rows: list[dict[str, Any]], *, set_aside_fails: bool) -> SimpleName
         _outbox_item=_outbox_item,
         _dead_letter_unopenable=_dead_letter_unopenable,
         _set_aside_claimed=_set_aside_claimed,
-        _timed_acquire=_timed_acquire,
+        reschedule_claimed=reschedule_claimed,
         calls=calls,
     )
 
 
-async def test_postgres_claim_ready_releases_the_batch_when_the_set_aside_fails() -> None:
+async def test_postgres_claim_ready_sets_aside_only_the_row_whose_set_aside_fails() -> None:
     rows = [
         {"id": "r1", "seq": 1, "next_attempt_at": 1.0, "bad": False},
         {"id": "r2", "seq": 2, "next_attempt_at": 2.0, "bad": True},
         {"id": "r3", "seq": 3, "next_attempt_at": 3.0, "bad": False},
     ]
     stub = _pg_stub(rows, set_aside_fails=True)
-    with pytest.raises(OSError):
+    items = await PostgresStore.claim_ready(stub, 10, now=10.0)  # type: ignore[arg-type]
+    assert [i.id for i in items] == ["r1", "r3"]
+    assert stub.calls == [["r2"]]
+
+
+def _pg_stub_failing_open(error: Exception) -> SimpleNamespace:
+    rows = [
+        {"id": "r1", "seq": 1, "next_attempt_at": 1.0, "bad": False},
+        {"id": "p", "seq": 2, "next_attempt_at": 2.0, "bad": False},
+        {"id": "c", "seq": 3, "next_attempt_at": 3.0, "bad": False},
+    ]
+    stub = _pg_stub(rows, set_aside_fails=False)
+    healthy = stub._outbox_item
+
+    def _outbox_item(row: dict[str, Any]) -> Any:
+        if row["id"] == "p":
+            raise error
+        return healthy(row)
+
+    stub._outbox_item = _outbox_item
+    return stub
+
+
+async def test_postgres_claim_ready_sets_aside_only_a_row_whose_open_raises() -> None:
+    stub = _pg_stub_failing_open(RuntimeError("not a cipher error"))
+    items = await PostgresStore.claim_ready(stub, 10, now=10.0)  # type: ignore[arg-type]
+    assert [i.id for i in items] == ["r1", "c"]
+    assert stub.calls == [["p"]]
+
+
+async def test_postgres_claim_ready_engine_error_stays_loud_and_releases_the_rest() -> None:
+    stub = _pg_stub_failing_open(TypeError("engine fault"))
+    with pytest.raises(TypeError):
         await PostgresStore.claim_ready(stub, 10, now=10.0)  # type: ignore[arg-type]
-    assert stub.calls == [["r1", "r2", "r3"]]
+    # The faulting row is set aside; the rest go back to pending at once.
+    assert stub.calls == [["p"], ["released", "r1", "c"]]
 
 
 async def test_postgres_claim_ready_returns_items_in_next_attempt_order() -> None:
@@ -294,7 +403,8 @@ async def test_postgres_payloads_for_leaves_out_a_dead_tag_failed_row_before_its
     assert decoded == []
 
 
-async def test_sqlserver_claim_ready_releases_the_batch_when_the_set_aside_fails() -> None:
+@pytest.mark.parametrize("engine_error", [False, True], ids=["store-fault", "engine-error"])
+async def test_sqlserver_claim_ready_sets_aside_only_the_faulting_row(engine_error: bool) -> None:
     columns = ["id", "message_id", "channel_id", "destination_name", "handler_name"]
     columns += ["payload", "attempts"]
     rows = [(f"r{i}", "m", "IB", _DEST, None, "sealed", 1) for i in (1, 2, 3)]
@@ -322,7 +432,7 @@ async def test_sqlserver_claim_ready_releases_the_batch_when_the_set_aside_fails
 
     def _open_claimed(d: dict[str, Any], _stage: str) -> str:
         if d["id"] == "r2":
-            raise CipherError("bad cell")
+            raise TypeError("engine fault") if engine_error else CipherError("bad cell")
         return "BODY"
 
     async def _dead_letter_unopenable(_d: Any, _stage: str, exc: CipherError) -> Any:
@@ -334,7 +444,11 @@ async def test_sqlserver_claim_ready_releases_the_batch_when_the_set_aside_fails
     async def reschedule_claimed(ids: list[str], _at: float, _now: float | None = None) -> None:
         released.append(list(ids))
 
+    async def release_claimed(ids: list[str], _now: float | None = None) -> None:
+        released.append(["released", *ids])
+
     stub = SimpleNamespace(
+        release_claimed=release_claimed,
         _leader_epoch=None,
         _cipher=None,
         _acquire=_acquire,
@@ -345,9 +459,15 @@ async def test_sqlserver_claim_ready_releases_the_batch_when_the_set_aside_fails
         _set_aside_claimed=_set_aside_claimed,
         reschedule_claimed=reschedule_claimed,
     )
-    with pytest.raises(OSError):
-        await SqlServerStore.claim_ready(stub, 10, now=10.0)  # type: ignore[arg-type]
-    assert released == [["r1", "r2", "r3"]]
+    if engine_error:
+        # The engine error stays loud; the faulting row is set aside and the rest released.
+        with pytest.raises(TypeError):
+            await SqlServerStore.claim_ready(stub, 10, now=10.0)  # type: ignore[arg-type]
+        assert released == [["r2"], ["released", "r1", "r3"]]
+        return
+    items = await SqlServerStore.claim_ready(stub, 10, now=10.0)  # type: ignore[arg-type]
+    assert [i.id for i in items] == ["r1", "r3"]
+    assert released == [["r2"]]
 
 
 @pytest.mark.parametrize("cls", [PostgresStore, SqlServerStore], ids=["postgres", "sqlserver"])

@@ -1,11 +1,15 @@
 - The unordered queue claim (`claim_ready`) on SQLite, PostgreSQL and SQL Server no longer leaves
   the rest of a claimed batch `inflight` when its per-row handling raises: at least a failed
   dead-letter or set-aside write, and on PostgreSQL and SQL Server an error from opening a row that
-  is not a `CipherError`. The claimed rows still `inflight` (on PostgreSQL, only those this node
-  owns) are set aside with a short backoff before the error propagates. A cancellation is not
-  caught; it, or a failure of that write, leaves the rows `inflight` until the next start, or on
-  PostgreSQL in clustered mode, where the start-time reset is skipped, until the leader's
-  expired-lease reclaim re-pends them. A negative claim limit is refused
+  is not a `CipherError`. Only the row whose handling raised is set aside, with a short backoff,
+  and the claim goes on, so the rest of the batch is still delivered: a row that faults every time
+  no longer withholds the healthy rows claimed with it. An error in the engine's own code raised
+  while settling a row, or on PostgreSQL and SQL Server while opening it, still propagates out of
+  the claim, after only its row is set aside and the claim's other rows go back to `pending` at
+  once, so the next claim delivers them. A cancellation is not caught; it, or a
+  failure of those writes, leaves the rows `inflight` until the next start, or on PostgreSQL
+  in clustered mode, where the start-time reset is skipped, until the leader's expired-lease
+  reclaim re-pends them. A negative claim limit is refused
   with `ValueError` on all three; SQLite used to claim every due row. On SQLite and PostgreSQL the
   claim returns its items in `next_attempt_at` order (BACKLOG #5723).
 - The parity body read (`outbox_payloads_for`) on SQLite and PostgreSQL opens a dead row's payload

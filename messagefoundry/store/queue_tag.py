@@ -66,8 +66,10 @@ __all__ = [
     "fault_text",
     "no_verdict_fault",
     "queue_open_fault",
+    "release_after_engine_fault",
     "release_unreturned",
     "set_aside_deadline",
+    "set_aside_faulted_row",
     "CorruptQueueCellError",
     "QueueTagCause",
     "QueueTagError",
@@ -218,6 +220,87 @@ async def release_unreturned(store: _Releaser, lanes: Iterable[Iterable[Any]]) -
             "could not release %d claimed queue row(s) after an error in the claim (%s);"
             " they stay inflight until the next start",
             len(ids),
+            type(failed).__name__,
+        )
+
+
+class _ClaimSettler(_Releaser, Protocol):
+    async def reschedule_claimed(
+        self, ids: Sequence[str], next_attempt_at: float, now: float | None = None
+    ) -> None: ...
+
+
+async def set_aside_faulted_row(
+    store: _ClaimSettler, row_id: str, claim_now: float | None, fault_name: str
+) -> None:
+    """Set aside the one claimed row whose handling in ``claim_ready`` raised, so the claim goes
+    on and returns the batch's healthy rows (BACKLOG #5723). The handling is opening the row, then
+    dead-lettering or setting it aside; the error, named by ``fault_name`` (its type), is a failed
+    write there, or on PostgreSQL and SQL Server an open error that is not a ``CipherError``. An
+    error in the engine's own code (:data:`PROGRAMMING_ERRORS`) never comes here: it stays loud,
+    through :func:`release_after_engine_fault`. The row goes back to ``pending`` at
+    :func:`set_aside_deadline` through ``store.reschedule_claimed``, a return-to-``pending`` write
+    ADR 0157 C1 leaves unfenced and that is not guarded on the claim's owner, so on PostgreSQL a
+    row an expired-lease reclaim handed to another claimer can be re-pended under it. The claim's
+    attempt is undone, so a row that keeps failing is
+    retried no sooner than the backoff, with no cap and no alert of its own. The error is logged
+    at ERROR by its type alone, so no driver text that could echo a value reaches the log. If
+    that write fails too, it is logged and swallowed, and the row stays ``inflight`` until
+    ``reset_stale_inflight`` at the next start or, on PostgreSQL in clustered mode, the leader's
+    expired-lease reclaim. A cancellation is not caught."""
+    _log.error(
+        "could not settle claimed queue row %s (%s); setting it aside for %.0fs and delivering"
+        " the rest of the claim",
+        row_id,
+        fault_name,
+        TRANSIENT_OPEN_BACKOFF_SECONDS,
+    )
+    try:
+        await store.reschedule_claimed([row_id], set_aside_deadline(claim_now), claim_now)
+    except Exception as again:  # noqa: BLE001 -- the rest of the claim must still be returned
+        _log.error(
+            "could not set aside claimed queue row %s (%s); it stays inflight until the next"
+            " start or an expired-lease reclaim",
+            row_id,
+            type(again).__name__,
+        )
+
+
+async def release_after_engine_fault(
+    store: _ClaimSettler, row_id: str, claimed_ids: Iterable[str], claim_now: float | None
+) -> None:
+    """Before ``claim_ready`` re-raises an error in the engine's own code
+    (:data:`PROGRAMMING_ERRORS`) from handling claimed row ``row_id``, set that one row aside to
+    :func:`set_aside_deadline` and release the claim's other rows to ``pending`` at once, with
+    the claim's attempt undone on each (BACKLOG #5723). The error stays loud, as BACKLOG #5735
+    requires, and the healthy rows claimed with the faulting row are due again at once, so the
+    next claim, which runs before the faulting row's backoff ends, delivers them. Both writes are
+    guarded ``status='inflight'``, so a row the claim already dead-lettered or set aside keeps its
+    state; both are return-to-``pending`` writes ADR 0157 C1 leaves unfenced, and neither is
+    guarded on the claim's owner, so on PostgreSQL a row an expired-lease reclaim handed to
+    another claimer can be re-pended under it. A failure of either write is logged and swallowed,
+    so the caller re-raises the engine's error; the rows that write named then stay ``inflight``
+    until ``reset_stale_inflight`` at the next start or, on PostgreSQL in clustered mode, the
+    leader's expired-lease reclaim. A cancellation is not caught."""
+    rest = [i for i in claimed_ids if i != row_id]
+    # Each write has its own try, so a failed set-aside of the faulting row still releases the rest.
+    try:
+        await store.reschedule_claimed([row_id], set_aside_deadline(claim_now), claim_now)
+    except Exception as failed:  # noqa: BLE001 -- the engine's error must stay the one raised
+        _log.error(
+            "could not set aside claimed queue row %s after an engine error in the claim (%s);"
+            " it stays inflight until the next start or an expired-lease reclaim",
+            row_id,
+            type(failed).__name__,
+        )
+    try:
+        await store.release_claimed(rest, claim_now)
+    except Exception as failed:  # noqa: BLE001 -- the engine's error must stay the one raised
+        _log.error(
+            "could not release up to %d other claimed queue row(s) after an engine error in the"
+            " claim (%s); those still inflight stay so until the next start or an expired-lease"
+            " reclaim",
+            len(rest),
             type(failed).__name__,
         )
 

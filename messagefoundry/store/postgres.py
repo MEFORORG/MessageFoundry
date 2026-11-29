@@ -204,10 +204,12 @@ from messagefoundry.store.queue_tag import (
     queue_open_fault,
     queue_payload_aad,
     queue_row_aad,
+    release_after_engine_fault,
     release_unreturned,
     report_queue_tag_failure,
     reseal_unless_tag_failure,
     set_aside_deadline,
+    set_aside_faulted_row,
     unopenable_log_text,
 )
 from messagefoundry.store.row_seal import (
@@ -5545,12 +5547,16 @@ class PostgresStore(ServerCipherWalk):
         undecryptable payload is dead-lettered and dropped (poison-row containment), not raised.
         The items come back in ``next_attempt_at`` order, and a negative ``limit`` is refused with
         :class:`ValueError`, as on SQLite (BACKLOG #5723 item 1). If opening a claimed row raises an
-        ``Exception`` other than a :class:`CipherError`, or a dead-letter or set-aside raises, the
-        claimed rows this node still owns ``inflight`` are set aside before the error propagates
-        (BACKLOG #5723). A cancellation is not caught, and leaves them ``inflight``, as does a
-        failure of that write. Single-node, the next start's ``reset_stale_inflight`` re-pends
-        them. In clustered mode that start-time reset is skipped, and the leader's expired-lease
-        reclaim re-pends them instead, once their lease runs out."""
+        ``Exception`` other than a :class:`CipherError`, or a dead-letter or set-aside raises, that
+        one row is set aside and the claim goes on with the rest
+        (:func:`~messagefoundry.store.queue_tag.set_aside_faulted_row`, BACKLOG #5723). An error
+        in the engine's own code, raised while opening or settling the row, still propagates,
+        after that row is set aside and the others are released at once; SQLite dead-letters a
+        row whose open raises one, and propagates only one raised while settling. A cancellation
+        is not caught, and leaves the rows ``inflight``, as does a failure of those writes.
+        Single-node, the next start's ``reset_stale_inflight`` re-pends them. In clustered mode
+        that start-time reset is skipped, and the leader's expired-lease reclaim re-pends them
+        instead, once their lease runs out."""
         if limit < 0:
             raise ValueError(f"claim_ready limit must not be negative, got {limit}")
         now = time.time() if now is None else now
@@ -5596,43 +5602,26 @@ class PostgresStore(ServerCipherWalk):
             await self._fetchall(sql, *claim_args), key=lambda r: (r["next_attempt_at"], r["seq"])
         )
         items: list[OutboxItem] = []
-        try:
-            for row in rows:
+        for row in rows:
+            fault_name = ""
+            try:
                 try:
                     items.append(await cipher_call(self._cipher, self._outbox_item, row))
                 except CipherError as exc:
                     if await self._dead_letter_unopenable(row, exc) is not None:
                         await self._set_aside_claimed([row], now)
-        except Exception:
-            # BACKLOG #5723, as on SQLite: a failed set-aside or an engine fault must not leave the
-            # rest of the batch inflight. The write is guarded on inflight and on this node's
-            # owner, so a row already dead-lettered or set aside keeps its state, and a row an
-            # expired-lease reclaim handed to another claimer is not re-pended under it. The
-            # opened bodies are dropped first, so the raised error's traceback does not hold them
-            # (BACKLOG #5884).
-            items.clear()
-            try:
-                async with self._timed_acquire() as conn, conn.transaction():
-                    await conn.execute(
-                        "UPDATE queue SET status=$1, attempts=GREATEST(attempts - 1, 0),"
-                        " next_attempt_at=$2, updated_at=$3, owner=NULL, lease_expires_at=NULL"
-                        " WHERE id = ANY($4::text[]) AND status=$5 AND owner=$6",
-                        OutboxStatus.PENDING.value,
-                        set_aside_deadline(now),
-                        now,
-                        [r["id"] for r in rows],
-                        OutboxStatus.INFLIGHT.value,
-                        self._owner,
-                    )
-            except Exception as failed:  # noqa: BLE001 -- the claim's own error is the one raised
-                log.error(
-                    "could not set aside %d claimed queue row(s) after a failed claim (%s);"
-                    " they stay inflight until the next start (single-node) or the leader's"
-                    " expired-lease reclaim (clustered mode, where the start-time reset is skipped)",
-                    len(rows),
-                    type(failed).__name__,
-                )
-            raise
+            except PROGRAMMING_ERRORS:
+                # BACKLOG #5723, as on SQLite: an engine error stays loud, with only this row set
+                # aside and the rest released at once, through the classified re-pend writes (ADR
+                # 0157 C1). The opened bodies are dropped first (BACKLOG #5884).
+                items.clear()
+                await release_after_engine_fault(self, row["id"], [r["id"] for r in rows], now)
+                raise
+            except Exception as failed:
+                fault_name = type(failed).__name__
+            if fault_name:
+                # BACKLOG #5723, as on SQLite: this one row is set aside and the claim goes on.
+                await set_aside_faulted_row(self, row["id"], now, fault_name)
         return items
 
     def set_leader_epoch(self, epoch: int | None, *, lease_key: str | None = None) -> None:
@@ -6247,11 +6236,11 @@ class PostgresStore(ServerCipherWalk):
     async def _set_aside_claimed(self, tail: Sequence[Any], now: float | None) -> None:
         """Re-pend claimed rows :data:`TRANSIENT_OPEN_BACKOFF_SECONDS` past the fault
         (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim. If this write fails
-        too, its error propagates out of the claim. ``claim_ready`` first tries once more to set
-        aside the claimed rows this node still owns ``inflight`` (BACKLOG #5723); in the other
-        per-lane claims, and in ``claim_ready`` when that write fails as well, the next start's
-        ``reset_stale_inflight`` re-pends them single-node. In clustered mode that start-time
-        reset is skipped, and the leader's expired-lease reclaim re-pends them instead."""
+        too, ``claim_ready`` tries once more to set aside that one row and goes on with the rest
+        of its claim (BACKLOG #5723); the other per-lane claims let the error propagate. Where
+        that last write fails, the next start's ``reset_stale_inflight`` re-pends the rows
+        single-node. In clustered mode that start-time reset is skipped, and the leader's
+        expired-lease reclaim re-pends them instead."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
             " dead-lettered, for a reason the claim could not settle",
