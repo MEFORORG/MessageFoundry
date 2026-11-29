@@ -3567,8 +3567,20 @@ def _prove_one(
         # now pay for one baseline.
         baseline = baselines.get(a.observable)
         if baseline is None:
+            before = _inventory(scratch)
             baseline = _run_node(scratch, a.observable, python, timeout)
             baselines[a.observable] = baseline
+            if _inventory(scratch) != before:
+                # The mutated run below would run on a tree the baseline did not measure, so a red
+                # there may be the baseline's residue, as with an observable that fails once a file
+                # it wrote exists (BACKLOG #5590). The caller sees the changed tree and rebuilds it.
+                # Like the caller's check, this cannot see a same-length in-place rewrite.
+                findings.problems.append(
+                    f"{cell_id}: absence claim PROVE-ERROR — the baseline run of observable "
+                    f"{a.observable!r} wrote into the scratch tree, so a mutated run on that tree "
+                    "cannot be attributed to the mutation"
+                )
+                return
         if baseline != 0:
             # An already-red or uncollectable observable cannot attribute its red to the mutation.
             findings.problems.append(

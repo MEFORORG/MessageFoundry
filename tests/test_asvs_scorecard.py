@@ -2562,6 +2562,43 @@ def test_signature_tells_which_keyword_only_parameter_has_the_default() -> None:
     assert _sig("def f(*, a, b=1): ...") == _sig("def f(*, a, b=2): ...")
 
 
+_STATEFUL_OBS_TEST = (
+    "from pathlib import Path\n\nfrom scanner import scan\n\n\n"
+    "def test_clean():\n"
+    "    marker = Path(__file__).with_name('ran.txt')\n"
+    "    assert not marker.exists()\n"
+    "    marker.write_text('1', encoding='utf-8')\n"
+    "    assert scan('x') == 'clean'\n"
+)
+
+
+def test_prove_absences_refuses_a_baseline_run_that_wrote_into_the_scratch_tree(
+    tmp_path: Path,
+) -> None:
+    """An observable that fails once a file it wrote exists is green on the baseline and red on the
+    mutated run, whatever the mutation does. On main the mutated run used the tree the baseline
+    wrote into, so a mutation that changes nothing was counted as a proof. BACKLOG #5590, the
+    dirty-scratch half.
+
+    The control: the same mutation against an observable that writes nothing is UNPROVEN, so the
+    red here comes from the residue alone."""
+    _module(tmp_path, "scanner.py", _SCANNER)
+    _obs_test(tmp_path, "test_scanner.py", _STATEFUL_OBS_TEST)
+    claim = _live_claim(
+        "def scan(p):\n    return 'clean'", "scanner.py", "test_scanner.py::test_clean"
+    )
+    findings = prove_absences([claim], tmp_path)
+    assert findings.proved_absences == 0
+    assert any(
+        "PROVE-ERROR" in p and "wrote into the scratch tree" in p for p in findings.problems
+    ), findings.problems
+    assert not (tmp_path / "ran.txt").exists()  # the run never touches the root
+    _obs_test(tmp_path, "test_scanner.py", _OBS_TEST)
+    control = prove_absences([claim], tmp_path)
+    assert control.proved_absences == 0
+    assert any("UNPROVEN" in p for p in control.problems), control.problems
+
+
 def test_prove_absences_refuses_an_async_swap(tmp_path: Path) -> None:
     """End to end: a mutation that redefines the symbol as ``async def`` with the same parameters makes
     the observable red because `scan` now returns a coroutine, and was counted as a proof.
