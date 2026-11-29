@@ -3,7 +3,9 @@
 """fleet.ps1: a live session outranks a newer record, and a briefing says what it does not know.
 
 BACKLOG #5872: an ordinary superseded record whose own session is live in that tree reads RUNNING.
-A frozen legacy copy stays SUPERSEDED, or one session shows twice. BACKLOG #5875, reader side: an
+A frozen legacy copy stays SUPERSEDED, or one session shows twice. A newer record is newer by its
+unrounded asOf, so two records within one rounded age bucket still order, and a dead session's
+record in a tree another session is live in is never respawnable. BACKLOG #5875, reader side: an
 `unknown` attribution is not "an earlier occupant's", and `statusKnown: false` is not a clean tree.
 
 Every root here is a temp directory: the seats, the session registry and the profile.
@@ -149,7 +151,11 @@ class Fleet:
     def states(self) -> dict[tuple[str, str], str]:
         proc = self._run("-Json")
         assert proc.returncode in (0, 2), proc.stderr
-        rows = json.loads(proc.stdout)["rows"]
+        out = json.loads(proc.stdout)
+        # With no fence every record reads its supersession alone, so a guard that expects
+        # SUPERSEDED would pass without the fence ever being asked.
+        assert out["receipt"]["fenceAvailable"] is True, out["receipt"]
+        rows = out["rows"]
         if isinstance(rows, dict):
             rows = [rows]
         return {(r["Box"], r["SessionKey"]): r["State"] for r in rows}
@@ -169,19 +175,69 @@ def fleet(tmp_path: Path) -> Fleet:
 
 
 def test_a_live_session_with_a_newer_record_in_its_tree_is_running(fleet: Fleet) -> None:
+    """The dead session's newer record is not respawnable: a replacement briefed into that tree
+    would share the checkout with the live session."""
     fleet.seat(fleet.new_box, "sess-old", _ago(7200))
     fleet.seat(fleet.new_box, "sess-new", _ago(10))
     fleet.live("sess-old")
     got = fleet.states()
     assert got[(fleet.new_box, "sess-old")] == "RUNNING"
-    assert got[(fleet.new_box, "sess-new")] == "INTERRUPTED"
+    assert got[(fleet.new_box, "sess-new")] == "SUPERSEDED"
 
 
 def test_the_same_shape_with_no_live_session_stays_superseded(fleet: Fleet) -> None:
-    """The control: only the fence moves the row above."""
+    """The control: only the fence moves both rows above."""
     fleet.seat(fleet.new_box, "sess-old", _ago(7200))
     fleet.seat(fleet.new_box, "sess-new", _ago(10))
-    assert fleet.states()[(fleet.new_box, "sess-old")] == "SUPERSEDED"
+    got = fleet.states()
+    assert got[(fleet.new_box, "sess-old")] == "SUPERSEDED"
+    assert got[(fleet.new_box, "sess-new")] == "INTERRUPTED"
+
+
+def test_a_live_session_elsewhere_leaves_a_dead_record_respawnable(
+    fleet: Fleet, tmp_path: Path
+) -> None:
+    """The twin: a live session holds no tree its cwd is not in, so the newer record keeps its
+    verdict."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    fleet.seat(fleet.new_box, "sess-old", _ago(7200))
+    fleet.seat(fleet.new_box, "sess-new", _ago(10))
+    fleet.live("sess-old", cwd=str(elsewhere))
+    assert fleet.states()[(fleet.new_box, "sess-new")] == "INTERRUPTED"
+
+
+def test_a_crashed_predecessor_in_the_same_rounded_age_bucket_is_superseded(
+    fleet: Fleet,
+) -> None:
+    """Both ages round to 0.0 h. Compared rounded, neither record was newer, and both read
+    INTERRUPTED, so the crashed predecessor was respawnable beside its successor."""
+    fleet.seat(fleet.new_box, "sess-old", _ago(120))
+    fleet.seat(fleet.new_box, "sess-new", _ago(10))
+    got = fleet.states()
+    assert got[(fleet.new_box, "sess-old")] == "SUPERSEDED"
+    assert got[(fleet.new_box, "sess-new")] == "INTERRUPTED"
+
+
+def test_two_records_with_one_instant_leave_one_respawnable(fleet: Fleet) -> None:
+    """Equal instants still order: one tree never shows two respawnable rows."""
+    when = _ago(10)
+    fleet.seat(fleet.new_box, "sess-a", when)
+    fleet.seat(fleet.new_box, "sess-b", when)
+    got = fleet.states()
+    pair = sorted([got[(fleet.new_box, "sess-a")], got[(fleet.new_box, "sess-b")]])
+    assert pair == ["INTERRUPTED", "SUPERSEDED"], got
+
+
+def test_a_keyless_copy_in_the_same_rounded_age_bucket_shows_once(fleet: Fleet) -> None:
+    """A live session's keyless legacy copy written a minute before its new-box record: compared
+    rounded, neither was newer and both read RUNNING."""
+    fleet.seat(fleet.legacy_box, "sess-e", _ago(60), sessionKey="", file_stem="copy")
+    fleet.seat(fleet.new_box, "sess-e", _ago(10))
+    fleet.live("sess-e")
+    got = fleet.states()
+    assert got[(fleet.legacy_box, "")] == "SUPERSEDED"
+    assert got[(fleet.new_box, "sess-e")] == "RUNNING"
 
 
 @pytest.mark.parametrize(
@@ -205,6 +261,20 @@ def test_an_older_copy_of_a_live_session_with_no_key_shows_once(fleet: Fleet) ->
     fleet.live("sess-e")
     got = fleet.states()
     assert got[(fleet.legacy_box, "")] == "SUPERSEDED"
+    assert got[(fleet.new_box, "sess-e")] == "RUNNING"
+
+
+@pytest.mark.parametrize("lifecycle", ["", "resumed"])
+def test_a_newer_copy_with_an_open_lifecycle_leaves_the_live_session_running(
+    fleet: Fleet, lifecycle: str
+) -> None:
+    """The state switch reads every lifecycle but closed and handed as open, so such a copy reads
+    SUPERSEDED, and the live session must keep its RUNNING row."""
+    fleet.seat(fleet.new_box, "sess-e", _ago(7200))
+    fleet.seat(fleet.legacy_box, "sess-e", _ago(10), lifecycle=lifecycle)
+    fleet.live("sess-e")
+    got = fleet.states()
+    assert got[(fleet.legacy_box, "sess-e")] == "SUPERSEDED"
     assert got[(fleet.new_box, "sess-e")] == "RUNNING"
 
 
@@ -298,7 +368,8 @@ def test_an_unknown_allocation_tells_the_successor_to_check(fleet: Fleet) -> Non
 def test_a_claim_with_no_attribution_keeps_its_wording(fleet: Fleet) -> None:
     fleet.seat(fleet.new_box, "sess-a", _ago(60), claims=[{"key": "backlog-4"}])
     chip = fleet.chip()
-    assert "CLAIMS HELD BY THE PREDECESSOR EPISODE: none" in chip
+    stripped = [ln.strip() for ln in chip.splitlines()]
+    assert "CLAIMS HELD BY THE PREDECESSOR EPISODE: none" in stripped
     assert "FROM EARLIER OCCUPANTS" in chip
     assert "UNKNOWN ATTRIBUTION" not in chip
 

@@ -425,16 +425,22 @@ $now = [DateTime]::UtcNow
 # result treats it as LOCAL, silently adding the UTC offset, and this box reported ages five hours in
 # the FUTURE. The pattern was correct throughout; the TYPE was not what the code assumed, which is
 # why re-reading the parse call finds nothing and dumping the type finds it immediately.
-function Get-AgeHours($iso) {
+function Get-AsOfUtc($iso) {
     if (-not $iso) { return $null }
     try {
-        $utc = if ($iso -is [DateTime]) {
-            if ($iso.Kind -eq [DateTimeKind]::Utc) { $iso } else { $iso.ToUniversalTime() }
-        } else {
-            [DateTimeOffset]::Parse([string]$iso, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal).UtcDateTime
+        if ($iso -is [DateTime]) {
+            if ($iso.Kind -eq [DateTimeKind]::Utc) { return $iso } else { return $iso.ToUniversalTime() }
         }
-        return [Math]::Round(($now - $utc).TotalHours, 1)
+        return [DateTimeOffset]::Parse([string]$iso, [cultureinfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal).UtcDateTime
     } catch { return $null }
+}
+
+# Rounded to 0.1 h, for display and the fold only. Which of two records is newer is never read from
+# here: two records written within one 0.1 h bucket round to one age (BACKLOG #5872).
+function Get-AgeHours($iso) {
+    $utc = Get-AsOfUtc $iso
+    if ($null -eq $utc) { return $null }
+    return [Math]::Round(($now - $utc).TotalHours, 1)
 }
 
 # EACH RECORD'S TREE: the box its worktree and host key to now (docs/COORD-SHARED-ROOT.md, step 4).
@@ -457,6 +463,19 @@ foreach ($r in $records) {
     $sk = [string](Get-RecordField $r.Rec 'sessionKey')
     $r | Add-Member -NotePropertyName Tree -NotePropertyValue $tree -Force
     $r | Add-Member -NotePropertyName SessionKey -NotePropertyValue $sk -Force
+    $r | Add-Member -NotePropertyName At -NotePropertyValue (Get-AsOfUtc (Get-RecordField $r.Rec 'asOf')) -Force
+}
+
+# Whether record $O is newer than record $R, on the unrounded asOf instants. Equal instants still
+# order, so two records of one tree never both read as the newest: the record in its tree's own box
+# outranks a legacy-box one, as the writer keeps the new box, and then the file path decides. A record
+# with no readable asOf is never newer, and nothing is newer than it.
+function Test-IsNewerRecord($O, $R) {
+    if ($null -eq $O.At -or $null -eq $R.At) { return $false }
+    if ($O.At -ne $R.At) { return $O.At -gt $R.At }
+    $oOwnBox = $O.Box -ceq $O.Tree
+    if ($oOwnBox -ne ($R.Box -ceq $R.Tree)) { return $oOwnBox }
+    return [string]::CompareOrdinal([string]$O.File, [string]$R.File) -gt 0
 }
 # Legacy-box records whose OWN SESSION has a record in the new box. No writer reaches them now, so
 # the pointer census below skips them: the seat repairs its pointer in the new record. A different
@@ -473,6 +492,8 @@ $lookupFailures = @()
 # Seat records that name no session or no worktree. Each reads POSSIBLY RUNNING unless it is
 # closed, and the receipt names the file.
 $incompleteRecords = @()
+# The fence first, for every record, so a record's state can read whether ANOTHER session holds its
+# tree (BACKLOG #5872).
 foreach ($r in $records) {
     $rec = $r.Rec
     # This loop reads seat-record fields through Get-RecordField, which answers `{}` under StrictMode
@@ -514,15 +535,32 @@ foreach ($r in $records) {
         # and innermost worktree. Any doubt answers no, which leaves a superseded record superseded.
         $holdsTree = $fence -eq 'LIVE' -and @($liveInRepo | Where-Object { $_.SessionId -ieq $sid -and $_.Box -ceq $r.Tree }).Count -gt 0
     }
+    $r | Add-Member -NotePropertyName Sid -NotePropertyValue $sid -Force
+    $r | Add-Member -NotePropertyName Incomplete -NotePropertyValue $incomplete -Force
+    $r | Add-Member -NotePropertyName IsHere -NotePropertyValue $isHere -Force
+    $r | Add-Member -NotePropertyName Fence -NotePropertyValue $fence -Force
+    $r | Add-Member -NotePropertyName HoldsTree -NotePropertyValue $holdsTree -Force
+}
+
+foreach ($r in $records) {
+    $rec = $r.Rec
+    $sid = $r.Sid
+    $incomplete = $r.Incomplete
+    $isHere = $r.IsHere
+    $fence = $r.Fence
+    $holdsTree = $r.HoldsTree
 
     $lifecycle = if ($null -ne (Get-RecordField $rec 'lifecycle')) { [string](Get-RecordField $rec 'lifecycle') } else { 'open' }
     $ageH = Get-AgeHours (Get-RecordField $rec 'asOf')
 
-    # SUPERSEDED: a newer record of the same tree. Nothing here reads a predecessor link. Without the
-    # tree, a session that crossed the box-key change reads as two seats.
+    # SUPERSEDED: a newer record of the same tree, by the unrounded instant (Test-IsNewerRecord), or a
+    # tree another session is live in. Nothing here reads a predecessor link. Without the tree, a
+    # session that crossed the box-key change reads as two seats.
     # A legacy-box record whose own session also has a record in the new box is superseded outright:
-    # the two can be minutes apart, inside Get-AgeHours's 0.1 h rounding, and the new box is the one
-    # the writer keeps.
+    # the two can be minutes apart, and the new box is the one the writer keeps.
+    # A record whose own session is not live in its tree, in a tree another session's record proves
+    # live there, is superseded however new it is: a replacement briefed into that checkout would
+    # share it with the live session (BACKLOG #5872).
     $superseded = $false
     # Another row already shows this session, so a RUNNING row here would be its second: this record
     # is a frozen copy, or a newer record names the session. The session's own open frozen copy does
@@ -537,14 +575,15 @@ foreach ($r in $records) {
             $frozenLegacy[$r.File] = $true
             continue
         }
-        $oAge = Get-AgeHours (Get-RecordField $o.Rec 'asOf')
-        if ($null -ne $oAge -and $null -ne $ageH -and $oAge -lt $ageH) {
+        if ($o.HoldsTree -and -not $holdsTree -and $o.Sid -ine $sid) { $superseded = $true }
+        if (Test-IsNewerRecord $o $r) {
             $superseded = $true
             if ($holdsTree -and -not $shownElsewhere) {
-                $sameId = [string](Get-RecordField $o.Rec 'sessionId') -ieq $sid
+                $sameId = $o.Sid -ieq $sid
                 $ownCopy = Test-IsFrozenCopy $o $r
-                $oLifecycle = Get-RecordField $o.Rec 'lifecycle'
-                $quietCopy = $ownCopy -and $sameId -and ($null -eq $oLifecycle -or [string]$oLifecycle -eq 'open')
+                # The switch below reads every lifecycle but closed and handed as open, so this does.
+                $oLifecycle = [string](Get-RecordField $o.Rec 'lifecycle')
+                $quietCopy = $ownCopy -and $sameId -and ($oLifecycle -notin @('closed', 'handed'))
                 if (($sameId -or $ownCopy) -and -not $quietCopy) { $shownElsewhere = $true }
             }
         }
