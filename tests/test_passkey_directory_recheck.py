@@ -52,6 +52,7 @@ from messagefoundry.config.settings import AuthSettings  # noqa: E402
 from messagefoundry.store.base import (  # noqa: E402
     StoreAcquireTimeout,
     audit_write_errors,
+    sealed_read_errors,
     store_call_errors,
 )
 from messagefoundry.store.crypto import CipherError, generate_key, make_cipher  # noqa: E402
@@ -1406,6 +1407,7 @@ def fake_pyodbc() -> Iterator[None]:
     module.DatabaseError = type("DatabaseError", (_PyodbcError,), {})  # type: ignore[attr-defined]
     caches = (
         store_call_errors,
+        sealed_read_errors,
         audit_write_errors,
         auth_service_module._session_write_errors,
         auth_service_module._passkey_read_errors,

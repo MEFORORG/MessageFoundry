@@ -30,21 +30,23 @@ this line.**
   `OperationInterrupted` handler renders it for a `/ui` path, at least after the shutdown drain
   cancels an outliving operation while its request still waits. A seam change: the hook moves the
   engine UI seam. (`BACKLOG #5903`)
-- **The TOTP enroll page says when an enrolment code is owed.** Where the page offers the
-  Continue to the confirm re-auth, a directory account that owes an ADR 0207 enrolment code now
+- **The TOTP enroll and confirm pages say when an enrolment code is owed.** Where a page offers
+  the Continue to the confirm re-auth, a directory account that owes an ADR 0207 enrolment code now
   reads the notice there, before the re-auth, rather than first meeting the field on the confirm
-  form. (`BACKLOG #5931`)
+  form. The enroll page's code form states the notice beside the field too. (`BACKLOG #5931`)
 
 ### Changed
 
-- **A refused account read on a user page answers a console page, not raw JSON.** The detail page,
-  the federated identity screen and its unlink confirmation, the channel-scope save, the delete
-  confirmation and every user action's re-render now answer a 423 or a 503 from the checked
-  account read as a page with the same status, a 503 keeping its `Retry-After`. A re-render keeps
-  the refused action's own message and status, rather than the read's, on every user action, not
-  only the delete. A 404 answers as before. The console reads the refusal-versus-defect rule
-  through `api.security.is_account_read_refusal`, which replaces `account_read_errors`. A seam
-  change. (`BACKLOG #5559`)
+- **A refused account read on a user page answers a console page, not raw JSON.** Where the page
+  itself is answered, a 423 or a 503 from the checked account read is a page with that status, a
+  503 keeping its `Retry-After`: at least the detail page, the federated identity screen and its
+  unlink confirmation, the channel-scope save and the delete confirmation. On a re-render for a
+  refused user action, the action's own message and status are the answer, on every user action
+  rather than only the delete, and a store refusal from that read no longer turns it into a 500. A
+  404 answers as before. The user forms now answer a refusal of 423 or 5xx with that status where
+  they answered 400. The console reads the refusal-versus-defect rule through
+  `api.security.is_account_read_refusal`, which replaces `account_read_errors`. A seam change.
+  (`BACKLOG #5559`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 

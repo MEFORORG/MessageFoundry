@@ -562,6 +562,29 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             )
         return RedirectResponse("/ui", status_code=303)
 
+    async def _enrolment_code_owed(
+        service: AuthService, request: Request, identity: Identity, *, code_form: bool
+    ) -> bool:
+        """Whether the page should state that this session owes an ADR 0207 enrolment code.
+
+        With the code form the answer places the field, so a failed read raises, as it did. With
+        the Continue in the form's place it only chooses the notice (BACKLOG #5931 step 3), on a
+        page that may hold a secret just staged, so a refused read logs a WARNING and states no
+        notice rather than losing the page; the confirm form reads it again."""
+        if code_form:
+            return await service.enrolment_code_required(session_token(request), identity)
+        try:
+            return await service.enrolment_code_required(session_token(request), identity)
+        except Exception as exc:
+            if not is_account_read_refusal(exc):
+                raise
+            _log.warning(
+                "the enrolment code notice for account %s was not shown: its read failed (%s)",
+                scrub_log_argument(identity.user_id),
+                type(exc).__name__,
+            )
+            return False
+
     @app.post("/ui/account/mfa/enroll")
     async def ui_mfa_enroll(
         request: Request,
@@ -586,7 +609,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         # #5931 step 3). The field itself cannot ride the Continue: that post carries no TOTP
         # code, so the gate sends it to the re-auth unread.
         code_form = await _confirm_proof_held(request)
-        owed = await service.enrolment_code_required(session_token(request), identity)
+        owed = await _enrolment_code_owed(service, request, identity, code_form=code_form)
         return HTMLResponse(
             pages.mfa_enroll_page(
                 enroll.secret, enroll.otpauth_uri, enrolment_code=owed, code_form=code_form
@@ -607,7 +630,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         # require_action_step_up opt-out the page keeps main's code form: there the Continue's
         # empty post is not sent to the re-auth, so it would be checked as a wrong code.
         code_form = not service.action_step_up_required or await _confirm_proof_held(request)
-        owed = code_form and await service.enrolment_code_required(session_token(request), identity)
+        owed = await _enrolment_code_owed(service, request, identity, code_form=code_form)
         return HTMLResponse(pages.mfa_confirm_page(enrolment_code=owed, code_form=code_form))
 
     @app.post("/ui/account/mfa/verify")
@@ -687,7 +710,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             # so the page offers the Continue button to a fresh re-auth instead of a form that would
             # drop the next code (BACKLOG #5931); the form renders under the opt-out.
             code_form = await _confirm_proof_held(request)
-            owed = code_form and await service.enrolment_code_required(token, identity)
+            owed = await _enrolment_code_owed(service, request, identity, code_form=code_form)
             return HTMLResponse(
                 pages.mfa_confirm_page(error=error, enrolment_code=owed, code_form=code_form),
                 status_code=400,

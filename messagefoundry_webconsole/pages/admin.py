@@ -313,7 +313,14 @@ def user_refused_page(user_id: str, refusal: str, *, action_error: str | None = 
     account beside it. The account is named by id alone: the read showed nothing of the record, so
     nothing here may read as its name or roles."""
     lead: object = _banner(action_error) if action_error else Markup("")
-    shown = f"The account's page could not be shown: {refusal}" if action_error else refusal
+    # The action's text can point at the form ("your edits are below"), so the page says the form
+    # is not here.
+    shown = (
+        "The account's page and its form could not be shown, so anything that message says is "
+        f"below is not here: {refusal}"
+        if action_error
+        else refusal
+    )
     body = el(
         "div",
         el("h1", f"Account {user_id}"),

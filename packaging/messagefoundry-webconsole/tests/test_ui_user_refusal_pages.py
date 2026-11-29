@@ -115,6 +115,30 @@ async def test_a_refused_update_keeps_its_own_refusal_when_the_page_read_is_unav
     assert "retry-after" not in r.headers
 
 
+async def test_a_refused_update_keeps_its_own_refusal_when_the_page_read_fails_in_the_store(
+    keyed: tuple[Engine, Path],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A store refusal from the re-render's read (a ``RuntimeError``, as the acquire timeout is)
+    carries no status. It used to escape as a 500 and replace the update's own refusal; now the
+    refusal and its 400 are the answer. Control: the 503 case above."""
+    engine, _path = keyed
+    service, _alerts, intact, _victim = await _setup(engine)
+    refusal = "the notification address can be changed but not cleared"
+    form = {"notify_email": "", "notify_email_shown": "old@example.org"}
+
+    async def refused_store(user_id: str) -> None:
+        raise RuntimeError("stand-in: the store refused")
+
+    async with _client(engine, service) as c:
+        await cookie_login(c, "root")
+        monkeypatch.setattr(service, "checked_user", refused_store)
+        await mint_bound_proof(c, f"/ui/users/{intact}")
+        r = await c.post(f"/ui/users/{intact}/update", data=form, headers=SAME_ORIGIN)
+    assert r.status_code == 400 and _is_page(r)
+    assert refusal in r.text and "stand-in" not in r.text
+
+
 async def test_a_refused_federated_link_keeps_its_own_refusal_when_the_page_read_is_unavailable(
     keyed: tuple[Engine, Path],  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
@@ -182,8 +206,9 @@ async def test_a_refused_delete_answers_its_refusal_as_a_page(
 
 
 def test_a_read_refused_with_the_actions_own_text_shows_it_once() -> None:
-    """When the action and the page read refuse with the same text, the page states it once, and
-    keeps the read's headers only when its status is the one answered."""
+    """When the action and the page read refuse with the same text, the page states it once. The
+    read's headers ride only on the read's own answer, never beside an action's refusal, which
+    they do not describe."""
     from messagefoundry_webconsole.routes.admin import _refused_page
 
     read = HTTPException(503, "busy", headers={"Retry-After": "5"})
@@ -191,6 +216,6 @@ def test_a_read_refused_with_the_actions_own_text_shows_it_once() -> None:
     other = _refused_page("u1", read, action_error="nope", action_status=400)
     plain = _refused_page("u1", read)
     assert bytes(same.body).decode().count("busy") == 1
-    assert same.headers.get("retry-after") == "5"
+    assert same.status_code == 503 and "retry-after" not in same.headers
     assert other.status_code == 400 and "retry-after" not in other.headers
     assert plain.status_code == 503 and plain.headers.get("retry-after") == "5"

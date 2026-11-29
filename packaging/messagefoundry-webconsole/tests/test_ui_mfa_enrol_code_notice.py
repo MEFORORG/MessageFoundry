@@ -54,10 +54,38 @@ async def test_the_enroll_page_states_an_owed_enrolment_code_before_the_reauth(
     assert ("and your enrolment code" in r.text) is owed
 
 
-def test_the_code_form_enroll_page_carries_the_field_not_a_second_notice() -> None:
-    """With the code form (the confirm proof already held), the field is on the page itself, so
-    the Continue's notice is not added. Control: the Continue page with the code owed."""
+@pytest.mark.parametrize("owed", [True, False], ids=["owed", "control-not-owed"])
+async def test_the_confirm_page_continue_states_an_owed_enrolment_code(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, owed: bool
+) -> None:
+    """The confirm form's own Continue, shown with no confirm proof held (after Back, or a restart),
+    states the notice too. RED on main for ``owed``."""
+    service = AuthService(
+        engine.store,
+        AuthSettings(admin_write_min_interval_seconds=0, require_mfa=False),
+    )
+    await service.initialize()
+    await provision(service, "op", ["operator"])
+
+    async def required(token: str | None, identity: object) -> bool:
+        return owed
+
+    monkeypatch.setattr(service, "enrolment_code_required", required)
+    async with ui_client(engine, service) as c:
+        await cookie_login(c, "op")
+        r = await c.get("/ui/account/mfa/confirm")
+    assert r.status_code == 200, r.text
+    assert ">Continue<" in r.text and 'name="code"' not in r.text
+    assert (_NOTICE in r.text) is owed
+
+
+def test_both_enroll_pages_state_the_notice_and_only_the_code_form_has_the_field() -> None:
+    """The notice's guidance (ask an Administrator in person) is on the page whichever form
+    renders; the field is on the code form only. Control: neither, with no code owed."""
     form = str(mfa_enroll_page("S", "otpauth://x", enrolment_code=True, code_form=True))
     cont = str(mfa_enroll_page("S", "otpauth://x", enrolment_code=True, code_form=False))
+    none = str(mfa_enroll_page("S", "otpauth://x", enrolment_code=False, code_form=False))
     assert 'name="enrolment_code"' in form and "and your enrolment code" not in form
+    assert _NOTICE in form
+    assert _NOTICE not in none and "enrolment code" not in none  # control
     assert _NOTICE in cont and 'name="enrolment_code"' not in cont

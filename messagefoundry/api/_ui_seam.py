@@ -1006,9 +1006,10 @@ from typing import Any
 #: BACKLOG #5559 added items 6 and 10: ``api.security`` drops ``account_read_errors`` for
 #: ``is_account_read_refusal``, which states the console's refusal-versus-defect rule once and reads
 #: ``AUDIT_WRITE_DEFECTS`` on the engine side, so the console no longer imports
-#: ``messagefoundry.audit_write``. A newer console on an older engine would raise ImportError at
-#: import, and an older console on this engine likewise; the digest refuses both at mount. Re-derived
-#: with ``--write``, from ``605d329d7e840bb8`` to ``4033184244d47e90``.
+#: ``messagefoundry.audit_write``. A newer console on an older engine, or an older console on this
+#: engine, fails at its import of the missing name, before the digest is compared, so the import
+#: failure is what refuses that pair. Re-derived with ``--write``, from ``605d329d7e840bb8`` to
+#: ``4033184244d47e90``.
 #:
 #: The digest below covers the surface DISCOVERED from the console's own imports and uses, which is
 #: strictly larger than the five hand-maintained tuples it replaced -- those had drifted, and the

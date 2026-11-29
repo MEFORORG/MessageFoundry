@@ -5,7 +5,7 @@
 The console's user pages once read accounts and role grants straight from ``service.store``, so a
 tampered record on a keyed store was shown with no seal failure recorded. They now read through the
 engine's checked read. This guard walks the console's source and refuses any ``<x>.store`` access
-not in ``_ALLOWED``, so a new raw store read, of a user record or anything else, fails here rather
+or ``<x>._store`` access not in ``_ALLOWED``, so a new raw store read, of a user record or anything else, fails here rather
 than in review. Each allowed entry is one existing call, named by module and store method. A read
 reached some other way, through ``getattr`` or an engine helper that reads the store itself, is
 outside what it sees.
@@ -31,6 +31,10 @@ _ALLOWED: frozenset[tuple[str, str]] = frozenset(
 )
 
 
+#: The attribute names a store hangs off: the service's public ``store`` and its private ``_store``.
+_STORE_NAMES = frozenset({"store", "_store"})
+
+
 def _store_reads(source: str, module: str) -> set[tuple[str, str]]:
     """Every ``<x>.store`` access in ``source``, as (module, the attribute read off it), or
     (module, "") for a bare ``<x>.store`` that is passed on or bound."""
@@ -41,12 +45,12 @@ def _store_reads(source: str, module: str) -> set[tuple[str, str]]:
         if (
             isinstance(node, ast.Attribute)
             and isinstance(node.value, ast.Attribute)
-            and node.value.attr == "store"
+            and node.value.attr in _STORE_NAMES
         ):
             inner.add(id(node.value))
             found.add((module, node.attr))
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr == "store" and id(node) not in inner:
+        if isinstance(node, ast.Attribute) and node.attr in _STORE_NAMES and id(node) not in inner:
             found.add((module, ""))
     return found
 
@@ -74,6 +78,7 @@ def test_the_guard_sees_a_raw_user_read() -> None:
         "    a = await service.store.get_user(uid)\n"
         "    b = await auth.store.get_user_role_ids(uid)\n"
         "    s = service.store\n"
+        "    c = await service._store.get_user(uid)\n"
     )
     assert _store_reads(snippet, "m.py") == {
         ("m.py", "get_user"),
