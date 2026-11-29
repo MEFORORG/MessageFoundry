@@ -103,9 +103,9 @@ class ReferenceStatementTimedOut(ReferenceSyncError):
 
 
 class ReferenceStatementStillRunning(ReferenceSyncError):
-    """A ``DatabaseRef`` sync was not started: the statement an earlier sync of the set abandoned
-    at its wall-clock bound has not returned yet (BACKLOG #5891). Nothing was dialled, and the
-    last-good snapshot keeps serving."""
+    """A ``DatabaseRef`` sync was not started: a call an earlier sync of the set abandoned at its
+    wall-clock bound, at least its statement, its cursor close or the ``cursor()`` call, has not
+    returned yet (BACKLOG #5891). Nothing was dialled, and the last-good snapshot keeps serving."""
 
 
 class ReferenceStatementTimeoutRefused(ReferenceSyncError):
@@ -420,8 +420,8 @@ async def _load_database_source(
         _prune_abandoned(abandoned)
         if probe_key in abandoned:
             raise ReferenceStatementStillRunning(
-                f"{where}a call an earlier sync abandoned at statement_timeout="
-                f"{statement_timeout}s has not returned; not synced until it does"
+                f"{where}a call an earlier sync abandoned at its statement_timeout has not"
+                " returned; not synced until it does, or the engine restarts"
             )
     pool = await _make_pool(
         dsn,

@@ -53,6 +53,7 @@ class RawCursor:
     def __init__(self, conn: RawConn) -> None:
         self._conn = conn
         self.freed = False
+        self.cancelled = False  # an honoured cancel: the statement fails as pyodbc's HY008 does
         self.description = [("r", int, None, 10, 10, 0, False)]
         self._row: tuple[Any, ...] | None = None
 
@@ -66,6 +67,8 @@ class RawCursor:
         if self.freed:
             c.note(USE_AFTER_FREE)
         c.note("execute:end")
+        if self.cancelled:
+            raise RuntimeError("[HY008] operation cancelled by the stand-in driver")
         if sql in c.fails:
             raise RuntimeError("refused by the stand-in server")
         self._row = c.rows.get(sql)
@@ -92,6 +95,7 @@ class RawCursor:
         if self.freed:
             c.note(USE_AFTER_FREE)
         if c.honours_cancel:
+            self.cancelled = True
             c.release.set()
         time.sleep(c.cancel_lingers)
         if self.freed:

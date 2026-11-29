@@ -4317,10 +4317,10 @@ def _settled_after_running_call(conn: Any, pool: Any) -> asyncio.Future[None] | 
     ``conn`` has no call gate, or its pool's executor is shut down.
 
     It is a no-op job handed to the gate after the others, so it runs after them on a running
-    call's own thread, as that call returns. With nothing running it runs through the gate on the
-    pool's executor, and may then run before a close queued there just before it; nothing is
-    then held by a running call. Like :func:`_thread_settled`'s, it never resolves if the loop
-    closes first."""
+    call's own thread, as that call returns; a call waiting for a cancel still reads as running.
+    With nothing running it runs through the gate on the pool's executor, and may then run before
+    a close queued there just before it. Like :func:`_thread_settled`'s, it never resolves if the
+    loop closes first, and then logs that loop line for itself, though it holds no connection."""
     gate = call_gate(conn)
     if gate is None:
         return None
@@ -4395,8 +4395,10 @@ def _close_after_a_cancel(conn: Any, raw_cur: Any) -> None:
 
 def _close_and_discard(raw_cur: Any, raw: Any) -> None:
     """On a worker thread, inside the connection's call gate when it has one: close the cursor,
-    if there is one, then the driver connection :func:`drop_handle` took off it, because its
-    transaction could not be rolled back (BACKLOG #5010). Never raises."""
+    if there is one, then the driver connection :func:`drop_handle` took off it: because its
+    transaction could not be rolled back (BACKLOG #5010), or because a ``DatabaseRef`` sync's
+    wall-clock bound abandoned its statement, which it closes with no rollback (BACKLOG #5891).
+    Never raises."""
     if raw_cur is not None:
         _close_raw_cursor(raw_cur)
     _close_dropped(raw)

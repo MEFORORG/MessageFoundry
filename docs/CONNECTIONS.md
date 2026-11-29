@@ -2749,16 +2749,20 @@ A `DatabaseRef(...)` reference sync reads a partner database too, so it gets the
   not track, or on a driver connection that carries no timeout; the last two are logged at
   WARNING. On a driver connection with no timeout, the wall-clock bound still ends that set's
   statement, and the pass moves on.
-  **At the wall-clock bound, on any driver connection,** the engine cancels a statement still
-  running with `SQLCancel`, then discards its connection: it is closed once the abandoned call
-  returns, never lent again. A driver may ignore the cancel, so the abandoned call can still keep
-  its connection, server session and a worker thread until it returns; a cancel that never
-  returns holds them too, even after the statement has. A call abandoned at the bound, the
-  statement or its cursor close, counts against a cap of one per set, login, server and
-  database: while one runs, each sync of that set fails as `ReferenceStatementStillRunning`
-  before anything is dialled, and the last-good snapshot keeps serving. A set pointed at another
-  login, server or database is not held by it. Two syncs of one set already running when both
-  reach the bound can each leave one, at least on a reload that overlaps a pass. The login role
+  **When the wall-clock bound fires in the statement, on any driver connection,** the engine
+  discards its connection: it is closed once the abandoned call returns, with no rollback, never
+  lent again. Where an execute or fetch is still running on the cursor, it first cancels that
+  call with `SQLCancel`; it issues none at least during the `cursor()` call or the cursor close.
+  A driver may ignore the cancel, so the abandoned call can still keep its connection, server
+  session and worker threads until it returns, and a cancel that never returns holds them too,
+  even after the statement has; either can also hold an engine stop. Any call abandoned at the
+  bound, the cursor close's included, counts against a cap of one per set and the login keys the
+  role probe remembers (at least server, port, database, auth and username): while one runs,
+  each sync of that set fails as `ReferenceStatementStillRunning` before anything is dialled, and
+  the last-good snapshot keeps serving. A call that never returns holds the set so until an engine
+  restart, or until the set is pointed at another login, server or database, which the cap does
+  not hold. Two syncs of one set already running when both reach the bound can each leave one, at
+  least on a reload that overlaps a pass. The login role
   probe that runs before the statement is not under the wall-clock bound; it runs at least on a
   set's first sync, after its login, server or database changes, and on each pass after a probe
   that did not run. On a pool the engine could not track, the pool

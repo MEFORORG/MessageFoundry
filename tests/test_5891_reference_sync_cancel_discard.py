@@ -215,6 +215,8 @@ async def test_a_close_abandoned_at_the_bound_counts_against_the_cap(
     )
     assert rows == {}
     assert "cursor.close:start" in rig.log and "cursor.close" not in rig.log, rig.log
+    # The statement had returned: a cancel now would run beside the close freeing its handle.
+    assert "cursor.cancel:start" not in rig.log, rig.log
     with pytest.raises(ReferenceStatementStillRunning):
         await _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned)
     assert len(rig.pools) == 1

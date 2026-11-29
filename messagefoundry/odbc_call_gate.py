@@ -234,12 +234,14 @@ class CallGate:
                 return result
             finally:
                 with self._state:
-                    self._running = False
                     # A cancel issued against this call may still be inside the driver on its own
                     # thread. Nothing below may free a handle under it (BACKLOG #5891), and the
-                    # lock held here keeps the next call out until it ends.
+                    # lock held here keeps the next call out until it ends. The call still reads
+                    # as running meanwhile, so a job or close handed over in the wait is run
+                    # below, in order, rather than raced for the lock on another thread.
                     while self._cancelling:
                         self._cancelled.wait()
+                    self._running = False
                     orphaned = call is not None and call.cancelled()
                     after = self._after
                     if after:  # a new list only after a hand-off, not on every call
@@ -275,8 +277,9 @@ class CallGate:
         ``cancel`` to end before it runs any job handed to it, or any close, and the next call
         waits behind it, so no close frees the statement handle ``cancel`` is using. The caller
         must pass a cancel for the cursor of the call that is running: the gate does not know
-        which cursor that is. A ``cancel`` that raises is logged; one that never returns holds the
-        connection, and its call's handed-over jobs, for as long."""
+        which cursor that is. A ``cancel`` that raises is logged by its error's class only. One
+        that never returns holds the connection, the worker thread of the call it cancelled, and
+        its call's handed-over jobs, for as long."""
         with self._state:
             if not self._running:
                 return False
@@ -285,23 +288,26 @@ class CallGate:
         def _cancel() -> None:
             try:
                 cancel()
-            except Exception:  # noqa: BLE001 - a driver's own error class too; nobody awaits it
-                log.warning("odbc: cancelling a running call failed", exc_info=True)
+            except Exception as exc:  # noqa: BLE001 - a driver's own error class; nobody awaits it
+                # The class only: a driver's text can name the server or the DSN.
+                log.warning("odbc: cancelling a running call failed: %s", type(exc).__name__)
             finally:
-                with self._state:
-                    self._cancelling -= 1
-                    self._cancelled.notify_all()
+                self._end_cancel()
 
         try:
             threading.Thread(target=_cancel, name="mefor-odbc-cancel", daemon=True).start()
         except RuntimeError:
             # No thread to cancel on, so the call runs to its end, as it would with no cancel.
-            with self._state:
-                self._cancelling -= 1
-                self._cancelled.notify_all()
+            self._end_cancel()
             log.warning("odbc: no thread could be started to cancel a running call")
             return False
         return True
+
+    def _end_cancel(self) -> None:
+        """Count one cancel ended, and wake a returning call waiting on it."""
+        with self._state:
+            self._cancelling -= 1
+            self._cancelled.notify_all()
 
     def abandon(self, raw_cursor: Any) -> None:
         """Hand a cancelled owner's cursor to the quarantine. Never waits: it runs on the loop.
