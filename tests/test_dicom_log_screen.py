@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import functools
+import gc
 import io
 import logging
 import re
@@ -23,7 +24,8 @@ import textwrap
 import threading
 import time
 import traceback
-from collections.abc import Callable
+import weakref
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -1648,5 +1650,91 @@ async def test_an_engine_fault_in_the_span_is_screened_and_keeps_its_place(
     assert "KeyError" in safe_exc(raised.value)  # CONTROL: the class is named
     assert _UID not in safe_exc(raised.value)
     _assert_stands_for(raised.value.__cause__, "KeyError")
+    # Where it was raised, below the screen, is named in the text and not by an attached frame.
+    assert "in fail)" in str(raised.value)
     frames = traceback.extract_tb(raised.value.__traceback__)
-    assert "fail" in [frame.name for frame in frames]  # where it was raised, below the screen
+    assert "_call_screened" in [frame.name for frame in frames]  # CONTROL: the screen's own raise
+    assert not {"fail", "_send_parsed"} & {frame.name for frame in frames}
+
+
+class _Held:
+    """Stands for what a failed call's frame holds, such as the object's bytes or data set."""
+
+
+def _fail_holding(held: list[weakref.ref[_Held]], text: str) -> Callable[[], None]:
+    # The exception is built in the failing frame, as a library's is: one held by the closure would
+    # refer to that frame through its own traceback, a cycle of the test's making.
+    def fail() -> None:
+        local = _Held()
+        held.append(weakref.ref(local))
+        raise RuntimeError(text)
+
+    return fail
+
+
+@pytest.fixture
+def _no_gc() -> Iterator[None]:
+    # Only refcounting frees anything in these tests, so a cycle shows as a live reference.
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@pytest.mark.usefixtures("_no_gc")
+def test_a_screened_error_holds_no_frame_of_the_failed_call() -> None:
+    held: list[weakref.ref[_Held]] = []
+    with pytest.raises(dicom_module.DicomLibraryError) as raised:
+        dicom_module._call_screened(_fail_holding(held, _UNPINNED))
+    assert raised.value.__cause__ is not None  # CONTROL: the error is still alive here
+    assert held and held[0]() is None
+
+
+@pytest.mark.usefixtures("_no_gc")
+def test_a_screened_error_is_freed_without_the_garbage_collector() -> None:
+    held: list[weakref.ref[_Held]] = []
+    ref: weakref.ref[BaseException] | None = None
+    try:
+        dicom_module._call_screened(_fail_holding(held, _UNPINNED))
+    except dicom_module.DicomLibraryError as exc:
+        ref = weakref.ref(exc)
+    assert ref is not None  # CONTROL: the screen raised
+    assert ref() is None
+
+
+@pytest.mark.parametrize("linked", ["context", "cause"])
+def test_a_memory_error_carries_no_library_exception_on_its_chain(linked: str) -> None:
+    def fail() -> None:
+        library = RuntimeError(_UNPINNED)
+        if linked == "cause":
+            raise MemoryError() from library
+        try:
+            raise library
+        except RuntimeError:
+            raise MemoryError()  # noqa: B904 - the context link is under test
+
+    with pytest.raises(MemoryError) as raised:
+        dicom_module._call_screened(fail)
+    assert type(raised.value) is MemoryError  # CONTROL: its own type, unscreened
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert _UID not in "".join(traceback.format_exception(raised.value))
+
+
+async def test_a_library_timeout_on_test_connection_is_still_a_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # api/app.py's Test Connection reads a TimeoutError as "timed out after ...s", as on main.
+    from pynetdicom.association import Association
+
+    from messagefoundry.redaction import safe_exc
+    from tests.test_dicom_scu import _scu, _storage_scp
+
+    monkeypatch.setattr(Association, "send_c_echo", _raiser(TimeoutError(_UNPINNED)))
+    with _storage_scp() as port, pytest.raises(TimeoutError) as raised:
+        await _scu(port).test_connection()
+    assert isinstance(raised.value, dicom_module.DicomLibraryError)  # CONTROL: still screened
+    assert _UID not in safe_exc(raised.value)
+    _assert_stands_for(raised.value.__cause__, "TimeoutError")

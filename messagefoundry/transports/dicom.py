@@ -880,35 +880,58 @@ class DicomLibraryError(Exception):
     screened the same way: its message is kept only where it is a pinned line.
 
     It is not a :class:`DeliveryError`, so the runner treats the failure as an internal error, and
-    its log line and alert name this class rather than the raised one. Without it, the library's
-    text would reach at least the store's ``last_error``, the worker's fault log and Test
-    Connection's result detail, where ``redact()`` does not recognise a refused UID."""
+    its log line, and under the STOP policy its alert, name this class rather than the raised one.
+    Without it, the library's text would reach at least the store's ``last_error``, the worker's
+    fault log and Test Connection's result detail, where ``redact()`` does not recognise a refused
+    UID."""
+
+
+class DicomLibraryTimeoutError(DicomLibraryError, TimeoutError):
+    """A :class:`DicomLibraryError` for a raised :class:`TimeoutError`. It is still a timeout, so a
+    caller's ``except TimeoutError`` arm, such as Test Connection's "timed out" detail, reads it as
+    it read the raised one."""
 
 
 def _call_screened(call: Callable[[], None]) -> None:
     """``call()``, with a :class:`DeliveryError` given :func:`_drop_library_text_from_chain`, a
-    :class:`MemoryError` left as it is, and any other ``Exception`` re-raised as a
-    :class:`DicomLibraryError` carrying the raised exception's traceback, which is code. Keep a
-    deploy error, such as a missing ``[dicom]`` extra, outside the call: an engine fault inside it
-    is screened as the library's are.
+    :class:`MemoryError` keeping its type with its chain cut, and any other ``Exception`` re-raised
+    as a :class:`DicomLibraryError`, or a :class:`DicomLibraryTimeoutError` for a ``TimeoutError``.
+    Keep a deploy error, such as a missing ``[dicom]`` extra, outside the call: an engine fault
+    inside it is screened as the library's are.
 
-    The new error is raised outside the ``except``, so the library's exception is not set as its
-    context. That holds only while no caller up the stack is itself handling an exception, since a
-    raise sets whatever is being handled then as the context; no caller here is."""
+    The new error is given none of the raised exception's traceback, whose frames hold the failed
+    call's locals, at least the object's bytes and data set. Its traceback starts at the raise
+    below, in a frame whose locals are deleted by then, and gathers its callers' frames as it goes
+    up the stack, as any exception's does. Where the raised exception's message is withheld, the
+    text still names the file, line and function it was raised at. Nothing the error holds refers
+    back to it, so it is freed when its last holder drops it, not when the garbage collector runs.
+
+    It is raised outside the ``except``, so the library's exception is not set as its context. That
+    holds only while no caller up the stack is itself handling an exception, since a raise sets
+    whatever is being handled then as the context; no caller here is."""
     try:
         call()
         return
     except DeliveryError as exc:
         _drop_library_text_from_chain(exc)
         raise
-    except MemoryError:
+    except MemoryError as exc:
+        # Cut, not replaced with a stand-in: building one allocates, and this is a resource fault.
+        exc.__cause__ = None
+        exc.__context__ = None
         raise
     except Exception as exc:  # noqa: BLE001 - a failure no arm classified; screened, not dropped
-        failure = DicomLibraryError(_safe_library_exc(exc))
+        kind = DicomLibraryTimeoutError if isinstance(exc, TimeoutError) else DicomLibraryError
+        failure = kind(_safe_library_exc(exc))
         failure.__cause__ = _library_cause_class(_type_name(exc))()
-        # By the builtin descriptor, as _raised_at reads it, so the class's own code does not run.
-        failure.__traceback__ = _TRACEBACK_OF.__get__(exc)
-    raise failure
+    # The closure holds the failed call's arguments, and this frame goes on the error's traceback.
+    del call
+    try:
+        raise failure
+    finally:
+        # Held here, the error would refer to itself through this frame, a cycle only the garbage
+        # collector frees, and the frames it holds would stay alive until then.
+        del failure
 
 
 _TRACEBACK_OF: Any = BaseException.__dict__["__traceback__"]
