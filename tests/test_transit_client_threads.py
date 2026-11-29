@@ -13,11 +13,12 @@ Synthetic data only: the token, key names and plaintext are made up.
 from __future__ import annotations
 
 import base64
+import contextlib
 import gc
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -703,3 +704,91 @@ def test_a_vault_that_never_answers_ends_in_the_timeout_as_an_outage() -> None:
         assert time.monotonic() - began < 10
     finally:
         listener.close()
+
+
+class _RaisingConn(_ClosableAdapter):
+    def close(self) -> None:
+        super().close()
+        raise OSError("synthetic: the socket would not close")
+
+
+@contextlib.contextmanager
+def _parked(setup: Callable[[], None]) -> Iterator[None]:
+    """Run ``setup`` on a worker thread that then stays alive, holding its client, until the
+    block ends; a failure in ``setup`` is raised on the test's thread."""
+    ready, go = threading.Event(), threading.Event()
+    failures: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            setup()
+        except BaseException as exc:  # noqa: BLE001 -- re-raised on the test's thread
+            failures.append(exc)
+        finally:
+            ready.set()
+        go.wait(timeout=30)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert ready.wait(timeout=10)
+        if failures:
+            raise failures[0]
+        yield
+    finally:
+        go.set()
+        worker.join(timeout=10)
+    assert not worker.is_alive()
+
+
+@_vault_extra
+@pytest.mark.usefixtures("_no_proxy")
+def test_close_closes_the_idle_connections_of_another_threads_client() -> None:
+    """BACKLOG #5963, #8288 item 1. A store close, on one thread, closes the connections idle in
+    another thread's pools and leaves that thread's pools open. Mutation: drop the
+    ``_close_idle_connections`` loop from ``close_connections``. Red: the idle connections stay
+    open until the worker's next Transit request or its exit."""
+    from messagefoundry.store import keyprovider_vault
+
+    url = "https://vault.example.test:8200"
+
+    def build() -> Any:
+        return keyprovider_vault._build_client(url, _TOKEN, revocation_attested=True)
+
+    cipher = TransitCipher(build(), _KEY_NAME, client_factory=build)
+    held: list[Any] = []
+    idle, raising = _ClosableAdapter(), _RaisingConn()  # stand-ins for pooled connections
+
+    def park() -> None:
+        client = cipher._client
+        pool = client.adapter.session.get_adapter(url).poolmanager.connection_from_url(url)
+        size = pool.pool.qsize()
+        slots = [pool.pool.get(block=False) for _ in range(2)]
+        assert slots == [None, None]  # empty slots, as urllib3 fills a new pool
+        for conn in (idle, raising):  # LIFO: the raising one is closed first
+            pool.pool.put(conn, block=False)
+        held.extend([pool, size])
+
+    with _parked(park):
+        pool, size = held
+        cipher.close_connections()
+        assert idle.closed == 1 and raising.closed == 1  # a raising close does not stop the rest
+        assert pool.pool is not None and pool.pool.qsize() == size  # kept open, at its size
+        assert all(slot is None for slot in list(pool.pool.queue))
+
+
+def test_close_drains_only_the_other_threads_clients(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The closing thread's own client is closed whole, once, and only another thread's client
+    has its idle connections drained."""
+    cipher, built = _cipher()
+    drained: list[object] = []
+    monkeypatch.setattr(crypto_transit, "_close_idle_connections", drained.append)
+    cipher.encrypt("synthetic")
+
+    def work() -> None:
+        cipher.encrypt("synthetic")
+
+    with _parked(work):
+        cipher.close_connections()
+        assert [client.adapter.closed for client in built] == [1, 0]
+        assert drained == [built[1]]
