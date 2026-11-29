@@ -594,11 +594,9 @@ INVENTORY: dict[str, frozenset[str]] = {
     # cipher seam. No key of its own. BACKLOG #5970: to tell a Transit decrypt 400 that names the
     # key version (retired or unknown) from any other, it reads the reply with
     # crypto_transit's bounded reader and its fault set and keyprovider_vault's 400 test; it makes
-    # no Transit call of its own. BACKLOG #5523: hashlib = the unkeyed SHA-256 digest that stands
-    # for a row id not of the store's shape in a tag-failed audit row, so no stored text is recorded.
+    # no Transit call of its own.
     "messagefoundry/store/cell_tag.py": frozenset(
         {
-            "hashlib",
             "messagefoundry.store.crypto",
             "messagefoundry.store.crypto_transit",
             "messagefoundry.store.keyprovider_vault",
@@ -1732,10 +1730,8 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
         {"cipher:.decrypt_many()", "cipher:via messagefoundry.store.crypto"}
     ),
     # BACKLOG #2593: opens a message cell or a preset's criteria (AES-GCM decrypt through the store
-    # cipher) under the tag its row's id and channel or owner build. BACKLOG #5523: an unkeyed
-    # SHA-256 digest names a row id not of the store's shape in the tag-failed audit row. It
-    # protects nothing: it only keeps planted text out of the audit chain.
-    "messagefoundry/store/cell_tag.py": frozenset({"cipher:.decrypt()", "hash:hashlib.sha256"}),
+    # cipher) under the tag its row's id and channel or owner build.
+    "messagefoundry/store/cell_tag.py": frozenset({"cipher:.decrypt()"}),
     # BACKLOG #5651: the strip's batch transform opens a message's raw cell (through cell_tag) and
     # encrypts the stripped body under the same row tag, in a worker thread. The AEAD runs inside
     # the store cipher.

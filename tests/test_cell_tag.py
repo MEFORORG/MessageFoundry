@@ -18,7 +18,6 @@ import copy
 import json
 import logging
 import pathlib
-import re
 import sqlite3
 from typing import Any
 
@@ -30,6 +29,7 @@ from messagefoundry.store import MessageStore, cell_tag
 from messagefoundry.store.cell_tag import (
     MESSAGE_TAG_CELLS,
     MESSAGE_TAG_FAILED_ACTION,
+    NONCONFORMING_ROW_ID,
     PRESET_TAG_FAILED_ACTION,
     BlankCellError,
     CellTagError,
@@ -111,19 +111,36 @@ def test_open_message_cell_refuses_a_moved_cell_and_alerts() -> None:
     assert isinstance(cipher, AesGcmCipher)
     seen: list[tuple[str, str]] = []
     cipher.set_tag_failure_hook(lambda table, reason: seen.append((table, reason)))
-    sealed = cipher.encrypt("SYNTH", aad=message_cell_aad("raw", message_id="m1", channel_id="A"))
-    assert open_message_cell(cipher, "raw", sealed, message_id="m1", channel_id="A") == "SYNTH"
-    assert open_message_cell(cipher, "error", None, message_id="m1", channel_id="A") is None
+    sealed = cipher.encrypt(
+        "SYNTH",
+        aad=message_cell_aad("raw", message_id="ae7be26cdaa742ca148068d5ac90eaca", channel_id="A"),
+    )
+    assert (
+        open_message_cell(
+            cipher, "raw", sealed, message_id="ae7be26cdaa742ca148068d5ac90eaca", channel_id="A"
+        )
+        == "SYNTH"
+    )
+    assert (
+        open_message_cell(
+            cipher, "error", None, message_id="ae7be26cdaa742ca148068d5ac90eaca", channel_id="A"
+        )
+        is None
+    )
     assert not seen  # control: nothing alerted
     with pytest.raises(CellTagError, match="integrity") as refused:
-        open_message_cell(cipher, "raw", sealed, message_id="m1", channel_id="B")
+        open_message_cell(
+            cipher, "raw", sealed, message_id="ae7be26cdaa742ca148068d5ac90eaca", channel_id="B"
+        )
     assert issubclass(CellTagError, CipherError)
-    assert refused.value.channel_id == "B" and refused.value.row_ref == "m1"
-    assert seen and seen[0][0] == "messages" and "m1" in seen[0][1]
+    assert refused.value.channel_id == "B" and refused.value.row_ref == "ae7be26cdaa7"
+    assert seen and seen[0][0] == "messages" and "ae7be26cdaa7" in seen[0][1]
     # A key that is not configured is the cipher's own error, not a tag failure.
     other = make_cipher(generate_key(), write_v2=True)
     with pytest.raises(CipherError) as missing:
-        open_message_cell(other, "raw", sealed, message_id="m1", channel_id="A")
+        open_message_cell(
+            other, "raw", sealed, message_id="ae7be26cdaa742ca148068d5ac90eaca", channel_id="A"
+        )
     assert not isinstance(missing.value, CellTagError)
 
 
@@ -261,13 +278,15 @@ async def test_the_audit_failure_line_names_the_cell_and_a_checked_error_name(
     bad.sqlite_errorname = "not-a-name synthetic-planted"
     with caplog.at_level("ERROR", logger=cell_tag.__name__):
         await report_cell_tag_failure(
-            _failing_sink(good), CellTagError("messages", "summary", "au-name-1", "A")
+            _failing_sink(good),
+            CellTagError("messages", "summary", "e493d19d3708f6ad104d6d2ba2c64222", "A"),
         )
         await report_cell_tag_failure(
-            _failing_sink(bad), CellTagError("messages", "summary", "au-name-2", "A")
+            _failing_sink(bad),
+            CellTagError("messages", "summary", "bd84b301ead50693ac1e8a14463334e0", "A"),
         )
     first, second = (r.getMessage() for r in caplog.records if r.name == cell_tag.__name__)
-    assert "messages.summary" in first and "au-name-1" in first and "SQLITE_BUSY" in first
+    assert "messages.summary" in first and "e493d19d3708" in first and "SQLITE_BUSY" in first
     assert "synthetic-planted" not in second and "code None" in second
 
 
@@ -308,9 +327,9 @@ async def test_a_failing_error_code_lookup_does_not_escape_the_audit_report(
     with caplog.at_level("ERROR", logger=cell_tag.__name__):
         await report_cell_tag_failure(
             _failing_sink(sqlite3.OperationalError("x")),
-            CellTagError("messages", "raw", "au-lookup", "A"),
+            CellTagError("messages", "raw", "30e21e777065ca24295d44de645cdeb7", "A"),
         )
-    assert any("au-lookup" in r.getMessage() for r in caplog.records)
+    assert any("30e21e777065" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.usefixtures("fresh_audit_memo")
@@ -425,11 +444,11 @@ async def test_a_dead_letter_the_store_did_not_write_is_audited_and_said(
 
     caplog.set_level(logging.WARNING, logger="messagefoundry.store.cell_tag")
     sink = _Declines()
-    err = CellTagError("messages", "raw", "dl-settled", "A")
+    err = CellTagError("messages", "raw", "dff348aef12ff966801cd4d125b496fe", "A")
     assert await dead_letter_on_cell_tag(sink, "dl-3", err) is False
     assert sink.audits == [MESSAGE_TAG_FAILED_ACTION]
     (line,) = [r.getMessage() for r in caplog.records if "was not written" in r.getMessage()]
-    assert "messages.raw cell (row dl-settled)" in line and "dead-lettered" not in line
+    assert "messages.raw cell (row dff348aef12f)" in line and "dead-lettered" not in line
     assert "dl-3" not in line  # the module names a row by its short reference alone
     caplog.clear()
     ok = _DeadLetterSink()
@@ -629,7 +648,10 @@ def test_a_cipher_that_cannot_name_its_keys_still_reports_its_own_tag_refusal(
     assert isinstance(inner, AesGcmCipher)
     seen: list[str] = []
     inner.set_tag_failure_hook(lambda table, reason: seen.append(reason))
-    sealed = inner.encrypt("SYNTH", aad=message_cell_aad("raw", message_id="nk1", channel_id="A"))
+    sealed = inner.encrypt(
+        "SYNTH",
+        aad=message_cell_aad("raw", message_id="790b90f55261282bafc9a6be1a92c721", channel_id="A"),
+    )
     view = _NoKeyringView(inner)
     for kept in (
         CipherUnavailableError("Transit decrypt failed (key='k'): ConnectionError"),
@@ -641,7 +663,7 @@ def test_a_cipher_that_cannot_name_its_keys_still_reports_its_own_tag_refusal(
                 view,  # type: ignore[arg-type]
                 "raw",
                 sealed,
-                message_id="nk1",
+                message_id="790b90f55261282bafc9a6be1a92c721",
                 channel_id="B",
             )
         assert refused.value is kept and not seen
@@ -651,12 +673,12 @@ def test_a_cipher_that_cannot_name_its_keys_still_reports_its_own_tag_refusal(
             view,  # type: ignore[arg-type]
             "raw",
             sealed,
-            message_id="nk1",
+            message_id="790b90f55261282bafc9a6be1a92c721",
             channel_id="B",
         )
     assert moved.value.drift and not isinstance(moved.value, CorruptCellError)
     assert isinstance(moved.value.__cause__, UnauthenticatedCipherError)
-    assert len(seen) == 1 and "nk1" in seen[0]
+    assert len(seen) == 1 and "790b90f55261" in seen[0]
     # A wrapper that lacks holds_key_for without declaring names_no_keys may raise the same error
     # for a key that is not supplied, so it keeps its own error and raises no alert.
     wrapper = _NoKeyringView(inner, declares=False)
@@ -717,7 +739,10 @@ def test_a_planted_unmarked_cell_is_drift_with_the_ciphers_alert_alone(
     assert open_message_cell(cipher, "raw", "", message_id="um0", channel_id="A") == ""
     # A column per opener: unmarked reports are once per cell column, so the second opener's
     # check would otherwise be muted by the first's report.
-    openers = ((cipher, "um1", "raw"), (_NoKeyringView(cipher), "um1t", "error"))
+    openers = (
+        (cipher, "bfceb8b103a0968912c71aeeaf5c827c", "raw"),
+        (_NoKeyringView(cipher), "e563c25ac570b17115ddeee76d6ce759", "error"),
+    )
     for opener, row, column in openers:
         unmarked.clear()
         with pytest.raises(UnmarkedCellError, match="unmarked") as planted:
@@ -733,11 +758,11 @@ def test_a_planted_unmarked_cell_is_drift_with_the_ciphers_alert_alone(
         assert "PLANTED" not in str(planted.value)
         assert unmarked == [("messages", column)] and not tagged  # one alert: the cipher's
     # The cipher's WARNING names only the cell; this one names the row, once per interval.
-    for row in ("um1", "um1t"):
+    for row in ("bfceb8b103a0968912c71aeeaf5c827c", "e563c25ac570b17115ddeee76d6ce759"):
         named = [
             r
             for r in caplog.records
-            if r.name == cell_tag.__name__ and f"row {row} " in r.getMessage()
+            if r.name == cell_tag.__name__ and f"row {row[:12]} " in r.getMessage()
         ]
         assert len(named) == 1 and "PLANTED" not in named[0].getMessage()
         assert all(isinstance(arg, str) for arg in named[0].args or ())
@@ -1078,47 +1103,83 @@ async def test_the_tag_failed_row_names_the_whole_row_id(monkeypatch: pytest.Mon
     await report_cell_tag_failure(_Sink(), err)
     assert [json.loads(d or "{}") for d in rows] == [{"cell": "criteria", "row": whole}]
     assert err.row_ref == whole[:12] and whole not in str(err) and whole not in err.alert_reason()
-    # A planted row that shares the 12-character prefix does not mute the real row's report: the
-    # memo is keyed by the row id, so each is audited in its own name.
-    decoy = whole[:12] + "-decoy"
-    await report_cell_tag_failure(_Sink(), CellTagError("search_presets", "criteria", decoy, None))
+    # A planted row that shares the 12-character prefix does not mute the real row's report, and
+    # two planted rows do not mute each other: the memo is keyed by the id as given, though each
+    # planted id is recorded only as the fixed token.
+    for decoy in (whole[:12] + "-decoy", whole[:12] + "-decoy2"):
+        await report_cell_tag_failure(
+            _Sink(), CellTagError("search_presets", "criteria", decoy, None)
+        )
     recorded = [json.loads(d or "{}")["row"] for d in rows]
-    assert recorded[0] == whole and recorded[1].startswith("sha256:") and decoy not in recorded[1]
+    assert recorded == [whole, NONCONFORMING_ROW_ID, NONCONFORMING_ROW_ID]
     # A planted id is bounded, so it cannot grow the audit chain without limit.
     long_id = "x" * 10_000
     await report_cell_tag_failure(
         _Sink(), CellTagError("search_presets", "criteria", long_id, None)
     )
-    assert json.loads(rows[-1] or "{}")["row"] == cell_tag._recorded_row_id(long_id)
-    assert len(cell_tag._recorded_row_id(long_id)) == len("sha256:") + 16
+    assert json.loads(rows[-1] or "{}")["row"] == NONCONFORMING_ROW_ID
 
 
-async def test_a_planted_row_id_never_reaches_the_audit_chain(
-    monkeypatch: pytest.MonkeyPatch,
+async def test_a_planted_row_id_reaches_no_output(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """BACKLOG #5523, review finding 10: up to 64 characters of a planted row id went into the
-    audit chain as stored text. Only an id of the shape the store writes is recorded as itself; any
-    other, control characters and PHI-like text included, is recorded as a digest."""
+    """BACKLOG #5523, review findings 10 and 571e9bcf47-1/2: a planted row id went into the audit
+    chain as stored text, then as an unkeyed digest a low-entropy id can be guessed back from, and
+    12 raw characters of it, control characters included, into the WARNING, the off-box alert and
+    the error text. Only an id of the shape the store writes is named, whole or by prefix; any
+    other is named only as the fixed token, with no content and no digest, in every output."""
+    monkeypatch.setattr(cell_tag, "_reported", {})
+    monkeypatch.setattr(cell_tag, "_reported_audit", {})
+    cipher = make_cipher(generate_key(), write_v2=True)
+    assert isinstance(cipher, AesGcmCipher)
+    alerts: list[str] = []
+    cipher.set_tag_failure_hook(lambda table, reason: alerts.append(reason))
+    real = "0123456789abcdef0123456789abcdef"
+    sealed = cipher.encrypt(
+        '{"target": "raw", "limit": 50}', aad=preset_criteria_aad(preset_id=real, owner_user_id="u")
+    )
+    planted = "SYNTHLAST^SYNTHFIRST\r\nMSH|^~\\&|SYNTHDOB\x00\x1b[31m"
+    assert any(ord(c) < 0x20 for c in planted)  # control: the plant carries control characters
     rows: list[str | None] = []
 
     class _Sink:
         async def record_audit(self, action: str, **kw: Any) -> None:
             rows.append(kw.get("detail"))
 
-    monkeypatch.setattr(cell_tag, "_reported_audit", {})
-    planted = "SMITH^JOHN\r\nMSH|^~\\&|19550102\x00\x1b[31m"
-    assert any(ord(c) < 0x20 for c in planted)  # control: the plant carries control characters
-    await report_cell_tag_failure(
-        _Sink(), CellTagError("search_presets", "criteria", planted, None)
-    )
-    (detail,) = rows
-    assert detail is not None
-    recorded = json.loads(detail)["row"]
-    assert re.fullmatch(r"sha256:[0-9a-f]{16}", recorded)
-    assert "SMITH" not in detail and "19550102" not in detail and "MSH" not in detail
-    assert "\\u0000" not in detail and "\\r" not in detail
-    # Upper-case hex is not the store's shape either, so it is digested too.
-    assert cell_tag._recorded_row_id("A" * 32).startswith("sha256:")
+    class _FailingSink:
+        async def record_audit(self, action: str, **kw: Any) -> None:
+            raise sqlite3.OperationalError("synthetic")
+
+    def outputs(err: CellTagError) -> list[str]:
+        return [str(err), err.row_ref, err.alert_reason()]
+
+    with caplog.at_level(logging.WARNING, logger=cell_tag.__name__):
+        # Control: a conforming id is named by its prefix in every output.
+        with pytest.raises(CellTagError) as ok:
+            open_preset_criteria(cipher, sealed, preset_id=real[::-1], owner_user_id="u")
+        assert all(real[::-1][:12] in text for text in outputs(ok.value))
+        for stored_id in (planted, "1234"):  # "1234": a low-entropy id a digest would give away
+            with pytest.raises(CellTagError) as refused:
+                open_preset_criteria(cipher, sealed, preset_id=stored_id, owner_user_id="u")
+            err = refused.value
+            assert err.row_ref == NONCONFORMING_ROW_ID
+            await report_cell_tag_failure(_Sink(), err)
+            cell_tag._reported_audit.clear()
+            err.audited = False
+            await report_cell_tag_failure(_FailingSink(), err)
+            detail = rows[-1]
+            assert detail is not None and json.loads(detail)["row"] == NONCONFORMING_ROW_ID
+            # The refusal's WARNING (with the alert's reason) and the failed audit write's ERROR.
+            warning, error = (r.getMessage() for r in caplog.records[-2:])
+            assert "was refused" in warning and "could not be written" in error  # control
+            for text in (*outputs(err), alerts[-1], detail, warning, error):
+                assert NONCONFORMING_ROW_ID in text, text
+                assert "SYNTH" not in text and "MSH" not in text and "1234" not in text, text
+                assert not any(ord(c) < 0x20 for c in text), text
+                assert "sha256" not in text and "\\u0000" not in text, text
+    assert len(alerts) == 3  # control: the alert path ran for every id
+    # Upper-case hex is not the store's shape either.
+    assert cell_tag._recorded_row_id("A" * 32) == NONCONFORMING_ROW_ID
 
 
 def test_a_refused_cell_names_the_key_its_marker_names() -> None:
@@ -1180,15 +1241,23 @@ def test_a_failed_cell_is_reported_once_per_interval() -> None:
     seen: list[str] = []
     cipher.set_tag_failure_hook(lambda table, reason: seen.append(reason))
     sealed = cipher.encrypt(
-        "SYNTH", aad=message_cell_aad("raw", message_id="once1", channel_id="A")
+        "SYNTH",
+        aad=message_cell_aad("raw", message_id="b004cef3e12aa1edc13181069a0bf274", channel_id="A"),
     )
     for _ in range(3):
         with pytest.raises(CellTagError):
-            open_message_cell(cipher, "raw", sealed, message_id="once1", channel_id="B")
-    other = cipher.encrypt("SYNTH", aad=message_cell_aad("raw", message_id="once2", channel_id="A"))
+            open_message_cell(
+                cipher, "raw", sealed, message_id="b004cef3e12aa1edc13181069a0bf274", channel_id="B"
+            )
+    other = cipher.encrypt(
+        "SYNTH",
+        aad=message_cell_aad("raw", message_id="fdcfcf6ff63abd9220f4b83be7be5178", channel_id="A"),
+    )
     with pytest.raises(CellTagError):  # control: another row still alerts
-        open_message_cell(cipher, "raw", other, message_id="once2", channel_id="B")
-    assert len(seen) == 2 and "once1" in seen[0] and "once2" in seen[1]
+        open_message_cell(
+            cipher, "raw", other, message_id="fdcfcf6ff63abd9220f4b83be7be5178", channel_id="B"
+        )
+    assert len(seen) == 2 and "b004cef3e12a" in seen[0] and "fdcfcf6ff63a" in seen[1]
 
 
 async def test_the_scoped_message_read_hides_a_failed_row_out_of_scope() -> None:

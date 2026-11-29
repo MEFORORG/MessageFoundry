@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import contextlib
 import functools
-import hashlib
 import inspect
 import json
 import logging
@@ -73,6 +72,7 @@ __all__ = [
     "MESSAGE_TAG_CELLS",
     "MESSAGE_TAG_COLUMNS",
     "MESSAGE_TAG_FAILED_ACTION",
+    "NONCONFORMING_ROW_ID",
     "PRESET_CRITERIA_KEYS",
     "PRESET_TAG_COLUMNS",
     "PRESET_TAG_FAILED_ACTION",
@@ -134,24 +134,31 @@ _PRESET_KIND: Final = "preset-criteria"
 
 #: How much of a row id an alert, a log line or an error text names. The tag-failed audit row names
 #: the whole id, so it links to the row a route writes for the same refusal (BACKLOG #5523 item 26).
-#: Message and preset ids are random, never PHI.
+#: Only an id of the store's own shape (:data:`_ROW_ID_SHAPE`), random and never PHI, is named at
+#: all; any other id is named only as :data:`NONCONFORMING_ROW_ID`.
 _ROW_REF_LEN: Final = 12
-#: The shape of every id the store writes: ``uuid4().hex``. Only an id of this shape goes into the
-#: audit row as itself; a row planted outside the store may carry any id, control characters or
-#: PHI-like text included, so its id is recorded only as a digest (BACKLOG #5523, review finding 10).
+#: The shape of every id the store writes: ``uuid4().hex``. A row planted outside the store may
+#: carry any id, control characters or PHI-like text included (BACKLOG #5523, review findings 10
+#: and 571e9bcf47-1).
 _ROW_ID_SHAPE: Final = re.compile(r"[0-9a-f]{32}")
-#: The hex characters of a SHA-256 digest that stand for a non-conforming row id.
-_ROW_ID_DIGEST_LEN: Final = 16
+#: What every output that leaves the store (the audit row, an alert, a log line, the error text)
+#: names in place of an id not of :data:`_ROW_ID_SHAPE`. A fixed token, with no content and no
+#: digest: an unkeyed digest of a low-entropy id can be reversed by guessing (review finding
+#: 571e9bcf47-2).
+NONCONFORMING_ROW_ID: Final = "<non-conforming id>"
 
 
 def _recorded_row_id(row_id: object) -> str:
-    """``row_id`` when it has the shape the store writes, else ``sha256:`` and a digest prefix of
-    it, so no free stored text reaches the audit chain or the report memos."""
+    """``row_id`` when it has the shape the store writes, else :data:`NONCONFORMING_ROW_ID`."""
     text = str(row_id)
-    if _ROW_ID_SHAPE.fullmatch(text):
-        return text
-    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
-    return f"sha256:{digest[:_ROW_ID_DIGEST_LEN]}"
+    return text if _ROW_ID_SHAPE.fullmatch(text) else NONCONFORMING_ROW_ID
+
+
+def _row_ref(row_id: object) -> str:
+    """The prefix of ``row_id`` an alert, a log line or the error text names, or
+    :data:`NONCONFORMING_ROW_ID` for an id not of the store's shape."""
+    recorded = _recorded_row_id(row_id)
+    return recorded if recorded == NONCONFORMING_ROW_ID else recorded[:_ROW_REF_LEN]
 
 
 #: The keys every preset write's criteria carry: the API dumps the whole criteria model, defaults
@@ -244,8 +251,8 @@ class CellTagError(CipherError):
 
     A subclass of :class:`CipherError`, so every path that already refuses an undecryptable cell
     refuses this one the same way. Its text names the cell and a short row-id prefix, never a row
-    value; the tag-failed audit row names the row id, or a digest of an id the store never writes
-    (BACKLOG #5523 item 26)."""
+    value; the tag-failed audit row names the row id (BACKLOG #5523 item 26). An id the store never
+    writes is named, in either, only as :data:`NONCONFORMING_ROW_ID`."""
 
     #: Whether this is tag drift: the cell was sealed for another row, or changed outside the
     #: store's writers. Only drift writes the tag-failed audit row and raises the
@@ -260,11 +267,16 @@ class CellTagError(CipherError):
         _require_tagged_table(table)
         self.table = table
         self.column = column
-        #: The row id as :func:`_recorded_row_id` gives it, for the tag-failed audit row and the
-        #: report memos (BACKLOG #5523 item 26): the whole id when it has the store's shape, else a
-        #: digest of it. Never in an alert or the error text.
+        #: The row id as :func:`_recorded_row_id` gives it, for the tag-failed audit row (BACKLOG
+        #: #5523 item 26): the whole id when it has the store's shape, else the fixed token. Never
+        #: in an alert or the error text.
         self.row_id = _recorded_row_id(row_id)
-        self.row_ref = str(row_id)[:_ROW_REF_LEN]
+        #: What an alert, a log line and the error text name: :func:`_row_ref`.
+        self.row_ref = _row_ref(row_id)
+        #: The id as given, for the in-memory report memos only, never an output: every
+        #: non-conforming id records as the same token, and one planted row must not mute
+        #: another's report.
+        self._memo_id = str(row_id)
         self.channel_id = channel_id
         #: Set once this error needs no further audit write: its row was written, or the cell's row
         #: was written within the interval. So nested boundaries report it once.
@@ -676,9 +688,9 @@ _reported_lock = threading.Lock()
 
 def _memo_key(err: CellTagError) -> _Key:
     # By class, not only by drift: a corrupt or unmarked read never mutes a moved cell (BACKLOG #5650).
-    # By the row id, not its 12-character prefix: a planted row sharing a prefix must not mute the
-    # real row's report (BACKLOG #5523 item 26).
-    return (err.table, err.column, err.row_id, type(err))
+    # By the whole row id as given, not its 12-character prefix or its recorded form: a planted row
+    # sharing a prefix, or another planted row, must not mute a row's report (BACKLOG #5523 item 26).
+    return (err.table, err.column, err._memo_id, type(err))
 
 
 def _warning_key(err: CellTagError) -> _Key:

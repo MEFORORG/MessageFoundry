@@ -1993,7 +1993,9 @@ def alert_cell_tag_failure(sink: AlertSink, table: str, reason: str) -> None:
     """Raise ``integrity_drift`` for a store cell its tag-checked open refused, whatever the cause
     the reason states: a failed row tag, or for a queue row any cause
     ``store.queue_tag.QUEUE_TAG_CAUSES`` names. The reason names a stage
-    and a short row-id prefix, never a row value, so it carries no PHI. Never raises."""
+    and a short row-id prefix, never a row value. A cell-tag reason names the prefix only of an id
+    of the store's own random shape, and any other id, which a row planted outside the store may
+    carry, only as ``store.cell_tag.NONCONFORMING_ROW_ID``. Never raises."""
     if table == "queue":
         subject = QUEUE_TAG_SUBJECT
     elif table == QUEUE_CORRUPT_SUBJECT:
