@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """BACKLOG #5879, the Codex bridge failing closed: a present but falsy or wrongly typed hooks value
-raises outside SessionStart, and an unrecognised permissionDecision is emitted as deny. Disposable
-sources only."""
+raises outside SessionStart, an unrecognised permissionDecision is emitted as deny, and output that
+cannot be re-serialised is that hook's malformed output. Disposable sources only."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -115,3 +116,48 @@ def test_a_known_decision_is_kept_as_it_is(bridge):
     bridge.merge_output(result, _permission("allow"))
     bridge.merge_output(result, _permission("deny"))
     assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+# --- Output that parses but cannot be re-serialised is that hook's malformed output -------------
+
+
+def _deep(depth: int = 200_000) -> list:
+    """A value json.dumps cannot write. Built directly, because the depth at which json.loads still
+    succeeds and json.dumps already fails depends on the C stack."""
+    value: list = []
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def _hook(marker: str) -> dict:
+    return {"type": "command", "command": sys.executable, "args": ["-c", "pass"], "marker": marker}
+
+
+def _patched(bridge, monkeypatch, event: str) -> None:
+    def fake(root, hook, payload, env, event_name, deadline):
+        if hook["marker"] == "deep":
+            return {"hookSpecificOutput": {"hookEventName": event, "updatedInput": _deep()}}
+        return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": hook["marker"]}}
+
+    monkeypatch.setattr(bridge, "_hook_update", fake)
+
+
+def test_unserialisable_session_start_output_keeps_the_other_context(bridge, tmp_path, monkeypatch):
+    _patched(bridge, monkeypatch, "SessionStart")
+    hooks = [_hook("earlier"), _hook("deep"), _hook("later")]
+    _write(tmp_path, {"hooks": {"SessionStart": [{"hooks": hooks}]}})
+    result = bridge.dispatch(tmp_path, _SESSION_START)
+    json.dumps(result)
+    context = result["hookSpecificOutput"]["additionalContext"]
+    assert "earlier" in context
+    assert "later" in context
+    assert "re-serialise" in result["systemMessage"]
+
+
+def test_unserialisable_output_elsewhere_fails_closed(bridge, tmp_path, monkeypatch):
+    _patched(bridge, monkeypatch, "PreToolUse")
+    _write(tmp_path, {"hooks": {"PreToolUse": [{"hooks": [_hook("earlier"), _hook("deep")]}]}})
+    with pytest.raises(ValueError, match="re-serialise") as caught:
+        bridge.dispatch(tmp_path, _PRE_TOOL)
+    assert "[[" not in str(caught.value)

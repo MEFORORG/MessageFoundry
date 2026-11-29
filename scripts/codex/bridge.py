@@ -420,6 +420,13 @@ def _check_update(update: dict) -> None:
             raise ValueError("Hook output hookSpecificOutput is not an object")
         if specific.get("additionalContext") and not isinstance(specific["additionalContext"], str):
             raise ValueError("Hook output additionalContext is not text")
+    # json.loads can parse nesting a little deeper than json.dumps can write, so output that parsed
+    # could still fail main's serialisation and lose every hook's context. The raw value is never
+    # echoed into the message.
+    try:
+        json.dumps(update)
+    except RecursionError:
+        raise ValueError("Hook output cannot be re-serialised: it is nested too deep") from None
 
 
 def dispatch(root: Path, payload: dict) -> dict:
