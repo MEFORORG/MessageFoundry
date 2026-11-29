@@ -109,8 +109,10 @@
     NON-CONSUMING event here (see $consuming below), so it shows and holds, like SessionStart. The urgent tier is a separate,
     genuinely push-shaped mechanism -- see scripts/hooks/mail-watch.ps1 -- and it is not wired here.
 
-    IT ALWAYS EXITS 0. A Stop hook that fails can end a turn badly and a SessionStart hook that fails
-    replaces the chat's whole starting context. Nothing this script does is worth either.
+    AS A HOOK IT ALWAYS EXITS 0. A Stop hook that fails can end a turn badly and a SessionStart hook
+    that fails replaces the chat's whole starting context. Nothing this script does is worth either.
+    The one exception is WAKE MODE (-Wake, below), which no hook row runs directly: it exits 2 when it
+    wrote a delivery, because mail-watch.ps1 reads that exit code, and 0 otherwise.
 
     WHAT IT EMITS IS A FUNCTION OF STATE, ON PURPOSE. The distinct outcomes render as distinct
     sentences: mail delivered, mail deferred by the caps, mail truncated, a body withheld, mail
@@ -250,8 +252,10 @@ param(
     #     UserPromptSubmit display; the next Stop drain ignores marks, re-renders and consumes.
     #   - Nothing else is said: no OFF or root notice, no NO BOX, no moved-box notice, no zero-delivery
     #     report and no housekeeping sweep. A wake fires on mail and on nothing else.
-    #   - With nothing rendered, stdout carries one JSON object, {"notMine":[names]}: the named files
-    #     this drain POSITIVELY declined for this session. The watcher stops watching only those.
+    #   - With nothing rendered, a drain that reached the box's message pass prints one JSON object on
+    #     stdout, {"notMine":[names]}: the named files this drain POSITIVELY declined for this session.
+    #     The watcher stops watching only those. At least the OFF, root, NO BOX and no-inbox exits, and
+    #     a failure caught before that pass, print nothing, which the watcher reads as no names.
     [switch]$Wake,
     # The inbox file names the wake may show, separated by '/', which no file name can contain.
     [string]$WakeNames = '',
@@ -437,7 +441,8 @@ function Write-StateNotice {
     # UserPromptSubmit goes to stderr too: it fires on every prompt, and a standing condition such as the
     # OFF switch would otherwise be added to context on each one. SessionStart still says it once.
     param([bool]$Consuming, [string]$Event, [string]$Text)
-    # A wake's stderr IS its delivery, so a state notice there would become a wake carrying no mail.
+    # A wake says delivered mail and nothing else (Write-Injection), so a state notice there would
+    # become a wake carrying no mail, or stray output beside one.
     if ($Wake) { return }
     if ($Consuming -or $Event -eq 'UserPromptSubmit') { try { [Console]::Error.WriteLine($Text) } catch { } }
     else { Write-Injection -Event $Event -Text $Text }

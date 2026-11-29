@@ -34,8 +34,10 @@
       5. From another shell, run this script with -To set to that worktree's path:
            pwsh -NoProfile -File scripts\coord\mail-wake-probe.ps1 -To <worktree path> -ToSessionId <session id> -DelaySeconds 30
          -ToSessionId scopes the note to the measured session, so another session in that worktree
-         cannot show or consume it first. No other mail should reach that box during the run: any
-         arrival spends the one-shot watcher.
+         whose hook payload carries a session id cannot show or consume it first. A reader whose
+         payload has no session_id is not filtered (mail-drain.ps1 skips the address test without
+         one), so it can still show or consume the note. No other mail should reach that box during
+         the run: any arrival spends the one-shot watcher.
       6. Watch the idle session. PASS: it starts a turn on its own, before anyone types, and the
          injected wake carries the printed token: read it in the session's transcript, not only in
          the model's reply, which the mail's reply rule may keep to a line without the token. FAIL:
@@ -62,7 +64,8 @@ param(
     [Parameter(Mandatory)][string]$To,
     # How long to wait before sending, so the caller can step away from the idle session first.
     [ValidateRange(0, 3600)][int]$DelaySeconds = 30,
-    # The measured session's id, passed to mail.ps1 -ToSessionId so no other session takes the note.
+    # The measured session's id, passed to mail.ps1 -ToSessionId so no other session whose payload
+    # carries a session id takes the note; a reader with no session_id is not filtered.
     [string]$ToSessionId,
     # Passed to mail.ps1 -MailRoot. Tests point it at a fixture queue; leave it unset for a real run.
     [string]$MailRoot

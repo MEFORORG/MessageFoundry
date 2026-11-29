@@ -271,8 +271,8 @@ try {
             if ($pending.Count -gt 0 -and -not ($asking -eq $lastAsked -and [DateTime]::UtcNow -lt $nextAsk)) {
                 # Hand the same stdin straight through, so the drain resolves the identical box, applies
                 # the identical session filter, and writes the identical receipt. In wake mode the drain
-                # writes the delivery to its stderr and marks the mail only after that write, and its
-                # exit 2 says it wrote one.
+                # writes the delivery to the -WakeOut file and marks the mail only after that write,
+                # and its exit 2 says it wrote one.
                 #
                 # THE DELIVERY COMES BACK IN A FILE (-WakeOut), NOT ON THE DRAIN'S STDERR, which is
                 # discarded. Only a run that exits 2 has its file copied to this hook's stderr. Inherited
