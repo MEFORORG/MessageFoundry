@@ -209,6 +209,105 @@ def test_a_reading_whose_reset_has_passed_prints_no_number(tmp_path: Path) -> No
     assert "95.0%" not in ctx, ctx
 
 
+def test_the_countdown_is_truncated_as_the_status_line_prints_it(tmp_path: Path) -> None:
+    """59m59s left is 0h59m. Printing usage.ps1's rounded minutes_to_reset gave 1h00m (BACKLOG #5877)."""
+    state = tmp_path / "s"
+    collect(state, {"session_id": "f", "rate_limits": {"seven_day": window(41.2, 3599)}})
+    ctx = context_of(state)
+    assert "41.2%" in ctx, ctx
+    assert re.search(r"resets in 0h\d\dm", ctx) and "resets in 1h00m" not in ctx, ctx
+
+
+def test_the_countdown_still_prints_in_the_last_minute(tmp_path: Path) -> None:
+    """Under a minute left is 0h00m, as the status line prints it. The rounded-minutes gate dropped the
+    countdown once those minutes reached 0. A reset already passed prints no countdown: that is
+    test_a_reading_whose_reset_has_passed_prints_no_number."""
+    state = tmp_path / "s"
+    collect(state, {"session_id": "f", "rate_limits": {"seven_day": window(41.2, 50)}})
+    ctx = context_of(state)
+    assert "resets in 0h00m" in ctx, ctx
+
+
+def test_a_reading_with_no_reset_time_prints_no_countdown(tmp_path: Path) -> None:
+    """No reset time means no seconds_to_reset. Casting that $null to [long] gave 0, printed as
+    "resets in 0h00m": a countdown nothing measured (BACKLOG #5877)."""
+    state = tmp_path / "s"
+    collect(state, {"session_id": "f", "rate_limits": {"seven_day": {"used_percentage": 41.2}}})
+    ctx = context_of(state)
+    assert "41.2%" in ctx, ctx
+    assert "resets in" not in ctx, ctx
+
+
+def reader_echoing(tmp_path: Path, seconds_to_reset: Any) -> Path:
+    """A stand-in reader that prints the REAL reader's verdict on a fresh reading, with only
+    seven_day.seconds_to_reset replaced. The collector derives that field from resets_at, so a
+    string, a boolean or a fractional second can reach the hook only through its reader."""
+    state = tmp_path / "s"
+    collect(state, reading())
+    proc = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(READ),
+            "-StateDir",
+            str(state),
+            "-Json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+        check=False,
+        env=_env(),
+    )
+    doc = json.loads(proc.stdout.strip())
+    doc["seven_day"]["seconds_to_reset"] = seconds_to_reset
+    out = tmp_path / "reader-output.json"
+    out.write_text(json.dumps(doc), encoding="utf-8")
+    stub = tmp_path / "echo-usage.ps1"
+    stub.write_text(
+        "param([string]$StateDir,[switch]$Json,[int]$MaxAgeMinutes,"
+        "[int]$RateWindowMinutes,[switch]$AllRoots,[string]$HomeDir)\n"
+        f"Get-Content -Raw -LiteralPath '{out}'\n",
+        encoding="utf-8",
+    )
+    return stub
+
+
+@pytest.mark.parametrize(
+    ("seconds_to_reset", "countdown"),
+    [
+        # Not numbers: -as [long] read "", " " and false as 0 and true as 1, each printed 0h00m.
+        pytest.param("", None, id="empty-string"),
+        pytest.param(" ", None, id="blank-string"),
+        pytest.param(False, None, id="false"),
+        pytest.param(True, None, id="true"),
+        # Floored, as the status line truncates: -as [long] rounded 3599.6 up to 1h00m.
+        pytest.param(3599.6, "0h59m", id="fraction-floored"),
+        # A reset passed a fraction of a second ago: rounded to 0, it printed 0h00m.
+        pytest.param(-0.4, None, id="just-passed"),
+        # The live last second still counts down.
+        pytest.param(0, "0h00m", id="last-second"),
+        # Not finite: json.dumps writes the bare NaN and Infinity tokens.
+        pytest.param(float("nan"), None, id="nan"),
+        pytest.param(float("inf"), None, id="infinity"),
+        # Finite but past [long]: the later [long] cast failed, and it printed 0h00m.
+        pytest.param(1e21, None, id="past-long"),
+    ],
+)
+def test_the_countdown_prints_only_for_a_finite_number_of_seconds(
+    tmp_path: Path, seconds_to_reset: Any, countdown: str | None
+) -> None:
+    """BACKLOG #5877."""
+    ctx = context_of(usage_script=reader_echoing(tmp_path, seconds_to_reset))
+    assert "41.2%" in ctx, ctx
+    if countdown is None:
+        assert "resets in" not in ctx, ctx
+    else:
+        assert f"resets in {countdown}" in ctx, ctx
+
+
 def test_a_document_still_carrying_five_hour_prints_no_line_for_it(tmp_path: Path) -> None:
     """Anthropic removed the five-hour limit. An older latest.json may still name it, and the block
     must carry only the weekly line, whose number is the positive control."""
