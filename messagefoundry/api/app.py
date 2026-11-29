@@ -9061,9 +9061,10 @@ def create_app(
         delivery buffer-once posture); an SVG is then sanitized or refused (see the comment below).
         Every download is audited (``record_view`` + an
         ``attachment_download`` row in the tamper-evident chain, docs/PHI.md §6) BEFORE the bytes leave.
-        Each 422 refusal the handler answers, at least stored chunks that do not make up the
-        document, an undecodable stored value and an SVG it cannot sanitize, writes an
-        ``attachment_download_refused`` row naming its ``reason`` instead.
+        Each 422 refusal the handler answers, at least stored chunks that decrypt but do not make
+        up the document, an undecodable stored value and an SVG it cannot sanitize, writes an
+        ``attachment_download_refused`` row naming its ``reason`` instead. A chunk that does not
+        decrypt is not one: it is a 500, with an ERROR log and no audit row.
         The document bytes/base64 are **never logged**."""
         # 404 (not 403) outside the caller's channel scope — don't reveal a message in another tenant's
         # channel (per-channel RBAC), mirroring get_message.
@@ -9109,8 +9110,8 @@ def create_app(
 
         # Reconstruct the verbatim base64 (Approach B) then base64-decode ONCE to the original document
         # bytes. A plain KeyError is an attachment gone since the linkage read, a 404. An
-        # AttachmentIntegrityError, a KeyError too, is stored chunks that do not make up the
-        # document: refused below, after this except ends, and audited as the other 422s are
+        # AttachmentIntegrityError, a KeyError too, is stored chunks that decrypt but do not make
+        # up the document: refused below, after this except ends, and audited as the other 422s are
         # (BACKLOG #5728).
         verbatim: str | None
         try:
@@ -9124,8 +9125,8 @@ def create_app(
         if verbatim is None:
             await refuse(
                 "damaged",
-                "attachment content is damaged; ask the sender to resend it or restore the"
-                " store from a backup",
+                "attachment content is damaged; restore the store from a backup taken before"
+                " the damage",
             )
 
         try:
@@ -9326,10 +9327,11 @@ def create_app(
             # nothing (PR 3461 hold, item 6), so the text names that case and its remedy too.
             raise HTTPException(
                 409,
-                f"replay re-queued nothing for message {message_id}: it errored, was filtered,"
-                " routed nowhere, has a row still in flight, or its only sends went into a"
-                " pass-through inbound, which replay never retransmits; or its rows changed"
-                " while the replay ran, so check it and try again",
+                f"replay re-queued nothing for message {message_id}: at least, it errored, was"
+                " filtered, routed nowhere, has a row still in flight, had the bodies it would"
+                " re-send erased by retention, or its only sends went into a pass-through"
+                " inbound, which replay never retransmits; or its rows changed while the replay"
+                " ran, so check it and try again",
             )
         return ReplayResult(message_id=message_id, requeued=requeued)
 

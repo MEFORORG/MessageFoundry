@@ -1234,8 +1234,9 @@ per tier which of those its code provides, and an operator carries the rest
   audit row **before** any byte leaves. A 422 refusal (at least stored chunks that decrypt but do
   not make up the document, an SVG it cannot sanitize, or a stored value that will not decode)
   serves nothing and writes an `attachment_download_refused` row naming the reason (BACKLOG
-  #2387). For damaged chunks the answer names the remedy: ask the sender to resend the document,
-  or restore the store from a backup. A chunk that does not decrypt, at least one altered, or one
+  #2387). For damaged chunks the answer names the remedy: restore the store from a backup taken
+  before the damage. A resend of the same document does not repair it, since a put of content
+  already stored keeps the stored chunks. A chunk that does not decrypt, at least one altered, or one
   moved under the default cell-bound encryption (`[store].aad_bind`), is not this refusal: the
   route answers 500, logs an ERROR and writes no audit row. `response.body` is exposed by `GET /messages/{id}/responses`
   only when the caller *also* holds `messages:view_raw` and `messages:view_summary` (vault BACKLOG

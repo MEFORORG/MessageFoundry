@@ -1197,8 +1197,7 @@ async def test_damaged_stored_chunks_are_refused_and_audited_as_a_refusal(
     assert r.status_code == 422
     # PR 3461 hold, item 8: the refusal names its remedy.
     assert r.json()["detail"] == (
-        "attachment content is damaged; ask the sender to resend it or restore the store from"
-        " a backup"
+        "attachment content is damaged; restore the store from a backup taken before the damage"
     )
     logged = "\n".join(rec.getMessage() for rec in caplog.records)
     assert "attachment download refused: damaged" in logged
@@ -1240,9 +1239,11 @@ async def test_a_chunk_that_does_not_decrypt_is_a_500_with_no_audit_row(
         async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
             r = await c.get(f"/messages/{mid}/attachments/{ref}")
     assert r.status_code == 500
-    assert any(rec.levelno >= logging.ERROR for rec in caplog.records), caplog.text
-    audit = await engine.store.list_audit()
-    assert not [a for a in audit if a["action"].startswith("attachment_download")]
+    errors = [rec for rec in caplog.records if rec.levelno >= logging.ERROR]
+    assert any(rec.name.startswith("messagefoundry.api") for rec in errors), caplog.text
+    logged = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "U1lOVEhF" not in logged and "VElDLWRhbWFnZWQ" not in logged
+    assert await engine.store.list_audit() == []
 
 
 async def test_an_attachment_gone_since_the_linkage_read_is_still_a_404(
