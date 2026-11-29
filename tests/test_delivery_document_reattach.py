@@ -51,6 +51,7 @@ from messagefoundry.config.wiring import (
     Send,
 )
 from messagefoundry.parsing.binary import (
+    DETACH_CHUNK_BYTES,
     DOC_REF_MARKER,
     DocRefError,
     chunk_b64,
@@ -477,7 +478,7 @@ async def test_a_reattach_the_payload_breaks_dead_letters_the_row(
 
 
 async def _lose_a_chunk(store: MessageStore, ref: str) -> None:
-    await store._db.execute("DELETE FROM attachment_chunk WHERE attachment_id=? AND seq=0", (ref,))
+    await store._db.execute("DELETE FROM attachment_chunk WHERE attachment_id=? AND seq=1", (ref,))
     await store._db.commit()
 
 
@@ -486,14 +487,19 @@ async def _lengthen_the_header(store: MessageStore, ref: str) -> None:
     await store._db.commit()
 
 
-@pytest.mark.parametrize("damage", [_lose_a_chunk, _lengthen_the_header], ids=["seq", "total"])
+@pytest.mark.parametrize(
+    ("damage", "cause"),
+    [(_lose_a_chunk, "chunk 1 missing"), (_lengthen_the_header, "incomplete")],
+    ids=["seq", "total"],
+)
 async def test_an_attachment_that_fails_its_integrity_check_dead_letters_at_once(
-    store: MessageStore, damage: Callable[[MessageStore, str], Awaitable[None]]
+    store: MessageStore, damage: Callable[[MessageStore, str], Awaitable[None]], cause: str
 ) -> None:
     # BACKLOG #5728: no retry restores a stored document whose chunks fail the read's integrity
     # check, so the row dead-letters on its first attempt rather than re-pending forever under
     # max_attempts=None, holding its FIFO lane.
-    ref = await _store_doc(store, _big_b64(600))
+    # Three chunks, so losing the middle one is a seq gap rather than a short total.
+    ref = await _store_doc(store, "Q" * (2 * DETACH_CHUNK_BYTES + 100))
     await damage(store, ref)
     skeleton = _hl7_with_value(make_doc_ref(ref, "application/pdf"))
     mid = await store.enqueue_message(
@@ -513,6 +519,7 @@ async def test_an_attachment_that_fails_its_integrity_check_dead_letters_at_once
     ((status, last_error),) = await _outbox_rows(store, mid)
     assert status == OutboxStatus.DEAD.value
     assert last_error.startswith("NegativeAckError: document re-attach failed:")
+    assert cause in last_error
 
 
 async def test_a_held_attachment_read_keyerror_still_retries(

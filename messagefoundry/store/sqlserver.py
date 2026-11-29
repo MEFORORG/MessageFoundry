@@ -13874,14 +13874,15 @@ class SqlServerStore(ServerCipherWalk):
                     # Reclaim every header-less chunk group: those of the headers just deleted, and
                     # any left by an incomplete write. A plain read names the candidates; it sees
                     # this transaction's own deletes. Each is then deleted with a locking probe of
-                    # its own header. Under RCSI a plain subquery reads a statement snapshot, while a
-                    # DELETE's scan of attachment_chunk reads the latest committed rows, so one
-                    # statement over every group deleted the chunks of a put that committed during
-                    # it, under a header the snapshot could not see: a stored document that reads
-                    # back empty (BACKLOG #5696). HOLDLOCK on one key waits on a put's uncommitted header and holds off
-                    # its insert until this commits. A sibling ingress that holds a header's lock and
-                    # increfs a header deleted above can still deadlock with a probe; SQL Server then
-                    # rolls one of the two back, and either failure is raised to its caller.
+                    # its own header. Under RCSI a plain subquery reads a statement snapshot,
+                    # while a DELETE's scan of attachment_chunk reads the latest committed rows, so
+                    # one statement over every group deleted the chunks of a put that committed
+                    # during it, under a header the snapshot could not see: a stored document that
+                    # reads back empty (BACKLOG #5696). HOLDLOCK on one key waits on a put's
+                    # uncommitted header and holds off its insert until this commits. A sibling
+                    # ingress that holds a header's lock and increfs a header deleted above can
+                    # still deadlock with a probe; SQL Server then rolls one of the two back, and
+                    # either failure is raised to its caller.
                     await cur.execute(
                         "SELECT DISTINCT attachment_id FROM attachment_chunk"
                         " WHERE attachment_id NOT IN (SELECT id FROM attachment)"

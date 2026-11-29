@@ -27,7 +27,7 @@ from messagefoundry.store.crypto import generate_key, make_cipher
 from messagefoundry.store.postgres import PostgresStore
 from messagefoundry.store.row_seal import shutdown_transit_pools
 from messagefoundry.store.sqlserver import SqlServerStore
-from messagefoundry.store.store import ATTACHMENT_READ_PAGE, MessageStore
+from messagefoundry.store.store import ATTACHMENT_READ_PAGE, AttachmentIntegrityError, MessageStore
 
 # More chunks than one page holds, so a whole read takes several pages.
 CHUNKS = [f"QUJD{n:02d}==part::" for n in range(2 * ATTACHMENT_READ_PAGE + 1)]
@@ -76,7 +76,7 @@ async def test_a_lost_chunk_raises(store: MessageStore, where: str) -> None:
     """Red before #5728: a header whose chunks were gone read as success, empty or short."""
     ref = await store.put_attachment(CHUNKS, "application/pdf")
     await _drop_chunks(store, ref, where)
-    with pytest.raises(KeyError, match="incomplete"):
+    with pytest.raises(AttachmentIntegrityError, match="incomplete"):
         await _read(store, ref)
 
 
@@ -221,7 +221,7 @@ async def test_a_server_reads_a_multi_page_document_whole(make: Any) -> None:
 async def test_a_server_read_raced_by_a_gc_raises(make: Any, gc_after: int) -> None:
     """Red before #5728: the header read found the attachment and the chunk read, after a GC,
     found nothing or only part of it, which read as an empty or short document."""
-    with pytest.raises(KeyError, match="incomplete"):
+    with pytest.raises(AttachmentIntegrityError, match="incomplete"):
         await _read(make(_Chunks(CHUNKS, gc_after=gc_after)), REF)
 
 
@@ -238,7 +238,7 @@ async def test_a_server_read_finds_a_gap(make: Any) -> None:
     """A chunk missing mid-document is refused at its page, before the rest is read."""
     db = _Chunks(CHUNKS)
     del db.rows[1]
-    with pytest.raises(KeyError, match="chunk 1 missing"):
+    with pytest.raises(AttachmentIntegrityError, match="chunk 1 missing"):
         await _read(make(db), REF)
     assert db.pages == 1
 
@@ -282,7 +282,7 @@ async def test_rows_past_the_header_length_are_refused_at_once(make: Any) -> Non
     rows past it are not all read and held first."""
     db = _Chunks(CHUNKS)
     db.total = len(CHUNKS[0])
-    with pytest.raises(KeyError, match="damaged"):
+    with pytest.raises(AttachmentIntegrityError, match="damaged"):
         await _read(make(db), REF)
     assert db.pages == 1
 
@@ -321,7 +321,7 @@ async def test_a_header_cut_short_on_a_page_boundary_is_refused(make: Any) -> No
     unread, so the content address is what refuses the shorter document."""
     db = _Chunks(CHUNKS)
     db.total = len("".join(CHUNKS[:ATTACHMENT_READ_PAGE]))
-    with pytest.raises(KeyError, match="does not match its address"):
+    with pytest.raises(AttachmentIntegrityError, match="does not match its address"):
         await _read(make(db), REF)
 
 
@@ -331,5 +331,5 @@ async def test_damage_that_keeps_the_length_is_refused(make: Any) -> None:
     decrypt, keeps every count; the content address refuses it."""
     db = _Chunks(CHUNKS)
     db.rows[2] = (2, CHUNKS[2].swapcase())
-    with pytest.raises(KeyError, match="does not match its address"):
+    with pytest.raises(AttachmentIntegrityError, match="does not match its address"):
         await _read(make(db), REF)

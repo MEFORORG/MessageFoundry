@@ -11910,9 +11910,10 @@ class RegistryRunner:
         row takes the normal ERROR/retry path and the connector **never** receives an un-hydrated
         handle (which would deliver ``mfdoc:v1:ref:…`` into the partner's ``OBX-5.5`` = silent
         corruption). A failure the payload itself causes, an
-        :class:`~messagefoundry.parsing.binary.UnreattachableDocumentError`, or a read's
-        :class:`~messagefoundry.store.store.AttachmentIntegrityError`, is a permanent
-        :class:`NegativeAckError` instead (vault BACKLOG #2809, BACKLOG #5728). Any
+        :class:`~messagefoundry.parsing.binary.UnreattachableDocumentError`, is a permanent
+        :class:`NegativeAckError` instead, since no retry could clear it (vault BACKLOG #2809), and
+        so is a read's :class:`~messagefoundry.store.store.AttachmentIntegrityError` (BACKLOG
+        #5728). Any
         other ``ValueError`` propagates to the outbound's internal-error policy, a stored document
         holding a CR or LF included: no payload can cause one, so it is store corruption or an
         engine bug.
@@ -11956,12 +11957,11 @@ class RegistryRunner:
             refused = f"document re-attach failed: {safe_exc(exc)}"
         except (DocRefError, KeyError, StreamingAttachmentsUnsupported) as exc:
             # A held attachment whose read fails with any other KeyError, or an unsupported backend
-            # at read time — surface as a retryable DeliveryError (the message reached NEITHER wire
-            # nor peer), exactly like the encoding-override / raw-separators pre-send failures. An
-            # attachment GC'd with its header is not held, so it is the permanent refusal below.
-            # The KeyError can be a race with the links read, which a retry may clear. The row
-            # re-pends with backoff (or dead-letters per policy); the buildup/stall alerts make a
-            # stuck lane loud.
+            # at read time — surface as a retryable DeliveryError (the message reached NEITHER
+            # wire nor peer), exactly like the encoding-override / raw-separators pre-send
+            # failures. An attachment GC'd with its header is not held, so it is the permanent
+            # refusal below. The row re-pends with backoff (or dead-letters per policy); the
+            # buildup/stall alerts make a stuck lane loud.
             raise DeliveryError(f"document re-attach failed: {safe_exc(exc)}") from exc
         except UnreattachableDocumentError as exc:
             # Only failures the MESSAGE causes, at least: the payload does not parse as HL7 (vault
