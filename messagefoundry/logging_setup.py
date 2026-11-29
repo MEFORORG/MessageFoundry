@@ -42,6 +42,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, TextIO
 
@@ -178,6 +179,51 @@ def _scrub_block(text: str) -> str:
     )
 
 
+#: The one line the tee is logging in this context, for the length of that call. Module-private,
+#: and read by identity, so an equal string, a subclass or a copied attribute does not match it.
+_finished_line_in_flight: ContextVar[str | None] = ContextVar(
+    "messagefoundry_finished_audit_line", default=None
+)
+
+
+def _log_finished_audit_line(logger: logging.Logger, document: str) -> None:
+    """Log ``document``, a serialized audit tee record whose fields were each scrubbed BEFORE it
+    was serialized (BACKLOG #5649), at INFO with the handlers' text passes skipping it, for this
+    call only. Those passes could take a closing quote with a span, and every handler re-runs
+    them over the one shared record. The log alphabet is escaped here, in escapes valid inside a
+    JSON string, so the line is safe to frame without the control filter rewriting it.
+
+    Every handler's filters run synchronously inside ``logger.info``, on this thread, the
+    forwarder's included (:class:`_ForwardQueueHandler` filters on the near side of its queue), so
+    the mark does not need to outlive the call. Logging the same object again afterwards is
+    redacted like any other record.
+
+    **THIS STOPS A MISTAKE AND AN ORDINARY LOG CALL. IT IS NOT A SECURITY BOUNDARY.** A Router or
+    Handler runs in this process under the default ``[sandbox].mode = off``, and in-process Python
+    is not contained here. Code that sets out to can still import this private function and call
+    it, set the context variable, replace the filters, remove the handlers, or write to a sink
+    directly. What the check gives is that no log call, whatever object it passes, skips
+    redaction unless it comes through this function."""
+    line = scrub_control_chars(document)
+    token = _finished_line_in_flight.set(line)
+    try:
+        logger.info(line)
+    finally:
+        _finished_line_in_flight.reset(token)
+
+
+def _is_finished_line(record: logging.LogRecord) -> bool:
+    """Whether ``record``'s message is the very line :func:`_log_finished_audit_line` is logging
+    now, with no ``args``, on :data:`AUDIT_LOGGER_NAME`. Only then do the text passes skip it."""
+    in_flight = _finished_line_in_flight.get()
+    return (
+        in_flight is not None
+        and record.msg is in_flight
+        and not record.args
+        and _is_audit_record(record)
+    )
+
+
 def _rewrite_record(
     record: logging.LogRecord,
     scrub: Callable[[str], str],
@@ -200,12 +246,15 @@ def _rewrite_record(
 
     ``record.args`` is cleared whenever ``msg`` is rewritten, so the formatter cannot re-apply ``%``
     substitution to text that no longer carries the placeholders. A record that needed no change
-    keeps its lazy ``msg``/``args`` untouched."""
-    message = record.getMessage()
-    scrubbed = scrub(message)
-    if scrubbed != message:
-        record.msg = scrubbed
-        record.args = ()
+    keeps its lazy ``msg``/``args`` untouched. The audit tee's finished line
+    (:func:`_is_finished_line`) is not rewritten, because the tee scrubbed it field by field before
+    serializing it; the two blocks of its record still are."""
+    if not _is_finished_line(record):
+        message = record.getMessage()
+        scrubbed = scrub(message)
+        if scrubbed != message:
+            record.msg = scrubbed
+            record.args = ()
     scrub_block = block if block is not None else scrub
     if record.exc_text:
         record.exc_text = scrub_block(record.exc_text)
@@ -247,9 +296,11 @@ class _SafeExcFormatter(logging.Formatter):
 
 
 class RedactionFilter(logging.Filter):
-    """Scrub HL7-shaped PHI from every emitted record — the rendered **message** and the formatted
+    """Scrub HL7-shaped PHI from each emitted record — the rendered **message** and the formatted
     **exception traceback** (chained ``__cause__``/``__context__`` included) — via
-    :func:`~messagefoundry.redaction.redact` (PHI.md §7, Gate #1).
+    :func:`~messagefoundry.redaction.redact` (PHI.md §7, Gate #1). The one message it passes over
+    is the audit tee's finished line, which the tee scrubbed field by field before serializing it
+    (:func:`_is_finished_line`, BACKLOG #5649).
 
     Inbound HL7 is PHI-bearing and a Router/Handler is user code that can ``raise ValueError(f"…{raw}")``;
     an outer-loop ``log.exception(...)`` / ``exc_info=`` (the delivery/router/transform catches, the
@@ -538,8 +589,8 @@ SHIPPED_HANDLER_COUNT = 3
 def sink_readings(text: str, *, sinks: int = SHIPPED_HANDLER_COUNT) -> list[str]:
     """the Nth item is what N passes of the installed filters leave, since each handler runs the
     whole chain over the one shared record, as :func:`_settled_reading` models. For a
-    caller that must hold a line to a bar on every sink, not just the first, as the audit tee
-    does (BACKLOG #3045)."""
+    caller that must hide what those passes would hide on every sink, not just the first, as the
+    audit tee's field scrub does (BACKLOG #3045, #5649)."""
     filters = _shipped_filters()
     record = logging.LogRecord(__name__, logging.WARNING, __file__, 0, "%s", (text,), None)
     readings = []
@@ -687,7 +738,8 @@ _UNLOGGABLE_REPORTED: set[str] = set()
 
 
 class CredentialQueryScrubFilter(logging.Filter):
-    """Redact credential-bearing **query parameters** from every emitted record (ADR 0142 AC-10).
+    """Redact credential-bearing **query parameters** from each emitted record (ADR 0142 AC-10),
+    passing over only the audit tee's finished line, as :class:`RedactionFilter` says.
 
     The motivating case is uvicorn's access log: ``GET /ui/oidc/callback?code=…&state=…`` is emitted at
     INFO by ``uvicorn.access``, which :func:`configure_logging` deliberately routes to the same stdout
@@ -710,9 +762,10 @@ class CredentialQueryScrubFilter(logging.Filter):
 
 
 class CredentialScrubFilter(logging.Filter):
-    """Redact credential VALUES from every emitted record -- the rendered **message**, the formatted
+    """Redact credential VALUES from each emitted record -- the rendered **message**, the formatted
     **exception traceback**, and ``stack_info`` -- via
-    :func:`~messagefoundry.secretscrub.scrub_credentials` (BACKLOG #1478).
+    :func:`~messagefoundry.secretscrub.scrub_credentials` (BACKLOG #1478). It passes over only the
+    message of the audit tee's finished line, as :class:`RedactionFilter` says.
 
     THE GAP THIS CLOSES. Before it, the three filters :func:`_install_phi_filters` installed carried no
     credential vocabulary between them: seven engine credential shapes passed all three verbatim, with
@@ -733,9 +786,10 @@ class CredentialScrubFilter(logging.Filter):
 
 
 class BinaryCarriageScrubFilter(logging.Filter):
-    """Replace an ``mfb64:v1:`` binary-carriage body in every emitted record -- message, exception
+    """Replace an ``mfb64:v1:`` binary-carriage body in each emitted record -- message, exception
     traceback and ``stack_info`` -- via :func:`~messagefoundry.redaction.redact_binary_carriage`
-    (BACKLOG #5378).
+    (BACKLOG #5378). It passes over only the message of the audit tee's finished line, as
+    :class:`RedactionFilter` says.
 
     ORDER. Installed **after** :class:`CredentialScrubFilter`, the last label pass, and **before**
     :class:`ControlCharScrubFilter`, which must stay last. After, because ``/``, ``+`` and ``=`` are
@@ -1328,9 +1382,9 @@ def _install_phi_filters(handler: logging.Handler) -> None:
     stderr, and the off-box forwarder's queue handler) so the forwarded stream is held to the same
     PHI-safety, secret-safety and log-injection guarantees as stdout. Every handler re-runs the
     chain over the ONE shared record, so a later handler filters the earlier one's escaped output.
-    That second pass is NOT idempotent for every input: it can redact more than the first did, and
-    that can break a JSON document logged as a message (the audit tee; vault BACKLOG #3012 measured
-    it on the file sink and the forwarder, and BACKLOG #1199 recorded the double-redacted path).
+    That second pass is NOT idempotent for every input: it can redact more than the first did. So
+    the audit tee, whose message is a JSON document, scrubs each field first and logs it through
+    :func:`_log_finished_audit_line`, and these passes do not rewrite that message (BACKLOG #5649).
 
     For the forwarder this means the **queue** handler, on the near side of the hand-off, and the
     socket handler behind it carries no chain of its own — see :class:`_ForwardQueueHandler`, which is
@@ -1349,17 +1403,31 @@ def scrub_log_text(text: str) -> str:
     as it is.
 
     For a caller that must filter a value before it is encoded, as the audit tee does (BACKLOG
-    #3045). A handler still runs its chain over the encoded line afterwards.
+    #3045). The audit tee's field scrub reads a value through it; the text the tee ships is then
+    settled through :func:`_chain_message_passes` (BACKLOG #5649).
 
     It reads as those passes did before the masked tails and the PRIVATE KEY block mask (BACKLOG
     #5546 to #5550). The tee compares readings of a value with its controls read as spaces, where a
     tail can fire that the value itself refuses, and it hid the whole field where the two
-    differed. The chain a handler runs over the encoded line still takes the tails."""
+    differed."""
     return redact_binary_carriage(
         scrub_credentials_without_tails(
             _scrub_credential_query_without_tails(redact_untrusted(text))
         )
     )
+
+
+def _chain_message_passes(text: str) -> str:
+    """``text`` through the message rewrites :func:`_install_phi_filters` installs, in its order and
+    as those filters make them, the masked tails and the PRIVATE KEY block mask included: PHI
+    redaction (bounded), the credential query scrub, the credential scrub, then the binary-carriage
+    pass. The control scrub is left out, so a control character stays as it is.
+
+    For the audit tee, whose finished line those filters do not rewrite (BACKLOG #5649): it runs
+    each field through this until one more run changes it no more, and holds the result to what
+    the filters leave of the field on each modelled sink. The filters' own ``prepare_log_record`` step reads
+    a record's arguments and traceback, which a plain string does not have."""
+    return redact_binary_carriage(_credential_passes(_redact_masking_key_blocks(text)))
 
 
 def _build_syslog_handler(
