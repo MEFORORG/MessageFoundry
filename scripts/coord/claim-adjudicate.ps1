@@ -900,7 +900,11 @@ foreach ($f in $files) {
             } else {
                 "a banner line opens with $($unknownCopy[0].State.Substring(15)), a symbol in Unicode's Other Symbol category outside this tool's status and decoration lists, which holds the item whatever else the banner says"
             }
-            $tail = "$cause. Correct the ledger row on $ledgerAt so every copy carries the item's status in a line the ledger grammar reads, then adjudicate again"
+            $tail = "$cause. Correct the ledger row on $ledgerAt so every copy carries the item's status in a line the ledger grammar reads"
+            if ($unknownCopy.Count) {
+                $tail += ", or, where the vault has adopted $($unknownCopy[0].State.Substring(15)) as a status, add it to the status lists in this script and in owed_ledger_acts.py"
+            }
+            $tail += ", then adjudicate again"
         }
         $own = "reads $($holding[0].State) in $($holding[0].File) on $ledgerAt$copiesOwn"
         $rows += [pscustomobject]@{ key = $k; holder = $holder; branch = $branch; note = $note

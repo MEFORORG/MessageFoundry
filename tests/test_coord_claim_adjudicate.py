@@ -1797,6 +1797,7 @@ def test_a_hold_that_is_not_a_plain_open_names_the_ledger_remedy(
     r = rows(repo)["73"]
     assert r["verdict"] == "BLOCKING", r
     assert "U+1F7E5" in r["why"] and "Correct the ledger row" in r["why"], r
+    assert "owed_ledger_acts.py" in r["why"], r
     assert "nothing on" not in r["why"], r
     proc = adjudicate(repo)
     assert proc.returncode == 0, proc.stderr
