@@ -24324,15 +24324,17 @@ class MessageStore:
             return {r["status"]: r["n"] for r in await cur.fetchall()}
 
     async def in_pipeline_depth(self) -> int:
-        """NOT-DONE rows (``pending``|``inflight``) across **every** stage — the whole-pipeline drain
-        gauge. Runs on a pooled read-only connection (lockfree-reads; see :meth:`stats`)."""
+        """NOT-DONE rows (``pending``|``inflight``) across **every** stage, the response stage's
+        owed re-ingress tokens included (BACKLOG #5670) — the whole-pipeline drain gauge. Runs on a
+        pooled read-only connection (lockfree-reads; see :meth:`stats`)."""
         async with self._read() as db:
             cur = await db.execute(
-                "SELECT COUNT(*) AS n FROM queue WHERE stage IN (?,?,?) AND status IN (?,?)",
+                "SELECT COUNT(*) AS n FROM queue WHERE stage IN (?,?,?,?) AND status IN (?,?)",
                 (
                     Stage.INGRESS.value,
                     Stage.ROUTED.value,
                     Stage.OUTBOUND.value,
+                    Stage.RESPONSE.value,
                     OutboxStatus.PENDING.value,
                     OutboxStatus.INFLIGHT.value,
                 ),

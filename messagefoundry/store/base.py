@@ -1786,7 +1786,8 @@ class QueueStore(StoreLifecycle, Protocol):
 
     async def in_pipeline_depth(self) -> int:
         """Count of NOT-DONE rows (status ``pending``|``inflight``) across **every** stage
-        (ingress + routed + outbound) — a whole-pipeline drain gauge, vs :meth:`stats` which sees only
+        (ingress + routed + outbound + response, the last a captured reply that still owes its
+        re-ingress, BACKLOG #5670) — a whole-pipeline drain gauge, vs :meth:`stats` which sees only
         the outbound stage. Lets a consumer tell a true drain from a stalled router/transform."""
         ...
 

@@ -18636,12 +18636,15 @@ class SqlServerStore(ServerCipherWalk):
         return {r["status"]: int(r["n"]) for r in rows}
 
     async def in_pipeline_depth(self) -> int:
+        """NOT-DONE rows (``pending``|``inflight``) across every stage, response included (BACKLOG
+        #5670) — the whole-pipeline drain gauge."""
         rows = await self._fetchall(
-            "SELECT COUNT(*) AS n FROM queue WHERE stage IN (?,?,?) AND status IN (?,?)",
+            "SELECT COUNT(*) AS n FROM queue WHERE stage IN (?,?,?,?) AND status IN (?,?)",
             (
                 Stage.INGRESS.value,
                 Stage.ROUTED.value,
                 Stage.OUTBOUND.value,
+                Stage.RESPONSE.value,
                 OutboxStatus.PENDING.value,
                 OutboxStatus.INFLIGHT.value,
             ),

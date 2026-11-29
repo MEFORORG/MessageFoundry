@@ -9903,12 +9903,14 @@ class PostgresStore(ServerCipherWalk):
         return {r["status"]: int(r["n"]) for r in rows}
 
     async def in_pipeline_depth(self) -> int:
-        """NOT-DONE rows (``pending``|``inflight``) across every stage — the whole-pipeline drain gauge."""
+        """NOT-DONE rows (``pending``|``inflight``) across every stage, response included (BACKLOG
+        #5670) — the whole-pipeline drain gauge."""
         rows = await self._fetchall(
-            "SELECT COUNT(*) AS n FROM queue WHERE stage IN ($1,$2,$3) AND status IN ($4,$5)",
+            "SELECT COUNT(*) AS n FROM queue WHERE stage IN ($1,$2,$3,$4) AND status IN ($5,$6)",
             Stage.INGRESS.value,
             Stage.ROUTED.value,
             Stage.OUTBOUND.value,
+            Stage.RESPONSE.value,
             OutboxStatus.PENDING.value,
             OutboxStatus.INFLIGHT.value,
         )
