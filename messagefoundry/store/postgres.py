@@ -200,17 +200,14 @@ from messagefoundry.store.queue_tag import (
     alert_queue_tag_failure,
     is_transient_open_failure,
     no_verdict_fault,
-    note_engine_fault,
     open_queue_cell,
     queue_open_fault,
     queue_payload_aad,
     queue_row_aad,
-    release_after_engine_faults,
     release_unreturned,
     report_queue_tag_failure,
     reseal_unless_tag_failure,
     set_aside_deadline,
-    set_aside_faulted_row,
     unopenable_log_text,
 )
 from messagefoundry.store.row_seal import (
@@ -5545,23 +5542,7 @@ class PostgresStore(ServerCipherWalk):
         """Atomically claim up to ``limit`` due rows at ``stage`` (UNORDERED — skips a backing-off row
         to drain others), marking them ``inflight`` and bumping ``attempts``, via a single
         ``FOR UPDATE SKIP LOCKED`` CTE so concurrent workers don't block or double-claim. An
-        undecryptable payload is dead-lettered and dropped (poison-row containment), not raised.
-        The items come back in ``next_attempt_at`` order, and a negative ``limit`` is refused with
-        :class:`ValueError`, as on SQLite (BACKLOG #5723 item 1). If opening a claimed row raises an
-        ``Exception`` other than a :class:`CipherError`, or a dead-letter or set-aside raises, that
-        one row is set aside and the claim goes on with the rest
-        (:func:`~messagefoundry.store.queue_tag.set_aside_faulted_row`, BACKLOG #5723). An error
-        in the engine's own code, raised while opening or settling a row, still propagates, but
-        only after every row of the batch is handled: every row that raised one is left
-        ``inflight`` and the others are released at once
-        (:func:`~messagefoundry.store.queue_tag.release_after_engine_faults`); SQLite dead-letters
-        a row whose open raises one, and propagates only one raised while settling. A cancellation
-        is not caught, and leaves the rows ``inflight``, as does a failure of those writes.
-        Single-node, the next start's ``reset_stale_inflight`` re-pends them. In clustered mode
-        that start-time reset is skipped, and the leader's expired-lease reclaim re-pends them
-        instead, once their lease runs out."""
-        if limit < 0:
-            raise ValueError(f"claim_ready limit must not be negative, got {limit}")
+        undecryptable payload is dead-lettered and dropped (poison-row containment), not raised."""
         now = time.time() if now is None else now
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         claim_args: list[Any] = [
@@ -5600,42 +5581,14 @@ class PostgresStore(ServerCipherWalk):
             " owner=$8, lease_expires_at=$9"
             f" FROM due WHERE q.id=due.id{epoch_guard} RETURNING q.*"
         )
-        # RETURNING follows no ORDER BY, so the claim's own order is put back (BACKLOG #5723 item 1).
-        rows = sorted(
-            await self._fetchall(sql, *claim_args), key=lambda r: (r["next_attempt_at"], r["seq"])
-        )
+        rows = await self._fetchall(sql, *claim_args)
         items: list[OutboxItem] = []
-        # BACKLOG #5723, as on SQLite: an engine error stays loud, but only after every row is
-        # handled, so every row that raises one is left inflight and none sorts first again.
-        engine_fault: BaseException | None = None
-        engine_faults: dict[str, str] = {}
         for row in rows:
-            fault_name = ""
             try:
-                try:
-                    items.append(await cipher_call(self._cipher, self._outbox_item, row))
-                except CipherError as exc:
-                    if await self._dead_letter_unopenable(row, exc) is not None:
-                        await self._set_aside_claimed([row], now)
-            except PROGRAMMING_ERRORS as engine:
-                engine_fault = engine_fault or engine
-                note_engine_fault(engine_faults, row["id"], engine)
-                continue
-            except Exception as failed:
-                fault_name = type(failed).__name__
-            if fault_name:
-                # BACKLOG #5723, as on SQLite: this one row is set aside and the claim goes on.
-                try:
-                    await set_aside_faulted_row(self, row["id"], now, fault_name)
-                except PROGRAMMING_ERRORS as engine:
-                    engine_fault = engine_fault or engine
-                    note_engine_fault(engine_faults, row["id"], engine)
-        if engine_fault is not None:
-            # Through the classified re-pend writes (ADR 0157 C1). The opened bodies are dropped
-            # first (BACKLOG #5884).
-            items.clear()
-            await release_after_engine_faults(self, engine_faults, [r["id"] for r in rows], now)
-            raise engine_fault
+                items.append(await cipher_call(self._cipher, self._outbox_item, row))
+            except CipherError as exc:
+                if await self._dead_letter_unopenable(row, exc) is not None:
+                    await self._set_aside_claimed([row], now)
         return items
 
     def set_leader_epoch(self, epoch: int | None, *, lease_key: str | None = None) -> None:
@@ -6250,11 +6203,8 @@ class PostgresStore(ServerCipherWalk):
     async def _set_aside_claimed(self, tail: Sequence[Any], now: float | None) -> None:
         """Re-pend claimed rows :data:`TRANSIENT_OPEN_BACKOFF_SECONDS` past the fault
         (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim. If this write fails
-        too, ``claim_ready`` tries once more to set aside that one row and goes on with the rest
-        of its claim (BACKLOG #5723); the other per-lane claims let the error propagate. Where
-        that last write fails, the next start's ``reset_stale_inflight`` re-pends the rows
-        single-node. In clustered mode that start-time reset is skipped, and the leader's
-        expired-lease reclaim re-pends them instead."""
+        too, its error propagates out of the claim; the rows'
+        lease and startup recovery re-pend them."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
             " dead-lettered, for a reason the claim could not settle",

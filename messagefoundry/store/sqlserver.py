@@ -196,17 +196,14 @@ from messagefoundry.store.queue_tag import (
     alert_queue_tag_failure,
     is_transient_open_failure,
     no_verdict_fault,
-    note_engine_fault,
     open_queue_cell,
     queue_open_fault,
     queue_payload_aad,
     queue_row_aad,
-    release_after_engine_faults,
     release_unreturned,
     report_queue_tag_failure,
     reseal_unless_tag_failure,
     set_aside_deadline,
-    set_aside_faulted_row,
     unopenable_log_text,
 )
 from messagefoundry.store.row_seal import (
@@ -11853,20 +11850,7 @@ class SqlServerStore(ServerCipherWalk):
         to drain others), flipping them to ``inflight`` and bumping ``attempts``. ``READPAST, UPDLOCK,
         ROWLOCK`` is the T-SQL ``FOR UPDATE SKIP LOCKED`` analog so concurrent workers skip rather than
         block or double-claim. An undecryptable payload is dead-lettered and dropped (poison-row
-        containment), not raised. A negative ``limit`` is refused with :class:`ValueError`, as on
-        SQLite (BACKLOG #5723 item 1). If opening a claimed row raises an ``Exception`` other than a
-        :class:`CipherError`, or a dead-letter or set-aside raises, that one row is set aside and
-        the claim goes on with the rest
-        (:func:`~messagefoundry.store.queue_tag.set_aside_faulted_row`, BACKLOG #5723). An error
-        in the engine's own code, raised while opening or settling a row, still propagates, but
-        only after every row of the batch is handled: every row that raised one is left
-        ``inflight`` and the others are released at once, as on PostgreSQL. A
-        cancellation is not caught, and leaves the rows ``inflight``, as does a failure of those
-        writes, until ``reset_stale_inflight`` at the next start. The items come
-        back in ``OUTPUT`` order, which
-        SQL Server does not promise is ``next_attempt_at`` order."""
-        if limit < 0:
-            raise ValueError(f"claim_ready limit must not be negative, got {limit}")
+        containment), not raised."""
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", "next_attempt_at<=?"]
         filters: list[Any] = [stage, OutboxStatus.PENDING.value, now]
@@ -11907,53 +11891,26 @@ class SqlServerStore(ServerCipherWalk):
                 await conn.rollback()
                 raise
         items = []
-        # BACKLOG #5723, as on SQLite: an engine error stays loud, but only after every row is
-        # handled, so every row that raises one is left inflight and none sorts first again.
-        engine_fault: BaseException | None = None
-        engine_faults: dict[str, str] = {}
-        payload = ""
         for row in rows:
             d = dict(zip(columns, row))  # noqa: B905
-            fault_name = ""
             try:
-                try:
-                    payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
-                except CipherError as exc:
-                    if await self._dead_letter_unopenable(d, stage, exc) is not None:
-                        await self._set_aside_claimed([d], now)
-                    continue
-                items.append(
-                    OutboxItem(
-                        id=d["id"],
-                        message_id=d["message_id"],
-                        channel_id=d["channel_id"],
-                        destination_name=d["destination_name"],
-                        handler_name=d["handler_name"],
-                        payload=payload,
-                        attempts=d["attempts"],
-                        stage=stage,
-                    )
-                )
-            except PROGRAMMING_ERRORS as engine:
-                engine_fault = engine_fault or engine
-                note_engine_fault(engine_faults, d["id"], engine)
+                payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
+            except CipherError as exc:
+                if await self._dead_letter_unopenable(d, stage, exc) is not None:
+                    await self._set_aside_claimed([d], now)
                 continue
-            except Exception as failed:
-                fault_name = type(failed).__name__
-            if fault_name:
-                # BACKLOG #5723, as on SQLite: this one row is set aside and the claim goes on.
-                try:
-                    await set_aside_faulted_row(self, d["id"], now, fault_name)
-                except PROGRAMMING_ERRORS as engine:
-                    engine_fault = engine_fault or engine
-                    note_engine_fault(engine_faults, d["id"], engine)
-        if engine_fault is not None:
-            # The opened bodies are dropped first (BACKLOG #5884).
-            items.clear()
-            payload = ""
-            id_at = columns.index("id")
-            await release_after_engine_faults(self, engine_faults, [r[id_at] for r in rows], now)
-            raise engine_fault
+            items.append(
+                OutboxItem(
+                    id=d["id"],
+                    message_id=d["message_id"],
+                    channel_id=d["channel_id"],
+                    destination_name=d["destination_name"],
+                    handler_name=d["handler_name"],
+                    payload=payload,
+                    attempts=d["attempts"],
+                    stage=stage,
+                )
+            )
         return items
 
     def _open_claimed(self, d: dict[str, Any], stage: str) -> str:
@@ -12010,10 +11967,9 @@ class SqlServerStore(ServerCipherWalk):
     async def _set_aside_claimed(self, tail: Sequence[dict[str, Any]], now: float | None) -> None:
         """Re-pend claimed rows :data:`TRANSIENT_OPEN_BACKOFF_SECONDS` past the fault
         (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim. If this write fails
-        too, ``claim_ready`` tries once more to set aside that one row and goes on with the rest
-        of its claim (BACKLOG #5723); the other per-lane claims let the error propagate. Where
-        that last write fails, only ``reset_stale_inflight`` at the next start re-pends the rows:
-        a claim here sets no lease."""
+        too, its error propagates out of the claim, and on
+        this backend only ``reset_stale_inflight`` at the next start re-pends the rows: a claim
+        here sets no lease."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
             " dead-lettered, for a reason the claim could not settle",
