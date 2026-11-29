@@ -46,6 +46,7 @@ from __future__ import annotations
 import collections
 import functools
 import importlib.util
+import json
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -237,7 +238,11 @@ def _canned(gate: ModuleType) -> tuple[str, dict[str, Any]]:
     """The fixture, and the semgrep --json payload a correct rule set would produce over it."""
     text = gate.read_fixture()
     want, _ok = gate.annotated_findings(text)
-    results = [{"check_id": f"tmp.{rule}", "start": {"line": line}} for rule, line in sorted(want)]
+    path = f"/tmp/tmpx/{gate._FIXTURE.name}"
+    results = [
+        {"check_id": f"tmp.{rule}", "path": path, "start": {"line": line}}
+        for rule, line in sorted(want)
+    ]
     return text, {"results": results, "errors": []}
 
 
@@ -289,3 +294,99 @@ def test_gate_reports_a_malformed_result_instead_of_raising() -> None:
     del payload["results"][0]["start"]
     failure = gate.check(payload, text)
     assert failure is not None and "cannot read" in failure
+
+
+def test_gate_fails_on_an_offsetting_miss_and_extra_hit() -> None:
+    # A rule that stops firing on one annotated line and fires on an unannotated line instead keeps
+    # its per-rule total, so only the (rule, file, line) set comparison can see it.
+    gate = _load_gate()
+    text, payload = _canned(gate)
+    want, _ok = gate.annotated_findings(text)
+    taken = {line for _rule, line in want}
+    spare = next(n for n in range(1, len(text.split("\n")) + 1) if n not in taken)
+    payload["results"][0]["start"]["line"] = spare
+    failure = gate.check(payload, text)
+    assert failure is not None and "missed" in failure and "unannotated" in failure
+
+
+def test_gate_fails_on_a_finding_in_another_file() -> None:
+    # BACKLOG #5463: a hit is anchored to the file as well as the rule and line, so a finding with
+    # the right rule and line in a file other than the fixture does not stand in for the fixture's.
+    gate = _load_gate()
+    text, payload = _canned(gate)
+    payload["results"][0]["path"] = "/tmp/tmpx/other.py"
+    failure = gate.check(payload, text)
+    assert failure is not None and "other.py" in failure
+
+
+@pytest.mark.parametrize(
+    "errors",
+    [pytest.param(None, id="missing"), pytest.param({}, id="object"), pytest.param("", id="str")],
+)
+def test_gate_fails_closed_without_an_errors_array(errors: object) -> None:
+    # BACKLOG #5463: `errors` absent, or not a list, is a payload this gate cannot read as clean; a
+    # falsy stand-in must not pass as "no errors".
+    gate = _load_gate()
+    text, payload = _canned(gate)
+    if errors is None:
+        del payload["errors"]
+    else:
+        payload["errors"] = errors
+    failure = gate.check(payload, text)
+    assert failure is not None and "errors" in failure
+
+
+class _Proc:
+    def __init__(self, stdout: str, returncode: int) -> None:
+        self.stdout = stdout
+        self.stderr = ""
+        self.returncode = returncode
+
+
+def _run_main(
+    monkeypatch: pytest.MonkeyPatch, payload: object, returncode: int
+) -> tuple[int, list[list[str]]]:
+    gate = _load_gate()
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: object) -> _Proc:
+        calls.append(list(argv))
+        return _Proc(json.dumps(payload), returncode)
+
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+    return gate.main(), calls
+
+
+def test_main_passes_a_clean_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The positive control for the exit-code tests below. The argv carries no `--error`, which is why
+    # semgrep exits 0 with findings present and any other exit code is an error exit.
+    _text, payload = _canned(_load_gate())
+    rc, calls = _run_main(monkeypatch, payload, 0)
+    assert rc == 0
+    assert len(calls) == 1 and "--json" in calls[0] and "--error" not in calls[0]
+
+
+@pytest.mark.parametrize("returncode", [1, 2, 7])
+def test_main_fails_on_an_error_exit_beside_a_clean_payload(
+    monkeypatch: pytest.MonkeyPatch, returncode: int
+) -> None:
+    # BACKLOG #5463: the gate ignored semgrep's exit code whenever its stdout parsed as JSON.
+    _text, payload = _canned(_load_gate())
+    rc, _calls = _run_main(monkeypatch, payload, returncode)
+    assert rc == 1
+
+
+def test_main_fails_when_semgrep_reports_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The errors gate end to end, through main() rather than check(), so the reading holds against a
+    # gate that predates check() too.
+    _text, payload = _canned(_load_gate())
+    payload["errors"] = [{"level": "error", "type": "Rule parse error", "message": "bad rule"}]
+    rc, _calls = _run_main(monkeypatch, payload, 0)
+    assert rc == 1
+
+
+def test_main_fails_on_a_payload_without_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    _text, payload = _canned(_load_gate())
+    del payload["errors"]
+    rc, _calls = _run_main(monkeypatch, payload, 0)
+    assert rc == 1
