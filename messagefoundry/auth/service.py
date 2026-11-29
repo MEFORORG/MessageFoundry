@@ -21705,8 +21705,8 @@ class AuthService:
 
         Raises :class:`UsernameTaken` when a concurrent create took ``username`` after the caller's
         own check (BACKLOG #1808), and :class:`UnknownRoleError` when a role in ``roles`` was
-        deleted after it, having removed the account it wrote unless a store fault refused that
-        removal, which is logged (BACKLOG #5968)."""
+        deleted after it. The account, its roles and its ``user.created`` row are one store
+        transaction, so either refusal writes nothing (BACKLOG #5968)."""
         refusal = username_refusal(username)
         if refusal is not None:
             raise InvalidUsername(refusal)
@@ -21721,6 +21721,9 @@ class AuthService:
         # Hashed before the insert so the handler below covers the store call alone.
         password_hash = await self._argon2(hash_password, temp)
         try:
+            # BACKLOG #5968: ONE store transaction writes the account, its roles and its
+            # `user.created` row, so no account commits without the roles it names: a refused or
+            # failed role write, a refused append or a crash leaves no account row at all.
             await self._store.create_user(
                 user_id=user_id,
                 username=username,
@@ -21732,27 +21735,9 @@ class AuthService:
                 # operator never sets a lasting password the user keeps (ASVS 6.4.6 / WP-L3-12).
                 must_change_password=True,
                 password_generated=True,
-                # No audit row with the INSERT (BACKLOG #5070): `user.created` names the
-                # roles, so it commits below, in `set_user_roles`' transaction.
-                audits=(),
-            )
-        except Exception as exc:
-            if not _is_integrity_refusal(exc):
-                raise
-            # Re-read rather than assume the name index fired: only a row now holding the name
-            # makes this a username conflict. Anything else re-raises untouched.
-            if not await self._username_held(username):
-                raise
-            raise UsernameTaken(USERNAME_TAKEN) from exc
-        # BACKLOG #2221: the row commits with the roles it names, the account's second write, so a
-        # failed append rolls them back. A crash between the two writes, or a refused append,
-        # leaves an account with no role and no row, holding its username; its credential was
-        # never returned, so nobody holds it.
-        try:
-            await self._store.set_user_roles(
-                user_id,
-                roles,
+                role_ids=roles,
                 assigned_by=actor,
+                # BACKLOG #2221: the row names the roles, and commits with them.
                 audits=(
                     AuditAppend(
                         "user.created",
@@ -21763,57 +21748,14 @@ class AuthService:
                 ),
             )
         except Exception as exc:
+            # Re-read rather than assume the name index fired: only a row now holding the name
+            # makes this a username conflict. The create wrote nothing, so the row is another's.
+            if _is_integrity_refusal(exc) and await self._username_held(username):
+                raise UsernameTaken(USERNAME_TAKEN) from exc
+            # A custom role deleted after the caller's check: the store refused it, as
+            # UnknownRoleError or as a role foreign-key error, and the create rolled back.
             role_refusal = await self._role_write_refusal(exc, roles)
-            if role_refusal is None:
-                raise
-            # BACKLOG #5968: a custom role deleted after the caller's check refused the role write,
-            # which rolled back. The account row committed first, holding the username with no
-            # role and no `user.created` row, so it is removed: otherwise a retry under the same
-            # name would be refused as taken. It holds no role, so not Administrator, which is the
-            # precondition of the store's unguarded `delete_user`. The removal is a user deletion,
-            # so it writes a `user.deleted` row, naming the username and roles the refused create
-            # asked for and the race as its reason. The row is a second write after the delete:
-            # the guarded delete that commits it in one transaction would also take the
-            # last-administrator lock and re-verify every administrator's seal for an account that
-            # cannot hold the role. A crash between the two, or a refused row, leaves the removal
-            # unaudited, and the refused row is logged. A store fault in the removal leaves the
-            # orphan the crash case above leaves and is logged; neither masks the refusal, and a
-            # defect raises.
-            try:
-                await self._store.delete_user(user_id)
-            except _passkey_read_errors() as delete_exc:
-                if isinstance(delete_exc, AUDIT_WRITE_DEFECTS):
-                    raise
-                _log.exception(
-                    "account %s, whose role write was refused, could not be removed "
-                    "(BACKLOG #5968)",
-                    user_id,
-                )
-            else:
-                try:
-                    await self._audit(
-                        "user.deleted",
-                        actor=actor,
-                        detail=_json(
-                            {
-                                "user_id": user_id,
-                                "username": username,
-                                "roles": list(roles),
-                                "reason": "role write refused: a role it named was deleted "
-                                "after the role check",
-                            }
-                        ),
-                        client=client,
-                    )
-                except audit_write_errors() as audit_exc:
-                    if _is_held_write_error(audit_exc):
-                        raise
-                    _log.exception(
-                        "account %s, whose role write was refused, was removed, but its "
-                        "user.deleted row could not be written (BACKLOG #5968)",
-                        user_id,
-                    )
-            if role_refusal is exc:
+            if role_refusal is None or role_refusal is exc:
                 raise
             raise role_refusal from exc
         # The address create_user seeded. None means nobody to tell yet: the holder is asked for one
