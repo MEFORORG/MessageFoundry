@@ -673,7 +673,8 @@ class QueueStore(StoreLifecycle, Protocol):
         claims dead-letter it as an unopenable row. :meth:`claim_next_fifo_batch` settles a row the
         same way. :meth:`claim_ready` does too, except that an error raised while settling a row,
         or on the server backends while opening it, sets that one row aside and the claim goes on;
-        an error in the engine's own code still propagates, after the claim's other rows are
+        an error in the engine's own code still propagates, once every row of the batch is
+        handled, with each row that raised one left ``inflight`` and the claim's other rows
         released (BACKLOG #5723).
 
         On the Postgres backend (active-passive HA) the claim also reclaims this lane's stranded head —

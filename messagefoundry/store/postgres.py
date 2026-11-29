@@ -200,11 +200,12 @@ from messagefoundry.store.queue_tag import (
     alert_queue_tag_failure,
     is_transient_open_failure,
     no_verdict_fault,
+    note_engine_fault,
     open_queue_cell,
     queue_open_fault,
     queue_payload_aad,
     queue_row_aad,
-    release_after_engine_fault,
+    release_after_engine_faults,
     release_unreturned,
     report_queue_tag_failure,
     reseal_unless_tag_failure,
@@ -5550,9 +5551,11 @@ class PostgresStore(ServerCipherWalk):
         ``Exception`` other than a :class:`CipherError`, or a dead-letter or set-aside raises, that
         one row is set aside and the claim goes on with the rest
         (:func:`~messagefoundry.store.queue_tag.set_aside_faulted_row`, BACKLOG #5723). An error
-        in the engine's own code, raised while opening or settling the row, still propagates,
-        after that row is set aside and the others are released at once; SQLite dead-letters a
-        row whose open raises one, and propagates only one raised while settling. A cancellation
+        in the engine's own code, raised while opening or settling a row, still propagates, but
+        only after every row of the batch is handled: every row that raised one is left
+        ``inflight`` and the others are released at once
+        (:func:`~messagefoundry.store.queue_tag.release_after_engine_faults`); SQLite dead-letters
+        a row whose open raises one, and propagates only one raised while settling. A cancellation
         is not caught, and leaves the rows ``inflight``, as does a failure of those writes.
         Single-node, the next start's ``reset_stale_inflight`` re-pends them. In clustered mode
         that start-time reset is skipped, and the leader's expired-lease reclaim re-pends them
@@ -5602,6 +5605,10 @@ class PostgresStore(ServerCipherWalk):
             await self._fetchall(sql, *claim_args), key=lambda r: (r["next_attempt_at"], r["seq"])
         )
         items: list[OutboxItem] = []
+        # BACKLOG #5723, as on SQLite: an engine error stays loud, but only after every row is
+        # handled, so every row that raises one is left inflight and none sorts first again.
+        engine_fault: BaseException | None = None
+        engine_faults: dict[str, str] = {}
         for row in rows:
             fault_name = ""
             try:
@@ -5610,18 +5617,25 @@ class PostgresStore(ServerCipherWalk):
                 except CipherError as exc:
                     if await self._dead_letter_unopenable(row, exc) is not None:
                         await self._set_aside_claimed([row], now)
-            except PROGRAMMING_ERRORS:
-                # BACKLOG #5723, as on SQLite: an engine error stays loud, with only this row set
-                # aside and the rest released at once, through the classified re-pend writes (ADR
-                # 0157 C1). The opened bodies are dropped first (BACKLOG #5884).
-                items.clear()
-                await release_after_engine_fault(self, row["id"], [r["id"] for r in rows], now)
-                raise
+            except PROGRAMMING_ERRORS as engine:
+                engine_fault = engine_fault or engine
+                note_engine_fault(engine_faults, row["id"], engine)
+                continue
             except Exception as failed:
                 fault_name = type(failed).__name__
             if fault_name:
                 # BACKLOG #5723, as on SQLite: this one row is set aside and the claim goes on.
-                await set_aside_faulted_row(self, row["id"], now, fault_name)
+                try:
+                    await set_aside_faulted_row(self, row["id"], now, fault_name)
+                except PROGRAMMING_ERRORS as engine:
+                    engine_fault = engine_fault or engine
+                    note_engine_fault(engine_faults, row["id"], engine)
+        if engine_fault is not None:
+            # Through the classified re-pend writes (ADR 0157 C1). The opened bodies are dropped
+            # first (BACKLOG #5884).
+            items.clear()
+            await release_after_engine_faults(self, engine_faults, [r["id"] for r in rows], now)
+            raise engine_fault
         return items
 
     def set_leader_epoch(self, epoch: int | None, *, lease_key: str | None = None) -> None:

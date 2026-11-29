@@ -120,9 +120,9 @@ async def test_sqlite_claim_ready_delivers_past_a_poison_row_whose_dead_letter_r
 async def test_sqlite_claim_ready_engine_error_stays_loud_and_releases_the_healthy_rows(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An engine error in the dead-letter path still propagates (BACKLOG #5735), but only the
-    poison row is set aside: the healthy row claimed with it is due again at once, so the next
-    claim delivers it."""
+    """An engine error in the dead-letter path still propagates (BACKLOG #5735). The poison row
+    stays inflight, as on origin/main, and the healthy row claimed with it is due again at once,
+    so the next claim delivers it."""
     store, _cipher, db = await _open(tmp_path, 2)
     try:
         p_id, c_id = (
@@ -148,11 +148,62 @@ async def test_sqlite_claim_ready_engine_error_stays_loud_and_releases_the_healt
                 db, "SELECT id, status, attempts, next_attempt_at FROM queue", ()
             )
         }
-        assert by_id[p_id][:2] == (OutboxStatus.PENDING.value, 0)
-        assert by_id[p_id][2] > claimed_at
+        assert by_id[p_id] == (OutboxStatus.INFLIGHT.value, 1, 1.0)
         assert by_id[c_id] == (OutboxStatus.PENDING.value, 0, 2.0)
         items = await store.claim_ready(10, now=claimed_at, destination_name=_DEST)
         assert [i.id for i in items] == [c_id]
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("l_at", [6, 10, 11, 12])
+@pytest.mark.parametrize("k", [2, 5, 12, 60])
+async def test_sqlite_claim_ready_several_engine_faulting_rows_do_not_delay_a_late_row(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, k: int, l_at: int
+) -> None:
+    """The Lander's probe on PR 3444: k rows whose dead-letter raises an engine error every
+    time, 3 healthy rows, and a late row L enqueued at claim ``l_at``, over 30 claims 1 s apart,
+    limit 10. origin/main before this fix stranded every row of a claim that raised ``inflight``,
+    so by claim 6 every poison row is stranded and L is delivered the claim it is enqueued. Every
+    engine-faulting row in a claim is left inflight before the error propagates, so none sorts
+    first again at a later claim: L is delivered no later than on origin/main, at whatever claim
+    it arrives, and the healthy rows are delivered too."""
+    store, _cipher, db = await _open(tmp_path, k + 3)
+    try:
+        ids = [
+            str(r[0])
+            for r in _side(
+                db, "SELECT id FROM queue WHERE destination_name=? ORDER BY rowid", (_DEST,)
+            )
+        ]
+        poison, healthy = ids[:k], ids[k:]
+        # The poison rows sort first, so every claim that takes them meets them before the rest.
+        for rank, row_id in enumerate(ids):
+            _side(db, "UPDATE queue SET next_attempt_at=? WHERE id=?", (1.0 + rank, row_id))
+        for row_id in poison:
+            _side(db, "UPDATE queue SET payload='not a sealed cell' WHERE id=?", (row_id,))
+
+        async def _engine_fault(*_a: Any, **_k: Any) -> None:
+            raise TypeError("dead_letter_now() got an unexpected keyword argument")
+
+        monkeypatch.setattr(store, "dead_letter_now", _engine_fault)
+        base = time.time()
+        delivered: dict[str, int] = {}
+        l_id = ""
+        for claim in range(30):
+            if claim == l_at:
+                await store.enqueue_message(channel_id="IB", raw="MSH|r", deliveries=[(_DEST, "L")])
+                (l_id,) = (str(r[0]) for r in _side(db, "SELECT id FROM queue") if r[0] not in ids)
+            try:
+                items = await store.claim_ready(10, now=base + claim, destination_name=_DEST)
+            except TypeError:
+                continue
+            for item in items:
+                delivered.setdefault(item.id, claim)
+        assert l_id in delivered
+        assert delivered[l_id] <= l_at
+        assert set(healthy) <= set(delivered)
+        assert not set(poison) & set(delivered)
     finally:
         await store.close()
 
@@ -294,8 +345,56 @@ async def test_postgres_claim_ready_engine_error_stays_loud_and_releases_the_res
     stub = _pg_stub_failing_open(TypeError("engine fault"))
     with pytest.raises(TypeError):
         await PostgresStore.claim_ready(stub, 10, now=10.0)  # type: ignore[arg-type]
-    # The faulting row is set aside; the rest go back to pending at once.
-    assert stub.calls == [["p"], ["released", "r1", "c"]]
+    # The faulting row stays inflight; the rest go back to pending at once.
+    assert stub.calls == [["released", "r1", "c"]]
+
+
+async def test_postgres_claim_ready_leaves_every_engine_faulting_row_inflight() -> None:
+    """Two rows raise an engine error: both stay inflight when it propagates, and only the
+    healthy rows go back to pending at once, so neither faulting row sorts first again."""
+    rows = [
+        {"id": "p1", "seq": 1, "next_attempt_at": 1.0, "bad": False},
+        {"id": "r1", "seq": 2, "next_attempt_at": 2.0, "bad": False},
+        {"id": "p2", "seq": 3, "next_attempt_at": 3.0, "bad": False},
+        {"id": "c", "seq": 4, "next_attempt_at": 4.0, "bad": False},
+    ]
+    stub = _pg_stub(rows, set_aside_fails=False)
+    healthy = stub._outbox_item
+
+    def _outbox_item(row: dict[str, Any]) -> Any:
+        if row["id"].startswith("p"):
+            raise TypeError(f"engine fault {row['id']}")
+        return healthy(row)
+
+    stub._outbox_item = _outbox_item
+    with pytest.raises(TypeError, match="engine fault p1"):
+        await PostgresStore.claim_ready(stub, 10, now=10.0)  # type: ignore[arg-type]
+    assert stub.calls == [["released", "r1", "c"]]
+
+
+async def test_postgres_claim_ready_engine_error_from_a_set_aside_stays_loud() -> None:
+    """BACKLOG #5735: an engine error from the set-aside write of a row whose dead-letter failed
+    is not swallowed. The claim handles the rest of its batch, leaves that row inflight, releases
+    the healthy rows, and raises it."""
+    rows = [
+        {"id": "r1", "seq": 1, "next_attempt_at": 1.0, "bad": False},
+        {"id": "r2", "seq": 2, "next_attempt_at": 2.0, "bad": True},
+        {"id": "r3", "seq": 3, "next_attempt_at": 3.0, "bad": False},
+    ]
+    stub = _pg_stub(rows, set_aside_fails=True)
+    first = True
+
+    async def reschedule_claimed(ids: list[str], _at: float, _now: float | None = None) -> None:
+        nonlocal first
+        stub.calls.append(list(ids))
+        if first:
+            first = False
+            raise AttributeError("engine fault in the set-aside")
+
+    stub.reschedule_claimed = reschedule_claimed
+    with pytest.raises(AttributeError, match="set-aside"):
+        await PostgresStore.claim_ready(stub, 10, now=10.0)  # type: ignore[arg-type]
+    assert stub.calls == [["r2"], ["released", "r1", "r3"]]
 
 
 async def test_postgres_claim_ready_returns_items_in_next_attempt_order() -> None:
@@ -407,7 +506,7 @@ async def test_postgres_payloads_for_leaves_out_a_dead_tag_failed_row_before_its
 async def test_sqlserver_claim_ready_sets_aside_only_the_faulting_row(engine_error: bool) -> None:
     columns = ["id", "message_id", "channel_id", "destination_name", "handler_name"]
     columns += ["payload", "attempts"]
-    rows = [(f"r{i}", "m", "IB", _DEST, None, "sealed", 1) for i in (1, 2, 3)]
+    rows = [(f"r{i}", "m", "IB", _DEST, None, "sealed", 1) for i in (1, 2, 3, 4)]
     released: list[list[str]] = []
 
     class _Cur:
@@ -431,7 +530,7 @@ async def test_sqlserver_claim_ready_sets_aside_only_the_faulting_row(engine_err
         return None
 
     def _open_claimed(d: dict[str, Any], _stage: str) -> str:
-        if d["id"] == "r2":
+        if d["id"] == "r2" or (engine_error and d["id"] == "r3"):
             raise TypeError("engine fault") if engine_error else CipherError("bad cell")
         return "BODY"
 
@@ -460,13 +559,14 @@ async def test_sqlserver_claim_ready_sets_aside_only_the_faulting_row(engine_err
         reschedule_claimed=reschedule_claimed,
     )
     if engine_error:
-        # The engine error stays loud; the faulting row is set aside and the rest released.
+        # The engine error stays loud; both faulting rows stay inflight when it propagates, and
+        # only the healthy rows are released.
         with pytest.raises(TypeError):
             await SqlServerStore.claim_ready(stub, 10, now=10.0)  # type: ignore[arg-type]
-        assert released == [["r2"], ["released", "r1", "r3"]]
+        assert released == [["released", "r1", "r4"]]
         return
     items = await SqlServerStore.claim_ready(stub, 10, now=10.0)  # type: ignore[arg-type]
-    assert [i.id for i in items] == ["r1", "r3"]
+    assert [i.id for i in items] == ["r1", "r3", "r4"]
     assert released == [["r2"]]
 
 

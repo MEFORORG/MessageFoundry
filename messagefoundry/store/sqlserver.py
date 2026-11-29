@@ -196,11 +196,12 @@ from messagefoundry.store.queue_tag import (
     alert_queue_tag_failure,
     is_transient_open_failure,
     no_verdict_fault,
+    note_engine_fault,
     open_queue_cell,
     queue_open_fault,
     queue_payload_aad,
     queue_row_aad,
-    release_after_engine_fault,
+    release_after_engine_faults,
     release_unreturned,
     report_queue_tag_failure,
     reseal_unless_tag_failure,
@@ -11857,8 +11858,9 @@ class SqlServerStore(ServerCipherWalk):
         :class:`CipherError`, or a dead-letter or set-aside raises, that one row is set aside and
         the claim goes on with the rest
         (:func:`~messagefoundry.store.queue_tag.set_aside_faulted_row`, BACKLOG #5723). An error
-        in the engine's own code, raised while opening or settling the row, still propagates,
-        after that row is set aside and the others are released at once, as on PostgreSQL. A
+        in the engine's own code, raised while opening or settling a row, still propagates, but
+        only after every row of the batch is handled: every row that raised one is left
+        ``inflight`` and the others are released at once, as on PostgreSQL. A
         cancellation is not caught, and leaves the rows ``inflight``, as does a failure of those
         writes, until ``reset_stale_inflight`` at the next start. The items come
         back in ``OUTPUT`` order, which
@@ -11905,6 +11907,11 @@ class SqlServerStore(ServerCipherWalk):
                 await conn.rollback()
                 raise
         items = []
+        # BACKLOG #5723, as on SQLite: an engine error stays loud, but only after every row is
+        # handled, so every row that raises one is left inflight and none sorts first again.
+        engine_fault: BaseException | None = None
+        engine_faults: dict[str, str] = {}
+        payload = ""
         for row in rows:
             d = dict(zip(columns, row))  # noqa: B905
             fault_name = ""
@@ -11927,20 +11934,26 @@ class SqlServerStore(ServerCipherWalk):
                         stage=stage,
                     )
                 )
-            except PROGRAMMING_ERRORS:
-                # BACKLOG #5723, as on SQLite: an engine error stays loud, with only this row set
-                # aside and the rest released at once. The opened bodies are dropped first
-                # (BACKLOG #5884).
-                items.clear()
-                payload = ""
-                id_at = columns.index("id")
-                await release_after_engine_fault(self, d["id"], [r[id_at] for r in rows], now)
-                raise
+            except PROGRAMMING_ERRORS as engine:
+                engine_fault = engine_fault or engine
+                note_engine_fault(engine_faults, d["id"], engine)
+                continue
             except Exception as failed:
                 fault_name = type(failed).__name__
             if fault_name:
                 # BACKLOG #5723, as on SQLite: this one row is set aside and the claim goes on.
-                await set_aside_faulted_row(self, d["id"], now, fault_name)
+                try:
+                    await set_aside_faulted_row(self, d["id"], now, fault_name)
+                except PROGRAMMING_ERRORS as engine:
+                    engine_fault = engine_fault or engine
+                    note_engine_fault(engine_faults, d["id"], engine)
+        if engine_fault is not None:
+            # The opened bodies are dropped first (BACKLOG #5884).
+            items.clear()
+            payload = ""
+            id_at = columns.index("id")
+            await release_after_engine_faults(self, engine_faults, [r[id_at] for r in rows], now)
+            raise engine_fault
         return items
 
     def _open_claimed(self, d: dict[str, Any], stage: str) -> str:

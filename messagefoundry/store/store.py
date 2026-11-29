@@ -196,11 +196,12 @@ from messagefoundry.store.queue_tag import (
     alert_queue_tag_failure,
     is_transient_open_failure,
     no_verdict_fault,
+    note_engine_fault,
     open_queue_cell,
     queue_open_fault,
     queue_payload_aad,
     queue_row_aad,
-    release_after_engine_fault,
+    release_after_engine_faults,
     release_unreturned,
     report_queue_tag_failure,
     reseal_unless_tag_failure,
@@ -16089,13 +16090,16 @@ class MessageStore:
         error in the engine's own code raised while opening it. When the dead-letter or set-aside
         itself raises an ``Exception``, such as a failed write, that one row is set aside and the
         claim still goes on (:func:`~messagefoundry.store.queue_tag.set_aside_faulted_row`,
-        BACKLOG #5723), so a row that faults every time never withholds the healthy rows claimed
-        with it. An error in the engine's own code raised there
-        (:data:`~messagefoundry.store.queue_tag.PROGRAMMING_ERRORS`) still propagates, after that
-        row is set aside and the claim's other rows are released at once
-        (:func:`~messagefoundry.store.queue_tag.release_after_engine_fault`), so the next claim
-        delivers them. A cancellation is not caught, and leaves the rows ``inflight``, as does a
-        failure of those writes, until ``reset_stale_inflight`` at the next start."""
+        BACKLOG #5723), so the healthy rows claimed with it are still returned. An error in the
+        engine's own code raised there
+        (:data:`~messagefoundry.store.queue_tag.PROGRAMMING_ERRORS`) still propagates, but only
+        after the claim has handled every row of its batch: every row that raised one is left
+        ``inflight``, as before, and the claim's other rows are released at once
+        (:func:`~messagefoundry.store.queue_tag.release_after_engine_faults`). That claim returns
+        none of them; the next claim takes them again, with no engine-faulting row of this claim
+        among them. A cancellation is not caught, and leaves the rows ``inflight``, as do those
+        engine-faulting rows and a failure of the release, until ``reset_stale_inflight`` at the
+        next start."""
         if limit < 0:
             raise ValueError(f"claim_ready limit must not be negative, got {limit}")
         now = time.time() if now is None else now
@@ -16133,6 +16137,11 @@ class MessageStore:
         # the batch INFLIGHT and, with the worker re-raising, silently stop the destination from
         # draining (review H-1). Dead-letter the bad row and deliver the rest.
         items: list[OutboxItem] = []
+        # BACKLOG #5723: an engine error stays loud (BACKLOG #5735), but only after every row of
+        # the batch is handled, so every row that raises one is known and left inflight, and none
+        # is released to sort first again at the next claim. The first such error is raised.
+        engine_fault: BaseException | None = None
+        engine_faults: dict[str, str] = {}
         for row in rows:
             fault_name = ""
             try:
@@ -16144,20 +16153,27 @@ class MessageStore:
                     # not group).
                     if await self._dead_letter_unopenable(row, exc) is not None:
                         await self._set_aside_claimed([row], now)
-            except PROGRAMMING_ERRORS:
-                # BACKLOG #5723: an engine error stays loud (BACKLOG #5735), with only this row set
-                # aside and the rest released at once. The opened bodies are dropped first, so the
-                # error's traceback does not hold them (BACKLOG #5884).
-                items.clear()
-                await release_after_engine_fault(self, row["id"], ids, now)
-                raise
+            except PROGRAMMING_ERRORS as engine:
+                engine_fault = engine_fault or engine
+                note_engine_fault(engine_faults, row["id"], engine)
+                continue
             except Exception as failed:
                 fault_name = type(failed).__name__
             if fault_name:
                 # BACKLOG #5723: a failed write sets aside this one row, and the claim goes on, so
                 # the batch's healthy rows are still delivered. Outside the handler, so the
                 # contained error is not chained onto anything raised here.
-                await set_aside_faulted_row(self, row["id"], now, fault_name)
+                try:
+                    await set_aside_faulted_row(self, row["id"], now, fault_name)
+                except PROGRAMMING_ERRORS as engine:
+                    engine_fault = engine_fault or engine
+                    note_engine_fault(engine_faults, row["id"], engine)
+        if engine_fault is not None:
+            # The opened bodies are dropped first, so the error's traceback does not hold them
+            # (BACKLOG #5884).
+            items.clear()
+            await release_after_engine_faults(self, engine_faults, ids, now)
+            raise engine_fault
         return items
 
     async def _outbox_item_from_row(self, row: aiosqlite.Row) -> OutboxItem:
