@@ -95,14 +95,16 @@ class _Outage(Exception):
     """Stands in for a Vault Transit outage, a plain ``Exception`` outside the refusal set."""
 
 
+@pytest.mark.parametrize("code_form", [False, True], ids=["continue", "code-form"])
 @pytest.mark.parametrize(
     "fault", [_Outage("stand-in"), RuntimeError("stand-in")], ids=["outage", "store-refusal"]
 )
-async def test_a_failed_notice_read_on_the_continue_page_keeps_the_staged_secret(
-    engine: Engine, monkeypatch: pytest.MonkeyPatch, fault: Exception
+async def test_a_failed_notice_read_on_the_enroll_page_keeps_the_staged_secret(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, fault: Exception, code_form: bool
 ) -> None:
     """The secret is staged before the page reads whether a code is owed, and is shown only here.
-    So on the Continue page a failed read states no notice rather than losing the page. The
+    So a failed read states no notice and no field rather than losing the page, on the Continue
+    page and, with a confirm proof held, on the code form, which answered 500 before. The
     control for the read working is the first test above."""
     service = AuthService(
         engine.store,
@@ -118,7 +120,12 @@ async def test_a_failed_notice_read_on_the_continue_page_keeps_the_staged_secret
     async with ui_client(engine, service) as c:
         await cookie_login(c, "op")
         await mint_bound_proof(c, "/ui/account/mfa/enroll")
+        if code_form:
+            await mint_bound_proof(c, "/ui/account/mfa/confirm")
         r = await c.post("/ui/account/mfa/enroll", headers=SAME_ORIGIN)
     assert r.status_code == 200, r.text
-    assert "Secret:" in r.text and ">Continue<" in r.text
+    assert "Secret:" in r.text
+    assert (">Continue<" in r.text) is not code_form
+    assert ('name="code"' in r.text) is code_form
+    assert 'name="enrolment_code"' not in r.text
     assert _NOTICE not in r.text and "stand-in" not in r.text
