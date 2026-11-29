@@ -16,6 +16,7 @@ is still dead-lettered and reported (the control). SQLite; the server backends m
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import pathlib
@@ -698,11 +699,16 @@ async def test_the_server_classifier_says_when_the_dead_letter_was_not_written(
     backend: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     """BACKLOG #5724, review F7: a row the store declined to write is still audited, and the
-    WARNING says it was not dead-lettered. The control is the written case, which says it was."""
+    WARNING says it was not settled by this call. The control is the written case, which says it
+    was dead-lettered. Lane B review F4: the not-written WARNING never carries the word
+    ``dead-lettered``, so a search for it finds only rows written."""
     from messagefoundry.store.queue_tag import QueueTagError  # noqa: PLC0415
 
     caplog.set_level(logging.WARNING)
-    for writes, wording in ((True, "and was dead-lettered"), (False, "and was not dead-lettered")):
+    for writes, wording in (
+        (True, "and was dead-lettered"),
+        (False, "and was not settled by this call"),
+    ):
         caplog.clear()
         fake = _FakeServer(None, writes=writes)
         assert await _classify(backend, _server_store(backend, fake), QueueTagError("t")) is None
@@ -710,7 +716,24 @@ async def test_the_server_classifier_says_when_the_dead_letter_was_not_written(
         warned = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
         assert any(wording in m for m in warned), (writes, warned)
         if writes:
-            assert not any("not dead-lettered" in m for m in warned), warned
+            assert not any("not settled by this call" in m for m in warned), warned
+        else:
+            assert not any("dead-lettered" in m for m in warned), warned
+
+
+def test_the_unwritten_outcomes_never_say_dead_lettered() -> None:
+    """Lane B review F4: the wiring runner promises that a search for ``dead-lettered`` finds only
+    rows written. The two outcomes a queue-tag report carries when nothing was written keep that
+    promise; the default, used only when the row was written, is the control."""
+    from messagefoundry.store import queue_tag  # noqa: PLC0415
+
+    for outcome in (
+        queue_tag.UNOPENABLE_NOT_WRITTEN_OUTCOME,
+        queue_tag.UNOPENABLE_WRITE_FAILED_OUTCOME,
+    ):
+        assert "dead-lettered" not in outcome, outcome
+    default = inspect.signature(queue_tag.report_queue_tag_failure).parameters["outcome"].default
+    assert "dead-lettered" in default
 
 
 @pytest.mark.parametrize("backend", ["sqlserver", "postgres"])

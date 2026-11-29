@@ -655,6 +655,20 @@ def open_queue_cell(cipher: Cipher, row: Any) -> str:
     return opened
 
 
+#: The ``outcome`` a queue-tag report carries when this call's dead-letter write wrote nothing
+#: (BACKLOG #5724): another writer had already settled the row, it was gone, or the epoch fence
+#: rolled the write back. Neither this nor :data:`UNOPENABLE_WRITE_FAILED_OUTCOME` contains the
+#: word ``dead-lettered``, so a search for it finds only rows that were written, as the runner's
+#: refusal lines promise.
+UNOPENABLE_NOT_WRITTEN_OUTCOME: Final = (
+    "was not settled by this call: it was already settled or gone, or the epoch fence rolled the"
+    " write back"
+)
+#: The ``outcome`` a queue-tag report carries when the dead-letter write itself raised; the row
+#: is retried (BACKLOG #5735).
+UNOPENABLE_WRITE_FAILED_OUTCOME: Final = "could not be written as a dead letter, and is retried"
+
+
 def unopenable_log_text(exc: BaseException) -> str:
     """What a WARNING may say about ``exc``, the error that refused a row's payload (BACKLOG #5982).
 

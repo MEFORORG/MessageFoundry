@@ -191,6 +191,8 @@ from messagefoundry.store.queue_tag import (
     QUEUE_TAG_COLUMNS,
     QUEUE_TAG_SELECT,
     TRANSIENT_OPEN_BACKOFF_SECONDS,
+    UNOPENABLE_NOT_WRITTEN_OUTCOME,
+    UNOPENABLE_WRITE_FAILED_OUTCOME,
     QueueOpenFault,
     QueueTagError,
     alert_queue_tag_failure,
@@ -11914,7 +11916,7 @@ class SqlServerStore(ServerCipherWalk):
             )
             if isinstance(exc, QueueTagError):
                 await report_queue_tag_failure(
-                    self, self._cipher, row, error=exc, outcome="could not be dead-lettered"
+                    self, self._cipher, row, error=exc, outcome=UNOPENABLE_WRITE_FAILED_OUTCOME
                 )
             return queue_open_fault(failed)
         if isinstance(exc, QueueTagError):
@@ -11926,13 +11928,7 @@ class SqlServerStore(ServerCipherWalk):
                 self._cipher,
                 row,
                 error=exc,
-                **(
-                    {}
-                    if wrote
-                    else {
-                        "outcome": "was not dead-lettered: it was already settled or gone, or the epoch fence rolled the write back"
-                    }
-                ),
+                **({} if wrote else {"outcome": UNOPENABLE_NOT_WRITTEN_OUTCOME}),
             )
         return None
 
