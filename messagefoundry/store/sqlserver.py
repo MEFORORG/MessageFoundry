@@ -11300,12 +11300,14 @@ class SqlServerStore(ServerCipherWalk):
                     " AND q.status IN (?, ?))",
                     (*cutoff_params, OutboxStatus.PENDING.value, OutboxStatus.INFLIGHT.value),
                 )
+                # Counted from OUTPUT, which a session-wide SET NOCOUNT ON cannot hide, never from
+                # cursor.rowcount, which can then read -1 (BACKLOG #5739 item 1, as #2283).
                 await cur.execute(
                     "UPDATE messages SET metadata=NULL, raw='', summary=NULL, error=NULL"
-                    " WHERE (raw <> '' OR metadata IS NOT NULL)"
+                    " OUTPUT inserted.id WHERE (raw <> '' OR metadata IS NOT NULL)"
                     " AND id IN (SELECT id FROM #eligible)"
                 )
-                purged = cur.rowcount
+                purged = len(await cur.fetchall())
                 await cur.execute(
                     "UPDATE queue SET payload='', last_error=NULL"
                     " WHERE stage=? AND status IN (?, ?)"
@@ -11329,12 +11331,17 @@ class SqlServerStore(ServerCipherWalk):
                 # whose outbound rows are all DEAD keeps its attachment (DEAD payloads stay replayable,
                 # deferred to purge_dead_letters). Idempotent — a re-run finds the join rows gone and
                 # decrefs nothing (no underflow, no premature GC of an attachment a SIBLING still holds).
+                # BACKLOG #5739: only from the #eligible messages this pass blanked, never from a set
+                # read again here. Under RCSI that fresh read could take in a message whose delivery
+                # completed after the #eligible INSERT, and collect its attachment while its body and
+                # its done payloads, which a resend would hydrate the handle from, were kept. The
+                # live-holder test still runs on this statement's snapshot, so a replay committed
+                # since keeps the attachment.
                 await self._release_message_attachments(
                     cur,
-                    f"message_id IN (SELECT id FROM messages m WHERE m.received_at < {cutoff_sql}"
-                    f" AND NOT {self._attachment_still_referenced_sql('m.id')})",
+                    "message_id IN (SELECT e.id FROM #eligible e"
+                    f" WHERE NOT {self._attachment_still_referenced_sql('e.id')})",
                     (
-                        *cutoff_params,
                         OutboxStatus.PENDING.value,
                         OutboxStatus.INFLIGHT.value,
                         OutboxStatus.DEAD.value,
@@ -11356,7 +11363,7 @@ class SqlServerStore(ServerCipherWalk):
             except Exception:
                 await conn.rollback()
                 raise
-        return int(purged) if purged is not None else 0
+        return purged
 
     async def strip_embedded_documents(
         self,

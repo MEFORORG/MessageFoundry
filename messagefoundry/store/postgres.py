@@ -8538,27 +8538,6 @@ class PostgresStore(ServerCipherWalk):
             f" AND {_NOT_PT_MARKER_Q})))"
         )
 
-    def _attachment_release_body_where(
-        self, older_than: float, connection_cutoffs: Mapping[str, float] | None
-    ) -> tuple[str, list[Any]]:
-        """Build the ``(where, params)`` (``$1``-based) for :meth:`purge_message_bodies`' attachment
-        release: every message past its (per-connection-or-global) cutoff with NO remaining replayable
-        row. Mirrors the SQLite inline predicate."""
-        cutoff_sql, cutoff_params, idx = _pg_cutoff_case(
-            "m.channel_id", older_than, connection_cutoffs, start=1
-        )
-        still = self._attachment_still_referenced_sql("m.id", idx, idx + 1)
-        where = (
-            f"message_id IN (SELECT id FROM messages m WHERE m.received_at < {cutoff_sql}"
-            f" AND NOT {still})"
-        )
-        params = [
-            *cutoff_params,
-            [OutboxStatus.PENDING.value, OutboxStatus.INFLIGHT.value],
-            OutboxStatus.DEAD.value,
-        ]
-        return where, params
-
     def _attachment_release_dead_where(
         self, older_than: float, connection_cutoffs: Mapping[str, float] | None
     ) -> tuple[str, list[Any]]:
@@ -12892,58 +12871,70 @@ class PostgresStore(ServerCipherWalk):
         lead = [*cutoff_params, inflight]
         async with self._timed_acquire() as conn:  # noqa: SIM117
             async with conn.transaction():
-                result = await conn.execute(
-                    f"UPDATE messages SET metadata=NULL, raw='', summary=NULL, error=NULL"
-                    f" WHERE (raw <> '' OR metadata IS NOT NULL) AND id IN ({eligible})",
-                    *lead,
-                )
-                purged = _rowcount(result)
-                await conn.execute(
-                    f"UPDATE queue SET payload='', last_error=NULL"
+                # BACKLOG #5739: ONE statement, so every blank reads `eligible` once, from one
+                # snapshot. As separate statements under READ COMMITTED each re-read it, so a
+                # delivery or replay committed between two of them could blank a message's outbound
+                # payloads, replies and event details while the body blank, which alone is counted,
+                # had read it as still in flight. A data-modifying CTE runs to completion although
+                # the outer SELECT never reads it, and each touches rows no other one does: the
+                # outbound and RESPONSE queue blanks differ in stage. A dead RESPONSE work-row's
+                # reference goes with the reply it names, so `_REPLAYABLE_BODY` refuses the row
+                # (BACKLOG #1560; the SQLite twin says why). Captured replies (ADR 0013) are PHI on
+                # the same window as the body; nulled in place (row kept, FK to messages(id) never
+                # violated, since purge keeps the messages row).
+                row = await conn.fetchrow(
+                    f"WITH elig AS MATERIALIZED ({eligible}),"
+                    f" bodies AS (UPDATE messages SET metadata=NULL, raw='', summary=NULL,"
+                    f" error=NULL WHERE (raw <> '' OR metadata IS NOT NULL)"
+                    f" AND id IN (SELECT id FROM elig) RETURNING id),"
+                    f" outbound AS (UPDATE queue SET payload='', last_error=NULL"
                     f" WHERE stage=${nxt} AND status = ANY(${nxt + 1}::text[])"
                     f" AND (payload <> '' OR last_error IS NOT NULL)"
-                    f" AND message_id IN ({eligible})",
+                    f" AND message_id IN (SELECT id FROM elig) RETURNING id),"
+                    f" tokens AS (UPDATE queue SET payload=''"
+                    f" WHERE stage=${nxt + 2} AND status=${nxt + 3} AND payload <> ''"
+                    f" AND message_id IN (SELECT id FROM elig) RETURNING id),"
+                    f" replies AS (UPDATE response SET body=NULL, detail=NULL, resp_headers=NULL"
+                    f" WHERE (body IS NOT NULL OR detail IS NOT NULL OR resp_headers IS NOT NULL)"
+                    f" AND message_id IN (SELECT id FROM elig) RETURNING message_id),"
+                    f" details AS (UPDATE message_events SET detail=NULL"
+                    f" WHERE detail IS NOT NULL AND message_id IN (SELECT id FROM elig)"
+                    f" RETURNING message_id)"
+                    f" SELECT (SELECT COUNT(*) FROM bodies) AS purged,"
+                    f" ARRAY(SELECT e.id FROM elig e WHERE EXISTS (SELECT 1 FROM message_attachment"
+                    f" ma WHERE ma.message_id = e.id) ORDER BY e.id) AS holders",
                     *lead,
                     Stage.OUTBOUND.value,
                     [OutboxStatus.DONE.value, OutboxStatus.CANCELLED.value],
-                )
-                # A dead RESPONSE work-row's reference goes with the reply it names, so
-                # `_REPLAYABLE_BODY` refuses the row (BACKLOG #1560; the SQLite twin says why).
-                # Captured replies (ADR 0013) are PHI on the same window as the body; null in place
-                # (row kept, FK to messages(id) never violated — purge keeps the messages row).
-                # ONE statement, so the token blank and the reply erase read `eligible` once, from
-                # one snapshot. As two statements under READ COMMITTED each re-read it, and a
-                # resend or a sibling's completion committed between them could blank a token
-                # whose reply was kept, or keep a replayable token whose reply was erased. A
-                # data-modifying CTE runs to completion although the outer UPDATE never reads it.
-                await conn.execute(
-                    f"WITH elig AS ({eligible}),"
-                    f" tokens AS (UPDATE queue SET payload=''"
-                    f" WHERE stage=${nxt} AND status=${nxt + 1} AND payload <> ''"
-                    f" AND message_id IN (SELECT id FROM elig) RETURNING id)"
-                    f" UPDATE response SET body=NULL, detail=NULL, resp_headers=NULL"
-                    f" WHERE (body IS NOT NULL OR detail IS NOT NULL OR resp_headers IS NOT NULL)"
-                    f" AND message_id IN (SELECT id FROM elig)",
-                    *lead,
                     Stage.RESPONSE.value,
                     OutboxStatus.DEAD.value,
                 )
+                purged = int(row["purged"]) if row is not None else 0
+                holders = list(row["holders"]) if row is not None else []
                 # #149 Phase 4 (mirrors SQLite Phase 3a): release the streaming attachment each eligible
-                # message holds — but ONLY once it has NO queue row that could still be delivered/replayed
-                # (the negated live-holder predicate). The done/cancelled payloads were just blanked above,
-                # so an all-done/cancelled message now has no live holder and its attachment is decref'd
-                # (GC at 0) + its join rows DELETEd in THIS transaction. A message whose outbound rows are
-                # all DEAD keeps its attachment (DEAD payloads stay replayable, deferred to
-                # purge_dead_letters). Idempotent — a re-run finds the join rows gone and decrefs nothing.
-                rel_where, rel_params = self._attachment_release_body_where(
-                    older_than, connection_cutoffs
-                )
-                await self._release_message_attachments(conn, rel_where, rel_params)
-                await conn.execute(
-                    f"UPDATE message_events SET detail=NULL"
-                    f" WHERE detail IS NOT NULL AND message_id IN ({eligible})",
-                    *lead,
-                )
+                # message holds, but ONLY once it has NO queue row that could still be delivered or
+                # replayed (the negated live-holder predicate). Restricted to the messages the
+                # statement above blanked (BACKLOG #5739), so a message that became eligible after it
+                # keeps its attachment until the pass that blanks it, and re-checked here, on this
+                # statement's snapshot, so a replay committed since keeps it too. The done/cancelled
+                # payloads and the RESPONSE tokens were just blanked, and their row locks are held to
+                # the commit, so a resend of those rows waits and then finds nothing replayable. A
+                # message whose outbound rows are all DEAD keeps its attachment (DEAD payloads stay
+                # replayable, deferred to purge_dead_letters). Idempotent: a re-run finds the join
+                # rows gone and decrefs nothing.
+                if holders:
+                    still = self._attachment_still_referenced_sql(
+                        "message_attachment.message_id", 2, 3
+                    )
+                    await self._release_message_attachments(
+                        conn,
+                        f"message_id = ANY($1::text[]) AND NOT {still}",
+                        [
+                            holders,
+                            [OutboxStatus.PENDING.value, OutboxStatus.INFLIGHT.value],
+                            OutboxStatus.DEAD.value,
+                        ],
+                    )
         return purged
 
     async def strip_embedded_documents(
