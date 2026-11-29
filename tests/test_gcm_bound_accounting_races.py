@@ -190,8 +190,6 @@ def _locked() -> sqlite3.OperationalError:
 async def test_a_locked_store_on_a_strict_pass_raises_the_store_error_not_a_key_refusal() -> None:
     """A busy database is not a key refusal. The store open's strict pass still fails closed, but as
     the store's own error, so an operator is sent to the lock rather than to the key."""
-    from messagefoundry.store.gcm_bound import INVOCATION_BOUND_NOTE
-
     cipher = _cipher()
     await checkpoint_invocations(cipher, _Row().add)
     error = _locked()
@@ -202,6 +200,10 @@ async def test_a_locked_store_on_a_strict_pass_raises_the_store_error_not_a_key_
     with pytest.raises(sqlite3.OperationalError) as caught:
         await checkpoint_invocations(cipher, _busy, strict=True)
     assert caught.value is error
+    # Imported here, after the calls above, not at module level: the code before the fix has no such
+    # name, and this keeps the module collecting and the calls above running there (BACKLOG #5608).
+    from messagefoundry.store.gcm_bound import INVOCATION_BOUND_NOTE
+
     # The note names the pass, and claims no refusal: this cipher was hydrated before, so it is
     # still able to encrypt, and a note saying otherwise would send an operator the wrong way.
     assert caught.value.__notes__ == [INVOCATION_BOUND_NOTE]
@@ -211,8 +213,6 @@ async def test_a_locked_store_on_a_strict_pass_raises_the_store_error_not_a_key_
 
 async def test_a_reraised_store_error_is_noted_once_however_often_the_pass_retries() -> None:
     """An add may raise one stored exception on every failed pass; its notes must not pile up."""
-    from messagefoundry.store.gcm_bound import INVOCATION_BOUND_NOTE
-
     cipher = _cipher()
     error = _locked()
 
@@ -224,6 +224,10 @@ async def test_a_reraised_store_error_is_noted_once_however_often_the_pass_retri
             await checkpoint_invocations(cipher, _busy)
     with pytest.raises(sqlite3.OperationalError):  # another pass, the same note
         await reserve_invocations_ahead(cipher, _busy, 5)
+    # Imported here, after the calls above, not at module level: the code before the fix has no such
+    # name, and this keeps the module collecting and the calls above running there (BACKLOG #5608).
+    from messagefoundry.store.gcm_bound import INVOCATION_BOUND_NOTE
+
     assert error.__notes__ == [INVOCATION_BOUND_NOTE]
 
 
