@@ -1167,7 +1167,10 @@ A Vault token is **over-granted** when any of these holds:
 - a path the engine calls grants more than that call needs;
 - an administrative path it is asked about grants anything but `deny`;
 - the store and the connector-secret hops hold the same token. Then each hop is judged against the
-  union of both grants, so each holds the other's paths beyond its own least grant.
+  union of both grants, so each holds the other's paths beyond its own least grant. The token's
+  own `auth/token/lookup-self` and `auth/token/renew-self` are left out of that union: they are
+  that token's own endpoints, so the check does not report a grant on them to the secrets hop as
+  the Transit cipher's renewal grant leaking to it (BACKLOG #5609).
 
 The administrative paths it is asked about are at least these:
 

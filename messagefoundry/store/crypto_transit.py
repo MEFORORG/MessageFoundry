@@ -695,6 +695,10 @@ _RENEW_RETRY_S = 60.0
 #: The shortest wait between two renewal steps, so a token with a TTL of a second or two cannot
 #: spin the renewal thread.
 _RENEW_MIN_WAIT_S = 1.0
+#: The longest single wait of the renewal thread. It waits in slices this long and reads the wall
+#: clock after each, so a suspended host renews soon after it resumes rather than a suspend late,
+#: and no wait passes ``threading.TIMEOUT_MAX``, which a long TTL would on Windows.
+_RENEW_SLICE_S = 30.0
 #: Whether :func:`build_transit_cipher` starts the renewal thread. The test suite turns it off for
 #: every test (``tests/conftest.py``), because most of its fake clients answer no token endpoint;
 #: the renewal tests drive :meth:`_TokenRenewal.step` themselves or start the thread by hand.
@@ -703,10 +707,11 @@ _RENEW_IN_BACKGROUND = True
 
 class StoreVaultTokenExpired(Exception):  # noqa: N818 -- the name is what a refusal's text shows
     """The store Vault token has lapsed, as the renewal thread confirmed with a failed
-    ``auth/token/lookup-self`` past the token's expiry (BACKLOG #5609). Raised in place of a
-    Transit request from then on, so the call fails as Vault's own refusal of a lapsed token
-    would, under the same handling, and its error names this class rather than a bare refusal.
-    Its text is fixed and names no token."""
+    ``auth/token/lookup-self`` past the token's expiry that Vault refused with its 403 (BACKLOG
+    #5609). Raised where a Transit call reads its client, in place of the request, so each path
+    handles it as it handles a client that could not be built: a data-key ``decrypt`` raises
+    :class:`CipherUnavailableError`, no verdict on the value, and the other paths their own
+    refusal. Its text is fixed and names no token."""
 
     def __init__(self) -> None:
         super().__init__("the store Vault token has expired; open the store again with a new token")
@@ -757,11 +762,12 @@ class _TokenRenewal:
     A failed client build, lookup or renewal is logged at ERROR by its exception class alone, never
     its text or the reply, so no log line carries the token, and is tried again after
     :data:`_RENEW_RETRY_S`, or sooner when the token lapses sooner. Once the token's expiry has
-    passed, the next step looks it up rather than renewing it; when that lookup fails too, the
-    token is read as lapsed, that is logged at ERROR, and :meth:`check` then refuses every Transit
-    call with :class:`StoreVaultTokenExpired`. Lookups go on at the retry interval, and one that
-    answers with a TTL again lifts the refusal, so a reading made while Vault was unreachable does
-    not refuse calls for good. The thread stops when the cipher is collected, or on :meth:`stop`."""
+    passed, the next step looks it up rather than renewing it; when Vault refuses that lookup with
+    its 403, the token is read as lapsed, that is logged at ERROR, and :meth:`check` then refuses
+    every Transit call with :class:`StoreVaultTokenExpired`. Any other lookup failure, an outage
+    among them, is logged and retried and refuses nothing. Lookups go on at the retry interval, and
+    one that answers with a TTL again lifts the refusal. The thread stops when the cipher is
+    collected, or on :meth:`stop`; no store close stops it, because stores can share a cipher."""
 
     def __init__(
         self, client_factory: Callable[[], Any], *, clock: Callable[[], float] | None = None
@@ -777,7 +783,8 @@ class _TokenRenewal:
         self._lookup_due = True
         #: The lease the last renewal granted, so a shorter one (the max TTL near) is reported.
         self._last_lease: int | None = None
-        #: Set by the renewal thread once a lookup past the expiry failed; read by :meth:`check`.
+        #: Set by the renewal thread once Vault refused a lookup past the expiry; read by
+        #: :meth:`check`.
         self.expired = False
 
     def check(self) -> None:
@@ -798,13 +805,21 @@ class _TokenRenewal:
         self._stop.set()
 
     def _run(self) -> None:
-        delay: float | None = 0.0
-        while delay is not None and not self._stop.wait(delay):
+        due = self._clock()
+        while not self._stop.is_set():
+            left = due - self._clock()
+            if left > 0:
+                self._stop.wait(min(left, _RENEW_SLICE_S))
+                continue
             try:
                 delay = self.step()
             except Exception as exc:  # noqa: BLE001 -- logged by class; the thread keeps going
-                _log_step_fault(type(exc).__name__)
+                with contextlib.suppress(Exception):  # out of memory or stack while logging it
+                    _log_step_fault(type(exc).__name__)
                 delay = _RENEW_RETRY_S
+            if delay is None:
+                return
+            due = self._clock() + delay
 
     def step(self) -> float | None:
         """One lookup or renewal, on the calling thread: the seconds to wait before the next, or
@@ -841,7 +856,7 @@ class _TokenRenewal:
             response: Any = client.auth.token.lookup_self()
         except Exception as exc:  # noqa: BLE001 -- logged by class; tried again
             kind = type(exc)
-            if self._expires_at is not None and now >= self._expires_at:
+            if self._expires_at is not None and now >= self._expires_at and is_vault_forbidden(exc):
                 self._lapsed(kind)
             else:
                 _log_error(
@@ -866,9 +881,11 @@ class _TokenRenewal:
             )
             self._lookup_due = True
             return self._retry_wait(now)
-        if ttl == 0 and self._expires_at is not None:
-            # A token read with a TTL before now answers 0 in its last second: lapsing, not
-            # changed to never expire. Looked up again shortly, so its lapse is confirmed.
+        expire_time = data.get("expire_time") if isinstance(data, Mapping) else None
+        if ttl == 0 and (self._expires_at is not None or expire_time is not None):
+            # A token with a TTL answers 0 in its last second, and only a token with no expiry
+            # has no expire_time: lapsing, not never expiring. Looked up again shortly, so its
+            # lapse is confirmed.
             self._expires_at = now
             self._lookup_due = True
             return _RENEW_MIN_WAIT_S

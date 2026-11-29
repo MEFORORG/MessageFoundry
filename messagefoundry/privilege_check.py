@@ -405,9 +405,10 @@ def vault_hop(
     token's own ``auth/token/lookup-self`` and ``auth/token/renew-self`` (BACKLOG #5609). One token
     serving two hops holds the union of both grants, so each hop holds more than its own least
     grant. A capability the engine needs and the token lacks is reported but is not an over-grant:
-    the engine's own call would fail. ``auth/token/renew-self`` is not reported as lacking on a
-    token the lookup read as not renewable or as having no TTL, since nothing renews that token. Unobservable: any part of the reading could not be made, and
-    no over-grant was seen. Over-grant wins, as it does in the exit code.
+    the engine's own call would fail. ``auth/token/renew-self`` is reported as lacking only on a
+    token the lookup read as renewable with a TTL, the one token the Transit cipher renews.
+    Unobservable: any part of the reading could not be made, and no over-grant was seen.
+    Over-grant wins, as it does in the exit code.
 
     **Two classes (ADR 0216, owner ruling 2026-10-04).** The root policy and any grant on an
     administrative path -- :data:`VAULT_ADMIN_PATHS`, a write of the token's own policies, and a
@@ -444,7 +445,8 @@ def vault_hop(
         got = set(reading.capabilities[path])
         excess = got - needed - {"deny"}  # needed never holds root, so a root grant is excess
         missing = set() if "root" in got else needed - got
-        if path == _RENEW_SELF_PATH and (reading.renewable is False or reading.ttl == 0):
+        renewed = reading.renewable is True and reading.ttl is not None and reading.ttl > 0
+        if path == _RENEW_SELF_PATH and not renewed:
             missing = set()  # the cipher never renews this token (BACKLOG #5609)
         if excess:
             over.append(f"{path} also grants {_caps(excess)} (needs {_caps(needed)})")

@@ -6,7 +6,7 @@
   the store is making calls; no store call and nothing on the event loop waits on it. A failed
   renewal is logged at ERROR by its exception type alone, never the token or Vault's reply, and
   tried again. A token that is not renewable is logged at WARNING with its TTL. Once the token's
-  expiry has passed and a lookup confirms it, that is logged at ERROR and every Transit call is
+  expiry has passed and Vault refuses a lookup with its 403, that is logged at ERROR and every Transit call is
   refused with `StoreVaultTokenExpired` until the store is opened again with a new token, rather
   than going on to draw Vault's refusal. Vault's max TTL still ends a token that has one; a
   periodic token issued with no explicit max TTL has none, so it, and any copy of it, stays valid

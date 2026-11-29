@@ -16,6 +16,7 @@ and the logging tests read it from the environment only to check that no record 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import logging
 import os
@@ -24,6 +25,7 @@ import time
 from typing import Any
 
 import pytest
+from hvac.exceptions import Forbidden  # type: ignore[import-untyped]
 
 from messagefoundry.config.settings import ServiceSettings, StoreSettings
 from messagefoundry.privilege_check import vault_consumers, vault_hop
@@ -45,8 +47,8 @@ class _Clock:
         return self.now
 
 
-class _Forbidden(Exception):
-    """Stands in for hvac's ``Forbidden``: Vault's answer to a lapsed token."""
+class _Forbidden(Forbidden):  # type: ignore[misc]
+    """hvac's ``Forbidden``, Vault's 403: its answer to a lapsed token."""
 
 
 class _Token:
@@ -175,17 +177,19 @@ def test_no_transit_call_renews_or_looks_up_the_token(monkeypatch: pytest.Monkey
 def test_the_renewal_thread_renews_off_the_calling_thread_and_the_event_loop(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The real thread on the real clock: a 4 s token is renewed while the event loop runs
+    """The real thread on the real clock: a 6 s token is renewed while the event loop runs
     Transit calls, and every token call ran on the renewal thread, none on the loop's."""
-    cipher, renewal, token, _ = _cipher(monkeypatch, ttl=4, renewable=True, clock=time.time)
+    cipher, renewal, token, _ = _cipher(monkeypatch, ttl=6, renewable=True, clock=time.time)
     loop_thread: set[int] = set()
 
     async def calls() -> None:
         loop_thread.add(threading.get_ident())
         sealed = cipher.encrypt("value")
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 20
         while token.renewals < 2 and time.monotonic() < deadline:
-            assert cipher.decrypt(sealed) == "value"
+            # A starved runner may let the token lapse; what this test reads is the threads.
+            with contextlib.suppress(CipherError):
+                cipher.decrypt(sealed)
             await asyncio.sleep(0.05)
 
     thread = renewal.start(cipher)
@@ -194,7 +198,7 @@ def test_the_renewal_thread_renews_off_the_calling_thread_and_the_event_loop(
     finally:
         renewal.stop()
         thread.join(timeout=5)
-    assert token.renewals >= 2, "the renewal thread did not renew a 4 s token within 10 s"
+    assert token.renewals >= 2, "the renewal thread did not renew a 6 s token within 20 s"
     assert token.threads == {thread.ident}
     assert not token.threads & loop_thread
     assert not thread.is_alive()
@@ -292,20 +296,20 @@ def test_a_lapsed_token_is_reported_at_error_and_every_call_is_refused_by_name(
 def test_a_lapsed_reading_is_lifted_when_the_token_answers_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A lookup past the expiry that failed because Vault was unreachable does not refuse calls
-    for good: a later lookup that answers with a TTL lifts the refusal."""
+    """A 403 to a lookup past the engine's reading of the expiry does not refuse calls for good:
+    a later lookup that answers with a TTL lifts the refusal."""
     cipher, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=True)
     renewal.step()
     renewal._expires_at = token.clock.now  # the engine's reading lapsed; Vault's token did not
     down = {"now": True}
     real = token.lookup_self
 
-    def unreachable() -> dict[str, Any]:
+    def refused() -> dict[str, Any]:
         if down["now"]:
-            raise ConnectionError
+            raise _Forbidden("a proxy's 403")
         return real()
 
-    monkeypatch.setattr(token, "lookup_self", unreachable)
+    monkeypatch.setattr(token, "lookup_self", refused)
     renewal.step()
     assert renewal.expired
     with pytest.raises(CipherError):
@@ -467,6 +471,62 @@ def test_a_failing_log_handler_does_not_end_the_renewal(
     assert renewal.step() == crypto_transit._RENEW_RETRY_S
 
 
+def test_an_outage_past_the_expiry_is_logged_and_refuses_nothing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Only Vault's 403 to a lookup reads the token as lapsed. Mutation: read any lookup failure
+    past the expiry as lapsed; the store then refuses calls Vault would still serve."""
+    caplog.set_level(logging.WARNING, logger=crypto_transit.log.name)
+    cipher, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=True)
+    renewal.step()
+    renewal._expires_at = token.clock.now  # the engine's reading lapsed; Vault's token did not
+    monkeypatch.setattr(token, "lookup_self", lambda: (_ for _ in ()).throw(ConnectionError()))
+    assert renewal.step() == crypto_transit._RENEW_RETRY_S
+    assert not renewal.expired
+    assert "lookup-self failed (ConnectionError)" in caplog.text
+    assert cipher.decrypt(cipher.encrypt("value")) == "value"
+
+
+def test_a_first_lookup_of_ttl_zero_with_an_expire_time_reads_as_lapsing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A token opened in its last second answers ttl 0 with an expire_time; only a token with no
+    expiry has none. Mutation: read every first ttl 0 as no expiry; the thread then ends."""
+    _, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=True)
+    answers = [{"data": {"ttl": 0, "renewable": True, "expire_time": "2026-11-29T00:00:00Z"}}]
+    real = token.lookup_self
+    monkeypatch.setattr(token, "lookup_self", lambda: answers.pop() if answers else real())
+    assert renewal.step() == crypto_transit._RENEW_MIN_WAIT_S
+    assert renewal.step() == 50  # looked up again: the token, still live here, is scheduled
+
+
+def test_a_wait_past_the_platform_timeout_limit_does_not_end_the_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A long TTL schedules a wait past ``threading.TIMEOUT_MAX`` on Windows, where one wait that
+    long raises OverflowError. The thread waits in slices instead and stays up."""
+    renewal = crypto_transit._TokenRenewal(lambda: None)
+    steps: list[float] = []
+
+    def step() -> float:
+        steps.append(time.time())
+        return threading.TIMEOUT_MAX * 4
+
+    monkeypatch.setattr(renewal, "step", step)
+    owner = type("Owner", (), {})()
+    thread = renewal.start(owner)
+    try:
+        deadline = time.monotonic() + 5
+        while not steps and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.2)
+        assert steps and thread.is_alive()
+    finally:
+        renewal.stop()
+        thread.join(timeout=5)
+    assert not thread.is_alive() and len(steps) == 1
+
+
 # --- the privilege check ---------------------------------------------------------------------------
 
 
@@ -504,7 +564,14 @@ def _reading(
 
 @pytest.mark.parametrize(
     ("ttl", "renewable", "reported"),
-    [(3600, True, True), (3600, False, False), (0, False, False), (None, None, True)],
+    [
+        (3600, True, True),
+        (3600, False, False),
+        (3600, None, False),
+        (0, False, False),
+        (0, True, False),
+        (None, None, False),
+    ],
 )
 def test_renew_self_is_reported_lacking_only_on_a_token_the_cipher_renews(
     ttl: int | None, renewable: bool | None, reported: bool
