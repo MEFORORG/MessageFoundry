@@ -18429,7 +18429,8 @@ class MessageStore:
         """Re-queue a message for re-processing/re-delivery (attempts reset) — the message-level
         recovery path. **Two modes, by whether anything is stuck:**
 
-        - **Recover** — if the message has any ``dead`` or ``pending`` row, re-queue **only** those.
+        - **Recover** — if the message has any ``dead``, ``pending`` or ``inflight`` row, re-queue
+          **only** the ``dead`` and ``pending`` ones.
           This re-runs a failed delivery, a dead-lettered ingress/routed row (a router/transform code
           error, an undecryptable raw, a removed handler), and kicks a backing-off head to retry now.
           Crucially it **never re-pends a ``done`` sibling** — a Step-B message can hold a delivered
