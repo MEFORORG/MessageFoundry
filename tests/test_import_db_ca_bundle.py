@@ -213,6 +213,8 @@ def files(
         "p7b_der": pkcs7.serialize_certificates([root, inter], der),
         "p7b_pem": pkcs7.serialize_certificates([root, inter], serialization.Encoding.PEM),
         "pem_bundle": b"subject=ignored text\n" + _pem(root, inter),
+        # The issuing CA before its root, so the order it is offered in is the script's own.
+        "pem_inter_first": _pem(inter, root),
         "p7b_with_leaf": pkcs7.serialize_certificates([root, leaf], der),
         "pem_with_unconstrained": _pem(root, chain["unconstrained"][0]),
         # PEM keeps its order, where a .p7b's certificate SET may be re-sorted.
@@ -569,6 +571,22 @@ def test_whatif_shows_and_offers_every_certificate_of_an_unsigned_p7b(
         offered = [ln for ln in out.splitlines() if "What if" in ln and thumb in ln]
         assert len(offered) == 1 and f'"{store}"' in offered[0], (thumb, offered)
     assert "Imported" not in out
+
+
+def test_roots_are_offered_before_the_other_cas_whatever_the_file_order(
+    chain: dict[str, tuple[x509.Certificate, _Key]], files: dict[str, Path]
+) -> None:
+    """BACKLOG #5561 item 6. Nothing is rolled back when an add fails, so the root goes first: an
+    issuing CA added alone to LocalMachine\\CA could serve the engine's Python TLS as an anchor."""
+    proc = _run_script(files["pem_inter_first"])
+    out = proc.stdout + proc.stderr
+    assert proc.returncode == 0, out
+    want = [_thumb(chain[k][0]) for k in ("root", "intermediate")]
+    offered = [ln for ln in out.splitlines() if "What if" in ln]
+    assert [next(t for t in want if t in ln) for ln in offered] == want, offered
+    # The listing keeps the file's order; only the offer and the adds put the root first.
+    shown = [ln.split(": ", 1)[1] for ln in proc.stdout.splitlines() if "Thumbprint :" in ln]
+    assert shown == want[::-1], shown
 
 
 @pytest.mark.parametrize(
