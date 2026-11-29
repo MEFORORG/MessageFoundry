@@ -3593,3 +3593,92 @@ def test_a_hash_inside_a_string_is_not_a_comment(tmp_path: Path, value: str) -> 
     assert "note" in _cell_after_apply(rec), "the fixture splice did not parse"
     rc = main([str(_payload(tmp_path, [_cell_111()])), "--scorecard", str(rec), "--apply"])
     assert rc == 0
+
+
+# --- BACKLOG #5867: a declared repair may omit the optional prose, and holds every other field ----
+#
+# `main` lets a repair omit `reviewed_by`, and its byte-identity loop reads an omitted `residual` as
+# the record's. `render` read both from the payload alone, so the omission wrote no key and the
+# key-set guard refused the repair as field loss. The carry keeps the record's value. It is bought
+# by holding every field a repair does not re-point to the record.
+
+
+def _repair_111(**over: object) -> dict:
+    """A declared repair of `1.1.1` that re-points its anchors and restates nothing optional."""
+    cell = _cell_111(anchor_repair=True, anchor_repaired_at="2026-08-12", **over)
+    for field in ("reviewed_by", "residual"):
+        if field not in over:
+            del cell[field]
+    return cell
+
+
+def test_a_repair_that_omits_the_optional_prose_keeps_the_records_values(tmp_path: Path) -> None:
+    rec = _record(tmp_path)
+    rc = main([str(_payload(tmp_path, [_repair_111()])), "--scorecard", str(rec), "--apply"])
+    assert rc == 0
+    got = _cell_after(rec)
+    assert got["reviewed_by"] == _RB_FIXTURE
+    assert got["residual"] == "a control exists but ships off"
+    assert got["evidence"][0]["line"] == 11
+
+
+def test_a_repair_of_an_na_cell_that_omits_its_residual_keeps_the_rationale(
+    tmp_path: Path,
+) -> None:
+    """The `na` rationale check read the payload alone too, so it refused the omission."""
+    rec = _record(tmp_path)
+    repair = {
+        **_naked_543(),
+        "decision_closed": True,
+        "decision_closed_by": "owner",
+        "anchor_repair": True,
+        "anchor_repaired_at": "2026-08-12",
+        "evidence": [{"path": "messagefoundry/m.py", "line": 31, "expect": "_no_scan"}],
+    }
+    repair.pop("residual", None)
+    repair.pop("reviewed_by", None)
+    rc = main([str(_payload(tmp_path, [repair])), "--scorecard", str(rec), "--apply"])
+    assert rc == 0
+    got = _cell_after(rec, "5.4.3")
+    assert got["residual"] == "enterprise-provided control, outside the declared scope"
+    assert got["reviewed_by"] == _RB_OWNER
+
+
+@pytest.mark.parametrize("field", ["residual", "reviewed_by"])
+def test_a_repair_that_states_an_empty_optional_field_is_still_refused(
+    tmp_path: Path, field: str
+) -> None:
+    """Only an omission is carried. A stated empty value over a non-empty one is a change."""
+    rec = _record(tmp_path)
+    before = rec.read_bytes()
+    repair = _repair_111(**{field: ""})
+    rc = main([str(_payload(tmp_path, [repair])), "--scorecard", str(rec), "--apply"])
+    assert rc == 1
+    assert rec.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "over",
+    [
+        {"level": 2},
+        {"posture": "a new posture"},
+        {"decision_closed": True},
+        {"decision_closed_verdict": "na"},
+    ],
+    ids=["level", "posture-added", "closure-added", "closure-key-added"],
+)
+@pytest.mark.parametrize("restated", [False, True], ids=["omitted", "restated"])
+def test_a_repair_holds_every_field_it_does_not_re_point_to_the_record(
+    tmp_path: Path, over: dict, restated: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """THE PRICE OF THE CARRY. A repair re-points anchors; it must not change the level, add a
+    posture or close the cell, whether or not it restates the optional prose."""
+    rec = _record(tmp_path)
+    before = rec.read_bytes()
+    extra = {"reviewed_by": _RB_FIXTURE, "residual": "a control exists but ships off"}
+    repair = _repair_111(**over, **(extra if restated else {}))
+    rc = main([str(_payload(tmp_path, [repair])), "--scorecard", str(rec), "--apply"])
+    assert rc == 1
+    key = next(iter(over))
+    assert f"declared anchor_repair but {key!r} differs from the record" in capsys.readouterr().out
+    assert rec.read_bytes() == before

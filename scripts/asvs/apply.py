@@ -185,7 +185,8 @@ def toml_str(s: object) -> str:
 #: carried like any other key, so a payload that omits it keeps the record's value.
 _ORDERED = ("id", "level", "verdict", "residual", "last_verified", "verified_at", "reviewed_by")
 #: The ordered fields `render` omits when empty. Every other ordered field is always written, which
-#: is why `main` requires them; `reviewed_by` is required too unless the run is an anchor repair.
+#: is why `main` requires them; `reviewed_by` is required too unless the run is an anchor repair. A
+#: repair that omits either takes the record's value, which `main` fills in (BACKLOG #5867).
 _OPTIONAL_ORDERED = ("residual", "reviewed_by")
 
 #: AT LEAST these top-level keys carry free text. **NOT every field that can** -- `posture`,
@@ -967,10 +968,22 @@ def main(argv: list[str] | None = None) -> int:
     for c in payload:
         live = live_cells.get(c.get("id"), {})
         # An ANCHOR REPAIR re-points citations after the code moved; it must not touch anything else.
-        # Declaring it relaxes ONE guard -- `reviewed_by` need not be restated -- and buys that with
-        # byte-identity on every prose field, so an existing empty `reviewed_by` is preserved rather
-        # than invented. Any difference in verdict or prose refuses. The glyph scan still runs.
+        # Declaring it lets the payload omit `reviewed_by` and `residual`, and buys that by holding
+        # every field it does not re-point to the record, so an existing empty `reviewed_by` is
+        # preserved rather than invented. The glyph scan still runs.
         anchor_repair = bool(c.get("anchor_repair"))
+        if anchor_repair:
+            # AN OMITTED OPTIONAL FIELD TAKES THE RECORD'S VALUE HERE, ONCE, SO EVERY CHECK BELOW AND
+            # `render` SEE WHAT WILL BE WRITTEN (BACKLOG #5867). `render` reads these two from the
+            # payload alone and writes nothing for an absent one, so the key-set guard refused the
+            # omission as field loss, and the `na` rationale check refused an omitted `residual`.
+            # Only an absent key is filled: a stated empty value is a change, and is refused as one.
+            # A legacy plain-string `reviewed_by` is left in the record, where its own refusal names it.
+            for f in _OPTIONAL_ORDERED:
+                kept = live.get(f, _ABSENT)
+                legacy = f == "reviewed_by" and isinstance(kept, str) and bool(kept.strip())
+                if f not in c and kept is not _ABSENT and not legacy:
+                    c[f] = kept
         if live.get("anchor_repair"):
             # GATED ON THE RECORD, NOT ON THE PAYLOAD, and that is the whole correction. Gating on
             # both meant the note fired only where the flag was ALSO declared -- the rare path -- and
@@ -1008,6 +1021,28 @@ def main(argv: list[str] | None = None) -> int:
                     f"{c.get('id')}: declared anchor_repair but the verdict differs from the "
                     "record; that is a rescore, not a repair"
                 )
+            # EVERY OTHER FIELD IS HELD TOO (BACKLOG #5867). The set below names what this loop does
+            # not hold: what a repair re-points or dates, what the checks above already hold, and the
+            # controls `render` consumes. A key nobody listed is held by default: before this a repair
+            # could move the level, add a posture, or close the cell by setting `decision_closed`. An
+            # omitted key is carried by `render`, so it is held; a key the record lacks is a change.
+            not_held_here = {
+                "id",
+                "verdict",
+                "last_verified",
+                "verified_at",
+                _REPAIR_WITNESS,
+                *_PROSE_FIELDS,
+                *_SUBTABLES,
+                *_control_keys(),
+            }
+            for key in c:
+                if key not in not_held_here and not _held(key, c, live):
+                    problems.append(
+                        f"{c.get('id')}: declared anchor_repair but {_printable(repr(key))} differs "
+                        "from the record; a repair changes only its anchors, its dates and "
+                        "verified_at"
+                    )
         # THE REPAIR WITNESS IS THE PAYLOAD'S, AND IT NEVER MOVES BACKWARDS (BACKLOG #2865). A
         # declared repair must date itself, with a real date, not in the future, and no earlier
         # than the record's. Echoing the record's value, or omitting it, is no change. Only a
