@@ -32,6 +32,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -99,7 +100,11 @@ def this_host() -> str:
         timeout=TIMEOUT,
         check=True,
     )
-    return proc.stdout.strip()
+    host = proc.stdout.strip()
+    # An empty host would read as a legacy record, so every "names this PC" control would quietly
+    # test the legacy path instead.
+    assert host, f"Get-CoordHost printed no host\n{proc.stderr}"
+    return host
 
 
 def activity(sandbox: Path, **over: object) -> dict:
@@ -479,21 +484,37 @@ class TestABoxOnAnotherPcIsNotPairedWithThisPcsProbes:
     ) -> None:
         """Not counting the fence must not stop it vetoing: a record this PC does see is still a
         reason to leave the box alone, on any host. It is counted only for this PC's seat. Pre-fix:
-        the veto was counted for another PC's seat too (Signals 2). The fresh half-written record's
-        veto is never counted on any host, so `test_a_fresh_unreadable_registry_record_vetoes` above
-        covers it."""
+        the veto was counted for another PC's seat too (Signals 2).
+
+        Not covered here: the fresh half-written record's veto (UNPARSED-REGISTRY) for a seat on
+        another PC. `test_a_fresh_unreadable_registry_record_vetoes` above runs it only for the
+        fixture's legacy record, which reads as this PC's."""
         write_seat_record(sandbox, host=this_host() if here else "ANOTHER-PC-0001")
         write_heartbeat(sandbox, age_hours=48)
         sessions = sandbox / "root" / "sessions"
         sessions.mkdir(parents=True)
-        # LIVE: this test's own process, registered now. UNREADABLE: the record names the session
-        # but carries no pid, so the fence cannot be evaluated.
-        rec: dict[str, object] = {"sessionId": "abcd1234", "startedAt": 0}
-        if state == "LIVE":
-            rec = {"pid": os.getpid(), "sessionId": "abcd1234", "startedAt": _now_ms()}
-        (sessions / "2.json").write_text(json.dumps(rec), encoding="utf-8")
-        a = activity(sandbox, SessionId="abcd1234", RepoHint=str(sandbox / "nope"))
+        sleeper: subprocess.Popen[bytes] | None = None
+        try:
+            # UNREADABLE: the record names the session but carries no pid, so the fence cannot be
+            # evaluated. LIVE: a process started just now and registered now, as
+            # tests/test_seat_worktree_lock.py's live_record does, so it reads LIVE whatever start
+            # skew the fence allows.
+            rec: dict[str, object] = {"sessionId": "abcd1234", "startedAt": 0}
+            if state == "LIVE":
+                sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(240)"])
+                rec = {"pid": sleeper.pid, "sessionId": "abcd1234", "startedAt": _now_ms()}
+            (sessions / "2.json").write_text(json.dumps(rec), encoding="utf-8")
+            a = activity(sandbox, SessionId="abcd1234", RepoHint=str(sandbox / "nope"))
+        finally:
+            if sleeper is not None:
+                sleeper.kill()
+                sleeper.wait()
         assert a["FenceState"] == state, a
+        if state == "UNREADABLE":
+            # Exactly the registry's answer. The catch path also reports UNREADABLE, but with a
+            # longer Why line, so this tells the record that was read from an exception.
+            why = a["Why"] if isinstance(a["Why"], list) else [a["Why"]]
+            assert "fence=UNREADABLE" in why, a
         assert a["FenceVeto"] is True, a
         assert a["Veto"] is True, a
         assert a["Signals"] == (2 if here else 1), a  # the fence counts only here
