@@ -1260,16 +1260,22 @@ IDE_SITES: dict[str, Site] = {
     ),
     "ide/src/promote.ts": Site(1, OPERATOR, _IDE_WORKSPACE),
     "ide/src/securityEditorModel.ts": Site(
-        5,
+        4,
         OPERATOR,
-        "Every join runs only after securityConfigTarget has refused an untrusted workspace, so each "
-        "part is the workspace folder, the messagefoundry.serviceConfig setting from user settings "
-        "or from a workspace the operator has trusted, or a component of the path those two "
-        "resolve to, a user value spelled with a non-ASCII case variant of the folder included. "
-        "The folders on a user-set path outside the workspace folder, and on their real paths, are "
-        "joined one at a time to read their real path and file id, and nothing is opened through "
-        "them (BACKLOG #8237 item 16). "
-        "Not guarded: the containment and link checks run on the joined path. "
+        "Every join runs only after securityConfigTarget has refused an untrusted workspace. Two "
+        "resolve the workspace folder and, against it, the messagefoundry.serviceConfig value: the "
+        "user's, the default, or that of a workspace the operator has trusted. The other two start at "
+        "the workspace folder or, for a user-set path placed outside it, at the folder that holds the "
+        "window's .code-workspace file. They add components of that resolved path, a user value "
+        "spelled with a non-ASCII case variant of the workspace folder included, or of the real path "
+        "of a folder on it, where reachesWorkspace in workspaceContainment.ts placed the value. "
+        "noLinkBelow adds them one at a time to lstat each, until one is a link, is missing or cannot "
+        "be read, then reads the real path of the deepest one that exists, and opens nothing through "
+        "them. The last join rebuilds the path from them. The CLI is handed that path to read and "
+        "write, or the resolved value itself when it was placed by file id alone, or when it is "
+        "user-set and was placed inside neither folder. "
+        "Not guarded: the containment and link checks run on paths already joined, and a user-set "
+        "path placed inside neither folder gets no link check. "
         "The rules are in the securityConfigTarget docblock (BACKLOG #5411).",
     ),
     "ide/src/sourceControl.ts": Site(
@@ -1308,18 +1314,37 @@ IDE_SITES: dict[str, Site] = {
         "storage root for a log line and opens nothing (BACKLOG #5409).",
     ),
     "ide/src/workspaceContainment.ts": Site(
-        11,
+        15,
         GUARDED,
         "The containment checks themselves. resolveInsideWorkspace refuses a setting whose spelling, "
-        "and then whose real path, relative to the workspace climbs out or is absolute. "
+        "and then whose real path, is outside the workspace folder, and otherwise returns the path it "
+        "resolved. realpathOfNearestExisting appends missing components to an existing ancestor's "
+        "real path. "
         "containedPathSetting resolves a workspace value only to compare its spelling with the "
-        "folder, and drops it when it is outside. committedRelativePath resolves a value only to "
-        "return it relative to the folder, and refuses one outside it by spelling. "
+        "folder, and drops it when it is outside or, on a Windows host, has a Win32 device prefix. "
+        "committedRelativePath resolves a value only to return it relative to the folder, and refuses "
+        "one outside it by spelling. "
         "escapesUnderCaseVariant resolves a value spelled outside only by a non-ASCII case, reads "
         "real paths and file ids to compare the folder it names with the workspace, and joins the "
-        "rest of the value onto the workspace only to run escapesByLink on it again, which ends in "
-        "resolveInsideWorkspace's real-path check. realpathOfNearestExisting appends missing "
-        "components to an existing ancestor's real path. None opens a file.",
+        "rest of the value onto the workspace only to run escapesByLink on it again, which refuses it "
+        "or ends in resolveInsideWorkspace's real-path check. "
+        "escapesByRealLocation, on a Windows host only, resolves a value spelled outside the folder, "
+        "after it has refused a device prefix. That value is never the workspace's, which "
+        "containedPathSetting has dropped. Before its own reads it refuses a server, share, folder or "
+        "file name that ends in a dot or a space or holds a colon, and a folder or file name that is "
+        "a device name. Where reachesWorkspace cannot read the placement, it refuses. Where the value is "
+        "placed inside the folder, it joins the segments below the folder onto the workspace only to "
+        "run escapesByLink on them, as above. A value placed outside is not checked further. "
+        "prefixOf joins the root and leading segments of a value's path, or of the real path of such "
+        "a prefix, for reachesWorkspace to read. The other caller of reachesWorkspace, "
+        "securityConfigTarget in securityEditorModel.ts, has by then refused an untrusted workspace, "
+        "a value spelled outside that the workspace set and, on Windows, a name of those kinds below the "
+        "path's root. The names on a real path are not checked before they are read, and a link on "
+        "the value's path, one the repository holds included, can choose them: a value that such a "
+        "link leads outside is placed outside, and the link is not checked, as the reachesWorkspace "
+        "docblock says (BACKLOG #5404, #8339 item 1). "
+        "This file reads the joined paths only for their real path, lstat or file id, which can reach "
+        "a share; it reads and writes no file content.",
         "ide/src/workspaceContainment.ts::return isWithin(root, target) ? logical : undefined",
     ),
 }
