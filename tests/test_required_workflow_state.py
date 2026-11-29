@@ -918,45 +918,110 @@ def test_a_pathless_entry_alone_is_not_the_zero_shape(
         assert f"{_UNCHECKED} {name}: " in err, err
 
 
+#: Characters that pass for others or for nothing: a zero-width space, a Hangul filler (a letter),
+#: a Braille blank (a symbol), a division slash, and a Cyrillic small a.
+_ZWSP, _FILLER, _BLANK, _SLASH, _CYRILLIC_A = map(chr, (0x200B, 0x3164, 0x2800, 0x2215, 0x0430))
+
+
 @pytest.mark.parametrize(
-    "fault",
+    ("template", "scope"),
     [
-        pytest.param(
-            {"path": "/.github/workflows/{name}", "state": "disabled_manually"}, id="slash"
-        ),
-        pytest.param(
-            {"path": ".github/workflows/{name}\u200b", "state": "disabled_manually"}, id="zwsp"
-        ),
-        pytest.param(
-            {"path": ".GITHUB\\workflows\\{upper}", "state": "disabled_manually"}, id="case-and-sep"
-        ),
-        pytest.param(
-            {"path": ".github/workflows/\u0430{tail}", "state": "disabled_manually"},
-            id="non-ascii-letter",
-        ),
-        pytest.param({"path": ".github/workflows/{name}", "state": None}, id="malformed-state"),
-        pytest.param(
-            {"path": " .github/workflows/{name}", "state": "disabled_manually"},
-            id="malformed-padded-path",
-        ),
+        pytest.param("/.github/workflows/{name}", "all", id="slash"),
+        pytest.param(".github/workflows/{name}" + _ZWSP, "all", id="zwsp"),
+        pytest.param(".github/workflows/{name}" + _FILLER, "all", id="hangul-filler"),
+        pytest.param(".github/workflows/{name}" + _BLANK, "all", id="braille-blank"),
+        pytest.param(".github/workflows" + _SLASH + "{name}", "all", id="division-slash"),
+        pytest.param(".GITHUB\\workflows\\{upper}", "all", id="case-and-sep"),
+        pytest.param(".github/workflows/" + _CYRILLIC_A + "{tail}", "all", id="non-ascii-letter"),
+        pytest.param(".github/workflows/{name}@refs/heads/main", "all", id="ref-suffix"),
+        pytest.param(".github/workflows/{stem}%252E{ext}", "all", id="double-percent"),
+        pytest.param(".github/workflows/{name} ", "one", id="trailing-space"),
+        pytest.param(".github/workflows/{name}@main", "one", id="at-suffix"),
+        pytest.param(".github/workflows/.{upper}", "one", id="dot-and-case"),
     ],
 )
-def test_a_fault_that_may_be_an_active_file_leaves_it_not_checked(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fault: dict[str, object]
+def test_a_refused_path_that_may_be_an_active_file_leaves_it_not_checked(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], template: str, scope: str
 ) -> None:
-    """Review round-858933ea03 gap 3: the fault may be the true record, so "active" is a guess.
+    """Review round-858933ea03 gap 3, and round-7e0d03c6aa findings 1 to 3 and 6.
 
-    Counting the file as checked and active would understate what the run could not read.
+    The refused record may be the true one, listed disabled, so counting the file as checked and
+    active would be a guess. A path compared by name marks only the file it names; any other may
+    be a spelling of any file.
     """
     entries = _active_entries()
     name = Path(str(entries[0]["path"])).name
-    path = str(fault["path"]).format(name=name, upper=name.upper(), tail=name[1:])
+    stem, dot, ext = name.rpartition(".")
+    assert dot, name
+    path = template.format(name=name, upper=name.upper(), tail=name[1:], stem=stem, ext=ext)
+    odd = {"path": path, "state": "disabled_manually"}
+    _stub_gh(monkeypatch, json.dumps([{"workflows": [*entries, odd]}]))
+    assert main(["--repo", "owner/name"]) == 2
+    out, err = capsys.readouterr()
+    assert f"{_UNCHECKED} {name}: " in err, err
+    total = len(required_contexts())
+    hidden = total if scope == "all" else _contexts_owned_by(name)
+    assert f"checked {total - hidden} of {total} " in out, out
+    assert "belong to active workflows" not in out, out
+
+
+@pytest.mark.parametrize(
+    ("template", "scope"),
+    [
+        pytest.param(".github/workflows/nightly {name}", "one", id="holds-the-name"),
+        pytest.param(".github/workflows/" + chr(0x6D4B) + ".yml", "all", id="non-ascii"),
+    ],
+)
+def test_a_stray_that_may_spell_a_disabled_file_names_it_not_checked(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], template: str, scope: str
+) -> None:
+    """The fold's chosen over-match, round-7e0d03c6aa finding 4: the safe direction, still exit 2.
+
+    A stray that holds a required file's name, or that cannot be compared by name at all, may be
+    that file's true record, so the disabled state is not printed as read.
+    """
+    entries = _active_entries()
+    name = Path(str(entries[0]["path"])).name
+    entries[0] = {**entries[0], "state": "disabled_manually"}
+    odd = {"path": template.format(name=name), "state": "active"}
+    _stub_gh(monkeypatch, json.dumps([{"workflows": [*entries, odd]}]))
+    assert main(["--repo", "owner/name"]) == 2
+    out, err = capsys.readouterr()
+    assert f"{_UNCHECKED} {name}: " in err, err
+    assert "[state='disabled_manually']" not in err, err
+    total = len(required_contexts())
+    hidden = total if scope == "all" else _contexts_owned_by(name)
+    assert f"checked {total - hidden} of {total} " in out, out
+
+
+@pytest.mark.parametrize(
+    ("fault", "scope"),
+    [
+        pytest.param({"path": ".github/workflows/{name}", "state": None}, "one", id="bad-state"),
+        pytest.param(
+            {"path": " .github/workflows/{name}", "state": "disabled_manually"},
+            "all",
+            id="padded-path",
+        ),
+    ],
+)
+def test_a_malformed_record_that_may_be_an_active_file_leaves_it_not_checked(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fault: dict[str, object],
+    scope: str,
+) -> None:
+    """Review round-858933ea03 gap 3, for a malformed entry rather than a refused path."""
+    entries = _active_entries()
+    name = Path(str(entries[0]["path"])).name
+    path = str(fault["path"]).format(name=name)
     _stub_gh(monkeypatch, json.dumps([{"workflows": [*entries, {**fault, "path": path}]}]))
     assert main(["--repo", "owner/name"]) == 2
     out, err = capsys.readouterr()
     assert f"{_UNCHECKED} {name}: " in err, err
     total = len(required_contexts())
-    assert f"checked {total - _contexts_owned_by(name)} of {total} " in out, out
+    hidden = total if scope == "all" else _contexts_owned_by(name)
+    assert f"checked {total - hidden} of {total} " in out, out
 
 
 def test_a_pathless_fault_leaves_every_file_not_checked(

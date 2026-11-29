@@ -38,11 +38,9 @@ import json
 import re
 import subprocess
 import sys
-import unicodedata
 from collections.abc import Collection
 from pathlib import Path
 from typing import NamedTuple
-from urllib.parse import unquote
 
 _ROOT = Path(__file__).resolve().parents[2]
 
@@ -167,44 +165,51 @@ def _direct_workflow_file(path: str) -> str | None:
 #: The reach of a fault that can stand for no direct workflow file.
 _NOWHERE = ""
 
+#: The one prefix under which a refused path is compared by name rather than standing for any file.
+_DIRECT_PREFIX = ".github/workflows/"
 
-def _loose_key(path: str) -> str | None:
-    """The filename a refused or malformed path may spell, folded; ``None`` where it spells none.
 
-    This decides only which file a FAULT may stand for, never which file a record is: a path is
-    still read only through ``_direct_workflow_file``. So the fold errs towards a match. It decodes
-    percent escapes, folds compatibility forms and case, drops control, format, space and combining
-    characters, reads a backslash as a separator, drops leading dots, and takes the last segment.
-    Each character still outside ASCII becomes ``?``, which ``_may_name`` matches against any
-    character, so a lookalike letter cannot pass for another file.
+def _skeleton(text: str) -> str:
+    """``text`` with case folded and everything but ASCII letters and digits dropped."""
+    return "".join(ch for ch in text.casefold() if ch.isascii() and ch.isalnum())
+
+
+def _refused_reach(path: str) -> str | None:
+    """The reach of a path ``_direct_workflow_file`` refused: one name's skeleton, or any file.
+
+    A path is compared by name only where it is ``.github/workflows/`` plus one segment of
+    printable ASCII with no percent sign or backslash, since either may encode another character.
+    Anything else may be a spelling of any file, at least because a lookalike or invisible
+    character cannot be told from the one it imitates. So a non-ASCII stray marks every required
+    file not checked, which is the safe direction: the run exits 2 either way.
     """
-    text = unicodedata.normalize("NFKD", unquote(path))
-    text = "".join(ch for ch in text if unicodedata.category(ch)[0] not in "CZM")
-    segments = [part.lstrip(".") for part in text.replace("\\", "/").split("/")]
-    named = [part for part in segments if part]
-    if not named:
+    rest = path.removeprefix(_DIRECT_PREFIX)
+    if (
+        rest == path
+        or not (rest.isascii() and rest.isprintable())
+        or any(ch in rest for ch in "/\\%")
+    ):
         return None
-    return "".join(ch if ch.isascii() else "?" for ch in named[-1].casefold())
+    return _skeleton(rest) or None
 
 
 def _may_name(reach: str | None, name: str) -> bool:
-    """Whether a fault of this reach may stand for the direct workflow file ``name``."""
+    """Whether a fault of this reach may stand for the direct workflow file ``name``.
+
+    By name, it may wherever its skeleton CONTAINS the file's, so padding, case, punctuation and a
+    suffix such as ``@main`` all still match. That over-matches a stray whose name holds a required
+    file's name, such as ``nightly ci.yml`` for ``ci.yml``, and names that file not checked.
+    """
     if reach is None:
         return True
-    key = _loose_key(name)
-    return (
-        reach != _NOWHERE
-        and key is not None
-        and len(reach) == len(key)
-        and all(have in ("?", want) for have, want in zip(reach, key, strict=True))
-    )
+    return reach != _NOWHERE and _skeleton(name) in reach
 
 
 class _Fault(NamedTuple):
     """An entry that could not be read safely, and which file it may stand for."""
 
     error: RuntimeError
-    #: The ``_loose_key`` of the one file it may spell, ``_NOWHERE`` for none, ``None`` for any.
+    #: The skeleton of the one file it may spell, ``_NOWHERE`` for none, ``None`` for any.
     reach: str | None
 
 
@@ -232,8 +237,8 @@ def _malformed_reach(entry: object) -> str | None:
         name = _direct_workflow_file(path)
     except RuntimeError as exc:
         _entry_fault_only(exc)
-        return _loose_key(path)
-    return _NOWHERE if name is None else _loose_key(name)
+        return _refused_reach(path)
+    return _NOWHERE if name is None else _skeleton(name) or None
 
 
 def _workflow_states(
@@ -277,7 +282,7 @@ def _workflow_states(
         except RuntimeError as exc:
             _entry_fault_only(exc)
             # The message names the path, so a page shift's repeat with another state prints once.
-            faults.setdefault(repr(exc), _Fault(exc, _loose_key(path)))
+            faults.setdefault(repr(exc), _Fault(exc, _refused_reach(path)))
             continue
         if name is None:
             continue
@@ -299,19 +304,32 @@ def _print_unread(exc: BaseException) -> None:
     )
 
 
+def _classify(read: _Read, workflow: str) -> list[str] | None:
+    """The states ``workflow`` was READ with, ``[]`` where absent, or ``None`` where not checked.
+
+    A file is read when no fault may stand for it and its records agree on whether it can run.
+    """
+    listed = read.records.get(workflow, [])
+    if any(_may_name(fault.reach, workflow) for fault in read.faults):
+        return None
+    if _RUNNABLE in listed and len(listed) > 1:
+        return None
+    return listed
+
+
 def _report(contexts: list[str], resolved: dict[str, tuple[str, str] | None], read: _Read) -> int:
     """Classify each required file once, print, and return the exit code.
 
-    A file is READ when no fault may stand for it and its records agree on whether it can run: it
-    is absent with none, active with only ``active``, and a finding with only other states. Anything
-    else is NOT CHECKED, and never called absent, active or disabled. Findings print first, then the
-    faults, then the files not checked, because GitHub caps a step's error annotations: with no
+    A file read is absent with no state, active with only ``active``, and a finding with only other
+    states. One not checked is never called absent, active or disabled. Findings print first, then
+    the faults, then the files not checked, because GitHub caps a step's error annotations: with no
     finding, the first annotation is a fault.
     """
     unreachable: list[str] = []
     unresolved: list[str] = []
     #: ``{workflow: [context, ...]}``, one annotation per file rather than per context.
     unchecked: dict[str, list[str]] = {}
+    verdicts: dict[str, list[str] | None] = {}
     checked = 0
     for ctx in contexts:
         where = resolved[ctx]
@@ -319,9 +337,10 @@ def _report(contexts: list[str], resolved: dict[str, tuple[str, str] | None], re
             unresolved.append(ctx)
             continue
         workflow = where[0]
-        listed = read.records.get(workflow, [])
-        hidden = any(_may_name(fault.reach, workflow) for fault in read.faults)
-        if hidden or (_RUNNABLE in listed and len(listed) > 1):
+        if workflow not in verdicts:
+            verdicts[workflow] = _classify(read, workflow)
+        listed = verdicts[workflow]
+        if listed is None:
             unchecked.setdefault(workflow, []).append(ctx)
             continue
         if not listed:
