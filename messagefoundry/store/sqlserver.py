@@ -14095,12 +14095,12 @@ class SqlServerStore(ServerCipherWalk):
         A pass-through completion marker is skipped the same way (:data:`_NOT_PT_MARKER`, #1580).
         ``audit``'s row commits with the replay (BACKLOG #2624).
 
-        BACKLOG #5730: the message's rows that are not ``pending`` are locked first under
-        ``UPDLOCK``, one keyed read at a time in ``seq`` order, then its finalize applock is taken,
-        and only then is the ``stuck`` count read, ``inflight`` included. The reasons, and why a
-        ``pending`` row is left unlocked until the UPDATE, are :meth:`PostgresStore.replay`'s; the
-        order is the one the other writers take (rows, then the applock, then the message row). The
-        re-queue count is the UPDATE's OUTPUT rowset, never
+        BACKLOG #5730: the message's queue rows are locked first under ``UPDLOCK``, one keyed read
+        at a time in ``seq`` order, then its finalize applock is taken, and only then is the
+        ``stuck`` count read, ``inflight`` included. The reasons, and why a ``pending`` row is
+        locked too, are :meth:`PostgresStore.replay`'s; the order is the one the other writers take
+        (rows, then the applock, then the message row). A row inserted after the plain read is not
+        locked by it, and the UPDATE can still meet one while it holds the applock. The re-queue count is the UPDATE's OUTPUT rowset, never
         ``cursor.rowcount``, which ``SET NOCOUNT ON`` would turn to -1, a nonzero count that would
         flip the status and write a ``replayed`` event for a replay that re-queued nothing."""
         audit = require_mutation_audit(audit, "store.replay")  # BACKLOG #5069
@@ -14110,10 +14110,7 @@ class SqlServerStore(ServerCipherWalk):
                 async with self._cursor(conn) as cur:
                     # A plain read names the rows (it takes no lock under RCSI); each is then
                     # locked by id in seq order, the order a FIFO lane's batch locks them in.
-                    await cur.execute(
-                        "SELECT id, seq FROM queue WHERE message_id=? AND status <> ?",
-                        (message_id, OutboxStatus.PENDING.value),
-                    )
+                    await cur.execute("SELECT id, seq FROM queue WHERE message_id=?", (message_id,))
                     for row_id, _seq in sorted(await cur.fetchall(), key=lambda r: r[1]):
                         await cur.execute(
                             "SELECT id FROM queue WITH (UPDLOCK, ROWLOCK) WHERE id=?", (row_id,)
@@ -14715,15 +14712,18 @@ class SqlServerStore(ServerCipherWalk):
                     requeued = await cur.fetchall()
                     count = len(requeued)
                     message_ids = sorted({r[0] for r in requeued})
+                    # The events first, as cancel_queued writes its own, so no finalize applock
+                    # is held while each detail is sealed.
+                    for message_id in message_ids:
+                        await self._event(
+                            cur, message_id, "replayed", None, "dead-letter replay", now
+                        )
                     if message_ids:
                         await self._lock_finalize_batch(cur, message_ids)
                     for message_id in message_ids:
                         await cur.execute(
                             "UPDATE messages SET status=?, error=NULL WHERE id=? AND status=?",
                             (MessageStatus.ROUTED.value, message_id, MessageStatus.ERROR.value),
-                        )
-                        await self._event(
-                            cur, message_id, "replayed", None, "dead-letter replay", now
                         )
                     await self._append_operator_audit(cur, written, audit, count)
                     await self._commit(conn)

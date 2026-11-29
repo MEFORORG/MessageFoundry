@@ -115,9 +115,8 @@ async def test_postgres_locks_rows_then_finalize_before_it_counts() -> None:
     pg, _conn, calls, isolation = _postgres_fake(stuck=1, requeued=1)
     assert await pg.replay("m1", now=5.0, audit=no_operator_audit) == 1
     assert isolation == ["read_committed"]
-    assert calls[0] == (
-        "SELECT id FROM queue WHERE message_id=$1 AND status <> $2 ORDER BY seq FOR UPDATE"
-    )
+    # Every row, a pending one included, so the UPDATE never waits on a row under the finalize lock.
+    assert calls[0] == "SELECT id FROM queue WHERE message_id=$1 ORDER BY seq FOR UPDATE"
     assert calls[1] == "finalize-lock ['m1']"
     assert "COUNT(*)" in calls[2]
     status_writes = [c for c in calls if c.startswith("UPDATE messages SET status")]
@@ -150,7 +149,6 @@ class _SqlServerCursor:
 
     async def fetchall(self) -> list[Any]:
         if self._last.startswith("SELECT id, seq FROM queue"):
-            assert "status <> ?" in self._last
             return [("q2", 2), ("q1", 1)]
         if self._last.startswith("UPDATE queue"):
             return self.output

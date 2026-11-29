@@ -8975,17 +8975,19 @@ class PostgresStore(ServerCipherWalk):
         A pass-through completion marker is skipped the same way (:data:`_NOT_PT_MARKER`, #1580).
         ``audit``'s row commits with the replay (BACKLOG #2624).
 
-        BACKLOG #5730: the message's rows that are not ``pending`` are locked first, in ``seq``
-        order, then its finalize lock is taken, and only then is the ``stuck`` count read,
-        ``inflight`` included. A locked ``inflight`` row cannot finish and a locked ``done`` row
-        cannot be re-pended before the write, and no finalizer that read the queue before this
-        commit can write a terminal status over the one written here. A ``pending`` row is left
-        unlocked until the UPDATE, so a FIFO claim is held off it no longer than before. Whatever
-        it becomes before the count, the count reads; after the count, it was counted as stuck, so
-        the call stays in RECOVER, which never re-sends. The order is the one the other writers
-        take: rows, then the finalize lock, then the message row. The transaction is pinned to READ
-        COMMITTED, as the finalizer's is, because its statements wait on those locks and each must
-        then read what committed meanwhile (BACKLOG #5674)."""
+        BACKLOG #5730: the message's queue rows are locked first, in ``seq`` order, then its
+        finalize lock is taken, and only then is the ``stuck`` count read, ``inflight`` included. A
+        locked ``inflight`` row cannot finish and a locked ``done`` row cannot be re-pended before
+        the write, and no finalizer that read the queue before this commit can write a terminal
+        status over the one written here. The order is the one the other writers take: rows, then
+        the finalize lock, then the message row. A ``pending`` row is locked too, although a claim
+        or cancel of it could not end RECOVER: left unlocked, the UPDATE would lock it while holding
+        the finalize lock, and a cancel or completion holding that row and waiting on the finalize
+        lock would deadlock it. The cost is that a ``SKIP LOCKED`` claim passes over a locked
+        pending head for the whole transaction. A row inserted after the locking read is not locked
+        by it. The transaction is pinned to READ COMMITTED, as the finalizer's is, because its
+        statements wait on those locks and each must then read what committed meanwhile (BACKLOG
+        #5674)."""
         audit = require_mutation_audit(audit, "store.replay")  # BACKLOG #5069
         now = time.time() if now is None else now
         async with (
@@ -8994,9 +8996,7 @@ class PostgresStore(ServerCipherWalk):
             conn.transaction(isolation=_FINALIZE_ISOLATION),
         ):
             await conn.fetch(
-                "SELECT id FROM queue WHERE message_id=$1 AND status <> $2 ORDER BY seq FOR UPDATE",
-                message_id,
-                OutboxStatus.PENDING.value,
+                "SELECT id FROM queue WHERE message_id=$1 ORDER BY seq FOR UPDATE", message_id
             )
             await self._lock_finalize_batch(conn, (message_id,))
             stuck_row = await conn.fetchrow(
@@ -9476,6 +9476,10 @@ class PostgresStore(ServerCipherWalk):
                 destination_name,
             )
             message_ids = sorted({r["message_id"] for r in rows})
+            # The events first, as cancel_queued writes its own, so no finalize lock is held
+            # while each detail is sealed.
+            for message_id in message_ids:
+                await self._event(conn, message_id, "replayed", None, "dead-letter replay", now)
             if message_ids:
                 await self._lock_finalize_batch(conn, message_ids)
             for message_id in message_ids:
@@ -9485,7 +9489,6 @@ class PostgresStore(ServerCipherWalk):
                     message_id,
                     MessageStatus.ERROR.value,
                 )
-                await self._event(conn, message_id, "replayed", None, "dead-letter replay", now)
             await self._append_operator_audit(conn, written, audit, len(rows))
         return len(rows)
 

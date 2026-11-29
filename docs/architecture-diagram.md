@@ -530,12 +530,13 @@ is pending or in flight. One dead row is enough: the message shows `ERROR` even 
 Handler's delivery succeeded. While a delivery waits to retry, the message keeps the disposition it
 already has.
 
-**Replay works on queue rows.** A message replay first looks for dead or pending rows. If it finds
-any, it puts only those back and leaves the delivered rows alone. If it finds none, it sends the
-delivered rows again. The message then shows `RECEIVED` if an ingress row is waiting, and `ROUTED`
+**Replay works on queue rows.** A message replay first looks for dead, pending or in-flight rows.
+If it finds any, it puts only the dead and pending ones back and leaves the delivered and in-flight
+rows alone. If it finds none, it sends the delivered rows again. The message then shows `RECEIVED` if an ingress row is waiting, and `ROUTED`
 otherwise, because a routed row exists only after the Router ran. An `ERROR` recorded before
 ingress has no queue row. Neither does an `UNROUTED`, `FILTERED` or `NOT_DEPLOYED` message. A replay
-of any of these changes nothing, and the API answers 409.
+of any of these changes nothing, and the API answers 409. So does a replay of a message whose only
+unfinished row is still in flight.
 
 **An edit and resubmit makes a new message.** By default the edited body enters as a new `RECEIVED`
 message and takes the whole path again. When the operator names a target outbound Connection, the

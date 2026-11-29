@@ -18476,7 +18476,10 @@ class MessageStore:
         replay (BACKLOG #2624, :data:`OperatorAudit`)."""
         audit = require_mutation_audit(audit, "store.replay")  # BACKLOG #5069
         now = time.time() if now is None else now
-        async with AuditedWrite(now) as written, _writer_guard(self._db, self._lock):
+        # BEGIN IMMEDIATE (BACKLOG #5730): the count decides RECOVER or RE-SEND, so a writer in
+        # another process must not change one of the message's rows between it and the UPDATE.
+        # The asyncio lock covers only this process.
+        async with AuditedWrite(now) as written, _writer_txn(self._db, self._lock, immediate=True):
             cur = await self._db.execute(
                 "SELECT COUNT(*) AS n FROM queue WHERE message_id=? AND status IN (?, ?, ?)",
                 (

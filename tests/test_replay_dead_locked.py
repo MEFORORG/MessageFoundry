@@ -103,7 +103,7 @@ def _postgres_fake(returned: list[str]) -> tuple[PostgresStore, list[str], list[
 
     pg = PostgresStore.__new__(PostgresStore)
     pg._timed_acquire = acquire  # type: ignore[method-assign,assignment]
-    pg._event = AsyncMock()  # type: ignore[method-assign]
+    pg._event = AsyncMock(side_effect=lambda *a, **_k: calls.append(f"event {a[1]}"))  # type: ignore[method-assign]
     pg._lock_finalize_batch = lock  # type: ignore[method-assign,assignment]
     pg._append_operator_audit = AsyncMock()  # type: ignore[method-assign]
     return pg, calls, isolation
@@ -117,10 +117,10 @@ async def test_postgres_one_locked_write_names_the_messages_then_the_finalize_lo
     assert write.startswith("WITH picked AS (SELECT id FROM queue WHERE ")
     assert "ORDER BY seq FOR UPDATE)" in write and "RETURNING queue.message_id" in write
     assert not any("SELECT DISTINCT" in c for c in calls)
-    assert calls[1] == "finalize-lock ['m1', 'm2']"
-    assert [c for c in calls[2:] if c.startswith("UPDATE messages")] == calls[2:]
-    assert len(calls) == 4
-    assert [c.args[1] for c in pg._event.await_args_list] == ["m1", "m2"]  # type: ignore[attr-defined]
+    # The events before the finalize locks, so no lock is held while a detail is sealed.
+    assert calls[1:4] == ["event m1", "event m2", "finalize-lock ['m1', 'm2']"]
+    assert [c for c in calls[4:] if c.startswith("UPDATE messages")] == calls[4:]
+    assert len(calls) == 6
     assert pg._append_operator_audit.await_args.args[3] == 3  # type: ignore[attr-defined]
 
 
@@ -171,7 +171,7 @@ def _sqlserver_fake(output: list[tuple[str]]) -> tuple[SqlServerStore, list[str]
     ms._acquire = acquire  # type: ignore[method-assign]
     ms._cursor = cursor  # type: ignore[method-assign,assignment]
     ms._commit = AsyncMock()  # type: ignore[method-assign]
-    ms._event = AsyncMock()  # type: ignore[method-assign]
+    ms._event = AsyncMock(side_effect=lambda *a, **_k: calls.append(f"event {a[1]}"))  # type: ignore[method-assign]
     ms._lock_finalize_batch = lock  # type: ignore[method-assign,assignment]
     ms._append_operator_audit = AsyncMock()  # type: ignore[method-assign]
     return ms, calls
@@ -183,9 +183,9 @@ async def test_sqlserver_output_names_the_messages_then_the_finalize_lock() -> N
     assert calls[0].startswith("UPDATE queue SET status=?")
     assert " OUTPUT inserted.message_id WHERE " in calls[0]
     assert not any("SELECT DISTINCT" in c for c in calls)
-    assert calls[1] == "finalize-lock ['m1', 'm2']"
-    assert [c for c in calls[2:] if c.startswith("UPDATE messages")] == calls[2:]
-    assert len(calls) == 4
+    assert calls[1:4] == ["event m1", "event m2", "finalize-lock ['m1', 'm2']"]
+    assert [c for c in calls[4:] if c.startswith("UPDATE messages")] == calls[4:]
+    assert len(calls) == 6
     assert ms._append_operator_audit.await_args.args[3] == 3  # type: ignore[attr-defined]
 
 
