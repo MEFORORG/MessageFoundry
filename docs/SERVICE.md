@@ -592,69 +592,71 @@ the store key, and the secrets directory for the rest (see
 **To remove a variable from the machine-wide environment, take these steps in this order.**
 Removing the variable cannot be undone if it holds the only copy of a key: data under that key
 can then no longer be read, at least the encrypted columns and any backup archive sealed under it.
+Where step 2 names no new home for the variable, stop: this procedure does not cover it, and
+removing the variable with no new home may lose the value.
 
-1. Read the value from the machine-wide environment itself into an elevated shell, printing
-   nothing, for example
-   `$env:MEFOR_STORE_ENCRYPTION_KEY = [Environment]::GetEnvironmentVariable('MEFOR_STORE_ENCRYPTION_KEY', 'Machine')`.
+1. Read the value from the machine-wide environment itself into a plain variable in an elevated
+   shell, printing nothing, for example
+   `$value = [Environment]::GetEnvironmentVariable('MEFOR_STORE_ENCRYPTION_KEY', 'Machine')`.
    A shell's own copy may differ, at least where a user-scope variable of the same name overrides
-   it or the shell started before the value last changed. **If the registry value may have
-   changed since the host last started, stop here:** the running service may hold the earlier
-   value, and this page names no way to read it. Keep an offline copy of any key, written from
-   that shell straight to the offline medium without printing it, for the reason the paragraph
-   *While a list holds a value* below gives.
+   it or the shell started before the value last changed. Keep an offline copy of any key,
+   written from `$value` straight to the offline medium without printing it, for the reason the
+   paragraph *While a list holds a value* below gives. Close the shell once the steps are done.
+   For the store key under `[store].cipher_provider = "aesgcm"`, the default, also note the
+   `key_id` that `GET /security/posture` reports now, the fingerprint of the key the running
+   store uses (`active_key_id` in `messagefoundry/store/crypto.py`), and compare it with the
+   fingerprint of `$value`:
+   `[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Convert]::FromBase64String($value))).Substring(0,16).ToLower()`.
+   **If they differ, stop:** the running service holds a key other than the one you read, and
+   this page names no way to read it.
 2. Give the value its new home.
-   - **`MEFOR_STORE_ENCRYPTION_KEY`, only under `[store].cipher_provider = "aesgcm"`, the default,
-     and `[store].key_provider = "auto"`, the default, or `"env"`.** Those are the cases where the
-     variable is the active store key (`AutoKeyProvider` and `EnvKeyProvider` in
-     `messagefoundry/store/keyprovider.py`, reached from `_build_store_cipher` in
-     `messagefoundry/store/base.py`). From the step 1 shell, protect it into a key file as
+   - **`MEFOR_STORE_ENCRYPTION_KEY`, only under `[store].key_provider = "auto"`, the default, or
+     `"env"`.** Those two read the variable (`AutoKeyProvider` and `EnvKeyProvider` in
+     `messagefoundry/store/keyprovider.py`). In the step 1 shell, set
+     `$env:MEFOR_STORE_ENCRYPTION_KEY = $value`, protect it into a key file as
      [Protect the store encryption key at rest](#protect-the-store-encryption-key-at-rest-wp-11d)
-     says, without `--generate`, which would mint a different key. Point
-     `[store].encryption_key_file` at that file, set `[store].key_provider = "dpapi"`, which
-     reads the file and not the variable (`DpapiKeyProvider`), and clear the key from the shell
-     with `Remove-Item Env:MEFOR_STORE_ENCRYPTION_KEY`. Under any other cipher or key provider,
-     this page gives the variable no new home: do not change `[store].key_provider` there.
-   - **`MEFOR_STORE_ENCRYPTION_KEYS_RETIRED`:** this page gives it no new home. What still needs a
-     retired key, and until when, is in the `encryption_keys_retired` row of
-     [CONFIGURATION.md](CONFIGURATION.md#store--message-store--db). Do not remove it while
-     anything there still needs it.
+     says, without `--generate`, which would mint a different key, and clear it again with
+     `Remove-Item Env:MEFOR_STORE_ENCRYPTION_KEY`. Point `[store].encryption_key_file` at the
+     file and set `[store].key_provider = "dpapi"`, which reads the file and not the variable
+     (`DpapiKeyProvider`). Under any other key provider, step 2 names no new home.
+   - **`MEFOR_STORE_ENCRYPTION_KEYS_RETIRED`:** the shell of each command that needs it, never the
+     service, as [Protect the store encryption key at rest](#protect-the-store-encryption-key-at-rest-wp-11d)
+     says. Keep its offline copy for as long as the `encryption_keys_retired` row of
+     [CONFIGURATION.md](CONFIGURATION.md#store--message-store--db) says anything needs it.
    - **Any other variable:** where *What is refused* in
      [SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#store_key_in_service_environment-service_environment_unobservable-and-secret_in_service_environment-secrets-in-the-windows-services-environment)
-     sends it.
+     sends it. Where that section names no home for it, step 2 names none.
 3. Stop every service on the host that reads the variable, at least each engine service, remove
-   the variable, and restart the host. The next paragraph says why the host and not only the
-   service.
+   the variable, and restart the host. The paragraph that starts *A service takes its
+   environment* below says why the host and not only the service.
 4. Confirm the move only after the host restart, and only from what the engine reports through
-   its API, for example `GET /security/posture`. Do not read a start from the service state: the
-   next paragraph says why NSSM can show a refused engine as started. At least these hold:
+   its API. Do not read a start from the service state, for the reason that same paragraph gives.
    - **The posture and the serve-time loosening warning no longer name the variable**, under
      `store_key_in_service_environment` or `secret_from_outside_service_lists`. Their silence
      shows nothing where the engine did not find its service, at least where it names
      `service_environment_unobservable`. The engine never names a `MEFOR_VALUE_*` variable from
      the machine-wide environment, so for one of those this check shows nothing.
-   - **For the store key, in the case step 2 covers:** an engine whose API answers has opened its
-     store, and under `[store].key_provider = "dpapi"` a key file the service account cannot read
-     or unprotect refuses that open (`DpapiKeyProvider`, `load_protected_key` in
-     `messagefoundry/secrets_dpapi.py`). That holds only where `[store].encryption_key_file` is
-     set in the settings the service loads: without it, a keyless opt-out, at least
-     `[security].allow_unencrypted_phi = true` or `[security].encrypt_stored_data = false`, opens
-     the store with no key. It does not show that the file holds the key the data was written
-     under.
+   - **For the store key under `[store].cipher_provider = "aesgcm"`:** `GET /security/posture`
+     reports `encryption_enabled` true and the same `key_id` you noted in step 1, so the store
+     opened under the key it used before. A different `key_id`, or `encryption_enabled` false,
+     means it did not: stop the service before it writes more, and this page names no further
+     step. Under any other cipher, this page names no check that confirms the key file.
    - **For any other variable,** this page names no report that confirms its new home. A start
      does not show that a file you put in the secrets directory is read.
 
-If a start then refuses on the key file, back out by writing a new key file from the offline
-copy, in an elevated shell, printing nothing: set `MEFOR_STORE_ENCRYPTION_KEY` from the copy, run
-`messagefoundry protect-key --out <new path> --grant-account <the service account>`, clear the
-variable from the shell, point `[store].encryption_key_file` at the new path, and start the
-service. Do not put the key back into the machine-wide environment.
-
 A service takes its environment from the Service Control Manager, which reads the machine-wide
 environment when Windows starts, so until the host restarts the service may still start with the
-value you removed. The engine then no longer finds the variable in that registry key, so a secret
-it refuses there under `[security].enforcement = "enforce"` is no longer refused. Stop the service
-first because NSSM restarts a refused engine by itself, and that restart may start it holding the
-removed value. That Windows behaviour is not measured by this project.
+value you removed. Stop the service first because NSSM restarts a refused engine by itself, and
+that restart may start it holding the removed value; for the same reason the service can read as
+running while every start is refused. That Windows behaviour is not measured by this project.
+
+**If a start refuses on the store key file, or the host is lost, write the key into a new key file
+from the offline copy.** In an elevated shell on the host, printing nothing, set
+`MEFOR_STORE_ENCRYPTION_KEY` from the copy, run
+`messagefoundry protect-key --out <new path> --grant-account <the service account>`, clear the
+variable from the shell, and point `[store].encryption_key_file` at the new path. Where the
+refusal names a problem with the file's folder or its access, choose a path that avoids it. This
+page names no other way back.
 
 **While a list holds a value `serve` or `supervise` refused, edit it in the registry, never with
 `nssm get` or `nssm set`.** `nssm get` prints every value in the list, and `nssm set` takes the
@@ -970,8 +972,9 @@ NSSM environment.
   [store]
   encryption_key_file = "C:/ProgramData/MessageFoundry/store.key.dpapi"
   ```
-  Then **unset** `MEFOR_STORE_ENCRYPTION_KEY` (under `[store].key_provider = "auto"`, the default,
-  the env key takes precedence when both are set). Where that variable already holds the key your
+  Then **unset** `MEFOR_STORE_ENCRYPTION_KEY`, with `[store].key_provider` set to `"auto"`, the
+  default, or `"dpapi"`, the two that read the key file (`messagefoundry/store/keyprovider.py`);
+  under `"auto"` the env key takes precedence when both are set. Where that variable already holds the key your
   data is under, do not use `--generate`, which mints a different key: protect the key you hold,
   and if the variable is set in the machine-wide environment, follow the steps under *To remove a
   variable from the machine-wide environment* in [Start / stop / status](#start--stop--status), in
