@@ -325,11 +325,13 @@ def test_registered_command_runs_from_a_subdirectory(tmp_path):
 
 
 # --- The registered line, end to end: a hook's exit 2 reaches Codex as 2 where the outer shell
-# keeps it, and every fault path is at least as strict as main's: a PreToolUse fault inside the
-# bridge is a deny on exit 0, and one before it still exits non-zero, as on main.
+# keeps it, except on PreToolUse, where it is a deny on exit 0, and every fault path is at least as
+# strict as main's: a PreToolUse fault inside the bridge is a deny on exit 0, and one before it
+# still exits non-zero, as on main.
 
 _DENY = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny"}}
 _PAYLOAD = {"session_id": "x", "hook_event_name": "PreToolUse", "tool_name": "Bash"}
+_POST_PAYLOAD = {**_PAYLOAD, "hook_event_name": "PostToolUse"}
 
 
 def _py(source, **extra):
@@ -406,8 +408,8 @@ def _run_registered(tmp_path, shell, settings_text, payload=_PAYLOAD, venv=True)
     return _launch(_outer_argv(shell, command), root / "scripts/codex", payload)
 
 
-def _hooks(*handlers):
-    return json.dumps({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": list(handlers)}]}})
+def _hooks(*handlers, event="PreToolUse"):
+    return json.dumps({"hooks": {event: [{"matcher": "Bash", "hooks": list(handlers)}]}})
 
 
 _FAULTS = {
@@ -452,9 +454,20 @@ _BEFORE_DISPATCH = {"unparseable-payload", "no-venv"}
 @pytest.mark.skipif(shutil.which("pwsh") is None, reason="requires PowerShell")
 @pytest.mark.parametrize("shell", _outer_shells())
 def test_a_hooks_exit_2_reaches_codex_where_the_outer_shell_keeps_it(tmp_path, shell):
-    completed = _run_registered(tmp_path, shell, _hooks(_py("import sys; sys.exit(2)")))
+    completed = _run_registered(tmp_path, shell, _EXIT_2, _POST_PAYLOAD)
     # pwsh -Command reports a last native program's or script's exit 2 as 1; cmd and sh pass it on.
     assert completed.returncode == (1 if shell == "pwsh" else 2), completed.stderr
+
+
+@pytest.mark.skipif(shutil.which("pwsh") is None, reason="requires PowerShell")
+@pytest.mark.parametrize("shell", _outer_shells())
+def test_a_pre_tool_use_exit_2_is_a_deny_on_exit_0_through_every_outer_shell(tmp_path, shell):
+    """BACKLOG #5879: a bare exit 2 would reach Codex as 1 through pwsh -Command, so on PreToolUse
+    the bridge prints a deny instead."""
+    completed = _run_registered(tmp_path, shell, _hooks(_py("import sys; sys.exit(2)")))
+    assert completed.returncode == 0, completed.stderr
+    specific = json.loads(completed.stdout)["hookSpecificOutput"]
+    assert specific["permissionDecision"] == "deny", completed.stdout
 
 
 @pytest.mark.skipif(shutil.which("pwsh") is None, reason="requires PowerShell")
@@ -471,7 +484,8 @@ def test_a_deny_and_a_clean_run_exit_0(tmp_path, shell):
 # argument, the condition its 10-to-2 mapping uses; without the flag a hook's exit 2 exits 2, as on
 # main. The flag is argv, so neither a child nor an inherited environment carries it.
 
-_EXIT_2 = _hooks(_py("import sys; sys.exit(2)"))
+# On PostToolUse: on PreToolUse a hook's exit 2 is a deny on exit 0 (BACKLOG #5879).
+_EXIT_2 = _hooks(_py("import sys; sys.exit(2)"), event="PostToolUse")
 # A variable an ancestor could set; the block exit must not depend on the environment.
 _OLD_SENTINEL = {"MEFOR_CODEX_BLOCK_SENTINEL": "1"}
 _needs_pwsh = pytest.mark.skipif(shutil.which("pwsh") is None, reason="requires PowerShell")
@@ -502,24 +516,26 @@ def _assert_blocked(completed, code):
 
 @_needs_pwsh
 def test_the_registered_line_gives_2_for_a_hooks_exit_2(tmp_path):
-    _assert_blocked(_run_registered(tmp_path, "none", _EXIT_2), 2)
+    _assert_blocked(_run_registered(tmp_path, "none", _EXIT_2, _POST_PAYLOAD), 2)
 
 
 def test_a_direct_bridge_hook_gives_2_for_a_hooks_exit_2(tmp_path):
     root = _make_repo(tmp_path, _EXIT_2, venv=False)
-    _assert_blocked(_direct(root, "hook"), 2)
-    _assert_blocked(_direct(root, "hook", "--block-exit", "10"), 10)
+    _assert_blocked(_direct(root, "hook", payload=_POST_PAYLOAD), 2)
+    _assert_blocked(_direct(root, "hook", "--block-exit", "10", payload=_POST_PAYLOAD), 10)
 
 
 def test_the_retired_sentinel_variable_does_not_change_the_block_exit(tmp_path):
     root = _make_repo(tmp_path, _EXIT_2, venv=False)
-    _assert_blocked(_direct(root, "hook", **_OLD_SENTINEL), 2)
+    _assert_blocked(_direct(root, "hook", payload=_POST_PAYLOAD, **_OLD_SENTINEL), 2)
 
 
 @_needs_pwsh
 def test_invoke_ignores_an_inherited_environment(tmp_path):
     root = _make_repo(tmp_path, _EXIT_2)
-    _assert_blocked(_invoke_file(root, "--session-id", "x", "hook", **_OLD_SENTINEL), 2)
+    _assert_blocked(
+        _invoke_file(root, "--session-id", "x", "hook", payload=_POST_PAYLOAD, **_OLD_SENTINEL), 2
+    )
 
 
 _ARGV_CHILD = "import json, sys\nprint(json.dumps(sys.argv[1:]))\n"
@@ -545,7 +561,7 @@ def test_a_run_childs_block_exit_flags_pass_through_as_on_main(tmp_path, flags):
 
 def test_only_the_launchers_block_exit_is_honoured(tmp_path):
     root = _make_repo(tmp_path, _EXIT_2, venv=False)
-    _assert_blocked(_direct(root, "hook", "--block-exit", "0"), 2)
+    _assert_blocked(_direct(root, "hook", "--block-exit", "0", payload=_POST_PAYLOAD), 2)
 
 
 @_needs_pwsh
@@ -559,7 +575,7 @@ def test_invoke_forwards_a_single_argument_whole(tmp_path):
 @_needs_pwsh
 def test_invoke_with_a_flag_before_hook_gives_2(tmp_path):
     root = _make_repo(tmp_path, _EXIT_2)
-    _assert_blocked(_invoke_file(root, "--session-id", "x", "hook"), 2)
+    _assert_blocked(_invoke_file(root, "--session-id", "x", "hook", payload=_POST_PAYLOAD), 2)
 
 
 @_needs_pwsh

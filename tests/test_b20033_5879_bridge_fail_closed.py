@@ -356,10 +356,45 @@ def test_a_fault_deny_drops_an_earlier_allow(bridge, tmp_path):
     _assert_fault_deny(bridge, bridge.hook_output(tmp_path, _PRE_TOOL), "hook-failed")
 
 
-def test_a_hooks_exit_2_still_blocks_through_hook_output(bridge, tmp_path):
-    _write(tmp_path, {"hooks": {"PreToolUse": [{"hooks": [_exits(2)]}]}})
+def _exits_2_saying(text: str) -> dict:
+    source = f"import sys; sys.stderr.write({text!r}); sys.exit(2)"
+    return {"type": "command", "command": sys.executable, "args": ["-c", source]}
+
+
+def _block_deny(result: dict, reason: str) -> None:
+    assert result == {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }
+
+
+def test_a_hooks_exit_2_is_a_deny_with_its_own_reason(bridge, tmp_path):
+    allow = _prints('{"hookSpecificOutput": {"permissionDecision": "allow"}}')
+    _write(tmp_path, _pre_tool(allow, _exits_2_saying("  guard says no\n")))
+    _block_deny(bridge.hook_output(tmp_path, _PRE_TOOL), "guard says no")
+
+
+@pytest.mark.parametrize("stderr", ["", " \n"], ids=["silent", "blank"])
+def test_a_silent_hooks_exit_2_is_a_deny_with_the_fixed_reason(bridge, tmp_path, stderr):
+    _write(tmp_path, _pre_tool(_exits_2_saying(stderr)))
+    _block_deny(bridge.hook_output(tmp_path, _PRE_TOOL), bridge._BLOCK_REASON)
+
+
+@pytest.mark.parametrize("event", ["PostToolUse", "PermissionRequest", "Stop"])
+def test_a_hooks_exit_2_elsewhere_still_blocks(bridge, tmp_path, event):
+    _write(tmp_path, {"hooks": {event: [{"hooks": [_exits(2)]}]}})
+    payload = {"session_id": "x", "hook_event_name": event, "tool_name": "Bash"}
     with pytest.raises(bridge.HookBlocked):
-        bridge.hook_output(tmp_path, _PRE_TOOL)
+        bridge.hook_output(tmp_path, payload)
+
+
+def test_main_prints_an_exit_2_deny_and_exits_0(tmp_path):
+    completed = _main(tmp_path, _pre_tool(_exits_2_saying("guard says no")))
+    assert completed.returncode == 0, completed.stderr
+    _block_deny(json.loads(completed.stdout), "guard says no")
 
 
 def test_a_clean_pre_tool_use_run_is_unchanged(bridge, tmp_path):

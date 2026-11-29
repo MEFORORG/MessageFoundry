@@ -87,7 +87,10 @@ assumed behaviour is that Codex treats an exit other than 0 or 2 as a
 non-blocking error, so the event is not blocked: such a PreToolUse fault lets
 the tool run, a PostToolUse fault loses the event's feedback, and an event with
 no tool, such as Stop or UserPromptSubmit, proceeds.
-On any event but SessionStart, a hook's deliberate exit 2 leaves the registered
+On PreToolUse, a hook's deliberate exit 2 is a deny on exit 0, whose
+`permissionDecisionReason` is what the hook wrote to stderr, stripped, or a
+fixed reason when it wrote nothing; what earlier hooks returned is dropped. On
+any other event but SessionStart, it leaves the registered
 line as 2 when it is run directly, because `invoke.ps1` ends its process with 2 for it.
 Whether Codex's own launcher keeps that 2 is unverified; an outer
 `pwsh -Command` shell would report it as 1.

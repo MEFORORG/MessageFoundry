@@ -176,7 +176,11 @@ def sync_skills(
 
 
 class HookBlocked(Exception):
-    """A hook exited 2."""
+    """A hook exited 2. reason is what it wrote to stderr, stripped, or empty if it wrote nothing."""
+
+    def __init__(self, reason: str = "") -> None:
+        super().__init__(reason or "Claude hook blocked this event")
+        self.reason = reason
 
 
 def _seconds(value: object) -> float | None:
@@ -516,32 +520,41 @@ def _fault_kind(phase: str, exc: BaseException) -> str:
     return phase if isinstance(exc, expected) else "internal"
 
 
+def _deny(reason: str) -> dict:
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }
+
+
 def hook_output(root: Path, payload: object) -> dict:
     """dispatch's output, except that a PreToolUse fault is a deny.
 
     Codex's hook documentation names exit 0 with a permissionDecision deny as the way to deny a tool
     call, and says an error can let the tool run, so a fault, which `__main__` would turn into a
-    non-zero exit, must not reach it on PreToolUse. A hook's exit 2 is a block, not a fault, and is
-    still raised. Every other event keeps its fault behaviour; SessionStart reports and continues.
+    non-zero exit, must not reach it on PreToolUse. A hook's exit 2 is a block, not a fault, and
+    is the same deny there too, since an outer `pwsh -Command` reports a bare exit 2 as 1; its
+    reason is the hook's own stderr, or a fixed one. Every other event keeps its fault and exit 2
+    behaviour; SessionStart reports and continues.
     """
     if not (isinstance(payload, dict) and payload.get("hook_event_name") == "PreToolUse"):
         return dispatch(root, payload)  # type: ignore[arg-type]
     phase = _Phase()
     try:
         return dispatch(root, payload, phase)
-    except HookBlocked:
-        raise
+    except HookBlocked as exc:
+        # The hook's stderr already went to stderr; the reason is only what the hook wrote as one.
+        with contextlib.suppress(OSError, ValueError):
+            print("Codex bridge: a PreToolUse hook exited 2, tool call denied", file=sys.stderr)
+        return _deny(exc.reason or _BLOCK_REASON)
     # Broad on purpose, against CLAUDE.md section 6's catch-specifically default: on PreToolUse any
     # fault, a programming error included, must deny rather than let the tool run. It is logged.
     except Exception as exc:  # noqa: BLE001
         kind = _fault_kind(phase.kind, exc)
-        deny = {
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": _fault_reason(kind),
-            }
-        }
+        deny = _deny(_fault_reason(kind))
         # On stderr only: the detail can name a setting, never the model-visible reason. A broken
         # stderr must not cost the deny.
         with contextlib.suppress(OSError, ValueError):
@@ -645,7 +658,7 @@ def dispatch(root: Path, payload: dict, phase: _Phase | None = None) -> dict:
                     result = _merged(result, update)
             except _HOOK_FAULTS as exc:
                 # A hook's exit 2 is a block, raised on every event but SessionStart. A fault is
-                # raised too; on PreToolUse hook_output turns it into a deny, and elsewhere
+                # raised too; on PreToolUse hook_output turns either into a deny, and elsewhere
                 # `__main__` exits 2 with no output. docs/CODEX.md states what the registered line
                 # returns.
                 if event != "SessionStart":
@@ -734,7 +747,7 @@ def _hook_update(
     if completed.stderr:
         print(completed.stderr, file=sys.stderr, end="")
     if completed.returncode == 2:
-        raise HookBlocked(completed.stderr or "Claude hook blocked this event")
+        raise HookBlocked((completed.stderr or "").strip())
     completed.check_returncode()
     output = completed.stdout.strip()
     if not output:
