@@ -5526,7 +5526,10 @@ class PostgresStore(ServerCipherWalk):
         """Atomically claim up to ``limit`` due rows at ``stage`` (UNORDERED — skips a backing-off row
         to drain others), marking them ``inflight`` and bumping ``attempts``, via a single
         ``FOR UPDATE SKIP LOCKED`` CTE so concurrent workers don't block or double-claim. An
-        undecryptable payload is dead-lettered and dropped (poison-row containment), not raised."""
+        undecryptable payload is dead-lettered and dropped (poison-row containment), not raised.
+        The items come back in ``next_attempt_at`` order. If opening the claimed rows raises, the
+        claimed rows still ``inflight`` are set aside before the error propagates (BACKLOG #5723);
+        if that write fails too, their lease and startup recovery re-pend them."""
         now = time.time() if now is None else now
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         claim_args: list[Any] = [
@@ -5565,14 +5568,32 @@ class PostgresStore(ServerCipherWalk):
             " owner=$8, lease_expires_at=$9"
             f" FROM due WHERE q.id=due.id{epoch_guard} RETURNING q.*"
         )
-        rows = await self._fetchall(sql, *claim_args)
+        # RETURNING follows no ORDER BY, so the claim's own order is put back (BACKLOG #5723 item 1).
+        rows = sorted(
+            await self._fetchall(sql, *claim_args), key=lambda r: (r["next_attempt_at"], r["seq"])
+        )
         items: list[OutboxItem] = []
-        for row in rows:
+        try:
+            for row in rows:
+                try:
+                    items.append(await cipher_call(self._cipher, self._outbox_item, row))
+                except CipherError as exc:
+                    if await self._dead_letter_unopenable(row, exc) is not None:
+                        await self._set_aside_claimed([row], now)
+        except Exception:
+            # BACKLOG #5723, as on SQLite: a failed set-aside or an engine fault must not leave the
+            # rest of the batch inflight until its lease runs out. The write is inflight-guarded, so
+            # a row already dead-lettered or set aside keeps its state.
             try:
-                items.append(await cipher_call(self._cipher, self._outbox_item, row))
-            except CipherError as exc:
-                if await self._dead_letter_unopenable(row, exc) is not None:
-                    await self._set_aside_claimed([row], now)
+                await self.reschedule_claimed([r["id"] for r in rows], set_aside_deadline(now), now)
+            except Exception as failed:  # noqa: BLE001 -- the claim's own error is the one raised
+                log.warning(
+                    "could not set aside %d claimed queue row(s) after a failed claim (%s);"
+                    " their lease and startup recovery re-pend them",
+                    len(rows),
+                    type(failed).__name__,
+                )
+            raise
         return items
 
     def set_leader_epoch(self, epoch: int | None, *, lease_key: str | None = None) -> None:
@@ -9802,12 +9823,11 @@ class PostgresStore(ServerCipherWalk):
         # and a dead row whose tag fails is left out, since its claim already reported it.
         out: list[dict[str, Any]] = []
         for r in rows:
-            d = await cipher_call(
-                self._cipher, self._decode_record, r, "queue", (r["id"],), "last_error"
-            )
             dead = r["status"] == OutboxStatus.DEAD.value
+            # The payload opens first, as on SQL Server (BACKLOG #5736 item 1): a dead row whose
+            # tag fails is left out before its last_error cell is decrypted.
             try:
-                d["payload"] = (
+                payload = (
                     ""
                     if r["payload"] == "" and r["body_ref"] is None
                     else await self._open_queue_body(None, r, alert=not dead)
@@ -9816,6 +9836,10 @@ class PostgresStore(ServerCipherWalk):
                 if not dead:
                     raise
                 continue
+            d = await cipher_call(
+                self._cipher, self._decode_record, r, "queue", (r["id"],), "last_error"
+            )
+            d["payload"] = payload
             out.append(d)
         return out
 

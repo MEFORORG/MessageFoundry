@@ -14924,20 +14924,29 @@ class SqlServerStore(ServerCipherWalk):
         # row ('') reads as an empty body, a live row whose tag fails refuses the read and alerts,
         # and a dead row whose tag fails is left out, since its claim already reported it.
         out: list[dict[str, Any]] = []
-        async with self._acquire() as conn, self._cursor(conn) as cur:
-            for r in rows:
-                dead = r["status"] == OutboxStatus.DEAD.value
-                try:
-                    if r["payload"] != "" or r["body_ref"] is not None:
-                        r["payload"] = await self._open_queue_body(cur, r, alert=not dead)
-                except QueueTagError:
-                    if not dead:
-                        raise
-                    continue
-                r["last_error"] = await self._adec(
-                    r["last_error"], aad=cell_aad("queue", "last_error", r["id"])
-                )  # H4: null/legacy-plaintext-safe decrypt
-                out.append(r)
+        # BACKLOG #5736 item 1: a store-once row's shared-body SELECT runs on this connection, and
+        # with autocommit off it opens a transaction. It is ended on both exits, as _fetch_rows does,
+        # so the connection goes back to the pool clean.
+        async with self._acquire() as conn:
+            try:
+                async with self._cursor(conn) as cur:
+                    for r in rows:
+                        dead = r["status"] == OutboxStatus.DEAD.value
+                        try:
+                            if r["payload"] != "" or r["body_ref"] is not None:
+                                r["payload"] = await self._open_queue_body(cur, r, alert=not dead)
+                        except QueueTagError:
+                            if not dead:
+                                raise
+                            continue
+                        r["last_error"] = await self._adec(
+                            r["last_error"], aad=cell_aad("queue", "last_error", r["id"])
+                        )  # H4: null/legacy-plaintext-safe decrypt
+                        out.append(r)
+                await self._commit_read(conn)
+            except Exception:
+                await self._rollback_or_discard(conn)
+                raise
         return out
 
     async def events_for(self, message_id: str) -> list[dict[str, Any]]:
