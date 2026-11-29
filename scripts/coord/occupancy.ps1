@@ -35,7 +35,10 @@
     from, any particular worktree: it could be a session sitting in the very tree the caller is about to
     delete. A file caught HALF-WRITTEN is exactly this shape, which makes it the signature of a session
     that launched seconds ago. Refusing the whole run is the only answer that cannot destroy one; the
-    remedy is to look at the named file and re-run.
+    remedy is to look at the named file and re-run. Since BACKLOG #5599 at least two more shapes
+    qualify too: a cwd that is not an absolute path string, and a record placed in a worktree whose
+    startedAt is present but not a usable time, which used to throw out of this function instead.
+    The third shape also covers a checkout nested INSIDE a listed worktree.
 
     THE THIRD SHAPE IS THE STATE THE INCIDENT PRODUCED. prune-merged.ps1's header records a run that
     deregistered an occupied worktree and then failed to delete the directory, leaving a session whose
@@ -45,8 +48,10 @@
 
     IT IS A NARROW SHAPE ON PURPOSE. Most records on this host name OTHER repositories, and faulting
     those would leave the fence permanently unavailable -- which disarms every caller as thoroughly as
-    never refusing at all. Get-UnplaceableCwdReason below holds the whole boundary and says what
-    evidence each side of it rests on.
+    never refusing at all. Two functions below hold the boundary and say what evidence each side
+    of it rests on: Get-UnplaceableCwdReason for a record that matched no worktree, and
+    Get-NestedUnplaceableReason for one that matched a listed worktree only by path prefix
+    (BACKLOG #5599).
 
     RecordsExamined and RecordsUnplaceable deliberately OVERLAP: the first counts what parsed, the
     second counts what cannot be placed, and a cwd-less record is both.
@@ -67,9 +72,14 @@
       * A cwd recorded as a UNC path (\\host\C$\...) or an 8.3 short path: the match is a string
         compare on the normalised path, and neither spelling normalises to the worktree's own.
       * A session that never registered at all.
+      * A Codex session. Codex writes no <config-root>/sessions/<pid>.json record, and this fence
+        reads nothing else; where Codex records its seats instead is stated in docs/CODEX.md, "Run
+        the existing scripts". A Codex session in a worktree draws no veto and costs no
+        availability, so a destructive caller cannot rely on this fence while Codex sessions are
+        running in the repository (BACKLOG #5599, S33-77).
     It DOES see VS Code sessions -- <config-root>/sessions/<pid>.json is the only registry carrying
-    every surface (the Desktop app's own session tooling lists just what it spawned). The match is
-    purely path-based, so the launching surface is irrelevant to it.
+    every Claude surface (the Desktop app's own session tooling lists just what it spawned). The
+    match is purely path-based, so the launching surface is irrelevant to it.
 
     NESTED WORKTREES. At least two mechanisms make worktrees here, in two layouts, and the nested
     layout puts a worktree under the checkout that made it. Which mechanism makes which layout is
@@ -164,10 +174,14 @@ function Get-RepoCommonDir([string]$RepoHint) {
 # asked about -- so git would answer "not a repository" for a checkout whose own .git file still names
 # this repo. Reading the pointer ourselves survives deregistration, and it is the same evidence
 # prune-merged.ps1 uses to recognise an orphan it left behind.
-function Get-OwningGitCommonDir([string]$Path) {
+#
+# -Here reads the pointer at $Path alone and never walks: a caller that has already found a .git at
+# $Path must not have the walk climb past it if that .git disappears in between.
+function Get-OwningGitCommonDir([string]$Path, [switch]$Here) {
     $cur = $Path
     # Bounded: a path that never resolves to a drive root must not spin a SessionStart hook.
-    for ($i = 0; $i -lt 64 -and $cur; $i++) {
+    $limit = if ($Here) { 1 } else { 64 }
+    for ($i = 0; $i -lt $limit -and $cur; $i++) {
         $dot = Join-Path $cur '.git'
         # The primary checkout carries the common dir itself as a DIRECTORY.
         if (Test-Path -LiteralPath $dot -PathType Container) { return (ConvertTo-Norm $dot) }
@@ -198,7 +212,8 @@ function Get-OwningGitCommonDir([string]$Path) {
 # Why a record that matched no worktree is a FAULT rather than simply somebody else's session. Returns
 # '' when it is not this fence's business.
 #
-# THE BOUNDARY IS THE WHOLE OF THIS FUNCTION, and it cuts both ways. Under-flagging is the defect this
+# THIS FUNCTION HOLDS THE BOUNDARY FOR A RECORD THAT MATCHED NO WORKTREE (Get-NestedUnplaceableReason
+# holds it for one that matched by prefix only), and it cuts both ways. Under-flagging is the defect this
 # was written for: a session in a deregistered checkout vanished, so the fence cleared worktrees it had
 # never accounted for. Over-flagging costs exactly as much in the other direction -- most records on
 # this host name other repositories, and faulting those leaves the fence permanently unavailable, which
@@ -237,6 +252,67 @@ function Get-UnplaceableCwdReason {
     return ''
 }
 
+# Why a record whose cwd matched a registered worktree BY PATH PREFIX is still a fault (BACKLOG #5599).
+# Returns '' when the match stands.
+#
+# A worktree that git has stopped listing can sit INSIDE one it still lists: EnterWorktree puts them at
+# <checkout>/.claude/worktrees/<slug>. Its path then starts with the outer worktree's, so the prefix
+# match folded its session into the outer one, and the fence reported itself available on a roster
+# that had no entry for the inner checkout. The evidence is the same as Get-UnplaceableCwdReason's,
+# scoped to the directories strictly BETWEEN the matched worktree and the cwd:
+#
+#   * A CHECKOUT OF THIS REPOSITORY IS STILL THERE. Walking up from the cwd, and stopping before the
+#     matched worktree, some directory holds a .git whose pointer names this repository. A missing cwd
+#     subdirectory is walked past, so a session whose own folder was deleted inside such a checkout is
+#     still caught. A checkout of ANOTHER repository, such as a clone or a submodule, is walked past
+#     too: it neither faults the record nor hides a deregistered checkout of this one above it.
+#   * NOTHING BETWEEN NAMES THIS REPOSITORY. The match stands. That includes a nested worktree that is
+#     gone altogether: unlike a gone SIBLING, which matches no worktree and would otherwise vanish, this
+#     session is still placed in the outer worktree and fenced for liveness there, so a live one vetoes
+#     that worktree. Faulting it instead would turn every stale record of a nested worktree removed in
+#     the ordinary way into a fence that refuses until someone deletes the record by hand.
+#
+# A checkout that is still on disk faults WHATEVER the record's liveness, as a deregistered sibling on
+# disk does in Get-UnplaceableCwdReason. That cost is accepted: a stale record left in such a checkout
+# holds the fence unavailable until the checkout or the record is removed, because the fence cannot
+# tell a stale record there from a live session it has no roster entry for.
+#
+# The caller passes the cwd already canonicalised, so `<x>\.` or `<x>\sub\..` reads as <x>. The walk
+# never reaches the matched worktree itself, so a listed worktree whose own .git has gone is not
+# misread as a nested checkout. It uses .NET path calls rather than Join-Path and Split-Path, which
+# throw on a drive that no longer exists. A throw it still meets is a fault, never a pass. At least
+# these are NOT caught: a deregistered nested checkout whose .git file is gone too, and a cwd spelled
+# through a junction or a subst drive that the canonical form does not resolve.
+function Get-NestedUnplaceableReason {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Cwd,
+        [Parameter(Mandatory)][string]$MatchNorm,
+        [string]$RepoCommonNorm
+    )
+    if (-not $Cwd -or -not $RepoCommonNorm) { return '' }
+    try {
+        $dir = $Cwd
+        # Bounded only against a path that never shortens; GetDirectoryName reaches the root and
+        # returns $null long before this on any real path.
+        for ($i = 0; $i -lt 1024 -and $dir; $i++) {
+            $n = ConvertTo-Norm $dir
+            if (-not $n.StartsWith("$MatchNorm/")) { break }
+            if ((Test-Path -LiteralPath ([System.IO.Path]::Combine($dir, '.git'))) -and
+                (Get-OwningGitCommonDir $dir -Here) -eq $RepoCommonNorm) {
+                return ('cwd is inside {0}, a checkout of this repository nested in the listed worktree {1} that `git worktree list` no longer carries. The session is placed in {1} for its veto, but no worktree has a roster entry for {0}, so none can be cleared' -f $n, $MatchNorm)
+            }
+            $parent = [System.IO.Path]::GetDirectoryName($dir)
+            if (-not $parent -or $parent -eq $dir) { break }
+            $dir = $parent
+        }
+    }
+    catch {
+        return "cwd could not be checked for a deregistered checkout nested in the listed worktree $($MatchNorm): $($_.Exception.Message)"
+    }
+    return ''
+}
+
 <#
 Map every session record onto the worktree it was launched in, fenced for liveness, with a receipt.
 
@@ -250,13 +326,17 @@ Returns a pscustomobject:
     Detail           [string] why it is unavailable, '' when it is available
     RootsExamined     [int]    config roots holding a sessions registry
     RecordsExamined   [int]    records that PARSED across those roots
-    RecordsUnplaceable[int]    records that will not parse, carry no cwd, or name a checkout of this repo
-                               that git no longer lists -- any at all => Available false
+    RecordsUnplaceable[int]    records that cannot be placed or fenced -- at least those that will not
+                               parse, carry no usable cwd, name a checkout of this repo that git no
+                               longer lists, or are placed with an unusable startedAt -- any at all =>
+                               Available false
     UnplaceableFiles  [array]  each one's path and why, so the operator can go and look
     Worktrees         [array]  every worktree of this .git (Path/Branch/Locked/LockReason/...), or the
                                -Worktrees list the caller passed
     PrimaryPath       [string] the trunk checkout (git reports it first)
-    Sessions          [array]  one row per record whose cwd falls inside one of those worktrees
+    Sessions          [array]  one row per record whose cwd falls inside one of those worktrees,
+                               including one whose deregistered nested checkout also counts it as
+                               unplaceable: it is placed in the listed worktree around it
 #>
 function Get-WorktreeOccupancy {
     [CmdletBinding()]
@@ -319,16 +399,33 @@ function Get-WorktreeOccupancy {
     # nowhere to go -- which is how a silent `continue` there stayed invisible for as long as it did.
     $placed = @()
     foreach ($e in $records) {
-        if (-not $e.Record.cwd) {
+        # Read through Get-RecordField, so a record missing the field answers $null under a caller's
+        # Set-StrictMode rather than throwing (BACKLOG #5599, S33-78). The emptiness test runs on the
+        # RAW value: a JSON false or 0 cast to [string] first would read as the non-empty 'False' or
+        # '0' and drop out of every count rather than fault.
+        $rawCwd = Get-RecordField $e.Record 'cwd'
+        if (-not $rawCwd) {
             $faults += [pscustomobject]@{ File = $e.File; Why = 'no cwd in the record, so it cannot be placed in any worktree' }
             continue
         }
+        # A cwd that is not an absolute path string -- a JSON true or a number, cast to 'True' or '5',
+        # or a relative path -- matched no worktree and left every count, which is the shape this
+        # fence exists to refuse on.
+        if ($rawCwd -isnot [string] -or -not [System.IO.Path]::IsPathRooted($rawCwd)) {
+            $faults += [pscustomobject]@{ File = $e.File; Why = 'cwd in the record is not an absolute path, so it cannot be placed in any worktree' }
+            continue
+        }
+        $recCwd = $rawCwd
+        # One canonical spelling for the match AND the nested check, so `..` and `.` segments cannot
+        # place the record in one worktree while the check reads another.
+        $cwdFull = $recCwd
+        try { $cwdFull = [System.IO.Path]::GetFullPath($recCwd) } catch { $cwdFull = $recCwd }
 
         # Scope: cwd inside one of this repo's worktrees. Exact match on the worktree root, or a
         # descendant of it -- a session cd'd into a subdirectory is still that worktree's session.
         # LONGEST match wins, or a nested worktree (.claude/worktrees/x) folds into the primary and
         # gets reported as colliding in a checkout it is nowhere near.
-        $cwdNorm = ConvertTo-Norm $e.Record.cwd
+        $cwdNorm = ConvertTo-Norm $cwdFull
         $match = $null
         foreach ($k in $wtIndex.Keys) {
             if ($cwdNorm -eq $k -or $cwdNorm.StartsWith("$k/")) {
@@ -336,6 +433,19 @@ function Get-WorktreeOccupancy {
             }
         }
         if ($match) {
+            # A deregistered checkout nested in the match is a FAULT, so the fence goes unavailable
+            # (BACKLOG #5599). The record STAYS placed in the outer worktree as well: that row is the
+            # veto origin/main gave the outer worktree, and dropping it would leave that veto resting
+            # on every caller gating on Available.
+            $nested = Get-NestedUnplaceableReason -Cwd $cwdFull -MatchNorm (ConvertTo-Norm $match.Path) -RepoCommonNorm $repoCommonNorm
+            if ($nested) { $faults += [pscustomobject]@{ File = $e.File; Why = $nested } }
+            # A startedAt that is PRESENT but not a usable time threw out of this function before
+            # BACKLOG #5599 (S33-78), and every destructive caller refused the whole run on that
+            # throw. It is a fault now, so the run still refuses, through Available rather than a
+            # crash; the row below also vetoes the worktree it sits in as UNREADABLE.
+            if ($null -ne (Get-RecordField $e.Record 'startedAt') -and $null -eq (Get-RecordStartedUtc $e.Record)) {
+                $faults += [pscustomobject]@{ File = $e.File; Why = "record's startedAt is present but not a usable time, so the session in it cannot be fenced" }
+            }
             $placed += [pscustomobject]@{ Entry = $e; Match = $match }
             continue
         }
@@ -344,7 +454,7 @@ function Get-WorktreeOccupancy {
         # repo's session is none of this fence's business and must not cost a refusal. A checkout of
         # THIS repo that git has stopped listing is a session the fence cannot see, and every worktree
         # it then clears is cleared on an incomplete roster.
-        $why = Get-UnplaceableCwdReason -Cwd ([string]$e.Record.cwd) -PrimaryNorm $primaryNorm -RepoCommonNorm $repoCommonNorm
+        $why = Get-UnplaceableCwdReason -Cwd $recCwd -PrimaryNorm $primaryNorm -RepoCommonNorm $repoCommonNorm
         if ($why) { $faults += [pscustomobject]@{ File = $e.File; Why = $why } }
     }
 
@@ -377,22 +487,31 @@ function Get-WorktreeOccupancy {
         catch { $live = @{ State = "UNREADABLE"; Detail = "record could not be fenced: $($_.Exception.Message)" } }
 
         $matchNorm = ConvertTo-Norm $match.Path
-        $sid = [string]$rec.sessionId
+        $sid = [string](Get-RecordField $rec 'sessionId')
         # A non-numeric pid would throw on this cast; keep it reportable rather than letting the cast
         # take the whole caller down.
         $recPid = 0
-        try { $recPid = [int]$rec.pid } catch { $recPid = 0 }
+        try { $recPid = [int](Get-RecordField $rec 'pid') } catch { $recPid = 0 }
+        # A startedAt that is missing, not a number or out of range reports '' rather than throwing
+        # out of the whole roster (BACKLOG #5599, S33-78). One that is PRESENT but unusable is also a
+        # fault (see the placement loop), and VETOES the worktree it was placed in as UNREADABLE,
+        # whatever its pid says.
+        $startedUtc = Get-RecordStartedUtc $rec
+        $started = if ($null -ne $startedUtc) { $startedUtc.ToLocalTime().ToString("o") } else { '' }
+        if ($null -eq $startedUtc -and $null -ne (Get-RecordField $rec 'startedAt') -and -not (Test-OccupancyVeto ([string]$live.State))) {
+            $live = @{ State = 'UNREADABLE'; Detail = "record's startedAt is present but not a usable time, so it cannot be fenced" }
+        }
         $sessions += [pscustomobject]@{
             State        = $live.State
             Detail       = $live.Detail
             SessionId    = $sid
             Short        = if ($sid) { $sid.Substring(0, [Math]::Min(8, $sid.Length)) } else { "?" }
             Pid          = $recPid
-            Cwd          = [string]$rec.cwd
-            Entrypoint   = [string]$rec.entrypoint
-            Kind         = [string]$rec.kind
+            Cwd          = [string](Get-RecordField $rec 'cwd')
+            Entrypoint   = [string](Get-RecordField $rec 'entrypoint')
+            Kind         = [string](Get-RecordField $rec 'kind')
             Root         = $entry.Root
-            StartedAt    = if ($null -ne $rec.startedAt) { [DateTimeOffset]::FromUnixTimeMilliseconds([int64]$rec.startedAt).LocalDateTime.ToString("o") } else { "" }
+            StartedAt    = $started
             WorktreePath = $match.Path
             Worktree     = if ($matchNorm -eq $primaryNorm) { "primary" } else { Split-Path $match.Path -Leaf }
             IsPrimary    = ($matchNorm -eq $primaryNorm)

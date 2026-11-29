@@ -85,15 +85,24 @@ class Fixture:
         """The path ``scripts/worktree/new.ps1`` gives a sibling worktree: ``<primary>-<name>``."""
         return self.repo.parent / f"{self.repo.name}-{name}"
 
-    def write_session(self, *, cwd: Path | str, session_id: str, pid: int | None = None) -> Path:
+    def write_session(
+        self,
+        *,
+        cwd: Path | str | bool | int,
+        session_id: str,
+        pid: int | None = None,
+        drop: tuple[str, ...] = (),
+        started_at: object = 1767225600000,
+    ) -> Path:
         """A registry record. The pid is dead by construction: faults are counted before the
         liveness fence runs, so no test here needs a live process."""
         procid = never_live_pid() if pid is None else pid
         rec = {
             "pid": procid,
             "sessionId": session_id,
-            "cwd": str(cwd),
-            "startedAt": 1767225600000,
+            # A bool or an int is written as itself, the shape a non-string cwd takes in JSON.
+            "cwd": cwd if isinstance(cwd, (bool, int)) else str(cwd),
+            "startedAt": started_at,
             "version": "2.1.219",
             "peerProtocol": 1,
             "kind": "interactive",
@@ -101,13 +110,16 @@ class Fixture:
             "name": session_id[:8],
             "nameSource": "derived",
         }
+        for key in drop:
+            del rec[key]
         f = self.root / "sessions" / f"{session_id}.json"
         f.write_text(json.dumps(rec), encoding="utf-8")
         return f
 
-    def occupancy(self) -> dict[str, Any]:
+    def occupancy(self, *, strict: bool = False) -> dict[str, Any]:
         ps = (
-            f". '{self.box / 'occupancy.ps1'}'; "
+            ("Set-StrictMode -Version Latest; " if strict else "")
+            + f". '{self.box / 'occupancy.ps1'}'; "
             f"Get-WorktreeOccupancy -Repo '{self.repo}' -ConfigRoot '{self.root}' "
             "| ConvertTo-Json -Depth 6"
         )
@@ -235,3 +247,200 @@ def test_another_repositorys_session_does_not_make_this_fence_unavailable(fx: Fi
     )
     assert occ["Available"] is True, occ["Detail"]
     assert occ["RecordsExamined"] == 4
+
+
+# --- BACKLOG #5599: a deregistered worktree NESTED inside a listed one ------------------------------
+
+
+def _deregister(fx: Fixture, path: Path, branch: str) -> None:
+    """Add ``path`` as a worktree, then remove its admin entry, as a failed ``remove --force`` does."""
+    _git(fx.repo, "worktree", "add", "-q", "-b", branch, str(path))
+    admin = fx.repo / ".git" / "worktrees" / path.name
+    assert admin.is_dir(), f"git did not register the worktree where expected: {admin}"
+    shutil.rmtree(admin)
+
+
+def _assert_faulted_but_still_placed(occ: dict[str, Any], planted: Path, session_id: str) -> None:
+    """The fence goes unavailable on the record, and the record stays placed in the primary, so the
+    veto the outer worktree had before the fix does not rest on every caller reading Available."""
+    assert occ["Available"] is False, occ
+    assert occ["RecordsUnplaceable"] == 1, occ
+    assert str(planted) in " ".join(occ["UnplaceableFiles"]), occ
+    assert [(s["SessionId"], s["Worktree"]) for s in occ["Sessions"]] == [(session_id, "primary")]
+
+
+def test_a_deregistered_nested_worktree_on_disk_is_unplaceable(fx: Fixture) -> None:
+    """``EnterWorktree`` nests a worktree at ``<primary>/.claude/worktrees/<slug>``. Once git stops
+    listing it, its path still starts with the primary's, and the prefix match folded the session
+    into the primary: placed, counted, and the fence Available on a roster with no entry for it."""
+    inner = fx.repo / ".claude" / "worktrees" / "inner"
+    _deregister(fx, inner, "inner-branch")
+    planted = fx.write_session(cwd=inner, session_id="abababab-1111")
+
+    _assert_faulted_but_still_placed(fx.occupancy(), planted, "abababab-1111")
+
+
+def test_a_gone_folder_inside_a_deregistered_nested_worktree_is_unplaceable(fx: Fixture) -> None:
+    """The session's own folder was deleted, but the deregistered checkout around it is still on
+    disk. A walk that gave up on a missing cwd read that as a gone nested worktree and kept the fold."""
+    inner = fx.repo / ".claude" / "worktrees" / "inner2"
+    _deregister(fx, inner, "inner2-branch")
+    planted = fx.write_session(cwd=inner / "deleted" / "sub", session_id="abababab-1212")
+
+    _assert_faulted_but_still_placed(fx.occupancy(), planted, "abababab-1212")
+
+
+def test_a_foreign_clone_inside_a_deregistered_nested_worktree_does_not_hide_it(
+    fx: Fixture,
+) -> None:
+    """A clone of another repository inside the deregistered checkout stops a walk that takes the
+    first ``.git`` it meets; that walk then never sees the checkout of this repository above it."""
+    inner = fx.repo / ".claude" / "worktrees" / "inner3"
+    _deregister(fx, inner, "inner3-branch")
+    clone = inner / "vendor" / "lib"
+    clone.mkdir(parents=True)
+    _git(clone, "init", "-q", "-b", "main")
+    planted = fx.write_session(cwd=clone, session_id="abababab-1313")
+
+    _assert_faulted_but_still_placed(fx.occupancy(), planted, "abababab-1313")
+
+
+def test_a_gone_nested_worktree_stays_placed_in_the_outer_one(fx: Fixture) -> None:
+    """With the directory gone the match stands, by design: the session is placed in the outer
+    worktree and fenced for liveness there, so a live one vetoes it and a dead one vetoes nothing.
+    Faulting it would make every stale record of a nested worktree removed in the ordinary way hold
+    the whole fence unavailable until someone deleted the record by hand."""
+    gone = fx.repo / ".claude" / "worktrees" / "gone" / "sub"
+    fx.write_session(cwd=gone, session_id="acacacac-2222")
+
+    occ = fx.occupancy()
+
+    assert occ["Available"] is True, occ["Detail"]
+    assert occ["RecordsUnplaceable"] == 0, occ["UnplaceableFiles"]
+    assert [s["Worktree"] for s in occ["Sessions"]] == ["primary"]
+
+
+def test_a_listed_nested_worktree_and_a_primary_subdirectory_still_place(fx: Fixture) -> None:
+    """The other direction. A nested worktree git still lists, the same one spelled with ``.`` and
+    ``..`` segments, a listed nested worktree whose own ``.git`` file has gone, a subdirectory of the
+    primary, and a clone of another repository inside the primary all place as before, and the fence
+    stays available. Without this the tests above pass against a matcher that faults everything."""
+    listed = fx.repo / ".claude" / "worktrees" / "listed"
+    _git(fx.repo, "worktree", "add", "-q", "-b", "listed-branch", str(listed))
+    bare = fx.repo / ".claude" / "worktrees" / "bare"
+    _git(fx.repo, "worktree", "add", "-q", "-b", "bare-branch", str(bare))
+    (bare / ".git").unlink()
+    subdir = fx.repo / "docs"
+    subdir.mkdir()
+    clone = fx.repo / "vendor" / "other"
+    clone.mkdir(parents=True)
+    _git(clone, "init", "-q", "-b", "main")
+
+    fx.write_session(cwd=listed, session_id="adadadad-3333")
+    fx.write_session(cwd=subdir, session_id="aeaeaeae-4444")
+    fx.write_session(cwd=clone, session_id="afafafaf-5555")
+    fx.write_session(cwd=f"{listed}\\sub\\..", session_id="a0a0a0a0-5656")
+    fx.write_session(cwd=f"{listed}\\.", session_id="a1a1a1a1-5757")
+    fx.write_session(cwd=bare / "src", session_id="a2a2a2a2-5858")
+
+    occ = fx.occupancy()
+
+    assert occ["Available"] is True, occ["Detail"]
+    assert occ["RecordsUnplaceable"] == 0, occ["UnplaceableFiles"]
+    where = {s["SessionId"]: s["Worktree"] for s in occ["Sessions"]}
+    assert where == {
+        "adadadad-3333": "listed",
+        "aeaeaeae-4444": "primary",
+        "afafafaf-5555": "primary",
+        "a0a0a0a0-5656": "listed",
+        "a1a1a1a1-5757": "listed",
+        "a2a2a2a2-5858": "bare",
+    }
+
+
+def test_a_record_with_missing_or_bad_fields_does_not_throw_under_strict_mode(fx: Fixture) -> None:
+    """S33-78. A caller that sets ``Set-StrictMode`` and dot-sources this library made a missing
+    ``kind`` or ``entrypoint`` throw, and a ``startedAt`` that is not a usable time threw from the
+    cast outside any ``try``, taking the whole roster down rather than reporting the record. That
+    throw was a refusal for every destructive caller, so a placed record with such a ``startedAt``
+    is now a FAULT, and its row still vetoes where it sits, as UNREADABLE, whatever its pid says."""
+    fx.write_session(cwd=fx.repo, session_id="babababa-6666", drop=("kind", "entrypoint"))
+    out_of_range = fx.write_session(cwd=fx.repo, session_id="bcbcbcbc-7777", started_at=10**30)
+    not_a_number = fx.write_session(cwd=fx.repo, session_id="bdbdbdbd-7878", started_at="abc")
+
+    occ = fx.occupancy(strict=True)
+
+    assert occ["Available"] is False, occ
+    assert occ["RecordsUnplaceable"] == 2, occ["UnplaceableFiles"]
+    named = " ".join(occ["UnplaceableFiles"])
+    assert str(out_of_range) in named and str(not_a_number) in named, named
+    rows = {s["SessionId"]: s for s in occ["Sessions"]}
+    assert rows["babababa-6666"]["Kind"] == "" and rows["babababa-6666"]["Entrypoint"] == ""
+    assert rows["babababa-6666"]["State"] == "DEAD"
+    for sid in ("bcbcbcbc-7777", "bdbdbdbd-7878"):
+        assert rows[sid]["StartedAt"] == ""
+        assert rows[sid]["State"] == "UNREADABLE", rows[sid]
+
+
+def test_a_record_missing_only_kind_and_entrypoint_leaves_the_fence_available(fx: Fixture) -> None:
+    """The other direction of the test above: StrictMode no longer throws on the optional fields,
+    and a record missing them alone is not a fault."""
+    fx.write_session(cwd=fx.repo, session_id="babababa-6767", drop=("kind", "entrypoint"))
+
+    occ = fx.occupancy(strict=True)
+
+    assert occ["Available"] is True, occ["Detail"]
+    assert [s["SessionId"] for s in occ["Sessions"]] == ["babababa-6767"]
+
+
+def test_the_nested_check_does_not_throw_on_a_drive_that_no_longer_exists(fx: Fixture) -> None:
+    """git keeps listing a worktree whose drive is gone (a disconnected mapped or subst drive), so
+    a record under it reaches the nested check. Join-Path throws on a missing drive, which took the
+    whole roster down; the walk now uses .NET path calls and answers that the match stands."""
+    absent = next(
+        (f"{c}:" for c in "QRSTUVWXYZ" if not os.path.exists(f"{c}:\\")),
+        None,
+    )
+    if absent is None:
+        pytest.skip("every drive letter from Q to Z exists on this host")
+    ps = (
+        "$ErrorActionPreference = 'Stop'; "
+        f". '{fx.box / 'occupancy.ps1'}'; "
+        f"$r = Get-NestedUnplaceableReason -Cwd '{absent}\\wt\\sub\\deeper' "
+        f"-MatchNorm '{absent.lower()}/wt' -RepoCommonNorm 'c:/nowhere/.git'; "
+        "'[' + $r + ']'"
+    )
+    proc = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", ps],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "[]", proc.stdout
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_a_missing_or_unusable_cwd_is_a_fault(fx: Fixture, strict: bool) -> None:
+    """A record with no cwd, or one whose cwd is not an absolute path string, cannot be placed.
+    Under StrictMode the missing field threw on origin/main. A JSON ``true`` or a number was cast
+    to ``'True'`` or ``'5'``, and a relative path was tested against the caller's own location, so
+    each matched no worktree and dropped out of every count. A JSON ``false`` pins the emptiness
+    test to the raw value: cast to ``[string]`` first, it would read as the non-empty ``'False'``."""
+    planted = [
+        fx.write_session(cwd=fx.repo, session_id="bebebebe-8888", drop=("cwd",)),
+        fx.write_session(cwd=False, session_id="bfbfbfbf-9999"),
+        fx.write_session(cwd=True, session_id="b0b0b0b0-9a9a"),
+        fx.write_session(cwd=5, session_id="b1b1b1b1-9b9b"),
+        fx.write_session(cwd="relative\\dir", session_id="b2b2b2b2-9c9c"),
+    ]
+
+    occ = fx.occupancy(strict=strict)
+
+    assert occ["Available"] is False, occ
+    assert occ["RecordsUnplaceable"] == len(planted), occ["UnplaceableFiles"]
+    named = " ".join(occ["UnplaceableFiles"])
+    for f in planted:
+        assert str(f) in named, named
+    assert occ["Sessions"] == []

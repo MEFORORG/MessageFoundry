@@ -496,11 +496,13 @@ def test_fleet_finds_a_deregistered_relative_path_checkout(
     assert "git worktree list" in proc.stderr, proc.stderr
 
 
-def test_a_scan_that_throws_is_an_unavailable_repository_not_a_crash(
+def test_a_record_the_fence_cannot_convert_makes_its_repository_unavailable(
     repo: Path, other_repo: Path, config_root: Path
 ) -> None:
-    """A record the fence cannot convert, in another repository, used to throw out of that repo's
-    scan and end the whole -Fleet run with exit 1. The default run never places that record."""
+    """A non-numeric startedAt, in another repository, used to throw out of that repo's scan, which
+    Get-FleetScan turned into an UNAVAILABLE repository. Since BACKLOG #5599 (S33-78) the occupancy
+    library no longer throws on it: it counts the placed record as unplaceable, so that repository
+    is still UNAVAILABLE, now through its receipt. The default run never places that record."""
     write_session(config_root, pid=os.getpid(), cwd=repo, session_id="b8b8b8b8-0008")
     bad = {"pid": 4242, "sessionId": "c9c9c9c9-0009", "cwd": str(other_repo), "startedAt": "abc"}
     (config_root / "sessions" / "bad.json").write_text(json.dumps(bad), encoding="utf-8")
@@ -511,6 +513,60 @@ def test_a_scan_that_throws_is_an_unavailable_repository_not_a_crash(
 
     proc = run_raw(repo, config_root, "-Fleet", "-Json")  # run_raw asserts rc 0
     assert "UNAVAILABLE" in proc.stderr, proc.stderr
+    assert "startedAt is present but not a usable time" in proc.stderr, proc.stderr
+    assert "b8b8b8b8" in [r["Short"] for r in json.loads(proc.stdout)]
+
+
+def test_a_scan_that_throws_is_an_unavailable_repository_not_a_crash(
+    repo: Path, other_repo: Path, config_root: Path, tmp_path: Path
+) -> None:
+    """Get-FleetScan turns a throw out of one repository's scan into an UNAVAILABLE repository,
+    rather than ending the whole -Fleet run. The record that used to drive this throw no longer
+    throws (BACKLOG #5599, S33-78), so a stub occupancy library makes the other repository's scan
+    throw instead. It dot-sources the real library and wraps only Get-WorktreeOccupancy."""
+    box = tmp_path / "box"
+    box.mkdir()
+    shutil.copy2(PRESENCE, box / "presence.ps1")
+    real = PRESENCE.parent / "occupancy.ps1"
+    other_git = str(other_repo / ".git").replace("\\", "/").lower()
+    (box / "occupancy.ps1").write_text(
+        f". '{real}'\n"
+        "$script:RealOccupancy = ${function:Get-WorktreeOccupancy}\n"
+        "function Get-WorktreeOccupancy {\n"
+        "    param([string]$Repo, [string[]]$ConfigRoot, [int]$StartSkewMinutes = 15, [object[]]$Worktrees)\n"
+        f"    if ((ConvertTo-Norm $Repo) -eq '{other_git}') {{ throw 'stubbed scan failure' }}\n"
+        "    & $script:RealOccupancy @PSBoundParameters\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    write_session(config_root, pid=os.getpid(), cwd=repo, session_id="b8b8b8b8-0010")
+    write_session(
+        config_root, pid=os.getpid(), cwd=other_repo, session_id="c9c9c9c9-0011", filename="c9.json"
+    )
+
+    proc = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(box / "presence.ps1"),
+            "-Repo",
+            str(repo),
+            "-ConfigRoot",
+            str(config_root),
+            "-Fleet",
+            "-Json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert "UNAVAILABLE" in proc.stderr, proc.stderr
+    assert "stubbed scan failure" in proc.stderr, proc.stderr
     assert [r["Short"] for r in json.loads(proc.stdout)] == ["b8b8b8b8"]
 
 
