@@ -1768,6 +1768,8 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
             "cipher:via messagefoundry.store.queue_tag",
             # BACKLOG #2593: message cells and preset criteria open under their row tag.
             "cipher:via messagefoundry.store.cell_tag",
+            # BACKLOG #5728: read_attachment decrypts its chunk pages in store.read_attachment_pages.
+            "cipher:via messagefoundry.store.store",
             "compare:via messagefoundry.store.store",
             "hash:hashlib.sha256",
             "hash:via messagefoundry.store.store",
@@ -1788,6 +1790,8 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
             "cipher:via messagefoundry.store.queue_tag",
             # BACKLOG #2593: message cells and preset criteria open under their row tag.
             "cipher:via messagefoundry.store.cell_tag",
+            # BACKLOG #5728: read_attachment decrypts its chunk pages in store.read_attachment_pages.
+            "cipher:via messagefoundry.store.store",
             "compare:via messagefoundry.store.store",
             "hash:hashlib.sha256",
             "hash:via messagefoundry.store.store",

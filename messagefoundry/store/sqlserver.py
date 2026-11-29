@@ -256,6 +256,7 @@ from messagefoundry.store.store import (
     AD_ROLE_MAP,
     AD_SCOPE_MAP,
     ANY_CLAIM_OWNER,
+    ATTACHMENT_READ_PAGE,
     AUDIT_KEY_EPOCH_ACTION,
     GLOBAL_SESSION_EPOCH_SQL,
     LOGIN_ADDRESS_RESET_MARKER,
@@ -423,6 +424,7 @@ from messagefoundry.store.store import (
     passkey_set_matches,
     password_change,
     raise_account_epoch,
+    read_attachment_pages,
     read_newest_keyed_audit_row,
     read_transit_bound_attestation_rows,
     reauth_stamp,
@@ -13649,32 +13651,40 @@ class SqlServerStore(ServerCipherWalk):
     async def read_attachment(self, ref: str) -> AsyncIterator[str]:
         """Yield the detached document's chunks back as decrypted plaintext, in ``seq`` order — the exact
         verbatim slices that were put (Approach B: concatenating them reconstructs OBX-5.5 byte-for-byte).
-        Raises :class:`KeyError` if the attachment does not exist (corruption or already GC'd)."""
-        exists = False
-        rows: list[dict[str, Any]] = []
+        Raises :class:`KeyError` if the attachment does not exist (corruption or already GC'd), or as
+        :func:`~messagefoundry.store.store.read_attachment_pages` says. Its reads are separate
+        statements, so a GC between two of them must not read as an empty or short document, and
+        a page at a time, so the whole document's ciphertext is not held at once (BACKLOG #5728)."""
+        total: int | None = None
         async with self._acquire() as conn, self._cursor(conn) as cur:
             try:
-                await cur.execute("SELECT 1 FROM attachment WHERE id=?", (ref,))
-                exists = await cur.fetchone() is not None
-                if exists:
-                    await cur.execute(
-                        "SELECT seq, ciphertext FROM attachment_chunk WHERE attachment_id=? ORDER BY seq",
-                        (ref,),
-                    )
-                    cols = [c[0] for c in cur.description]
-                    rows = [dict(zip(cols, r)) for r in await cur.fetchall()]  # noqa: B905
+                await cur.execute("SELECT total_bytes FROM attachment WHERE id=?", (ref,))
+                header = await cur.fetchone()
+                total = None if header is None else int(header[0])
                 await self._commit_read(conn)
             except Exception:
                 await conn.rollback()
                 raise
-        if not exists:
+        if total is None:
             raise KeyError(f"attachment {ref!r} not found")
-        for r in rows:
-            yield (
-                await self._adecrypt(
-                    r["ciphertext"], aad=cell_aad("attachment_chunk", "ciphertext", ref, r["seq"])
-                )
-            )
+
+        async def _page(seq: int) -> list[tuple[int, str]]:
+            async with self._acquire() as conn, self._cursor(conn) as cur:
+                try:
+                    await cur.execute(
+                        "SELECT TOP (?) seq, ciphertext FROM attachment_chunk"
+                        " WHERE attachment_id=? AND seq>=? ORDER BY seq",
+                        (ATTACHMENT_READ_PAGE, ref, seq),
+                    )
+                    rows = [(int(r[0]), str(r[1])) for r in await cur.fetchall()]
+                    await self._commit_read(conn)
+                except Exception:
+                    await conn.rollback()
+                    raise
+            return rows
+
+        async for chunk in read_attachment_pages(self._cipher, ref, total, _page):
+            yield chunk
 
     async def attachments_for(
         self, message_id: str, *, include_inherited: bool = False
