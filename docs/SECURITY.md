@@ -5152,11 +5152,20 @@ in its detail. A refusal of the composed layers writes no such row. The write is
 failed write does not change the answer, and it is logged at ERROR. The route's refusal log lines
 name the preset id as sent too, and so does the 423 or 503 answer.
 
-A 423 on a stored preset is cleared by re-saving the preset under the same name (`POST
-/search/presets`), which rewrites its criteria under the same id, or by deleting it. `DELETE
-/search/presets/{id}` takes only an id of the shape the store writes, so a preset with any other
-id is cleared by re-saving it. Where the log says the store opened with no key, or names a key the
-store does not hold, configuring that key in `[store]` also clears it.
+What clears a 423 on a stored preset depends on its cause, which the log line names:
+
+- **A missing key**, where the log says the store opened with no key or names a key the store does
+  not hold: configure that key in `[store]` first. Do not re-save the preset while the store has
+  no key. With `[diagnostics].audit_all_authz = false`, that re-save answers 500 but stores the new
+  criteria unsealed, and once the key is back the store refuses that cell.
+- **A key-service refusal**, such as a Vault 403 or 504: restore the engine's access to the key
+  service, and do not delete the preset. The preset opens again once the key service answers.
+  Re-saving it meanwhile answers 500.
+- **Anything else**: investigate the cause first, then re-save the preset under the same name
+  (`POST /search/presets`), which rewrites its criteria under the same id, or delete it.
+
+`DELETE /search/presets/{id}` takes only an id of the shape the store writes, so a preset with any
+other id is cleared by re-saving it.
 
 The store refuses criteria it never writes: a NULL, empty or non-text cell, a sealed one that opens
 to an empty string, and text that is not a JSON object naming `target` and `limit`. Each is drift.
@@ -5182,11 +5191,16 @@ a store opened with no key. An AAD the code built wrong is alerted as a corrupt 
 in-process cipher when the cell's marker names a key the store holds. When the marker names a key
 the store does not hold, it is logged and not alerted, as measured; under Vault Transit it is
 logged and not alerted too. A key service
-outage answers 503 and raises no alert. The route's own alert, under either subject, names a
+failure the cipher reads as unavailable, its `CipherUnavailableError`, answers 503; only those
+answer 503. Other key-service failures answer 423, at least a Vault 401, 403, 404 or 504. A failure
+that `gave_no_verdict()` recognises as the key service's raises no alert, whichever status it
+answers. The route's own alert, under either subject, names a
 12-character prefix of a preset id of the shape the store writes, else the fixed token
 `<non-conforming id>`, and no key. The route's audit row and log lines, listed above, name the id unmasked. On
 a store a key wrote and that is reopened with no key, the keyed audit chain refuses the route's
-row, so the only records are the route's ERROR lines and the alert.
+row. With `[diagnostics].audit_all_authz = false`, the only records are then the route's ERROR
+lines and the alert. With the default, `true`, the grant's own audit write fails first: the
+request answers 500, with no refusal line and no alert.
 
 At least these are rate-limited, best effort, in memory per engine process: the store's WARNING,
 alert and `integrity.preset_tag_failed` row, and the route's refusal logs and alert. The route

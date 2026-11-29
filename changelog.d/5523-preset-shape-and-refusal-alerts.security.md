@@ -13,8 +13,15 @@
   a keyed store's drift does. The alert is rate-limited per preset, cause and configured key, never a key id read
   from the stored value, about once an hour, best effort and in memory per engine process. The refusal log and audit row name the key id
   the cipher read from the value; the alert does not. A muted repeat of a refusal log line
-  is counted in the next one. A 423 is cleared by re-saving the preset under the same name, or by
-  deleting it. (`BACKLOG #5523`)
+  is counted in the next one. Only a key-service failure the cipher reads as unavailable answers
+  503; other key-service failures, at least a Vault 401, 403, 404 or 504, answer 423. A failure
+  that `gave_no_verdict()` recognises as the key service's raises no alert. What clears a 423
+  depends on its cause. A missing key: configure it first, and do not re-save the preset while the
+  store has no key. A key-service refusal: restore access to the key service, and do not delete the
+  preset; it opens again once the service answers. Anything else: investigate, then re-save the
+  preset under the same name, or delete it. `DELETE /search/presets/{id}` takes only an id of the
+  shape the store writes, so a preset with any other id is cleared by re-saving it.
+  (`BACKLOG #5523`)
 - **A tag-failed row names a store-shaped row id whole.** The store's `integrity.*_tag_failed`
   rows, for messages and presets, name a row id of the shape the store writes (32 lowercase hex
   characters) whole rather than by a 12-character prefix, so a preset's row links to the route's

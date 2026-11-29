@@ -752,6 +752,82 @@ async def test_a_transit_refusal_on_the_criteria_is_logged_at_error(
     assert "MRN999" not in caplog.text
 
 
+def _transit_decrypt_failure(reply: str) -> CipherError:
+    """The error ``TransitCipher.decrypt`` raises for a Vault reply of ``reply`` (BACKLOG #5523,
+    Lander hold H2): the cipher's own classifier builds it, from the hvac error it chains."""
+    hvac_exceptions = pytest.importorskip("hvac.exceptions")
+    from messagefoundry.store.crypto_transit import _transit_failure
+
+    hvac_error: Exception = {
+        "400-key-version": lambda: hvac_exceptions.InvalidRequest(
+            "requested version for decryption is less than the min decryption version",
+            errors=["requested version for decryption is less than the min decryption version"],
+        ),
+        "403": lambda: hvac_exceptions.Forbidden("permission denied", errors=["permission denied"]),
+        "404": lambda: hvac_exceptions.InvalidPath("no handler for route"),
+        "504": lambda: hvac_exceptions.UnexpectedError("gateway timeout"),
+    }[reply]()
+    error = _transit_failure("decrypt", "mf-store-secret", hvac_error)
+    error.__cause__ = hvac_error  # as decrypt's `raise ... from exc` sets it
+    error.key_id = "mf-store-secret:vault:v3"
+    return error
+
+
+@pytest.mark.parametrize("reply", ["403", "404", "504"])
+async def test_a_transit_key_service_refusal_on_the_criteria_answers_423_and_raises_no_alert(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, reply: str
+) -> None:
+    """BACKLOG #5523, Lander hold H2: a Vault 403, 404 or 504 is the key service failing, not the
+    value, so ``gave_no_verdict`` reads it as no verdict. It still answers 423, writes the route's
+    audit row and logs one ERROR, but it raises no integrity alert: an alert would send an operator
+    after a preset that is fine. Only a ``CipherUnavailableError`` answers 503."""
+    from messagefoundry.store.crypto import gave_no_verdict
+
+    refusal = _transit_decrypt_failure(reply)
+    assert type(refusal) is CipherError and gave_no_verdict(refusal)  # the arm this test pins
+    caplog.set_level(logging.WARNING)
+    r, _raised, pid = await _layered_with_decrypt_raising(engine, monkeypatch, caplog, refusal)
+    assert r.status_code == 423, r.text
+    assert [(rec.levelno, rec.getMessage()) for rec in _layered_refusal_log(caplog)] == [
+        (
+            logging.ERROR,
+            f"layered search refused preset {pid}: CipherError (key mf-store-secret:vault:v3)",
+        )
+    ]
+    assert await _refusal_audits(engine) == [
+        {
+            "presets": 1,
+            "refused": pid,
+            "status": 423,
+            "cause": "CipherError",
+            "key_id": "mf-store-secret:vault:v3",
+        }
+    ]
+    alerts = [
+        rec
+        for rec in caplog.records
+        if rec.name == "messagefoundry.pipeline.alerts"
+        and rec.msg.startswith("ALERT integrity_drift")
+    ]
+    assert alerts == [], [rec.getMessage() for rec in alerts]
+
+
+async def test_a_transit_key_version_refusal_on_the_criteria_still_alerts(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """BACKLOG #5523, Lander hold H2 control: a Vault 400 key-version refusal is a verdict on the
+    value, so ``gave_no_verdict`` is False and the route still raises its alert."""
+    from messagefoundry.store.crypto import gave_no_verdict
+
+    refusal = _transit_decrypt_failure("400-key-version")
+    assert type(refusal) is CipherError and not gave_no_verdict(refusal)
+    caplog.set_level(logging.WARNING)
+    r, _raised, pid = await _layered_with_decrypt_raising(engine, monkeypatch, caplog, refusal)
+    assert r.status_code == 423, r.text
+    assert len(await _refusal_audits(engine)) == 1
+    assert _refusal_alerts(caplog) == [f"the layered search refused preset {pid[:12]}: CipherError"]
+
+
 async def test_a_transit_tag_refusal_on_the_criteria_is_an_audited_integrity_refusal(
     engine: Engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1472,7 +1548,9 @@ async def test_two_planted_preset_ids_stay_apart_in_every_record_but_the_route_a
             f"the layered search refused preset {good[:12]}: {cause}",
         ]
     else:
-        assert tagged == []  # not drift: no tag-failed row
+        assert (
+            await engine.store.list_audit(action=PRESET_TAG_FAILED_ACTION) == []
+        )  # not drift: no tag-failed row
         assert [rec.getMessage().split(": ")[0] for rec in _layered_refusal_log(caplog)] == [
             f"layered search refused preset {pid}" for pid in (*plants, good)
         ]
