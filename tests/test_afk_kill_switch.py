@@ -554,6 +554,22 @@ def test_an_unusable_payload_gives_no_skill_instruction(sb: Sandbox, stdin: str)
     assert proc.returncode == 0 and proc.stdout == "", (proc.stdout, proc.stderr)
 
 
+def test_an_array_holding_one_usable_payload_gives_no_skill_instruction(sb: Sandbox) -> None:
+    """BACKLOG #5586. An array is not one JSON object, even of one, so it names no cwd the hook
+    can use; read without -NoEnumerate it was the object inside it, and the seat got the
+    instruction for a payload _hookinput.ps1 refuses."""
+    # The control: the same object, not in an array, is an undeclared seat's instruction.
+    assert _instruction(_seat_banner(sb, "off", None))
+    sb.set_state(variables={"MEFOR_AFK_KILL": "off"})
+    payload = {"hook_event_name": "SessionStart", "source": "startup", "cwd": str(sb.repo)}
+    proc = sb.run(KILL, "-Banner", stdin=json.dumps([payload]), KORUS_SEAT="", KORUS_AGENT="")
+    assert proc.returncode == 0 and proc.stdout == "", (proc.stdout, proc.stderr)
+    # Refused for being an array, not for some other fault further on.
+    assert "no skill instruction, because the hook input is not a JSON object" in proc.stderr, (
+        proc.stderr
+    )
+
+
 def test_a_roster_with_no_alias_map_gives_no_instruction_and_says_so(sb: Sandbox) -> None:
     roles = sb.repo / "docs" / "roles"
     roles.mkdir(parents=True)
