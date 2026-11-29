@@ -502,9 +502,10 @@ def test_a_later_repetition_character_under_an_undeclaring_header_is_present() -
     "header", ["MSH|^|S|F", "MSH|^~\\&|S|F"], ids=["undeclared-rep", "declared-rep"]
 )
 def test_an_unwalked_field_costs_one_repetition_not_the_whole_field(header: str) -> None:
-    """A field whose repetitions are not walked is cut before extract_field splits it, so its
-    cost does not grow with the repetitions it holds. The declared header with a stray escape takes
-    the escape rule's path to the same cut."""
+    """A field whose repetitions are not walked is cut before extract_field splits it, so the
+    walk's traced Python lines do not grow with the repetitions it holds. Traced lines cannot see a
+    C-level ``str.split``; the escape path's split is bounded by the limit instead. The declared
+    header with a stray escape takes the escape rule's path to the same cut."""
     stray = "" if header == "MSH|^|S|F" else "C:\\X"
 
     def cost(reps: int) -> int:
@@ -548,3 +549,35 @@ def test_the_body_pre_test_is_skipped_when_an_escape_could_unescape() -> None:
     """``\\F\\`` unescapes to ``|``, which the body does not hold as text inside the value."""
     raw = _body("OBX|1|ST|A||x\\F\\y")
     assert _matches(raw, "OBX-5.1", "x|y") is True
+
+
+def test_the_body_pre_test_runs_under_a_standard_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The standard header declares the escape character in MSH-2, so that alone must not skip the
+    pre-test: a needle absent from the body never reaches the walk."""
+    from messagefoundry.store import content_search
+
+    calls: list[object] = []
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        calls.append(args)
+        return _builtin_hl7.field_values(*args, **kwargs)
+
+    monkeypatch.setattr(content_search, "field_values", spy)
+    raw = _body("PID|1||AAA~BBB")
+    assert _matches(raw, "PID-3.1", "ZZZ") is False
+    assert calls == []
+    assert _matches(raw, "PID-3.1", "BBB") is True  # control: a needle in the body walks
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (_body("PID|1||A"), False),
+        (_body("OBX|1|ST|A||x\\F\\y"), True),
+        ("MSH|^~|S|F\rPID|1||A\\B\r", True),
+        ("MSH|^~|S|F\rPID|1||A\r", False),
+    ],
+)
+def test_escape_outside_headers(raw: str, expected: bool) -> None:
+    assert _builtin_hl7.escape_outside_headers(Peek.parse(raw).message) is expected

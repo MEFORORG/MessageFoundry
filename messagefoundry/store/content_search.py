@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from messagefoundry.parsing._builtin_hl7 import field_values
+from messagefoundry.parsing._builtin_hl7 import escape_outside_headers, field_values
 from messagefoundry.parsing.peek import HL7PeekError, Peek, parse_path
 
 # Hard caps (ADR 0046 D1 §3 — the non-negotiable cost ceiling). ``DEFAULT_SCAN_LIMIT`` bounds how many
@@ -249,7 +249,7 @@ def row_matches(spec: SearchSpec, *, raw: str | None, summary: str | None) -> bo
     if (
         wanted is not None
         and body is not None
-        and message["seps"][4] not in body
+        and not escape_outside_headers(message)
         and wanted not in body.casefold()
     ):
         return False

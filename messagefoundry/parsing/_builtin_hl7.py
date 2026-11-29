@@ -65,6 +65,7 @@ __all__ = [
     "clone",
     "extract_field",
     "field_values",
+    "escape_outside_headers",
     "extract_part",
     "raw_field",
     "set_field",
@@ -699,9 +700,7 @@ def _walk_field_values(
             "raw": None,
             "seps": seps,
         }
-        for part in parts:
-            if remaining == 0:
-                return
+        for part in parts:  # never longer than ``remaining``, which is at least 1 here
             remaining -= 1
             if not part:
                 continue
@@ -714,6 +713,22 @@ def _walk_field_values(
                 yield value
         if crossed:
             return
+
+
+def escape_outside_headers(msg: ParsedMessage) -> bool:
+    """Whether the message's escape character occurs anywhere but in a header's own encoding
+    characters (MSH-2, BHS-2, FHS-2), where a header that declares it always holds it. Where it does
+    not, no read unescapes anything, so every value read is a slice of ``msg["raw"]``."""
+    raw = msg["raw"]
+    esc = msg["seps"][4]
+    if raw is None:
+        return True
+    declared = sum(
+        _field_text(seg["fields"][2]).count(esc)
+        for seg in msg["segments"]
+        if seg["id"] in HEADER_IDS and len(seg["fields"]) > 2
+    )
+    return raw.count(esc) > declared
 
 
 def extract_part(
