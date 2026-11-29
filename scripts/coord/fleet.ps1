@@ -498,6 +498,9 @@ $lookupFailures = @()
 # Seat records that name no session or no worktree. Each reads POSSIBLY RUNNING unless it is
 # closed, and the receipt names the file.
 $incompleteRecords = @()
+# Records that read SUPERSEDED only because another named session is live in their tree. The receipt
+# counts them, so the rule never hides a record silently.
+$liveTreeSuperseded = @()
 # The records of each tree, so the supersession scan below reads only its own tree, and the named live
 # sessions of each tree. Ordinal keys: a tree is compared case-sensitively, and a default hashtable is
 # not.
@@ -565,14 +568,18 @@ foreach ($r in $records) {
     # A legacy-box record whose own session also has a record in the new box is superseded outright:
     # the two can be minutes apart, and the new box is the one the writer keeps.
     # A record whose own fence reads it gone, in a tree another named session is live in, is superseded
-    # however new it is, and ahead of HANDED: a replacement briefed into that checkout would share it
-    # with the live session (BACKLOG #5872). A record its fence reads live or possibly running keeps
-    # its own verdict, and a session that names no id is the anonymous-record veto's, above.
+    # however new it is: a replacement briefed into that checkout would share it with the live session
+    # (BACKLOG #5872). HANDED stays ahead of it, so handed work never drops out of a respawn. A record
+    # its fence reads live or possibly running keeps its own verdict, a record this PC does not judge
+    # (another host's, or one whose host field is unreadable) keeps its own, and a session that names
+    # no id is the anonymous-record veto's, above.
     $treeHeldByOther = $false
-    if ($fence -notin @('LIVE', 'UNVERIFIED', 'UNREADABLE') -and $liveSidsByTree.ContainsKey([string]$r.Tree)) {
+    if ($isHere -and $fence -notin @('LIVE', 'UNVERIFIED', 'UNREADABLE') -and $liveSidsByTree.ContainsKey([string]$r.Tree)) {
         foreach ($l in $liveSidsByTree[[string]$r.Tree]) { if ($l -ine $sid) { $treeHeldByOther = $true; break } }
     }
     $superseded = $treeHeldByOther
+    # Superseded by another record of the tree, whatever the live-tree rule says.
+    $supersededByRecord = $false
     # Another row already shows this session, so a RUNNING row here would be its second: this record
     # is a frozen copy, or a newer record names the session. The session's own open frozen copy does
     # not count, because that row reads SUPERSEDED and would leave the session no RUNNING row.
@@ -581,12 +588,14 @@ foreach ($r in $records) {
         if ($o.File -eq $r.File) { continue }
         if (Test-IsFrozenCopy $r $o) {
             $superseded = $true
+            $supersededByRecord = $true
             $shownElsewhere = $true
             $frozenLegacy[$r.File] = $true
             continue
         }
         if (Test-IsNewerRecord $o $r) {
             $superseded = $true
+            $supersededByRecord = $true
             if ($holdsTree -and -not $shownElsewhere) {
                 $sameId = $o.Sid -ieq $sid
                 $ownCopy = Test-IsFrozenCopy $o $r
@@ -604,7 +613,6 @@ foreach ($r in $records) {
         # Ahead of HANDED, which respawn.ps1 respawns, and of ON <HOST>, which -Chip still briefs: an
         # incomplete record names no checkout to brief.
         { $incomplete }                                { 'POSSIBLY RUNNING'; break }
-        { $lifecycle -eq 'handed' -and $treeHeldByOther } { 'SUPERSEDED'; break }
         { $lifecycle -eq 'handed' }                    { 'HANDED'; break }
         { $staysSuperseded }                           { 'SUPERSEDED'; break }
         { -not $isHere }                               { "ON $((Get-CoordRecordHost $rec).ToUpperInvariant())"; break }
@@ -613,6 +621,7 @@ foreach ($r in $records) {
         { -not $fenceAvailable }                       { 'UNKNOWN-NO-FENCE'; break }
         default                                        { 'INTERRUPTED' }
     }
+    if ($state -eq 'SUPERSEDED' -and $treeHeldByOther -and -not $supersededByRecord) { $liveTreeSuperseded += $r.File }
     if ($state -eq 'INTERRUPTED' -and $null -ne $ageH -and $ageH -gt ($FoldDays * 24)) {
         $state = 'ORPHANED-STALE'
     }
@@ -653,7 +662,7 @@ if ($anonymousReadError) { $stops += "anonymousLiveRecords=UNREAD -- the scan fo
 if ($anonymousNoCwd.Count -gt 0) { $stops += "anonymousLiveRecordsWithNoCwd=$($anonymousNoCwd.Count) -- registry record(s) name no session, are live or freshly written, and name no readable cwd ($($anonymousNoCwd -join '; ')), so no seat can be told apart from a relaunch of it" }
 if ($liveWithoutRecord.Count -gt 0) { $stops += "liveSessionsWithoutRecord=$($liveWithoutRecord.Count) -- live session(s) in this repo's worktrees match no seat record (the writer is not running there, or the registry record names no session yet), so this roster is INCOMPLETE by that many" }
 if ($incompleteRecords.Count -gt 0) { $stops += "seatRecordsIncomplete=$($incompleteRecords.Count) -- these seat records name no session or no worktree, so they cannot be fenced; each reads POSSIBLY RUNNING unless closed, and -Chip writes no briefing for it: $($incompleteRecords -join '; ')" }
-if ($lookupFailures.Count -gt 0) { $stops +="seatLookupsFailed=$($lookupFailures.Count) -- the liveness lookup threw for these seat records, which read POSSIBLY RUNNING because the fence could not be evaluated, or SUPERSEDED where another record or a live session outranks them: $($lookupFailures -join '; ')" }
+if ($lookupFailures.Count -gt 0) { $stops +="seatLookupsFailed=$($lookupFailures.Count) -- the liveness lookup threw for these seat records, which read POSSIBLY RUNNING because the fence could not be evaluated, unless the record is closed, handed, or superseded by another record of its tree: $($lookupFailures -join '; ')" }
 if ($records.Count -eq 0 -and $heartbeats.Count -eq 0) { $stops += 'recordsExamined=0 AND writerHeartbeatIn=0 -- indistinguishable from a writer that was never installed' }
 # BOTH DIRECTIONS FIRE, and the null one is the reason this rung exists (BACKLOG #1374). The old
 # guard was `-ne $null -and -gt 60`, so the one state where the instrument knows nothing was the one
@@ -738,6 +747,8 @@ $receipt = [ordered]@{
     seatRecordsIncomplete     = $incompleteRecords.Count
     liveSessionsInRepo        = $liveInRepo.Count
     liveSessionsWithoutRecord = $liveWithoutRecord.Count
+    # Records that read SUPERSEDED only because another named session is live in their tree.
+    recordsSupersededByLiveTree = $liveTreeSuperseded.Count
     # Null, not 0, when the scan failed: an unmeasured count must not read as none.
     anonymousLiveRecords      = if ($anonymousReadError) { $null } else { $anonymousLive.Count }
     anonymousLiveRecordFiles  = if ($anonymousReadError) { "the scan failed: $anonymousReadError" } elseif ($anonymousLive.Count) { $anonymousLive -join '; ' } else { 'none' }

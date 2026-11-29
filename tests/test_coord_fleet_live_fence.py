@@ -4,9 +4,9 @@
 
 BACKLOG #5872: an ordinary superseded record whose own session is live in that tree reads RUNNING.
 A frozen legacy copy stays SUPERSEDED, or one session shows twice. A newer record is newer by its
-unrounded asOf, so two records within one rounded age bucket still order. A record whose own
-session the fence does not read live, open or handed, in a tree another named session of this repo is
-live in, reads SUPERSEDED. BACKLOG #5875, reader side: an
+unrounded asOf, so two records within one rounded age bucket still order. An open record on this
+PC whose own fence reads it gone, in a tree another named session of this repo is live in, reads
+SUPERSEDED, and the receipt counts each such record; a handed record stays HANDED. BACKLOG #5875, reader side: an
 `unknown` attribution is not "an earlier occupant's", and `statusKnown: false` is not a clean tree.
 
 Every root here is a temp directory: the seats, the session registry and the profile.
@@ -156,6 +156,12 @@ class Fleet:
         top = _git(path, "rev-parse", "--show-toplevel")
         return top, self._key("ConvertTo-BoxKey", top)
 
+    def receipt(self) -> dict[str, Any]:
+        proc = self._run("-Json")
+        assert proc.returncode in (0, 2), proc.stderr
+        receipt: dict[str, Any] = json.loads(proc.stdout)["receipt"]
+        return receipt
+
     def rows(self) -> list[dict[str, Any]]:
         proc = self._run("-Json")
         assert proc.returncode in (0, 2), proc.stderr
@@ -190,13 +196,14 @@ def fleet(tmp_path: Path) -> Fleet:
 
 def test_a_live_session_with_a_newer_record_in_its_tree_is_running(fleet: Fleet) -> None:
     """The dead session's newer record is not respawnable: a replacement briefed into that tree
-    would share the checkout with the live session."""
+    would share the checkout with the live session. The receipt counts it."""
     fleet.seat(fleet.new_box, "sess-old", _ago(7200))
     fleet.seat(fleet.new_box, "sess-new", _ago(10))
     fleet.live("sess-old")
     got = fleet.states()
     assert got[(fleet.new_box, "sess-old")] == "RUNNING"
     assert got[(fleet.new_box, "sess-new")] == "SUPERSEDED"
+    assert fleet.receipt()["recordsSupersededByLiveTree"] == 1
 
 
 def test_the_same_shape_with_no_live_session_stays_superseded(fleet: Fleet) -> None:
@@ -206,6 +213,8 @@ def test_the_same_shape_with_no_live_session_stays_superseded(fleet: Fleet) -> N
     got = fleet.states()
     assert got[(fleet.new_box, "sess-old")] == "SUPERSEDED"
     assert got[(fleet.new_box, "sess-new")] == "INTERRUPTED"
+    # sess-old is superseded by a newer record, not by the live-tree rule.
+    assert fleet.receipt()["recordsSupersededByLiveTree"] == 0
 
 
 def test_a_live_session_elsewhere_leaves_a_dead_record_respawnable(
@@ -233,16 +242,28 @@ def test_a_live_session_in_another_worktree_leaves_a_dead_record_respawnable(
     assert fleet.states()[(fleet.new_box, "sess-new")] == "INTERRUPTED"
 
 
-def test_a_handed_record_in_a_tree_a_live_session_holds_is_not_respawnable(fleet: Fleet) -> None:
+def test_a_handed_record_in_a_tree_a_live_session_holds_stays_handed(fleet: Fleet) -> None:
+    """The live-tree rule never demotes a handed record, so handed work never drops out of a
+    respawn; HANDED stays ahead of it, as on main."""
     fleet.seat(fleet.new_box, "sess-old", _ago(7200))
     fleet.seat(fleet.new_box, "sess-new", _ago(10), lifecycle="handed")
     fleet.live("sess-old")
     got = fleet.states()
     assert got[(fleet.new_box, "sess-old")] == "RUNNING"
-    assert got[(fleet.new_box, "sess-new")] == "SUPERSEDED"
-    # The control: with no live session the handed record is respawnable.
-    (fleet.registry / "sess-old.json").unlink()
-    assert fleet.states()[(fleet.new_box, "sess-new")] == "HANDED"
+    assert got[(fleet.new_box, "sess-new")] == "HANDED"
+    assert fleet.receipt()["recordsSupersededByLiveTree"] == 0
+
+
+def test_a_record_with_an_unreadable_host_is_not_judged_by_the_live_tree_rule(
+    fleet: Fleet,
+) -> None:
+    """A host field that is not text reads NOT CHECKABLE HERE, so this PC's registry must not demote
+    the record: it keeps the ON <HOST> verdict main gives it."""
+    fleet.seat(fleet.new_box, "sess-old", _ago(7200))
+    fleet.seat(fleet.new_box, "sess-h", _ago(10), host=123)
+    fleet.live("sess-old")
+    assert fleet.states()[(fleet.new_box, "sess-h")] == "ON <UNREADABLE HOST>"
+    assert fleet.receipt()["recordsSupersededByLiveTree"] == 0
 
 
 def test_a_live_session_whose_record_is_in_another_tree_still_holds_its_cwd(fleet: Fleet) -> None:
