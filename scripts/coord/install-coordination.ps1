@@ -35,7 +35,7 @@
       PreToolUse Edit|Write|MultiEdit|Notebook -> scripts/hooks/collision_gate.ps1   (refuse a file a live session is changing)
       Stop                                  -> scripts/hooks/runbook-done-prompt.ps1 (this turn opened a batch PR and ran no --done: block once with the command)
       UserPromptSubmit                      -> scripts/hooks/announce-session.ps1    (tell the peers you exist, and what you intend)
-      SessionStart, Stop                    -> scripts/hooks/mail-drain.ps1          (deliver session mail)
+      SessionStart, UserPromptSubmit, Stop  -> scripts/hooks/mail-drain.ps1          (deliver session mail)
       Stop                                  -> scripts/hooks/seat-record.ps1         (record this seat's episode)
       Stop                                  -> scripts/hooks/wiki-write-prompt.ps1   (after real work, ask for one fleet wiki note)
       SessionStart, UserPromptSubmit        -> scripts/hooks/runbook-take-prompt.ps1 (a held batch the runbook reads FREE: give the session the --take command)
@@ -317,13 +317,22 @@ $WIRING = @(
         Notice = "[runbook] scripts/hooks/runbook-done-prompt.ps1 is missing from this checkout -- the runbook done prompt is wired but resolving nothing." }
     @{ Event = "UserPromptSubmit"; Matcher = $null; Script = "scripts/hooks/announce-session.ps1"; Timeout = 15; Msg = "Announcing to sessions in this repo"; Marker = $ANNOUNCE_MARKER; Shim = "announce" }
     # The async mail drain, on TWO events and deliberately not on PreToolUse.
-    #   SessionStart -- mail that was waiting before you arrived.
-    #   Stop         -- mail that landed during the turn. The docs are explicit that injecting at Stop
-    #                   resumes rather than ends the conversation, so the session can act on it.
+    #   SessionStart     -- mail that was waiting before you arrived.
+    #   UserPromptSubmit -- mail that landed while the session sat idle at a prompt. Without this row
+    #                       it was shown only at the END of the next turn, too late to act on in it:
+    #                       measured 2026-11-29, a reply queued at 01:40:12Z, a prompt after it, and
+    #                       the mail shown only by the Stop drain at 01:41:42Z. The event is
+    #                       NON-CONSUMING in mail-drain.ps1 (its consuming allowlist is Stop alone),
+    #                       so this row shows the mail and leaves it in the inbox. The next Stop shows
+    #                       it again and consumes it: the duplicate SessionStart already pays.
+    #   Stop             -- mail that landed during the turn. The docs are explicit that injecting at
+    #                       Stop resumes rather than ends the conversation, so the session can act on it.
     # Measured on this repo's recent transcripts: 19.0 tool calls per turn at the mean. A PreToolUse
     # matcher would pay the ~366ms spawn ~19 times per turn for the same practical latency, which is
-    # exactly the standing tax that keeps steer-inject opt-in. Stop pays it once.
+    # exactly the standing tax that keeps steer-inject opt-in. Stop and UserPromptSubmit each pay it
+    # once per turn (measured 2026-11-29: about 0.7 s per UserPromptSubmit drain on this host).
     @{ Event = "SessionStart"; Matcher = $null; Script = "scripts/hooks/mail-drain.ps1"; Timeout = 20; Msg = "Checking session mail"; Marker = $MAIL_MARKER; Shim = "std" }
+    @{ Event = "UserPromptSubmit"; Matcher = $null; Script = "scripts/hooks/mail-drain.ps1"; Timeout = 20; Msg = "Checking session mail"; Marker = $MAIL_MARKER; Shim = "std" }
     @{ Event = "Stop"; Matcher = $null; Script = "scripts/hooks/mail-drain.ps1"; Timeout = 20; Msg = "Checking session mail"; Marker = $MAIL_MARKER; Shim = "std" }
     # Stop, not UserPromptSubmit: the recorder is exercised at ACCOUNT-SWITCH frequency (days), so a
     # per-prompt spawn would be a standing tax for a rare path. Timeout 25 covers seat.ps1's git calls

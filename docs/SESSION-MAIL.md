@@ -21,8 +21,9 @@ hook.
 ## Status: LIVE on every config root, and verified end to end through the installed hook
 
 **Read the config, not this line, before relying on it** -- a status sentence in a document is exactly
-the observation that goes stale without saying so. The drain is registered on **both `SessionStart` and
-`Stop`**, in **every config root on this machine**. Measure that rather than trusting this paragraph:
+the observation that goes stale without saying so. The installer registers the drain on **`SessionStart`,
+`UserPromptSubmit` and `Stop`**, in **every config root on this machine**. Measure that rather than
+trusting this paragraph:
 
 ```powershell
 pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Status
@@ -43,6 +44,18 @@ exists -- unreachable.
 > siblings. The count is **deleted rather than bumped to six**, because six goes stale the way five
 > did -- a root is created by a person on a whim and counted by a tool on demand. Bumping it would buy
 > one correct sentence and leave the next reader the same trap.
+
+**When mail is shown.** At `SessionStart`, mail that was waiting before the session arrived. At
+`UserPromptSubmit`, mail that landed while the session sat idle, so it is in context for the turn the
+prompt starts. At `Stop`, mail that landed during the turn, and this is the only event that consumes.
+Before 2026-11-29 the drain had no `UserPromptSubmit` row, so mail that landed while a session was idle
+was shown only at the end of the next turn, too late to act on in it. Measured that day: a reply queued
+at 01:40:12Z, the owner's prompt after it, and the mail shown only by the `Stop` drain at 01:41:42Z.
+`UserPromptSubmit` is non-consuming, like `SessionStart`, so mail shown there is shown again, and
+consumed, at that turn's `Stop`: the duplicate described in [Showing is not
+consuming](#showing-is-not-consuming). **A session that never takes a turn is still not reached**: no
+hook fires while a session sits idle with nobody typing, and the tier that tried to cover that window is
+retired (see the urgent-tier paragraph below).
 
 The coordination banner (`scripts/worktree/session-context.ps1`) is a *different* hook that shares the
 `SessionStart` event and is deliberately still absent. **Install one tier at a time with
@@ -902,11 +915,12 @@ and would fail silently there.
 [the section above](#the-urgent-tier-is-one-shot-and-that-is-a-real-limitation). The default drain does
 not depend on it, so this blocks the urgent tier only, not the channel.
 
-**4. The `Stop`-event cost is accepted, but only for this shape.** The drain is wired on `SessionStart`
-and `Stop` and deliberately **not** on `PreToolUse`. Measured on this repo's recent transcripts: 19.0
-tool calls per turn at the mean, and roughly 366ms per `PreToolUse` invocation of which about 267ms is
-bare `pwsh` startup that no tuning removes. `Stop` pays that once per turn for the same practical
-latency on anything that is not urgent. Any proposal to move the drain to a per-tool-call event has to
+**4. The `Stop`-event cost is accepted, but only for this shape.** The drain is wired on `SessionStart`,
+`UserPromptSubmit` and `Stop` and deliberately **not** on `PreToolUse`. Measured on this repo's recent
+transcripts: 19.0 tool calls per turn at the mean, and roughly 366ms per `PreToolUse` invocation of
+which about 267ms is bare `pwsh` startup that no tuning removes. `Stop` and `UserPromptSubmit` each pay
+that once per turn for the same practical latency on anything that is not urgent; a `UserPromptSubmit`
+drain measured about 0.7 s on 2026-11-29, felt as a delay before the prompt is processed. Any proposal to move the drain to a per-tool-call event has to
 re-argue that number.
 
 ---

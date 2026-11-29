@@ -276,6 +276,40 @@ def test_reinstall_is_byte_identical_with_three_rows(settings: Path) -> None:
     assert first == load(settings)
 
 
+def test_mail_drain_is_wired_once_on_each_of_its_three_events(settings: Path) -> None:
+    """The drain shows mail at SessionStart, UserPromptSubmit and Stop (UserPromptSubmit added
+    2026-11-29, for mail that lands while a session sits idle). Re-installing must not duplicate any
+    of the three, and the UserPromptSubmit row must leave the foreign entries and the announce row
+    on the same event in place."""
+    run_installer(settings)
+    run_installer(settings)
+    d = load(settings)
+    for event in ("SessionStart", "UserPromptSubmit", "Stop"):
+        hits = [c for c in _cmds(d, event) if MAIL_MARKER in c]
+        assert len(hits) == 1, f"expected one mail drain row on {event}, got {len(hits)}"
+        assert "scripts/hooks/mail-drain.ps1" in hits[0]
+    ups = _cmds(d, "UserPromptSubmit")
+    assert len([c for c in ups if ANNOUNCE_MARKER in c]) == 1
+    assert any("claude-waiting.flag" in c for c in ups), "a foreign UserPromptSubmit entry was lost"
+    assert any("mefor-web-announce" in c for c in ups), "a foreign UserPromptSubmit entry was lost"
+    # The UserPromptSubmit row is a std shim, so it never sets the async/rewake pair: a drain that
+    # returned asynchronously would show its mail after the prompt it was meant to precede.
+    row = next(
+        g["hooks"][0]
+        for g in d["hooks"]["UserPromptSubmit"]
+        if MAIL_MARKER in g["hooks"][0]["command"]
+    )
+    assert "async" not in row and "asyncRewake" not in row
+    assert row["timeout"] == 20
+
+    # -Script mail-drain -Uninstall removes all three and nothing else on the event.
+    run_installer(settings, "-Script", "mail-drain", "-Uninstall")
+    d = load(settings)
+    for event in ("SessionStart", "UserPromptSubmit", "Stop"):
+        assert not [c for c in _cmds(d, event) if MAIL_MARKER in c]
+    assert len([c for c in _cmds(d, "UserPromptSubmit") if ANNOUNCE_MARKER in c]) == 1
+
+
 def test_userpromptsubmit_entry_has_no_matcher_key(settings: Path) -> None:
     run_installer(settings)
     ours = [
@@ -337,8 +371,9 @@ def test_a_multi_value_filter_works_through_the_documented_file_invocation(setti
     assert "collision_gate.ps1" in out, out
     assert "announce-session.ps1" in out, out
     # And the rows it did NOT ask for stay out, so this is a filter rather than a no-op that
-    # happens to print everything.
-    assert "mail-drain.ps1" not in out, out
+    # happens to print everything. Not the mail drain: it has a UserPromptSubmit row too since
+    # 2026-11-29. seat-record.ps1 sits on Stop alone.
+    assert "seat-record.ps1" not in out, out
 
 
 def test_a_filter_that_matches_nothing_fails_loudly_and_names_what_exists(settings: Path) -> None:

@@ -88,22 +88,24 @@
     display, never a suppressed one. The claim primitive's exclusive-open verdict exists because a false
     win THERE is a double delivery.
 
-    THIS IS WIRED AT BOTH EVENTS, AND THE SENTENCE THAT USED TO STAND HERE WAS FALSE IN THE COMMIT
-    THAT ADDED IT (BACKLOG #1215). It read "THIS DOES NOT WIRE ANYTHING ... install-coordination.ps1's
-    rows are untouched", while the same commit (fdec72ca, #210) introduced those rows itself.
-    scripts/coord/install-coordination.ps1:278-279 carries a SessionStart row AND a Stop row, both
-    pointing at this script. Whether to wire SessionStart was described here as the owner's open
+    THIS IS WIRED, AND THE SENTENCE THAT USED TO STAND HERE WAS FALSE IN THE COMMIT THAT ADDED IT
+    (BACKLOG #1215). It read "THIS DOES NOT WIRE ANYTHING ... install-coordination.ps1's rows are
+    untouched", while the same commit (fdec72ca, #210) introduced those rows itself. The installer's
+    $WIRING table carries a SessionStart row, a UserPromptSubmit row (added 2026-11-29) and a Stop row,
+    all pointing at this script. Whether to wire SessionStart was described here as the owner's open
     decision; it had already been made in the same change.
 
     A "this changes nothing" sentence is worth exactly as much as the diff it ships beside, and this is
     the shape to distrust: the claim is about the commit's own blast radius, so the only thing that can
     refute it is the commit, and a reader who trusts the comment never opens it.
 
-    WHY THESE TWO EVENTS AND NOT PreToolUse. Measured on this repo's recent transcripts: 19.0 tool calls
-    per turn at the mean. A PreToolUse hook on '*' therefore pays its process-spawn cost ~19 times per
-    turn, which is why steer-inject.ps1 is opt-in and deliberately unregistered in the shared settings
-    (~366ms per tool call, ~267ms of it bare pwsh startup that no tuning removes). Stop pays it ONCE per
-    turn for the same practical latency on anything that is not urgent. The urgent tier is a separate,
+    WHY THESE THREE EVENTS AND NOT PreToolUse. Measured on this repo's recent transcripts: 19.0 tool
+    calls per turn at the mean. A PreToolUse hook on '*' therefore pays its process-spawn cost ~19 times
+    per turn, which is why steer-inject.ps1 is opt-in and deliberately unregistered in the shared
+    settings (~366ms per tool call, ~267ms of it bare pwsh startup that no tuning removes). Stop and
+    UserPromptSubmit each pay it ONCE per turn. UserPromptSubmit is there for mail that landed while the
+    session sat idle: without it that mail was shown only at the end of the next turn. It is a
+    NON-CONSUMING event here (see $consuming below), so it shows and holds, like SessionStart. The urgent tier is a separate,
     genuinely push-shaped mechanism -- see scripts/hooks/mail-watch.ps1 -- and it is not wired here.
 
     IT ALWAYS EXITS 0. A Stop hook that fails can end a turn badly and a SessionStart hook that fails
@@ -270,7 +272,8 @@ $RETAIN_DAYS = 7
 # --- PER-PASS DELETE BUDGETS. --------------------------------------------------------------------
 # THE HOOK IS KILLED AT 20 SECONDS, AND A KILLED PASS IS NOT MERELY A SLOW ONE. The registration is
 # `"timeout": 20` on SessionStart and on Stop, in the settings.json of every config root -- measured
-# 2026-09-17, twelve registrations across six roots, every one of them 20. A pass killed inside the
+# 2026-09-17, twelve registrations across six roots, every one of them 20. The UserPromptSubmit row
+# added 2026-11-29 takes the same 20. A pass killed inside the
 # message loop never reaches the receipt sweep at all, so the LARGEST class silently never drains
 # while the counter line that would have said so never renders either. That is the failure these
 # numbers exist to stop, and it is strictly worse than sweeping less per pass.
@@ -912,7 +915,8 @@ try {
     # other. Marker state can only ever SUPPRESS A RE-DISPLAY.
     #
     # Stop is in the list because reaching it PROVES a turn happened, which is what a phantom session
-    # never does. UserPromptSubmit is deliberately OUT even though it fires in a real session: it has
+    # never does. UserPromptSubmit is wired, but deliberately OUT of this list even though it fires in a
+    # real session, so it shows and holds like SessionStart: it has
     # not been measured against the phantom, and this list is meant to be extended by MEASUREMENT
     # rather than by inference. Adding a member is a measurement, not an edit.
     $consuming = ($eventName -eq 'Stop')
