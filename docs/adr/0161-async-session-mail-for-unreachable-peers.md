@@ -521,7 +521,8 @@ Two results, and the second is the one that matters:
 >   **CORRECTED 2026-11-29:** this bullet read *"`UserPromptSubmit`, which re-arms the one-shot
 >   watcher on every real turn"*. A turn started by a wake submits no prompt, so that arming alone did
 >   not re-arm after a wake.
-> - **A wake shows and holds; it never consumes.** The watcher runs `mail-drain.ps1 -Wake`, which
+> - **A wake shows and holds; it consumes nothing but expired mail**, which it sweeps to
+>   `expired/` as every drain does, since no drain may show it. The watcher runs `mail-drain.ps1 -Wake`, which
 >   renders only the arrivals the watcher names under a wake frame and marks them only after the
 >   delivery is written; a mark is not proof the session saw it. Each wake costs at least one extra
 >   model turn, and that turn's `Stop` drain re-renders the same mail as it consumes it, which likely

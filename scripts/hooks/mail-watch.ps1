@@ -86,8 +86,10 @@ $WAKE_OUT_SUFFIX = '.tmp'
 
 # This watcher's own start time, the cutoff the arm-time snapshot below uses. The PROCESS start, not
 # the moment this line runs, so the window it opens includes pwsh's own startup: an earlier cutoff
-# can only turn a skip into a duplicate, never an arrival into a skip.
-$startUtc = [DateTime]::UtcNow
+# can only turn a skip into a duplicate, never an arrival into a skip. Where the process start cannot
+# be read, the fallback is set 10 s early, so it too errs toward a duplicate; pwsh's own startup is
+# well under that (~267 ms bare, mail-drain.ps1's PreToolUse paragraph).
+$startUtc = [DateTime]::UtcNow.AddSeconds(-10)
 try { $startUtc = [System.Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime() } catch { }
 
 try {
@@ -326,33 +328,35 @@ try {
                 # killed between the drain's write and the finally below would leave it behind. In the
                 # box it is under the box's own access, and a later arming in the same box removes it
                 # once it is an hour old. A box that is never armed again keeps it: the drain's
-                # retention sweep reads only a box's subdirectories. The name is unguessable
-                # and CreateNew refuses one that already exists, so nothing planted is written through
-                # or deleted: a create that fails runs no drain this pass, and the set is asked again.
+                # retention sweep reads only a box's subdirectories.
+                #
+                # ANY BOX WRITER CAN ALSO WRITE THIS FILE, on a shared root from another PC too, so it is
+                # never forwarded on trust. The drain creates it with CreateNew, so nothing already at the
+                # path is written through, and prints the SHA-256 of what it wrote on stdout, which only
+                # this process reads. A file that no longer hashes to that is not forwarded: the drain
+                # has marked that mail by then, so the next UserPromptSubmit drain skips it and the next
+                # Stop drain shows it.
                 $wakeFile = Join-Path $boxDir "$WAKE_OUT_PREFIX$([guid]::NewGuid().ToString('N'))$WAKE_OUT_SUFFIX"
                 $out = $null
-                $created = $false
+                # The finally runs on the `exit 2` too, so a delivered wake leaves no file behind.
                 try {
-                    ([System.IO.File]::Open($wakeFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)).Dispose()
-                    $created = $true
-                }
-                catch { }
-                if ($created) {
-                    # The finally runs on the `exit 2` too, so a delivered wake leaves no file behind.
-                    try {
-                        $out = ($stdinRaw | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') -Wake -WakeNames $names -WakeOut $wakeFile 2>$null)
-                        if ($LASTEXITCODE -eq 2) {
-                            $text = [System.IO.File]::ReadAllText($wakeFile)
-                            if ($text) {
-                                # stderr, then exit 2. That pair IS the delivery.
-                                [Console]::Error.Write($text)
-                                [Console]::Error.Flush()
-                                exit 2
-                            }
+                    $out = ($stdinRaw | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') -Wake -WakeNames $names -WakeOut $wakeFile 2>$null)
+                    if ($LASTEXITCODE -eq 2) {
+                        $said = $null
+                        try { $said = [string](($out -join '') | ConvertFrom-Json -EA Stop).wakeSha256 } catch { }
+                        $bytes = $null
+                        try { $bytes = [System.IO.File]::ReadAllBytes($wakeFile) } catch { }
+                        # Nothing is said on a mismatch: this process's stderr is the next wake's delivery.
+                        if ($said -and $bytes -and $bytes.Length -gt 0 -and
+                            [System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes)) -ceq $said) {
+                            # stderr, then exit 2. That pair IS the delivery.
+                            [Console]::Error.Write([System.Text.Encoding]::ASCII.GetString($bytes))
+                            [Console]::Error.Flush()
+                            exit 2
                         }
                     }
-                    finally { Remove-Item -LiteralPath $wakeFile -Force -EA SilentlyContinue }
                 }
+                finally { Remove-Item -LiteralPath $wakeFile -Force -EA SilentlyContinue }
                 # Nothing shown. ONLY a file the drain POSITIVELY names as not this session's mail (for
                 # another session sharing this box) leaves the watch, so standing mail for someone else
                 # cannot run the drain on every poll. Anything else is asked again: a root that did not

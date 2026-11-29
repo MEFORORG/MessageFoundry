@@ -172,7 +172,8 @@ def test_a_file_skipped_at_arm_time_is_watched_again_once_its_write_time_changes
     try:
         _wait_armed(repo)
         assert proc.poll() is None, "the watcher woke on mail written before it started"
-        _set_write_time(repo, 0)
+        # Still before the watcher's start, so only the changed write time can make it an arrival.
+        _set_write_time(repo, -60)
     finally:
         rc, err = _finish(proc)
     assert rc == 2, err

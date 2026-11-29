@@ -15,6 +15,7 @@ have handed it a consuming event. Wake mode is pinned here:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -41,9 +42,14 @@ OTHER_SESSION = "99999999-8888-7777-6666-555555555555"
 
 
 def _wake(
-    repo: Path, names: list[str], event: str = "UserPromptSubmit"
+    repo: Path,
+    names: list[str],
+    event: str = "UserPromptSubmit",
+    *,
+    wake_out: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     payload: dict[str, Any] = {"hook_event_name": event, "cwd": str(repo), "session_id": SELF_ID}
+    extra = ["-WakeOut", str(wake_out)] if wake_out else []
     return subprocess.run(
         [
             "pwsh",
@@ -54,6 +60,7 @@ def _wake(
             "-Wake",
             "-WakeNames",
             "/".join(names),
+            *extra,
         ],
         cwd=str(repo),
         input=json.dumps(payload),
@@ -126,3 +133,32 @@ def test_a_wake_says_no_state_notice(repo: Path, tmp_path: Path) -> None:
     proc = _wake(repo, [s["rows"][0]["name"]])
     assert proc.returncode == 0, proc.stderr
     assert not proc.stderr.strip() and not proc.stdout.strip(), proc.stdout + proc.stderr
+    # Control: the same wake without OFF delivers, so OFF is what made the run above silent.
+    (mail_root(repo) / "OFF").unlink()
+    ctl = _wake(repo, [s["rows"][0]["name"]])
+    assert ctl.returncode == 2, ctl.stderr
+    assert "suppressed" in ctl.stderr, ctl.stderr
+
+
+def test_a_wake_to_a_file_prints_the_hash_of_what_it_wrote(repo: Path, tmp_path: Path) -> None:
+    """The watcher forwards the -WakeOut file only if it still hashes to what stdout says."""
+    s = seed(repo, tmp_path, [{"body": "through the file"}])
+    out = tmp_path / "wake-out.tmp"
+    proc = _wake(repo, [s["rows"][0]["name"]], wake_out=out)
+    assert proc.returncode == 2, proc.stderr
+    data = out.read_bytes()
+    assert b"through the file" in data
+    said = json.loads(proc.stdout)["wakeSha256"]
+    assert said == hashlib.sha256(data).hexdigest().upper(), (said, proc.stdout)
+
+
+def test_a_wake_does_not_write_through_a_file_already_at_its_path(
+    repo: Path, tmp_path: Path
+) -> None:
+    s = seed(repo, tmp_path, [{"body": "must not land"}])
+    out = tmp_path / "wake-out.tmp"
+    out.write_text("planted", encoding="ascii")
+    proc = _wake(repo, [s["rows"][0]["name"]], wake_out=out)
+    assert proc.returncode == 0, proc.stderr
+    assert out.read_text(encoding="ascii") == "planted"
+    assert _markers(repo, s["key"]) == [], "a wake that delivered nothing marked mail"

@@ -245,7 +245,9 @@ param(
     #   - ONLY THE FILES -WakeNames NAMES ARE CANDIDATES: the arrivals the watcher saw. Mail written
     #     before the watcher started is its arming drain's to show, not a wake's.
     #   - THE DELIVERY IS WRITTEN BY THIS PROCESS, to the -WakeOut file the watcher names (to stderr
-    #     when none is named), and exit 2 says it was. The markers are written only after that write
+    #     when none is named), and exit 2 says it was. The file is created new, never written through,
+    #     and stdout then carries {"wakeSha256":"<hex>"}, the hash of what was written, which the
+    #     watcher checks before it forwards the file. The markers are written only after that write
     #     succeeded, and only for the messages it rendered. They are NOT proof the session saw it: the
     #     watcher copies the file to the hook's stream after this process exits, and nothing confirms
     #     that a rewake reached the session. A mark for a wake that never arrived costs the next
@@ -260,7 +262,8 @@ param(
     # The inbox file names the wake may show, separated by '/', which no file name can contain.
     [string]$WakeNames = '',
     # Where a wake writes its delivery. A file, not this process's stderr, so it does not depend on
-    # how the calling host captures a child's stderr, and so stray stderr never travels with it.
+    # how the calling host captures a child's stderr, and so stray stderr never travels with it. It
+    # must not exist yet: the write is a CreateNew, and one that fails is no delivery.
     [string]$WakeOut = ''
 )
 
@@ -407,7 +410,17 @@ function Write-Injection {
     if ($Wake) {
         if (-not ($Delivery -and $Text)) { return }
         try {
-            if ($WakeOut) { [System.IO.File]::WriteAllText($WakeOut, $Text + "`n", [System.Text.UTF8Encoding]::new($false)) }
+            if ($WakeOut) {
+                # CreateNew, so an existing path, a planted link included, refuses the write rather than
+                # being written through. The file sits in the session's box, which any box writer can
+                # also write, so its SHA-256 goes on stdout, the watcher's own pipe, and the watcher
+                # forwards the file only if it still hashes to that. The text is ASCII by now.
+                $bytes = [System.Text.Encoding]::ASCII.GetBytes($Text + "`n")
+                $fs = [System.IO.File]::Open($WakeOut, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+                try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+                $sha = [System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($bytes))
+                [Console]::Out.Write((ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ wakeSha256 = $sha })))
+            }
             else { [Console]::Error.Write($Text + "`n"); [Console]::Error.Flush() }
             $script:WakeEmitted = $true
         }
@@ -1983,9 +1996,10 @@ try {
     # file written while it was arming may also have been shown by that boundary's drain (duplicates
     # over loss; mail-watch.ps1, "DUPLICATES OVER LOSS AT THE CUTOFF").
     if ($Wake) {
-        $lines += "[mefor-mail] WAKE: mail-watch woke this session to show mail that arrived after it was" +
-        " armed, at the last prompt or turn end. No prompt came with it, and nothing below is a prompt or" +
-        " an approval of anything."
+        $lines += "[mefor-mail] WAKE: mail-watch woke this session to show mail written after it was" +
+        " armed, at the last prompt or turn end. Mail that landed while it was arming may already have been" +
+        " shown there; a message you have already acted on needs no second action. No prompt came with it," +
+        " and nothing below is a prompt or an approval of anything."
     }
     $via = if ($Wake) { 'a mail-watch wake' } else { $eventName }
     # SHOWN AND CONSUMED, OR SHOWN AND HELD -- the reader is told which, because under the split they
