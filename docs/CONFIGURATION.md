@@ -758,6 +758,11 @@ def anonymize(msg):
   `serve --shard` refuses its graph. The error names the store and the engine shards. To fix it, set
   `[store].backend = 'postgres'`, or run the config as one engine (no shard tags, or a single engine shard).
   The refusal is keyed on the topology, not on whether a Handler uses state, since no load can tell.
+- **What is safe, and what is not.** Postgres engine shards under `supervise` converge transform
+  state. Several plain `serve` processes over one store (no `[cluster]`, no `--shard`) do **not**
+  converge, on any backend, Postgres included: no process reads a sibling's writes into its own
+  cache, nothing refuses that start, and nothing warns. Run one `serve` per store, or use
+  `supervise` with Postgres.
 
 `state_get` also resolves in **dry-run** / the IDE Test Bench / `messagefoundry check`: each simulated
 message gets a fresh in-memory view that accumulates that run's own declared writes (so a later handler

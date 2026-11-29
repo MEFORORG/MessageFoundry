@@ -25,6 +25,7 @@ safety at a modest rate on one box. The throughput/sizing number needs the isola
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -41,9 +42,12 @@ pytestmark = pytest.mark.skipif(
 
 #: BACKLOG #5984 (decision d20261129T034300086-774279): every ``serve --shard`` over SQL Server is
 #: refused at start until SQL Server carries a ``state_version`` and a real transform-state converge,
-#: so the two certification legs below have no fleet to certify. The refusal itself is pinned live by
-#: tests/test_sqlserver_engine_shard_state_refusal.py. Keyed on the store's own flag, so these legs
-#: run again the moment a SQL Server converge sets it.
+#: so the two certification legs below have no fleet to certify. While they skip, the certification's
+#: own fleet is pinned live as refused, by :func:`test_shardcert_fleet_is_refused_at_start`; the engine
+#: arm is tests/test_sqlserver_engine_shard_state_refusal.py. Keyed on the store's own flag, so these
+#: legs run again, and the refusal test skips, the moment a SQL Server converge sets it. The no-loss
+#: and kill-and-recover certification has no live run until then: ``harness/load/shardcert.py`` opens
+#: and resets only a SQL Server store, so it cannot run in the live Postgres step as it stands.
 _FLEET_REFUSED = pytest.mark.skipif(
     not backend_converges_transform_state(StoreBackend.SQLSERVER),
     reason="engine shards over SQL Server are refused at start until a SQL Server transform-state "
@@ -124,6 +128,79 @@ def test_shardcert_kill_leg_scoped_recovery() -> None:
     assert report.killed_shard is not None, "kill leg did not kill a shard\n\n" + report.render()
     _assert_certified(report)
     assert report.ok, "kill-leg certification failed\n\n" + report.render()
+
+
+async def _start_refused_fleet(store_env: dict[str, str]) -> dict[str, tuple[int | None, str]]:
+    """Start one ``serve --shard`` per engine shard of the certification graph, as
+    :func:`run_shardcert` does, and wait for each to exit. Returns each engine shard's exit code
+    (``None`` if it was still running after the wait) and its log tail. Every node is stopped before
+    this returns."""
+    from harness.load.shardcert import (
+        _CONFIG_DIR,
+        ShardCertNode,
+        _free_contiguous,
+        _reserve_ports,
+    )
+
+    ids = ("a", "b", "c", "d")
+    api_ports = _reserve_ports(len(ids))
+    node_env = {
+        **os.environ,
+        **store_env,
+        # The certification graph's shape, read by harness/config/shardcert when each engine loads it.
+        "MEFOR_SHARDCERT_SHARDS": ",".join(ids),
+        "MEFOR_SHARDCERT_INBOUND_BASE": str(_free_contiguous(len(ids))),
+        "MEFOR_SHARDCERT_DESTS": "6",
+        "MEFOR_SHARDCERT_SINK_HOST": "127.0.0.1",
+        "MEFOR_SHARDCERT_SINK_PORT": str(_reserve_ports(1)[0]),
+        "MEFOR_ALLOW_INSECURE_TLS": "1",
+        "MEFOR_ALLOW_INSECURE_CONFIG_SOURCE": "1",
+        "MEFOR_INBOUND_BIND_HOST": "127.0.0.1",
+    }
+    nodes = [
+        ShardCertNode(shard, port, env=node_env, config_dir=_CONFIG_DIR, cwd=Path.cwd())
+        for shard, port in zip(ids, api_ports, strict=True)
+    ]
+    results: dict[str, tuple[int | None, str]] = {}
+    try:
+        # One rig Administrator serves the whole store, so only the first node provisions it.
+        for i, node in enumerate(nodes):
+            await node.start(provision=i == 0)
+        for node in nodes:
+            exited = await node.wait_exited(timeout=120.0)
+            code = node._proc.returncode if exited and node._proc is not None else None
+            results[node.shard] = (code, node.log_tail(limit=64_000))
+    finally:
+        for node in nodes:
+            await node.stop()
+    return results
+
+
+@pytest.mark.skipif(
+    backend_converges_transform_state(StoreBackend.SQLSERVER),
+    reason="SQL Server converges transform state, so the certification legs above run instead",
+)
+@pytest.mark.timeout(300)
+def test_shardcert_fleet_is_refused_at_start() -> None:
+    """BACKLOG #5984: while the certification legs above skip, the fleet they would certify is
+    refused at start. Each of the 4 ``serve --shard`` processes of the certification graph, over the
+    one real SQL Server store, exits non-zero at start, and its log names the store and the cause."""
+    import asyncio
+
+    asyncio.run(reset_accounts("sqlserver"))
+    results = asyncio.run(_start_refused_fleet(_store_env()))
+    assert sorted(results) == ["a", "b", "c", "d"]
+    for shard, (code, tail) in results.items():
+        detail = f"\n\nengine shard {shard} log tail:\n{tail}"
+        assert code is not None, f"engine shard {shard} did not exit at start" + detail
+        assert code != 0, f"engine shard {shard} exited 0, not refused" + detail
+        # "between processes" is this refusal's wording; the SQLite no-split-store refusal also
+        # says "cannot share transform state", so the shorter phrase would pass on the wrong guard.
+        assert "cannot share transform state between processes" in tail, (
+            "the refusal's cause is missing" + detail
+        )
+        assert "over the 'sqlserver' store" in tail, "the refusal does not name the store" + detail
+        assert "4 engine shards" in tail, "the refusal does not name the engine shards" + detail
 
 
 @pytest.mark.timeout(120)

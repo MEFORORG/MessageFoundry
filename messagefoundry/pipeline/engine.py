@@ -1873,8 +1873,10 @@ class Engine:
 
         Raises ``WiringError`` for an engine shard of a multi-shard config over a store that cannot
         converge transform state (:meth:`_refuse_non_converging_engine_shards`)."""
-        # BACKLOG #5984: before a runner exists. A reload checks earlier, right after its shard
-        # filter, so its dry run and a first load refuse before any other step.
+        # BACKLOG #5984: before a runner exists. At start the lifespan calls this after its
+        # guard_registry, its shard filter and its preflight_registry, so those run first. A reload
+        # checks earlier: right after its guard_registry and its shard filter, and before its
+        # preflight, so its dry run and a first load refuse before the preflight runs.
         self._refuse_non_converging_engine_shards(registry)
         # ADR 0087 (#197): render [sandbox] into the runner's policy + the (config_dir, env) source a
         # subprocess worker uses to re-load the graph. mode=off (the default) makes _sandbox_for a
@@ -2133,7 +2135,12 @@ class Engine:
         """Whether another engine process writes transform state to this store: a cluster node, or an
         engine shard of a multi-shard config (BACKLOG #5984). Each process holds its own state cache,
         so a write in one reaches the others only through ``converge_state_cache``. It is the test
-        :attr:`instance_identity` names the process by."""
+        :attr:`instance_identity` names the process by.
+
+        It cannot see several plain ``serve`` processes (no cluster, no ``--shard``) over one store:
+        each reads ``False`` here, so none converges, on any backend, Postgres included, and none
+        warns. Of the engine-shard topologies, only Postgres engine shards under ``supervise`` share
+        transform state safely; engine shards over any other store are refused."""
         return self.instance_identity is not None
 
     def _start_state_convergence(self) -> None:
