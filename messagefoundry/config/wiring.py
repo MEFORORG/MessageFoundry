@@ -171,6 +171,7 @@ from messagefoundry.secretscrub import (
     has_credential_like_segment,
     scrub_credentials,
 )
+from messagefoundry.urlscreen import HTTP_DEFAULT_PORTS
 
 __all__ = [
     "ConnectionSpec",
@@ -9205,9 +9206,6 @@ class OAuthRequestAdvisories:
     not_compared: list[tuple[str, str]]
 
 
-_HTTP_DEFAULT_PORTS: Final = {"http": 80, "https": 443}
-
-
 def _wildcard_scope_tokens(scope: str) -> list[str]:
     """The tokens of a space-separated ``scope`` string that contain a ``*``.
 
@@ -9230,10 +9228,10 @@ def _http_origin(value: str) -> tuple[str, str, int] | None:
     the authority, which :func:`_split_address` refuses whole; the caller names that as not compared.
     """
     parsed = _split_address(value)
-    if parsed is None or parsed[0] not in _HTTP_DEFAULT_PORTS:
+    if parsed is None or parsed[0] not in HTTP_DEFAULT_PORTS:
         return None
     scheme, host, port = parsed
-    return scheme, host.rstrip("."), int(port) if port else _HTTP_DEFAULT_PORTS[scheme]
+    return scheme, host.rstrip("."), int(port) if port else HTTP_DEFAULT_PORTS[scheme]
 
 
 def _origin_label(origin: tuple[str, str, int]) -> str:
