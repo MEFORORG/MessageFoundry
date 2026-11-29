@@ -1,0 +1,343 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""BACKLOG #5688: writing a reference snapshot reserves its AES-GCM invocations first, encrypts off
+the event loop, and serializes overlapping writers of one set so none leaves orphan rows.
+
+* **Reservation (ASVS 11.3.4).** The snapshot is one burst of encrypts. The persisted per-key total
+  must lead every one of them, so it is reserved before the first, as the at-open seal and the
+  attachment put already do. Without it an unclean exit right after a large sync under-counts.
+* **Off the loop.** The JSON encoding and the AES-GCM calls are O(rows); run inline they held the
+  event loop for the whole snapshot.
+* **Overlapping writers.** Two processes on one store (engine shards, a former leader) can write
+  the same set at once, and the in-process keyed lock in ``reference_sync`` does not order them.
+  Under READ COMMITTED (Postgres) or RCSI (SQL Server) the second writer's DELETE does not see the
+  first's uncommitted rows, so both inserts survive and one version's rows are orphaned. Each
+  backend now takes a per-set transaction-scoped lock as the transaction's first statement.
+
+Postgres and SQL Server are checked WITHOUT a database, against fakes that model only what the
+claim needs: committed rows, a transaction's own pending writes, a DELETE that sees committed rows
+only, and a named lock held until commit or rollback. The live-server legs are not exercised here.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from messagefoundry.config.settings import StoreSettings
+from messagefoundry.store import MessageStore, crypto
+from messagefoundry.store.crypto import AesGcmCipher, IdentityCipher, generate_key, make_cipher
+from messagefoundry.store.postgres import PostgresStore
+from messagefoundry.store.sqlserver import SqlServerStore
+
+_ROWS = {f"k{i}": {"code": f"C{i}"} for i in range(30)}
+
+
+def _aes() -> AesGcmCipher:
+    cipher = make_cipher(generate_key())
+    assert isinstance(cipher, AesGcmCipher)
+    return cipher
+
+
+def _record_encrypt_threads(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Patch ``AesGcmCipher.encrypt`` to record the thread of every reference-cell encrypt."""
+    threads: list[int] = []
+    real = AesGcmCipher.encrypt
+
+    def spy(self: AesGcmCipher, plaintext: str, *, aad: bytes | None = None) -> str:
+        if aad is not None and aad.startswith(crypto.cell_aad("reference", "value")):
+            threads.append(threading.get_ident())
+        return real(self, plaintext, aad=aad)
+
+    monkeypatch.setattr(AesGcmCipher, "encrypt", spy)
+    return threads
+
+
+# --- SQLite ----------------------------------------------------------------------------------------
+
+
+async def test_sqlite_snapshot_reserves_its_invocations_before_encrypting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A small block, so a 30-row snapshot outruns it the way a real one outruns 2**16.
+    monkeypatch.setattr(crypto, "_GCM_RESERVE_BLOCK", 8)
+    monkeypatch.setattr(crypto, "_GCM_RESERVE_REFILL_AT", 4)
+    cipher = _aes()
+    store = await MessageStore.open(
+        tmp_path / "ref.db", cipher=cipher, audit_mac_key=cipher.audit_mac_key()
+    )
+    try:
+        before = cipher.cumulative_invocations()
+        await store.write_reference_snapshot(name="codes", version="v1", rows=_ROWS)
+        assert cipher.cumulative_invocations() - before >= len(_ROWS)
+        # WITHOUT closing: what an unclean exit right after the sync would leave behind.
+        persisted = await store.cipher_invocations(cipher.active_key_id)
+        assert persisted >= cipher.cumulative_invocations(), (
+            "the persisted AES-GCM total trails the snapshot's encrypts"
+        )
+        assert dict(store.reference_view()["codes"]) == _ROWS
+    finally:
+        await store.close()
+
+
+async def test_sqlite_snapshot_encrypts_off_the_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cipher = _aes()
+    store = await MessageStore.open(
+        tmp_path / "ref.db", cipher=cipher, audit_mac_key=cipher.audit_mac_key()
+    )
+    try:
+        threads = _record_encrypt_threads(monkeypatch)
+        loop_thread = threading.get_ident()
+        await store.write_reference_snapshot(name="codes", version="v1", rows=_ROWS)
+        assert len(threads) == len(_ROWS)
+        assert loop_thread not in threads, "a reference cell was encrypted on the event loop"
+    finally:
+        await store.close()
+
+
+# --- Postgres (offline) ----------------------------------------------------------------------------
+
+
+class _Db:
+    """The shared ``reference`` / ``reference_version`` state, plus named locks held to commit."""
+
+    def __init__(self) -> None:
+        self.rows: set[tuple[str, str, str]] = set()  # committed (name, version, key)
+        self.versions: dict[str, str] = {}
+        self.locks: dict[Any, asyncio.Lock] = {}
+        self.inserts_one_by_one = 0
+        #: Set on a transaction to hold its commit until released, so another can overlap it.
+        self.hold: asyncio.Event | None = None
+        self.held = asyncio.Event()
+
+
+class _Txn:
+    def __init__(self, db: _Db) -> None:
+        self.db = db
+        self.deleted: set[tuple[str, str, str]] = set()
+        self.inserted: set[tuple[str, str, str]] = set()
+        self.version: tuple[str, str] | None = None
+        self.locks: list[asyncio.Lock] = []
+
+    async def lock(self, key: Any) -> None:
+        lock = self.db.locks.setdefault(key, asyncio.Lock())
+        await lock.acquire()
+        self.locks.append(lock)
+
+    def delete(self, name: str) -> None:
+        # READ COMMITTED / RCSI: another transaction's uncommitted inserts are not visible.
+        self.deleted |= {r for r in self.db.rows if r[0] == name}
+        self.inserted = {r for r in self.inserted if r[0] != name}
+
+    async def commit(self) -> None:
+        hold = self.db.hold
+        if hold is not None:
+            self.db.hold = None
+            self.db.held.set()
+            await hold.wait()
+        self.db.rows = (self.db.rows - self.deleted) | self.inserted
+        if self.version is not None:
+            self.db.versions[self.version[0]] = self.version[1]
+        self.release()
+
+    def release(self) -> None:
+        for lock in self.locks:
+            lock.release()
+        self.locks.clear()
+
+
+class _PgConn:
+    def __init__(self, db: _Db) -> None:
+        self.db = db
+        self.txn = _Txn(db)
+
+    @asynccontextmanager
+    async def transaction(self, **_: Any) -> AsyncIterator[None]:
+        try:
+            yield
+        except BaseException:
+            self.txn.release()
+            raise
+        await self.txn.commit()
+
+    async def execute(self, sql: str, *args: Any, **_: Any) -> str:
+        if "pg_advisory_xact_lock" in sql:
+            await self.txn.lock(args)
+        elif sql.startswith("DELETE FROM reference "):
+            self.txn.delete(args[0])
+        elif sql.startswith("INSERT INTO reference_version"):
+            self.txn.version = (args[0], args[1])
+        elif sql.startswith("INSERT INTO reference "):
+            self.db.inserts_one_by_one += 1
+            self.txn.inserted.add((args[0], args[1], args[2]))
+        else:
+            raise AssertionError(sql)
+        await asyncio.sleep(0)  # a round trip: let an overlapping writer run
+        return ""
+
+    async def executemany(self, sql: str, rows: list[tuple[Any, ...]], **_: Any) -> None:
+        assert sql.startswith("INSERT INTO reference "), sql
+        self.txn.inserted |= {(n, v, k) for n, v, k, _value in rows}
+        await asyncio.sleep(0)
+
+
+def _pg_store(db: _Db, cipher: Any) -> PostgresStore:
+    store = object.__new__(PostgresStore)
+    store._settings = SimpleNamespace(db_schema=None)  # type: ignore[assignment]
+    store._cipher = cipher
+    store._reference_cache = {}
+    store._reference_versions = {}
+
+    @asynccontextmanager
+    async def acquire(*_: Any, **__: Any) -> AsyncIterator[_PgConn]:
+        yield _PgConn(db)
+
+    store._timed_acquire = acquire  # type: ignore[method-assign]
+    return store
+
+
+def _no_orphans(db: _Db, name: str) -> None:
+    active = db.versions[name]
+    stray = {v for n, v, _k in db.rows if n == name and v != active}
+    assert not stray, f"rows of superseded versions {sorted(stray)} survive beside {active!r}"
+
+
+async def _overlapping_writes(write: Callable[[str], Any], db: _Db) -> None:
+    """Hold the first writer's commit until the second writer has had every chance to run."""
+    hold = asyncio.Event()
+    db.hold = hold
+    first = asyncio.create_task(write("v1"))
+    await asyncio.wait_for(db.held.wait(), 5)
+    second = asyncio.create_task(write("v2"))
+    for _ in range(50):
+        await asyncio.sleep(0)
+    hold.set()
+    await asyncio.wait_for(asyncio.gather(first, second), 5)
+
+
+async def test_postgres_overlapping_snapshots_leave_no_orphan_rows() -> None:
+    db = _Db()
+    store = _pg_store(db, IdentityCipher())
+
+    async def write(version: str) -> None:
+        rows = {f"{version}-k{i}": i for i in range(3)}
+        await store.write_reference_snapshot(name="codes", version=version, rows=rows)
+
+    await _overlapping_writes(write, db)
+    _no_orphans(db, "codes")
+
+
+async def test_postgres_snapshot_inserts_in_one_batch() -> None:
+    db = _Db()
+    store = _pg_store(db, IdentityCipher())
+    await store.write_reference_snapshot(name="codes", version="v1", rows=_ROWS)
+    assert db.inserts_one_by_one == 0
+    assert len(db.rows) == len(_ROWS)
+    assert dict(store.reference_view()["codes"]) == _ROWS
+
+
+async def test_postgres_snapshot_reserves_first_and_encrypts_off_the_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(crypto, "_GCM_RESERVE_BLOCK", 8)
+    monkeypatch.setattr(crypto, "_GCM_RESERVE_REFILL_AT", 4)
+    db = _Db()
+    cipher = _aes()
+    store = _pg_store(db, cipher)
+    persisted = 0
+    spent_at_add: list[int] = []
+
+    async def add(key_id: str, count: int) -> int:
+        nonlocal persisted
+        spent_at_add.append(cipher.cumulative_invocations())
+        persisted += count
+        return persisted
+
+    store.add_cipher_invocations = add  # type: ignore[method-assign]
+    threads = _record_encrypt_threads(monkeypatch)
+    await store.write_reference_snapshot(name="codes", version="v1", rows=_ROWS)
+    assert len(threads) == len(_ROWS)
+    assert threading.get_ident() not in threads, "a reference cell was encrypted on the loop"
+    assert spent_at_add and spent_at_add[0] == 0, "no reservation came before the first encrypt"
+    assert persisted >= cipher.cumulative_invocations()
+
+
+# --- SQL Server (offline) --------------------------------------------------------------------------
+
+
+class _SsConn:
+    def __init__(self, db: _Db) -> None:
+        self.txn = _Txn(db)
+
+    async def commit(self) -> None:
+        await self.txn.commit()
+
+    async def rollback(self) -> None:
+        self.txn.release()
+
+
+class _SsCursor:
+    def __init__(self, conn: _SsConn) -> None:
+        self.conn = conn
+        self._one: Any = None
+
+    async def execute(self, sql: str, params: Any = ()) -> None:
+        txn = self.conn.txn
+        self._one = None
+        if "sp_getapplock" in sql:
+            await txn.lock(params[0])
+            self._one = (0,)
+        elif sql.startswith("DELETE FROM reference "):
+            txn.delete(params[0])
+        elif sql.startswith("INSERT INTO reference "):
+            txn.inserted.add((params[0], params[1], params[2]))
+        elif sql.startswith("MERGE reference_version"):
+            txn.version = (params[0], params[1])
+        else:
+            raise AssertionError(sql)
+        await asyncio.sleep(0)
+
+    async def fetchone(self) -> Any:
+        return self._one
+
+
+def _ss_store(db: _Db) -> SqlServerStore:
+    store = object.__new__(SqlServerStore)
+    store._settings = StoreSettings()
+    store._cipher = IdentityCipher()
+    store.committed_txns = 0
+    store._reference_cache = {}
+    store._reference_versions = {}
+
+    @asynccontextmanager
+    async def acquire(*_: Any, **__: Any) -> AsyncIterator[_SsConn]:
+        yield _SsConn(db)
+
+    @asynccontextmanager
+    async def cursor(conn: _SsConn) -> AsyncIterator[_SsCursor]:
+        yield _SsCursor(conn)
+
+    store._acquire = acquire  # type: ignore[method-assign]
+    store._cursor = cursor  # type: ignore[method-assign]
+    return store
+
+
+async def test_sqlserver_overlapping_snapshots_leave_no_orphan_rows() -> None:
+    db = _Db()
+    store = _ss_store(db)
+
+    async def write(version: str) -> None:
+        rows = {f"{version}-k{i}": i for i in range(3)}
+        await store.write_reference_snapshot(name="codes", version=version, rows=rows)
+
+    await _overlapping_writes(write, db)
+    _no_orphans(db, "codes")

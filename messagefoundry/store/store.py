@@ -153,6 +153,7 @@ from messagefoundry.store.crypto import (
     allows_unmarked,
     audit_key_id,
     cell_aad,
+    cipher_blocks_on_io,
     cipher_info,
     cipher_meta_key,
     decrypt_json_cell,
@@ -248,6 +249,7 @@ from messagefoundry.store.schema_verify import (
     verify_live_schema,
 )
 from messagefoundry.store.sealed_cache import (
+    SealedDict,
     new_reference_set,
     new_state_cache,
     sealed_reference_set,
@@ -15669,22 +15671,34 @@ class MessageStore:
         (served from the in-memory cache) until this commits; a **failed** sync rolls back wholesale, so
         the last-good snapshot stays active (graceful degradation). The cache is swapped **only after**
         commit — a rolled-back write never leaks into :meth:`reference_view`. Replaces the whole set
-        (build-new-then-flip), so it is idempotent on a re-run with the same rows."""
-        encoded = [(k, encode_reference_value(v)) for k, v in rows.items()]
-        encrypted = [
-            (
-                name,
-                version,
-                k,
+        (build-new-then-flip), so it is idempotent on a re-run with the same rows.
+
+        BACKLOG #5688: before the writer lock is taken, the snapshot's AES-GCM invocations are
+        reserved in the persisted bound (ASVS 11.3.4), so its total leads every encrypt in the
+        burst, and the encoding, the at-rest encrypts and the read cache's seal run off the loop: on
+        the Transit bulk pool under a cipher that blocks on I/O, else in a worker thread."""
+        items = list(rows.items())  # read on the loop, so the worker never iterates a live mapping
+        await reserve_invocations_ahead(self._cipher, self.add_cipher_invocations, len(items))
+        cipher = self._cipher
+
+        def build() -> tuple[SealedDict[str], list[tuple[str, str, str, str]]]:
+            encoded = [(k, encode_reference_value(v)) for k, v in items]
+            encrypted = [
                 (
-                    await self._aencrypt(
-                        text,
-                        aad=cell_aad("reference", "value", name, version, k),
-                    )
-                ),
-            )
-            for k, text in encoded
-        ]
+                    name,
+                    version,
+                    k,
+                    cipher.encrypt(text, aad=cell_aad("reference", "value", name, version, k)),
+                )
+                for k, text in encoded
+            ]
+            return sealed_reference_set(name, encoded), encrypted
+
+        cache, encrypted = await (
+            cipher_bulk_call(cipher, build)
+            if cipher_blocks_on_io(cipher)
+            else asyncio.to_thread(build)
+        )
         async with _writer_txn(self._db, self._lock):
             # Drop the set's prior version(s) — we keep only the active snapshot per name.
             await self._db.execute("DELETE FROM reference WHERE name=?", (name,))
@@ -15700,7 +15714,7 @@ class MessageStore:
             )
             await self._commit()
         # Commit succeeded → swap the active snapshot in the read cache, sealed (BACKLOG #1174).
-        self._reference_cache[name] = sealed_reference_set(name, encoded)
+        self._reference_cache[name] = cache
 
     async def converge_reference_cache(self) -> list[str]:
         """No-op on SQLite (Track B Step 6). SQLite is single-node: this handle is the SOLE writer of

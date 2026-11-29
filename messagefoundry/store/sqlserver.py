@@ -147,6 +147,7 @@ from messagefoundry.store.crypto import (
     StoreKeylessError,
     allows_unmarked,
     cell_aad,
+    cipher_blocks_on_io,
     cipher_info,
     cipher_meta_key,
     decrypt_json_cell,
@@ -226,6 +227,7 @@ from messagefoundry.store.row_seal import (
 )
 from messagefoundry.store.schema_verify import IndexShape
 from messagefoundry.store.sealed_cache import (
+    SealedDict,
     new_reference_set,
     new_state_cache,
     sealed_reference_set,
@@ -10734,26 +10736,43 @@ class SqlServerStore(ServerCipherWalk):
         commits; a failed sync rolls back wholesale, so the last-good snapshot stays active. The cache
         (and its Track B Step 6 version token) swaps ONLY after commit — a rolled-back write never
         leaks into :meth:`reference_view`. Same build-new-then-flip contract as SQLite/Postgres, so it
-        is idempotent on a re-run with the same rows."""
+        is idempotent on a re-run with the same rows.
+
+        BACKLOG #5688: the invocations are reserved and the rows encoded and encrypted off the loop
+        before the transaction opens, as on SQLite. The transaction's first statement is a per-set
+        ``sp_getapplock``: two processes writing one set at once are not ordered by
+        ``reference_sync``'s in-process lock, and under RCSI the second writer's DELETE would not see
+        the first's uncommitted rows, leaving them orphaned beside the version that won. The
+        resource names a digest of the set name, since ``@Resource`` takes at most 255 characters
+        and a set name may be 256."""
         self._guard_reference_widths(name, rows)
-        encoded = [(k, encode_reference_value(v)) for k, v in rows.items()]
-        encrypted = [
-            (
-                name,
-                version,
-                k,
+        items = list(rows.items())  # read on the loop, so the worker never iterates a live mapping
+        await reserve_invocations_ahead(self._cipher, self.add_cipher_invocations, len(items))
+        cipher = self._cipher
+
+        def build() -> tuple[SealedDict[str], list[tuple[str, str, str, str]]]:
+            encoded = [(k, encode_reference_value(v)) for k, v in items]
+            encrypted = [
                 (
-                    await self._aencrypt(
-                        text,
-                        aad=cell_aad("reference", "value", name, version, k),
-                    )
-                ),
-            )
-            for k, text in encoded
-        ]
+                    name,
+                    version,
+                    k,
+                    cipher.encrypt(text, aad=cell_aad("reference", "value", name, version, k)),
+                )
+                for k, text in encoded
+            ]
+            return sealed_reference_set(name, encoded), encrypted
+
+        cache, encrypted = await (
+            cipher_bulk_call(cipher, build)
+            if cipher_blocks_on_io(cipher)
+            else asyncio.to_thread(build)
+        )
         now = time.time()
+        resource = "mefor:reference:" + hashlib.sha256(name.encode()).hexdigest()
         async with self._acquire() as conn, self._cursor(conn) as cur:
             try:
+                await self._applock(cur, resource)
                 # Drop the set's prior version(s) — we keep only the active snapshot per name.
                 await cur.execute("DELETE FROM reference WHERE name=?", (name,))
                 for row in encrypted:
@@ -10776,7 +10795,7 @@ class SqlServerStore(ServerCipherWalk):
         # Commit succeeded → swap the active snapshot in the read cache (sealed, BACKLOG #1174) AND
         # record the active version, so a follower's converge_reference_cache() (Track B Step 6) can
         # tell this node already reflects it (no needless re-load on the node that just wrote it).
-        self._reference_cache[name] = sealed_reference_set(name, encoded)
+        self._reference_cache[name] = cache
         self._reference_versions[name] = version
 
     async def converge_reference_cache(self) -> list[str]:

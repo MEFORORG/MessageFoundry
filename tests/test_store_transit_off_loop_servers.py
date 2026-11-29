@@ -28,6 +28,7 @@ from typing import Any
 
 import pytest
 
+from messagefoundry.config.settings import StoreSettings
 from messagefoundry.store import row_seal
 from messagefoundry.store.crypto import AesGcmCipher, cell_aad, generate_key, make_cipher
 from messagefoundry.store.crypto_transit import TransitCipher
@@ -102,6 +103,7 @@ def _bare_store(cls: type[Any], cipher: Any) -> Any:
     path makes."""
     store = object.__new__(cls)
     store._cipher = cipher
+    store._settings = StoreSettings()  # read by the reference write's lock (BACKLOG #5688)
     store._reference_cache = {}
     store._reference_versions = {}
     store._state_cache = {}
@@ -152,6 +154,9 @@ def _fake_sql_server_db(
 
         async def fetchall(self) -> list[tuple[Any, ...]]:
             return list(rows)
+
+        async def fetchone(self) -> tuple[Any, ...]:
+            return (0,)  # sp_getapplock's rc: granted (BACKLOG #5688)
 
     class _Conn:
         async def rollback(self) -> None:
@@ -468,6 +473,9 @@ async def test_a_postgres_reference_write_encrypts_off_the_loop() -> None:
     class _Conn:
         async def execute(self, sql: str, *params: Any) -> None:
             executed.append((sql, params))
+
+        async def executemany(self, sql: str, rows: Sequence[tuple[Any, ...]]) -> None:
+            executed.extend((sql, row) for row in rows)
 
         @asynccontextmanager
         async def transaction(self) -> AsyncIterator[None]:

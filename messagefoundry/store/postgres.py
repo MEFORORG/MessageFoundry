@@ -154,6 +154,7 @@ from messagefoundry.store.crypto import (
     StoreKeylessError,
     allows_unmarked,
     cell_aad,
+    cipher_blocks_on_io,
     cipher_info,
     cipher_meta_key,
     decrypt_json_cell,
@@ -230,6 +231,7 @@ from messagefoundry.store.row_seal import (
 )
 from messagefoundry.store.schema_verify import IndexShape
 from messagefoundry.store.sealed_cache import (
+    SealedDict,
     new_reference_set,
     new_state_cache,
     sealed_reference_set,
@@ -524,6 +526,9 @@ _LOCK_CLASS_ADMIN_GUARD = 5
 # Vault BACKLOG #3180: one lock per uploader, so two engine shards' upload reserves for the same
 # uploader cannot both read the same in-flight sums and both insert a slot.
 _LOCK_CLASS_UPLOAD_QUOTA = 6
+# BACKLOG #5688: one lock per reference set, so two processes' snapshot writes of one set cannot
+# both DELETE before either commits and leave one version's rows orphaned.
+_LOCK_CLASS_REFERENCE = 7
 _AUDIT_LOCK = "mefor_audit_chain"
 _ADMIN_GUARD_LOCK = "mefor_last_admin"
 #: The ``$n`` twin of the SQLite store's ``_SQL_ADMIN_GUARD_HOLDERS`` (BACKLOG #2592), read by
@@ -5506,31 +5511,43 @@ class PostgresStore(ServerCipherWalk):
         """Materialize a new reference snapshot and atomically make it active (ADR 0006). In one
         transaction: drop the set's prior rows, insert the new snapshot (each value JSON-encoded then
         encrypted), and upsert the ``reference_version`` pointer. The read cache swaps only after
-        commit, so a failed sync leaves the last-good snapshot live. Ported, not stubbed."""
-        encoded = [(k, encode_reference_value(v)) for k, v in rows.items()]
-        encrypted = [
-            (
-                name,
-                version,
-                k,
+        commit, so a failed sync leaves the last-good snapshot live. Ported, not stubbed.
+
+        BACKLOG #5688: the invocations are reserved and the rows encoded and encrypted off the loop
+        before the transaction opens, as on SQLite, and the rows go in as one ``executemany``. The
+        transaction's first statement is a per-set advisory lock: two processes writing one set at
+        once (engine shards, a former leader) are not ordered by ``reference_sync``'s in-process
+        lock, and under READ COMMITTED the second writer's DELETE would not see the first's
+        uncommitted rows, leaving them orphaned beside the version that won."""
+        items = list(rows.items())  # read on the loop, so the worker never iterates a live mapping
+        await reserve_invocations_ahead(self._cipher, self.add_cipher_invocations, len(items))
+        cipher = self._cipher
+
+        def build() -> tuple[SealedDict[str], list[tuple[str, str, str, str]]]:
+            encoded = [(k, encode_reference_value(v)) for k, v in items]
+            encrypted = [
                 (
-                    await self._aencrypt(
-                        text,
-                        aad=cell_aad("reference", "value", name, version, k),
-                    )
-                ),
-            )
-            for k, text in encoded
-        ]
-        async with self._timed_acquire() as conn, conn.transaction():
-            await conn.execute("DELETE FROM reference WHERE name=$1", name)
-            for n, ver, k, v in encrypted:
-                await conn.execute(
-                    "INSERT INTO reference (name, version, key, value) VALUES ($1,$2,$3,$4)",
-                    n,
-                    ver,
+                    name,
+                    version,
                     k,
-                    v,
+                    cipher.encrypt(text, aad=cell_aad("reference", "value", name, version, k)),
+                )
+                for k, text in encoded
+            ]
+            return sealed_reference_set(name, encoded), encrypted
+
+        cache, encrypted = await (
+            cipher_bulk_call(cipher, build)
+            if cipher_blocks_on_io(cipher)
+            else asyncio.to_thread(build)
+        )
+        async with self._timed_acquire() as conn, conn.transaction():
+            await self._advisory_lock(conn, _LOCK_CLASS_REFERENCE, f"reference:{name}")
+            await conn.execute("DELETE FROM reference WHERE name=$1", name)
+            if encrypted:
+                await conn.executemany(
+                    "INSERT INTO reference (name, version, key, value) VALUES ($1,$2,$3,$4)",
+                    encrypted,
                 )
             await conn.execute(
                 "INSERT INTO reference_version (name, version, synced_at, row_count)"
@@ -5546,7 +5563,7 @@ class PostgresStore(ServerCipherWalk):
         # Commit succeeded → swap the active snapshot in the read cache (sealed, BACKLOG #1174) and
         # record the active version so a follower's converge_reference_cache() (Track B Step 6) can tell
         # this node already reflects it (no needless re-load on the node that just wrote it).
-        self._reference_cache[name] = sealed_reference_set(name, encoded)
+        self._reference_cache[name] = cache
         self._reference_versions[name] = version
 
     # --- delivery worker path ------------------------------------------------
