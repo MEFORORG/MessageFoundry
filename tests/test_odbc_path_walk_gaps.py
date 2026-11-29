@@ -1544,6 +1544,141 @@ async def test_a_build_on_its_fallback_thread_whose_caller_is_cancelled_is_close
     assert handed == [built]
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("fault", ["refused", "cancelled"])
+async def test_a_fallback_thread_whose_start_raised_after_it_began_builds_once(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    fault: str,
+    cancel: bool,
+) -> None:
+    """A thread start can raise after its thread began, at least a ``MemoryError`` while it waits
+    for the thread to report in. The fallback thread has then taken the build, so the loop must
+    not build it a second time in the same context, and what the thread built still reaches the
+    caller, or the abandoned-build close when the caller was cancelled (BACKLOG #5747). Red: on a
+    refused submit the loop built it again and the thread's connector was dropped unclosed; on a
+    cancelled queue the loop's second run met a running future and logged it CRITICAL."""
+    from messagefoundry.pipeline import wiring_runner
+
+    loop = asyncio.get_running_loop()
+    entered, release = threading.Event(), threading.Event()
+    builds: list[int] = []
+    handed: list[object] = []
+    started: list[threading.Thread] = []
+    built = object()
+
+    def build() -> object:
+        builds.append(threading.get_ident())
+        if len(builds) == 1:
+            entered.set()
+            release.wait(5)
+        return built
+
+    class StartsThenRaises(threading.Thread):
+        def start(self) -> None:
+            super().start()
+            started.append(self)
+            entered.wait(5)  # the thread has taken the build
+            raise MemoryError
+
+    class Threading:
+        """``threading`` as wiring_runner sees it, with only the thread start changed, so no
+        other thread this test starts meets the fault."""
+
+        Thread = StartsThenRaises
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(threading, name)
+
+    def refuse(_executor: object, _fn: object, *_args: object) -> Any:
+        if fault == "refused":
+            raise RuntimeError("cannot schedule new futures after shutdown")
+        queued: asyncio.Future[None] = loop.create_future()
+        queued.cancel()
+        return queued
+
+    def record(_loop: object, work: Any) -> None:
+        handed.append(work.result())
+
+    monkeypatch.setattr(wiring_runner, "_close_abandoned_build", record)
+    with caplog.at_level(logging.WARNING):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(loop, "run_in_executor", refuse)
+            patch.setattr(wiring_runner, "threading", Threading())
+            task = asyncio.create_task(wiring_runner._build_off_loop(None, build))
+            for _ in range(10):  # the submit, and on a cancelled queue its settle callback
+                if started:
+                    break
+                await asyncio.sleep(0)
+        assert started  # the control: the fallback thread began
+        if cancel:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            assert task.cancelled()
+        release.set()
+        if not cancel:
+            assert await asyncio.wait_for(task, timeout=5) is built
+        await asyncio.to_thread(started[0].join, 5)
+        deadline = time.monotonic() + 5
+        while cancel and time.monotonic() < deadline and not handed:
+            await asyncio.sleep(0.01)
+    assert builds == [started[0].ident]  # one build, on the fallback thread
+    assert handed == ([built] if cancel else [])
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR], caplog.records
+
+
+def test_a_fallback_build_that_finishes_after_its_loop_closed_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A fallback build whose caller is not cancelled, and whose loop closes while the build
+    runs, can never reach that caller, and nothing closes what it built, so it is logged at
+    WARNING, as an abandoned build is when its loop is not running (BACKLOG #5747). Red: the
+    connector was dropped with no WARNING. The control is that the build began, on its thread."""
+    from unittest import mock
+
+    from messagefoundry.pipeline import wiring_runner
+    from messagefoundry.transports.base import DestinationConnector
+
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    built = mock.MagicMock(spec=DestinationConnector)
+
+    def build() -> object:
+        entered.set()
+        release.wait(5)
+        finished.set()
+        return built
+
+    def refuse(_executor: object, _fn: object, *_args: object) -> Any:
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    loop = asyncio.new_event_loop()
+    try:
+        monkeypatch.setattr(loop, "run_in_executor", refuse)
+        task = loop.create_task(wiring_runner._build_off_loop(None, build))
+        loop.run_until_complete(asyncio.sleep(0))  # the task's refused submit
+        assert entered.wait(5)  # the control: the build began, off the loop
+    finally:
+        loop.close()
+    expected = (
+        "a MagicMock built on its own thread may not reach its caller or be closed: its loop is "
+        "not running"
+    )
+
+    def logged() -> bool:
+        return any(
+            r.levelno == logging.WARNING and r.getMessage() == expected for r in caplog.records
+        )
+
+    with caplog.at_level(logging.WARNING, logger=wiring_runner.log.name):
+        release.set()
+        assert finished.wait(5)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not logged():
+            time.sleep(0.01)
+    assert logged(), [r.getMessage() for r in caplog.records]
+    del task  # held until here, so the pending task is not collected while the build runs
+
+
 def test_hold_e_an_abandoned_build_that_has_not_started_never_runs() -> None:
     """A caller cancelled while its build still waits in the executor's queue cancels the build,
     so nothing walks a folder or reads a key file for a caller that is gone. Red (Lander hold
