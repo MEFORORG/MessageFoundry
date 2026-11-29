@@ -1,16 +1,22 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""SQL Server attachment races that need no live server: BACKLOG #5695.
+"""SQL Server attachment races that need no live server: BACKLOG #5695, #5696.
 
 * #5695: two releases of overlapping message ids, interleaved so both read before either writes,
   must decref a shared attachment once per join row actually deleted. The fake below models RCSI:
   a plain read sees the committed rows and takes no lock, while a DELETE removes a row once, so the
   second deleter of the same row gets nothing back.
+* #5696: the startup sweep reads what it deleted from OUTPUT, which a session-wide
+  ``SET NOCOUNT ON`` cannot hide, and probes the header with a locking read. The race itself needs
+  a live server and no test here or on a live leg reproduces it; the sweep tests in
+  ``tests/test_sqlserver_store.py`` run only on the gated SQL Server legs and cover the counts.
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from messagefoundry.store.sqlserver import SqlServerStore
@@ -109,3 +115,98 @@ async def test_a_lone_release_still_collects_its_last_reference() -> None:
     assert db.links == []
     assert db.refcount == {}
     assert db.chunks == {}
+
+
+# --- #5696: the startup sweep ------------------------------------------------------------------
+
+
+class _SweepCursor:
+    """Reports ``rowcount == -1`` always, as a session-wide ``SET NOCOUNT ON`` does. A store
+    holds the refcount-0 headers ``zero`` (two chunks each) and the header-less chunk groups
+    ``orphans`` (one chunk each); each statement is answered by what it would read or delete."""
+
+    rowcount = -1
+
+    def __init__(self, zero: list[str], orphans: list[str]) -> None:
+        self._zero = zero
+        self._orphans = orphans
+        self._current: list[tuple[Any, ...]] = []
+        self.executed: list[str] = []
+
+    async def execute(self, sql: str, *params: Any) -> None:
+        self.executed.append(sql)
+        self._current = []
+        if sql.startswith("SELECT COUNT(DISTINCT attachment_id)"):
+            self._current = [(len(self._orphans),)]
+        elif sql.startswith("DELETE FROM attachment "):
+            if "OUTPUT deleted.id" in sql:
+                self._current = [(ref,) for ref in self._zero]
+        elif sql.startswith("DELETE FROM attachment_chunk"):
+            if "OUTPUT deleted.attachment_id" in sql:
+                self._current = [(ref,) for ref in self._zero for _ in range(2)]
+                self._current += [(ref,) for ref in self._orphans]
+        else:
+            raise AssertionError(f"unexpected statement: {sql}")
+
+    async def fetchall(self) -> list[tuple[Any, ...]]:
+        rows, self._current = self._current, []
+        return rows
+
+    async def fetchone(self) -> tuple[Any, ...] | None:
+        return self._current.pop(0) if self._current else None
+
+
+class _SweepConn:
+    async def rollback(self) -> None:
+        raise AssertionError("the sweep must not roll back here")
+
+
+def _sweeper(cur: _SweepCursor) -> tuple[SqlServerStore, list[int]]:
+    store = SqlServerStore.__new__(SqlServerStore)
+    commits: list[int] = []
+
+    @asynccontextmanager
+    async def _acquire(*args: Any, **kwargs: Any) -> AsyncIterator[_SweepConn]:
+        yield _SweepConn()
+
+    @asynccontextmanager
+    async def _cursor(conn: Any) -> AsyncIterator[_SweepCursor]:
+        yield cur
+
+    async def _commit(conn: Any) -> None:
+        commits.append(1)
+
+    store._acquire = _acquire  # type: ignore[method-assign]
+    store._cursor = _cursor  # type: ignore[method-assign]
+    store._commit = _commit  # type: ignore[method-assign]
+    return store, commits
+
+
+async def test_the_sweep_counts_what_it_deleted_under_nocount() -> None:
+    """Red before BACKLOG #5696 (S05-46): ``rowcount`` of -1 was clamped to 0, so a sweep that
+    reclaimed attachments reported none. The counts now come from OUTPUT."""
+    zero, orphan = "b" * 64, "c" * 64
+    cur = _SweepCursor(zero=[zero], orphans=[orphan])
+    store, commits = _sweeper(cur)
+    assert await store.sweep_orphan_attachments() == 2
+    assert commits == [1]
+
+
+async def test_the_sweep_reports_nothing_when_nothing_went() -> None:
+    """The control: an empty store reclaims nothing and still commits once."""
+    store, commits = _sweeper(_SweepCursor(zero=[], orphans=[]))
+    assert await store.sweep_orphan_attachments() == 0
+    assert commits == [1]
+
+
+async def test_the_sweep_probes_the_header_with_a_locking_read() -> None:
+    """Red before BACKLOG #5696: under RCSI the header probe read a statement snapshot while the
+    DELETE's scan read the latest committed chunks, so a put committing during the statement lost
+    its chunks under a surviving header. The race needs a live server and is not reproducible on
+    demand, so the probe's lock hint and the header-first order are pinned here."""
+    cur = _SweepCursor(zero=[], orphans=[])
+    store, _ = _sweeper(cur)
+    await store.sweep_orphan_attachments(older_than=1.0)
+    deletes = [sql for sql in cur.executed if sql.startswith("DELETE")]
+    assert [sql.split(" ")[2] for sql in deletes] == ["attachment", "attachment_chunk"]
+    assert "FROM attachment a WITH (HOLDLOCK)" in deletes[1]

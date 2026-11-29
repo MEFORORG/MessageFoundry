@@ -13849,35 +13849,43 @@ class SqlServerStore(ServerCipherWalk):
         aged_args: tuple[tuple[float], ...] = () if older_than is None else ((older_than,),)
         async with self._acquire() as conn, self._cursor(conn) as cur:
             try:
-                # Count header-less chunk groups BEFORE any delete (while refcount-0 headers still exist,
-                # so their chunks don't miscount as orphans — those are reclaimed as the refcount-0 class).
-                await cur.execute(
-                    "SELECT COUNT(DISTINCT attachment_id) AS n FROM attachment_chunk"
-                    " WHERE attachment_id NOT IN (SELECT id FROM attachment)"
-                )
-                row = await cur.fetchone()
-                incomplete = int(row[0]) if row is not None else 0
                 # Reclaim refcount-0 headers first; their chunks are then header-less and go below. One
                 # statement per class, so an incref landing between them finds no header and fails
                 # loud, rather than keeping a live header whose chunks are gone (BACKLOG #5615).
-                await cur.execute(f"DELETE FROM attachment WHERE refcount<=0{aged}", *aged_args)
-                headers = cur.rowcount or 0
-                if headers < 0:
-                    headers = 0
-                # Reclaim any header-less orphan chunks (incomplete writes).
+                # OUTPUT, not rowcount, reports what went (see _exec_terminal on SET NOCOUNT ON):
+                # there rowcount is -1 and the sweep reported nothing reclaimed (BACKLOG #5696, S05-46).
                 await cur.execute(
-                    "DELETE FROM attachment_chunk WHERE attachment_id NOT IN (SELECT id FROM attachment)"
+                    f"DELETE FROM attachment OUTPUT deleted.id WHERE refcount<=0{aged}", *aged_args
                 )
+                headers = {str(r[0]) for r in await cur.fetchall()}
+                # Reclaim every header-less chunk: those of the headers just deleted, and any left by an
+                # incomplete write. HOLDLOCK makes the header probe a locking read. Under RCSI a plain
+                # subquery reads a statement snapshot, while the DELETE's own scan of attachment_chunk
+                # reads the latest committed rows, so a put that committed its header and chunks during
+                # this statement had its chunks deleted under a header the snapshot could not see: a
+                # stored document that reads back empty (BACKLOG #5696). The probe now waits on a put's
+                # uncommitted header, and its range lock holds off a header insert until this commits.
+                # A sibling ingress that holds one header's lock and increfs a header deleted above
+                # can deadlock with this probe; SQL Server then rolls one of the two back, and either
+                # failure is raised to its caller.
+                await cur.execute(
+                    "DELETE FROM attachment_chunk OUTPUT deleted.attachment_id WHERE NOT EXISTS"
+                    " (SELECT 1 FROM attachment a WITH (HOLDLOCK)"
+                    " WHERE a.id = attachment_chunk.attachment_id)"
+                )
+                groups = {str(r[0]) for r in await cur.fetchall()}
                 await self._commit(conn)
             except Exception:
                 await conn.rollback()
                 raise
-        reclaimed = headers + incomplete
+        # A header-less group not among the headers deleted above is an incomplete write.
+        incomplete = len(groups - headers)
+        reclaimed = len(headers) + incomplete
         if reclaimed:
             log.info(
                 "reclaimed %d orphaned attachment(s) at startup (%d refcount-0, %d incomplete-write)",
                 reclaimed,
-                headers,
+                len(headers),
                 incomplete,
             )
         return reclaimed
