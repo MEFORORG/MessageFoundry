@@ -161,3 +161,26 @@ def test_unserialisable_output_elsewhere_fails_closed(bridge, tmp_path, monkeypa
     with pytest.raises(ValueError, match="re-serialise") as caught:
         bridge.dispatch(tmp_path, _PRE_TOOL)
     assert "[[" not in str(caught.value)
+
+
+# --- A timeout or transport fault names the setting, never its raw value ------------------------
+
+_RAW = "RAW-SETTING-a5e0"
+
+
+@pytest.mark.parametrize(
+    "extra,setting",
+    [({"timeout": _RAW}, "timeout"), ({"type": _RAW}, "type"), ({"async": _RAW}, "async")],
+    ids=["timeout", "type", "async"],
+)
+def test_a_setting_fault_names_the_setting_not_its_value(bridge, tmp_path, extra, setting):
+    hook = {**_hook("x"), **extra}
+    _write(tmp_path, {"hooks": {"SessionStart": [{"hooks": [hook]}]}})
+    message = bridge.dispatch(tmp_path, _SESSION_START)["systemMessage"]
+    assert _RAW not in message
+    assert setting in message
+    _write(tmp_path, {"hooks": {"PreToolUse": [{"hooks": [hook]}]}})
+    with pytest.raises(ValueError) as caught:
+        bridge.dispatch(tmp_path, _PRE_TOOL)
+    assert _RAW not in str(caught.value)
+    assert setting in str(caught.value)

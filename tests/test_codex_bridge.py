@@ -94,7 +94,8 @@ def test_missing_session_is_error(bridge, tmp_path):
 
 def test_new_unsupported_hook_is_reported(bridge, tmp_path):
     settings(tmp_path, [{"type": "prompt", "prompt": "review"}])
-    with pytest.raises(ValueError, match="prompt"):
+    # Named by the setting, never echoed (BACKLOG #5879).
+    with pytest.raises(ValueError, match="type is not command"):
         bridge.dispatch(
             tmp_path, {"session_id": "x", "hook_event_name": "PreToolUse", "tool_name": "Bash"}
         )

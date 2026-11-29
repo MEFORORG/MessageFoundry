@@ -546,15 +546,16 @@ def _hook_update(
     root: Path, hook: dict, payload: dict, env: dict[str, str], event: str, deadline: float
 ) -> dict | None:
     """Run one hook and return its output as an update for merge_output, or None for no output."""
-    if hook.get("type") != "command" or hook.get("async"):
-        raise ValueError(
-            f"Unsupported Claude hook transport: {hook.get('type')}, async={hook.get('async', False)}"
-        )
+    # A fault names the setting and the reason, never the raw value, which reaches systemMessage.
+    if hook.get("type") != "command":
+        raise ValueError("Unsupported Claude hook transport: type is not command")
+    if hook.get("async"):
+        raise ValueError("Unsupported Claude hook transport: async is set")
     # Checked before argv is resolved, so a bad setting is named ahead of any resolution fault.
     limit = hook.get("timeout", 30)
     seconds = None if limit is None else _seconds(limit)
     if limit is not None and seconds is None:
-        raise ValueError(f"Claude hook timeout must be a positive finite number: {limit!r}")
+        raise ValueError("Claude hook timeout must be a positive finite number")
     argv = hook_argv(root, hook)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
