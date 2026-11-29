@@ -64,19 +64,20 @@
       So OPEN means "not superseded HERE", never "not landed". An OPEN item whose branch carries
       unmerged commits is reported as blocking, never as available.
 
-    * A LANDING PHRASE UNDER AN OPEN STATUS LINE (BACKLOG #5480 item 1). The do-not-rebuild phrases
-      supersede only an item whose banner has no OPEN status line, the #1010 shape above. An open
-      item's banner carries the same capitals as SCOPE -- a PARTIAL banner names the half that
-      shipped, and vault #1393 quoted "DO NOT REBUILD" while it stood open -- so reading the phrase
-      over an open status line printed a release line for open work.
+    * A LANDING PHRASE IN AN OPEN BANNER (BACKLOG #5480 item 1). The do-not-rebuild phrases
+      supersede only the #1010 shape above; Get-BannerState states the rule and its reason.
 
     A STALE LEDGER (BACKLOG #5480 items 5 and 10). A ledger checkout that has not fetched errs BOTH
     ways: a banner it has not fetched reads as absent, which holds a claim that is safe to release,
     and an item reopened since its last fetch still reads CLOSED there, which prints a release line
-    for open work. So the run refuses when both the pinned ledger commit and the checkout's own
-    fetch of it, read from FETCH_HEAD, are older than -LedgerMaxAgeHours (24 by default). It also
-    refuses a -LedgerRepo that shares a root commit with this repository or carries its package,
-    since a clone of it from before 2026-09-13 still carries a full, stale ledger.
+    for open work. This tool does not fetch, so it bounds two readings, either of which may show the
+    checkout recent: the pinned commit's own committer date, and the checkout's FETCH_HEAD where it
+    names that commit as main of origin's URL, so a fetch into a vault nobody merged to since still
+    counts and the remedy is the fetch, not a wider bound. Both older than -LedgerMaxAgeHours (24 by
+    default) refuses, and so does a commit dated more than an hour in the future with no such
+    fetch, since its age cannot be read. It also refuses a -LedgerRepo that shares a root commit
+    with this repository or carries its package, since a clone of it from before 2026-09-13 still
+    carries a full, stale ledger.
 
     WHY THERE IS NO -Apply. `claim.ps1` owns the .history ledger: it writes the record BEFORE
     removing the file and refuses the release if the record cannot be written (BACKLOG #1068). A
@@ -277,14 +278,7 @@ $ledgerRef = $ledgerPinned.Ref; $ledgerSha = $ledgerPinned.Sha
 # this repository; it does not prove which repository it is, and the item-heading admission below
 # is what refuses one that holds no ledger at all.
 #
-# NOT STALE. A ledger checkout that has not fetched can show a since-reopened item CLOSED, and that
-# prints a release line for open work -- the costly direction. This tool does not fetch, so the
-# bound is on two readings, either of which may show the checkout recent: the pinned commit's own
-# committer date, and the checkout's FETCH_HEAD where it names this same commit as `main`, so a
-# fetch into a vault nobody merged to since still counts. Older than -LedgerMaxAgeHours on both
-# refuses, and so does a commit dated more than an hour in the future with no such fetch, since its
-# age cannot be read. It applies with or without -LedgerRepo: whichever repository is read is the
-# one whose banners decide.
+# NOT STALE. The rule and its reason are .NOTES' "A STALE LEDGER"; the code below is its only copy.
 # ---------------------------------------------------------------------------------------------
 if ($LedgerRepo) {
     $engineRoots = @(Invoke-NamespaceGit $repo @('rev-list', '--max-parents=0', $mainSha) "the root commits of $mainRef in $repo" "not read" $engineConsequence)
@@ -300,18 +294,24 @@ if ($LedgerRepo) {
             "2026-09-13 that nothing keeps current. Refusing rather than adjudicate against it.$remedy")
     }
 }
-$ledgerStamp = (@(Invoke-NamespaceGit $ledgerRoot @('log', '-1', '--format=%ct', $ledgerSha) "the commit date of $ledgerRef ($ledgerSha) in $ledgerRoot" "not read") -join '').Trim()
+# --no-show-signature: a `log.showSignature` setting otherwise prints gpg lines before the date.
+$ledgerStamp = (@(Invoke-NamespaceGit $ledgerRoot @('log', '-1', '--no-show-signature', '--format=%ct', $ledgerSha) "the commit date of $ledgerRef ($ledgerSha) in $ledgerRoot" "not read") -join '').Trim()
 if ($ledgerStamp -notmatch '^\d+$') {
     throw "could not read the commit date of $ledgerRef ($ledgerSha) in ${ledgerRoot}: git printed '$ledgerStamp'. Refusing rather than adjudicate against a ledger of unknown age."
 }
 $nowSec = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
 $commitAgeHours = ($nowSec - [long]$ledgerStamp) / 3600.0
 # FETCH_HEAD is per worktree, so this reads the fetch made in THIS checkout. A line counts only where
-# it names the pinned commit as some remote's `main`: a fetch of another branch says nothing of main.
+# it names the pinned commit as `main` of ORIGIN's URL, spelled as git writes it there (credentials,
+# trailing slashes and `.git` dropped): a fetch of another branch, or of another remote whose main
+# happens to sit at the same commit, says nothing of when origin was last read.
 $fetchAgeHours = $null
 $fetchHead = (@(Invoke-NamespaceGit $ledgerRoot @('rev-parse', '--path-format=absolute', '--git-path', 'FETCH_HEAD') "the FETCH_HEAD path of $ledgerRoot" "not read") -join '').Trim()
-if ($fetchHead -and (Test-Path -LiteralPath $fetchHead -PathType Leaf)) {
-    $named = @(Get-Content -LiteralPath $fetchHead -Encoding utf8 | Where-Object { $_ -cmatch ('^' + [regex]::Escape($ledgerSha) + "\t[^\t]*\tbranch 'main' of ") })
+$originUrl = "$(& git -C $ledgerRoot remote get-url origin 2>$null)".Trim()
+$originUrl = (($originUrl -replace '^([a-z][a-z0-9+.-]*://)[^/@]*@', '$1') -replace '/+$', '') -replace '\.git$', ''
+if ($originUrl -and $fetchHead -and (Test-Path -LiteralPath $fetchHead -PathType Leaf)) {
+    $want = [regex]::Escape($ledgerSha) + "\t[^\t]*\tbranch 'main' of " + [regex]::Escape($originUrl) + '$'
+    $named = @(Get-Content -LiteralPath $fetchHead -Encoding utf8 | Where-Object { $_ -cmatch "^$want" })
     if ($named.Count) {
         $fetchAgeHours = ($nowSec - [DateTimeOffset]::new((Get-Item -LiteralPath $fetchHead).LastWriteTimeUtc).ToUnixTimeSeconds()) / 3600.0
     }
@@ -362,19 +362,19 @@ if (-not $backlogFiles.Count) {
 # report the check above refuses. So a file joins the corpus only if it holds an item heading, in
 # the shape Get-ItemBlock matches, and a corpus left empty refuses. A stub is then never listed as a
 # source either. A file that could not be READ refuses too: dropping it silently would turn its
-# items into NO-ITEM the same way.
-$itemHeading = '(?m)^##\s+\d+\.\s'
-$corpus = @{}
+# items into NO-ITEM the same way. The test is the index below: a file joins when it gave an item.
+#
+# ONE SET OF LINES FOR EVERY RULE BELOW. owed_ledger_acts.py splits the ledger with Python's
+# splitlines(), which breaks at U+2028, U+2029, U+0085, \v, \f and \x1c-\x1e as well as \r and \n.
+# Each such break becomes `\n` here once, at load, so the heading index, the banner run and the
+# status lines all read the lines that file reads; a heading or a status line after a U+2028 is a
+# line of its own there and here alike.
+$LINE_BREAK = [regex]'\r\n|[\n\r\v\f\x1c\x1d\x1e\x85  ]'
+$loaded = [ordered]@{}
 foreach ($bf in $backlogFiles) {
     $text = (Invoke-NamespaceGit $ledgerRoot @('show', "${ledgerSha}:$bf") "${ledgerRef}:$bf in $ledgerRoot" "only partly read") -join "`n"
-    if ($text -match $itemHeading) { $corpus[$bf] = $text }
+    $loaded[$bf] = $LINE_BREAK.Replace($text, "`n")
 }
-if (-not $corpus.Count) {
-    throw ("no backlog item heading found in the backlog file(s) on $ledgerRef ($ledgerSha) in " +
-        "$ledgerRoot ($($backlogFiles -join ', ')), so there is no ledger there to adjudicate any " +
-        "key against. Refusing rather than report every key NO-ITEM.$remedy")
-}
-$corpusFiles = @($corpus.Keys | Sort-Object)
 
 # EVERY ITEM HEADING, INDEXED ONCE (BACKLOG #5480 item 8). A per-key regex over the whole corpus,
 # followed by a copy of everything after the match, cost about 1.5 s a key on the 35 MB vault ledger.
@@ -393,22 +393,26 @@ $corpusFiles = @($corpus.Keys | Sort-Object)
 # `Regex.Match(text, startat)` per heading was tried first and rescanned the text from each start.
 #
 # KEYED BY THE NUMBER, NOT ITS SPELLING. owed_ledger_acts.py keys a row by int(), so `## 079.` and
-# `## 79.` are copies of one row there, and the every-copy rule must see both here too. Leading zeros
-# are dropped from the heading and from the claim's key alike.
+# `## 79.` are copies of one row there, and the every-copy rule must see both here too. Each digit is
+# read as its value, which int() also does for a non-ASCII decimal digit, and leading zeros are
+# dropped -- from the heading and from the claim's key alike.
 function ConvertTo-ItemNumber([string]$Digits) {
-    $t = $Digits.TrimStart('0')
+    $t = (-join @(foreach ($c in $Digits.ToCharArray()) { [int][char]::GetNumericValue($c) })).TrimStart('0')
     if ($t) { $t } else { '0' }
 }
 $itemIndex = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]]::new([StringComparer]::Ordinal)
 $heading = [regex]'(?m)^##\s(?:\s*(?<n>\d+)\.\s)?'
-foreach ($f in $corpusFiles) {
-    $text = $corpus[$f]
+$corpus = @{}
+foreach ($f in $loaded.Keys) {
+    $text = $loaded[$f]
     $starts = [System.Collections.Generic.List[int]]::new()
     $items = [System.Collections.Generic.List[object]]::new()
     foreach ($h in $heading.Matches($text)) {
         $starts.Add($h.Index)
         if ($h.Groups['n'].Success) { $items.Add($h) }
     }
+    if (-not $items.Count) { continue }
+    $corpus[$f] = $text
     foreach ($m in $items) {
         # The block runs to the first heading starting at or after this heading's own end.
         $j = $starts.BinarySearch($m.Index + $m.Length)
@@ -419,6 +423,12 @@ foreach ($f in $corpusFiles) {
         $itemIndex[$n].Add([pscustomobject]@{ File = $f; Start = $m.Index; Length = $end - $m.Index })
     }
 }
+if (-not $corpus.Count) {
+    throw ("no backlog item heading found in the backlog file(s) on $ledgerRef ($ledgerSha) in " +
+        "$ledgerRoot ($($backlogFiles -join ', ')), so there is no ledger there to adjudicate any " +
+        "key against. Refusing rather than report every key NO-ITEM.$remedy")
+}
+$corpusFiles = @($corpus.Keys | Sort-Object)
 
 # The status vocabulary is backlog_status_check.py's, not this file's, restated as
 # owed_ledger_acts.py restates it; tests/test_coord_claim_adjudicate.py holds the codepoints equal to
@@ -448,15 +458,18 @@ foreach ($cp in @(0x26A0, 0x1F6E0, 0x1F4CC, 0x1F4D0, 0x2B06, 0x1F50E, 0x1F7E2, 0
 # items that are open (measured 2026-11-19: "not started. <declined glyph> OPEN ON EVERY GATE
 # MEASURED"). Matching it anywhere read those items CLOSED and printed a release line for open work.
 #
-# THE SPACES ARE A SPACE OR A TAB, AND THE LINES ARE PYTHON'S (item 4). `\s` matches a newline too,
-# so a CLOSED glyph alone on its line read as a status off the line below it; owed_ledger_acts.py
-# matches one line at a time and does not. This reads one line at a time as well, split where
-# Python's splitlines() splits, U+2028 and its kin included, and takes only a space or a tab as the
-# space. It cuts one way: an OPEN glyph opening a line holds the item whatever follows it, indented
-# or not, since an open status misread costs a stale claim and a closed one misread costs a
-# duplicate build.
-$BANNER_SHAPE = [regex]'^(?<ind>[ \t]*)>[ \t](?<g>[\uD800-\uDBFF][\uDC00-\uDFFF]|[^\x00-\x7F])\uFE0F?(?<sp>[ \t])?'
-$LINE_BREAK = [regex]'\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]'
+# ONE LINE AT A TIME (item 4). `\s` matches a newline too, so a CLOSED glyph alone on its line read
+# as a status off the line below it; owed_ledger_acts.py matches one line at a time and does not.
+# This reads the lines the corpus load normalised, one at a time. Before the glyph, any whitespace
+# counts, as in that file's `^>\s` (no line break is left inside a line to match). After a CLOSED
+# glyph only a space or a tab does, stricter than that file in the holding direction. An OPEN glyph
+# opening a line holds the item whatever follows it, indented or not, since an open status misread
+# costs a stale claim and a closed one misread costs a duplicate build.
+$BANNER_SHAPE = [regex]'^(?<ind>\s*)>\s(?<g>[\uD800-\uDBFF][\uDC00-\uDFFF]|[^\x00-\x7F])\uFE0F?(?<sp>[ \t])?'
+
+# Blank as Python's strip() reads it: .NET whitespace, plus \x1f, which Python counts and .NET does
+# not (\x1c-\x1e are line breaks by now).
+function Test-BlankLine([string]$Line) { -not ($Line -creplace '[\s\x1f]', '') }
 
 # A do-not-rebuild banner is prose, so it is matched on the few phrasings that assert the LANDING
 # ITSELF. A bare "do not build" is deliberately absent: a note reading "DO NOT BUILD half B" is
@@ -496,7 +509,7 @@ function Get-LeadingQuote([string]$Block) {
     for ($i = 1; $i -lt $lines.Count; $i++) {
         $l = $lines[$i]
         if ($l -match '^\s*>') { $out.Add($l); continue }
-        if ($l.Trim() -eq '') { continue }
+        if (Test-BlankLine $l) { continue }
         break
     }
     return ($out -join "`n")
@@ -531,8 +544,8 @@ function Get-BannerState([string]$Block) {
     $open = [System.Collections.Generic.List[string]]::new()
     $unknown = [System.Collections.Generic.List[string]]::new()
     $pastVault = $false
-    foreach ($l in $LINE_BREAK.Split($lead)) {
-        if ($l.Trim() -and -not $l.StartsWith('>', [StringComparison]::Ordinal)) { $pastVault = $true }
+    foreach ($l in ($lead -split "`n")) {
+        if (-not (Test-BlankLine $l) -and -not $l.StartsWith('>', [StringComparison]::Ordinal)) { $pastVault = $true }
         $m = $BANNER_SHAPE.Match($l)
         if (-not $m.Success) { continue }
         $g = $m.Groups['g'].Value
@@ -555,8 +568,7 @@ function Get-BannerState([string]$Block) {
                 return [pscustomobject]@{ State = "CLOSED/" + $GLYPH_NAME[$g]; Why = ""; Protects = $true }
             }
         }
-        foreach ($p in $LANDED_BANNER) {
-            if ($openAnywhere.Count) { break }
+        foreach ($p in $(if (-not $openAnywhere.Count) { $LANDED_BANNER })) {
             if ([regex]::IsMatch($lead, $p)) {
                 # Quote the banner's own sentence back, so the verdict carries the observation it
                 # rests on rather than a label the reader must take on trust.
@@ -722,7 +734,7 @@ foreach ($f in $files) {
         $bannerState = $judged[0].State; $bannerWhy = $judged[0].Why
         $quote = if ($bannerWhy) { ": `"" + $bannerWhy.Substring(0, [Math]::Min(140, $bannerWhy.Length)) + "`"" } else { "" }
         $rows += [pscustomobject]@{ key = $k; holder = $holder; branch = $branch; note = $note
-            item = ((@($judged | ForEach-Object File) | Select-Object -Unique) -join ', '); banner = $bannerState
+            item = $judged[0].File; banner = $bannerState
             citations = $cites; verdict = "SUPERSEDED"
             why = "the item's banner on $ledgerAt already protects it ($bannerState)$quote$copies -- that protection travels to every checkout and this machine-local claim does not" }
     }

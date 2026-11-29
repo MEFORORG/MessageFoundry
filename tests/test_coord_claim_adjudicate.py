@@ -1158,7 +1158,9 @@ def test_an_item_in_both_ledger_files_is_superseded_only_when_every_copy_protect
         assert "every copy is read" in r["why"], r
     else:
         assert r["verdict"] == "SUPERSEDED", r
-        assert "docs/BACKLOG.md" in r["item"] and "archive" in r["item"], r
+        # `item` stays one path whatever the data; the why names every copy (review round two).
+        assert "," not in r["item"], r
+        assert "docs/BACKLOG.md" in r["why"] and "BACKLOG-CLOSED.md" in r["why"], r
 
 
 def test_an_item_twice_in_one_file_is_held_if_either_copy_is_open(
@@ -1301,6 +1303,20 @@ def test_a_stale_ledger_refuses_and_a_wider_bound_reads_it(
     wide = verdicts(repo, "-LedgerRepo", str(vault), "-LedgerMaxAgeHours", "87600")
     assert wide["60"] == "SUPERSEDED"
 
+    # A fetch of ANOTHER remote whose main sits at the same commit says nothing of origin
+    # (review round two): it must not count as recent.
+    mirror = tmp_path / "vault-mirror.git"
+    subprocess.run(
+        ["git", "clone", "-q", "--bare", str(tmp_path / "vault-origin.git"), str(mirror)],
+        check=True,
+        timeout=TIMEOUT,
+    )
+    git(vault, "remote", "add", "mirror", str(mirror))
+    git(vault, "fetch", "-q", "mirror")
+    proc = adjudicate(repo, "-Json", "-LedgerRepo", str(vault))
+    assert proc.returncode != 0, proc.stdout
+    assert "does not name it as main" in _flat(proc.stderr), proc.stderr
+
     # A fetch into this checkout that names the same commit as main counts, though nobody merged
     # since: a quiet vault needs the fetch the refusal names, not a wider bound (review round one).
     git(vault, "fetch", "-q", "origin")
@@ -1412,12 +1428,49 @@ def test_round_one_review_shapes_hold(repo: Path, tmp_path: Path, lead: str) -> 
     assert r["verdict"] == "BLOCKING", r
 
 
-def test_a_zero_padded_heading_is_a_copy_of_the_same_item(repo: Path, tmp_path: Path) -> None:
-    """MUST TRIP on d3ed0883be9 (item 2, review round one). owed_ledger_acts.py keys a row by int(),
-    so `## 079.` and `## 79.` are one row, OPEN if either copy is."""
+@pytest.mark.parametrize(
+    "body",
+    [
+        # A non-breaking space after `>`: origin/main's `^>\s` and owed_ledger_acts.py read the OPEN
+        # status; round one's space-or-tab narrowed it away and released.
+        f"## 77. T\n\n> {SHIPPED} SHIPPED half A\n>\N{NO-BREAK SPACE}{IN_PROGRESS} reopened\n\nb\n",
+        # A U+2028 in the heading line: the OPEN status after it is a line of its own in Python.
+        f"## 77. T{LSEP}> {IN_PROGRESS} reopened\n> {SHIPPED} SHIPPED\n\nb\n",
+        # A heading after a U+2028 is a second copy of the item in Python.
+        f"## 77. T\n\n> {SHIPPED} SHIPPED\n\nprose{LSEP}## 77. T\n\n> {IN_PROGRESS} open\n\nb\n",
+        # A line holding only \x01 is NOT blank to Python's strip(), so owed_ledger_acts.py's banner
+        # block ends there and never sees the CLOSED line below it. PowerShell's culture-aware `-eq`
+        # read the line equal to '' and went on, then released. (The review's \x1f shape cannot
+        # bite: that compare already reads \x1f as blank, as Python does.)
+        f"## 77. T\n\n> a note\n\x01\n> {SHIPPED} SHIPPED\n\nb\n",
+    ],
+)
+def test_round_two_review_shapes_hold(repo: Path, tmp_path: Path, body: str) -> None:
+    """MUST TRIP on c43dbb47166, this branch's round-one head, where each read SUPERSEDED while
+    owed_ledger_acts.py reads the row OPEN (review round two, measured there)."""
+    backlog(repo, body)
+    unmerged_branch(repo, "seat")
+    write_claim(repo, "77", tmp_path / "gone", "seat")
+    assert verdicts(repo)["77"] == "BLOCKING"
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        "079",
+        # Arabic-Indic seven and nine: int() reads them as 79 (review round two).
+        "\N{ARABIC-INDIC DIGIT SEVEN}\N{ARABIC-INDIC DIGIT NINE}",
+    ],
+)
+def test_a_zero_padded_heading_is_a_copy_of_the_same_item(
+    repo: Path, tmp_path: Path, spelling: str
+) -> None:
+    """MUST TRIP on d3ed0883be9 (item 2, review rounds one and two). owed_ledger_acts.py keys a row
+    by int(), so `## 079.` and `## 79.` are one row, OPEN if either copy is."""
     backlog(
         repo,
-        f"## 79. Thing\n\n> {SHIPPED} SHIPPED\n\nbody\n\n## 079. Thing\n\n> {IN_PROGRESS} open\n\nb\n",
+        f"## 79. Thing\n\n> {SHIPPED} SHIPPED\n\nbody\n\n"
+        f"## {spelling}. Thing\n\n> {IN_PROGRESS} open\n\nb\n",
     )
     unmerged_branch(repo, "seat")
     write_claim(repo, "79", tmp_path / "gone", "seat")
@@ -1472,8 +1525,9 @@ def test_the_namespace_is_indexed_once_not_scanned_per_key(repo: Path, tmp_path:
         assert set(got) == {str(k) for k in keys} and set(got.values()) == {"BLOCKING"}, got
         return elapsed
 
-    one = timed(range(3000, 3001))
-    many = timed(range(2976, 3001))
+    # The best of two runs a side, so one slow moment on a shared runner cannot decide it.
+    one = min(timed(range(3000, 3001)), timed(range(3000, 3001)))
+    many = min(timed(range(2976, 3001)), timed(range(2976, 3001)))
     assert many - one < 2 * one, f"24 more keys cost {many - one:.1f}s against {one:.1f}s for one"
 
 
