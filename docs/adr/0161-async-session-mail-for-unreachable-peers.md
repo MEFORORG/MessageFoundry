@@ -516,14 +516,16 @@ Two results, and the second is the one that matters:
 >   recorded in [SESSION-MAIL.md](../SESSION-MAIL.md). `Stop` was added by a Manager decision under
 >   this ruling, because the ruling's purpose is the idle window and `Stop` is where it opens: it arms
 >   after every turn, a turn started by a wake included, which submits no prompt. The newest watcher
->   for a session stands the older down, so a session holds one watcher at a time.
+>   for a session stands the older down, so a session holds one watcher at a time, except one whose
+>   session id is unmarkable: it publishes no claim, so its watchers accumulate.
 >   **CORRECTED 2026-11-29:** this bullet read *"`UserPromptSubmit`, which re-arms the one-shot
 >   watcher on every real turn"*. A turn started by a wake submits no prompt, so that arming alone did
 >   not re-arm after a wake.
 > - **A wake shows and holds; it never consumes.** The watcher runs `mail-drain.ps1 -Wake`, which
 >   renders only the arrivals the watcher names under a wake frame and marks them only after the
->   delivery is written. Each wake costs an extra model turn, whose `Stop` drain re-renders the same
->   mail as it consumes it.
+>   delivery is written; a mark is not proof the session saw it. Each wake costs at least one extra
+>   model turn, and that turn's `Stop` drain re-renders the same mail as it consumes it, which likely
+>   re-invokes the model a second time.
 > - **The measurement has not run.** Nothing has yet shown that a rewake wakes a session sitting
 >   idle at a prompt, with nobody typing. `scripts/coord/mail-wake-probe.ps1` states the procedure
 >   in its header. Making the row a default is a later change, made only after a pass and its wake
