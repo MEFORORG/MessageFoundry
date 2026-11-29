@@ -16418,8 +16418,10 @@ class MessageStore:
         instead, and it and every later claimed row are set aside (:meth:`_set_aside_claimed`).
         Unlike :meth:`claim_ready`, which settles such a row alone and raises the error only when
         no row of its batch opened (BACKLOG #5723), an error raised by that dead-letter or set-aside
-        handling propagates out of this claim, and
-        the claimed rows it had not settled stay ``inflight`` until :meth:`reset_stale_inflight`.
+        handling propagates out of this claim. When it raises, the claimed rows it had not settled
+        are left ``inflight`` until :meth:`reset_stale_inflight`, and since this claim selects only
+        ``pending`` rows, the next claim on the lane takes the rows after them, so the FIFO lane
+        delivers past them out of order.
         """
         now = time.time() if now is None else now
         # Lane column is a code-controlled literal (chosen by stage), never user input — same mapping as

@@ -281,15 +281,15 @@ async def settle_unsettled_claim(
     least the event and finalize writes with ``dead_letter_now``, so a bug there fails both, and the
     row is then left as below. Its message is finalized once its other rows resolve. A row whose tag
     failed is then reported (:func:`report_queue_tag_failure`), with an outcome saying whether it
-    was dead-lettered, so a failing fallback does not drop the integrity signal. A row already
-    resolved, its dead-letter committed before the error, is left as it is, since ``mark_failed``
-    declines it, but its tag failure is still reported. The case this covers is a claim whose
-    dead-letter committed and whose own report then raised, so that report did not finish. The
-    report can then run twice for one row, at least when the claim's report wrote its audit row
-    and failed after it, and when ``mark_failed`` declined a row the claim had already reported.
-    A server ``mark_failed`` also declines a write its epoch fence refused, and leaves the row to
-    the new leader. If this report raises too, an ERROR line names the row id and the error's
-    type, so the failure is never silent.
+    was dead-lettered, so a failing fallback does not drop the integrity signal. A row that
+    ``mark_failed`` declines is left as it is and is not reported here. At least two cases
+    decline. One is a row already resolved, its dead-letter committed before the error. The
+    claim's own report runs after that commit and swallows an audit or alert failure, so it has
+    reported the row unless it raised before writing anything, for example on a row whose ``id``
+    or ``stage`` it could not read; that tag failure is then left with no audit row or alert. The
+    other, on a server store, is a DEAD write its epoch fence refused, which leaves the row to the
+    new leader and its tag failure unreported here. If this report raises, an ERROR line names the
+    row id and the error's type.
 
     Every other case is left as the claim's writes left it, and is not dead-lettered here. At least
     these are: an engine error in the open itself on PostgreSQL and SQL Server (it would hit every
@@ -337,17 +337,10 @@ async def settle_unsettled_claim(
             row_id,
             type(failed).__name__,
         )
-        report_outcome = "could not be dead-lettered"
+        report_outcome: str | None = "could not be dead-lettered"
     else:
-        # dead == 0: mark_failed declined the row, most often because the claim's own dead-letter
-        # committed and its report then raised, so the tag failure is reported here either way
-        # (BACKLOG #5723). A server's fenced write also declines, leaving the row to another node.
-        report_outcome = (
-            "was dead-lettered"
-            if outcome.dead
-            else "was already dead-lettered or removed, or is left to another node"
-        )
-    if isinstance(open_error, QueueTagError):
+        report_outcome = "was dead-lettered" if outcome.dead else None
+    if isinstance(open_error, QueueTagError) and report_outcome is not None:
         try:
             await report_queue_tag_failure(
                 store, cipher, row, error=open_error, outcome=report_outcome
@@ -838,11 +831,13 @@ async def report_queue_tag_failure(
 
     The caller has usually dead-lettered the row, so the lane has moved on and the message is
     ``ERROR``. A caller whose dead-letter write failed reports the tag failure all the same, with
-    ``outcome`` saying so (BACKLOG #5735). Names the row by a short id prefix and its stage, never
-    a row value. An audit or alert failure is logged and swallowed: reporting must never undo the
-    dead-letter. The audit detail's ``cause`` is ``error.cause``, whose values
-    :data:`QUEUE_TAG_CAUSES` defines (BACKLOG #5884)."""
-    ref = str(row["id"])[:_ROW_REF_LEN]
+    ``outcome`` saying so (BACKLOG #5735). The audit row and the alert name the row by a short id
+    prefix and its stage, never a row value. An audit or alert failure is logged at ERROR by its
+    type, with no exception text, and swallowed: reporting must never undo the dead-letter, and an
+    audit row already written stays (BACKLOG #5723). The audit detail's ``cause`` is
+    ``error.cause``, whose values :data:`QUEUE_TAG_CAUSES` defines (BACKLOG #5884)."""
+    row_id = str(row["id"])
+    ref = row_id[:_ROW_REF_LEN]
     stage = row["stage"]  # outside the try, so a missing column is not logged as the audit's
     try:
         await store.record_audit(
@@ -866,7 +861,16 @@ async def report_queue_tag_failure(
             type(exc).__name__,
             _error_code(exc),
         )
-    alert_queue_tag_failure(cipher, row, error=error, outcome=outcome)
+    try:
+        alert_queue_tag_failure(cipher, row, error=error, outcome=outcome)
+    except Exception as exc:  # noqa: BLE001 -- the dead-letter and its audit row stand regardless
+        # The type only, never the text or exc_info, for the reason the audit failure above gives.
+        _log.error(
+            "the %s alert for queue row %s could not be raised (%s)",
+            QUEUE_TAG_FAILED_ACTION,
+            row_id,
+            type(exc).__name__,
+        )
 
 
 def alert_queue_tag_failure(
