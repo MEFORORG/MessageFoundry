@@ -2804,7 +2804,7 @@ def _start_logging_gates(
             print(
                 f"error: {_egress_gap}; refusing to start. List the collector in "
                 "[egress].allowed_syslog as 'host' or '[v6]' (any port), or 'host:port' or "
-                "'[v6]:port', and give an IPv6 forward_host unbracketed.",
+                "'[v6]:port'.",
                 file=sys.stderr,
             )
             return 2
