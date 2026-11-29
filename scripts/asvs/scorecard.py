@@ -582,8 +582,7 @@ class Findings:
     #: mutated run, an UNPROVEN mutated-green, and a mutated run that errored rather than failed.
     #:
     #: **The identity does not depend on that list.** It holds for any number of problem-only
-    #: branches, which is what makes it safe to add one; the count is an aid to the reader and the
-    #: only thing a new branch falsifies. It is asserted by
+    #: branches, which is what makes it safe to add one. It is asserted by
     #: ``test_prove_absences_counters_close_against_the_population``, which computes BOTH sides from a
     #: real run rather than checking the left side against a typed-in constant.
     #:
@@ -2916,8 +2915,8 @@ def _not_a_property(
     class with a base (it may inherit ``name``, a metaclass or an ``__init_subclass__``), a member
     bound by assignment or as a nested class, an imported class, and where either source stores an
     attribute named ``name`` on anything or calls anything named ``setattr``, ``delattr`` or
-    ``__setattr__``. Other routes that rebind a class member, at least ``exec`` and a write
-    through ``vars()`` or ``__dict__``, are not seen."""
+    ``__setattr__``. Other routes that rebind a class member, at least ``exec``, are not
+    seen."""
     if not isinstance(base, ast.Name):
         return False
     if reading.any_setattr or name in reading.attr_stores:
@@ -3395,7 +3394,11 @@ def _accessor_clause(qual: str, binding: str) -> _OuterClause:
 def _accessor_shape_clause(qual: str, path: str, mine_is_property: bool | None) -> _OuterClause:
     """The refusal for an accessor reached through another name compared with a live definition
     that does not bind a property, or the reverse."""
-    mine, live = ("a property", "a method") if mine_is_property else ("a method", "a property")
+    mine, live = (
+        ("a property", "something that is not a property")
+        if mine_is_property
+        else ("something that is not a property", "a property")
+    )
     clause = _OuterClause(
         f"redefines {qual}() so that it binds {mine} where {path} binds {live}, one side through "
         "an accessor decorator such as @Base.x.setter (as this screen resolves them)"
