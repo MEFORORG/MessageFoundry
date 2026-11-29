@@ -472,7 +472,8 @@ try {
 
     $damagedGoalLine = ''
     if ($damagedGoal) {
-        $onBranch = if ($damagedBranch) { " (recorded on branch '$damagedBranch')" } else { '' }
+        # seat.ps1 stores `branch` from git, decoded in the console's page, like this process's own read.
+        $onBranch = if ($damagedBranch) { " (recorded on branch '$(ConvertFrom-ConsoleDecoded $damagedBranch)')" } else { '' }
         $damagedGoalLine = "    goal in a damaged record, UNVERIFIED$onBranch`: $damagedGoal"
         # The newest damaged record may hold no goal, so the goal can come from an older one.
         if ($damagedGoalFile -ne $damagedFile) { $damagedGoalLine += "`n    that goal is in: $damagedGoalFile" }
@@ -513,7 +514,7 @@ try {
 
         if ($stale) {
             $lines += "SEAT: a declaration exists for this DIRECTORY but it is probably NOT YOURS."
-            $lines += "It was declared on branch '$declBranch'$age; this session is on '$(ConvertFrom-ConsoleDecoded $branchNow)'."
+            $lines += "It was declared on branch '$(ConvertFrom-ConsoleDecoded $declBranch)'$age; this session is on '$(ConvertFrom-ConsoleDecoded $branchNow)'."
             $lines += "Worktrees get re-used, so treat the following as a previous occupant's intent"
             $lines += "and re-declare rather than adopting it:"
             $lines += "    seat: $declSeat"

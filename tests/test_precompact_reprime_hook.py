@@ -1215,6 +1215,51 @@ def test_a_non_ascii_branch_reaches_stdout_as_git_wrote_it(repo: Worktree) -> No
     assert f"this session is on '{branch}'" in out, out
 
 
+def _as_seat_ps1_stores(text: str) -> str:
+    """`text` as seat.ps1 records a git-derived field: git's UTF-8 decoded in the console's page.
+
+    The page is read from pwsh in the same environment the hook runs in. Where it is UTF-8 already the
+    stored text equals `text`, and the arm below still checks the output, it just cannot bite there.
+    """
+    assert PWSH is not None
+    page = subprocess.run(
+        [PWSH, "-NoProfile", "-Command", "[Console]::OutputEncoding.CodePage"],
+        input=b"",
+        capture_output=True,
+        timeout=120,
+        check=True,
+    ).stdout.strip()
+    try:
+        return text.encode("utf-8").decode(f"cp{int(page)}")
+    except (ValueError, LookupError, UnicodeDecodeError):
+        pytest.skip(f"cannot reproduce the console page {page!r} here")
+
+
+@pytest.mark.parametrize("arm", ["stale", "damaged"])
+def test_a_recorded_branch_prints_as_git_wrote_it(repo: Worktree, arm: str) -> None:
+    """seat.ps1 stores `branch` console-decoded, and origin/main's console write gave git's bytes back.
+
+    Written as UTF-8 without converting it, the stored text came out twice-encoded (round 3 finding 1
+    of the BACKLOG #5865 branch), so the previous occupant's branch would print wrong.
+    """
+    branch = "café-x"
+    stored = _as_seat_ps1_stores(branch)
+    if arm == "stale":
+        _declaration(repo, branch=stored)
+        expected = f"It was declared on branch '{branch}'"
+    else:
+        _plant_newest(
+            repo.common.joinpath(*_SEATS_BOX),
+            "damaged.json",
+            json.dumps({"goal": "a damaged goal", "branch": stored, "worktree": repo.top}),
+        )
+        expected = f"(recorded on branch '{branch}')"
+
+    out = run_hook(repo, _COMPACT_RESTART)
+
+    assert expected in out, out
+
+
 class _Denied:
     """Deny `rights` on one directory to the current user, and undo it, or skip where it cannot be.
 
