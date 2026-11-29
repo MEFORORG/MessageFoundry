@@ -20,15 +20,16 @@
          (install-coordination.ps1, New-WakeShimCommand), so a run before that measures older code.
       1. Install the tier on that root only:
            pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Script mail-watch -SettingsPath <root>\settings.json
-         and confirm with the same command plus -Status: the UserPromptSubmit mail-watch row reads
-         "OPT-IN, INSTALLED".
+         and confirm with the same command plus -Status: the mail-watch OPT-IN rows on UserPromptSubmit
+         and on Stop both read "OPT-IN, INSTALLED".
       2. Start a NEW session under that root, in the worktree that will receive the mail. A running
          session keeps the hooks it booted with.
-      3. Send it one short prompt and let the turn finish. CHECK THE PROMPT WAS NOT HELD: the session
-         must answer at once. A prompt that hangs, or is erased, means the hook ran synchronously,
-         where its exit 2 blocks the prompt; record that as a FAIL and uninstall (step 8). The
-         watcher arms at that PROMPT and polls for up to 900 s from it (mail-watch.ps1,
-         MaxWaitSeconds), so step 5 must send inside that window, counted from the prompt.
+      3. Send it one short prompt, let the turn finish, then stay idle. CHECK THE PROMPT AND THE TURN'S
+         END WERE NOT HELD: the session must answer at once and return to the prompt. A prompt that
+         hangs, or is erased, or a turn that does not end, means a hook ran synchronously, where its
+         exit 2 blocks; record that as a FAIL and uninstall (step 8). The idle window opens at the end
+         of each turn: the watcher armed at that Stop polls for up to 900 s from it (mail-watch.ps1,
+         MaxWaitSeconds), so step 5 must send inside that window, counted from the turn's end.
       4. Leave the session idle. Type nothing into it.
       5. From another shell, run this script with -To set to that worktree's path:
            pwsh -NoProfile -File scripts\coord\mail-wake-probe.ps1 -To <worktree path> -ToSessionId <session id> -DelaySeconds 30
@@ -39,13 +40,13 @@
          output carries the printed token. FAIL: nothing happens until someone types, or the token
          first appears only after a prompt. Record the result, and on a pass the wake latency, the
          time the session showed the token minus the printed queued time, in ADR 0161.
-      7. On a PASS, test re-arming: type nothing, wait for the woken turn to end, and run step 5
-         again. A woken turn is not a submitted prompt, so it may arm no new watcher. Record whether
-         the second token also wakes the session on its own.
+      7. On a PASS, test re-arming with a second probe: type nothing, wait for the woken turn to end,
+         and run step 5 again. A woken turn submits no prompt, so only its own Stop can arm the next
+         watcher. Record whether the second token also wakes the session on its own.
       8. To take the tier off that root again:
            pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Script mail-watch -Uninstall -SettingsPath <root>\settings.json
 
-    A FAIL does not prove the mechanism broken: a send more than 900 s after the prompt had no watcher
+    A FAIL does not prove the mechanism broken: a send more than 900 s after the turn ended had no watcher
     left to wake it. Repeat with the send inside that window before recording a fail.
 
     This script only sends. It does not install, read the recipient's session, or decide the result.

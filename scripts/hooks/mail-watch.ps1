@@ -135,9 +135,9 @@ try {
     $sessionKey = ConvertTo-SessionKey -SessionId ([string]$hook.session_id)
 
     # --- NEWEST WATCHER WINS -----------------------------------------------------------------------
-    # This hook arms once per turn -- on UserPromptSubmit since the 2026-11-29 revival, on Stop before
-    # its 2026-10-01 retirement -- and then polls for MaxWaitSeconds. With no guard
-    # a session that takes turns faster than 900s ACCUMULATES watchers, one per turn, each holding a
+    # This hook arms at every turn boundary -- at UserPromptSubmit and at Stop since the 2026-11-29
+    # revival, at Stop alone before its 2026-10-01 retirement -- and then polls for MaxWaitSeconds. With
+    # no guard a session that takes turns faster than 900s ACCUMULATES watchers, each holding a
     # process for its full deadline. Measured 2026-09-18: 15 alive across 7 sessions, two sessions
     # holding 5 each, ~1.9 GB resident. Nothing was stuck -- the oldest was 902s against the 900s
     # deadline, so every one of them exited on time. The population was bounded and the ceiling was
@@ -145,8 +145,10 @@ try {
     #
     # They are not merely redundant, they are answering a question that has already been settled: this
     # watcher exists to wake an IDLE session, and the arrival of a newer watcher is proof the session
-    # took another turn and is no longer idle. Every watcher but the newest is polling on behalf of a
-    # state that ended.
+    # reached a later turn boundary, so the state the older one was armed for has ended. Every watcher
+    # but the newest is polling on behalf of it. Arming at both boundaries therefore still leaves one
+    # watcher per session: the Stop watcher stands the prompt's down, and the next prompt's stands the
+    # Stop one down.
     #
     # So each watcher publishes a token and stands down when it stops being the published one. NOTHING
     # KILLS ANYTHING -- an older watcher notices and exits itself, within one PollSeconds. A hook that
@@ -162,15 +164,16 @@ try {
         [System.IO.File]::WriteAllText($ownerFile, $myToken)
     }
 
-    # --- ARMED AT UserPromptSubmit: WHAT IS ALREADY HERE IS THE PROMPT'S, NOT MINE ------------------
-    # Since the 2026-11-29 revival the installer arms this watcher on UserPromptSubmit, where it starts
-    # beside that event's own drain. Mail already in the inbox at arm time is that drain's to show, and
+    # --- ARMED AT A TURN BOUNDARY: WHAT IS ALREADY HERE IS THAT DRAIN'S, NOT MINE ------------------
+    # Since the 2026-11-29 revival the installer arms this watcher on UserPromptSubmit and on Stop, where
+    # it starts beside that event's own drain. Mail already in the inbox at arm time is that drain's to
+    # show (and at Stop, to consume), and
     # the drain writes its shown-markers only after it emits, a step whose time grows on a shared root.
     # So a watcher that tested shown-markers alone would race it and could spend its one shot, mid-turn,
     # on mail the prompt is already showing. Instead every file present at arm time is skipped, and only
     # an ARRIVAL wakes the session. A timed sleep would only narrow that race, never close it. The cost:
-    # a skipped file that no drain shows this turn (over the prompt drain's caps, say) waits for the
-    # turn's Stop drain rather than waking the session.
+    # a skipped file that this boundary's drain does not show (over its caps, say) waits for the next
+    # boundary's drain rather than waking the session.
     #
     # The drain runs in WAKE MODE (mail-drain.ps1, -Wake): it consumes nothing whatever the event, shows
     # only the arrivals named to it, writes the delivery itself, and marks only what that delivery
@@ -180,7 +183,7 @@ try {
     $skip = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     # Files the wake drain declined as not this session's; see the drain call below.
     $notMine = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    if ($armEvent -eq 'UserPromptSubmit') {
+    if ($armEvent -in @('UserPromptSubmit', 'Stop')) {
         foreach ($oldKey in $oldKeys) { Move-LegacyInbox -Root $root -Key $key -LegacyKey $oldKey }
         if (Test-Path -LiteralPath $inboxDir) {
             foreach ($f in @(Get-ChildItem -LiteralPath $inboxDir -Filter *.json -File -EA SilentlyContinue)) { [void]$skip.Add($f.Name) }
