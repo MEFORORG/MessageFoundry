@@ -108,7 +108,7 @@ def test_an_unknown_decision_after_a_weaker_one_is_deny(bridge, earlier):
     bridge.merge_output(result, _permission("block"))
     specific = result["hookSpecificOutput"]
     assert specific["permissionDecision"] == "deny"
-    assert specific["permissionDecisionReason"] != "fine"
+    assert specific["permissionDecisionReason"] == bridge._UNKNOWN_DECISION_REASON
 
 
 def test_an_unknown_decision_never_keeps_its_own_reason(bridge):
@@ -143,7 +143,8 @@ def test_an_unknown_allow_after_an_allow_carries_the_bridge_reason(bridge):
 
 
 def test_a_later_real_deny_replaces_an_unknown_decision_reason(bridge):
-    """As on main: an unknown "b" then a real deny "real" carries "real"."""
+    """An unknown decision "b" then a recognised deny "real" carries "real": on a tie a real deny's
+    reason replaces the bridge's own."""
     result: dict = {}
     bridge.merge_output(result, _permission("block", permissionDecisionReason="b"))
     bridge.merge_output(result, _permission("deny", permissionDecisionReason="real"))
@@ -697,7 +698,8 @@ def test_a_deny_after_an_unknown_one_keeps_the_bridge_reason_end_to_end(bridge, 
     assert specific["permissionDecisionReason"] == bridge._UNKNOWN_DECISION_REASON
 
 
-# --- A decision that ranks up carries its own usable reason, or none -----------------------------
+# --- A recognised decision that ranks up carries its own usable reason, or none; an unknown one --
+# --- carries the bridge's own --------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(

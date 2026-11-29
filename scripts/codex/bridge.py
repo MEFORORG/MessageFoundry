@@ -596,10 +596,13 @@ def dispatch(root: Path, payload: dict, phase: _Phase | None = None) -> dict:
     deadline: float | None = None
     # Claude Code treats any SessionStart hook failure as non-blocking, so each SessionStart step below
     # that can fault on a malformed setting or output reports it and keeps every other hook's context.
-    # Elsewhere a fault propagates. No hooks run when `hooks` is absent or an object without this
-    # event's key, including `{}`, or when the event's value is an empty list. Outside SessionStart,
-    # `hooks` present but not an object (null, false, 0, a list or a string included) raises, and so
-    # does an event value present but not a list (null, false, 0, `{}` or a string included).
+    # Elsewhere a fault propagates. No hooks run at least when `disableAllHooks` above is truthy (any
+    # truthy value, a string "false" included), when `hooks` is absent or an object without this
+    # event's key, including `{}`, or when the event's value is an empty list; a group runs none when
+    # its matcher does not match or its `hooks` is absent or empty. Outside SessionStart, at least
+    # these raise: `hooks` present but not an object (null, false, 0, a list or a string included),
+    # an event value present but not a list (null, false, 0, `{}` or a string included), a group
+    # that is not an object, a bad matcher, and a group `hooks` present but not a list.
     # Raising alone does not stop the tool, since Codex reads the bridge's non-zero exit as
     # non-blocking; on PreToolUse, hook_output turns the raise into a deny, and that is what keeps a
     # null PreToolUse list from skipping every guard.
