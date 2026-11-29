@@ -25,12 +25,19 @@ import pytest
 from messagefoundry.store import row_seal
 from messagefoundry.store.crypto import generate_key, make_cipher
 from messagefoundry.store.postgres import PostgresStore
+from messagefoundry.store.row_seal import shutdown_transit_pools
 from messagefoundry.store.sqlserver import SqlServerStore
 from messagefoundry.store.store import ATTACHMENT_READ_PAGE, MessageStore
 
 # More chunks than one page holds, so a whole read takes several pages.
 CHUNKS = [f"QUJD{n:02d}==part::" for n in range(2 * ATTACHMENT_READ_PAGE + 1)]
-REF = hashlib.sha256("".join(CHUNKS).encode("utf-8")).hexdigest()
+
+
+def _ref(chunks: list[str]) -> str:
+    return hashlib.sha256("".join(chunks).encode("utf-8")).hexdigest()
+
+
+REF = _ref(CHUNKS)
 
 
 async def _read(store: Any, ref: str) -> list[str]:
@@ -239,7 +246,7 @@ async def test_a_server_read_finds_a_gap(make: Any) -> None:
 @pytest.mark.parametrize("make", _SERVERS)
 async def test_a_server_read_counts_utf8_bytes_as_the_put_does(make: Any) -> None:
     chunks = ["café-", "文書"]
-    assert await _read(make(_Chunks(chunks)), REF) == chunks
+    assert await _read(make(_Chunks(chunks)), _ref(chunks)) == chunks
 
 
 @pytest.mark.parametrize("make", _SERVERS)
@@ -265,7 +272,7 @@ async def test_a_read_that_reaches_the_length_on_a_full_page_stops(make: Any) ->
     """A document that fills its last page whole takes no further, empty, page read."""
     chunks = CHUNKS[: 2 * ATTACHMENT_READ_PAGE]
     db = _Chunks(chunks)
-    assert await _read(make(db), REF) == chunks
+    assert await _read(make(db), _ref(chunks)) == chunks
     assert db.pages == 2
 
 
@@ -280,6 +287,14 @@ async def test_rows_past_the_header_length_are_refused_at_once(make: Any) -> Non
     assert db.pages == 1
 
 
+@pytest.fixture
+async def _fresh_pools() -> AsyncIterator[None]:
+    await shutdown_transit_pools()
+    yield
+    await shutdown_transit_pools()
+
+
+@pytest.mark.usefixtures("_fresh_pools")
 @pytest.mark.parametrize("make", _SERVERS)
 async def test_a_transit_read_decrypts_on_a_transit_pool(make: Any) -> None:
     """A cipher that makes a network round trip per call decrypts on a Transit pool thread, not
@@ -298,3 +313,23 @@ async def test_a_transit_read_decrypts_on_a_transit_pool(make: Any) -> None:
     store._cipher = _Network()
     assert await _read(store, REF) == CHUNKS
     assert names and all(n.startswith(f"{row_seal.TRANSIT_BULK_THREAD_PREFIX}_") for n in names)
+
+
+@pytest.mark.parametrize("make", _SERVERS)
+async def test_a_header_cut_short_on_a_page_boundary_is_refused(make: Any) -> None:
+    """A header whose length ends on a page boundary stops the read there. The rows past it go
+    unread, so the content address is what refuses the shorter document."""
+    db = _Chunks(CHUNKS)
+    db.total = len("".join(CHUNKS[:ATTACHMENT_READ_PAGE]))
+    with pytest.raises(KeyError, match="does not match its address"):
+        await _read(make(db), REF)
+
+
+@pytest.mark.parametrize("make", _SERVERS)
+async def test_damage_that_keeps_the_length_is_refused(make: Any) -> None:
+    """A chunk overwritten with text of the same length, as a keyless store cannot detect at
+    decrypt, keeps every count; the content address refuses it."""
+    db = _Chunks(CHUNKS)
+    db.rows[2] = (2, CHUNKS[2].swapcase())
+    with pytest.raises(KeyError, match="does not match its address"):
+        await _read(make(db), REF)

@@ -1389,15 +1389,22 @@ async def read_attachment_pages(
     Each page is its own read, so a garbage collection can land between two of them, or between
     the header read that gave ``total_bytes`` and the first. Raises :class:`KeyError` on a missing
     ``seq``, as soon as the chunks pass ``total_bytes``, and, after the last chunk, when their UTF-8
-    byte count falls short of it. That is a gap check and a byte count only: damage that keeps the
-    length is not detected here. A consumer must not act on the content before iteration ends."""
+    byte count falls short of it or their SHA-256 is not ``ref``, the content address the put gave
+    them. A consumer must not act on the content before iteration ends."""
 
-    def _open(page: Sequence[tuple[int, str]]) -> list[str]:
+    hasher = hashlib.sha256()
+
+    def _open(page: Sequence[tuple[int, str]]) -> list[tuple[str, int]]:
         # Bound to (attachment_id, seq): a chunk relocated to another attachment/seq fails closed.
-        return [
-            cipher.decrypt(ct, aad=cell_aad("attachment_chunk", "ciphertext", ref, seq))
-            for seq, ct in page
-        ]
+        # Encoded and hashed here, off the loop, as the put hashed it. Pages run one at a time, in
+        # seq order, so the hasher sees the chunks in order.
+        opened = []
+        for seq, ct in page:
+            plain = cipher.decrypt(ct, aad=cell_aad("attachment_chunk", "ciphertext", ref, seq))
+            data = plain.encode("utf-8")
+            hasher.update(data)
+            opened.append((plain, len(data)))
+        return opened
 
     expected = 0
     seen = 0
@@ -1410,12 +1417,11 @@ async def read_attachment_pages(
             # A Transit call off the bounded Transit pools would hold a default-executor thread
             # for its round trip, with no drain at stop (BACKLOG #3929).
             if cipher_blocks_on_io(cipher):
-                plains = await cipher_bulk_call(cipher, _open, page)
+                opened = await cipher_bulk_call(cipher, _open, page)
             else:
-                plains = await asyncio.to_thread(_open, page)
-            for plain in plains:
-                # isascii is O(1) and the detach path's base64 is ASCII, so this rarely copies.
-                seen += len(plain) if plain.isascii() else len(plain.encode("utf-8"))
+                opened = await asyncio.to_thread(_open, page)
+            for plain, size in opened:
+                seen += size
                 if seen > total_bytes:
                     # Refused here, so rows past the header's length are not all read and held.
                     raise KeyError(
@@ -1424,11 +1430,14 @@ async def read_attachment_pages(
                 yield plain
             expected += len(page)
         # A short page is the last; a full one that reaches the header's length needs no
-        # further, empty, read.
+        # further, empty, read. Rows past that length are left unread, and the hash below still
+        # refuses a header whose length was cut short.
         if len(page) < ATTACHMENT_READ_PAGE or seen == total_bytes:
             break
     if seen != total_bytes:
         raise KeyError(f"attachment {ref!r} incomplete: {seen} of {total_bytes} bytes")
+    if hasher.hexdigest() != ref.lower():
+        raise KeyError(f"attachment {ref!r} damaged: its content does not match its address")
 
 
 @dataclass(frozen=True)
