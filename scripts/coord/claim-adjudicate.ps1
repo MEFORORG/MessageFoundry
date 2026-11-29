@@ -35,7 +35,8 @@
     That is the single release criterion here:
 
         SUPERSEDED = the item exists in the backlog namespace on origin/main
-                     AND its banner there already protects it.
+                     AND its banner there already protects it -- in EVERY copy of the item, where
+                     its number stands more than once.
 
     Nothing else is ever proposed for release. Not age, not quiet, not "the note says it is done".
 
@@ -62,6 +63,19 @@
       "a banner protects nobody until it is on main", and the flip was written on an unmerged branch.
       So OPEN means "not superseded HERE", never "not landed". An OPEN item whose branch carries
       unmerged commits is reported as blocking, never as available.
+
+    * A LANDING PHRASE UNDER AN OPEN STATUS LINE (BACKLOG #5480 item 1). The do-not-rebuild phrases
+      supersede only an item whose banner has no OPEN status line, the #1010 shape above. An open
+      item's banner carries the same capitals as SCOPE -- a PARTIAL banner names the half that
+      shipped, and vault #1393 quoted "DO NOT REBUILD" while it stood open -- so reading the phrase
+      over an open status line printed a release line for open work.
+
+    A STALE LEDGER (BACKLOG #5480 items 5 and 10). A ledger checkout that has not fetched errs BOTH
+    ways: a banner it has not fetched reads as absent, which holds a claim that is safe to release,
+    and an item reopened since its last fetch still reads CLOSED there, which prints a release line
+    for open work. So the run refuses when the pinned ledger commit is older than
+    -LedgerMaxAgeHours (24 by default), and refuses a -LedgerRepo that shares a root commit with this
+    repository, since a clone of it from before 2026-09-13 still carries a full, stale ledger.
 
     WHY THERE IS NO -Apply. `claim.ps1` owns the .history ledger: it writes the record BEFORE
     removing the file and refuses the release if the record cannot be written (BACKLOG #1068). A
@@ -105,7 +119,11 @@ param(
     [string]$ClaimsDir = "",
     # A checkout of the repository that holds the backlog ledger (the vault). Every backlog-namespace
     # read runs there, pinned to its origin/main. See "WHERE THE LEDGER IS" in .NOTES.
-    [string]$LedgerRepo = ""
+    [string]$LedgerRepo = "",
+    # How old the ledger's pinned commit may be before the run refuses, in hours. See "A STALE LEDGER"
+    # in .NOTES: a checkout that has not fetched can show a since-reopened item CLOSED.
+    [ValidateRange(1, 87600)]
+    [int]$LedgerMaxAgeHours = 24
 )
 
 # A CLAUDE CODE CLOUD SESSION REACHES NO OTHER SESSION THROUGH THIS SCRIPT: its --git-common-dir is
@@ -167,8 +185,10 @@ if (-not (Test-Path -LiteralPath $claimsDir)) {
 # with $PSNativeCommandUseErrorActionPreference true, git's first stderr line or its exit code throws
 # a generic error and the refusal below, with git's own words, never prints. alloc.ps1's
 # Invoke-SweepGit is the same shape for the same reason. $In is the repository the read runs in:
-# this one, or the ledger checkout -LedgerRepo names.
-function Invoke-NamespaceGit([string]$In, [string[]]$GitArgs, [string]$What, [string]$Why) {
+# this one, or the ledger checkout -LedgerRepo names. $Consequence replaces the namespace sentence
+# for a read that is not of the namespace (BACKLOG #5480 item 11): under -LedgerRepo this
+# repository's main is not the namespace, so a failure there must not say it is.
+function Invoke-NamespaceGit([string]$In, [string[]]$GitArgs, [string]$What, [string]$Why, [string]$Consequence = "") {
     $ErrorActionPreference = "Continue"
     $PSNativeCommandUseErrorActionPreference = $false
     $global:LASTEXITCODE = -1
@@ -176,7 +196,8 @@ function Invoke-NamespaceGit([string]$In, [string[]]$GitArgs, [string]$What, [st
     $code = $LASTEXITCODE
     $detail = (@($all | Where-Object { $_ -is [System.Management.Automation.ErrorRecord] } | ForEach-Object { "$_" }) -join "`n  ").Trim()
     if ($code -ne 0) {
-        throw "could not read $What (git $($GitArgs[0]) exited $code): cannot adjudicate any key against a namespace that was $Why. git said:`n  $detail"
+        if (-not $Consequence) { $Consequence = "cannot adjudicate any key against a namespace that was $Why" }
+        throw "could not read $What (git $($GitArgs[0]) exited $code): $Consequence. git said:`n  $detail"
     }
     # A clean exit can still carry a warning (a broken or ambiguous ref, say). Echoed to stderr, so
     # it neither disappears nor lands in the -Json document on stdout; not refused, git answered.
@@ -200,7 +221,7 @@ function Invoke-NamespaceGit([string]$In, [string[]]$GitArgs, [string]$What, [st
 # banner nobody published, and reading it would RELEASE a claim on protection that does not travel --
 # the costly direction, not the harmless one. So a ledger checkout without origin/main refuses, with
 # git's own words, through the wrapper.
-function Resolve-PinnedMain([string]$In, [switch]$AllowLocal) {
+function Resolve-PinnedMain([string]$In, [switch]$AllowLocal, [string]$Consequence = "") {
     $ref = "origin/main"
     if ($AllowLocal) {
         $sha = "$(& git -C $In rev-parse --verify --quiet refs/remotes/origin/main 2>$null)".Trim()
@@ -208,13 +229,16 @@ function Resolve-PinnedMain([string]$In, [switch]$AllowLocal) {
         $ref = "main"
     }
     $full = if ($ref -eq "main") { "refs/heads/main" } else { "refs/remotes/origin/main" }
-    $sha = (@(Invoke-NamespaceGit $In @('rev-parse', '--verify', "$full^{commit}") "$ref in $In" "not read") -join '').Trim()
+    $sha = (@(Invoke-NamespaceGit $In @('rev-parse', '--verify', "$full^{commit}") "$ref in $In" "not read" $Consequence) -join '').Trim()
     [pscustomobject]@{ Ref = $ref; Sha = $sha; IsRemote = ($ref -eq "origin/main") }
 }
 
 # This repository's reference: the citation log and the ahead counts, and the namespace when no
-# -LedgerRepo is given.
-$pinned = Resolve-PinnedMain $repo -AllowLocal
+# -LedgerRepo is given. Under -LedgerRepo it is not the namespace, and its refusal says what it is.
+$engineConsequence = if ($LedgerRepo) {
+    "cannot count the claimed branches' commits or collect their citations against this repository's main, so no key was adjudicated"
+} else { "" }
+$pinned = Resolve-PinnedMain $repo -AllowLocal -Consequence $engineConsequence
 $mainRef = $pinned.Ref; $mainSha = $pinned.Sha; $mainIsRemote = $pinned.IsRemote
 
 # ---------------------------------------------------------------------------------------------
@@ -239,6 +263,46 @@ else {
         "2026-09-13, and docs/BACKLOG.md here is a stub: pass -LedgerRepo <vault checkout> to read it there.")
 }
 $ledgerRef = $ledgerPinned.Ref; $ledgerSha = $ledgerPinned.Sha
+
+# ---------------------------------------------------------------------------------------------
+# IS IT THE LEDGER, AND IS IT RECENT (BACKLOG #5480 item 10).
+#
+# NOT THIS REPOSITORY'S OWN HISTORY. A clone of this repository that last fetched before 2026-09-13
+# still carries the full ledger on its origin/main, and it passes every check below it: the item
+# headings are real, only stale. So a -LedgerRepo that shares a root commit with this repository
+# refuses. This proves the checkout is not this repository; it does not prove which repository it
+# is, and the item-heading admission below is what refuses one that holds no ledger at all.
+#
+# NOT STALE. A ledger checkout that has not fetched can show a since-reopened item CLOSED, and that
+# prints a release line for open work -- the costly direction. Whether origin/main has moved upstream
+# since the last fetch cannot be known without a fetch, which this tool does not do, so the bound is
+# on the pinned commit's own committer date: older than -LedgerMaxAgeHours refuses. It applies with
+# or without -LedgerRepo, since whichever repository is read is the one whose banners decide.
+# ---------------------------------------------------------------------------------------------
+if ($LedgerRepo) {
+    $engineRoots = @(Invoke-NamespaceGit $repo @('rev-list', '--max-parents=0', $mainSha) "the root commits of $mainRef in $repo" "not read" $engineConsequence)
+    $ledgerRoots = @(Invoke-NamespaceGit $ledgerRoot @('rev-list', '--max-parents=0', $ledgerSha) "the root commits of $ledgerRef ($ledgerSha) in $ledgerRoot" "not read")
+    $shared = @($ledgerRoots | Where-Object { $_ -and ($engineRoots -ccontains $_) })
+    if ($shared.Count) {
+        throw ("-LedgerRepo $ledgerRoot shares root commit $($shared[0]) with this repository, so it is a " +
+            "checkout of this repository and not of the ledger's. Its backlog files are this repository's " +
+            "stub, or a ledger copy from before 2026-09-13 that nothing keeps current. Refusing rather than " +
+            "adjudicate against it.$remedy")
+    }
+}
+$ledgerStamp = (@(Invoke-NamespaceGit $ledgerRoot @('log', '-1', '--format=%ct', $ledgerSha) "the commit date of $ledgerRef ($ledgerSha) in $ledgerRoot" "not read") -join '').Trim()
+if ($ledgerStamp -notmatch '^\d+$') {
+    throw "could not read the commit date of $ledgerRef ($ledgerSha) in ${ledgerRoot}: git printed '$ledgerStamp'. Refusing rather than adjudicate against a ledger of unknown age."
+}
+$ledgerAgeHours = ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - [long]$ledgerStamp) / 3600.0
+if ($ledgerAgeHours -gt $LedgerMaxAgeHours) {
+    $when = [DateTimeOffset]::FromUnixTimeSeconds([long]$ledgerStamp).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    throw ("the ledger at $ledgerRef ($ledgerSha) in $ledgerRoot was committed $when, " +
+        "$([Math]::Floor($ledgerAgeHours)) hours ago, past -LedgerMaxAgeHours $LedgerMaxAgeHours. A stale " +
+        "ledger can show a since-reopened item CLOSED and print a release line for open work. Run " +
+        "'git -C `"$ledgerRoot`" fetch origin' and adjudicate again; if its origin/main truly has not moved " +
+        "since then, pass a larger -LedgerMaxAgeHours.")
+}
 
 # ---------------------------------------------------------------------------------------------
 # THE BACKLOG NAMESPACE ON $ledgerRef OF $ledgerRoot.
@@ -287,22 +351,75 @@ if (-not $corpus.Count) {
 }
 $corpusFiles = @($corpus.Keys | Sort-Object)
 
-# The status vocabulary is backlog_status_check.py's, not this file's. Held as codepoints so the
-# source stays readable on a console that cannot render them.
-$CLOSED_GLYPH = [ordered]@{}
-$CLOSED_GLYPH[[char]::ConvertFromUtf32(0x2705)]  = "shipped"
-$CLOSED_GLYPH[[char]::ConvertFromUtf32(0x26D4)]  = "declined"
-$CLOSED_GLYPH[[char]::ConvertFromUtf32(0x1FAA6)] = "retired"
-$OPEN_GLYPH = [ordered]@{}
-$OPEN_GLYPH[[char]::ConvertFromUtf32(0x1F522)] = "prioritized"
-$OPEN_GLYPH[[char]::ConvertFromUtf32(0x1F6A7)] = "in progress"
+# EVERY ITEM HEADING, INDEXED ONCE (BACKLOG #5480 item 8). A per-key regex over the whole corpus,
+# followed by a copy of everything after the match, cost about 1.5 s a key on the 35 MB vault ledger.
+# One pass over each file records where every `## N.` heading starts and where the next `## `
+# heading ends it; a key then reads its blocks out of that map. The grammar is the one the per-key
+# match used: the heading's digits as written, and the block running to the next level-2 heading.
+#
+# EVERY COPY, NOT THE FIRST (item 2). A number standing in both ledger files -- mid-move between
+# them -- or twice in one file has as many blocks here as it has headings, and the verdict below
+# supersedes only when every copy protects the item. Taking the first copy took the archive's, since
+# it sorts first, and a CLOSED archive copy then released a claim the live copy still holds OPEN.
+# owed_ledger_acts.py reads such a row OPEN if either copy is, and this is the same rule.
+#
+# ONE SCAN PER FILE: every level-2 heading, with the item number captured where the heading is an
+# item's. `^##\s` then `\s*\d+\.\s` is the per-key pattern `^##\s+N\.\s` split in two. A
+# `Regex.Match(text, startat)` per heading was tried first and rescanned the text from each start.
+$itemIndex = [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]]::new([StringComparer]::Ordinal)
+$heading = [regex]'(?m)^##\s(?:\s*(?<n>\d+)\.\s)?'
+foreach ($f in $corpusFiles) {
+    $text = $corpus[$f]
+    $starts = [System.Collections.Generic.List[int]]::new()
+    $items = [System.Collections.Generic.List[object]]::new()
+    foreach ($h in $heading.Matches($text)) {
+        $starts.Add($h.Index)
+        if ($h.Groups['n'].Success) { $items.Add($h) }
+    }
+    foreach ($m in $items) {
+        # The block runs to the first heading starting at or after this heading's own end.
+        $j = $starts.BinarySearch($m.Index + $m.Length)
+        if ($j -lt 0) { $j = -bnot $j }
+        $end = if ($j -lt $starts.Count) { $starts[$j] } else { $text.Length }
+        $n = $m.Groups['n'].Value
+        if (-not $itemIndex.ContainsKey($n)) { $itemIndex[$n] = [System.Collections.Generic.List[object]]::new() }
+        $itemIndex[$n].Add([pscustomobject]@{ File = $f; Start = $m.Index; Length = $end - $m.Index })
+    }
+}
+
+# The status vocabulary is backlog_status_check.py's, not this file's, restated as
+# owed_ledger_acts.py restates it; tests/test_coord_claim_adjudicate.py holds the codepoints equal to
+# that file's. Held as codepoints so the source stays readable on a console that cannot render them,
+# and looked up ORDINALLY: PowerShell's own string comparison is a culture collation, under which two
+# different symbols can compare equal.
+$GLYPH_NAME = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
+$CLOSED_GLYPH = [System.Collections.Generic.List[string]]::new()
+$OPEN_GLYPH = [System.Collections.Generic.List[string]]::new()
+foreach ($e in @(@(0x2705, 'shipped'), @(0x26D4, 'declined'), @(0x1FAA6, 'retired'))) {
+    $g = [char]::ConvertFromUtf32($e[0]); $CLOSED_GLYPH.Add($g); $GLYPH_NAME[$g] = $e[1]
+}
+foreach ($e in @(@(0x1F522, 'prioritized'), @(0x1F6A7, 'in progress'))) {
+    $g = [char]::ConvertFromUtf32($e[0]); $OPEN_GLYPH.Add($g); $GLYPH_NAME[$g] = $e[1]
+}
+# The symbols that open blockquote lines in the vault ledger as DECORATION, not status:
+# owed_ledger_acts.py's `_DECORATION`, measured there over both ledger files.
+$DECORATION = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+foreach ($cp in @(0x26A0, 0x1F6E0, 0x1F4CC, 0x1F4D0, 0x2B06, 0x1F50E, 0x1F7E2, 0x1F536, 0x1F9ED, 0x1F512, 0x1F501, 0x2B50)) {
+    [void]$DECORATION.Add([char]::ConvertFromUtf32($cp))
+}
 
 # A STATUS IS A LINE THAT OPENS WITH ONE: `> `, the glyph, an optional variation selector, a space --
 # owed_ledger_acts.py's `_BANNER`, restating the vault ledger's grammar. A glyph anywhere else in the
 # banner run is decoration or prose, and the vault ledger uses the declined glyph that way inside
 # items that are open (measured 2026-11-19: "not started. <declined glyph> OPEN ON EVERY GATE
 # MEASURED"). Matching it anywhere read those items CLOSED and printed a release line for open work.
-$STATUS_LINE = [regex]('(?m)^>\s(?<g>' + ((@($CLOSED_GLYPH.Keys) + @($OPEN_GLYPH.Keys) | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')\uFE0F?\s')
+#
+# THE SPACES ARE HORIZONTAL (item 4). `\s` matches a newline too, so a CLOSED glyph alone on its line
+# read as a status off the line below it; owed_ledger_acts.py matches one line at a time and does
+# not. This reads one line at a time as well, and spells the space as whitespace other than a line
+# break. It cuts one way: an OPEN glyph opening a line holds the item whatever follows it, since an
+# open status misread costs a stale claim and a closed one misread costs a duplicate build.
+$BANNER_SHAPE = [regex]'^>[^\S\r\n](?<g>[\uD800-\uDBFF][\uDC00-\uDFFF]|[^\x00-\x7F])\uFE0F?(?<sp>[^\S\r\n])?'
 
 # A do-not-rebuild banner is prose, so it is matched on the few phrasings that assert the LANDING
 # ITSELF. A bare "do not build" is deliberately absent: a note reading "DO NOT BUILD half B" is
@@ -317,20 +434,15 @@ $LANDED_BANNER = @(
 )
 
 function Get-ItemBlock([string]$ItemKey) {
-    # The item's text and the file it came from, or $null. Only a whole-number key can name a backlog
-    # item; anything else belongs to a different namespace and must not be pattern-matched into this
-    # one.
-    if ($ItemKey -notmatch '^\d+$') { return $null }
-    foreach ($f in $corpusFiles) {
-        $text = $corpus[$f]
-        $m = [regex]::Match($text, '(?m)^##\s+' + [regex]::Escape($ItemKey) + '\.\s')
-        if (-not $m.Success) { continue }
-        $rest = $text.Substring($m.Index)
-        $nxt = [regex]::Match($rest.Substring($m.Length), '(?m)^##\s')
-        $block = if ($nxt.Success) { $rest.Substring(0, $m.Length + $nxt.Index) } else { $rest }
-        return [pscustomobject]@{ File = $f; Text = $block }
-    }
-    return $null
+    # Every block the key names, each with the file it came from; empty when it names none. Only a
+    # whole-number key can name a backlog item; anything else belongs to a different namespace and
+    # must not be pattern-matched into this one.
+    if ($ItemKey -notmatch '^\d+$') { return @() }
+    $hits = $null
+    if (-not $itemIndex.TryGetValue($ItemKey, [ref]$hits)) { return @() }
+    @(foreach ($h in $hits) {
+            [pscustomobject]@{ File = $h.File; Text = $corpus[$h.File].Substring($h.Start, $h.Length) }
+        })
 }
 
 function Get-LeadingQuote([string]$Block) {
@@ -351,6 +463,61 @@ function Get-LeadingQuote([string]$Block) {
         break
     }
     return ($out -join "`n")
+}
+
+function Get-BannerState([string]$Block) {
+    # One block's banner state, whether it protects the item, and the observation it rests on.
+    #
+    # AN OPEN STATUS LINE WINS OVER A LANDING PHRASE (BACKLOG #5480 item 1). A landing phrase is prose,
+    # and an open item's banner carries it as SCOPE: vault #1393 once quoted "DO NOT REBUILD" while it
+    # stood open, and a PARTIAL banner names the half that shipped in exactly those words. So the
+    # phrase protects an item only where no status line reads OPEN. #1010's shape, a landing banner
+    # with no status glyph at all, still supersedes.
+    #
+    # A SYMBOL THIS COPY OF THE GRAMMAR DOES NOT KNOW HOLDS THE ITEM (item 3). owed_ledger_acts.py
+    # reads a banner-shaped line opening with an unknown symbol as a status it cannot judge, and
+    # never reads that row CLOSED; a status the vault adds later is far likelier an open one than not.
+    # Here it blocks the landing phrase as well, for item 1's reason.
+    $lead = Get-LeadingQuote $Block
+    $closed = [System.Collections.Generic.List[string]]::new()
+    $open = [System.Collections.Generic.List[string]]::new()
+    $unknown = [System.Collections.Generic.List[string]]::new()
+    foreach ($l in ($lead -split "`n")) {
+        $m = $BANNER_SHAPE.Match($l)
+        if (-not $m.Success) { continue }
+        $g = $m.Groups['g'].Value
+        if ($OPEN_GLYPH.Contains($g)) { $open.Add($g); continue }
+        if ($CLOSED_GLYPH.Contains($g)) {
+            if ($m.Groups['sp'].Success) { $closed.Add($g) }
+            continue
+        }
+        if ($DECORATION.Contains($g)) { continue }
+        $rune = [System.Text.Rune]::GetRuneAt($g, 0)
+        if ([System.Text.Rune]::GetUnicodeCategory($rune) -eq [System.Globalization.UnicodeCategory]::OtherSymbol) {
+            $unknown.Add(('U+{0:X4}' -f $rune.Value))
+        }
+    }
+    if (-not $open.Count -and -not $unknown.Count) {
+        # CLOSED only where a closed status line stands and no open one does -- the vault's own verdict.
+        foreach ($g in $CLOSED_GLYPH) {
+            if ($closed.Contains($g)) {
+                return [pscustomobject]@{ State = "CLOSED/" + $GLYPH_NAME[$g]; Why = ""; Protects = $true }
+            }
+        }
+        foreach ($p in $LANDED_BANNER) {
+            if ([regex]::IsMatch($lead, $p)) {
+                # Quote the banner's own sentence back, so the verdict carries the observation it
+                # rests on rather than a label the reader must take on trust.
+                $line = ($lead -split "`n" | Where-Object { [regex]::IsMatch($_, $p) } | Select-Object -First 1)
+                $why = (($line -replace '^\s*>\s*', '') -replace '\*', '').Trim()
+                return [pscustomobject]@{ State = "LANDED-BANNER"; Why = $why; Protects = $true }
+            }
+        }
+    }
+    $state = if ($open.Count) { "OPEN/" + $GLYPH_NAME[$open[0]] }
+             elseif ($unknown.Count) { "UNKNOWN-STATUS/" + $unknown[0] }
+             else { "NO-BANNER" }
+    [pscustomobject]@{ State = $state; Why = ""; Protects = $false }
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -474,52 +641,37 @@ foreach ($f in $files) {
         continue
     }
 
-    $block = Get-ItemBlock $k
+    $blocks = @(Get-ItemBlock $k)
     # @() re-wraps what PowerShell unrolled on return. Without it a SINGLE citation reaches
     # ConvertTo-Json as a bare object rather than a one-element array, so a JSON consumer that
     # iterates `citations` gets field NAMES when there is one hit and records when there are two --
     # a shape that changes with the data is worse than one that is always awkward.
     $cites = @(Get-Citations $k)
 
-    if (-not $block) {
+    if (-not $blocks.Count) {
         $rows += [pscustomobject]@{ key = $k; holder = $holder; branch = $branch; note = $note
             item = ""; banner = ""; citations = $cites; verdict = "NO-ITEM"
             why = "'$k' names no item in the backlog namespace on $ledgerAt -- this instrument does not reach it, which is not a finding about the work" }
         continue
     }
 
-    $lead = Get-LeadingQuote $block.Text
-    $bannerState = ""; $bannerWhy = ""
-    $status = @([regex]::Matches($lead, $STATUS_LINE) | ForEach-Object { $_.Groups['g'].Value })
-    $openAt = @($status | Where-Object { $OPEN_GLYPH.Contains($_) })
+    # Every copy is judged, and the first that does not protect the item decides (item 2).
+    $judged = @(foreach ($b in $blocks) {
+            $s = Get-BannerState $b.Text
+            [pscustomobject]@{ File = $b.File; State = $s.State; Why = $s.Why; Protects = $s.Protects }
+        })
+    $holding = @($judged | Where-Object { -not $_.Protects })
+    $copies = if ($judged.Count -gt 1) {
+        " (the item stands $($judged.Count) times, in " + ((@($judged | ForEach-Object File) | Select-Object -Unique) -join ', ') + ", and every copy is read)"
+    } else { "" }
 
-    # CLOSED only where a closed status line stands and no open one does -- the vault's own verdict.
-    if (-not $openAt.Count) {
-        foreach ($g in $CLOSED_GLYPH.Keys) {
-            if ($status -contains $g) { $bannerState = "CLOSED/" + $CLOSED_GLYPH[$g]; break }
-        }
-    }
-    if (-not $bannerState) {
-        foreach ($p in $LANDED_BANNER) {
-            if ([regex]::IsMatch($lead, $p)) {
-                $bannerState = "LANDED-BANNER"
-                # Quote the banner's own sentence back, so the verdict carries the observation it
-                # rests on rather than a label the reader must take on trust.
-                $line = ($lead -split "`n" | Where-Object { [regex]::IsMatch($_, $p) } | Select-Object -First 1)
-                $bannerWhy = ($line -replace '^\s*>\s*', '') -replace '\*', ''
-                $bannerWhy = $bannerWhy.Trim()
-                break
-            }
-        }
-    }
-    if (-not $bannerState -and $openAt.Count) { $bannerState = "OPEN/" + $OPEN_GLYPH[$openAt[0]] }
-    if (-not $bannerState) { $bannerState = "NO-BANNER" }
-
-    if ($bannerState -like 'CLOSED/*' -or $bannerState -eq 'LANDED-BANNER') {
+    if (-not $holding.Count) {
+        $bannerState = $judged[0].State; $bannerWhy = $judged[0].Why
         $quote = if ($bannerWhy) { ": `"" + $bannerWhy.Substring(0, [Math]::Min(140, $bannerWhy.Length)) + "`"" } else { "" }
         $rows += [pscustomobject]@{ key = $k; holder = $holder; branch = $branch; note = $note
-            item = $block.File; banner = $bannerState; citations = $cites; verdict = "SUPERSEDED"
-            why = "the item's banner on $ledgerAt already protects it ($bannerState)$quote -- that protection travels to every checkout and this machine-local claim does not" }
+            item = ((@($judged | ForEach-Object File) | Select-Object -Unique) -join ', '); banner = $bannerState
+            citations = $cites; verdict = "SUPERSEDED"
+            why = "the item's banner on $ledgerAt already protects it ($bannerState)$quote$copies -- that protection travels to every checkout and this machine-local claim does not" }
     }
     else {
         # BOTH copies of the branch, spelled in full (BACKLOG #7563). Probing the local branch first and
@@ -550,8 +702,8 @@ foreach ($f in $files) {
                     elseif ($parts[0].Zero) { "'$branch' carries no commit $mainRef lacks" }
                     else { "'$branch' carries $($parts[0].Text)" }
         $rows += [pscustomobject]@{ key = $k; holder = $holder; branch = $branch; note = $note
-            item = $block.File; banner = $bannerState; citations = $cites; verdict = "BLOCKING"
-            why = "item reads $bannerState on $ledgerAt and $aheadTxt -- so the key is unclaimable by any future session while nothing on $ledgerAt protects it" }
+            item = $holding[0].File; banner = $holding[0].State; citations = $cites; verdict = "BLOCKING"
+            why = "item reads $($holding[0].State) on $ledgerAt and $aheadTxt -- so the key is unclaimable by any future session while nothing on $ledgerAt protects it$copies" }
     }
 }
 
@@ -561,7 +713,10 @@ foreach ($f in $files) {
 if ($Json) {
     [pscustomobject]@{
         scanned   = $true
-        reference = $mainRef
+        # The reference every VERDICT was read against, which is the ledger's (BACKLOG #5480 item 6).
+        # Under -LedgerRepo this repository's main decides only the ahead counts and the citations,
+        # and `sources.engine` names it.
+        reference = $ledgerRef
         applied   = $false
         sources   = [pscustomobject]@{
             claims  = $claimsDir
@@ -569,6 +724,7 @@ if ($Json) {
             # The repository, ref and pinned SHA every namespace read took, so a report names the
             # ledger it was read against rather than leaving the reader to assume this repository.
             ledger  = [pscustomobject]@{ repo = $ledgerRoot; reference = $ledgerRef; sha = $ledgerSha }
+            engine  = [pscustomobject]@{ repo = $repo; reference = $mainRef; sha = $mainSha }
         }
         counts    = [pscustomobject]@{
             total      = $rows.Count

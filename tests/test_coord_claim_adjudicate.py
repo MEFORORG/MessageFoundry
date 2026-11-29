@@ -22,11 +22,14 @@ no ``-Apply`` and the suite asserts that the registry is byte-identical afterwar
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -191,20 +194,22 @@ def test_a_closed_banner_supersedes_the_claim(
     assert r["banner"] == expected
 
 
-def test_a_do_not_rebuild_banner_supersedes_even_while_the_item_reads_open(
+def test_a_do_not_rebuild_banner_supersedes_an_item_with_no_status_line(
     repo: Path, tmp_path: Path
 ) -> None:
     """#1010's exact shape, and the case the branch-level tool structurally cannot reach.
 
-    The item is LANDED, the banner says so in prose, and the status glyph still reads OPEN because
-    the flip was written on a branch that has not merged. reconcile sees 74 unmerged commits on the
-    seat branch and holds. What actually matters is on origin/main and says DO NOT REBUILD.
+    The item is LANDED, the banner says so in prose, and it carries NO status glyph because the flip
+    was written on a branch that has not merged (the script's .NOTES). reconcile sees 74 unmerged
+    commits on the seat branch and holds. What actually matters is on origin/main and says DO NOT
+    REBUILD. Before BACKLOG #5480 item 1 this fixture also carried an OPEN status line and still
+    superseded; that combination now holds (test_a_landing_phrase_under_an_open_status_line_holds).
     """
     backlog(
         repo,
-        f"## 8. A landed thing\n\n"
-        f"> **THE BUILD HAS LANDED ON `origin/main` AND THIS BANNER STILL READS OPEN. "
-        f"DO NOT REBUILD.**\n>\n> {PRIORITIZED} P2 quick win\n\nbody\n",
+        "## 8. A landed thing\n\n"
+        "> **THE BUILD HAS LANDED ON `origin/main` AND THIS BANNER STILL READS OPEN. "
+        "DO NOT REBUILD.**\n>\n> P2 quick win\n\nbody\n",
     )
     unmerged_branch(repo, "seat")
     write_claim(repo, "8", tmp_path / "gone", "seat")
@@ -907,6 +912,13 @@ def test_an_archive_file_not_named_backlog_does_not_shadow_the_ledger(
         f"> {IN_PROGRESS} in progress\n> **Filed -- not started. {DECLINED} OPEN ON EVERY GATE.**",
         # "do not rebuild" as SCOPE, in lower case, inside an open item.
         f"> {PRIORITIZED} open\n> Build the pane; do not rebuild the endpoint.",
+        # EACH RULE ALONE (BACKLOG #5480 item 7). With an OPEN status line beside it, the open line
+        # holds the item whatever the rule under test does, so the two cases above cannot fail when
+        # that rule regresses. These carry no status line, so only the rule named holds them.
+        # The line-start rule: a CLOSED glyph mid-line is not a status.
+        f"> **Filed -- not started. {DECLINED} OPEN ON EVERY GATE.**",
+        # The case rule: a landing phrase in lower case is scope, not a landing.
+        "> Build the pane; do not rebuild the endpoint.",
     ],
 )
 def test_vault_banner_shapes_that_are_not_a_closure_stay_blocking(
@@ -914,7 +926,8 @@ def test_vault_banner_shapes_that_are_not_a_closure_stay_blocking(
 ) -> None:
     """MUST TRIP on origin/main, which matched a CLOSED glyph anywhere in the banner run and the
     landing phrases in any case. Both shapes stand in the vault ledger inside open items (measured
-    2026-11-19), and each read SUPERSEDED there: a printed release line for open, unbuilt work."""
+    2026-11-19), and each read SUPERSEDED there: a printed release line for open, unbuilt work.
+    The last two cases pin each rule on its own; the first two pin them beside an open line."""
     backlog(repo, f"## 69. Open thing\n\n{lead}\n\nbody\n")
     unmerged_branch(repo, "seat")
     write_claim(repo, "69", tmp_path / "gone", "seat")
@@ -1089,3 +1102,279 @@ def test_the_key_file_fold_is_claim_ps1s_own() -> None:
     """The copy here must fold a -Key exactly as claim.ps1 names the file, or -Key drops the key's
     own unreadable claim."""
     assert _ps_function(ADJUDICATE, "ConvertTo-KeyFile") == _ps_function(CLAIM, "ConvertTo-KeyFile")
+
+
+# ===================================================================================================
+# BACKLOG #5480: ENGINE PR 3124'S OPEN FINDINGS. Items 1 to 5 could release a claim that should be
+# held. Each test below that says MUST TRIP fails on the script at engine origin/main ddf50248fae.
+# ===================================================================================================
+
+# A symbol no copy of the ledger grammar knows: neither a status nor owed_ledger_acts.py's decoration.
+UNKNOWN = "\N{LARGE RED SQUARE}"
+# owed_ledger_acts.py's first decoration glyph, which is not a status.
+DECORATION = "\N{WARNING SIGN}"
+
+
+@pytest.mark.parametrize("glyph", [PRIORITIZED, IN_PROGRESS])
+@pytest.mark.parametrize("phrase_first", [True, False])
+def test_a_landing_phrase_under_an_open_status_line_holds(
+    repo: Path, tmp_path: Path, glyph: str, phrase_first: bool
+) -> None:
+    """MUST TRIP (item 1). A PARTIAL banner names the half that shipped in capitals, and vault #1393
+    quoted DO NOT REBUILD while it stood open. With an OPEN status line standing, the phrase is scope
+    and the item is held, whichever line comes first. The control is the no-status-line case above."""
+    status = f"> {glyph} **PARTIAL -- half A shipped**"
+    phrase = "> **Half A HAS LANDED ON `origin/main`. DO NOT REBUILD it; half B is open.**"
+    lead = f"{phrase}\n>\n{status}" if phrase_first else f"{status}\n>\n{phrase}"
+    backlog(repo, f"## 70. Half built\n\n{lead}\n\nbody\n")
+    unmerged_branch(repo, "seat")
+    write_claim(repo, "70", tmp_path / "gone", "seat")
+    r = rows(repo)["70"]
+    assert r["verdict"] == "BLOCKING", r
+    assert r["banner"].startswith("OPEN/"), r
+
+
+@pytest.mark.parametrize("live_open", [True, False])
+def test_an_item_in_both_ledger_files_is_superseded_only_when_every_copy_protects_it(
+    repo: Path, tmp_path: Path, live_open: bool
+) -> None:
+    """MUST TRIP (item 2) when ``live_open``. A row mid-move stands in both files; the archive sorts
+    first, and taking its CLOSED copy released a claim the live copy still holds OPEN. The control is
+    both copies CLOSED, which still supersedes and names both files."""
+    _publish(
+        repo,
+        "docs/archive/backlog/BACKLOG-CLOSED.md",
+        f"# Closed\n\n## 71. Moving thing\n\n> {SHIPPED} SHIPPED\n\nbody\n",
+    )
+    live = f"> {PRIORITIZED} reopened" if live_open else f"> {SHIPPED} SHIPPED"
+    backlog(repo, f"## 71. Moving thing\n\n{live}\n\nbody\n")
+    unmerged_branch(repo, "seat")
+    write_claim(repo, "71", tmp_path / "gone", "seat")
+    r = rows(repo)["71"]
+    if live_open:
+        assert r["verdict"] == "BLOCKING", r
+        assert r["banner"] == "OPEN/prioritized", r
+        assert r["item"] == "docs/BACKLOG.md", r
+        assert "every copy is read" in r["why"], r
+    else:
+        assert r["verdict"] == "SUPERSEDED", r
+        assert "docs/BACKLOG.md" in r["item"] and "archive" in r["item"], r
+
+
+def test_an_item_twice_in_one_file_is_held_if_either_copy_is_open(
+    repo: Path, tmp_path: Path
+) -> None:
+    """MUST TRIP (item 2). The same rule inside one file: the second heading's OPEN copy holds."""
+    backlog(
+        repo,
+        f"## 72. Twice\n\n> {SHIPPED} SHIPPED\n\nbody\n\n## 72. Twice\n\n> {IN_PROGRESS} open\n\nbody\n",
+    )
+    unmerged_branch(repo, "seat")
+    write_claim(repo, "72", tmp_path / "gone", "seat")
+    assert verdicts(repo)["72"] == "BLOCKING"
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        # MUST TRIP: an unknown symbol on a banner-shaped line beside a CLOSED status.
+        f"> {UNKNOWN} a status added later\n> {SHIPPED} SHIPPED",
+        # MUST TRIP: an unknown symbol also blocks a landing phrase, for item 1's reason.
+        f"> {UNKNOWN} a status added later\n> **DO NOT REBUILD.**",
+    ],
+)
+def test_an_unknown_status_glyph_holds_the_item(repo: Path, tmp_path: Path, lead: str) -> None:
+    """Item 3: owed_ledger_acts.py never reads a row CLOSED when a banner-shaped line opens with a
+    symbol it does not know, since a status the vault adds later may be an open one."""
+    backlog(repo, f"## 73. Unknown\n\n{lead}\n\nbody\n")
+    unmerged_branch(repo, "seat")
+    write_claim(repo, "73", tmp_path / "gone", "seat")
+    r = rows(repo)["73"]
+    assert r["verdict"] == "BLOCKING", r
+    assert r["banner"] == "UNKNOWN-STATUS/U+1F7E5", r
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        # A known decoration glyph is not a status, so the CLOSED line still decides.
+        f"> {DECORATION} a note\n> {SHIPPED} SHIPPED",
+        # A variation selector after the status glyph is part of the status.
+        f"> {SHIPPED}\N{VARIATION SELECTOR-16} SHIPPED",
+    ],
+)
+def test_controls_that_still_supersede(repo: Path, tmp_path: Path, lead: str) -> None:
+    """THE CONTROLS for items 3 and 4: neither guard holds an item the vault's grammar reads CLOSED."""
+    backlog(repo, f"## 74. Closed\n\n{lead}\n\nbody\n")
+    unmerged_branch(repo, "seat")
+    write_claim(repo, "74", tmp_path / "gone", "seat")
+    assert verdicts(repo)["74"] == "SUPERSEDED"
+
+
+@pytest.mark.parametrize(
+    "lead,state",
+    [
+        # MUST TRIP: `\s` after the glyph matched the newline, so a lone glyph read as a status.
+        (f"> {SHIPPED}\n> landed, maybe", "NO-BANNER"),
+        # A lone OPEN glyph still holds: the guard cuts one way, so this is no loosening.
+        (f"> {IN_PROGRESS}\n> {SHIPPED} SHIPPED", "OPEN/in progress"),
+    ],
+)
+def test_a_status_glyph_alone_on_its_line_is_not_a_closed_status(
+    repo: Path, tmp_path: Path, lead: str, state: str
+) -> None:
+    """Item 4: a status is `> `, the glyph and a space ON ONE LINE, as owed_ledger_acts.py reads it."""
+    backlog(repo, f"## 75. Lone glyph\n\n{lead}\n\nbody\n")
+    unmerged_branch(repo, "seat")
+    write_claim(repo, "75", tmp_path / "gone", "seat")
+    r = rows(repo)["75"]
+    assert r["verdict"] == "BLOCKING", r
+    assert r["banner"] == state, r
+
+
+def test_json_reference_is_the_ledgers_and_the_engine_ref_is_named_apart(
+    repo: Path, vault: Path, tmp_path: Path
+) -> None:
+    """MUST TRIP (item 6). The top-level `reference` is what the verdicts were read against. With an
+    engine clone that has no origin/main, its ahead counts fall back to local main, while every
+    verdict still came from the ledger's origin/main; the report said "main"."""
+    backlog(repo, STUB)
+    git(repo, "remote", "remove", "origin")
+    write_claim(repo, "60", tmp_path / "gone", "seat")
+    proc = adjudicate(repo, "-Json", "-LedgerRepo", str(vault))
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)
+    assert report["reference"] == "origin/main", report
+    assert report["sources"]["engine"]["reference"] == "main", report["sources"]
+    assert report["sources"]["engine"]["sha"] == git(repo, "rev-parse", "main").strip()
+
+
+@pytest.mark.parametrize("same_checkout", [True, False])
+def test_a_ledger_repo_that_is_this_repositorys_history_refuses(
+    repo: Path, tmp_path: Path, same_checkout: bool
+) -> None:
+    """MUST TRIP (item 10). A clone of this repository from before the ledger moved carries a full,
+    stale ledger on its origin/main, and every other check passes on it. Sharing a root commit with
+    this repository refuses. The control is the vault fixture, which the tests above adjudicate."""
+    backlog(repo, f"## 60. Shipped thing\n\n> {SHIPPED} SHIPPED\n\nbody\n")
+    write_claim(repo, "60", tmp_path / "gone", "seat")
+    ledger = repo
+    if not same_checkout:
+        ledger = tmp_path / "old-engine-clone"
+        subprocess.run(["git", "clone", "-q", str(repo), str(ledger)], check=True, timeout=TIMEOUT)
+    proc = adjudicate(repo, "-Json", "-LedgerRepo", str(ledger))
+    combined = _flat(proc.stderr + proc.stdout)
+    assert proc.returncode != 0, combined
+    assert "shares root commit" in combined, combined
+    assert '"claims"' not in proc.stdout, combined
+
+
+def test_a_stale_ledger_refuses_and_a_wider_bound_reads_it(
+    repo: Path, vault: Path, tmp_path: Path
+) -> None:
+    """MUST TRIP (item 10). An item reopened since the checkout's last fetch still reads CLOSED there.
+    The pinned commit's own date bounds that: older than -LedgerMaxAgeHours refuses, naming the
+    fetch. The control is the same ledger under a bound wide enough to cover it."""
+    backlog(repo, STUB)
+    write_claim(repo, "60", tmp_path / "gone", "seat")
+    (vault / "docs" / "BACKLOG.md").write_text(
+        f"# Backlog\n\n## 60. Shipped thing\n\n> {SHIPPED} SHIPPED\n\nbody\n", encoding="utf-8"
+    )
+    git(vault, "add", "-A")
+    when = "2026-01-01T00:00:00Z"
+    subprocess.run(
+        ["git", "-C", str(vault), "commit", "-qm", "dated"],
+        check=True,
+        capture_output=True,
+        timeout=TIMEOUT,
+        env=dict(os.environ, GIT_COMMITTER_DATE=when, GIT_AUTHOR_DATE=when),
+    )
+    git(vault, "push", "-q", "origin", "main")
+
+    proc = adjudicate(repo, "-Json", "-LedgerRepo", str(vault))
+    combined = _flat(proc.stderr + proc.stdout)
+    assert proc.returncode != 0, combined
+    assert "-LedgerMaxAgeHours 24" in combined, combined
+    assert "fetch origin" in combined, combined
+    assert '"claims"' not in proc.stdout, combined
+
+    wide = verdicts(repo, "-LedgerRepo", str(vault), "-LedgerMaxAgeHours", "87600")
+    assert wide["60"] == "SUPERSEDED"
+
+
+def test_under_ledger_repo_an_unreadable_engine_main_does_not_call_itself_the_namespace(
+    repo: Path, vault: Path, tmp_path: Path
+) -> None:
+    """MUST TRIP (item 11). Under -LedgerRepo this repository's main decides the ahead counts and the
+    citations, not the namespace; a failure to read it says so. The control is the same failure
+    without -LedgerRepo, where this repository's main IS the namespace and keeps its wording."""
+    backlog(repo, STUB)
+    git(repo, "remote", "remove", "origin")
+    git(repo, "branch", "-m", "main", "trunk")
+    write_claim(repo, "60", tmp_path / "gone", "seat")
+
+    proc = adjudicate(repo, "-Json", "-LedgerRepo", str(vault))
+    combined = _flat(proc.stderr + proc.stdout)
+    assert proc.returncode != 0, combined
+    assert "git rev-parse exited" in combined, combined
+    assert "namespace" not in combined, combined
+    assert "citations" in combined, combined
+
+    proc = adjudicate(repo, "-Json")
+    combined = _flat(proc.stderr + proc.stdout)
+    assert proc.returncode != 0, combined
+    assert "against a namespace that was not read" in combined, combined
+
+
+def test_the_namespace_is_indexed_once_not_scanned_per_key(repo: Path, tmp_path: Path) -> None:
+    """MUST TRIP (item 8). Each key ran a regex over the whole corpus and copied everything after the
+    match, about 2 s a key on a 34 MB ledger (measured 2026-11-29: 9.1 s for one key, 49.7 s for
+    twenty). The headings are now indexed in one pass.
+
+    SELF-CALIBRATING, so a slow runner slows both halves alike: the cost of 24 more keys is compared
+    with a whole one-key run over the same ledger. Per-key scanning makes the extra keys cost several
+    one-key runs; the index leaves them one git log each, well under one run. Every key reads OPEN and
+    records no branch, so no per-key git work but the citation log runs on either path.
+    """
+    body = "lorem ipsum dolor sit amet " * 160 + "\n"
+    items = "".join(f"## {i}. Item {i}\n\n> {IN_PROGRESS} open\n\n{body}\n" for i in range(1, 3001))
+    backlog(repo, items)
+
+    def timed(keys: range) -> float:
+        for p in claims_dir(repo).glob("*.json"):
+            p.unlink()
+        for k in keys:
+            write_claim(repo, str(k), tmp_path / "gone", "")
+        start = time.monotonic()
+        got = verdicts(repo)
+        elapsed = time.monotonic() - start
+        assert set(got) == {str(k) for k in keys} and set(got.values()) == {"BLOCKING"}, got
+        return elapsed
+
+    one = timed(range(3000, 3001))
+    many = timed(range(2976, 3001))
+    assert many - one < 2 * one, f"24 more keys cost {many - one:.1f}s against {one:.1f}s for one"
+
+
+def _ps_codepoints(line_marker: str) -> set[str]:
+    """The code points written on the one script line holding ``line_marker``."""
+    text = ADJUDICATE.read_text(encoding="utf-8")
+    lines = [ln for ln in text.splitlines() if line_marker in ln]
+    assert len(lines) == 1, (line_marker, lines)
+    return {chr(int(h, 16)) for h in re.findall(r"0x([0-9A-Fa-f]+)", lines[0])}
+
+
+def test_the_status_grammar_is_owed_ledger_acts_own() -> None:
+    """Item 9: the vault grammar is restated here and in owed_ledger_acts.py. A PowerShell script
+    cannot share the Python parser without depending on an interpreter, so the copies are held equal
+    instead: a glyph or decoration added to one and not the other fails here."""
+    spec = importlib.util.spec_from_file_location(
+        "owed_ledger_acts_for_adjudicate", ROOT / "scripts" / "coord" / "owed_ledger_acts.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    assert _ps_codepoints("'shipped')") == set(mod._CLOSED_GLYPHS)
+    assert _ps_codepoints("'prioritized')") == set(mod._OPEN_GLYPHS)
+    assert _ps_codepoints("foreach ($cp in @(") == set(mod._DECORATION)
