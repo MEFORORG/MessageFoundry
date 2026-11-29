@@ -208,7 +208,10 @@ export type PathSettingKey = "configDir" | "serviceConfig" | "messageSetsDir";
  * only be the operator's own user value, theirs to point anywhere, so it is not checked, and the
  * spelling test runs first, with no I/O. A value spelled outside only by a case outside A-Z that a
  * file system may fold is the exception: the file system is asked whether it names the workspace
- * folder, and if so it is checked (escapesUnderCaseVariant, BACKLOG #5832).
+ * folder, and if so it is checked (escapesUnderCaseVariant, BACKLOG #5832). On Windows, so is a value
+ * spelled outside only as an alias a Win32 open maps into the folder, at least a `\\?\` or `\\.\`
+ * prefix or a folder name ending in a dot or a space: it is checked as the path that open reaches
+ * (win32OpenedSpelling), and a device path naming no drive or share is refused (#8339 item 1).
  *
  * For a value spelled inside the folder, at least these spellings are refused outright, before any
  * I/O; for a variant value the real-path and file-id reads that place it as the workspace come
@@ -231,6 +234,22 @@ export function escapesByLink(ws: string | undefined, value: string, win32: bool
   if (ws === undefined) {
     return false;
   }
+  if (win32 && committedRelativePath(ws, value) === undefined) {
+    const opened = win32OpenedSpelling(ws, value);
+    if (opened === null) {
+      return true;
+    }
+    if (opened !== undefined) {
+      // A `..` is checked on the value as written: a `\\?\` open does not collapse it, though the
+      // spelling resolved here has.
+      return climbs(value, win32) || escapesAsSpelled(ws, opened, win32);
+    }
+  }
+  return escapesAsSpelled(ws, value, win32);
+}
+
+/** {@link escapesByLink} for `value` read as spelled, with no Win32 alias mapping. */
+function escapesAsSpelled(ws: string, value: string, win32: boolean): boolean {
   const rel = committedRelativePath(ws, value);
   if (rel === undefined) {
     return escapesUnderCaseVariant(ws, value, win32);
@@ -248,6 +267,54 @@ export function escapesByLink(ws: string | undefined, value: string, win32: bool
  *  POSIX it is part of a name. */
 function climbs(value: string, win32: boolean): boolean {
   return value.split(win32 ? /[\\/]/ : /[/]/).includes("..");
+}
+
+/** A folder or file name with its trailing dots and spaces dropped, in linear time. */
+function dropTrailingDotsAndSpaces(name: string): string {
+  let end = name.length;
+  while (end > 0 && (name.charCodeAt(end - 1) === 0x20 || name.charCodeAt(end - 1) === 0x2e)) {
+    end--;
+  }
+  return name.slice(0, end);
+}
+
+/**
+ * The path a Win32 open of `value`, resolved against `ws`, reaches, when that is spelled differently
+ * from `value` (BACKLOG #5404, #8339 item 1); undefined when it is not, and null when it cannot be
+ * told. Two spellings are mapped. A `\\?\` prefix before a drive or `UNC\` is dropped, and the names
+ * after it are kept as written, since such an open skips Win32 path normalization. Otherwise, a
+ * `\\.\` prefix before a drive or `UNC\` included, each folder or file name loses its trailing dots
+ * and spaces, as that normalization drops them: `C:\ws.\cfg` reaches `C:\ws\cfg`. A device path
+ * naming anything else, such as `\\?\Volume{...}` or `\\?\GLOBALROOT`, and a name that would be left
+ * empty, give null, so the caller refuses. Spelling only, with no I/O; it reads `path.win32` whatever
+ * the host.
+ */
+function win32OpenedSpelling(ws: string, value: string): string | null | undefined {
+  const resolved = path.win32.resolve(ws, value);
+  let spelled = resolved;
+  let normalized = true;
+  const device = /^\\\\([?.])\\/.exec(resolved);
+  if (device !== null) {
+    normalized = device[1] === ".";
+    const tail = resolved.slice(device[0].length);
+    if (/^[A-Za-z]:(\\|$)/.test(tail)) {
+      spelled = tail.length === 2 ? `${tail}\\` : tail;
+    } else if (/^UNC\\/i.test(tail)) {
+      spelled = `\\\\${tail.slice(4)}`;
+    } else {
+      return null;
+    }
+  }
+  if (normalized) {
+    const root = path.win32.parse(spelled).root;
+    const names = spelled.slice(root.length).split("\\");
+    const kept = names.map((name) => (name === "" ? name : dropTrailingDotsAndSpaces(name)));
+    if (kept.some((name, i) => name === "" && names[i] !== "")) {
+      return null;
+    }
+    spelled = root + kept.join("\\");
+  }
+  return spelled === resolved ? undefined : spelled;
 }
 
 /**
