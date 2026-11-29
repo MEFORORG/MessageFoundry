@@ -47,6 +47,7 @@ from __future__ import annotations
 import importlib.util
 import ipaddress
 import re
+import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Sequence
@@ -781,8 +782,9 @@ def _line_readings(fields: list[str], seps: Seps, field_sep: str) -> list[list[s
     """The fields of one line as written, then with each field decoded a subcomponent at a time
     and a component at a time, the readings :func:`unescaped_message` gives the token scan, each
     decoded both with ``\\H\\`` and ``\\N\\`` kept and with them taken out. Every one of those is
-    also read with its invisible characters dropped (:func:`.surrogates.dropped`), the readings
-    :func:`_shape_forms` takes of one field (BACKLOG #5654). The segment id and encoding
+    also read with its invisible characters dropped (:func:`.surrogates.dropped`), and that
+    reading also as :func:`_shown_plain` gives each field, the readings :func:`_shape_forms` takes
+    of one field (BACKLOG #5654). The segment id and encoding
     characters of a header line are left as written when decoded. A reading the same as one
     before it is left out."""
     sources = [fields]
@@ -796,7 +798,9 @@ def _line_readings(fields: list[str], seps: Seps, field_sep: str) -> list[list[s
     keep = _separators(seps, field_sep) + _SHOWN_WHITESPACE
     readings: list[list[str]] = []
     for source in sources:
-        for reading in (source, [dropped(field, keep) for field in source]):
+        kept = [dropped(field, keep) for field in source]
+        plain = [_shown_plain(field) if not field.isascii() else field for field in kept]
+        for reading in (source, kept, plain):
             if reading not in readings:
                 readings.append(reading)
     return readings
@@ -890,14 +894,28 @@ def _shape_forms(value: str, seps: Seps, field_sep: str) -> list[str]:
     :func:`_escaped_parts` names read every way :func:`.surrogates.decoded_readings` reads it
     without splitting it again, ``\\H\\`` and ``\\N\\`` dropped and invisible characters
     dropped among them. So ``123-45-67\\XAD\\89`` reads as a dashed SSN (BACKLOG #5654). Each
-    reading that is not ASCII is also read folded to compatibility form
-    (:func:`.surrogates.folded`), as a consumer that shows a fullwidth hyphen as ``-`` reads it,
-    so ``123<U+FF0D>45<U+FF0D>6789`` reads as a dashed SSN too (BACKLOG #5654)."""
+    reading that is not ASCII is also read as :func:`_shown_plain` gives it, so
+    ``123<U+FF0D>45<U+FF0D>6789`` and ``123<U+2013>45<U+2013>6789`` read as a dashed SSN too."""
     forms = [value, dropped(value, _separators(seps, field_sep) + _SHOWN_WHITESPACE)]
     for part in _escaped_parts(value, seps):
         forms += decoded_readings(part, seps, field_sep, resplit=False, keep=_SHOWN_WHITESPACE)
-    forms += [folded(form) for form in forms if not form.isascii()]
+    forms += [_shown_plain(form) for form in forms if not form.isascii()]
     return list(dict.fromkeys(forms))
+
+
+#: U+2212, a dash in what it shows but category Sm, not Pd.
+_MINUS_SIGN = chr(0x2212)
+
+
+def _shown_plain(text: str) -> str:
+    """``text`` folded to compatibility form (:func:`.surrogates.folded`), then with each dash a
+    consumer shows as a hyphen written ``-``: Unicode category Pd, among them U+2010 to U+2015
+    and the fullwidth U+FF0D, and the minus sign U+2212. So a dashed SSN or phone written with
+    any of them reads as one written with ``-`` (BACKLOG #5654)."""
+    plain = folded(text)
+    if plain.isascii():
+        return plain
+    return "".join("-" if c == _MINUS_SIGN or unicodedata.category(c) == "Pd" else c for c in plain)
 
 
 def _dropped_lines(text: str, keep: str) -> str:
@@ -1021,7 +1039,8 @@ def _structural_reasons(value: str, seps: Seps, field_sep: str) -> list[str]:
 
 def _is_skipped_header(fields: list[str]) -> bool:
     """True if ``fields``, the header line split, is a header :func:`_walk` skips and
-    :func:`_header_ipv6_hits` reads instead: its id reads ``MSH`` and it has at least
+    :func:`_header_ipv6_hits` and :func:`_header_shape_hits` read instead: its id reads ``MSH``
+    and it has at least
     :data:`_HEADER_MIN_FIELDS` fields. Any other header is walked and judged like any line."""
     return fields[0].upper() == "MSH" and len(fields) >= _HEADER_MIN_FIELDS
 
@@ -1062,11 +1081,13 @@ def _header_shape_hits(text: str, mapped_paths: set[str]) -> list[str]:
         if not value or address in mapped_paths:
             continue
         forms = _shape_forms(value, seps, field_sep)
-        hits.extend(
-            f"{reason} in {address}"
+        # Two patterns share the phone reason, so a reason is named once per field.
+        reasons = dict.fromkeys(
+            reason
             for pattern, reason in _SPLITTABLE_SHAPES
             if any(pattern.search(form) for form in forms)
         )
+        hits.extend(f"{reason} in {address}" for reason in reasons)
     return hits
 
 
@@ -1537,7 +1558,8 @@ UNMAPPED_SCOPE_NOTE = (
     "routable IPv6 address. A name, an undashed number or a date in one of these fields passes, "
     "so review this list before you share the dataset. The MSH header's fields are not on this "
     "list: in the ones no rule rewrites, MSH-2 past its encoding characters included, it looks "
-    "for a routable IPv6 address alone, so review them too. It also looks for a dashed SSN, a "
+    "for a dashed SSN, a punctuated phone number and a routable IPv6 address alone, so review "
+    "them too. It also looks for a dashed SSN, a "
     "punctuated phone number and a routable IPv6 address past component 1 of a field an id, "
     "mrn, ssn or dln rule or a retarget of a default field rewrites, header fields included."
 )

@@ -2806,7 +2806,10 @@ reading the first one where a component has several. An escape can pair across t
 separator in the first reading and not in the second, so the check takes both. The shape
 detectors read each unmapped value as written and with invisible characters removed, then each
 of its components decoded whole and each of its subcomponents decoded on its own, also with
-`\H\` and `\N\` dropped and with invisible characters removed. The MRN-typed check reads every
+`\H\` and `\N\` dropped and with invisible characters removed. Each of those readings that is
+not ASCII, and each field of a line the cut-shape check reads, is also read folded to Unicode
+compatibility form with every Unicode dash and the minus sign written `-`, so a dashed SSN or
+phone written with a fullwidth hyphen or an en dash is found (BACKLOG #5654). The MRN-typed check reads every
 component, its first subcomponent and each subcomponent of components 5, 7 and 13, as written,
 decoded, and with invisible characters removed, each trimmed, also folded to Unicode
 compatibility form, and never split; `tests/test_anon_b224_5654.py` is the specification
@@ -3089,7 +3092,6 @@ and fills the rest of the value at the same width. BACKLOG #2248 added it.
 | `GT1-24` | Guarantor's death date and time (BACKLOG #5533) | `date` |
 | `PID-33`, `NK1-8`, `NK1-9`, `GT1-13`, `GT1-14`, `GT1-31`, `GT1-32`, `PV1-25`, `PV1-30`, `PV1-35` | Last update time; contact start and end; guarantor begin and end, hire and employment stop; contract effective, bad debt transfer and account delete dates (BACKLOG #5533) | `date` |
 | `GT1-56`, `NK1-38` | Birth places of the guarantor and the next of kin (BACKLOG #5533) | `freetext`, the whole field becomes `[REDACTED]` |
-| `EVN-3`, `PD1-13`, `PD1-17`, `PD1-18`, `IN1-12`, `IN1-13`, `IN1-24`, `IN1-26`, `IN1-29`, `IN1-51`, `IN2-17`, `IN2-44`, `IN2-45`, `IN2-55`, `IN2-56` | Planned event time; protection, registry and publicity effective dates; plan, admission notice, eligibility, verification and signature dates; military retirement, employment and relationship dates (BACKLOG #5533) | `date` |
 | `IN1-52` | Insured's birth place (BACKLOG #5533) | `freetext`, the whole field becomes `[REDACTED]` |
 | `PV1-37` | Discharged-to location and its effective date (BACKLOG #5533) | `freetext`, the whole field becomes `[REDACTED]`, its location code too |
 

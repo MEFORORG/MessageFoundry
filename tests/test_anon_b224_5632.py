@@ -118,7 +118,7 @@ _ESCAPED_SITE_CODES = pytest.mark.parametrize(
         "Call 971234, today\\.br\\",
         "Call (971234) today\\.br\\",
         "Ref 971234.\\H\\",
-        "Call 971234， today\\.br\\",
+        "Call 971234\uff0c today\\.br\\",
     ],
     ids=[
         "component-escape",

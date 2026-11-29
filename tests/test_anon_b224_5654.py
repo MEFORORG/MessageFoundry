@@ -721,18 +721,49 @@ def test_a_header_with_no_shape_passes(anon: ModuleType) -> None:
     anon.anonymize_checked(_header_with(10, "2026-01-01-0001"), salt=_KEPT_SALT)
 
 
-# --- A dashed SSN or a phone written with a fullwidth hyphen (PR 3186 finding 3) ---------------
+# --- A dashed SSN or a phone written with a dash other than ``-`` (PR 3186 finding 3) ----------
+
+
+# Each value's fourth character is a dash, so a cut at it by a ``-`` field separator still leaves
+# a shape whose other dash is the one under test.
+_DASHED = {
+    "ssn-fullwidth-hyphen": "123\uff0d45\uff0d6789",
+    "phone-fullwidth-hyphen": "555\uff0d555\uff0d0199",
+    "ssn-fullwidth-hyphen-highlight": "123\uff0d45\uff0d67\\H\\89",
+    "ssn-hyphen": "123\u201045\u20106789",
+    "ssn-non-breaking-hyphen": "123\u201145\u20116789",
+    "ssn-en-dash": "123\u201345\u20136789",
+    "ssn-minus-sign": "123\u221245\u22126789",
+    "phone-fullwidth-digits-em-dash": "\uff15\uff15\uff15-555\u20140199",
+}
 
 
 @_NO_SCANNER
 @_SIDES
-@pytest.mark.parametrize(
-    "value",
-    ["123－45－6789", "555－555－0199", "123－45-67\\H\\89"],
-    ids=["ssn-fullwidth-hyphen", "phone-fullwidth-hyphen", "ssn-fullwidth-hyphen-highlight"],
-)
-def test_a_shape_a_folding_consumer_shows_dashed_is_refused(anon: ModuleType, value: str) -> None:
-    """A consumer that folds compatibility characters shows a fullwidth hyphen as ``-``, so the
-    shape detectors read each reading folded too (BACKLOG #5654)."""
+@pytest.mark.parametrize("value", list(_DASHED.values()), ids=list(_DASHED))
+def test_a_shape_a_consumer_shows_dashed_is_refused(anon: ModuleType, value: str) -> None:
+    """A consumer that folds compatibility characters shows a fullwidth hyphen as ``-``, and a
+    reader sees any Unicode dash or the minus sign as one, so the shape detectors read each
+    reading that way too (BACKLOG #5654)."""
     with pytest.raises(anon.LeakError, match="shaped value in ZPD-4"):
         anon.anonymize_checked(_zpd(value), salt=_KEPT_SALT)
+
+
+@_LEAKS
+@pytest.mark.parametrize("value", list(_DASHED.values()), ids=list(_DASHED))
+def test_a_cut_shape_with_another_dash_is_a_hit(leak: ModuleType, value: str) -> None:
+    """The cut-shape check reads a line the same way, so a shape the field separator ``-`` cuts
+    is found whatever dash its other parts use."""
+    text = (
+        "MSH-^~\\&-A-B-C-D-20260101--ADT^A01-M1-P-2.5.1\rPID-1--1^^^H^MR--X^Y"
+        f"\rZZZ-1-{value[:3]}-{value[4:]}"
+    )
+    hits = leak.structural_phi_hits(text, {"PID-3", "PID-5"})
+    assert any("cut by the field separator" in hit for hit in hits), hits
+
+
+@_LEAKS
+def test_a_header_field_names_each_reason_once(leak: ModuleType) -> None:
+    """Two phone patterns share one reason, so a field holding both shapes is one hit."""
+    text = _header_with(4, "555-555-0199 (555) 555-0199")
+    assert leak._header_shape_hits(text, set()) == ["unmapped phone-shaped value in MSH-4"]

@@ -1023,7 +1023,7 @@ def decoded_readings(
 
     With ``resplit`` each reading is also split again on the message's delimiters, its field
     separator, its escape character, whitespace, every invisible character and every other
-    character that is neither a letter nor a digit (:data:`_PUNCTUATION_CLASS`), and each piece is
+    character that is neither a letter nor a digit (:data:`_TRIM_CLASS`), and each piece is
     a reading too: a consumer that unescapes the part sees an escaped delimiter as a real one,
     stops at a control character such as ``\\X00\\``, and :func:`unescape` writes a break
     command such as ``\\.br\\`` as a space where the engine writes a line break. The site-code
@@ -1043,7 +1043,7 @@ def decoded_readings(
         if resplit:
             # An invisible character becomes a space first, so the one class splits on it too.
             spaced = "".join(" " if _is_invisible(c) else c for c in decoded)
-            candidates += re.split(f"[{breaks}{_TRIM_CLASS}]|{_PUNCTUATION_CLASS}", spaced)
+            candidates += re.split(f"[{breaks}{_TRIM_CLASS}]", spaced)
         forms.extend(trim(form) for form in candidates)
     return list(dict.fromkeys(forms))
 
@@ -1077,14 +1077,12 @@ _DEFAULT_IGNORABLE_RANGES: tuple[tuple[int, int], ...] = (
     (0x1D173, 0x1D17A),
     (0xE0000, 0xE0FFF),
 )
-#: The split class besides the delimiters: whitespace, which :func:`decoded_readings` maps every
-#: invisible character to before it splits.
-_TRIM_CLASS = "\\s"
-#: The other split class: any character that is neither a letter nor a digit, punctuation among
-#: them, so a code a comma or a full stop follows, as in ``Call 971234, today\\.br\\``, is split
-#: out of free text as one a space follows is (BACKLOG #5654). A site code is digits only, so a
-#: word split out of free text is no false hit.
-_PUNCTUATION_CLASS = "[\\W_]"
+#: The split class besides the delimiters: every character that is neither a letter nor a digit,
+#: whitespace among them, which :func:`decoded_readings` maps every invisible character to before
+#: it splits, and punctuation, so a code a comma or a full stop follows, as in
+#: ``Call 971234, today\\.br\\``, is split out of free text as one a space follows is (BACKLOG
+#: #5654). A site code is digits only, so a word split out of free text is no false hit.
+_TRIM_CLASS = "\\W_"
 
 
 def _is_invisible(char: str) -> bool:
