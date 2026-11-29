@@ -142,15 +142,14 @@ function Add-HeredocSubstitutions([string]$Text, [string]$Masked, $Into, $Seen, 
 
 # One reading of Add-HeredocSubstitutions: as bash ends a body, or with -AsViews as the views end
 # an unquoted delimiter's body. $continued is read only without -AsViews.
-# WITH $Spans (Get-BashHeredocView) it is a third reading, as bash 5.3.15 reads a body, measured
-# 2026-11-29 in Git Bash: it reads no substitution, and records, as offset and length pairs into
-# $Text in $Spans.List, each opener it reads with its delimiter word, and each body and delimiter
-# line. A body ends where the line, after one trailing CR is dropped and, for an unquoted
-# delimiter, each backslash-newline joined, is exactly the delimiter; for `<<-` leading tabs are
-# dropped from the first physical line only. So `E\` then `OF` ends it, and `x\` then `EOF` does
-# not. A delimiter word is read with its quoted parts whole (`<<'E O F'`). At a `<<` after an
-# unclosed `((` or `[` on its line (`$[` opens one), which bash may read as a shift, it stops and
-# sets $Spans.Cut to the offset of that line.
+# WITH $Spans (Get-BashHeredocView) it is a third reading, as the header says bash reads a body:
+# it reads no substitution, and records, as offset and length pairs into $Text in $Spans.List,
+# each opener it reads with its delimiter word, and each body and delimiter line. A body ends where
+# the line, after one trailing CR is dropped and, for an unquoted delimiter, each backslash-newline
+# joined, is exactly the delimiter; for `<<-` leading tabs are dropped from the first physical line
+# only. So `E\` then `OF` ends it, and `x\` then `EOF` does not. Read-SpansOpeners reads the
+# openers. At a `<<` after an unclosed `((` or `[` on its line (`$[` opens one), which bash may
+# read as a shift, it stops and sets $Spans.Cut to the offset of the next line.
 function Read-HeredocBodies([string]$Text, [string]$Masked, $Into, $Seen, $Spent, [int]$Cap,
     [switch]$AsViews, $Spans = $null) {
     $rawLines = $Text.Split([char]10)
@@ -223,32 +222,63 @@ function Read-HeredocBodies([string]$Text, [string]$Masked, $Into, $Seen, $Spent
             continue
         }
         $masked = $maskedLines[$n]
+        if ($null -ne $Spans) {
+            Read-SpansOpeners $masked $raw $off $nextOff $queue $Spans
+            if ($Spans.Cut -ge 0) { return }
+            if ($queue.Count -gt 0) { $body = $true }
+            continue
+        }
         foreach ($m in [regex]::Matches($masked, '(?<!<)<<(?!<)-?[ \t]*')) {
             $before = $masked.Substring(0, $m.Index)
-            if ($null -ne $Spans) {
-                if ($before.LastIndexOf('((') -gt $before.LastIndexOf('))') -or
-                    $before.LastIndexOf('[') -gt $before.LastIndexOf(']')) {
-                    $Spans.Cut = $off
-                    break
-                }
-            } elseif ($before.Contains('((') -or $before.Contains('$[')) { break }
+            if ($before.Contains('((') -or $before.Contains('$[')) { break }
             $rest = $raw.Substring([Math]::Min($m.Index + $m.Length, $raw.Length))
-            $word = if ($null -ne $Spans) {
-                [regex]::Match($rest, '^(?:''[^'']*''|"[^"]*"|[^\s;&|<>()''"])+').Value
-            } else {
-                [regex]::Match($rest, '^[^\s;&|<>()]+').Value
-            }
+            $word = [regex]::Match($rest, '^[^\s;&|<>()]+').Value
             $t = $word -replace '[''"\\]', ''
             $bare = $t -ceq $word
             if (-not $t -or ($bare -and $t -cnotmatch '^[A-Za-z_]')) { continue }
             $queue.Add(@{ T = $t; Bare = $bare; Dash = $m.Value.Contains('-') })
-            if ($null -ne $Spans) { $Spans.List.Add(@(($off + $m.Index), ($m.Length + $word.Length))) }
         }
-        if ($null -ne $Spans -and $Spans.Cut -ge 0) { return }
         if ($queue.Count -gt 0) { $body = [System.Text.StringBuilder]::new() }
     }
     # An unterminated body runs to the end of the command, and bash still expands it.
     if ($null -ne $body -and $queue[0].Bare -and $null -eq $Spans) { & $flush }
+}
+
+# The openers on one line, for Read-HeredocBodies -Spans: each queued with its delimiter as bash
+# reads the word, and recorded with that word. A `<<` after an unescaped backslash is no opener.
+# The last `((`, `))`, `[` and `]` before each `<<` are found in one forward pass, so a line with
+# many openers stays linear; at a `<<` after an unclosed one it sets $Spans.Cut to $NextOff.
+function Read-SpansOpeners([string]$Masked, [string]$Raw, [int]$Off, [int]$NextOff, $Queue, $Spans) {
+    $p = 0; $open = -1; $close = -1; $lb = -1; $rb = -1
+    foreach ($m in [regex]::Matches($Masked, '(?<!<)(?<!(?:^|[^\\])(?:\\\\)*\\)<<(?!<)-?[ \t]*')) {
+        for (; $p -lt $m.Index; $p++) {
+            $c = $Masked[$p]
+            if ($c -ceq '[') { $lb = $p }
+            elseif ($c -ceq ']') { $rb = $p }
+            elseif ($p + 1 -lt $Masked.Length) {
+                if ($c -ceq '(' -and $Masked[$p + 1] -ceq '(') { $open = $p }
+                elseif ($c -ceq ')' -and $Masked[$p + 1] -ceq ')') { $close = $p }
+            }
+        }
+        if ($open -gt $close -or $lb -gt $rb) { $Spans.Cut = $NextOff; return }
+        $rest = $Raw.Substring([Math]::Min($m.Index + $m.Length, $Raw.Length))
+        $word = [regex]::Match($rest, '^(?:\$?''[^'']*''|\$?"(?:[^"\\]|\\.)*"|\\.|[^\s;&|<>()''"\\])+').Value
+        $t = ConvertFrom-HeredocWord $word
+        if (-not $t) { continue }
+        $Queue.Add(@{ T = $t; Bare = $word -cnotmatch '[''"\\]'; Dash = $m.Value.Contains('-') })
+        $Spans.List.Add(@(($Off + $m.Index), ($m.Length + $word.Length)))
+    }
+}
+
+# A delimiter word with its quoting removed, as bash removes it: `'...'` and `$'...'` whole, `"..."`
+# and `$"..."` with `\` before `\ " $` and a backtick dropped, and an unquoted `\x` read as `x`.
+function ConvertFrom-HeredocWord([string]$Word) {
+    return [regex]::Replace($Word, '\$?''([^'']*)''|\$?"((?:[^"\\]|\\.)*)"|\\(.)', {
+        param($m)
+        if ($m.Groups[1].Success) { return $m.Groups[1].Value }
+        if ($m.Groups[2].Success) { return [regex]::Replace($m.Groups[2].Value, '\\([\\"$`])', '$1') }
+        return $m.Groups[3].Value
+    })
 }
 
 # THE LINES BASH RUNS (BACKLOG #5607). Every other view blanks heredoc bodies as Hide-HeredocBodies
@@ -256,14 +286,17 @@ function Read-HeredocBodies([string]$Text, [string]$Masked, $Into, $Seen, $Spent
 # was never judged, however its walk was written; the header names the shapes. This returns the
 # text with the bodies blanked where the -Spans reading of Read-HeredocBodies puts them, as bash
 # 5.3.15 does for those shapes, and with each opener and delimiter line it reads blanked too, so
-# nothing in a heredoc is read again. Equal length, newlines kept outside a cut. From a line where that reading
-# meets a `<<` after an unclosed `((` or `[` the rest of the text is blanked, since a body it would
-# then leave visible may be data; the lines before it are still judged. It returns $null when that
-# reading reads no opener. Where it misses an opener bash reads, its body would be judged as
-# commands; the caller blanks the body of at least the first spaced opener on a line as the other
-# views do, which covers an opener on a line the bash mask blanked as the body of a heredoc it
-# ended early. Where it reads an opener bash does not, as in a comment in a command with no quote,
-# the lines after it stay blanked, as in the other views.
+# nothing in a heredoc is read again. Equal length, newlines kept outside a cut. After a line where
+# that reading meets a `<<` after an unclosed `((` or `[`, the rest of the text is blanked, since a
+# body it would then leave visible may be data; that line and the lines before it are still
+# judged. It returns $null when that reading reads no opener. The reading finds openers on the bash
+# mask, which in a command holding a quote has already blanked the bodies the views read, so it
+# misses at least an opener on a line the views wrongly put in a body. The caller then blanks the
+# body of the first spaced opener on such a line, as the other views do; a glued or second opener's
+# body there is judged as commands, a false deny main did not have
+# (`echo 'q'; cat <<END-X\nx\nEND-X\ncat<<'Y'\nfind /proc is data\nY`), and an opener the views
+# also misread hides the lines bash runs after it. Where it reads an opener bash does not, as in a
+# comment in a command with no quote, the lines after it stay blanked, as in the other views.
 function Get-BashHeredocView([string]$Text, [string]$Masked) {
     $spans = @{ List = [System.Collections.Generic.List[object]]::new(); Cut = -1 }
     Read-HeredocBodies $Text $Masked $null $null $null 0 -Spans $spans
@@ -1490,6 +1523,17 @@ try {
         $linesPending.Value = $false
         $view = Get-BashHeredocView $cmd $bashMask
         if ($null -eq $view) { return $false }
+        # The masks below cost about as much as the earlier views together, so they are built only
+        # when the view leaves visible a line every earlier scan blanked whole.
+        $viewLines = $view.Split([char]10)
+        $scanLines = @(foreach ($scan in $scans) { , $scan.Split([char]10) })
+        $exposes = $false
+        for ($i = 0; $i -lt $viewLines.Count -and -not $exposes; $i++) {
+            if (-not $viewLines[$i].Trim()) { continue }
+            $exposes = $true
+            foreach ($sl in $scanLines) { if ($i -lt $sl.Count -and $sl[$i].Trim()) { $exposes = $false; break } }
+        }
+        if (-not $exposes) { return $false }
         $before = $bounds.Count
         $plainView = Hide-HeredocBodies $view (Hide-QuotedSpans $view -Plain)
         Add-ScanBounds $plainView $view 'bash lines|'

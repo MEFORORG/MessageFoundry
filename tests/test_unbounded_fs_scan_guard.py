@@ -1198,6 +1198,18 @@ HEREDOC_BASH_LINES_DENY = [
     pytest.param(
         "cat <<A <<B\nA\ncat <<C\nB\nfind /proc\nC\necho $((1<<2))", id="shift-on-a-later-line"
     ),
+    # Delimiters bash unquotes, and a `<<` after a backslash, which opens nothing; the views read
+    # each wrong, so they opened B in a body bash had already ended.
+    pytest.param("cat <<$'EOF'\ncat <<B\nEOF\nfind /proc\nB", id="ansi-c-quoted-delimiter"),
+    pytest.param("cat <<1\ncat <<B\n1\nfind /proc\nB", id="delimiter-starting-with-a-digit"),
+    pytest.param("cat <<E\\ F\ncat <<B\nE F\nfind /proc\nB", id="escaped-space-in-a-delimiter"),
+    pytest.param(
+        "echo \\<<Z\ncat <<A <<B\nA\ncat <<C\nB\nfind /proc\nC", id="escaped-angle-before-a-gap"
+    ),
+    # The line holding a shift is commands under either reading, so it is judged.
+    pytest.param(
+        "cat <<A <<B\nA\ncat <<C\nB\nfind /proc; echo $((1<<2))\nC", id="walk-on-the-shift-line"
+    ),
 ]
 
 
@@ -2014,7 +2026,7 @@ def test_every_command_the_base_denies_is_still_denied(tmp_path: Path, chunk: in
     # The floor: a run in which every copy failed open would compare nothing.
     for old in olds:
         assert old.count("1") > len(rows) // 4, f"a base denied only {old.count('1')} commands"
-    # A floor on what was compared. Each chunk measured 260 or 261 rows, of which 200 are its
+    # A floor on what was compared. Each chunk measured 281 or 282 rows, of which 200 are its
     # quarter of the two-site rows, so this catches at least those rows collapsing. It does not
     # catch the corpus rows dropping out, or part of the two-site rows going.
     assert len(rows) >= 200, f"chunk {chunk} compared only {len(rows)} commands"
@@ -2060,7 +2072,7 @@ EXPECTED_ROW_COUNTS = {
     "SITE_TEXT_ALLOW": 21,
     "HEREDOC_SUBSTITUTION_DENY": 33,
     "HEREDOC_SUBSTITUTION_ALLOW": 15,
-    "HEREDOC_BASH_LINES_DENY": 18,
+    "HEREDOC_BASH_LINES_DENY": 23,
     "HEREDOC_BASH_LINES_ALLOW": 10,
     "HEREDOC_KNOWN_GAP_ALLOW": 3,
 }
