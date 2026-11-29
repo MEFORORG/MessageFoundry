@@ -238,10 +238,11 @@ def _offline_server_store(module_name: str, rows: list[dict[str, Any]]) -> Any:
     # BACKLOG #1904: the audit keyring, which open would have set.
     store._audit_mac_keys = {}
 
-    async def _fetchall(_sql: str, *_a: Any, **_kw: Any) -> list[dict[str, Any]]:
-        return rows
+    # The shared fake answers each audit read as its SQL asks, the SQL Server verify's paged
+    # reads included (BACKLOG #5741).
+    from tests.test_asvs_transit_audit_mac_server_backends import serve_rows
 
-    store._fetchall = _fetchall
+    serve_rows(store, rows)
     return store
 
 

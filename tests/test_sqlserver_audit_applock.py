@@ -112,3 +112,31 @@ async def test_two_processes_appending_audit_rows_cannot_fork_the_chain(
 
     ok, detail = await store.verify_audit_chain()
     assert ok, f"two shards forked the audit chain: {detail}"
+
+
+async def test_the_paged_verify_reads_real_pages(
+    clean_audit_store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5741: the real T-SQL of the paged verify's keyset, with pages of two rows. A
+    rewritten row is still reported at its own position across a page boundary."""
+    from messagefoundry.store import sqlserver
+
+    store = clean_audit_store
+    monkeypatch.setattr(sqlserver, "_AUDIT_VERIFY_PAGE_ROWS", 2)
+    for n in range(7):
+        await store.record_audit("synthetic.page", actor="u", detail=str(n))
+    total = await _audit_row_count(store)
+    assert total >= 7
+
+    verdict = await store.verify_audit_chain()
+    assert verdict[0] is True and verdict.rows == total, verdict
+
+    try:
+        async with store._pool.acquire() as conn:
+            cur = await conn.cursor()
+            await cur.execute("UPDATE audit_log SET detail = 'rewritten' WHERE seq = 4")
+            await conn.commit()
+        broken = await store.verify_audit_chain()
+        assert broken[0] is False and "seq=4" in (broken[1] or ""), broken
+    finally:
+        await _truncate_audit(store)  # leave no tampered chain for a later test on this database
