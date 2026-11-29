@@ -1054,5 +1054,42 @@ def test_the_start_time_outranks_the_completion_time(tmp_path: Path) -> None:
         assert _required(tmp_path, *order)["failing"] == ["test"]
 
 
+def test_a_later_started_success_outranks_an_earlier_started_failure_that_finishes_last(
+    tmp_path: Path,
+) -> None:
+    """The mirror of the test above: the later start speaks whatever its verdict, so a rule that
+    simply lets a failure win among overlapping runs fails here."""
+    red = {
+        **_run("test", "FAILURE"),
+        "startedAt": "2026-10-22T10:00:00Z",
+        "completedAt": "2026-10-22T10:30:00Z",
+    }
+    green = {
+        **_run("test"),
+        "startedAt": "2026-10-22T10:10:00Z",
+        "completedAt": "2026-10-22T10:20:00Z",
+    }
+    for order in ((green, red), (red, green)):
+        assert _required(tmp_path, *order)["state"] == "SUCCESS"
+
+
+def test_two_never_started_runs_are_ranked_by_their_completions(tmp_path: Path) -> None:
+    """Neither run has a startedAt, so only the completedAt fallback can order them: the later
+    completion speaks. Without the fallback both would tie and the worse verdict, the CANCELLED
+    run, would speak. No start is compared with a completion here."""
+    cancelled = {
+        **_run("test", "CANCELLED"),
+        "startedAt": None,
+        "completedAt": "2026-10-22T10:00:00Z",
+    }
+    skipped = {
+        **_run("test", "SKIPPED"),
+        "startedAt": None,
+        "completedAt": "2026-10-22T11:00:00Z",
+    }
+    for order in ((cancelled, skipped), (skipped, cancelled)):
+        assert _required(tmp_path, *order)["state"] == "SUCCESS"
+
+
 def test_the_contexts_query_asks_for_completed_at() -> None:
     assert "completedAt" in ps.contexts_query({1: _sha(1)})
