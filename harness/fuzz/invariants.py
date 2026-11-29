@@ -18,8 +18,12 @@ acknowledgements, at two strengths, because the engine gives two different guara
 * A **negative** acknowledgement (AE AR CE CR) is sent after the decode, NUL, parse or strict path
   has recorded an ERROR row, but the decode and parse paths record it with no control id, because
   none could be read. So a NAK cannot be matched to its row. It is counted instead: across each
-  batch the store must grow by at least the number of acknowledgements of either kind. That lower
-  bound holds under unrelated traffic, which only adds rows.
+  batch the store must grow by at least the number of acknowledgements of either kind. The count
+  is the whole store's, every connection's (:func:`store_total`), so it is a lower bound only:
+  unrelated traffic adds rows and cannot fail it, but it can hide a missing row the per-message
+  check could not ask for (an unqueryable control id), and a row removed during a batch, by a
+  purge or a delete, can fail it. Run a campaign against an engine nothing else sends to or purges
+  while it runs (BACKLOG #5567, S25-67).
 
 **Only HL7 v2 over MLLP is judged.** ``build_transport`` builds the MLLP transport alone and refuses
 every other driver kind as a setup error; :mod:`harness.fuzz.transport` says why.
@@ -187,7 +191,8 @@ def rows_for(client: EngineClient, control_id: str) -> int:
 
 
 def store_total(client: EngineClient) -> int:
-    """How many messages the store holds, every status and connection."""
+    """How many messages the store holds, every status and connection: not only the fuzzed
+    inbound's. The module docstring says what that costs."""
     return api("GET /messages", lambda: client.list_messages(limit=1)).total
 
 

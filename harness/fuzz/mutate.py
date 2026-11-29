@@ -27,7 +27,15 @@ from dataclasses import dataclass
 from functools import cache
 
 from harness.scenarios._core import control_id_of
-from messagefoundry.mllpcodec import CR, EB, SB, MLLPDecoder, MLLPFrameError, frame
+from messagefoundry.mllpcodec import (
+    CR,
+    DEFAULT_MAX_FRAME_BYTES,
+    EB,
+    SB,
+    MLLPDecoder,
+    MLLPFrameError,
+    frame,
+)
 from messagefoundry.parsing.message import Message
 from messagefoundry.parsing.peek import PEEK_READ_FAULTS
 from messagefoundry_toolkit.generators import (
@@ -131,12 +139,19 @@ def _first_control_id(wire: bytes) -> str | None:
 
 
 def frames(wire: bytes) -> list[bytes]:
-    """Every complete MLLP frame in ``wire``, decoded as the engine's listener decodes them (the
-    same decoder: bytes outside a frame are dropped, a start block inside one is data)."""
+    """Every complete MLLP frame in ``wire`` the engine's listener would answer, decoded as it
+    decodes them (the same decoder: bytes outside a frame are dropped, a start block inside one is
+    data) at its default cap, :data:`~messagefoundry.mllpcodec.DEFAULT_MAX_FRAME_BYTES`. A frame
+    over that cap ends the list: the listener answers the frames before it, then drops the
+    connection, so it and anything after it owe no acknowledgement (BACKLOG #5567). An inbound
+    configured with another ``max_frame_bytes`` is not predicted here."""
+    found: list[bytes] = []
     try:
-        return list(MLLPDecoder().feed(wire))
+        for payload in MLLPDecoder(max_frame_bytes=DEFAULT_MAX_FRAME_BYTES).feed(wire):
+            found.append(payload)
     except MLLPFrameError:
-        return []
+        pass  # the listener closes here; what it answered before stands
+    return found
 
 
 def first_frame(wire: bytes) -> bytes | None:

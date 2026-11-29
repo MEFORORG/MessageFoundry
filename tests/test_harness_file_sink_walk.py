@@ -764,3 +764,52 @@ def test_a_file_whose_folder_moves_out_after_its_read_is_not_taken_as_inside(
         records = sink.records()
     assert not (tmp_path / "sub").exists(), "the folder never moved: the test proves nothing"
     assert [(r.payload, r.meta["inside"]) for r in records] == [(_BODY, "false")]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the by-path walk's junction race is Windows'")
+def test_a_file_read_through_a_folder_swapped_for_a_junction_and_back_is_not_inside(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows has no ``dir_fd``, so ``sub`` is listed by path: swapped for a junction to a folder
+    outside just before its listing, its file is listed and read through the junction, and the
+    junction is swapped back right after the read, before the folder's resolved path is judged.
+    The open handle's own final path is outside, so the record is not inside."""
+    import _winapi  # Windows only: CreateJunction needs no symlink privilege
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.hl7").write_bytes(_SECRET)
+    out = tmp_path / "out"
+    (out / "sub").mkdir(parents=True)
+    moved = tmp_path / "sub-moved"
+    swapped: list[bool] = []
+    restored: list[bool] = []
+
+    def swap() -> None:
+        swapped.append(True)
+        (out / "sub").rename(moved)
+        _winapi.CreateJunction(str(outside), str(out / "sub"))  # type: ignore[attr-defined, unused-ignore]
+
+    swap_once = _once(swap)
+    real_scandir, real_read = os.scandir, bounded_file.read_fd_capped
+
+    def scandir(target: Any = ".") -> Any:
+        if _named(target, "sub"):
+            swap_once()
+        return real_scandir(target)
+
+    def read_then_restore(fd: int, cap: int) -> tuple[bytes, str]:
+        got = real_read(fd, cap)
+        if swapped and not restored:
+            restored.append(True)
+            os.rmdir(out / "sub")  # removes the junction, not what it points at
+            moved.rename(out / "sub")
+        return got
+
+    with FileSink(out) as sink:
+        monkeypatch.setattr(os, "scandir", scandir)
+        monkeypatch.setattr(file_sink, "read_fd_capped", read_then_restore)
+        records = sink.records()
+    assert swapped and restored, "the swap was not staged: the test proves nothing"
+    assert (out / "sub").is_dir() and not file_sink._is_link((out / "sub").lstat())
+    assert [(r.payload, r.meta["inside"]) for r in records] == [(_SECRET, "false")]

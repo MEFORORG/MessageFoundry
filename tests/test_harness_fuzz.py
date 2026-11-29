@@ -50,7 +50,13 @@ from harness.fuzz.transport import CLOSED, MALFORMED, REPLY, WireMLLPDriver, _re
 from harness.scenarios._core import control_id_of
 from messagefoundry.api.models import Health, MessageList, MessageSummary
 from messagefoundry.apiclient import ApiError, EngineClient
-from messagefoundry.mllpcodec import build_ack, frame
+from messagefoundry.mllpcodec import (
+    DEFAULT_MAX_FRAME_BYTES,
+    MLLPDecoder,
+    MLLPFrameError,
+    build_ack,
+    frame,
+)
 from messagefoundry.parsing import Peek
 from messagefoundry.store.store import MessageStatus
 from tests._harness_engine import REPO, ephemeral_overrides, free_port, serve_harness_config
@@ -1126,3 +1132,48 @@ def test_an_inbound_that_is_not_there_is_a_setup_error(
     assert rc == 2
     assert "cannot connect to MLLP" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
+
+
+class _CappedEngineTransport(_EchoTransport):
+    """Answers as the engine's listener does at its default frame cap: AA for each frame decoded
+    before one over the cap, then it closes the connection with no reply for that one or any
+    after it. Decoded here independently of :func:`frames`, so it is the engine's rule, not the
+    harness's prediction of it."""
+
+    def send(self, data: bytes) -> Exchange:
+        self.sent.append(data)
+        decoder = MLLPDecoder(max_frame_bytes=DEFAULT_MAX_FRAME_BYTES)
+        replies: list[bytes] = []
+        try:
+            for payload in decoder.feed(data):
+                replies.append(_plain_ack(payload, self.code))
+        except MLLPFrameError:
+            pass  # the engine drops the connection here
+        return Exchange(REPLY if replies else CLOSED, tuple(replies))
+
+
+#: One frame one byte over the engine's default cap, built once: it is 16 MiB.
+_OVER_CAP = frame(b"MSH|" + b"x" * DEFAULT_MAX_FRAME_BYTES)
+
+
+def test_frames_stops_at_a_frame_over_the_engines_cap() -> None:
+    """The engine's listener answers the frames before one over its default cap and then closes,
+    so a frame over the cap, and any after it, owes no acknowledgement (BACKLOG #5567, S25-67)."""
+    small = _first(3, "none").data
+    payload = frames(small)
+    assert frames(small + _OVER_CAP + small) == payload
+    assert frames(frame(b"x" * DEFAULT_MAX_FRAME_BYTES)) == [b"x" * DEFAULT_MAX_FRAME_BYTES]
+
+
+def test_a_replay_with_a_frame_over_the_cap_is_held_to_the_engines_reply(tmp_path: Path) -> None:
+    """A kept case whose second frame is over the engine's cap: the engine ACKs the first and
+    closes. Counting the over-cap frame as owed an ACK failed the reply invariant on an engine
+    that did exactly what its listener is built to do."""
+    kept = tmp_path / "fuzz-seed3-iter0.mllp.bin"
+    kept.write_bytes(_first(3, "none").data + _OVER_CAP)
+    transport = _CappedEngineTransport()
+    client = _FakeClient(transport)
+    config = FuzzConfig(out_dir=tmp_path / "out", settle=0.0, seed=3)
+    result = replay(cast(EngineClient, client), transport, [kept], config, emit=lambda _: None)
+    assert result.failures == [] and result.ok
+    assert result.replies["AA"] == 1

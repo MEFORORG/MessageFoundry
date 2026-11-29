@@ -10,8 +10,9 @@ recorded once it settles, not twice. The scan enters only what ``lstat`` reads a
 directory, never a link or a junction, except in the Windows folder-swap race this module names
 as open, and records each file's path relative to it
 (``meta["relpath"]``) and whether its resolved path, symlinks followed, stays inside it
-(``meta["inside"]``). A link that cannot be resolved strictly (a loop, a dangling link, a race) is
-recorded as not inside, never as inside. A file written OUTSIDE the directory is not looked for
+(``meta["inside"]``; on Windows a file read must also have its open handle's final path inside).
+A link that cannot be resolved strictly (a loop, a dangling link, a race) is recorded as not
+inside, never as inside. A file written OUTSIDE the directory is not looked for
 here; a scenario that tests for an escape must look where it would land, and a link the sink
 records unread carries no control id, so a scenario must check ``meta["symlink"]`` itself.
 
@@ -26,7 +27,12 @@ handle with ``O_NOFOLLOW`` and checked to be the one its ``lstat`` saw, and each
 the same way, so a folder or file swapped for a link during the scan is not followed. Windows has
 no ``dir_fd``: there each folder is listed by path, so a folder swapped for a link or junction
 between its ``lstat`` and its listing is still listed and its files read. That is an open race on
-Windows. On every platform a file's open handle must be the file its ``lstat`` saw (identity, type,
+Windows. What it narrows is the verdict, not the read: each regular file read there is also judged
+by its open handle's final path, which names where the file really is, so one reached through a
+swapped folder is recorded not inside (``meta["inside"]`` false) even when the folder is swapped
+back before it is judged, and one whose final path Windows cannot give is recorded not inside too.
+A link or other entry recorded unread under such a folder is still judged by its path alone. On
+every platform a file's open handle must be the file its ``lstat`` saw (identity, type,
 size and modification time), checked again after the read, so a file swapped for a link, or
 replaced, between the ``lstat`` and the open is not read under the old signature. A link found at
 the open and still at the path (refused by ``O_NOFOLLOW``, or on Windows followed by the open) is
@@ -59,6 +65,7 @@ import logging
 import ntpath
 import os
 import stat
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -97,6 +104,46 @@ _DIR_FD = (
     and hasattr(os, "O_DIRECTORY")
     and hasattr(os, "O_NOFOLLOW")
 )
+
+if sys.platform == "win32":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _final_path_by_handle = _kernel32.GetFinalPathNameByHandleW
+    _final_path_by_handle.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    ]
+    _final_path_by_handle.restype = wintypes.DWORD
+
+    def _handle_path(fd: int) -> Path | None:
+        """The final path of the file open on ``fd``, in the form :meth:`Path.resolve` gives, or
+        None where Windows cannot say. Every link, junction and swapped folder on the way to the
+        file is already resolved in it, since it names what the handle holds."""
+        try:
+            handle = msvcrt.get_osfhandle(fd)
+        except OSError:
+            return None
+        size = 1024
+        while True:
+            buffer = ctypes.create_unicode_buffer(size)
+            length = _final_path_by_handle(handle, buffer, size, 0)  # VOLUME_NAME_DOS
+            if length == 0:
+                return None
+            if length < size:
+                break
+            size = length + 1
+        text = buffer.value
+        if text.startswith("\\\\?\\UNC\\"):
+            text = "\\\\" + text[8:]
+        elif text.startswith("\\\\?\\"):
+            text = text[4:]
+        return Path(text)
+
 
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -155,6 +202,14 @@ def _identity(st: os.stat_result) -> tuple[int, int] | None:
     """``(st_dev, st_ino)``, or None where the volume reports no file id (``st_ino`` 0), so two
     different entries cannot be taken for one."""
     return (st.st_dev, st.st_ino) if st.st_ino else None
+
+
+def _within(path: Path | None, root: Path) -> bool:
+    """Whether ``path`` is ``root`` or under it, case folded as Windows compares names; False for
+    no path, so a final path Windows could not give is not taken as inside."""
+    if path is None:
+        return False
+    return Path(os.path.normcase(path)).is_relative_to(os.path.normcase(root))
 
 
 def _why(exc: OSError) -> str:
@@ -445,14 +500,15 @@ class FileSink(Sink):
             os.close(child)
 
     def _read(
-        self, path: Path, opener: _Opener, again: _Restat, signature: _Signature
-    ) -> tuple[bytes, str, _Signature | None] | None:
-        """``(data, refused, None)`` for the file its ``lstat`` saw, or None to retry on the next
-        scan: the open failed, or the open handle is not that file (replaced, or written to) before
-        or during the read. Judged on the handle, so a file replaced at its path right after the
-        read is still recorded as what was read. A link found at the open and still at the path,
+        self, path: Path, opener: _Opener, again: _Restat, signature: _Signature, root: Path
+    ) -> tuple[bytes, str, _Signature | None, bool] | None:
+        """``(data, refused, None, escaped)`` for the file its ``lstat`` saw, or None to retry on
+        the next scan: the open failed, or the open handle is not that file (replaced, or written
+        to) before or during the read. Judged on the handle, so a file replaced at its path right
+        after the read is still recorded as what was read. ``escaped``: on Windows, the handle's
+        final path is not inside ``root``, or Windows could not give it. A link found at the open and still at the path,
         refused by ``O_NOFOLLOW`` or followed by the open (Windows), is ``(b"", NOT_REGULAR, <the
-        link's signature>)``: nothing is read through it, and it is recorded as a link."""
+        link's signature>, False)``: nothing is read through it, and it is recorded as a link."""
         try:
             fd = opener()
         except FileNotFoundError:
@@ -470,6 +526,8 @@ class FileSink(Sink):
             data, refused = read_fd_capped(fd, self.max_file_bytes)
             if _signature(os.fstat(fd)) != signature:
                 return None  # changed while read: the next scan records what it settled to, once
+            # Windows lists by path, so a file is also judged by where its handle really is.
+            escaped = sys.platform == "win32" and not _within(_handle_path(fd), root)
         except OSError as exc:
             self._warn(
                 "read", path, "file sink: cannot read a file, retried next scan (%s)", _why(exc)
@@ -477,11 +535,11 @@ class FileSink(Sink):
             return None
         finally:
             os.close(fd)
-        return data, refused, None
+        return data, refused, None, escaped
 
     def _not_the_file(
         self, path: Path, again: _Restat
-    ) -> tuple[bytes, str, _Signature | None] | None:
+    ) -> tuple[bytes, str, _Signature | None, bool] | None:
         """The open did not reach the file the ``lstat`` saw. Where the entry is a link now, read
         again the way the walk read it (through its held folder, where it holds one), that is
         recorded as a link, unread, under the link's own signature. Otherwise (replaced, or a link
@@ -500,7 +558,7 @@ class FileSink(Sink):
             )
             return None
         if _is_link(now):
-            return b"", NOT_REGULAR, _signature(now)
+            return b"", NOT_REGULAR, _signature(now), False
         self._warn(
             "swap",
             path,
@@ -514,8 +572,8 @@ class FileSink(Sink):
         resolved strictly, so a loop or a dangling link is not inside. A file is judged by its folder,
         which the walk reached through what ``lstat`` read as plain directories, so a file that
         vanishes after its read is not mistaken for an escape. Where the walk lists by path (Windows),
-        a folder swapped for a link and back during the scan defeats this check: the open race in
-        the module docstring."""
+        a folder swapped for a link and back during the scan defeats this check, so a file read
+        there is judged by its open handle's final path as well (:meth:`_read`)."""
         try:
             if link:
                 return path.resolve(strict=True).is_relative_to(root)
@@ -542,19 +600,20 @@ class FileSink(Sink):
             if self._seen.get(path) == signature:
                 return
             link = _is_link(st)
+            escaped = False
             if link or not stat.S_ISREG(st.st_mode):
                 data, refused = b"", NOT_REGULAR  # never opened: not through a link, not a FIFO
             elif st.st_size > self.max_file_bytes:
                 # Refused from the lstat size, never opened, as read_capped refuses it.
                 data, refused = b"", over_cap(st.st_size, self.max_file_bytes)
             else:
-                read = self._read(path, opener, again, signature)
+                read = self._read(path, opener, again, signature, root)
                 if read is None:
                     return
-                data, refused, link_signature = read
+                data, refused, link_signature, escaped = read
                 if link_signature is not None:  # a link found at the open: remember it as one
                     link, signature = True, link_signature
-            inside = self._inside(path, link, root)
+            inside = not escaped and self._inside(path, link, root)
             meta = {
                 "path": str(path),
                 "name": path.name,
