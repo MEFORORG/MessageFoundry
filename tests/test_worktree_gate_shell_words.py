@@ -279,7 +279,8 @@ ALLOWED: list[tuple[str, str, str]] = [
         "Bash",
     ),
     ("git -c foo.config=1 log", "primary", "Bash"),
-    # Removing the aliases cannot redirect a command, so it is not refused.
+    # Removing or renaming away the alias section is not refused in general, though it can
+    # un-shadow a same-named alias from another scope, which the gate does not check.
     ("git config --remove-section alias", "primary", "Bash"),
     ("git config --rename-section alias aliases-old", "primary", "Bash"),
     # A mention of the variable that is no assignment sets nothing (review round 4759b9781c).

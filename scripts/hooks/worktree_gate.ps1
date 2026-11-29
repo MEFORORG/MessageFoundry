@@ -4691,8 +4691,11 @@ if ($tool -in @("Bash", "PowerShell")) {
     # harmless alias write was the only match this rule read.
     # Rule 3c's section patterns (#8240 item 48), built once; the note in the segment loop below says
     # what they read. An option may take one value (`--file <path>`). A rename's FIRST name is judged
-    # for core, include and includeIf, and its second for those and alias: moving the aliases away
-    # redirects nothing, as removing them does not.
+    # for core, include and includeIf, and its second for those and alias. Removing the alias
+    # section or renaming it away is not refused in general, though it can un-shadow a same-named
+    # alias from another scope (at least global, system or an included file), which this gate does
+    # not check. These patterns miss spellings, at least a first name holding `}`, `<`, `>` or an
+    # escaped space.
     $secEnd = '(?=[\s|;&)}<>]|$)'
     $secWord = '[^\s|;&)}<>-][^\s|;&)}<>]*'
     $secOpt = "(?:\s+-[^\s|;&)}<>]*(?:\s+$secWord)??)*"
