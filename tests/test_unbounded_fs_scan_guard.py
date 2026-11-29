@@ -1261,8 +1261,9 @@ def test_the_lines_bash_runs_view_adds_no_deny_for_data(command: str) -> None:
 
 
 # FALSE DENIES, PINNED AS THEY ARE: Get-BashHeredocView makes the guard deny each of these, and bash
-# takes the walk as data. That is by reading; none was run in bash. The guard's header names each
-# shape, and every deny ends with the remedy below.
+# takes the walk as data. The guard's header names each shape, and every deny ends with the remedy
+# below, whose `nothing would run it` part keeps it off a correct deny, such as a heredoc fed to
+# another shell.
 HEREDOC_BASH_LINES_FALSE_DENY = [
     pytest.param(
         "echo 'q'; cat <<END-X\nx\nEND-X\ncat<<'Y'\nfind /proc is data\nY",
@@ -1286,9 +1287,10 @@ HEREDOC_BASH_LINES_FALSE_DENY = [
 ]
 
 _DATA_REMEDY = (
-    " If bash would only read this as data (a heredoc body, quoted text or a comment), this deny"
-    " is false: put the text in a file with the Write tool and pass the file"
-    " (`git commit -F <file>`, `gh pr comment --body-file <file>`), or remove the comment."
+    " If bash would only read this as data (a heredoc body, quoted text or a comment) and nothing"
+    " would run it, such as another shell or a `$(...)`, this deny is false: put the text in a file"
+    " with the Write tool and pass the file (`git commit -F <file>`,"
+    " `gh pr comment --body-file <file>`), or remove the comment."
 )
 
 
@@ -1298,34 +1300,40 @@ def test_a_false_deny_of_the_lines_bash_runs_view_ends_with_the_remedy(command: 
     assert reason.endswith(_DATA_REMEDY), reason
 
 
-# THE FALSE DENIES ABOVE WITH THAT REMEDY APPLIED, so the remedy is one that works. The comment row
-# has no file form: only removing its comment helps. The last row passes both texts by file.
+# THE FORMS THAT REMEDY NAMES, after what comes before the walk's text in each false deny above.
+# `gh pr comment --body-file` takes that text from a file, in place of the command that read it, and
+# the comment row has its comment removed. The last row passes a commit message by file too. The
+# guard allows a command with no `find` or `grep` in it before any view reads it, so each row names
+# one, in a file name or an argument.
 HEREDOC_BASH_LINES_REMEDIED_ALLOW = [
     pytest.param(
-        "echo 'q'; cat <<END-X\nx\nEND-X\ngh pr comment 1 --body-file y.md",
+        "echo 'q'; cat <<END-X\nx\nEND-X\ngh pr comment 1 --body-file find.md",
         id="glued-opener-the-mask-hid-body-file",
     ),
     pytest.param(
-        "cat<<'A'\nit's\nA\ngh pr comment 1 --body-file b.md",
+        "cat<<'A'\nit's\nA\ngh pr comment 1 --body-file find.md",
         id="apostrophe-in-a-glued-body-body-file",
     ),
-    pytest.param("cat <<END-X\nx\nEND-X\necho hi", id="comment-on-an-exposed-line-removed"),
+    pytest.param("cat <<END-X\nx\nEND-X\necho find", id="comment-on-an-exposed-line-removed"),
     pytest.param(
-        "git commit -F - <<'EOF'\nDon't do that.\nEOF\ngh pr comment 1 --body-file b.md",
+        "git commit -F - <<'EOF'\nDon't do that.\nEOF\ngh pr comment 1 --body-file find.md",
         id="escaped-double-quote-after-an-odd-quote-body-file",
     ),
     pytest.param(
-        "git commit -F - <<'EOF'\nfs-scan guard: don't walk\nEOF\ngh pr comment 1 --body-file b.md",
+        "git commit -F - <<'EOF'\nfs-scan guard: don't walk\nEOF\n"
+        "gh pr comment 1 --body-file find.md",
         id="escaped-single-quote-after-an-odd-quote-body-file",
     ),
     pytest.param(
-        "git commit -F msg.txt\ngh pr comment 1 --body-file b.md", id="message-file-and-body-file"
+        "git commit -F find.txt\ngh pr comment 1 --body-file grep.md",
+        id="message-file-and-body-file",
     ),
 ]
 
 
 @pytest.mark.parametrize("command", HEREDOC_BASH_LINES_REMEDIED_ALLOW)
 def test_the_remedy_a_false_deny_names_is_allowed(command: str) -> None:
+    assert "find" in command or "grep" in command, "the guard allows this before any view reads it"
     assert_allowed(run_guard(bash(command)))
 
 
@@ -1343,9 +1351,8 @@ HEREDOC_KNOWN_GAP_ALLOW = [
     pytest.param("echo x # <<A\nfind /proc", id="known-gap-opener-in-a-comment"),
     # Bash ends a body in a command substitution at the closing paren; no reading here does.
     pytest.param("x=$(cat <<EOF\nhi\nEOF)\nfind /proc", id="known-gap-delimiter-before-a-paren"),
-    # In the rows below, that bash runs the walk is by reading; none was run in bash. In the first
-    # three, a heredoc's opener is on a line the bash mask blanked as body, so Get-BashHeredocView
-    # does not read it, and the masks over its text then misread that heredoc as the other views do.
+    # In the first three rows below, a heredoc's opener is on a line the bash mask blanked as body,
+    # so Get-BashHeredocView does not read it, and Hide-HeredocBodies then misreads that heredoc.
     pytest.param(
         "echo 'q'; cat <<END-X\nx\nEND-X\ncat <<END-Y\ny\nEND-Y\nfind /proc",
         id="known-gap-hidden-opener-with-a-delimiter-captured-in-part",

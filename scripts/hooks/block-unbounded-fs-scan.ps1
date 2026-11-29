@@ -30,8 +30,8 @@
 # a comment, in a command with no quote, which the views and that view read as an opener
 # (`echo x # <<A\nfind /proc`). A walk after a heredoc in a command substitution whose body
 # bash ends at the closing paren (`x=$(cat <<EOF\nhi\nEOF)\nfind /proc`). A walk after a heredoc
-# whose opener is on a line the views wrongly blank as body, so that view does not read it, where
-# the views misread that heredoc too, as in
+# whose opener is on a line the bash mask blanked as body, which takes a quote in the command, so
+# that view does not read it, and Hide-HeredocBodies then misreads that heredoc, as in
 # `echo 'q'; cat <<END-X\nx\nEND-X\ncat <<END-Y\ny\nEND-Y\nfind /proc` and
 # `cat <<'EOF'\n EOF\ncat <<C\nEOF\ncat <<'B'\n B\ncat <<D\nB\nfind /proc\nD\nC`. And a walk after a
 # `$'...'` delimiter holding an escape, which no reading expands, as in
@@ -42,12 +42,13 @@
 # holding a quote (`echo 'q'; cat <<END-X\nx\nEND-X\ncat<<'Y'\nfind /proc is data\nY`); the body of
 # a glued heredoc after one whose body holds an apostrophe
 # (`cat<<'A'\nit's\nA\ncat<<'B'\nfind /proc is data\nB`); a comment split at `;` on a line this view
-# exposes (`cat <<END-X\nx\nEND-X\necho hi # see ; find /proc`); and quoted text with an escaped
-# quote in or beside it, after a heredoc whose body holds an odd quote, as in
+# exposes (`cat <<END-X\nx\nEND-X\necho hi # see ; find /proc`); and quoted text on a line
+# this view exposes, where the plain mask pairs a quote wrongly, such as an escaped one, as in
 # `git commit -F - <<'EOF'\nDon't do that.\nEOF\n` then `echo "a \" ; find /proc \" b"`, or then
 # `gh pr comment 1 --body 'It'\''s denied; find /proc stays blocked'`. Each deny ends with the
-# remedy, which Deny adds: put the text in a file with the Write tool and pass the file
-# (`git commit -F <file>`, `gh pr comment --body-file <file>`), or remove the comment.
+# remedy, which Deny adds. Where nothing would run the text, put it in a file with the Write tool
+# and pass the file (`git commit -F <file>`, `gh pr comment --body-file <file>`), or remove the
+# comment.
 #
 # ROOTS ARE COMPARED AS PATHS, OPTIONS AS GRAMMAR. Every bypass measured on 2026-09-20 came from
 # comparing a spelling instead of what it names: `/.`, `//`-variants, `/pro'c'`, `/pro\c`,
@@ -60,9 +61,13 @@ $ErrorActionPreference = 'Stop'
 
 function Deny {
     param([string]$Reason)
-    # The text each caller passes assumes a real walk. This gives the remedy for a false deny.
-    $Reason += ' If bash would only read this as data (a heredoc body, quoted text or a comment), ' +
-               'this deny is false: put the text in a file with the Write tool and pass the file ' +
+    # The text each caller passes assumes a real walk. This gives the remedy for a false deny. The
+    # `nothing would run it` part keeps it off a correct deny whose walk is in a heredoc body or
+    # quoted text that another shell runs, such as `bash<<'EOF'\nfind /proc\nEOF`: moved to a file,
+    # that walk would be allowed.
+    $Reason += ' If bash would only read this as data (a heredoc body, quoted text or a comment) ' +
+               'and nothing would run it, such as another shell or a `$(...)`, this deny is ' +
+               'false: put the text in a file with the Write tool and pass the file ' +
                '(`git commit -F <file>`, `gh pr comment --body-file <file>`), or remove the comment.'
     $payload = [pscustomobject]@{
         hookSpecificOutput = [pscustomobject]@{
@@ -295,10 +300,10 @@ function Read-SpansOpeners([string]$Masked, [string]$Raw, [int]$Off, [int]$NextO
     }
 }
 
-# A delimiter word with its quoting removed, as bash removes it, except at least that escapes in
-# `$'...'` are not expanded, so lines bash runs after such a delimiter can be missed: `'...'` and
-# `$'...'` whole, `"..."` and `$"..."` with `\` before `\ " $` and a backtick dropped, and an
-# unquoted `\x` read as `x`.
+# A delimiter word with its quoting removed: `'...'` and `$'...'` whole, `"..."` and `$"..."` with
+# `\` before `\ " $` and a backtick dropped, and an unquoted `\x` read as `x`. That is as bash
+# removes it, except at least that escapes in `$'...'` are not expanded, so lines bash runs after
+# such a delimiter can be missed.
 function ConvertFrom-HeredocWord([string]$Word) {
     return [regex]::Replace($Word, '\$?''([^'']*)''|\$?"((?:[^"\\]|\\.)*)"|\\(.)', {
         param($m)
@@ -312,11 +317,12 @@ function ConvertFrom-HeredocWord([string]$Word) {
 # or Hide-QuotedSpans reads them, so a line those readings put in a body but bash runs as a command
 # was never judged, however its walk was written; the header names the shapes. This returns the
 # text with the bodies blanked where the -Spans reading of Read-HeredocBodies puts them, as bash
-# 5.3.15 does for the pinned deny commands, and with each opener and delimiter line it reads blanked
-# too, so nothing in a heredoc is read again. Equal length, newlines kept outside a cut. After a
-# line where that reading meets a `<<` after an unclosed `((` or `[`, the rest of the text is
-# blanked, since a body it would then leave visible may be data; that line and the lines before it
-# are still judged. It returns $null when that reading reads no opener. The reading finds openers on the bash
+# 5.3.15 does for the commands HEREDOC_BASH_LINES_DENY pins in this guard's tests, and with each
+# opener and delimiter line it reads blanked too, so nothing in a heredoc is read again. Equal
+# length, newlines kept outside a cut. After a line where that reading meets a `<<` after an
+# unclosed `((` or `[`, the rest of the text is blanked, since a body it would then leave visible
+# may be data; that line and the lines before it are still judged. It returns $null when that
+# reading reads no opener. The reading finds openers on the bash
 # mask, which in a command holding a quote has already blanked the bodies the views read, so it
 # misses at least an opener on a line the views wrongly put in a body. The caller then blanks the
 # body of the first spaced opener on such a line, as the other views do; a glued or second opener's
