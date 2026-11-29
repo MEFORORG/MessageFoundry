@@ -601,8 +601,9 @@ def _close_client(client: object, owner: int) -> None:
 
 def _connection_pools(client: object) -> list[Any]:
     """The urllib3 connection pools behind an hvac client's requests session, read without
-    changing the session: each mounted adapter's pool manager and proxy managers. A client that
-    is not built that way, such as a test's fake, has none."""
+    closing anything: each mounted adapter's pool manager and proxy managers. Reading a pool marks
+    it recently used in its manager. A client that is not built that way, such as a test's fake or
+    a client from a requests or urllib3 release laid out otherwise, has none."""
     session = getattr(getattr(client, "adapter", None), "session", None)
     mounted = getattr(session, "adapters", None)
     if not isinstance(mounted, Mapping):
@@ -629,21 +630,24 @@ def _close_one(conn: Any) -> None:
     """Close one idle pooled connection, a close that raises logged by its type alone."""
     try:
         conn.close()
-    except Exception as exc:  # noqa: BLE001 -- a close is best-effort; logged, not raised
+    except OSError as exc:  # ssl.SSLError included; a close is best-effort, logged, not raised
         name = type(exc).__name__
         _warn_quietly(lambda: ("closing an idle Transit connection raised %s", name))
 
 
 def _close_idle_connections(client: object) -> None:
     """Close the connections idle in an hvac client's pools, from any thread (BACKLOG #5963,
-    #8288 item 1), leaving the client, its session and its pools as they are.
+    #8288 item 1), best effort, without closing the client, its session or its pools.
 
     An idle connection sits in its pool's queue and no thread is using it, and urllib3 takes
     and returns connections through that queue, which is thread-safe. Each idle connection is taken
     out and closed, and an empty slot is put back so the pool keeps its size. A connection checked
     out by a request in flight is not in the queue, so it is never touched: it returns to its pool
-    when its request ends, and stays open until its own thread releases the client. A close that
-    raises is logged by the exception's type alone."""
+    when its request ends, and stays open until its own thread releases the client. A request
+    that asks its pool for a connection while the queue is drained opens a new one, which urllib3
+    may then close as surplus when it is returned. A close that raises ``OSError`` is logged by its
+    type alone, and the drain goes on; any other failure ends this client's drain and is logged
+    the same way."""
     try:
         for pool in _connection_pools(client):
             slots = getattr(pool, "pool", None)
@@ -780,10 +784,11 @@ class TransitCipher(_UnmarkedPolicy):
             _close_client(*parts[2])
 
     def close_connections(self) -> None:
-        """Close the calling thread's client and mark every other thread's stale (BACKLOG #5963).
+        """Close the calling thread's client, close the idle connections of every other thread's,
+        and mark those clients stale (BACKLOG #5963).
 
-        This cipher never closes a thread's client from another thread. It does close, from the
-        calling thread, the connections idle in every other thread's pools at that moment
+        This cipher never closes a thread's client from another thread. It does close, best
+        effort, from the calling thread, the connections idle in every other thread's pools then
         (:func:`_close_idle_connections`, #8288 item 1), which no thread is using; a connection a
         request has checked out is left alone. Each other thread releases its own client at least
         on its next Transit request, which builds a fresh client, or when it ends before
@@ -794,11 +799,12 @@ class TransitCipher(_UnmarkedPolicy):
         held: _ThreadClient | None = getattr(self._thread_clients, "held", None)
         with self._all_held_lock:
             self._generation += 1
-            others = [entry for entry in self._all_held if entry is not held]
+            # The clients alone, so a thread that ends meanwhile still releases its own on exit.
+            others = [entry.client for entry in self._all_held if entry is not held]
         if held is not None:
             self._drop_held(held)
-        for entry in others:
-            _close_idle_connections(entry.client)
+        for client in others:
+            _close_idle_connections(client)
 
     @property
     def transit_key_name(self) -> str:

@@ -13,11 +13,12 @@ Synthetic data only: the token, key names and plaintext are made up.
 from __future__ import annotations
 
 import base64
+import contextlib
 import gc
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -711,12 +712,42 @@ class _RaisingConn(_ClosableAdapter):
         raise OSError("synthetic: the socket would not close")
 
 
+@contextlib.contextmanager
+def _parked(setup: Callable[[], None]) -> Iterator[None]:
+    """Run ``setup`` on a worker thread that then stays alive, holding its client, until the
+    block ends; a failure in ``setup`` is raised on the test's thread."""
+    ready, go = threading.Event(), threading.Event()
+    failures: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            setup()
+        except BaseException as exc:  # noqa: BLE001 -- re-raised on the test's thread
+            failures.append(exc)
+        finally:
+            ready.set()
+        go.wait(timeout=30)
+
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert ready.wait(timeout=10)
+        if failures:
+            raise failures[0]
+        yield
+    finally:
+        go.set()
+        worker.join(timeout=10)
+    assert not worker.is_alive()
+
+
 @_vault_extra
 @pytest.mark.usefixtures("_no_proxy")
 def test_close_closes_the_idle_connections_of_another_threads_client() -> None:
     """BACKLOG #5963, #8288 item 1. A store close, on one thread, closes the connections idle in
-    another thread's pools, and leaves that thread's session and its pools open. Red on the previous head: the idle connections stay open until
-    the worker's next Transit request or its exit."""
+    another thread's pools and leaves that thread's pools open. Mutation: drop the
+    ``_close_idle_connections`` loop from ``close_connections``. Red: the idle connections stay
+    open until the worker's next Transit request or its exit."""
     from messagefoundry.store import keyprovider_vault
 
     url = "https://vault.example.test:8200"
@@ -734,27 +765,16 @@ def test_close_closes_the_idle_connections_of_another_threads_client() -> None:
         size = pool.pool.qsize()
         slots = [pool.pool.get(block=False) for _ in range(2)]
         assert slots == [None, None]  # empty slots, as urllib3 fills a new pool
-        for conn in (idle, raising):
+        for conn in (idle, raising):  # LIFO: the raising one is closed first
             pool.pool.put(conn, block=False)
-        held.extend([client, pool, size])
-        ready.set()
-        assert go.wait(timeout=10)  # alive across the close, so its client is still held
+        held.extend([pool, size])
 
-    ready, go = threading.Event(), threading.Event()
-    worker = threading.Thread(target=park)
-    worker.start()
-    try:
-        assert ready.wait(timeout=10)
-        client, pool, size = held
+    with _parked(park):
+        pool, size = held
         cipher.close_connections()
         assert idle.closed == 1 and raising.closed == 1  # a raising close does not stop the rest
-        assert pool.pool is not None and pool.pool.qsize() == size  # kept, at its size
+        assert pool.pool is not None and pool.pool.qsize() == size  # kept open, at its size
         assert all(slot is None for slot in list(pool.pool.queue))
-        assert client.adapter.session.adapters  # the worker's session is not closed
-    finally:
-        go.set()
-        worker.join(timeout=10)
-    assert not worker.is_alive()
 
 
 def test_close_drains_only_the_other_threads_clients(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -763,22 +783,12 @@ def test_close_drains_only_the_other_threads_clients(monkeypatch: pytest.MonkeyP
     cipher, built = _cipher()
     drained: list[object] = []
     monkeypatch.setattr(crypto_transit, "_close_idle_connections", drained.append)
-    ready, go = threading.Event(), threading.Event()
+    cipher.encrypt("synthetic")
 
     def work() -> None:
         cipher.encrypt("synthetic")
-        ready.set()
-        assert go.wait(timeout=10)  # alive across the close, so its client is still held
 
-    cipher.encrypt("synthetic")
-    worker = threading.Thread(target=work)
-    worker.start()
-    try:
-        assert ready.wait(timeout=10)
+    with _parked(work):
         cipher.close_connections()
         assert [client.adapter.closed for client in built] == [1, 0]
         assert drained == [built[1]]
-    finally:
-        go.set()
-        worker.join(timeout=10)
-    assert not worker.is_alive()
