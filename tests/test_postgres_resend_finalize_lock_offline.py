@@ -136,17 +136,25 @@ async def test_a_setmeta_handoff_writes_the_metadata_after_the_finalizer() -> No
 
 
 async def test_a_preset_upsert_holds_the_owner_account_row_first() -> None:
-    """BACKLOG #5671: the preset upsert takes its owner's account row FOR SHARE before it reads or
-    writes the preset, so a delete_user holding that row waits for it and then deletes the preset.
-    Red before: the first statement read search_presets."""
+    """BACKLOG #5671: the preset upsert takes its owner's account row FOR SHARE before it writes
+    the preset, and after its criteria seal, so the lock never waits on the cipher; it reads the
+    preset again under the lock. Red before: no account row lock."""
     log: list[str] = []
     store = _store(log)
 
     async def seal(value: str, **_kw: Any) -> str:
         return value
 
-    store._aenc = seal
+    async def seal_logged(value: str, **_kw: Any) -> str:
+        log.append("seal")
+        return value
+
+    store._aenc = seal_logged
     await store.upsert_search_preset(
         preset_id="p-1", owner_user_id="u-1", name="n", criteria='{"q": 1}'
     )
-    assert log[0] == "SELECT 1 FROM users WHERE id=$1 FOR SHARE", log
+    held = log.index("SELECT 1 FROM users WHERE id=$1 FOR SHARE")
+    assert log.index("seal") < held, log
+    reads = [i for i, s in enumerate(log) if s.startswith("SELECT id FROM search_presets")]
+    write = next(i for i, s in enumerate(log) if s.startswith("UPDATE search_presets"))
+    assert reads[0] < held < reads[1] < write, log

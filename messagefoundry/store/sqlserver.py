@@ -2403,8 +2403,11 @@ def _append_channel_scope_exact(
     (BACKLOG #5659). That compares case-insensitively on a default install, so a scope naming
     ``IB_A`` would also match a channel ``ib_a`` and return its rows. The scope's ``IN`` list is
     kept, so a seek on the column still serves it, and the same list is matched again under
-    ``Latin1_General_100_BIN2``, which only an exact name passes, as on SQLite and Postgres.
-    ``column`` is a code-controlled literal; the names are bound twice, never formatted."""
+    ``Latin1_General_100_BIN2``, which compares case- and accent-exactly. SQL Server still pads
+    trailing spaces for ``IN`` under every collation, so ``IB_A `` passes a scope naming ``IB_A``
+    here and not on SQLite or Postgres. ``column`` is a code-controlled literal; the names are
+    bound twice, never formatted, which halves the scope size the 2100-parameter request limit
+    allows."""
     _append_channel_scope(clauses, params, column, allowed_channels)
     if allowed_channels:
         placeholders = ",".join("?" * len(allowed_channels))  # count-bound, not user text
@@ -4723,8 +4726,8 @@ class SqlServerStore(ServerCipherWalk):
     async def _audit_range_rows(self) -> list[Mapping[str, Any]]:
         """``AuditRangeHost`` primitive: every range row after the genesis row, in ``seq`` order.
 
-        The shared walk matches the action EXACTLY. ``audit_log.action`` takes the database's
-        case-insensitive default, so the predicate is BIN2; and SQL Server pads trailing spaces for
+        The shared walk matches the action EXACTLY. ``audit_log.action`` is BIN2 in the schema this
+        store creates (BACKLOG #5659), and the predicate pins BIN2 as well; and SQL Server pads trailing spaces for
         ``=`` under EVERY collation, BIN2 included, so the exact match is re-applied here in Python --
         otherwise ``'audit.key_epoch '`` would be read as a range row the walk treats as ordinary."""
         rows = await self._fetchall(
@@ -9341,22 +9344,34 @@ class SqlServerStore(ServerCipherWalk):
         now = time.time() if now is None else now
         async with self._acquire() as conn, self._cursor(conn) as cur:
             try:
-                # BACKLOG #5671: the owner's account row first, shared, as the sign-in address
-                # writes take it (_share_account_row), so a delete_user that holds it under XLOCK
-                # waits for this write and then deletes the preset, rather than missing one
-                # committed after its preset DELETE. An owner with no row is not refused here.
-                await self._share_account_row(cur, owner_user_id)
-                await cur.execute(
-                    "SELECT id FROM search_presets WHERE owner_user_id=? AND name=?",
-                    (owner_user_id, name),
-                )
+                find = "SELECT id FROM search_presets WHERE owner_user_id=? AND name=?"
+                await cur.execute(find, (owner_user_id, name))
                 row = await cur.fetchone()
                 effective_id = str(row[0]) if row is not None else preset_id
-                # Bound to the row id and its owner (BACKLOG #2593).
+                # Bound to the row id and its owner (BACKLOG #2593). Sealed before the account
+                # lock below, which then never waits on the Transit pool.
                 enc = await self._aenc(
                     criteria,
                     aad=preset_criteria_aad(preset_id=effective_id, owner_user_id=owner_user_id),
                 )
+                # BACKLOG #5671: the owner's account row, shared, as the sign-in address writes
+                # take it (_share_account_row), so a delete_user that takes it later under XLOCK
+                # waits for this write and then deletes the preset. A write that waited behind a
+                # delete finds no row and still inserts: an owner with no row is not refused here.
+                await self._share_account_row(cur, owner_user_id)
+                await cur.execute(find, (owner_user_id, name))
+                again = await cur.fetchone()
+                if (again is None) != (row is None) or (
+                    again is not None and row is not None and again[0] != row[0]
+                ):  # another upsert of this name committed meanwhile
+                    row = again
+                    effective_id = str(row[0]) if row is not None else preset_id
+                    enc = await self._aenc(
+                        criteria,
+                        aad=preset_criteria_aad(
+                            preset_id=effective_id, owner_user_id=owner_user_id
+                        ),
+                    )
                 if row is not None:
                     await cur.execute(
                         "UPDATE search_presets SET criteria=?, updated_at=? WHERE id=?",
@@ -9439,7 +9454,7 @@ class SqlServerStore(ServerCipherWalk):
         limit = max(1, min(limit, 1000))  # server-side clamp
         # The same ``?`` WHERE text as SQLite, so the per-channel scope lives in one place.
         clause, params = _connection_event_where(
-            connection, kinds, since, before_id, allowed_channels
+            connection, kinds, since, before_id, allowed_channels, _append_channel_scope_exact
         )
         # OFFSET/FETCH rather than TOP (?), because TOP cannot skip (BACKLOG #2438). Both binds
         # follow the WHERE values, in the order their placeholders appear.
@@ -9487,7 +9502,7 @@ class SqlServerStore(ServerCipherWalk):
         (BACKLOG #2438)."""
         # The same ``?`` WHERE text as SQLite, so the per-channel scope lives in one place.
         clause, params = _connection_event_where(
-            connection, kinds, since, before_id, allowed_channels
+            connection, kinds, since, before_id, allowed_channels, _append_channel_scope_exact
         )
         row = await self._fetchone(
             f"SELECT COUNT(*) AS n, MAX(id) AS newest FROM connection_event{clause}", tuple(params)
@@ -9594,7 +9609,7 @@ class SqlServerStore(ServerCipherWalk):
         where = [_ACTIVE_ALERT_STATUS_SQL]
         params: list[Any] = [limit]  # TOP (?) is the first placeholder
         if allowed_channels is not None:
-            _append_channel_scope(where, params, "connection", allowed_channels)
+            _append_channel_scope_exact(where, params, "connection", allowed_channels)
         if suspended_until_after is not None:  # vault BACKLOG #3100 item 14: see the SQLite twin
             where.append("suspended_until > ?")
             params.append(suspended_until_after)
@@ -9618,7 +9633,7 @@ class SqlServerStore(ServerCipherWalk):
         where = [_ACTIVE_ALERT_STATUS_SQL]
         params: list[Any] = []
         if allowed_channels is not None:
-            _append_channel_scope(where, params, "connection", allowed_channels)
+            _append_channel_scope_exact(where, params, "connection", allowed_channels)
         clause = " WHERE " + " AND ".join(where)
         row = await self._fetchone(
             f"SELECT COUNT(*) AS n, MAX({_ALERT_SEVERITY_RANK_SQL}) AS worst"
@@ -9633,7 +9648,7 @@ class SqlServerStore(ServerCipherWalk):
         where = ["id=?"]
         params: list[Any] = [alert_id]
         if allowed_channels is not None:
-            _append_channel_scope(where, params, "connection", allowed_channels)
+            _append_channel_scope_exact(where, params, "connection", allowed_channels)
         clause = " WHERE " + " AND ".join(where)
         row = await self._fetchone(
             "SELECT id, event_type, connection, severity, status, first_seen, last_seen,"

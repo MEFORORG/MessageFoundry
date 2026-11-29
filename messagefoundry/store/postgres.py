@@ -7398,22 +7398,29 @@ class PostgresStore(ServerCipherWalk):
     ) -> tuple[str, bool]:
         require_preset_criteria(criteria)  # BACKLOG #5523: a read refuses a blank cell
         now = time.time() if now is None else now
-        async with self._timed_acquire() as conn, conn.transaction():
-            # BACKLOG #5671: the owner's account row first, so a delete_user that holds it waits
-            # for this write and then deletes the preset, rather than missing one committed after
-            # its preset DELETE. An owner with no row is not refused here.
-            await _share_account_row_pg(conn, owner_user_id)
-            existing = await conn.fetchval(
-                "SELECT id FROM search_presets WHERE owner_user_id=$1 AND name=$2",
-                owner_user_id,
-                name,
-            )
+        async with self._timed_acquire() as conn, conn.transaction(isolation="read_committed"):
+            find = "SELECT id FROM search_presets WHERE owner_user_id=$1 AND name=$2"
+            existing = await conn.fetchval(find, owner_user_id, name)
             effective_id = str(existing) if existing is not None else preset_id
-            # Bound to the row id and its owner (BACKLOG #2593).
+            # Bound to the row id and its owner (BACKLOG #2593). Sealed before the account lock
+            # below, which then never waits on the cipher.
             enc = await self._aenc(
                 criteria,
                 aad=preset_criteria_aad(preset_id=effective_id, owner_user_id=owner_user_id),
             )
+            # BACKLOG #5671: the owner's account row, so a delete_user that takes it later waits
+            # for this write and then deletes the preset. A write that waited behind a delete
+            # finds no row and still inserts: an owner with no row is not refused here. READ
+            # COMMITTED, so the read after the wait sees what the delete committed.
+            await _share_account_row_pg(conn, owner_user_id)
+            again = await conn.fetchval(find, owner_user_id, name)
+            if again != existing:  # another upsert of this name committed meanwhile
+                existing = again
+                effective_id = str(existing) if existing is not None else preset_id
+                enc = await self._aenc(
+                    criteria,
+                    aad=preset_criteria_aad(preset_id=effective_id, owner_user_id=owner_user_id),
+                )
             if existing is not None:
                 await conn.execute(
                     "UPDATE search_presets SET criteria=$1, updated_at=$2 WHERE id=$3",
@@ -11682,7 +11689,7 @@ class PostgresStore(ServerCipherWalk):
     async def remember_login_address(self, user_id: str, address: str, *, now: float) -> None:
         """See :meth:`messagefoundry.store.base.AuthStore.remember_login_address`. The account row
         is held first, as :func:`_share_account_row_pg` says."""
-        async with self._timed_acquire() as conn, conn.transaction():
+        async with self._timed_acquire() as conn, conn.transaction(isolation="read_committed"):
             await _share_account_row_pg(conn, user_id)
             await conn.execute(
                 "INSERT INTO known_login_addresses (user_id, address, first_seen, last_seen)"
@@ -11706,7 +11713,7 @@ class PostgresStore(ServerCipherWalk):
     async def reset_login_addresses(self, user_id: str) -> None:
         """See :meth:`messagefoundry.store.base.AuthStore.reset_login_addresses`. The account row
         is held first, as :func:`_share_account_row_pg` says."""
-        async with self._timed_acquire() as conn, conn.transaction():
+        async with self._timed_acquire() as conn, conn.transaction(isolation="read_committed"):
             await _share_account_row_pg(conn, user_id)
             await conn.execute("DELETE FROM known_login_addresses WHERE user_id=$1", user_id)
             # DO NOTHING: a concurrent reset of the account may have committed its marker after
@@ -11719,7 +11726,9 @@ class PostgresStore(ServerCipherWalk):
             )
 
     async def delete_user(self, user_id: str) -> None:
-        async with self._timed_acquire() as conn, conn.transaction():
+        # READ COMMITTED: the delete waits on the reserve's lock, and a REPEATABLE READ default
+        # would keep a snapshot from before that wait (BACKLOG #5671, the #5674 class).
+        async with self._timed_acquire() as conn, conn.transaction(isolation="read_committed"):
             await self._delete_user_rows(conn, user_id)
 
     async def remove_unless_last_admin(

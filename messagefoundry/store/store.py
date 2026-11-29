@@ -11675,10 +11675,14 @@ def _connection_event_where(
     since: float | None,
     before_id: int | None,
     allowed_channels: Sequence[str] | None,
+    scope: Callable[[list[str], list[object], str, Sequence[str] | None], None] = (
+        _append_channel_scope
+    ),
 ) -> tuple[str, list[Any]]:
     """The ``?`` ``WHERE`` text and its bound values for a connection-event page and its extent, so
     the two read the same set (BACKLOG #2438). SQLite and SQL Server both bind ``?`` and both call
-    this module-level builder, so the per-channel scope is written once for the two of them."""
+    this module-level builder, so the per-channel scope is written once for the two of them.
+    ``scope`` writes that scope; SQL Server passes its binary-exact form (BACKLOG #5659)."""
     where: list[str] = []
     params: list[Any] = []
     if connection is not None:
@@ -11699,7 +11703,7 @@ def _connection_event_where(
     # hides shared-outbound topology. None leaves the read unrestricted.
     if allowed_channels is not None:
         where.append("direction='inbound'")
-        _append_channel_scope(where, params, "connection", allowed_channels)
+        scope(where, params, "connection", allowed_channels)
     return (" WHERE " + " AND ".join(where)) if where else "", params
 
 

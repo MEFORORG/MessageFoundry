@@ -165,11 +165,11 @@ async def test_a_setmeta_handoff_writes_the_metadata_after_the_finalizer() -> No
 
 
 async def test_a_preset_upsert_holds_the_owner_account_row_first() -> None:
-    """BACKLOG #5671: the preset upsert takes its owner's account row, shared, before it reads or
-    writes the preset, as the sign-in address writes do, so a delete_user holding that row under
-    XLOCK waits for it and then deletes the preset. Red before: the first statement read
-    search_presets."""
-    cur = _NocountCursor([[], []])  # the account row read, then no existing preset
+    """BACKLOG #5671: the preset upsert takes its owner's account row, shared, as the sign-in
+    address writes do, before it writes the preset and after its criteria seal, so the lock never
+    waits on the Transit pool; it reads the preset again under the lock. Red before: no account
+    row lock."""
+    cur = _NocountCursor([[], [], []])  # no preset, the account row, no preset again
     store = _resend_store(cur)
 
     async def seal(value: str, **_kw: Any) -> str:
@@ -179,5 +179,9 @@ async def test_a_preset_upsert_holds_the_owner_account_row_first() -> None:
     await store.upsert_search_preset(
         preset_id="p-1", owner_user_id="u-1", name="n", criteria='{"q": 1}'
     )
-    first = cur.executed[0]
-    assert first == "SELECT id FROM users WITH (HOLDLOCK, ROWLOCK) WHERE id=?", cur.executed
+    held = cur.executed.index("SELECT id FROM users WITH (HOLDLOCK, ROWLOCK) WHERE id=?")
+    reads = [i for i, s in enumerate(cur.executed) if s.startswith("SELECT id FROM search_presets")]
+    write = next(
+        i for i, s in enumerate(cur.executed) if s.startswith("INSERT INTO search_presets")
+    )
+    assert reads[0] < held < reads[1] < write, cur.executed
