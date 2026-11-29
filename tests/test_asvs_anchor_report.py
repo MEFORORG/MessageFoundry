@@ -429,8 +429,14 @@ def test_an_unresolvable_range_says_so_in_the_report(
     assert "GIT WOULD NOT ANSWER" in out, out
 
 
+_GIT_LOCATION_VARS = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"})
+
+
 def _git_in(root: Path, *args: str) -> None:
-    # A fixed identity and no user config, so the fixture commits on any runner.
+    # No global or system config and no inherited GIT_* location, so the fixture commits on any
+    # runner and acts on its own repository only.
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
+    env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     subprocess.run(
         [
             "git",
@@ -446,6 +452,8 @@ def _git_in(root: Path, *args: str) -> None:
         ],
         check=True,
         capture_output=True,
+        env=env,
+        timeout=60,
     )
 
 
@@ -471,30 +479,32 @@ def test_a_renamed_file_attributes_its_old_path_to_the_range(tree: tuple[Path, P
 
 
 #: Every line a run may print, as a full-line pattern, one per kind the disclosure rule in
-#: ``anchor_report.py`` allows. A line matching none of them is a new output kind, and the rule's
+#: ``anchor_report.py`` allows. ``{scorecard}``, ``{root}`` and ``{since}`` are the run's own
+#: arguments, matched exactly. A line matching none of them is a new output kind, and the rule's
 #: list has to be re-read before this set grows.
-_PATH = r"\S.*"
 _ALLOWED_LINES = (
-    r"# asvs-anchor-report scorecard=sha256:[0-9a-f]{16} engine=(?:[0-9a-f]{12}|unresolved)",
+    r"# asvs-anchor-report scorecard=sha256:[0-9a-f]{{16}} engine=(?:[0-9a-f]{{12}}|unresolved)",
     r"ASVS anchor report -- does each citation still reach the code it names\?",
-    rf"  scorecard          : {_PATH}",
-    rf"  engine root        : {_PATH}",
+    r"  scorecard          : {scorecard}",
+    r"  engine root        : {root}",
     r"  anchors examined   : \d+",
     r"  resolving          : \d+",
     r"  NOT RESOLVING      : \d+",
     r"    file missing     : \d+ \(the cited file is not in this tree\)",
     r"    token gone       : \d+ \(file is here, the quoted text is not\)",
     r"    ambiguous        : \d+ \(occurs more than once, so it locates nothing\)",
-    r"  changed since      : \S+ \(\d+ path\(s\) in the range\)",
-    r"  changed since      : \S+ -- GIT WOULD NOT ANSWER, so the narrowing below is absent rather "
-    r"than empty",
+    r"  changed since      : {since} \(\d+ path\(s\) in the range\)",
+    r"  changed since      : {since} -- GIT WOULD NOT ANSWER, so the narrowing below is absent "
+    r"rather than empty",
     r"  NOT RESOLVING in a file THIS range touched : \d+ of \d+ affected file\(s\)",
     r"",
     r"files carrying at least one anchor that no longer resolves \(\d+\):",
-    r"  +\d+  \S+",
-    r"REPORTED, NOT REPAIRED\. A vanished token has four causes .*",
-    r"NOTE: git could not resolve \S+\.\.\.HEAD in .+, so the changed-file narrowing is UNKNOWN "
-    r"rather than empty\.",
+    r"  +\d+  engine_module\.py",
+    r"REPORTED, NOT REPAIRED\. A vanished token has four causes and only two are re-anchors: it "
+    r"moved, it was renamed, THE GAP IT CERTIFIED WAS CLOSED \(retire the anchor\), or the control "
+    r"it named was removed \(re-score\)\. Read the row before touching the citation\.",
+    r"NOTE: git could not resolve {since}\.\.\.HEAD in {root}, so the changed-file narrowing is "
+    r"UNKNOWN rather than empty\.",
 )
 
 
@@ -511,7 +521,13 @@ def test_every_output_line_is_a_kind_the_disclosure_rule_allows(
     )
     assert code == EXIT_OK, out
     assert "files carrying at least one anchor" in out, out  # the per-file rows were printed
-    allowed = [re.compile(p) for p in _ALLOWED_LINES]
+    if since == "base":
+        # The renamed file's OLD path is the one the anchor cites, and the range broke it.
+        assert "NOT RESOLVING in a file THIS range touched : 1 of 1" in out, out
+    args = {"scorecard": str(record), "root": str(root), "since": since}
+    allowed = [
+        re.compile(p.format(**{k: re.escape(v) for k, v in args.items()})) for p in _ALLOWED_LINES
+    ]
     stray = [line for line in out.splitlines() if not any(p.fullmatch(line) for p in allowed)]
     assert not stray, f"output kinds the disclosure rule does not list: {stray}"
 
