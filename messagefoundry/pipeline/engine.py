@@ -2143,11 +2143,12 @@ class Engine:
 
         Convergence lags where it runs. ``StateConvergenceRunner`` makes a pass, then waits
         ``[cluster].heartbeat_seconds`` (default 10, and used with clustering off too) before the
-        next. A ``state_get`` can miss a sibling's write until a later pass succeeds. A failed pass
-        keeps the old cache. If its own process writes the same namespace during a pass, that pass
-        can keep an old value or a removed key. This can repeat on each pass, so the lag has no
-        upper limit. Postgres engine shards under ``supervise`` converge transform state, with that
-        lag; more than one engine shard over any other store is refused."""
+        next. A ``state_get`` can miss a sibling's write at least until a later pass succeeds. A
+        failed pass keeps the old cache. If its own process writes the same namespace during a pass,
+        that pass can keep an old value or a removed key. Such a write can also put an older value
+        back after a pass. Either can repeat, so the lag has no upper limit. Postgres engine shards
+        under ``supervise`` converge transform state, with that lag; more than one engine shard over
+        any other store is refused."""
         return self.instance_identity is not None
 
     def _start_state_convergence(self) -> None:

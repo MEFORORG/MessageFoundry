@@ -17,13 +17,14 @@ destinations, and checks the ADR 0073 invariants from the **sink/drain** signal 
   monotonic (``lane_inversions == 0``), non-vacuously (``lanes_observed >= 2``).
 * **No duplicate delivery** — no message delivered to the same lane twice on a clean run
   (``lane_repeats``); bounded at-least-once re-delivery is allowed only across a kill.
-* **Single delivery consumer per outbound lane** — checked indirectly, by no-loss +
+* **Single delivery consumer per outbound lane** — checked indirectly, by no-loss + per-lane FIFO +
   no-duplicate + no-stranded-INFLIGHT together: a mis-owned lane with no consumer would strand, and a
-  double-consumed lane would duplicate.
+  double-consumed lane could reorder or duplicate.
 * **Ownership-scoped crash recovery** (kill leg) — SIGKILL one shard mid-load; on its supervisor-style
   restart it recovers ONLY its owned lanes (``reset_stale_inflight(owned=...)``) while siblings are
-  untouched, and the whole fleet drains with the invariants above intact. A run exercises that
-  scoping, but no check shows that the siblings' rows were untouched.
+  untouched, and the whole fleet drains with the invariants above intact. No check in this bench
+  shows that the siblings' rows were untouched; at least ``tests/test_shard_recovery_sqlserver.py``
+  checks that, in one process.
 
 This is the **local correctness** half of the throughput plan's clean-4-engine-no-loss bench: a run
 checks that N-active is *safe* at a modest rate on one box. It does NOT establish the

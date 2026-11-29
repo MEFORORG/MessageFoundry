@@ -22,8 +22,8 @@ drives MLLP load, and checks the ADR 0073 invariants from the sink/drain signal:
 * **kill leg** — SIGKILL the shard owning the most lanes mid-load, restart it (supervisor-style); its
   startup ownership-scoped ``reset_stale_inflight(owned=...)`` recovers ONLY its lanes while siblings
   are untouched, and the whole fleet drains with the same invariants (bounded at-least-once dups
-  allowed across the crash). The leg exercises that scoping, but no check shows that the siblings'
-  rows were untouched.
+  allowed across the crash). No check in this leg shows that the siblings' rows were untouched; at
+  least ``tests/test_shard_recovery_sqlserver.py`` checks that, in one process.
 
 The two legs are the LOCAL CORRECTNESS half of the throughput plan's clean-4-engine-no-loss bench.
 When they run, they check safety at a modest rate on one box. The throughput/sizing number needs the
