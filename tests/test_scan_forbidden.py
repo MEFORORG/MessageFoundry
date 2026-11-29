@@ -430,8 +430,8 @@ def test_the_run_reports_how_many_files_it_examined(
     assert sf_main.main(["--path", str(clean)]) == 0
     err = capsys.readouterr().err
     assert (
-        "scan_forbidden: examined 1 file(s) across 1 named path(s); 0 more were not regular"
-        " files, unreadable or under a forbidden path, so their content was not scanned."
+        "scan_forbidden: examined 1 file(s) across 1 named path(s); 0 more were binary, not regular"
+        " files, unreadable or under a forbidden path, so their content was not scanned as text."
     ) in err.splitlines(), err
 
 
@@ -2675,8 +2675,8 @@ def test_an_unlistable_directory_fails_the_walk_as_an_instrument(
     assert str(tmp_path) not in err.split("UNREADABLE", 1)[-1], "the hit must not echo the root"
     # The summary counts the directory it could not list, rather than saying none was unreadable.
     assert (
-        "scan_forbidden: examined 1 file(s) across 1 named path(s); 1 more were not regular"
-        " files, unreadable or under a forbidden path, so their content was not scanned."
+        "scan_forbidden: examined 1 file(s) across 1 named path(s); 1 more were binary, not regular"
+        " files, unreadable or under a forbidden path, so their content was not scanned as text."
     ) in err.splitlines(), err
 
 
@@ -2689,8 +2689,8 @@ def test_a_missing_path_root_is_not_counted_as_a_file_set_aside(
     err = capsys.readouterr().err
     assert "nope/:0: does not exist, so its files were not scanned (fail closed)" in err, err
     assert (
-        "scan_forbidden: examined 0 file(s) across 1 named path(s); 0 more were not regular"
-        " files, unreadable or under a forbidden path, so their content was not scanned."
+        "scan_forbidden: examined 0 file(s) across 1 named path(s); 0 more were binary, not regular"
+        " files, unreadable or under a forbidden path, so their content was not scanned as text."
     ) in err.splitlines(), err
 
 
@@ -3486,7 +3486,9 @@ def test_two_readings_with_different_values_on_one_line_stay_two(
     p = tmp_path / "two.txt"
     p.write_text("x\n", encoding="utf-8")
     first = ".".join(("8", "8", "8", "8"))
-    monkeypatch.setattr(sf, "_read_text", lambda _path: [f"x\n{first}\n", f"x\n{second}\n"])
+    monkeypatch.setattr(
+        sf, "_read_text", lambda _path: ([f"x\n{first}\n", f"x\n{second}\n"], [], False)
+    )
     assert sf.scan_file(p, "two.txt") == ["two.txt:2: routable IP address"] * count
 
 
@@ -3798,6 +3800,13 @@ _NUL_FILES = {
     "bomless-utf16-mostly-cjk": ("中文" * 40 + " ACME " + "中" * 40).encode("utf-16-le"),
     "utf16-tail-past-the-head": b"x" * 5000 + "\ncontact ACME\n".encode("utf-16-le"),
     "binary-around-text": b"\x00\x01\x02 ACME 203.0.113.9",
+    "utf16-head-then-utf8-tail": "x\n".encode("utf-16-le") * 1100 + b"\ncontact ACME\n",
+    "utf16-bom-head-then-utf8-tail": (
+        codecs.BOM_UTF16_LE + "x\n".encode("utf-16-le") * 1100 + b"\ncontact ACME\n"
+    ),
+    "utf16-head-then-shifted-utf16-tail": (
+        "x\n".encode("utf-16-le") * 1100 + b"\x01" + "contact ACME\n".encode("utf-16-le")
+    ),
 }
 
 
@@ -3814,17 +3823,39 @@ def test_a_file_with_a_nul_is_still_scanned_for_tokens(sf, tmp_path: Path, name:
 def test_a_path_run_over_a_binary_file_with_a_token_fails(
     sf_main, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """BACKLOG #5583. A binary holding a token is a content hit, exit 1, where a run whose files were
-    all binary used to set them aside and refuse, and counts as scanned."""
+    """BACKLOG #5583. A binary holding a token is a content hit, exit 1, where it used to be set aside
+    unread and the run refused only as having scanned nothing. A binary still does not count as
+    scanned, since no reading sees inside a compressed one."""
     root = tmp_path / "bin"
     root.mkdir()
     (root / "blob.bin").write_bytes(_NUL_FILES["binary-around-text"])
     assert sf_main.main(["--path", str(root)]) == 1
-    assert "examined 1 file(s)" in capsys.readouterr().err
-    # The control: binary bytes with no token are a clean, scanned file.
+    err = capsys.readouterr().err
+    assert "blob.bin:1: customer name (ACME)" in err, err
+    assert "examined 0 file(s)" in err and "1 more were binary" in err, err
+    # The control: binary bytes with no token still read as zero files scanned, and refuse.
     (root / "blob.bin").write_bytes(b"\x00\x01\x02\xff\xfe\x00 plain bytes")
+    assert sf_main.main(["--path", str(root)]) == 2
+    capsys.readouterr()
+    (root / "ok.md").write_text("fine\n", encoding="utf-8")
     assert sf_main.main(["--path", str(root)]) == 0
-    assert "examined 1 file(s)" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "examined 1 file(s)" in err and "1 more were binary" in err, err
+
+
+def test_a_binary_hit_carries_no_context_and_a_byte_reading_no_phantom_line(
+    sf, tmp_path: Path
+) -> None:
+    """BACKLOG #5583. A local message store is binary, and --show-context must not echo its lines.
+    A finding a text reading made is not reported again from a byte reading's line numbers."""
+    p = tmp_path / "store.db"
+    p.write_bytes(b"SQLite format 3\x00\x01MSH|^~\\&|contact ACME|x\n")
+    hits = sf.scan_file(p, show_context=True)
+    assert hits and all("MSH" not in h and "contact" not in h for h in hits), hits
+    one_line = tmp_path / "cjk.txt"
+    one_line.write_bytes(("上" * 60 + " ACME " + "中" * 60).encode("utf-16-le"))
+    # Its one line holds the token in no text reading, so the byte reading's hit names no line.
+    assert sf.scan_file(one_line) == [f"{one_line.as_posix()}:0: customer name (ACME)"]
 
 
 @pytest.mark.parametrize(
@@ -3860,3 +3891,10 @@ def test_a_walk_inside_a_work_tree_git_cannot_list_fails_the_run(
     # A content hit outranks the instrument failure, as an unreadable file's does.
     (root / "leak.md").write_text("contact ACME\n", encoding="utf-8")
     assert sf_main.main(["--path", str(root)]) == 1
+    # The control: a root with no build or environment directory was read whole, so it passes.
+    (root / "leak.md").unlink()
+    (root / "build" / "note.md").unlink()
+    (root / "build").rmdir()
+    capsys.readouterr()
+    assert sf_main.main(["--path", str(root)]) == 0
+    assert "git could not list" not in capsys.readouterr().err

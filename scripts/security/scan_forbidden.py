@@ -2454,11 +2454,13 @@ def _locations(path: Path) -> tuple[str, ...]:
 #: summary's unread count, since nothing was there to be set aside.
 _NO_ROOT = "does not exist, so its files were not scanned (fail closed)"
 
-#: How a --path hit for a root inside a work tree that git could not list ends. ``main`` leaves it
-#: out of the summary's unread count too: it names no one file, and the files it hid were never listed.
+#: How a --path hit for a root inside a work tree that git could not list ends, raised only where the
+#: walk pruned a SKIP_DIRS directory by name. ``main`` leaves it out of the summary's unread count
+#: too: it names no one file, and the files it hid were never listed.
 _UNLISTED = (
-    ", so tracked files under its build, dist, venv and similar directories were not scanned (fail"
-    " closed); put git on PATH or fix what refused it, such as safe.directory, then scan again"
+    ", so any tracked files under its build, dist, venv and similar directories were not scanned"
+    " (fail closed); run git ls-files in it to see why, put git on PATH or fix what refused it,"
+    " such as safe.directory or a work tree whose git directory is gone, then scan again"
 )
 
 
@@ -2467,21 +2469,21 @@ def _walk(raw: str, out: list[_Candidate], errors: list[str]) -> None:
     SKIP_DIRS is pruned as ``_tracked_under`` answers: where git lists the tracked files, only for
     files it does not list, so by name under a root git tracks nothing under; outside a work tree,
     not at all. Where git cannot list them inside a work tree, by name, tracked files included, and
-    that is reported in ``errors``, so the run fails rather than passing over them unread (BACKLOG
-    #5585 step 4). ``.git`` is always pruned. A directory the walk cannot list is reported in
+    where that pruned a directory it is reported in ``errors``, so the run fails rather than passing
+    over them unread (BACKLOG #5585 step 4). ``.git`` is always pruned. A directory the walk cannot list is reported in
     ``errors``, where ``rglob`` used to drop it without a word, except one below the root whose
     listing raises ENOENT or ENOTDIR, which is passed over as removed since it was listed, whatever
     the cause of that errno."""
     root = Path(raw)
     at_root = _locations(root)
+    unlisted: str | None = None
     try:
         tracked = _tracked_under(root)
     except (OSError, subprocess.CalledProcessError) as exc:
         # The type name only: git's message and the exception text can carry an absolute path.
-        errors.append(
-            f"{raw}/:0: git could not list the tracked files ({type(exc).__name__}){_UNLISTED}"
-        )
+        unlisted = type(exc).__name__
         tracked = set()
+    pruned = False
     tracked_dirs = {
         "/".join(p.split("/")[:i]) for p in tracked or () for i in range(1, p.count("/") + 1)
     }
@@ -2507,6 +2509,7 @@ def _walk(raw: str, out: list[_Candidate], errors: list[str]) -> None:
         prefix = "" if rel_top == "." else rel_top + "/"
         in_skip_dir = bool(set(Path(prefix).parts) & SKIP_DIRS)
         # Under a skipped directory only the paths leading to tracked files are walked at all.
+        pruned = pruned or any(d in SKIP_DIRS and d != ".git" for d in dirs)
         dirs[:] = [
             d
             for d in dirs
@@ -2531,6 +2534,9 @@ def _walk(raw: str, out: list[_Candidate], errors: list[str]) -> None:
             if os.path.realpath(path) != os.path.abspath(path):
                 where += _locations(path)
             out.append((path, rel, where))
+    # Only where a directory was pruned by name: a root holding none was read whole.
+    if unlisted is not None and pruned:
+        errors.append(f"{raw}/:0: git could not list the tracked files ({unlisted}){_UNLISTED}")
 
 
 def _candidate_files(paths: list[str], *, path_mode: bool) -> tuple[list[_Candidate], list[str]]:
@@ -2605,48 +2611,61 @@ def _wide_shape(body: bytes, codec: str, bom: bytes) -> bool:
     return len(nuls) >= 3 and nuls.count(0) * 10 >= len(nuls) * 9
 
 
-def _read_text(path: Path) -> list[str]:
-    """The file's readings as text: one, unless the bytes disagree with a byte-order mark or hold a
-    NUL that the UTF-16 shape does not explain. Raises ``OSError`` when the file cannot be read, which
-    ``scan_file`` reports as a hit: an unread file is not a clean one (BACKLOG #5583).
+#: Runs of printable ASCII, the characters every token is written in: as bytes, and as UTF-16 code
+#: units in either byte order. A regex search finds a run at any offset, so a UTF-16 run that starts
+#: on an odd byte is found too. A run ends at any other byte, so no two runs are joined into a match.
+_ASCII_RUNS = (
+    re.compile(rb"[\t\x20-\x7e]+"),
+    re.compile(rb"(?:[\t\x20-\x7e]\x00)+"),
+    re.compile(rb"(?:\x00[\t\x20-\x7e])+"),
+)
 
-    A NUL near the start used to mean binary outright, so UTF-16 and UTF-32 text, which a Windows tool
-    writes routinely, went unscanned. A byte-order mark or the UTF-16 shape now decodes it first.
-    Every other file with a NUL anywhere in it, binary included, is read several ways rather than set
-    aside: a NUL in the head of UTF-8 text, UTF-16 text whose characters are mostly above U+00FF, or a
-    UTF-16 tail past the head each hid a token from the gate (BACKLOG #5583, fail closed)."""
+
+def _byte_readings(data: bytes) -> list[str]:
+    """The printable ASCII runs in ``data``, one reading per form in ``_ASCII_RUNS``, a run per line."""
+    return [
+        "\n".join(m.group().replace(b"\x00", b"").decode("ascii") for m in runs.finditer(data))
+        for runs in _ASCII_RUNS
+    ]
+
+
+def _read_text(path: Path) -> tuple[list[str], list[str], bool]:
+    """The file's readings as text, its byte readings, and whether it is binary. Raises ``OSError``
+    when the file cannot be read, which ``scan_file`` reports as a hit: an unread file is not a clean
+    one (BACKLOG #5583).
+
+    The readings are one, unless the bytes disagree with a byte-order mark. A NUL near the start used
+    to mean binary outright, so UTF-16 and UTF-32 text, which a Windows tool writes routinely, went
+    unscanned. A byte-order mark or the UTF-16 shape now decodes it first.
+
+    A NUL that neither explains makes the file binary: it is read as UTF-8, where it used to be set
+    aside unread, so a token in UTF-8 text with a NUL, or in a binary blob, passed the gate. Any file
+    with a NUL anywhere also gets the byte readings (``_byte_readings``), so a UTF-16 tail behind a
+    UTF-8 head, a UTF-8 tail behind a UTF-16 head, or UTF-16 text mostly above U+00FF is still seen
+    (BACKLOG #5583, fail closed). A compressed or encrypted file's content is seen by none of them,
+    so a binary file is still not counted as scanned."""
     with path.open("rb") as f:
         head = f.read(_HEAD_BYTES)
         data = head + f.read()
+    extra = _byte_readings(data) if b"\x00" in data else []
     bom_codec = next(((bom, codec) for bom, codec in _BOMS if head.startswith(bom)), None)
-    if bom_codec is None and b"\x00" in data:
-        wide = _bomless_utf16(head) if b"\x00" in head else None
-        if wide is not None:
-            return [data.decode(wide, errors="replace")]
-        # Which reading holds a token cannot be told from the bytes, so each is scanned. Dropping the
-        # NULs joins the ASCII characters of UTF-16 text in either byte order and alignment, which
-        # every token is written in; the plain UTF-8 reading keeps the word boundary a NUL gave.
-        return [
-            data.decode("utf-8", errors="replace"),
-            data.replace(b"\x00", b"").decode("utf-8", errors="replace"),
-            data.decode("utf-16-le", errors="replace"),
-            data.decode("utf-16-be", errors="replace"),
-        ]
-    if bom_codec is not None:
-        bom, codec = bom_codec
-        wide_text = data.decode(codec, errors="replace")
-        if _wide_shape(head[len(bom) :], codec, bom):
-            return [wide_text]
-        # The bytes disagree with the mark: a UTF-8 body behind a stray mark, or wide text mostly above
-        # U+00FF (box drawing, CJK). Neither reading can be ruled out, so both are scanned: picking one
-        # hid every token of the other (fail closed). A UTF-32 mark is also UTF-16 text whose first
-        # character is U+0000 (FF FE 00 00 in little-endian), so that reading is scanned too.
-        readings = [wide_text, data.decode("utf-8", errors="replace")]
-        if codec == "utf-32":
-            utf16 = "utf-16-le" if bom == codecs.BOM_UTF32_LE else "utf-16-be"
-            readings.append(data.decode(utf16, errors="replace"))
-        return readings
-    return [data.decode("utf-8", errors="replace")]
+    if bom_codec is None:
+        wide = _bomless_utf16(head)
+        binary = wide is None and b"\x00" in head
+        return [data.decode(wide or "utf-8", errors="replace")], extra, binary
+    bom, codec = bom_codec
+    wide_text = data.decode(codec, errors="replace")
+    if _wide_shape(head[len(bom) :], codec, bom):
+        return [wide_text], extra, False
+    # The bytes disagree with the mark: a UTF-8 body behind a stray mark, or wide text mostly above
+    # U+00FF (box drawing, CJK). Neither reading can be ruled out, so both are scanned: picking one
+    # hid every token of the other (fail closed). A UTF-32 mark is also UTF-16 text whose first
+    # character is U+0000 (FF FE 00 00 in little-endian), so that reading is scanned too.
+    readings = [wide_text, data.decode("utf-8", errors="replace")]
+    if codec == "utf-32":
+        utf16 = "utf-16-le" if bom == codecs.BOM_UTF32_LE else "utf-16-be"
+        readings.append(data.decode(utf16, errors="replace"))
+    return readings, extra, False
 
 
 def scan_file(path: Path, rel_posix: str | None = None, *, show_context: bool = False) -> list[str]:
@@ -2794,8 +2813,9 @@ def _first_match(patterns: tuple[re.Pattern[str], ...], line: str) -> str | None
     return None
 
 
-#: What ``_scan_file`` did with a file's content: read it as text, set it aside unread (a skipped
-#: path, or under a forbidden path), or fail to read it at all.
+#: What ``_scan_file`` did with a file's content: read it as text, not count it as scanned (binary,
+#: whose readings may still hold hits, a skipped path, or under a forbidden path), or fail to read it
+#: at all.
 _FileState = Literal["read", "unread", "unreadable"]
 
 
@@ -2806,8 +2826,9 @@ def _scan_file(
     show_context: bool = False,
     where: tuple[str, ...] = (),
 ) -> tuple[list[str], _FileState]:
-    """``scan_file``'s hits, and what became of the file's content. A binary file is read as text the
-    ways ``_read_text`` names, and an unreadable one is an instrument failure, not a clean file
+    """``scan_file``'s hits, and what became of the file's content. A binary file is read the ways
+    ``_read_text`` names and its hits are kept, but no reading can see inside a compressed one, so the
+    run must not count it as scanned; an unreadable one is an instrument failure, not a clean file
     (BACKLOG #5583)."""
     posix = rel_posix if rel_posix is not None else path.as_posix()
     # The location rule first: a skipped name under docs/security is still a hit (_location_reason).
@@ -2822,23 +2843,36 @@ def _scan_file(
     if stop:
         return hits, "unread"
     try:
-        texts = _read_text(path)
+        texts, extra, binary = _read_text(path)
     except OSError as exc:
         # The errno name only: the message can carry the path's absolute form, a user-home path.
         why = errno.errorcode.get(exc.errno or 0, type(exc).__name__)
         hits.append(f"{posix}:0: unreadable ({why}), so its content was not scanned (fail closed)")
         return hits, "unreadable"
+    # No context from a binary file: a local message store is one, and its lines are message bodies.
+    context = show_context and not binary
     # Each reading is numbered on its own, so a hit names a line of that reading, never one past
-    # its end, and a finding two readings share on one line is reported once (BACKLOG #8244).
+    # its end, and a finding two readings share on one line is reported once (BACKLOG #8244). A byte
+    # reading's lines are runs, not the file's lines, so its hit is kept only where no other reading
+    # made the same finding on any line, names line 0, and never carries context.
     seen: set[str] = set()
+    anywhere: set[str] = set()
     found: list[tuple[int, str]] = []
-    for text in texts:
-        for lineno, key, hit in _line_hits(text, posix, path, show_context):
-            if key not in seen:
-                seen.add(key)
-                found.append((lineno, hit))
+    for text, byte_reading in [(t, False) for t in texts] + [(t, True) for t in extra]:
+        for lineno, key, hit in _line_hits(text, posix, path, context and not byte_reading):
+            at = f"{posix}:{lineno}: "
+            unlined = key[len(at) :]
+            if byte_reading:
+                if unlined in anywhere:
+                    continue
+                lineno, key, hit = 0, f"{posix}:0: {unlined}", f"{posix}:0: {hit[len(at) :]}"
+            if key in seen:
+                continue
+            seen.add(key)
+            anywhere.add(unlined)
+            found.append((lineno, hit))
     hits.extend(hit for _, hit in sorted(found, key=lambda f: f[0]))
-    return hits, "read"
+    return hits, "unread" if binary else "read"
 
 
 def scan_text(text: str, *, include_estate: bool = False) -> list[str]:
@@ -3428,9 +3462,10 @@ def main(argv: list[str]) -> int:
             print(f"scan_forbidden: {why} (fail closed).", file=sys.stderr)
             return 2
 
-    # Only a file whose content was read as text counts as scanned; a binary file is read as text too
-    # (_read_text). An unreadable one fails the run with exit 2; counting it as scanned let a run whose
-    # files were all unread report coverage it did not have (BACKLOG #5583). A directory the
+    # Only a file whose content was read as text counts as scanned. A binary file's readings are
+    # searched and their hits kept (_read_text), but it does not count, and an unreadable one fails the
+    # run with exit 2; counting either as scanned let a run whose files were all unread report
+    # coverage it did not have (BACKLOG #5583). A directory the
     # --path walk could not list is unreadable in the same way.
     try:
         candidates, hits = _candidate_files(paths, path_mode=path_mode)
@@ -3510,19 +3545,19 @@ def main(argv: list[str]) -> int:
     if path_mode:
         print(
             f"scan_forbidden: examined {scanned} file(s) across {len(paths)} named path(s); "
-            f"{unread} more were not regular files, unreadable or under a forbidden path, "
-            "so their content was not scanned.",
+            f"{unread} more were binary, not regular files, unreadable or under a forbidden path, "
+            "so their content was not scanned as text.",
             file=sys.stderr,
         )
 
-    # A --path scan that examined ZERO files is not a pass: an empty or wrong tree, or every file
-    # skipped or under a directory the walk skipped. Refuse rather than report a vacuous clean.
+    # A --path scan that examined ZERO files is not a pass: an empty or wrong tree, all-binary content,
+    # or every file under a directory the walk skipped. Refuse rather than report a vacuous clean.
     # A hit outranks the refusal: a run whose only file sits under a forbidden path still reports it.
     if path_mode and scanned == 0 and not hits:
         print(
             "scan_forbidden: --path examined ZERO files (all skipped or unread, or empty tree) — refusing "
-            "(fail closed). Check that the path names the tree meant: an empty tree, or one whose every "
-            "file is skipped or sits under a skipped build/venv/dist/… directory, scans nothing.",
+            "(fail closed). Check that the path names the tree meant: an empty or all-binary tree, or one "
+            "whose every file sits under a skipped build/venv/dist/… directory, scans nothing.",
             file=sys.stderr,
         )
         return 2
