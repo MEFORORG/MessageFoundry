@@ -813,3 +813,25 @@ def test_a_file_read_through_a_folder_swapped_for_a_junction_and_back_is_not_ins
     assert swapped and restored, "the swap was not staged: the test proves nothing"
     assert (out / "sub").is_dir() and not file_sink._is_link((out / "sub").lstat())
     assert [(r.payload, r.meta["inside"]) for r in records] == [(_SECRET, "false")]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="a verbatim path prefix is Windows'")
+def test_a_root_given_with_a_verbatim_prefix_still_records_its_files_inside(
+    tmp_path: Path,
+) -> None:
+    r"""A handle's final path comes back without the ``\\?\`` prefix; a root given with one
+    keeps it through ``resolve``, so both are compared without it."""
+    out = tmp_path / "out"
+    out.mkdir()
+    with FileSink(Path(r"\\?" + "\\" + str(out.resolve()))) as sink:
+        (out / "a.hl7").write_bytes(_SECRET)
+        records = sink.records()
+    assert [(r.payload, r.meta["inside"]) for r in records] == [(_SECRET, "true")]
+
+
+def test_plain_drops_a_verbatim_prefix_and_keeps_a_unc_share() -> None:
+    assert str(file_sink._plain(r"\\?\C:\a\b")) == str(Path(r"C:\a\b"))
+    assert str(file_sink._plain(r"\\?\UNC\srv\share\x")) == str(Path(r"\\srv\share\x"))
+    assert str(file_sink._plain(r"\\?\unc\srv\share\x")) == str(Path(r"\\srv\share\x"))
+    assert str(file_sink._plain(r"\\.\C:\a")) == str(Path(r"C:\a"))
+    assert file_sink._within(None, Path(r"C:\a")) is False

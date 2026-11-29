@@ -12,11 +12,13 @@ process and in fresh ones with different hash seeds.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import socket
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -46,7 +48,7 @@ from harness.fuzz import (
 )
 from harness.fuzz.invariants import DISPOSITIONS, queryable
 from harness.fuzz.mutate import frames
-from harness.fuzz.transport import CLOSED, MALFORMED, REPLY, WireMLLPDriver, _read_replies
+from harness.fuzz.transport import CLOSED, MALFORMED, REPLY, RESET, WireMLLPDriver, _read_replies
 from harness.scenarios._core import control_id_of
 from messagefoundry.api.models import Health, MessageList, MessageSummary
 from messagefoundry.apiclient import ApiError, EngineClient
@@ -1152,8 +1154,10 @@ class _CappedEngineTransport(_EchoTransport):
         return Exchange(REPLY if replies else CLOSED, tuple(replies))
 
 
-#: One frame one byte over the engine's default cap, built once: it is 16 MiB.
-_OVER_CAP = frame(b"MSH|" + b"x" * DEFAULT_MAX_FRAME_BYTES)
+@functools.cache
+def _over_cap() -> bytes:
+    """One frame over the engine's default cap, built on first use and kept: it is 16 MiB."""
+    return frame(b"MSH|" + b"x" * DEFAULT_MAX_FRAME_BYTES)
 
 
 def test_frames_stops_at_a_frame_over_the_engines_cap() -> None:
@@ -1161,7 +1165,7 @@ def test_frames_stops_at_a_frame_over_the_engines_cap() -> None:
     so a frame over the cap, and any after it, owes no acknowledgement (BACKLOG #5567, S25-67)."""
     small = _first(3, "none").data
     payload = frames(small)
-    assert frames(small + _OVER_CAP + small) == payload
+    assert frames(small + _over_cap() + small) == payload
     assert frames(frame(b"x" * DEFAULT_MAX_FRAME_BYTES)) == [b"x" * DEFAULT_MAX_FRAME_BYTES]
 
 
@@ -1170,10 +1174,70 @@ def test_a_replay_with_a_frame_over_the_cap_is_held_to_the_engines_reply(tmp_pat
     closes. Counting the over-cap frame as owed an ACK failed the reply invariant on an engine
     that did exactly what its listener is built to do."""
     kept = tmp_path / "fuzz-seed3-iter0.mllp.bin"
-    kept.write_bytes(_first(3, "none").data + _OVER_CAP)
+    kept.write_bytes(_first(3, "none").data + _over_cap())
     transport = _CappedEngineTransport()
     client = _FakeClient(transport)
     config = FuzzConfig(out_dir=tmp_path / "out", settle=0.0, seed=3)
     result = replay(cast(EngineClient, client), transport, [kept], config, emit=lambda _: None)
     assert result.failures == [] and result.ok
     assert result.replies["AA"] == 1
+
+
+class _ResetAfterCapTransport(_CappedEngineTransport):
+    """As the engine at its cap, but the close resets the connection, as the kernel does when the
+    listener closes with bytes of the send unread, and the reset loses every acknowledgement after
+    the first."""
+
+    def send(self, data: bytes) -> Exchange:
+        exchange = super().send(data)
+        return Exchange(RESET, exchange.replies[:1], "[WinError 10054] reset by peer")
+
+
+def test_a_reset_after_a_frame_over_the_cap_is_not_a_reply_failure(tmp_path: Path) -> None:
+    """Bytes after an over-cap frame make the engine's close a reset, which may drop
+    acknowledgements already written: that is not a broken reply invariant (BACKLOG #5567)."""
+    small = _first(3, "none").data
+    kept = tmp_path / "fuzz-seed3-iter0.mllp.bin"
+    kept.write_bytes(small + small + _over_cap() + small)
+    transport = _ResetAfterCapTransport()
+    client = _FakeClient(transport)
+    config = FuzzConfig(out_dir=tmp_path / "out", settle=0.0, seed=3)
+    result = replay(cast(EngineClient, client), transport, [kept], config, emit=lambda _: None)
+    assert result.failures == [] and result.ok
+    assert result.replies["AA"] == 1 and result.replies["reset-at-cap"] == 1
+    # The second frame carries the first's id and its ACK was lost, so its row may be the one the
+    # first ACK found: presence only, never a new row proven.
+    assert result.stored_checked == 0 and result.stored_presence_only == 1
+
+
+def test_a_send_the_engine_stops_reading_is_a_timeout_not_a_reset() -> None:
+    """A listener that never reads blocks the send until it times out. That is a timeout, which
+    judge fails even at the cap, not a reset judge would pass there."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(5.0)
+        port = server.getsockname()[1]
+        driver = WireMLLPDriver("127.0.0.1", port, timeout=0.5)
+        held: list[socket.socket] = []
+
+        def accept() -> None:
+            conn, _ = server.accept()
+            held.append(conn)
+
+        acceptor = threading.Thread(target=accept)
+        acceptor.start()
+        try:
+            exchange = driver.exchange(_over_cap())
+        finally:
+            acceptor.join(5.0)
+            for conn in held:
+                conn.close()
+    assert exchange.outcome == "timeout", exchange
+    assert invariants.judge(exchange, expected=0, capped=True).problem.startswith("timeout")
+
+
+def test_a_reset_is_still_a_failure_without_an_over_cap_frame_or_with_surplus_replies() -> None:
+    ack = _plain_ack(frames(_first(3, "none").data)[0])
+    reset = Exchange(RESET, (ack, ack), "reset")
+    assert invariants.judge(reset, expected=2).problem.startswith("reset")
+    assert invariants.judge(reset, expected=1, capped=True).problem.startswith("reset")
+    assert invariants.judge(reset, expected=2, capped=True).problem == ""

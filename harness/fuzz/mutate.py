@@ -145,13 +145,20 @@ def frames(wire: bytes) -> list[bytes]:
     over that cap ends the list: the listener answers the frames before it, then drops the
     connection, so it and anything after it owe no acknowledgement (BACKLOG #5567). An inbound
     configured with another ``max_frame_bytes`` is not predicted here."""
+    return decode_frames(wire)[0]
+
+
+def decode_frames(wire: bytes) -> tuple[list[bytes], bool]:
+    """:func:`frames`, and whether the list ended at a frame over the cap. There the listener
+    closes with bytes of the send unread, so the connection may be reset and acknowledgements it
+    already wrote lost (:func:`~harness.fuzz.invariants.judge`)."""
     found: list[bytes] = []
     try:
         for payload in MLLPDecoder(max_frame_bytes=DEFAULT_MAX_FRAME_BYTES).feed(wire):
             found.append(payload)
     except MLLPFrameError:
-        pass  # the listener closes here; what it answered before stands
-    return found
+        return found, True  # the listener closes here; what it answered before stands
+    return found, False
 
 
 def first_frame(wire: bytes) -> bytes | None:

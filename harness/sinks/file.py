@@ -123,7 +123,9 @@ if sys.platform == "win32":
     def _handle_path(fd: int) -> Path | None:
         """The final path of the file open on ``fd``, in the form :meth:`Path.resolve` gives, or
         None where Windows cannot say. Every link, junction and swapped folder on the way to the
-        file is already resolved in it, since it names what the handle holds."""
+        file is already resolved in it, since it names what the handle holds. On None,
+        ``ctypes.get_last_error()`` is Windows' error, or 0 where no handle was found."""
+        ctypes.set_last_error(0)
         try:
             handle = msvcrt.get_osfhandle(fd)
         except OSError:
@@ -137,12 +139,7 @@ if sys.platform == "win32":
             if length < size:
                 break
             size = length + 1
-        text = buffer.value
-        if text.startswith("\\\\?\\UNC\\"):
-            text = "\\\\" + text[8:]
-        elif text.startswith("\\\\?\\"):
-            text = text[4:]
-        return Path(text)
+        return _plain(buffer.value)
 
 
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -204,12 +201,24 @@ def _identity(st: os.stat_result) -> tuple[int, int] | None:
     return (st.st_dev, st.st_ino) if st.st_ino else None
 
 
+def _plain(path: str | os.PathLike[str]) -> Path:
+    """``path`` without a Windows verbatim or device prefix (``\\\\?\\``, ``\\\\.\\``, or either
+    followed by ``UNC\\``, in any case), so a final path and a root given with or without one
+    compare as the same name."""
+    text = os.fspath(path)
+    head = text[:8].upper()
+    if head in ("\\\\?\\UNC\\", "\\\\.\\UNC\\"):
+        text = "\\\\" + text[8:]
+    elif head.startswith(("\\\\?\\", "\\\\.\\")):
+        text = text[4:]
+    return Path(text)
+
+
 def _within(path: Path | None, root: Path) -> bool:
-    """Whether ``path`` is ``root`` or under it, case folded as Windows compares names; False for
-    no path, so a final path Windows could not give is not taken as inside."""
-    if path is None:
-        return False
-    return Path(os.path.normcase(path)).is_relative_to(os.path.normcase(root))
+    """Whether ``path`` is ``root`` or under it, compared as :meth:`FileSink._inside` compares,
+    with any verbatim prefix dropped from both; False for no path, so a final path Windows could
+    not give is not taken as inside."""
+    return path is not None and path.is_relative_to(_plain(root))
 
 
 def _why(exc: OSError) -> str:
@@ -527,7 +536,18 @@ class FileSink(Sink):
             if _signature(os.fstat(fd)) != signature:
                 return None  # changed while read: the next scan records what it settled to, once
             # Windows lists by path, so a file is also judged by where its handle really is.
-            escaped = sys.platform == "win32" and not _within(_handle_path(fd), root)
+            escaped = False
+            if sys.platform == "win32":
+                final = _handle_path(fd)
+                if final is None:
+                    self._warn(
+                        "final-path",
+                        self.directory,
+                        "file sink: Windows gave no final path for a file read (error %d), so "
+                        "it is recorded not inside",
+                        ctypes.get_last_error(),
+                    )
+                escaped = not _within(final, root)
         except OSError as exc:
             self._warn(
                 "read", path, "file sink: cannot read a file, retried next scan (%s)", _why(exc)
