@@ -190,8 +190,8 @@ def test_a_windows_dial_failure_names_its_code_without_ctypes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """RED when: the Windows path builds its text another way than ``socket.errorTab``, such as
-    ``ctypes.FormatError``, which section 11 of DANGEROUS-FUNCTIONALITY.md says no harness module
-    imports. On a real Windows host only, it is also RED when the ``winerror`` that picks the
+    ``ctypes.FormatError``, which would add ``harness/mllp.py`` to the native-library list in
+    section 11 of DANGEROUS-FUNCTIONALITY.md. On a real Windows host only, it is also RED when the ``winerror`` that picks the
     subclass is dropped; elsewhere ``OSError`` ignores that argument."""
     real_windows = sys.platform == "win32"
     monkeypatch.setattr(sys, "platform", "win32")

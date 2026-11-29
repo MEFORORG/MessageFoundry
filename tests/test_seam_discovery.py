@@ -174,11 +174,11 @@ def test_security_symbols_are_what_the_console_actually_imports(surface: Any) ->
     ``ConfigWriteNotRecorded`` joined when the console's flag route took the audit refusal by type
     (BACKLOG #3811). ``record_ws_gate`` joined with the WebSocket accept gate (vault
     BACKLOG #2955). ``account_read_errors`` joined with the console's post-action name read
-    (BACKLOG #5559)."""
+    (BACKLOG #5559), and ``is_account_read_refusal`` replaced it when the refusal-versus-defect
+    rule moved behind the seam (BACKLOG #5559 added items 6 and 10)."""
     assert surface.security_symbols == (
         "ConfigWriteNotRecorded",
         "RepeatedCredentialError",
-        "account_read_errors",
         "alert_directory_administrator_granted",
         "authorization_header",
         "client_ip",
@@ -186,6 +186,7 @@ def test_security_symbols_are_what_the_console_actually_imports(surface: Any) ->
         "enforce_phi_read_pacing",
         "get_auth",
         "initial_credential_window_hours",
+        "is_account_read_refusal",
         "mark_route_gate",
         "pending_credential_deadline",
         "pending_credential_deadline_for",

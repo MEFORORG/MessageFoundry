@@ -575,3 +575,27 @@ async def test_a_driver_with_no_timeout_does_not_warn_when_no_limit_was_asked(
     with caplog.at_level("WARNING", logger=database.logger.name):
         await _with({"statement_timeout": 0}).send('{"a": 1}')
     assert not [r for r in caplog.records if "no driver timeout" in r.getMessage()]
+
+
+class _NoTimeoutCursorRefused(_NoDriverTimeout):
+    """No query timeout on the handle, and a cursor refused with HYC00 all the same."""
+
+    def cursor(self) -> RawCursor:
+        self.note("cursor:refused")
+        raise _DriverError("HYC00", "[HYC00] optional feature not implemented")
+
+
+async def test_a_cursor_refusal_on_a_handle_with_no_timeout_is_not_blamed_on_it(
+    monkeypatch: pytest.MonkeyPatch, rig: _Rig
+) -> None:
+    """BACKLOG #5891: before, a tracked non-zero statement_timeout alone made any HYC00 or HY092
+    from cursor() the timeout refusal, though no query timeout reached the cursor. It still stops
+    the lane, as a static fault, never a retry or a discard, with a remedy that is not the timeout."""
+    _aioodbc_serving(monkeypatch, rig, raw_type=_NoTimeoutCursorRefused, blocks=never)
+    with pytest.raises(NegativeAckError) as caught:
+        await _destination().send('{"a": 1}')
+    assert caught.value.config_fault and caught.value.permanent
+    assert "statement_timeout" not in str(caught.value)
+    # Static, so the borrow sites that discard by classification keep the connection; send()
+    # itself discards on every cursor refusal, as on main.
+    assert not database._cursor_refusal_discards(caught.value)

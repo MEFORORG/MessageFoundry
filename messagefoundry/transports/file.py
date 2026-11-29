@@ -59,7 +59,7 @@ from messagefoundry.parsing.sniff import (
     _looks_like_hl7,
 )
 from messagefoundry.parsing.split import one_message_bytes, split_batch
-from messagefoundry.path_reach import is_absent
+from messagefoundry.path_reach import NETWORK_LOSS_WINERRORS, UNREACHABLE_WINERRORS, is_absent
 from messagefoundry.redaction import safe_exc, safe_name
 from messagefoundry.transports import wincred
 from messagefoundry.transports.base import (
@@ -176,17 +176,18 @@ _TRANSIENT_ERRNOS = frozenset(
     if hasattr(errno, name)
 )
 # Windows codes, checked before the errno: the errno CPython maps a Windows code to does not say
-# whether the failure clears by itself, so these are judged by the code. ERROR_NOT_READY 21,
-# ERROR_SHARING_VIOLATION 32, ERROR_LOCK_VIOLATION 33,
-# ERROR_BAD_NETPATH 53, ERROR_UNEXP_NET_ERR 59, ERROR_NETNAME_DELETED 64, ERROR_BAD_NET_NAME 67,
+# whether the failure clears by itself, so these are judged by the code. The codes in
+# path_reach's UNREACHABLE_WINERRORS and NETWORK_LOSS_WINERRORS are read from those sets rather
+# than copied (BACKLOG #5717 step 7). The rest, some of them network codes too, are the file
+# source's own: ERROR_NOT_READY 21, ERROR_SHARING_VIOLATION 32, ERROR_LOCK_VIOLATION 33,
 # ERROR_DEV_NOT_EXIST 55, ERROR_SEM_TIMEOUT 121, ERROR_VC_DISCONNECTED 240,
-# ERROR_NO_NET_OR_BAD_PATH 1222, ERROR_NETWORK_UNREACHABLE 1231, ERROR_HOST_UNREACHABLE 1232,
 # ERROR_CONNECTION_ABORTED 1236, ERROR_NO_SYSTEM_RESOURCES 1450, ERROR_NOT_CONNECTED 2250, and
 # ERROR_GEN_FAILURE 31, ERROR_NETWORK_BUSY 54, ERROR_TOO_MANY_SESS 69, ERROR_SHARING_PAUSED 70,
 # ERROR_REQ_NOT_ACCEP 71, ERROR_DELETE_PENDING 303, ERROR_USER_MAPPED_FILE 1224.
-_TRANSIENT_WINERRORS = frozenset(
-    {21, 31, 32, 33, 53, 54, 55, 59, 64, 67, 69, 70, 71, 121, 240, 303, 1222, 1224, 1231, 1232}
-    | {1236, 1450, 2250}
+_TRANSIENT_WINERRORS = (
+    UNREACHABLE_WINERRORS
+    | NETWORK_LOSS_WINERRORS
+    | frozenset({21, 31, 32, 33, 54, 55, 69, 70, 71, 121, 240, 303, 1224, 1236, 1450, 2250})
 )
 # On a stat, ERROR_DELETE_PENDING says the file is being deleted, so :func:`_holds` reads it as gone.
 _TRANSIENT_STAT_WINERRORS = _TRANSIENT_WINERRORS - {303}
@@ -982,7 +983,8 @@ class FileSource(SourceConnector):
                 "file source min_age_seconds must be a number of seconds, zero or more "
                 "(value withheld)"
             )
-        self.after_read: str = s.get("after_read", "move")  # "move" | "delete" | "leave" (#142)
+        # "move" | "delete" | "leave" (#142)
+        self.after_read: str = s.get("after_read", self._AFTER_READ_DEFAULT)
         if self.after_read not in ("move", "delete", "leave"):
             raise ValueError(
                 f"file source after_read must be 'move', 'delete', or 'leave', got "
@@ -2402,6 +2404,9 @@ class FileSource(SourceConnector):
                 _describe_os_error(exc, file_name=path.name),
             )
 
+    #: ``after_read`` where it is unset, read by ``__init__`` and :meth:`archives`.
+    _AFTER_READ_DEFAULT: ClassVar[str] = "move"
+
     #: The settings :meth:`guarded_dirs` reads, the only ones the guard resolves.
     guarded_setting_keys: ClassVar[tuple[str, ...]] = ("directory", "error_subdir")
 
@@ -2422,6 +2427,15 @@ class FileSource(SourceConnector):
             # A value the constructor refuses never runs, but the guard still protects what it names.
             error_dir = directory / str(value)
         return directory, error_dir
+
+    @classmethod
+    def archives(cls, settings: Mapping[str, Any]) -> bool:
+        """Whether a source built from ``settings``, read before ``env()`` resolution, would
+        archive (:attr:`archiving`), for :func:`~messagefoundry.transports.base.may_archive`
+        (BACKLOG #5775). An ``after_read`` that is not a string, an ``env()`` reference say, may
+        resolve to ``"move"``, so it answers True."""
+        value = settings.get("after_read", cls._AFTER_READ_DEFAULT)
+        return not isinstance(value, str) or value == "move"
 
     @property
     def archiving(self) -> bool:

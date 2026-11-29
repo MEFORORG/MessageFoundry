@@ -1526,7 +1526,9 @@ def _resolve_offline_anchor(
     :func:`_offline_env_values` runs it from the settings it loads, so the check and the value read
     name one file, and falls back to this settings-free check when those settings do not load (vault
     BACKLOG #5554). ``check`` and ``graph`` keep it here, so ``graph`` exits 2 in every case it did
-    before ``--env`` read values, a settings file that does not load included.
+    before ``--env`` read values, a settings file that does not load included, except a
+    switched-off connection's directory ``env()`` no archive sweep would read
+    (:func:`_offline_archive_window`, BACKLOG #5775).
     """
     from messagefoundry.config.anchor import anchor_under_root, resolve_project_root
 
@@ -1534,7 +1536,7 @@ def _resolve_offline_anchor(
     # --project-root is the explicit anchor; absent it, an explicit --service-config may still carry a
     # [environments].base_dir, but the paths here anchor only against the explicit flag, with no
     # settings load (check's settings legs load settings later; the other three commands load them
-    # in _offline_env_values when given --env).
+    # in _offline_env_values when given --env). The AC-3 check below loads them for its window only.
     root = resolve_project_root(args.project_root, cwd=cwd)
     config_dir = anchor_under_root(args.config, root, cwd=cwd)
     assert config_dir is not None  # args.config always has a string default
@@ -1570,10 +1572,65 @@ def _resolve_offline_anchor(
         and not deferred
     ):
         env_dir = _env_dir_name(service_config)
-        rc = _check_env_file_present(config_dir, root, args.env, env_dir)
+        rc = _check_env_file_present(
+            config_dir,
+            root,
+            args.env,
+            env_dir,
+            archive_window_days=_offline_archive_window(args, service_config),
+        )
         if rc is not None:
             return rc
     return config_dir, service_config
+
+
+def _offline_cli(args: argparse.Namespace) -> dict[str, dict[str, object]]:
+    """The settings overrides serve applies for these flags: ``--env`` as ``[ai].environment``,
+    ``--project-root`` as ``[environments].base_dir``."""
+    cli: dict[str, dict[str, object]] = {"ai": {"environment": args.env}}
+    if args.project_root is not None:
+        cli["environments"] = {"base_dir": args.project_root}
+    return cli
+
+
+#: The environment variables that can set the archive window serve judges by, which an offline
+#: command cannot see in serve's own environment (BACKLOG #5775).
+_WINDOW_ENV_PREFIX = "MEFOR_RETENTION_"
+_WINDOW_ENV_NAMES = frozenset({"MEFOR_SECURITY_ALLOW_KEEPING_PHI_INDEFINITELY"})
+
+
+def _offline_archive_window(args: argparse.Namespace, service_config: str | None) -> int | None:
+    """The ``[retention].processed_archive_days`` serve's retention gate would leave, for the AC-3
+    check (BACKLOG #5775), or None, which counts every setting the archive sweep could read.
+
+    It is read only from an explicit ``--service-config``, which serve given the same flag anchors
+    as :func:`_resolve_offline_anchor` does, loaded with no default file (``default_file=False``,
+    as ``check``'s settings legs load, vault BACKLOG #2355) and with this shell's ``MEFOR_RETENTION_*``
+    and ``MEFOR_SECURITY_ALLOW_KEEPING_PHI_INDEFINITELY`` variables left out, since serve's own
+    environment may differ. Without ``--service-config``, and where the file does not load, it is
+    None. What it still does not see includes at least serve's own environment: a service whose
+    environment sets the window differently from the file is judged here by the file alone."""
+    import os
+
+    from pydantic import ValidationError
+
+    from messagefoundry.config.retention_classification import effective_window_days
+    from messagefoundry.config.settings import load_settings
+
+    if args.service_config is None or service_config is None:
+        return None
+    environ = {
+        name: value
+        for name, value in os.environ.items()
+        if not name.upper().startswith(_WINDOW_ENV_PREFIX) and name.upper() not in _WINDOW_ENV_NAMES
+    }
+    try:
+        settings = load_settings(
+            config_path=service_config, cli=_offline_cli(args), environ=environ, default_file=False
+        )
+    except (FileNotFoundError, ValueError, ValidationError, OSError, RecursionError):
+        return None  # the command's own load reports the fault; here it only means "unknown"
+    return effective_window_days(settings, "processed_archive_days")
 
 
 def _offline_env_values(
@@ -1613,11 +1670,8 @@ def _offline_env_values(
 
     if args.env is None:
         return None
-    cli: dict[str, dict[str, object]] = {"ai": {"environment": args.env}}  # as serve --env
-    if args.project_root is not None:
-        cli["environments"] = {"base_dir": args.project_root}  # as serve applies the flag
     # The detail is not printed here: see the refusal below.
-    settings, _ = _load_service_settings(service_config, cli=cli)
+    settings, _ = _load_service_settings(service_config, cli=_offline_cli(args))
     if settings is None:
         # Settings that do not load name no value dir, so under an explicit --project-root the
         # settings-free pre-check runs first: a graph with env() and no value file still exits 2,
@@ -1653,6 +1707,8 @@ def _offline_env_values(
             root,
             args.env,
             dir_name,
+            # The window serve's retention gate would leave on these settings (BACKLOG #5775).
+            archive_window_days=_offline_archive_window(args, service_config),
             anchor=(
                 "the explicit --project-root"
                 if args.project_root is not None
@@ -1738,11 +1794,14 @@ def _check_env_file_present(
     *,
     anchor: str = "the explicit --project-root",
     remedy: str = "--project-root",
+    archive_window_days: int | None = None,
 ) -> int | None:
     """Hard-fail (return exit 2) if the graph references ``env()`` but ``<root>/<env_dir>/<env>.toml``
     is absent; otherwise ``None``. ``env_dir`` is ``[environments].dir`` (default ``environments``),
     read from the resolved service config so a custom value-dir name is honored, not false-failed.
-    ``anchor`` names where ``root`` came from, and ``remedy`` what to drop, in the message."""
+    ``anchor`` names where ``root`` came from, and ``remedy`` what to drop, in the message.
+    ``archive_window_days`` is :func:`~messagefoundry.config.anchor.graph_references_env`'s; the
+    default, ``None``, counts every setting the archive sweep could read (BACKLOG #5775)."""
     from messagefoundry.config.anchor import graph_references_env
     from messagefoundry.config.wiring import WiringError, load_config
 
@@ -1754,7 +1813,7 @@ def _check_env_file_present(
         # (e.g. an unreadable codesets dir) is swallowed best-effort, matching _graph_references_env_safe
         # — the subcommand's own load reports the real error, this pre-check must never raise a traceback.
         return None
-    if not graph_references_env(reg):
+    if not graph_references_env(reg, archive_window_days=archive_window_days):
         return None  # zero-env() deployment: the silent-empty contract is preserved (AC-3).
     # The one rule serve's load uses, so a dir or --env that leaves the root is refused here too
     # rather than stated outside it (BACKLOG #5322).
@@ -1772,20 +1831,23 @@ def _check_env_file_present(
     return None
 
 
-def _graph_references_env_safe(config_dir: str) -> tuple[bool, Registry | None]:
+def _graph_references_env_safe(
+    config_dir: str, *, archive_window_days: int | None = None
+) -> tuple[bool, Registry | None]:
     """Whether the loaded graph references ``env()`` — best-effort, never raises. A config that doesn't
     load returns ``False`` (the engine's own load reports the real error); used only to gate the ADR
     0050 advisory/fail-loud diagnostics, so a load hiccup must not abort serve here.
 
     Also returns the graph it loaded, ``None`` where none loaded. ``load_config`` executes the
     operator's config modules, so ``serve`` hands that graph to the API lifespan's first load rather
-    than have the modules run a second time on one boot (BACKLOG #5391, S19-75)."""
+    than have the modules run a second time on one boot (BACKLOG #5391, S19-75).
+    ``archive_window_days`` is :func:`~messagefoundry.config.anchor.graph_references_env`'s."""
     from messagefoundry.config.anchor import graph_references_env
     from messagefoundry.config.wiring import WiringError, load_config
 
     try:
         registry = load_config(config_dir)
-        return graph_references_env(registry), registry
+        return graph_references_env(registry, archive_window_days=archive_window_days), registry
     except (WiringError, FileNotFoundError, OSError):
         return False, None
 
@@ -1813,6 +1875,7 @@ def _emit_anchor_diagnostics(
     service_config: str | None,
     store_path: str,
     env_values_empty: bool,
+    archive_window_days: int | None = None,
 ) -> tuple[int | None, Registry | None]:
     """The three ADR 0050 §2 startup diagnostics (paths only, PHI-safe; once at boot, not per reload).
 
@@ -1823,7 +1886,8 @@ def _emit_anchor_diagnostics(
 
     * **AC-3 (ERROR / exit 2):** an EXPLICIT root is set, the graph references ``env()``, and the
       resolved ``<env>.toml`` is absent. The only new hard failure — scoped so a zero-``env()`` graph or
-      a no-root launch keeps the shipped silent-empty contract.
+      a no-root launch keeps the shipped silent-empty contract. ``archive_window_days`` is the
+      effective ``[retention].processed_archive_days`` (:func:`_graph_references_env_safe`).
     * **AC-4 (WARNING):** a root is set and CWD ≠ the resolved root — name the four members so an
       operator can confirm they agree (the wrong-DB / wrong-root footgun made visible, not refused).
     * **AC-5 (WARNING):** NO root, the launch dir is detectably not a config root, and the resolved
@@ -1835,7 +1899,9 @@ def _emit_anchor_diagnostics(
         loaded: Registry | None = None
         references_env = False
         if not env_file.is_file():
-            references_env, loaded = _graph_references_env_safe(config_dir)
+            references_env, loaded = _graph_references_env_safe(
+                config_dir, archive_window_days=archive_window_days
+            )
         if references_env:
             print(
                 f"error: the graph references env() but no value file was found at {env_file} under "
@@ -5337,6 +5403,9 @@ def _serve(args: argparse.Namespace) -> int:
         service_config=service_config,
         store_path=settings.store.path,
         env_values_empty=env_values_empty,
+        # BACKLOG #5775: the window the retention gate above left, which create_managed_app hands
+        # the retention runner (anchor._iter_settings_values says what it decides).
+        archive_window_days=settings.retention.processed_archive_days,
     )
     if rc is not None:
         return rc
@@ -6449,6 +6518,10 @@ def _graph(args: argparse.Namespace) -> int:
                 "receives_from": in_names("inbound", name, "handler"),
                 # Non-empty only for a Loopback inbound — the outbounds whose reingress_to names it.
                 "reingressed_from": in_names("inbound", name, "outbound", "reingress_to"),
+                # True when a reply_from set to a non-string leaves this inbound's edges incomplete.
+                # Never true on a graph load_config returned, which refuses one; only a registry
+                # changed after the load can set it.
+                "dynamic": graph.is_dynamic("inbound", name),
             }
             for name, c in reg.inbound.items()
         ],
@@ -6466,6 +6539,9 @@ def _graph(args: argparse.Namespace) -> int:
                 "edges": edges_out("outbound", name),
                 # The Http inbounds whose reply_from names this outbound (ADR 0154 D4).
                 "replies_to": in_names("outbound", name, "inbound", "reply_from"),
+                # True when a reingress_to set to a non-string leaves this outbound's edges incomplete.
+                # Never true on a loaded graph either, as for the inbound flag above.
+                "dynamic": graph.is_dynamic("outbound", name),
             }
             for name, c in reg.outbound.items()
         ],
@@ -8926,7 +9002,7 @@ def _key_file_access_gate(
     path: str,
     *,
     what: str,
-    remedy: str,
+    remedy: str | Callable[[], str],
     enforcing: bool,
     absent_ok: bool = False,
     engine_owned: bool = False,
@@ -8937,7 +9013,8 @@ def _key_file_access_gate(
     preflight for connection key files applies too (BACKLOG #3402). Under
     ``[security].enforcement = enforce`` a problem is an error and the answer is ``False``; under
     ``warn`` it is a warning and the start goes on. ``what`` names the file for the operator and
-    ``remedy`` says what to do about it. With ``absent_ok`` a missing file passes, for the loader
+    ``remedy`` says what to do about it, or is called for that text only when a problem is
+    reported, under ``warn`` as under ``enforce``. With ``absent_ok`` a missing file passes, for the loader
     to fail on. ``engine_owned`` is :func:`key_file_problem`'s, for a file only the engine writes."""
     from messagefoundry.config.key_file_access import key_file_problem
 
@@ -8998,12 +9075,29 @@ def _engine_account_name() -> str:
         return str(uid)
 
 
-def _generated_tls_key_remedy(state_dir: Path) -> str:
+def _generated_tls_key_remedy(state_dir: Path, *, file_backed_store: bool = True) -> str:
     """What :func:`_generated_tls_key_gate` tells the operator to do. It also covers the store
     directory the key sits in, which the check judges on every platform (vault BACKLOG #5636,
     #5657): on POSIX with the commands to fix its mode and owner, the path shell-quoted so they can
-    be pasted as printed, and on Windows in words, since a new pair would land in it again."""
+    be pasted as printed, and on Windows in words, since a new pair would land in it again.
+
+    ``file_backed_store`` is ``False`` for a PostgreSQL or SQL Server store, which keeps no data
+    in that directory: the pair is still minted beside ``[store].path``, unused for data there, so
+    the remedy says which directory that is rather than calling it the store's (vault BACKLOG
+    #5656)."""
     import shlex
+
+    if file_backed_store:
+        holder, place = "that is the store's directory", "the store"
+    else:
+        # The folder that holds the store path, as --db or [store].path names it, though such a
+        # store keeps no data there (api.tls.generated_state_dir).
+        holder = (
+            "that is the directory the engine mints its own pair in, the folder that holds its "
+            "store path (--db, or [store].path), which a PostgreSQL or SQL Server store keeps no "
+            "data in"
+        )
+        place = "that store path"
 
     remedy = (
         "Where the refusal names who owns the key itself, rather than the directory that "
@@ -9015,11 +9109,11 @@ def _generated_tls_key_remedy(state_dir: Path) -> str:
     if sys.platform != "win32":
         directory = shlex.quote(str(state_dir))
         remedy += (
-            "Where the refusal names the directory that holds it, that is the store's directory. "
+            f"Where the refusal names the directory that holds it, {holder}. "
             f"Where it names the directory's mode, remove the write bits: chmod go-w {directory}. "
             "Where it names the directory's owner, give it to the account the engine runs as: "
             f"chown {shlex.quote(_engine_account_name())} {directory}. "
-            "Where it names a link on its path, keep the store where no link above it, or folder "
+            f"Where it names a link on its path, keep {place} where no link above it, or folder "
             "holding or above one, is owned by an account other than root or the engine's own "
             "or may be written by a group or other without the sticky bit, since a new pair would be "
             "minted in the same place. Where it names a mount type, a part of the key's path is on that "
@@ -9028,11 +9122,11 @@ def _generated_tls_key_remedy(state_dir: Path) -> str:
         )
     else:
         remedy += (
-            "Where the refusal names the directory that holds it, that is the store's directory: "
-            "remove a broad group's right to delete files in it or change its access list, and "
+            f"Where the refusal names the directory that holds it, {holder}. In that "
+            "directory, remove a broad group's right to delete files in it or change its access list, and "
             "give it an owner that is not such a group. Where it names a folder, junction or link "
-            "on its path, keep "
-            "the store where no junction or link above it, or folder holding or above one, can be "
+            f"on its path, keep {place} "
+            "where no junction or link above it, or folder holding or above one, can be "
             "changed by an account the check does not trust (it trusts at least SYSTEM and "
             "Administrators, and the engine's own account unless it is Local service or Network "
             "service, or cannot be read). A new pair would be minted in the same place again. "
@@ -9050,6 +9144,7 @@ def _generated_tls_key_gate(settings: ServiceSettings, state_dir: Path, *, enfor
     or re-granted since. Only the generated pair, as the plan names it: an operator's own
     ``[api].tls_key_file`` is judged by :func:`_operator_tls_key_gate`."""
     from messagefoundry.api.tls import plan_api_tls_material
+    from messagefoundry.config.settings import StoreBackend
 
     plan = plan_api_tls_material(settings.api, state_dir=state_dir)
     if plan.source != "generated" or plan.key_file is None:
@@ -9057,7 +9152,11 @@ def _generated_tls_key_gate(settings: ServiceSettings, state_dir: Path, *, enfor
     return _key_file_access_gate(
         plan.key_file,
         what=f"the generated TLS private key {plan.key_file}",
-        remedy=_generated_tls_key_remedy(state_dir),
+        # Built only for a refusal: the POSIX remedy reads the engine's account name, which a
+        # passing start need not look up (vault BACKLOG #5656).
+        remedy=lambda: _generated_tls_key_remedy(
+            state_dir, file_backed_store=settings.store.backend == StoreBackend.SQLITE
+        ),
         enforcing=enforcing,
         engine_owned=True,  # only the engine mints this key, so its owner is vetted
     )
@@ -13574,8 +13673,8 @@ def _rotate_key(args: argparse.Namespace) -> int:
         # the open's cache warm-up, is corrupt, and its message says so (BACKLOG #2308). The store
         # pass also refuses here, from a pre-flight read before any of its writes, when a user, role,
         # open approval or directory-map seal names a key this run does not hold (#5635): going on
-        # would re-encrypt such a user's TOTP secret, which its seal covers, and strand the record
-        # under every key. Its message names the tables and seal key ids.
+        # would report a finished rotation while such a record stays sealed under that key, which
+        # dropping would strand. Its message names the tables and seal key ids.
         print(f"error: rotation aborted — {exc}", file=sys.stderr)
         return 1
     except could_not_start as exc:

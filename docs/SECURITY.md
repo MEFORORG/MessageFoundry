@@ -1836,7 +1836,7 @@ are still answered as a failing record and reported**, a false alarm the reads c
 tampering, because the role rows are read apart from the account's row. Since BACKLOG #5520,
 `PUT /users/{user_id}/roles`, and the console's `POST /ui/users/{user_id}/roles` that calls it,
 read the account this way before they write, so that false alarm there refuses the role change
-with the 423 (the console shows its text on a 400 page) and is reported as above. Before, a local
+with the 423 (the console answers a 423 page showing its text) and is reported as above. Before, a local
 account's role write went ahead in that case, and a directory account's was refused 400: an
 over-refusal, kept by decision d20261123T150929936-d70a0b. Where
 `[auth].require_action_step_up` is on, the default, `PATCH /users/{user_id}` reads the account
@@ -2981,15 +2981,41 @@ raised by a runner start or swap. A `FileNotFoundError` there is never `not_foun
 for the config directory itself: at least one that is missing, and one moved away between the
 reload's target check and its read of the directory. An executor fault is named by its own type,
 at least when a worker-thread hop with no fallback meets it. The row never
-carries the error's text. A connector build or build check that the executor refused at submit,
-before a worker took it, or cancelled or failed before it began, runs on the event loop instead,
-with a WARNING in the engine log, so that hop does not fail; a bad config is still refused. The
-refused-executor hop list follows (BACKLOG #5755). At least these hops fall back too, except that
-each runs on a thread of its own rather than on the loop: some trust-anchor reads (at least a
-lane's anchor check, the settings preflight and the registry anchor preflight), a reload's target
-check, its content snapshot and its reload snapshot of the config directory, its approval check, a
-DICOM listener's start and stop, and the sandbox session closes. Only when no thread can be
-started does such a hop run on the event loop, which then blocks while it runs: an anchor read on
+carries the error's text. A connector build or build check that the executor refused at submit
+with a `RuntimeError`, before a worker took it, or cancelled or failed with an `Exception` before
+it began, runs on a thread of its own instead, and on the event loop when that thread's start
+raises, whether or not the thread began, unless a thread that began has already taken the build,
+with a WARNING in the engine log either way. So a `RuntimeError` from the executor at submit, a
+cancellation or an `Exception` from the executor while the build was queued, and an `Exception`
+from that thread's start do not fail that hop; a bad config is still refused (BACKLOG #5747). Any
+other exception from the executor at submit fails the hop, at least a `MemoryError` from the
+pool's own thread start: no fallback runs and the queued build is not cancelled, so a worker that
+takes it later may still build it, with nothing left to take or close what it built. The
+refused-executor hop list follows (BACKLOG #5755). At least
+these hops also fall back, each to a thread of its own rather than the loop, though not quite the
+same way: their fallback counts only a `RuntimeError` from the thread start as no thread, so any
+other fault starting it, at least a `MemoryError`, is not caught there. Where the executor refused
+the work at submit, the hop fails; a start there can also raise after its thread began, so a hop
+that failed that way may still run its work, with nothing left to take the result. Where the
+executor cancelled or failed the work while it was queued, and the fallback thread's start raised
+before that thread began, at least on a `MemoryError`, the work never runs and the caller is always
+stranded: it waits with no result until something cancels it, and no WARNING names the hop: the
+loop's exception handler, the engine's last-resort handler under `serve`, logs the `MemoryError` at
+ERROR, without the hop's name. At least a bound around the hop, such as a DR activation's
+`takeover_timeout_seconds`, and the shutdown drain of an in-flight operator reload cancel such a
+wait. Where nothing does, the engine must be restarted, and at least a stranded hop that holds the
+runner's reload lock where nothing cancels it, or a stranded sandbox session close, which stop waits
+on, keeps the engine's own stop from finishing, so the process has to be killed. A hop holding that
+lock also blocks a demotion's teardown and every later reload. A start that raised after its thread
+began strands nothing there: that thread runs the work and answers the caller. A stranded sandbox
+session close that the runner's teardown itself makes hangs a demotion's teardown as well as stop,
+since both wait on it without a bound; a detached session close, such as one a graph change left, is
+bounded under a demotion and then abandoned. The hops: some trust-anchor reads (at least a lane's
+anchor check, the settings preflight and the registry anchor preflight), a reload's target check,
+its content snapshot and its reload snapshot of the config directory, its approval check, a DICOM
+listener's start and stop, and the sandbox session closes. Only when the thread start raises a
+`RuntimeError` does such a hop run on the event loop, which then blocks while it runs: an anchor
+read on
 a stalled share for as long as the read takes, and a DICOM stop or a sandbox close for as long as
 it runs, which includes waiting out an in-flight C-STORE or brokered lookup whose own wait on the
 loop then times out and fails it. A C-STORE failed that way can still be committed once the loop
@@ -3160,8 +3186,9 @@ neither refusal. A
 folder holding a link is judged by the rule the file's own folder is, so a link that sits directly
 in `C:\` or `C:\ProgramData`, as Windows ships them, is refused. The file or folder vetted, or a
 name along the links it follows, that cannot be stat'ed, for any reason but nothing being there,
-is refused rather than skipped; on POSIX the policy's own read of each path still skips one that
-stops answering after that stat. On Windows a name in the path or in a link's target that holds a
+is refused rather than skipped, and on POSIX so is one whose `stat` by the policy's own read
+fails after that, past the dev/test escape too ([SERVICE.md](SERVICE.md), *A path the check
+cannot read*). On Windows a name in the path or in a link's target that holds a
 colon, or ends in a dot or a space, is refused, as `anchor_path.windows_chain` refuses it: there
 the open can reach another object than the walk would vet. The walk stats each name from the
 root, so on Windows a value or settings file is refused where the engine's account may traverse a folder above it but not read
@@ -4053,14 +4080,26 @@ queue. A lock answers as the leg's locked refusal, audited `reason=locked`. By t
 spent: the code leg has consumed the TOTP step or the single-use recovery code, with no refund.
 On the passkey leg the challenge is spent, and the sign count has moved, because the passkey did
 sign that challenge, except where the compare-and-set missed.
-**A window remains, and it is accepted.** It runs from the re-read through the factor stamp (and
-on the code leg the window stamp) to `record_login_success`, which clears both lockout counters
-unconditionally. A change landing there is not seen: for example, a run of wrong codes on another
-session of the same account can set the second-step lock there, and the passkey leg, which takes
-no account queue, would then clear it. The re-read does not check the session's expiry either;
-the rotation that follows refuses an expired session, but only after the counters are cleared.
-Closing the window would take store writes conditional on the state the re-read saw, which
-neither factor leg makes. The re-read narrows it from the whole proof check to those writes.
+**A window remains on the passkey leg, and it is accepted.** It runs from the re-read through the
+factor stamp to `record_login_success`, which clears both lockout counters unconditionally. A
+change landing there is not seen: for example, a run of wrong codes on another session of the same
+account can set the second-step lock there, and the passkey leg, which takes no account queue,
+would then clear it. The re-read does not check the session's expiry either; the rotation that
+follows refuses an expired session, but only after the counters are cleared. Closing the window
+would take a store write conditional on the state the re-read saw, which the passkey leg does not
+make. The re-read narrows it from the whole proof check to those writes.
+**The code leg makes that write (BACKLOG #5782).** Its clear and its `auth.mfa_verified` row come
+after the rotation, so a session revoked before the rotation, or lost at it, records no success
+and clears nothing. The clear is a compare-and-set on the row the re-read returned: a failure or
+a lock committed since, at least during the rotation's wait for the account's re-proof lock, is
+kept, and the success row is still written; an account disabled, re-bound or gone since, or an
+account whose session epoch moved, revokes the rotated session, best effort, and never hands back
+its token; the row's `revokes_landed` says whether the revoke landed. Any exception at the clear
+or the row also revokes the rotated session, best effort. At least an account change, a store
+refusal, a Transit Outage, a refused success row and an account record failing its seal are then
+recorded as `auth.session_rotation_failed` with `after_rotation` set, and the caller signs in
+again; at least a cancel and a code defect are re-raised after the revoke, with no such row. A
+revoke landing after the rotation and before the clear is not seen.
 
 **The password re-auth leg's lockout clear is a compare-and-set (BACKLOG #5900).** The re-proof
 decides whether a clear is due: the account holds lockout state, no lock is live, and the session
@@ -7802,7 +7841,9 @@ lock, and only once that lock has lapsed. Control 1 refuses a password-only sign
 credential is verified, so a sign-in reaches the successful-login write under a live sign-in lock
 only as a combined sign-in with both factors right. A session holder reaches it too, with a good
 TOTP or recovery code (`verify_mfa`) or a good passkey assertion (`finish_webauthn_assertion`),
-because the sign-in lock refuses neither leg and each success makes that write. Nothing reaches the
+because the sign-in lock refuses neither leg. Each success makes that write, the code leg's
+(BACKLOG #5782, from `_mfa_verified_after_rotation`) only while the row still holds what its
+re-read saw before the stamp, so a lock or failure committed since is kept. Nothing reaches the
 successful-login write under a live second-step lock, which refuses every sign-in and both of those
 legs. A good password re-proof or IdP step-up clears neither lock: the re-auth leg's clear is
 decided only with neither lock live and written only while the row still holds what the proof

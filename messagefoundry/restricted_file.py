@@ -847,19 +847,27 @@ def _windows_surroundings_problem(path: Path, host: WinHost) -> str | None:
     # abspath collapses ``.`` and ``..`` the open may read otherwise: as names after a verbatim
     # prefix, or, after a ``\\.\`` one, as climbing out of the drive. So a device prefix is judged
     # as written, by the walk's own rule (vault BACKLOG #5515), before abspath runs. A spelling that
-    # passes is walked as before.
+    # passes is walked as before, except an NT ``\??\`` one: the open reads it as the plain path,
+    # where abspath reads a rooted name on the current drive (``D:\??\C:\...``), so its stripped
+    # form is walked instead.
     text = os.fspath(path)
     if text[:4].replace("/", "\\") in ("\\\\.\\", "\\\\?\\", "\\??\\"):
         plain = _strip_win_prefix(text)
         if plain is None or _drive_relative(plain):
             return _windows_cause_problem(WalkCause.plain(_DEVICE_PATH))
+        if text.startswith("\\??\\"):
+            text = plain
     try:
-        full = Path(os.path.abspath(path))
+        full = Path(os.path.abspath(text))
     except OSError as exc:  # the working directory
         return f"the folders on its path could not be walked ({exc.strerror or type(exc).__name__})"
     # The path's own name is not walked, so a stream name, or a name ending in a dot or a space, is
-    # not refused by the walk.
+    # not refused by the walk. The device-prefix guard above still refuses one, since it reads every
+    # name (an over-refusal for the last name, which only the open reads).
     walked = full if full.parent == full else full.parent
+    # The open passes through the walk's last name as a folder, so a DOS device name there, which
+    # the walk would read as the device, is refused (vault BACKLOG #5515).
+    through = walked != full
     substituted: list[str] = []
     remote: list[str] = []
 
@@ -884,7 +892,12 @@ def _windows_surroundings_problem(path: Path, host: WinHost) -> str | None:
         return None
 
     chain, cause = windows_chain(
-        str(walked), os.getcwd, _win_probe, volume_cause=volume_cause, drive_target=drive_target
+        str(walked),
+        os.getcwd,
+        _win_probe,
+        volume_cause=volume_cause,
+        drive_target=drive_target,
+        last_is_folder=through,
     )
     if remote:  # the volume cause above ends the walk, so this is the cause it answered
         cause = WalkCause.plain(SHARE_CAUSE)
@@ -902,7 +915,11 @@ def _windows_surroundings_problem(path: Path, host: WinHost) -> str | None:
             # Before drive types were read, a mapped drive was walked as a local volume and the
             # junctions and links met on it were judged by the link rule. That walk is kept.
             local_chain, local_cause = windows_chain(
-                str(walked), os.getcwd, _win_probe, drive_target=host.drive_target
+                str(walked),
+                os.getcwd,
+                _win_probe,
+                drive_target=host.drive_target,
+                last_is_folder=through,
             )
             problem = _windows_cause_problem(local_cause)
             if problem is None:

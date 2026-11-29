@@ -10925,10 +10925,13 @@ class SqlServerStore(ServerCipherWalk):
                     aad_of=partial(row_tag_aad, table, column),
                 )
                 continue
+            # A sealed account's secret is the user pass's alone; store.py's twin says why
+            # (BACKLOG #5611).
+            unsealed = " AND (authz_seal IS NULL OR authz_seal = '')" if table == "users" else ""
             while True:
                 rows = await self._fetchall(
                     f"SELECT TOP (?) id, {column} AS v FROM {table}"
-                    f" WHERE {self._rotation_scan(column)}",
+                    f" WHERE {self._rotation_scan(column)}{unsealed}",
                     (batch, active_like),
                 )
                 if not rows:
@@ -11027,6 +11030,39 @@ class SqlServerStore(ServerCipherWalk):
                         await cur.execute(
                             "UPDATE reference SET value=? WHERE name=? AND version=? AND [key]=?",
                             (enc, rname, rver, rkey),
+                        )
+                    await self._commit(conn)
+                except Exception:
+                    await conn.rollback()
+                    raise
+            await self._charge_bound_batch()
+            total += len(rows)
+        # `shared_body` is keyed by its content address `hash`, not `id` -- its own pass (BACKLOG
+        # #5611). The schema note says nothing on this backend fills it today, but the payload read
+        # opens a row here whenever `queue.body_ref` names one, so a row under a retired key would be
+        # lost when that key is dropped. The hash is over the plaintext, so a re-seal never moves it.
+        # A body can be MiB-shaped like a chunk, so it takes the chunk batch. The open's sweep does
+        # not seal this surface here, so outside the opt-out a plaintext row is selected and its decrypt
+        # refuses it, stopping the run.
+        while True:
+            rows = await self._fetchall(
+                f"SELECT TOP (?) hash, body FROM shared_body WHERE {self._rotation_scan('body')}",
+                (min(batch, _ATTACHMENT_CHUNK_BATCH), active_like),
+            )
+            if not rows:
+                break
+            body_updates = [
+                (
+                    self._reencrypt_value(r["body"], cell_aad("shared_body", "body", r["hash"])),
+                    r["hash"],
+                )
+                for r in rows
+            ]
+            async with self._acquire() as conn, self._cursor(conn) as cur:
+                try:
+                    for enc, bhash in body_updates:
+                        await cur.execute(
+                            "UPDATE shared_body SET body=? WHERE hash=?", (enc, bhash)
                         )
                     await self._commit(conn)
                 except Exception:
@@ -14688,17 +14724,23 @@ class SqlServerStore(ServerCipherWalk):
         # error (H4) and summary/metadata (EF-3) open under the row's tag (BACKLOG #2593). A row that
         # fails still lists by its plaintext columns with its cells withheld; drift is alerted and audited.
         failures: list[CellTagError] = []
-        for r in rows:
-            await cipher_call(
-                self._cipher,
-                withhold_message_cells,
-                self._cipher,
-                r,
-                ("error", "summary", "metadata"),
-                message_id=r["id"],
-                channel_id=r["channel_id"],
-                failures=failures,
-            )
+        try:
+            for r in rows:
+                await cipher_call(
+                    self._cipher,
+                    withhold_message_cells,
+                    self._cipher,
+                    r,
+                    ("error", "summary", "metadata"),
+                    message_id=r["id"],
+                    channel_id=r["channel_id"],
+                    failures=failures,
+                )
+        except Exception:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694
+            # item 2). Not on a cancellation: an off-loop open may still be appending.
+            await report_cell_tag_failures(self, failures)
+            raise
         await report_cell_tag_failures(self, failures)
         return rows
 
@@ -14755,7 +14797,15 @@ class SqlServerStore(ServerCipherWalk):
             (*params, spec.fetch_limit),
         )
         failures: list[CellTagError] = []
-        result = await asyncio.to_thread(self._scan_rows, spec, newest_first(rows), limit, failures)
+        try:
+            result = await asyncio.to_thread(
+                self._scan_rows, spec, newest_first(rows), limit, failures
+            )
+        except Exception:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694
+            # item 2). Not on a cancellation: an off-loop open may still be appending.
+            await report_cell_tag_failures(self, failures)
+            raise
         await report_cell_tag_failures(self, failures)
         return result
 
@@ -14924,20 +14974,37 @@ class SqlServerStore(ServerCipherWalk):
         # row ('') reads as an empty body, a live row whose tag fails refuses the read and alerts,
         # and a dead row whose tag fails is left out, since its claim already reported it.
         out: list[dict[str, Any]] = []
-        async with self._acquire() as conn, self._cursor(conn) as cur:
-            for r in rows:
-                dead = r["status"] == OutboxStatus.DEAD.value
-                try:
-                    if r["payload"] != "" or r["body_ref"] is not None:
-                        r["payload"] = await self._open_queue_body(cur, r, alert=not dead)
-                except QueueTagError:
-                    if not dead:
-                        raise
-                    continue
-                r["last_error"] = await self._adec(
-                    r["last_error"], aad=cell_aad("queue", "last_error", r["id"])
-                )  # H4: null/legacy-plaintext-safe decrypt
-                out.append(r)
+        # BACKLOG #5736 item 1: a store-once row's shared-body SELECT runs on this connection, and
+        # with autocommit off it opens a transaction. It is ended on both exits, as _fetch_rows does,
+        # so the connection goes back to the pool clean.
+        async with self._acquire() as conn:
+            try:
+                async with self._cursor(conn) as cur:
+                    for r in rows:
+                        dead = r["status"] == OutboxStatus.DEAD.value
+                        try:
+                            if r["payload"] != "" or r["body_ref"] is not None:
+                                r["payload"] = await self._open_queue_body(cur, r, alert=not dead)
+                        except QueueTagError:
+                            if not dead:
+                                raise
+                            continue
+                        try:
+                            r["last_error"] = await self._adec(
+                                r["last_error"], aad=cell_aad("queue", "last_error", r["id"])
+                            )  # H4: null/legacy-plaintext-safe decrypt
+                        except BaseException:
+                            # The opened bodies leave the frame before the error does, so its
+                            # traceback holds none of them (BACKLOG #5884).
+                            r["payload"] = ""
+                            rows.clear()
+                            out.clear()
+                            raise
+                        out.append(r)
+                await self._commit_read(conn)
+            except Exception:
+                await self._rollback_or_discard(conn)
+                raise
         return out
 
     async def events_for(self, message_id: str) -> list[dict[str, Any]]:
@@ -16450,10 +16517,11 @@ class SqlServerStore(ServerCipherWalk):
                 continue
             if written is not None:
                 resealed += 1
-                # Each re-encrypted TOTP secret is an AES-GCM invocation under the active key
-                # (ASVS 11.3.4), charged after each committed record, so an interrupted pass
-                # leaves at most the one record in flight to the reserve-ahead (BACKLOG #5738).
-                await self._charge_bound_batch()
+            # Each re-encrypted TOTP secret is an AES-GCM invocation under the active key
+            # (ASVS 11.3.4), charged after each record, so an interrupted pass leaves at most the
+            # one record in flight to the reserve-ahead (BACKLOG #5738). Charged when the write
+            # was not made too: a compare-and-set that lost had already spent the re-encrypt.
+            await self._charge_bound_batch()
         return resealed, refused
 
     async def count_unsealed_users(self) -> int:

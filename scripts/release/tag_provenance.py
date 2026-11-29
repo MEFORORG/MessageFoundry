@@ -36,6 +36,16 @@ reviewed commit. This script asks two questions before anything is built:
    * A check run whose suite no workflow run names, such as another app's or a deleted run's, is
      its suite's own lineage; one with no suite id is its own, so nothing supersedes it.
 
+   In an Actions lineage the latest report of the NEWEST workflow run is judged as well as the
+   highest id, because re-running an older run adds higher ids to that older run's suite, and a
+   green re-run there must not hide a newer run's red. The workflow runs are read as well,
+   because a job gated by ``needs:`` has no check run until it starts, in a first run or a
+   re-run attempt: while the newest run of a lineage of a workflow that reported a context on the
+   commit is unfinished, the context is waited for, and a finished red in that lineage does not
+   settle the wait. Once that newest run has finished with no report of a context an older run of
+   its lineage reported, the context refuses. A finished run in a lineage that never reported the
+   context is not judged.
+
    The newest run of a context is the latest in its lineage, so this never passes a commit the
    earlier one-latest-run-per-context rule refused. Every run is read (``filter=all``), because the
    endpoint's default ``latest`` filter returns only the newest runs, which hides an earlier
@@ -113,6 +123,9 @@ class Report:
     event: str = ""
     #: The id of that workflow run's workflow; empty wherever ``event`` is.
     workflow: str = ""
+    #: The id of the workflow run that owns the suite; ``None`` where no workflow run names it. A
+    #: re-run keeps its run's id, so this orders runs by when each was first made.
+    run: int | None = None
 
     def lineage(self) -> tuple[str, str, str]:
         """What a later report must share to supersede this one.
@@ -143,20 +156,94 @@ class Report:
             suite = self.suite if self.suite is not None else "unnamed"
             return (
                 f"check run {self.state}/{self.conclusion or 'none'} (run {self.id}, suite "
-                f"{suite}, event {self.event or 'unknown'})"
+                f"{suite}, event {self.event or 'unknown'}, workflow run "
+                f"{self.run if self.run is not None else 'unknown'})"
             )
         return f"commit status {self.state}"
 
 
+@dataclass(frozen=True)
+class WorkflowRun:
+    """One Actions workflow run on the commit, whether or not any of its jobs has reported yet."""
+
+    id: int
+    suite: int
+    workflow: str
+    event: str
+    #: ``False`` while the run is queued, waiting or in progress.
+    finished: bool
+
+
 def latest_reports(reports: Iterable[Report]) -> list[Report]:
-    """The reports nothing later supersedes: the highest id in each :meth:`Report.lineage`."""
+    """The reports nothing later supersedes, in each :meth:`Report.lineage`.
+
+    That is the highest id, and in an Actions lineage also the highest id within its NEWEST
+    workflow run (BACKLOG #5591). Re-running an older run adds higher-id check runs to that older
+    run's suite, so the highest id alone let a green re-run of an older run hide a newer run's
+    red. Both are kept, never one instead of the other, so this never passes what the highest id
+    alone refused.
+    """
     latest: dict[tuple[str, str, str], Report] = {}
+    newest: dict[tuple[str, str, str], Report] = {}
     for report in reports:
         key = report.lineage()
         held = latest.get(key)
         if held is None or report.id > held.id:
             latest[key] = report
-    return list(latest.values())
+        if report.run is not None:
+            top = newest.get(key)
+            if top is None or top.run is None or (report.run, report.id) > (top.run, top.id):
+                newest[key] = report
+    return list(dict.fromkeys([*latest.values(), *newest.values()]))
+
+
+def unreported(
+    required: Iterable[str], reports: Iterable[Report], runs: Iterable[WorkflowRun]
+) -> tuple[list[tuple[str, WorkflowRun]], list[tuple[str, WorkflowRun]]]:
+    """``(waiting, missing)``: required contexts a workflow run on the commit may still change.
+
+    A job gated by ``needs:`` has no check run until it starts, so a run still going showed nothing
+    for it, and a green of the same name from another run stood unopposed (BACKLOG #5591). For each
+    required context some workflow has reported on this commit, in any of its runs or events, the
+    NEWEST run of each lineage (workflow and event) of that workflow, read from the runs and not
+    only from the reports, is:
+
+    * ``waiting`` while it is unfinished, whether or not it has reported the context: a re-run
+      attempt keeps the run's id and suite, and its gated job has no new check run until it starts;
+    * ``missing`` once it has finished with no report of the context, but only when an older run
+      of the SAME lineage reported it, so the lineage has dropped it. A finished run in a lineage
+      that never reported the context is not judged here: a run cancelled before its gated job
+      started says nothing either way, and the other lineages' latest reports are judged as before.
+
+    A context nothing has reported is not here; :func:`verdict` refuses it as never reported.
+    """
+    checks = [r for r in reports if r.kind == "check" and r.run is not None]
+    newest = _newest_runs(runs)
+    waiting: list[tuple[str, WorkflowRun]] = []
+    missing: list[tuple[str, WorkflowRun]] = []
+    for context in sorted(set(required)):
+        mine = [r for r in checks if r.context == context]
+        workflows = {r.workflow for r in mine}
+        reported = {(r.workflow, r.event) for r in mine}
+        own = {r.run for r in mine}
+        for run in newest.values():
+            if run.workflow not in workflows:
+                continue
+            if not run.finished:
+                waiting.append((context, run))
+            elif run.id not in own and (run.workflow, run.event) in reported:
+                missing.append((context, run))
+    return waiting, missing
+
+
+def _newest_runs(runs: Iterable[WorkflowRun]) -> dict[tuple[str, str], WorkflowRun]:
+    """The highest-id workflow run of each (workflow, event)."""
+    newest: dict[tuple[str, str], WorkflowRun] = {}
+    for run in runs:
+        key = (run.workflow, run.event)
+        if key not in newest or run.id > newest[key].id:
+            newest[key] = run
+    return newest
 
 
 def verdict(
@@ -164,12 +251,15 @@ def verdict(
     required: Iterable[str],
     reports: Iterable[Report],
     still_running: Iterable[str] = (),
+    runs: Iterable[WorkflowRun] = (),
 ) -> list[str]:
     """Every reason to refuse the release. An empty list is a pass.
 
     ``still_running`` names contexts whose unfinished reports are not judged yet, so a caller that
     is waiting can ask whether anything ELSE already refuses. A finished red report of such a
-    context still refuses: waiting on another suite cannot supersede it.
+    context still refuses, since waiting on another suite cannot supersede it, unless the newest
+    run of its own lineage is still going: that run, or its re-run attempt, may. ``runs`` are the commit's
+    workflow runs, read for a run that has not reported a context yet (:func:`unreported`).
     """
     skip = set(still_running)
     problems: list[str] = []
@@ -184,19 +274,40 @@ def verdict(
             "no required context was found, on the server or in .github/required-contexts.txt, so "
             "there is nothing to prove the commit passed"
         )
+    reports = list(reports)
+    runs = list(runs)
     latest = latest_reports(reports)
+    # A lineage whose newest run is still going may yet supersede its finished red, so a caller
+    # that is waiting does not settle on that red; it is judged again once the run ends.
+    going = {key: run.id for key, run in _newest_runs(runs).items() if not run.finished}
     for context in wanted:
         lasts = [r for r in latest if r.context == context]
         if not lasts and context not in skip:
             problems.append(f"required context {context!r} never reported on the tagged commit")
         for last in lasts:
-            if context in skip and last.is_unfinished():
+            if context in skip and (
+                last.is_unfinished()
+                or (last.run is not None and going.get((last.workflow, last.event), 0) >= last.run)
+            ):
                 continue
             if not last.passed():
                 problems.append(
                     f"required context {context!r} did not pass on the tagged commit: a latest "
                     f"report of it is a {last.describe()}"
                 )
+    waiting, missing = unreported(wanted, reports, runs)
+    problems.extend(
+        f"required context {context!r} may still report in workflow run {run.id} (suite "
+        f"{run.suite}, event {run.event}), which is still running, so it is not settled"
+        for context, run in waiting
+        if context not in skip
+    )
+    problems.extend(
+        f"required context {context!r} did not report in workflow run {run.id} (suite "
+        f"{run.suite}, event {run.event}), the newest run of a workflow and event that reported "
+        f"it before"
+        for context, run in missing
+    )
     return problems
 
 
@@ -210,12 +321,17 @@ def reports_from(
     The workflow runs give each Actions suite its workflow and event; a suite no run names gets
     neither.
     """
-    owners = {
-        int(run["check_suite_id"]): (str(run.get("workflow_id") or ""), str(run.get("event") or ""))
+    owners: dict[int, tuple[str, str, int | None]] = {
+        int(run["check_suite_id"]): (
+            str(run.get("workflow_id") or ""),
+            str(run.get("event") or ""),
+            int(run["id"]) if run.get("id") is not None else None,
+        )
         for page in run_pages
         for run in page.get("workflow_runs") or []
         if run.get("check_suite_id") is not None
     }
+    unowned: tuple[str, str, int | None] = ("", "", None)
     return [
         Report(
             id=int(run["id"]),
@@ -224,8 +340,9 @@ def reports_from(
             state=str(run["status"]),
             conclusion=str(run.get("conclusion") or ""),
             suite=(suite := _suite_id(run)),
-            workflow=owners.get(suite, ("", ""))[0] if suite is not None else "",
-            event=owners.get(suite, ("", ""))[1] if suite is not None else "",
+            workflow=(owner := owners.get(suite, unowned) if suite is not None else unowned)[0],
+            event=owner[1],
+            run=owner[2],
         )
         for page in check_pages
         for run in page.get("check_runs") or []
@@ -236,6 +353,29 @@ def reports_from(
     ]
 
 
+def runs_from(run_pages: Iterable[dict[str, Any]]) -> list[WorkflowRun]:
+    """The workflow runs out of the slurped ``actions/runs`` pages.
+
+    A run with no id or no check-suite id raises rather than drop out, because a run the gate
+    cannot place is a run it cannot wait for, and :func:`main` refuses on the error.
+    """
+    found: list[WorkflowRun] = []
+    for page in run_pages:
+        for run in page.get("workflow_runs") or []:
+            if run.get("id") is None or run.get("check_suite_id") is None:
+                raise ValueError(f"a workflow run carries no id or check suite id: {run!r}")
+            found.append(
+                WorkflowRun(
+                    id=int(run["id"]),
+                    suite=int(run["check_suite_id"]),
+                    workflow=str(run.get("workflow_id") or ""),
+                    event=str(run.get("event") or ""),
+                    finished=run.get("status") == "completed",
+                )
+            )
+    return found
+
+
 def _suite_id(run: dict[str, Any]) -> int | None:
     suite = run.get("check_suite")
     if isinstance(suite, dict) and suite.get("id") is not None:
@@ -243,31 +383,43 @@ def _suite_id(run: dict[str, Any]) -> int | None:
     return None
 
 
-def read_server(repo: str, sha: str, branch: str) -> tuple[str, list[str], list[Report]]:
-    """(compare status, contexts the server requires, every report on ``sha``) read through gh."""
+def read_server(
+    repo: str, sha: str, branch: str
+) -> tuple[str, list[str], list[Report], list[WorkflowRun]]:
+    """(compare status, contexts the server requires, every report on ``sha``, every workflow run
+    on ``sha``) read through gh."""
     # per_page=1: only `status` is wanted, and the endpoint otherwise pages in commits and patches.
     compare = gh_api([f"repos/{repo}/compare/{branch}...{sha}?per_page=1", "--jq", "{status}"])
     server = branch_protection_contexts(gh_api([f"repos/{repo}/branches/{branch}"]))
     rule_pages = gh_api(["--paginate", "--slurp", f"repos/{repo}/rules/branches/{branch}"])
     server += ruleset_contexts([rule for page in rule_pages for rule in page])
+    # The runs are read FIRST: a run already finished at this read has every check run it will
+    # have by the read below, so a run that ends between the two reads is never seen finished
+    # with its last check run missing.
+    runs = gh_api(
+        ["--paginate", "--slurp", f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100"]
+    )
     checks = gh_api(
         ["--paginate", "--slurp", f"repos/{repo}/commits/{sha}/check-runs?filter=all&per_page=100"]
     )
     statuses = gh_api(
         ["--paginate", "--slurp", f"repos/{repo}/commits/{sha}/statuses?per_page=100"]
     )
-    runs = gh_api(
-        ["--paginate", "--slurp", f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100"]
-    )
-    return str(compare["status"]), server, reports_from(checks, statuses, runs)
+    return str(compare["status"]), server, reports_from(checks, statuses, runs), runs_from(runs)
 
 
-def unfinished(required: Iterable[str], reports: Iterable[Report]) -> list[str]:
-    """Required contexts with a latest report still queued, running or pending."""
+def unfinished(
+    required: Iterable[str], reports: Iterable[Report], runs: Iterable[WorkflowRun] = ()
+) -> list[str]:
+    """Required contexts with a latest report still queued, running or pending, or still to come
+    from a workflow run that has not reported them yet (:func:`unreported`)."""
     wanted = set(required)
-    return sorted(
-        {r.context for r in latest_reports(reports) if r.context in wanted and r.is_unfinished()}
-    )
+    reports = list(reports)
+    running = {
+        r.context for r in latest_reports(reports) if r.context in wanted and r.is_unfinished()
+    }
+    running.update(context for context, _run in unreported(wanted, reports, runs)[0])
+    return sorted(running)
 
 
 def _at_least(minimum: int) -> Callable[[str], int]:
@@ -299,7 +451,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     deadline = time.monotonic() + args.wait_seconds
     while True:
         try:
-            compare, server, reports = read_server(args.repo, args.sha, args.branch)
+            compare, server, reports, runs = read_server(args.repo, args.sha, args.branch)
         except (
             RuntimeError,
             ValueError,
@@ -314,15 +466,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 1
         required = set(server) | set(in_file)
-        running = unfinished(required, reports)
+        running = unfinished(required, reports, runs)
         # A tag pushed minutes after a merge meets main's own push run still going. Wait for it
         # rather than refuse: the rule judges a finished run. But stop at once when something
         # waiting cannot fix has already failed, such as a commit that is not on main.
-        settled = verdict(compare, required, reports, still_running=running)
+        settled = verdict(compare, required, reports, still_running=running, runs=runs)
         left = deadline - time.monotonic()
         if not running or settled or left <= 0:
             break
-        print(f"waiting for {len(running)} required check(s) still running: {running}")
+        # Some waited contexts have no unfinished check. The gate waits on them for a workflow
+        # run still going, which may report them or not. So the line names the two kinds apart.
+        unfinished_now = {r.context for r in latest_reports(reports) if r.is_unfinished()}
+        checking = [c for c in running if c in unfinished_now]
+        in_run = [c for c in running if c not in unfinished_now]
+        print(
+            f"waiting for {len(running)} required context(s): with a check not finished: "
+            f"{checking}; with no latest report unfinished, held for a workflow run still going: "
+            f"{in_run}"
+        )
         time.sleep(min(args.poll_seconds, left))
 
     print(
@@ -330,13 +491,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"{len(required)} required context(s) ({len(set(server))} on the server, {len(in_file)} "
         f"in the file); {len(reports)} report(s) on the commit"
     )
-    problems = verdict(compare, required, reports)
+    problems = verdict(compare, required, reports, runs=runs)
     for problem in problems:
         print(f"::error::{problem}")
     if running and not settled:
+        # The same two kinds as the wait line: a context with no unfinished check is not running.
+        unfinished_now = {r.context for r in latest_reports(reports) if r.is_unfinished()}
+        checking = [c for c in running if c in unfinished_now]
+        in_run = [c for c in running if c not in unfinished_now]
         print(
-            f"::error::gave up after {args.wait_seconds}s waiting for {running}, still running. "
-            "Re-run the release once they finish."
+            f"::error::gave up after {args.wait_seconds}s waiting for {len(running)} required "
+            f"context(s): with a check not finished: {checking}; with no latest report "
+            f"unfinished, held for a workflow run still going: {in_run}. Re-run the release once "
+            "they finish."
         )
     if problems:
         print(

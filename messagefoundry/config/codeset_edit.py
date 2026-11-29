@@ -321,9 +321,10 @@ def rename_code_set(
                 ) from exc
             raise WiringError(f"{cause}. The code set was moved back to {home}") from exc
         except BaseException as cut:
-            # An interrupt (Ctrl-C, SystemExit) or an unexpected error. write_rename restores only
-            # what was cut off inside a write, so an interrupt after a write returned, or while
-            # its locks were released, can leave references naming the new table.
+            # An interrupt (Ctrl-C, SystemExit) or an unexpected error. write_rename restores what
+            # an interrupt inside or between its writes cut off, so one after the last write
+            # returned, or while its locks were released, can leave references naming the new
+            # table, as can a restore that failed.
             undo.settle(cut, maybe_left=None)
             raise
         if rewritten:
@@ -724,30 +725,48 @@ class _RenameUndo:
         from messagefoundry.config import impact
 
         old, new = self._old, self._new
+        head = (
+            f"cannot rename code set {old!r} to {new!r}: {self._failed_write(exc)} "
+            # The refusal under the wrapper, so a cause with no OS error is named by its own type.
+            f"({_cause_name(exc.__cause__ or exc)})"
+        )
         if not exc.unrestored:
-            # Every file was restored, so the write's own text is true; its paths go relative.
-            # A path the write's text names under the config dir that is no referencing file, such
+            if exc.failed is not None:
+                # A write failed and every file was restored: named as the other branches name it.
+                return None, f"{head}, and any reference written before it was restored"
+            # Nothing was written, so the write's own text is true; its paths go relative. A
+            # path the write's text names under the config dir that is no referencing file, such
             # as an edit lock's, goes relative by the config dir's own prefix.
             return None, self._relative(str(exc))
         # A file the write could not restore, read again: one that holds the bytes the plan read
         # names the old table after all, and one that cannot be read counts as left.
         unrestored = set(exc.unrestored)
-        still_new = [f for f in impact.rewritten_files(self._prepared) if f in unrestored]
+        rewritten = impact.rewritten_files(self._prepared)
+        still_new = [f for f in rewritten if f in unrestored]
         if still_new:
             # A reference that may be left naming the new table would lose it to a move back, so
-            # the code set stays. The error is named by its type only.
-            left, others = _reference_split(self._config_dir, self._prepared, still_new)
+            # the code set stays. The error is named by its type only. Every reference was just
+            # read: one that reads as the plan read it names the old table, and one changed
+            # otherwise, such as by another editor, is named apart (BACKLOG #5776).
+            changed = [f for f in rewritten if f not in unrestored]
+            left = _reference_split(self._config_dir, self._prepared, still_new)[0]
+            others = _reference_split(self._config_dir, self._prepared, rewritten)[1]
+            changed_text = (
+                f"; these changed otherwise or could not be read and may name either table: "
+                f"{_reference_split(self._config_dir, self._prepared, changed)[0]}"
+                if changed
+                else ""
+            )
             return WiringError(
-                f"cannot rename code set {old!r} to {new!r}: a reference write failed "
-                f"({_cause_name(exc)}), and these could not be restored and may still name "
+                f"{head}, and these could not be restored and may still name "
                 f"{new!r}: {left}. The code set stays as {_pair(self._dest, self._had_sidecar)}; "
-                f"these name {old!r}: {others}. Rewrite the references to one name by hand, and "
+                f"these name {old!r}: {others}{changed_text}. Rewrite the references to one name "
+                "by hand, and "
                 f"move the code set to match: to keep {old!r}, put it back as "
                 f"{_pair(self._src, self._had_sidecar)}"
             ), ""
         return None, (
-            f"cannot rename code set {old!r} to {new!r}: a reference write failed "
-            f"({_cause_name(exc)}); the files it reported unrestored still read as before "
+            f"{head}; the files it reported unrestored still read as before "
             f"the rename and name {old!r}: "
             f"{_reference_split(self._config_dir, self._prepared, exc.unrestored)[0]}"
         )
@@ -756,14 +775,18 @@ class _RenameUndo:
         """After ``cut``, an interrupt or an unexpected error once the table moved: read the
         references, and move the table back only when none is left rewritten, so table and
         references agree. A file left rewritten is one that no longer holds the bytes the plan
-        read, or cannot be read, by :func:`~messagefoundry.config.impact.rewritten_files`, the
+        read, or cannot be read, by :func:`~messagefoundry.config.impact.file_states`, the
         rule the failed-write path uses too. ``maybe_left`` is what a failed write reported
         unrestored, if it got that far: when the read itself is cut off, an empty one still moves
         the table back, and otherwise it is what the log names."""
         from messagefoundry.config import impact
 
+        # One read classifies each reference, so the decision and the log describe the same state,
+        # and a second cut can land in no further read (BACKLOG #5776).
+        states: dict[str, str] = {}
         try:
-            rewritten_left = impact.rewritten_files(self._prepared)
+            states = impact.file_states(self._prepared)
+            rewritten_left = [f for f, state in states.items() if state != "old"]
         except BaseException as reread:
             if maybe_left == []:
                 # The failed write reported no file left rewritten: it restored what it wrote, or
@@ -795,17 +818,11 @@ class _RenameUndo:
                 )
                 return
         if rewritten_left:
-            left, others = _reference_split(self._config_dir, self._prepared, rewritten_left)
-            _log.error(
-                "code set rename %s: %s left naming %r, so the code set stays as %s; these still "
-                "name %r: %s",
-                _stopped(cut),
-                left,
-                self._new,
-                _pair(self._dest, self._had_sidecar),
-                self._old,
-                others,
-            )
+            # A file another editor changed since the plan counts as left too, though nothing in
+            # the rename wrote it: the log names the files the rename wrote apart from those, which
+            # may name either table (BACKLOG #5776).
+            written = {f for f, state in states.items() if state == "new"}
+            self._log_left(cut, rewritten_left, written)
             return
         try:
             _move_with_sidecar(
@@ -830,6 +847,34 @@ class _RenameUndo:
                 self._new,
                 _pair(self._src, self._had_sidecar),
             )
+
+    def _log_left(self, cut: BaseException, left: list[str], written: set[str]) -> None:
+        """The ERROR line for a settle that keeps the table under the new name: the files ``left``
+        rewritten that hold the rename's bytes (``written``), the rest of ``left``, and the files
+        that read the old name, each config-relative."""
+
+        def rel(files: list[str]) -> str:
+            return _reference_split(self._config_dir, self._prepared, files)[0] or "none"
+
+        _log.error(
+            "code set rename %s, so the code set stays as %s; rewritten to name %r: %s; changed "
+            "otherwise or unreadable, and may name either table: %s; these still "
+            "name %r: %s",
+            _stopped(cut),
+            _pair(self._dest, self._had_sidecar),
+            self._new,
+            rel([f for f in left if f in written]),
+            rel([f for f in left if f not in written]),
+            self._old,
+            _reference_split(self._config_dir, self._prepared, left)[1],
+        )
+
+    def _failed_write(self, exc: RenameWriteError) -> str:
+        """Which reference write failed, config-relative, so the message names no host path
+        (BACKLOG #5776)."""
+        if exc.failed is None:
+            return "a reference write failed"
+        return f"writing the reference {_config_rel(self._config_dir, exc.failed)} failed"
 
     def _relative(self, text: str) -> str:
         """``text`` with each referencing file's path, as the write names it, made

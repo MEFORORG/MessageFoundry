@@ -471,7 +471,15 @@ SITES: dict[str, Site] = {
         REVIEWED,
         "A listed file's name onto its folder's strict resolution, built only to compare against "
         "the root; nothing is opened through it. Under the Windows folder-swap race a file read "
-        "through a link can still read as inside: see the `_inside` docstring.",
+        "there is also judged by its open handle's final path (`FileSink._read`); an entry "
+        "recorded unread is judged by this path alone: see the `_inside` docstring.",
+    ),
+    "harness/sinks/file.py::FileSink.records.visit": Site(
+        1,
+        REVIEWED,
+        "The resolved root joined with a listed file's components below the sink directory, "
+        "built only to compare a read file's open-handle final path against on Windows "
+        "(`_same_path`); nothing is opened through it.",
     ),
     # --- messagefoundry/ ---
     "messagefoundry/__main__.py::_cert_import": Site(3, OPERATOR, _CERT_OUT),
@@ -665,7 +673,13 @@ SITES: dict[str, Site] = {
         "joined name and reads its link target; no file's contents are read or written through "
         "any of the three (vault BACKLOG #2596, #6654).",
     ),
-    "messagefoundry/config/wiring.py::config_source_trust_paths": Site(
+    "messagefoundry/config/wiring.py::_folded_as_opened": Site(
+        1,
+        REVIEWED,
+        "Each name of the operator's own config path joined back on after a '..' is folded, to "
+        "name which folders are above the config directory; nothing is opened through it.",
+    ),
+    "messagefoundry/config/wiring.py::_config_source_trust_lists": Site(
         3,
         REVIEWED,
         "Fixed names under the operator's config directory, built only to list, stat or read the "
@@ -988,10 +1002,11 @@ SITES: dict[str, Site] = {
         1, OPERATOR, "A fixed SQLite sidecar suffix on the operator's store path."
     ),
     "messagefoundry/transports/database.py::_capath_folder_clear": Site(
-        1,
+        2,
         OPERATOR,
         "A name from listing the sslcapath folder the operator configured, joined to judge the "
-        "entry before the driver is given that folder.",
+        "entry before the driver is given that folder; and that relative folder joined to the "
+        "engine's working directory, only to read the last name its walk ends on.",
     ),
     "messagefoundry/transports/database.py::_libpq_homes": Site(
         3,

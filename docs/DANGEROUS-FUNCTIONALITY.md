@@ -943,7 +943,7 @@ administrator rights. What each one grants or changes:
 | `uninstall-service.ps1` | Removes the service. With `-RemoveLogonRight`, rewrites local security policy with `secedit` again, to take "Log on as a service" back, working in a new administrator-only folder under the Windows folder's `Temp`. With `-RemoveAccountAces`, removes the account's permission entries from the data and config directories. |
 | `install-net-helper.ps1` | Registers `mefor-net-helper` (ADR 0056) as a service running as LocalSystem. It listens on the named pipe `\\.\pipe\mefor-net-helper` and adds or removes one floating IP address by running `netsh`. |
 | `uninstall-net-helper.ps1` | Removes the helper service. With `-ReleaseAddress`, first asks the helper to remove the floating address from this machine. |
-| `import-db-ca.ps1` | Adds the CA certificates in one file to the machine stores `Cert:\LocalMachine\Root` and `Cert:\LocalMachine\CA`. Which CA goes where, and what each store is a trust anchor for, is in [`DEPLOY-SERVER-DB.md`](DEPLOY-SERVER-DB.md) section 5.2. Refuses the whole file if, at least, any certificate in it is not a CA or carries a private key, or the file holds no self-signed root. With `-WhatIf` it only shows what it would add, and runs without administrator rights. |
+| `import-db-ca.ps1` | Adds the CA certificates in one file to the machine stores `Cert:\LocalMachine\Root` and `Cert:\LocalMachine\CA`. Which CA goes where, and what each store is a trust anchor for, is in [`DEPLOY-SERVER-DB.md`](DEPLOY-SERVER-DB.md) section 5.2. What makes it refuse the whole file and import nothing is stated once, in the help block at the top of the script. With `-WhatIf` it only shows what it would add, and runs without administrator rights. |
 | `measure-store-access.ps1` | A measurement script, in the assessment's operator-run scope. [`ASVS-ASSESSMENT-METHOD.md`](ASVS-ASSESSMENT-METHOD.md) section 2 puts this folder in by its scope sentence, and names this script in by owner ruling of 2026-10-05. It measures whether the service account and the operator can both open one store; it is not a deployment step. It installs and uninstalls the service, and deletes the `-DataDir` it is given before it starts. Run it only on a disposable host: with its default `-ServiceName`, it would take over and then remove an engine service installed under that name. It also runs `python` from `PATH` while elevated. Unless `-AppExe` names another, it also takes the `messagefoundry` command from `PATH` (`Get-Command messagefoundry`) and runs it while elevated, at least for `gen-key`, which mints the run's store key, and `protect-key`, which writes the service's key file. The `python` probe starts import the engine's own code from whatever install that `python` finds, whatever `-AppExe` says. In the CI job `windows-service-smoke`, whose install step installs the engine editable, both are the checkout's. The installer's check of the engine install ([`SERVICE.md`](SERVICE.md), *Install the engine where only administrators can write*) never covers the `python` starts, and covers `protect-key` only when `-AppExe` names the launcher it checks; `gen-key` runs before the installer does. So whoever could write a folder on `PATH`, or the install those commands load, would run code as administrator and would see the store key. The `protect-key` start is handed that store key in its environment, as `MEFOR_STORE_ENCRYPTION_KEY`, which is cleared after it exits. So are at least the `python` probe starts that screen the password and provision the administrator. Those starts and the probe start that signs in are also handed, as `MEFOR_W0_ADMIN_PASSWORD`, the synthetic administrator password, or for the screen each candidate it tries. Without `-AppExe`, the service itself runs the engine in the installer's default install root, not the `PATH` `messagefoundry`. It runs NSSM only by full path, from the `-NssmDir` it hands the installer, so it runs the copy the installer checked. The CI job `windows-service-smoke`, which runs this script, runs NSSM the same way. |
 
 **The run-as account is the setting to look at hardest.** `install-service.ps1` defaults to a
@@ -1164,8 +1164,8 @@ names, meant to be de-identified first, and `reconcile/capture.py` records whate
 sends it. So what the harness carries is only as clean as what its operator gives it.
 
 It holds at least four of the classes above, and one of its own. This section is a floor, not a
-full list. No harness module imports `ctypes`, or an archive or compression library, itself. That
-is a claim about imports only. At least `sinks/dimse.py` inflates a compressed data set a peer
+full list. No harness module imports an archive or compression library itself. That is a claim
+about imports only. At least `sinks/dimse.py` inflates a compressed data set a peer
 sends it, through the engine's own bounded inflate helper.
 
 **Process starts.** 8 harness modules start a process, each from an argument list:
@@ -1228,6 +1228,12 @@ real messages, so never point one at them.
   code runs. What holds it is the permissions on the folder the harness is installed in, and
   nothing else.
 - `acceptance/probes.py` imports `pyodbc`, by a name fixed in the code, to list the ODBC drivers.
+
+**Native library calls.** 1 harness module imports `ctypes`:
+
+- `sinks/file.py` loads `kernel32` by name, on Windows only, and calls its
+  `GetFinalPathNameByHandleW` on the handle of each file it has read, to judge the file by where
+  that handle really is. It passes the call a buffer it sizes itself, and reads no other symbol.
 
 **Config modules.** 1 harness module calls the engine's config loader in its own process:
 
@@ -1357,9 +1363,9 @@ reads the code and fails when one of these no longer matches it:
   when a file its `innerHTML` sentence names is missing or writes no HTML into its page;
 - section 10: the count of HTML writes. It also checks that the console's Python starts no
   process, imports no `ctypes` or archive library, and imports nothing by name;
-- section 11: the harness's process-start table and its form column, the import-by-name list and
-  the config-loader list, each with its count, and the parser table. A new `ctypes` or archive
-  import under `harness/` fails too. So does a new assignment to an attribute of an imported
+- section 11: the harness's process-start table and its form column, the import-by-name list,
+  the config-loader list and the native-library list, each with its count, and the parser table. A
+  new archive import under `harness/` fails too. So does a new assignment to an attribute of an imported
   module, or one the section does not name.
 
 The checks read TypeScript and JavaScript by pattern, so a call named in a trailing comment counts.

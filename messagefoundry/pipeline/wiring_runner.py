@@ -130,6 +130,7 @@ from messagefoundry.config.wiring import (
     refuse_capture_conflicts,
     refuse_raw_declarations,
     refuse_resolved_verify_off,
+    refuse_unnamed_connection_refs,
     refuse_unresolved_hop_flags,
     resolve_env_settings,
     resolve_listener_binding,
@@ -4718,8 +4719,9 @@ class RegistryRunner:
         hold F2). Raises as that method does: anything else that reaches here, which the build's
         own normaliser never saw, is a :class:`WiringError` too, so the route's ``except
         WiringError`` stays exhaustive and records it as a refused build (Lander hold 6703229134,
-        item 2). A build the executor never began runs on the loop instead (Lander hold
-        6730392844, item 3)."""
+        item 2). A build the executor never began runs on a thread of its own instead, or on
+        the loop when that thread's start raises, as :func:`_build_off_loop` states (Lander
+        hold 6730392844, item 3; BACKLOG #5747)."""
         direction, build = self._test_connector_build(name)
         try:
             return direction, await _build_off_loop(self._hop_posture, build)
@@ -7619,12 +7621,17 @@ class RegistryRunner:
 
         The sessions leave tracking before the hop, so a refused hop or a cancelled caller must
         not drop them unclosed with their worker children alive (BACKLOG #5755, item 4). A default
-        executor that refuses the hop closes them on a thread of its own, or on the loop when no
-        thread can start (:func:`~messagefoundry.threadhop.to_thread_or_loop`). The close runs in a
-        tracked task, so a cancellation of the caller stops only the wait, and
-        :meth:`_teardown_body` waits for it. At least one case still drops them: a close still
-        queued behind a hung pool when a demotion abandons it and a later SHUTDOWN cancels it. A
-        session whose close raises is logged by type and the rest are still closed."""
+        executor that refuses the hop closes them on a thread of its own, or on the loop when
+        that thread's start raises a ``RuntimeError``
+        (:func:`~messagefoundry.threadhop.to_thread_or_loop`). The close runs in a tracked task,
+        so a cancellation of the caller stops only the wait, and :meth:`_teardown_body` waits for
+        it. At least two cases still drop them: a close still queued behind a hung pool when a
+        demotion abandons it and a later SHUTDOWN cancels it, and a fallback thread whose start
+        raises another fault, at least a ``MemoryError``, before it began. On a refused submit
+        that fault raises out of this method, and so out of :meth:`_teardown_body`, and where the
+        executor cancelled or failed the queued close it strands this wait (docs/SECURITY.md, the
+        refused-executor hop list). A session whose close raises is logged by type and the rest
+        are still closed."""
         if not self._sandbox_sessions:
             return
         sessions = list(self._sandbox_sessions.values())
@@ -9093,15 +9100,16 @@ class RegistryRunner:
         2815, hold F2). What the build reads from this runner is read here, on the loop, first
         (:meth:`_build_check_call`), and the one write the build makes to ``registry``, the
         idempotent :func:`apply_sync_reply_capture_implication`, is made here too, so the thread
-        repeats it as a no-op. A check the executor never began runs on the loop instead, with a
-        WARNING (:func:`_build_off_loop`); one that began and then failed raises."""
+        repeats it as a no-op. A check the executor never began runs on a thread of its own
+        instead, or on the loop when that thread's start raises, with a WARNING, as
+        :func:`_build_off_loop` states; one that began and then failed raises."""
 
         def prepare() -> Callable[[], None]:
             apply_sync_reply_capture_implication(registry)
             return self._build_check_call(registry, env_values, now)
 
         # Prepared here, on the loop; only the builds run in the thread, through the connector
-        # builds' own hop, so a check the executor never began runs on the loop instead (Lander
+        # builds' own hop, so a check the executor never began has the same fallback (Lander
         # hold 6733221092, item 2).
         check = _normalised_build_failure(prepare)()
         await _build_off_loop(self._hop_posture, check, what="connector build check")
@@ -15605,13 +15613,16 @@ def check_intake_budgets(source: Source, name: str, written: Mapping[str, Any]) 
         _intake_budget(source.settings, knob, name, written)
 
 
-def _refuse_declared_settings(settings: Mapping[str, Any], where: str) -> None:
+def _refuse_declared_settings(
+    settings: Mapping[str, Any], where: str, *, direction: Literal["inbound", "outbound"]
+) -> None:
     """What a connection's declaration refuses in its transport settings, run again at its build on
     the settings as declared (vault BACKLOG #8253 item 2; :func:`refuse_bool_literals` says why).
     The raw declaration keys first, as at declaration, so such a key is named as misplaced rather
     than as a bad value."""
     refuse_raw_declarations(settings, where)
     refuse_bool_literals(settings, where)
+    refuse_unnamed_connection_refs(settings, where, direction=direction)
 
 
 def _source_config(
@@ -15620,7 +15631,9 @@ def _source_config(
     env_values: Mapping[str, Any],
     trust_anchor_policy: TrustAnchorPolicy | None = None,
 ) -> Source:
-    _refuse_declared_settings(ic.spec.settings, f"inbound connection {ic.name!r}")
+    _refuse_declared_settings(
+        ic.spec.settings, f"inbound connection {ic.name!r}", direction="inbound"
+    )
     # Then resolve any env() references (a missing value raises WiringError here, before bind).
     settings = resolve_env_settings(
         ic.spec.settings, env_values, connection=inbound_record_name(ic.name)
@@ -15778,7 +15791,9 @@ def _dest_config(
     # all three. `messagefoundry dryrun` builds no connector, so it never reaches here.
     # A raw declaration key is refused, not stripped by the mirror below, which would drop the
     # author's declaration with no word (vault BACKLOG #8253 item 2).
-    _refuse_declared_settings(oc.spec.settings, f"outbound connection {oc.name!r}")
+    _refuse_declared_settings(
+        oc.spec.settings, f"outbound connection {oc.name!r}", direction="outbound"
+    )
     settings = resolve_env_settings(oc.spec.settings, env_values, connection=oc.name)
     # Owner ruling 2026-09-24: the hop attestation is the outbound's typed field, never a transport
     # setting. Refuse a raw attestation pair, then mirror a declared one for the settings-driven
@@ -15867,21 +15882,44 @@ async def _build_off_loop[T](
     and E). The build is held by a thread
     future and not by a task, so the loop's shutdown cancel, which reaches every task, cannot drop
     what it builds (Lander hold 6698688363, item 5). As in :func:`asyncio.to_thread`, the thread
-    runs in the default executor, in a copy of the caller's context.
+    runs in the default executor, except on the fallback below, and always in a copy of the
+    caller's context.
 
-    A build the executor never began, because it refused the work at submit (shut down, a broken
-    pool, or no thread it could start) or cancelled or failed it while queued, runs on the loop
-    instead, as every build did before builds left the loop, with a WARNING naming the cause. So
-    an executor fault at this hop never leaves a connector unbuilt (Lander hold 6730392844, item
-    3). ``run()`` never began in those cases, so nothing is built twice. A reload's build check
-    comes through here too (:meth:`RegistryRunner.build_check_off_loop`, ``what`` naming it in
+    A build the executor never began, because it refused the work at submit with a
+    ``RuntimeError`` (shut down, a broken pool, or no thread it could start) or cancelled or
+    failed it with an ``Exception`` while queued, runs on a daemon
+    thread of its own instead, so it stays off the loop, with a WARNING naming the cause and where
+    it runs (BACKLOG #5747). When that thread's start raises, whether or not the thread began, the
+    loop builds it, unless a thread that began has already taken it; that is how every build ran
+    before builds left the loop, and it blocks the loop while it builds. So such a fault from the
+    executor at this hop never leaves a connector unbuilt (Lander hold 6730392844, item 3).
+    ``run()`` never began in those cases, and each build has one claim, so of the executor, the
+    fallback thread and the loop at most one builds it, even when a thread start raised after its
+    thread began, at least a ``MemoryError``, and the loop runs it too (BACKLOG #5747); the caller
+    then awaits whichever of them builds it. The WARNING comes before any
+    on-loop build runs. When a thread start raised, it comes once the build is claimed, so it names
+    whichever of the thread and the loop took it; when the thread started, it comes as the
+    thread starts, and may come before the thread claims the build. A caller cancelled while the
+    fallback thread builds is treated as one cancelled while a worker builds: the build finishes and
+    what it built is closed. The fallback thread is a daemon that the loop's shutdown does not
+    join, unlike the default executor's threads, so a fallback build whose caller the shutdown
+    cancels and which finishes only after its loop closed is not closed: it is logged as one
+    that may not be closed, as any abandoned build is when its loop is not running. A fallback
+    build whose caller was not cancelled, and which finishes after its loop closed, before that
+    caller took it, is logged at WARNING too, since that caller can never resume to take it; one
+    whose loop is stopped but not closed is not, since a stopped loop can run again. A reload's
+    build check comes through here too (:meth:`RegistryRunner.build_check_off_loop`, ``what`` naming it in
     the WARNING), so it has the same fallback (Lander hold 6733221092, item 2). Some other hops
     a reload makes take it through :func:`~messagefoundry.threadhop.to_thread_or_loop`, which
     closes nothing on a cancellation (BACKLOG #5755); docs/SECURITY.md names them, and at least
     one that does not have it. A build still queued
-    behind a busy or hung pool has not been refused, so the caller waits for it. A build the pool
-    queued before it failed to start a thread is cancelled first, or, if a worker already took
-    it, awaited, and its own result or refusal is the answer. A build that began and then failed
+    behind a busy or hung pool has not been refused, so the caller waits for it. When the pool
+    queued the build and then raised a ``RuntimeError`` at submit, failing to start a thread, the
+    build is cancelled first, or, if a worker already took it, awaited, and its own result or
+    refusal is the answer. Any other exception at submit, at least a ``MemoryError`` from the
+    pool's own thread start, fails the hop: no fallback runs and the queued build is not
+    cancelled, so a worker that takes it later may still build it, with nothing left to take or
+    close what it built. A build that began and then failed
     raises its own error. A fault in the WARNING itself, such as a raising log filter, never
     stops or strands the build (Lander hold 6733221092, item 1)."""
 
@@ -15891,23 +15929,106 @@ async def _build_off_loop[T](
 
     loop = asyncio.get_running_loop()
     context = contextvars.copy_context()
+
+    # Set once the caller's cancellation hands what the build makes to _close_abandoned_build, so a
+    # fallback thread that finishes with its loop closed does not log it a second time.
+    abandoned = False
+    # Set once the caller has taken what the build made, so a fallback thread that sees its loop
+    # closed only after the caller resumed, as at the end of ``asyncio.run``, logs nothing.
+    delivered = False
+
+    def runner(
+        into: concurrent.futures.Future[T],
+    ) -> tuple[Callable[[], bool], Callable[[], None]]:
+        # One claim per build. Of the runs that can race for it, at least the fallback thread and
+        # the loop when a thread start raised after its thread began, at most one takes it and
+        # builds, in the caller's context; the caller awaits the one that builds. claim() is
+        # False for a run that lost the build, or found it cancelled while queued.
+        lock = threading.Lock()
+
+        def claim() -> bool:
+            return lock.acquire(blocking=False) and into.set_running_or_notify_cancel()
+
+        def build_claimed() -> None:
+            try:
+                result = context.run(stamped)
+            except BaseException as exc:  # noqa: BLE001 - handed to the awaiting caller
+                into.set_exception(exc)
+            else:
+                into.set_result(result)
+
+        return claim, build_claimed
+
+    def on_own_thread(
+        claim: Callable[[], bool],
+        build_claimed: Callable[[], None],
+        into: concurrent.futures.Future[T],
+    ) -> Callable[[], None]:
+        # The fallback thread is a daemon the loop's shutdown does not join, so its build can
+        # finish after the loop closed, where its caller can never resume to take what it built.
+        # That is logged. A loop that is only stopped is not, since it can run again, as between
+        # ``asyncio.run``'s last passes, and its caller then takes the build or, cancelled, hands
+        # it to _close_abandoned_build. The loop is read before ``abandoned`` and ``delivered``: a
+        # caller resumes only while its loop runs, so a loop read as closed with both still unset
+        # afterwards means the caller had done neither when the loop closed.
+        def target() -> None:
+            if not claim():
+                return  # the loop took the build
+            build_claimed()
+            if loop.is_closed() and not abandoned and not delivered:
+                _warn_undelivered_build(into)
+
+        return target
+
+    def fall_back(
+        claim: Callable[[], bool],
+        build_claimed: Callable[[], None],
+        into: concurrent.futures.Future[T],
+        fault: BaseException | None,
+    ) -> None:
+        # Build what the executor never began on a thread of its own, or on the loop when the
+        # thread start raises, unless a thread that began anyway took the build first. Neither
+        # the thread start (_start_build_thread) nor the WARNING (_warn_build_fault) raises an
+        # Exception, and the on-loop build is in a finally, so even a BaseException from either
+        # still builds it, rather than leaving ``into`` pending with its caller waiting forever
+        # while it holds the reload lock (Lander hold 6733221092, item 1). When the start raised,
+        # the claim is taken before the WARNING, so the WARNING names where the build runs, the
+        # thread when a start that raised began anyway; a thread that started claims the build
+        # itself, perhaps after the WARNING. Either way the WARNING comes before any on-loop
+        # build.
+        started = False
+        no_thread: BaseException | None = None
+        try:
+            no_thread = _start_build_thread(on_own_thread(claim, build_claimed, into))
+            started = no_thread is None
+        except BaseException as start_fault:
+            no_thread = start_fault
+            raise
+        finally:
+            took = not started and claim()
+            try:
+                _warn_build_fault(
+                    loop,
+                    what,
+                    fault,
+                    no_thread=no_thread,
+                    began_anyway=not started and not took,
+                )
+            finally:
+                if took:
+                    build_claimed()
+
     built: concurrent.futures.Future[T] = concurrent.futures.Future()
+    claim, build_claimed = runner(built)
 
     def run() -> None:
-        if not built.set_running_or_notify_cancel():
-            return  # cancelled while queued: nothing is built
-        try:
-            result = context.run(stamped)
-        except BaseException as exc:  # noqa: BLE001 - handed to the awaiting caller, not swallowed
-            built.set_exception(exc)
-        else:
-            built.set_result(result)
+        if claim():
+            build_claimed()
 
     def settle(queued: asyncio.Future[None]) -> None:
         # A work item the executor cancelled or failed before run() began leaves ``built`` pending;
-        # build it here, on the loop, so the caller is not left waiting. The fault is read even
-        # when ``built`` is already done, so asyncio never logs it as an exception that was never
-        # retrieved.
+        # build it now, so the caller is not left waiting. The fault is read even when ``built`` is
+        # already done, so asyncio never logs it as an exception that was never retrieved.
         exc = None if queued.cancelled() else queued.exception()
         if built.done():
             return
@@ -15915,40 +16036,65 @@ async def _build_off_loop[T](
             built.set_exception(exc)  # a BaseException that is not an Exception passes through
             return
         # Only the executor cancels or fails ``queued`` with run() not begun, so this is never the
-        # build's own failure. The WARNING never raises an Exception (_warn_build_fault), so a
-        # raising log filter neither leaves ``built`` pending, with its caller waiting forever
-        # while it holds the reload lock, nor becomes the context of a refusal the build raises;
-        # run() is in the finally as well (Lander hold 6733221092, item 1).
-        try:
-            _warn_build_fault(loop, what, exc)
-        finally:
-            run()
+        # build's own failure, nor the context of a refusal the build raises.
+        fall_back(claim, build_claimed, built, exc)
 
+    # What the caller awaits, and for a refused submit, the executor's fault.
+    awaited = built
+    refusal: RuntimeError | None = None
     try:
         queued = loop.run_in_executor(None, run)
     except RuntimeError as exc:  # the executor was shut down, or its pool is broken
         # A pool can queue the work item and then fail to start a thread for it, so a later
         # dequeue must find the build cancelled and build nothing, since it is built below.
-        refused = built.cancel()
-        if refused:
-            _warn_build_fault(loop, what, exc)
+        if built.cancel():
+            awaited = concurrent.futures.Future()
+            refusal = exc
         else:
             # A worker already took it, so the build's own outcome is the answer, awaited below
             # (Lander hold 6704342060, item 2). The fault is logged, since nothing else reports it.
-            _warn_build_fault(loop, what, exc, taken=True)
+            _warn_build_fault(loop, what, exc, no_thread=None, taken=True)
     else:
-        refused = False
         queued.add_done_callback(settle)
-    if refused:
+    if refusal is not None:
         # Outside the handler, so a refusal the build raises does not carry the executor's fault
-        # as its context into the tracebacks that log it.
-        return context.run(stamped)
+        # as its context into the tracebacks that log it. A BaseException out of the fallback
+        # leaves this caller, so what the fallback built is closed rather than dropped.
+        try:
+            fall_back(*runner(awaited), awaited, refusal)
+        except BaseException:
+            abandoned = True
+            awaited.add_done_callback(functools.partial(_close_abandoned_build, loop))
+            raise
     try:
         # Not shielded: a cancelled caller cancels this wrapper, which cancels a build still queued.
-        return await asyncio.wrap_future(built, loop=loop)
+        result = await asyncio.wrap_future(awaited, loop=loop)
     except asyncio.CancelledError:
-        built.add_done_callback(functools.partial(_close_abandoned_build, loop))
+        abandoned = True
+        awaited.add_done_callback(functools.partial(_close_abandoned_build, loop))
         raise
+    delivered = True
+    return result
+
+
+def _start_build_thread(run: Callable[[], None]) -> Exception | None:
+    """Start ``run`` on a daemon thread of its own, for a build the executor never began
+    (:func:`_build_off_loop`). ``None`` when ``start()`` returned; otherwise the Exception it
+    raised, whether or not its thread began, which the WARNING from :func:`_warn_build_fault`
+    then names.
+
+    It never raises an Exception, so a thread that cannot be created, at least for lack of a
+    thread or of memory, leaves the build to run on the loop rather than stranding its caller.
+    Any Exception counts, a programming error in the construction included, since stranding
+    the caller is worse than a build on the loop that the WARNING reports. A start can raise
+    after its thread began, at least a ``MemoryError`` while it waits for the thread to report
+    in, so a fault can be answered for a thread that runs; the build's one claim in
+    :func:`_build_off_loop` then keeps the loop from building it a second time."""
+    try:
+        threading.Thread(target=run, name="connector-build-fallback", daemon=True).start()
+    except Exception as exc:  # noqa: BLE001 - named in the WARNING; the build runs on the loop
+        return exc
+    return None
 
 
 def _warn_build_fault(
@@ -15956,11 +16102,16 @@ def _warn_build_fault(
     what: str,
     fault: BaseException | None,
     *,
+    no_thread: BaseException | None,
+    began_anyway: bool = False,
     taken: bool = False,
 ) -> None:
     """Log the WARNING :func:`_build_off_loop` gives for an executor ``fault`` (``None`` for a
-    cancellation) that met ``what``: that the build runs on the loop instead, or, when ``taken``,
-    that a worker already took it and its own outcome stands.
+    cancellation) that met ``what``: where the build runs instead, on a thread of its own or,
+    when ``no_thread`` names the fault its thread start raised, on the event loop, unless
+    ``began_anyway`` says that thread began all the same and took the build, or, when ``taken``,
+    that a worker already took it and its own outcome stands. ``no_thread`` has no default,
+    so no caller claims a thread by omission.
 
     It never raises an Exception, so the WARNING never stops or strands the build it announces
     (Lander hold 6733221092, item 1). A fault in it, such as a raising log filter, goes to
@@ -15976,9 +16127,25 @@ def _warn_build_fault(
                 what,
                 cause,
             )
+        elif no_thread is not None and began_anyway:
+            log.warning(
+                "the executor never began a %s, so it runs on its own thread, which began although "
+                "its start raised (%s): %s",
+                what,
+                safe_exc(no_thread),
+                cause,
+            )
+        elif no_thread is not None:
+            log.warning(
+                "the executor never began a %s, so it runs on the event loop, since its thread "
+                "start raised (%s): %s",
+                what,
+                safe_exc(no_thread),
+                cause,
+            )
         else:
             log.warning(
-                "the executor never began a %s, so it runs on the event loop: %s", what, cause
+                "the executor never began a %s, so it runs on its own thread: %s", what, cause
             )
     except Exception as log_fault:  # noqa: BLE001 - reported to the loop's handler below
         log_fault.__suppress_context__ = True
@@ -15991,6 +16158,31 @@ def _warn_build_fault(
                     "exception": log_fault,
                 }
             )
+
+
+def _warn_undelivered_build(work: concurrent.futures.Future[Any]) -> None:
+    """Log the connector ``work`` built on a fallback thread whose loop had closed when the build
+    finished, for a caller that had neither taken it nor been cancelled (:func:`_build_off_loop`):
+    that caller can never resume to take it, and no close can be handed to a closed loop, so it
+    is never closed. A build that failed, or made no connector, built nothing to close."""
+    built = _built_connector(work)
+    if built is not None:
+        log.warning(
+            "a %s built on its own thread may not reach its caller or be closed: its loop is "
+            "not running",
+            type(built).__name__,
+        )
+
+
+def _built_connector(
+    work: concurrent.futures.Future[Any],
+) -> DestinationConnector | SourceConnector | None:
+    """The connector the finished build ``work`` made, or ``None`` when it was cancelled, failed
+    or made something else, such as a build check, so it built nothing to close."""
+    if work.cancelled() or work.exception() is not None:
+        return None
+    built = work.result()
+    return built if isinstance(built, (DestinationConnector, SourceConnector)) else None
 
 
 #: Close tasks for connectors whose build finished after its caller was cancelled, held so the
@@ -16007,15 +16199,12 @@ def _close_abandoned_build(
     ``loop``. A loop that is not running, closed or stopped and not yet closed, may never run the
     close, so that is logged rather than passed over silently, and the close is still queued on a
     loop that is not closed, in case it runs again (Lander hold 6703229134, item 1)."""
-    if work.cancelled() or work.exception() is not None:
+    built = _built_connector(work)
+    if built is None:
         return
-    built = work.result()
-    if isinstance(built, DestinationConnector):
-        close: Callable[[], Awaitable[None]] = built.aclose
-    elif isinstance(built, SourceConnector):
-        close = built.stop
-    else:
-        return
+    close: Callable[[], Awaitable[None]] = (
+        built.aclose if isinstance(built, DestinationConnector) else built.stop
+    )
     running = loop.is_running()
     try:
         loop.call_soon_threadsafe(_start_abandoned_close, close)
@@ -16944,6 +17133,9 @@ def check_http_sync_reply(
     a ref with no default as missing.
     """
     settings = ic.spec.settings
+    # Before the lookup, whose refusal quotes the target: an env() set after the declaration would
+    # otherwise reach it as its repr, key and default included (BACKLOG #5966).
+    refuse_unnamed_connection_refs(settings, f"inbound connection {ic.name!r}", direction="inbound")
     reply_from = settings.get("reply_from")
     if not reply_from:
         return

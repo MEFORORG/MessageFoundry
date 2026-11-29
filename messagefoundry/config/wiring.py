@@ -81,7 +81,7 @@ from types import (
     MethodType,
     ModuleType,
 )
-from typing import Any, Final, Literal, NamedTuple, NoReturn, TypeIs, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, NoReturn, TypeIs, cast
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -135,6 +135,7 @@ from messagefoundry.config.snapshot import (
     config_py_files,
     is_missing_directory,
     read_config_snapshot,
+    unreadable_text,
 )
 from messagefoundry.connection_names import (
     CONNECTION_NAME_PATTERN,
@@ -171,6 +172,10 @@ from messagefoundry.secretscrub import (
     has_credential_like_segment,
     scrub_credentials,
 )
+from messagefoundry.urlscreen import HTTP_DEFAULT_PORTS
+
+if TYPE_CHECKING:
+    from messagefoundry.auth.anchor_path import WinSecurity
 
 __all__ = [
     "ConnectionSpec",
@@ -1409,12 +1414,14 @@ def DatabaseRef(
     checked by the build check (``messagefoundry check``'s build leg, reload) and at each sync, once
     resolved.
 
-    ``statement_timeout`` (whole seconds, ``0`` for no limit) bounds each statement call of the sync
-    (the execute, each fetch), not the statement or the pass, by the DATABASE connector's rule:
-    unset is :data:`~messagefoundry.config.models.DEFAULT_DB_STATEMENT_TIMEOUT`. A call that runs
-    past it fails that sync, the last-good snapshot stays, and a set never synced stays unloaded.
-    Some cases leave a call unbounded, at least ``0``; docs/CONNECTIONS.md, *The statement
-    timeout*, lists them. Checked when declared, like ``max_rows``.
+    ``statement_timeout`` (whole seconds, ``0`` for no limit), read by the DATABASE connector's rule
+    (unset is :data:`~messagefoundry.config.models.DEFAULT_DB_STATEMENT_TIMEOUT`), bounds the sync's
+    statement; docs/CONNECTIONS.md, *The statement timeout*, says how, and names at least the
+    cases it does not. A call the driver cuts with ``HYT00``, or a statement still running when
+    the wall-clock bound (the value plus 1 s) fires, fails that sync as
+    ``ReferenceStatementTimedOut``: the last-good snapshot stays, and a set never synced stays
+    unloaded. A statement that had already fetched its rows, or failed, before its cursor close
+    overran the bound keeps that outcome. Checked when declared, like ``max_rows``.
 
     A result that does not fit ``key_column`` and ``value_column`` fails the sync too, rather than
     replacing the last-good snapshot. At least these do: a named column the result lacks or holds
@@ -2006,6 +2013,47 @@ def _bool_literal_problems_in(settings: Mapping[str, Any]) -> Iterator[str]:
     for key, value in settings.items():
         if (bad := _bool_literal_problem(key, value)) is not None:
             yield bad
+
+
+#: The setting each connection direction names another connection in: (setting, kind it names,
+#: ADR). Build-check, the static graph and rename all read it as a name, so it must be a literal.
+#: Keyed by direction because a factory shared by both directions carries both keys, and the other
+#: direction's key is inert there (an MLLP inbound's reingress_to is never read).
+_CONNECTION_NAME_SETTINGS: dict[str, tuple[str, str, str]] = {
+    "outbound": ("reingress_to", "inbound", "ADR 0013"),
+    "inbound": ("reply_from", "outbound", "ADR 0154"),
+}
+
+
+def _unnamed_connection_ref_problem(
+    settings: Mapping[str, Any], direction: Literal["inbound", "outbound"]
+) -> str | None:
+    """The refusal :func:`refuse_unnamed_connection_refs` raises, without its location, or None."""
+    setting, kind, adr = _CONNECTION_NAME_SETTINGS[direction]
+    value = settings.get(setting)
+    # A blank string is off to every build-time reader, as on origin/main, so only a non-string
+    # (an env() reference) is refused here.
+    if value is not None and not isinstance(value, str):
+        return (
+            f"{setting} must be a non-empty {kind} name, written as a literal string "
+            f"(value withheld); env() is not accepted here ({adr})"
+        )
+    return None
+
+
+def refuse_unnamed_connection_refs(
+    settings: Mapping[str, Any], where: str, *, direction: Literal["inbound", "outbound"]
+) -> None:
+    """Refuse an outbound's ``reingress_to``, or an inbound's ``reply_from``, set to a non-string,
+    such as an ``env()`` reference. A blank string is not refused here.
+
+    Run at declaration, again by :meth:`Registry.graph_problems` on the loaded graph (which sees a
+    ``deployed=False`` connection, as build-check does not), and again at build, because the
+    settings dict stays mutable after the declaration returns. The message withholds the value: an
+    ``env()`` reference's repr carries its key and default (BACKLOG #5966)."""
+    problem = _unnamed_connection_ref_problem(settings, direction)
+    if problem is not None:
+        raise WiringError(f"{where}: {problem}")
 
 
 def refuse_bool_literals(settings: Mapping[str, Any], where: str) -> None:
@@ -7593,6 +7641,17 @@ class Registry:
         # Before the other rules: some read the same literals laxly, and validate raises only the
         # first problem, so a symptom would hide the bad literal (vault BACKLOG #3234).
         yield from self.bool_literal_problems()
+        # A module can set an env() on reingress_to / reply_from after the declaration refused one;
+        # build-check skips a deployed=False connection, so this is what refuses it there (#5966).
+        directions: tuple[tuple[Literal["inbound", "outbound"], Mapping[str, Any]], ...] = (
+            ("inbound", self.inbound),
+            ("outbound", self.outbound),
+        )
+        for direction, table in directions:
+            for cname, conn in table.items():
+                problem = _unnamed_connection_ref_problem(conn.spec.settings, direction)
+                if problem is not None:
+                    yield f"{direction} connection {cname!r}: {problem}"
         for _rename_kind, attribute, kind in CASE_TWIN_TABLES:
             for first, second in case_twins(getattr(self, attribute)):
                 yield (
@@ -9205,9 +9264,6 @@ class OAuthRequestAdvisories:
     not_compared: list[tuple[str, str]]
 
 
-_HTTP_DEFAULT_PORTS: Final = {"http": 80, "https": 443}
-
-
 def _wildcard_scope_tokens(scope: str) -> list[str]:
     """The tokens of a space-separated ``scope`` string that contain a ``*``.
 
@@ -9230,10 +9286,10 @@ def _http_origin(value: str) -> tuple[str, str, int] | None:
     the authority, which :func:`_split_address` refuses whole; the caller names that as not compared.
     """
     parsed = _split_address(value)
-    if parsed is None or parsed[0] not in _HTTP_DEFAULT_PORTS:
+    if parsed is None or parsed[0] not in HTTP_DEFAULT_PORTS:
         return None
     scheme, host, port = parsed
-    return scheme, host.rstrip("."), int(port) if port else _HTTP_DEFAULT_PORTS[scheme]
+    return scheme, host.rstrip("."), int(port) if port else HTTP_DEFAULT_PORTS[scheme]
 
 
 def _origin_label(origin: tuple[str, str, int]) -> str:
@@ -9632,6 +9688,10 @@ def build_inbound_connection(
                 "ack_mode must be NONE"
             )
     _check_metadata(name, metadata)
+    # ADR 0154 D4: an env() reply_from would load and then always fail build-check (BACKLOG #5966).
+    refuse_unnamed_connection_refs(
+        spec.settings, f"inbound connection {name!r}", direction="inbound"
+    )
     # Listen sources bind an interface and can carry a per-connection bind_address + peer-IP allowlist.
     # DIMSE (the C-STORE SCP) and X12 are listeners like MLLP/TCP — all bind an interface.
     listens = spec.type in (
@@ -10061,9 +10121,12 @@ def build_outbound_connection(
     # capture-validity guards below also gate a re-ingress declaration; the cross-registry check that
     # reingress_to names an existing Loopback() inbound runs in build_check_registry (it sees the whole
     # registry). A re-ingress on FILE/REMOTEFILE therefore fails with the "no synchronous response" error.
+    refuse_unnamed_connection_refs(
+        spec.settings, f"outbound connection {name!r}", direction="outbound"
+    )
     reingress_to = spec.settings.get("reingress_to")
     if reingress_to is not None:
-        if not isinstance(reingress_to, str) or not reingress_to.strip():
+        if not reingress_to.strip():  # a str here; refused at declaration as on origin/main
             raise WiringError(
                 f"outbound connection {name!r}: reingress_to must be a non-empty inbound name (ADR 0013)"
             )
@@ -10374,14 +10437,19 @@ _BYTECODE_CACHE_DIR = "__pycache__"
 def config_source_trust_paths(
     directory: Path, *, refuse: Callable[[str], None] | None = None
 ) -> list[Path]:
-    """Every path in ``directory`` whose writer could change what a load of it runs or reads.
+    """Every path in ``directory`` whose writer could change what a load of it runs or reads, that
+    the config-source policy judges: the list a caller may hand :func:`_check_trusted_paths` as its
+    ``paths``. The folders above a link's paths are not on it, since another rule judges them;
+    :func:`_config_source_trust_lists` returns them as its second list, and the load's check
+    (:func:`_assert_safe_config_source`) walks both.
 
     The directory and each ``*.py`` (:func:`config_py_files`), and, when they exist, the
     ``__pycache__`` folder and each entry in it, ``connections.toml``, and the ``codesets`` folder
-    with each table the loader reads from it. Each of those that is a symbolic link or a junction,
+    with each table the loader reads from it. Each of those that is a link (:func:`_is_link`),
     the directory included, is followed by the object it resolves to and, for a file, that file's
-    folder (:func:`_with_link_targets`, which says what ``refuse`` is handed). Both config-source
-    trust checks walk this list (vault BACKLOG #2626 step 3, #2596 step 4).
+    folder (:func:`_with_link_targets`, which says what ``refuse`` is handed). Both arms of the
+    config load's trust check, Windows and POSIX, judge this list (vault BACKLOG #2626 step 3,
+    #2596 step 4).
 
     **The cache folder is on the list although no load reads it.** The loader compiles each module
     from the bytes of its snapshot (:func:`load_config`), so a ``.pyc`` there never runs in place of
@@ -10392,13 +10460,26 @@ def config_source_trust_paths(
 
     **Not on the list:** the value file and the settings file, which sit outside the config
     directory and are checked at ``serve`` start (:func:`assert_trusted_start_paths`), and the
-    folders above ``directory``, except where a link's target or the folder holding it lies
-    there. A link at ``connections.toml``, ``codesets`` or a code-set table is listed even when it
-    leads to nothing, so that it is refused, as a dangling module link is: a writer of the folder
-    it points into could create the missing name before the read. So is a ``__pycache__`` link.
+    folders above ``directory`` as such, and the folders above a link's paths, which
+    :func:`_config_source_trust_lists` lists apart (:func:`_with_link_targets` says which); a
+    folder holding a link the walk names is on this list wherever it lies, above ``directory``
+    too. A link at ``connections.toml``,
+    ``codesets`` or a code-set table is listed even when it leads to nothing, so that it is
+    refused, as a dangling module link is: a writer of the folder it points into could create the
+    missing name before the read. So is a ``__pycache__`` link.
     The directory's own link is followed with no ``refuse``, so one that dangles raises ``OSError``
     rather than a refusal; a lax read (:func:`read_trusted_snapshot`) then lists the directory
     again, and refuses one that is gone as missing."""
+    return _config_source_trust_lists(directory, refuse=refuse)[0]
+
+
+def _config_source_trust_lists(
+    directory: Path, *, refuse: Callable[[str], None] | None = None
+) -> tuple[list[Path], list[Path]]:
+    """:func:`config_source_trust_paths` as two lists: the paths the config-source policy judges,
+    and then the folders above, which the trust-anchor walk's rule for a folder in a chain judges
+    (:func:`_check_trusted_paths`). A folder on both is on the first list alone, so the stricter
+    rule judges it."""
     # Lazy: connections_file imports this module (no circular import at load time).
     from messagefoundry.config.connections_file import CONNECTIONS_FILE_NAME
 
@@ -10407,11 +10488,12 @@ def config_source_trust_paths(
     if cache.is_dir():
         paths.append(cache)
         paths.extend(sorted(cache.iterdir()))
-    elif _is_link(cache):
+    elif _is_link(cache) or _unread_entry(cache):
         paths.append(cache)
     connections = directory / CONNECTIONS_FILE_NAME
-    # A dangling link is listed too, so the link check refuses it rather than leaving it unread.
-    if connections.exists() or _is_link(connections):
+    # A dangling link is listed too, so the link check refuses it rather than leaving it unread,
+    # and so is a name whose lstat fails for any reason but absence, so the policy reads it.
+    if connections.exists() or _is_link(connections) or _unread_entry(connections):
         paths.append(connections)
     codesets = directory / CODESETS_DIR_NAME
     if codesets.is_dir():
@@ -10421,27 +10503,117 @@ def config_source_trust_paths(
         paths.extend(
             p
             for p in sorted(codesets.iterdir())
-            if (p.is_file() or _is_link(p)) and is_code_set_name(p.name)
+            if (p.is_file() or _is_link(p) or _unread_entry(p)) and is_code_set_name(p.name)
         )
-    elif _is_link(codesets):
+    elif _is_link(codesets) or _unread_entry(codesets):
         paths.append(codesets)
     # The directory raises rather than being handed to refuse: see _with_link_targets.
-    listed = _with_link_targets(paths[:1]) + _with_link_targets(paths[1:], refuse=refuse)
-    return list(dict.fromkeys(listed))
+    own, own_above = _with_link_targets(paths[:1])
+    members, members_above = _with_link_targets(paths[1:], refuse=refuse)
+    listed = list(dict.fromkeys(own + members))
+    above = own_above + members_above
+    if above:
+        left_off = _folders_above_directory(directory) | set(listed)
+        above = [p for p in dict.fromkeys(above) if p not in left_off]
+    return listed, above
+
+
+def _folders_above_directory(directory: Path) -> frozenset[Path]:
+    """The folders above ``directory`` as given, and, where it is not itself a link, above the
+    real folder it names: none is listed as a folder above a link's paths (docs/SERVICE.md, vault
+    BACKLOG #3106). A config directory that is a link has the folders above its real folder
+    listed, as the folders above any other link's target are. The given path's ``..`` is folded
+    first, as the open folds it (:func:`_folded_as_opened`): ``Path.absolute`` keeps it, and
+    ``a/b/../cfg`` would leave ``a/b``, which is not above the config directory, off the list."""
+    given = _folded_as_opened(directory)
+    folders = set(given.parents)
+    if not _is_link(given):
+        try:
+            folders.update(given.resolve().parents)
+        except (OSError, ValueError, RuntimeError) as exc:
+            # Nothing more is left off the list, the stricter answer, so the load goes on.
+            _logger.warning(
+                "config directory %s could not be resolved (%s); only the folders above it as "
+                "given are left off its trust list",
+                scrub_log_argument(str(directory)),
+                type(exc).__name__,
+            )
+    return frozenset(folders)
+
+
+def _folded_as_opened(directory: Path) -> Path:
+    """``directory`` made absolute with each ``..`` folded as an open of it folds it. On Windows that
+    is the text (``os.path.abspath``), since Win32 folds ``..`` before it follows any link. On POSIX
+    the kernel takes ``..`` as the parent of the folder the path reached so far, links followed, so
+    the part before each ``..`` is resolved first (``os.path.realpath``) and its parent taken; the
+    part after the last ``..`` is kept as written, so a link there is still seen as one."""
+    if os.name == "nt":
+        return Path(os.path.abspath(directory))
+    parts = directory.absolute().parts
+    folded = parts[0]
+    for name in parts[1:]:
+        if name == "..":
+            folded = os.path.dirname(os.path.realpath(folded))
+        elif name != ".":
+            folded = os.path.join(folded, name)
+    return Path(folded)
+
+
+def _unread_entry(path: Path) -> bool:
+    """Whether ``lstat`` of ``path`` fails for any reason but nothing being there, so a member at
+    that name is listed for the policy to read rather than left off as absent (vault BACKLOG #2596
+    step 4). ``_is_link`` logs the failure."""
+    try:
+        os.lstat(path)
+    except ValueError:  # a name holding a NUL, which no file can have
+        return False
+    except OSError as exc:
+        return not is_missing_directory(exc)
+    return False
 
 
 def _is_link(path: Path) -> bool:
-    """Whether ``path`` is a symbolic link or, on Windows, a junction, whether or not it leads
-    anywhere."""
-    return path.is_symlink() or path.is_junction()
+    """Whether ``path`` is a symbolic link or, on Windows, any name-surrogate reparse point, a
+    junction among them, whether or not it leads anywhere (``atomic_edit._names_a_link``).
+
+    A name surrogate that is neither a symbolic link nor a junction names another object too, so
+    it is walked as a link is, and :func:`_link_chain` refuses it (vault BACKLOG #2596 step 4).
+    A path whose ``lstat`` fails is not a link, as ``Path.is_symlink`` answered when this used it,
+    and a failure other than nothing being there is logged. The trust list keeps such a path:
+    every ``*.py``, and ``__pycache__``, ``connections.toml``, ``codesets`` or a code-set table
+    whose ``lstat`` so fails (:func:`_unread_entry`). The policy then reads it as a plain path
+    (:func:`_check_trusted_paths` says what a failed read there does)."""
+    # Lazy: atomic_edit imports the config layer's leaf modules, and only this test is needed.
+    from messagefoundry.config.atomic_edit import _names_a_link
+
+    try:
+        info = os.lstat(path)
+    except ValueError as exc:  # a name holding a NUL, which no file can have
+        _logger.warning(
+            "the config trust check could not tell whether %s is a link (%s); it is judged "
+            "as a plain path",
+            scrub_log_argument(repr(os.fspath(path))),
+            type(exc).__name__,
+        )
+        return False
+    except OSError as exc:
+        if not is_missing_directory(exc):
+            _logger.warning(
+                "the config trust check could not tell whether %s is a link (%s); it is judged "
+                "as a plain path",
+                scrub_log_argument(str(path)),
+                type(exc).__name__,
+            )
+        return False
+    return _names_a_link(info)
 
 
 def _with_link_targets(
     paths: list[Path], *, refuse: Callable[[str], None] | None = None
-) -> list[Path]:
-    """``paths`` with, after each one that is a symbolic link or a junction, the config directory
+) -> tuple[list[Path], list[Path]]:
+    """``paths`` with, after each one that is a link (:func:`_is_link`), the config directory
     included, the object it resolves to and, for a file, the folder holding that file (vault
-    BACKLOG #2596).
+    BACKLOG #2596); and the folders above those, as the second list.
 
     A load reads a link's target, so vetting the link alone let a config module that is a link into
     a writable folder pass: whoever can write that folder can swap the code the load runs, and on
@@ -10463,10 +10635,17 @@ def _with_link_targets(
     included, each link itself on Windows, and the object it reaches. A walk that cannot run, that
     reaches nothing, or that reaches another object than an open of the link, is refused the same way.
 
-    **Not vetted**, at least: the folders above each target's folder and above each folder
-    holding a link, as the folders above the config directory are not. A path already listed is
-    not repeated."""
+    **The folders above** each path listed for such a link are the second list, which the caller
+    puts after every other path, less the folders above the config directory: each folder above
+    the target, above the folder holding it, and above each folder and link the walk names
+    (vault BACKLOG #2596 step 4). Whoever can rename one can put another folder, holding other
+    code or another link, in its place after the check. They are judged by the trust-anchor walk's
+    rule for a folder in a chain, not by the config-source policy (:func:`_check_trusted_paths`
+    says what each passes); a folder also on the first list is judged by that policy alone.
+
+    A path is not repeated within either list."""
     out: list[Path] = []
+    above: list[Path] = []
     for path in paths:
         out.append(path)
         target = _resolved_link(path)
@@ -10477,9 +10656,9 @@ def _with_link_targets(
                 raise OSError(errno.EINVAL, target, str(path))
             refuse(f"{_CONFIG_SOURCE_LEAD} {path}: {target}")
             continue
-        out.append(target)
-        if not target.is_dir():
-            out.append(target.parent)
+        reached = [target] if target.is_dir() else [target, target.parent]
+        out += reached
+        above += _folders_above(reached)
         chain = _member_link_chain(path)
         if isinstance(chain, str):
             if refuse is None:
@@ -10487,7 +10666,13 @@ def _with_link_targets(
             refuse(f"{_CONFIG_SOURCE_LEAD} {path}: {chain}")
             continue
         out += chain
-    return list(dict.fromkeys(out))
+        above += _folders_above(chain)
+    return list(dict.fromkeys(out)), list(dict.fromkeys(above))
+
+
+def _folders_above(paths: Iterable[Path]) -> list[Path]:
+    """Every folder above each of ``paths``, nearest first, up to the root of its volume."""
+    return [parent for path in paths for parent in path.parents]
 
 
 def _member_link_chain(path: Path) -> list[Path] | str:
@@ -11104,10 +11289,7 @@ def _unreadable_source(directory: Path, unreadable: Sequence[str]) -> WiringErro
     """The refusal of a load that could not read ``unreadable``: :class:`ConfigDirUnlistable`
     where that includes the directory itself (``.``), a plain ``WiringError`` otherwise."""
     refusal = ConfigDirUnlistable if "." in unreadable else WiringError
-    return refusal(
-        f"refusing to load config from {directory}: could not read "
-        f"{', '.join(unreadable)}; see the engine log and docs/SERVICE.md for required permissions"
-    )
+    return refusal(f"refusing to load config from {directory}: {unreadable_text(unreadable)}")
 
 
 def load_config(
@@ -11547,6 +11729,11 @@ class _WinConfigSourceProbes:
     self_sid: str | None
     read_path: Callable[[Path], _WinPathSecurity]
     owner_in_admins: Callable[[str], bool | None]
+    #: Reads one folder above a link's paths with the trust-anchor walk's own reader
+    #: (``anchor_path.windows_host_readers``), which keeps each entry's flags. ``None``, as test
+    #: stand-ins leave it, judges that folder from ``read_path``'s entries with no flags, so no
+    #: entry there reads as inherit-only.
+    read_folder_above: Callable[[Path], WinSecurity] | None = None
 
 
 def _enforce_windows_paths(
@@ -11556,14 +11743,16 @@ def _enforce_windows_paths(
     lead: str,
     refuse: Callable[[str], None],
     first_is_required: bool = False,
+    above: Sequence[Path] = (),
 ) -> None:
     """Hand ``refuse`` a reason for each path in ``paths`` that does not read clean and pass the
-    policy. Each message starts with ``lead``.
+    policy, and for each of ``above`` that the folder-in-a-chain rule refuses
+    (:func:`_check_trusted_paths`, :func:`_folder_above_problem`). Each message starts with
+    ``lead``.
 
-    For a config load ``paths`` is :func:`config_source_trust_paths`: the directory, every ``*.py``
-    with ``_*.py`` helpers included, and the cache, connections and code-set files, the same set the
-    POSIX arm reads. With ``first_is_required``, a not-found read of the first path refuses outright: that is the
-    config directory itself. That refusal, and one of a read of it that could not reach its share,
+    For a config load ``paths`` is :func:`config_source_trust_paths`, the same list the POSIX arm
+    reads; that function says what it holds. With ``first_is_required``, a not-found read of the
+    first path refuses outright: that is the config directory itself. That refusal, and one of a read of it that could not reach its share,
     is a :class:`_ConfigDirUnreached`, which the load may answer from a listing of the directory.
     Any other path that is gone by the time it is read is skipped, as below.
 
@@ -11579,13 +11768,12 @@ def _enforce_windows_paths(
 
     One read failure is not a refusal: a ``*.py`` that is gone by the time it is read, confirmed by
     ``os.path.lexists`` so a dangling link (which reads as not-found too) still refuses. A file that
-    no longer exists is not code this load can execute. The POSIX arm also skips this race, inside a
-    wider ``except OSError: continue`` that this change leaves as it is.
+    no longer exists is not code this load can execute. The POSIX arm skips a path with nothing
+    there too; :func:`_check_trusted_paths` says what it does with any other failed read.
 
-    Kept free of ctypes so the whole decision is testable on every platform."""
-    if not paths:
-        return
-    if probes.self_sid is None:
+    Kept free of ctypes so the whole decision is testable on every platform. ``above`` is judged
+    even where ``paths`` is empty."""
+    if paths and probes.self_sid is None:
         refuse(
             f"{lead} {paths[0]}: this process's own user SID could not be read, so the owner "
             f"of each path cannot be vetted; see docs/SERVICE.md"
@@ -11636,6 +11824,45 @@ def _enforce_windows_paths(
                 f"{lead} writable-by-others path {path}: {reason}; "
                 f"see docs/SERVICE.md for required permissions"
             )
+    for folder in above:
+        problem = _folder_above_problem(folder, probes)
+        if problem is not None:
+            refuse(
+                f"{lead} folder above a link {folder}: {problem}; "
+                f"see docs/SERVICE.md for required permissions"
+            )
+
+
+def _folder_above_problem(folder: Path, probes: _WinConfigSourceProbes) -> str | None:
+    """Why the trust-anchor walk's rule for a folder in a chain refuses ``folder``
+    (``anchor_path.evaluate_windows_object``, ``anchor_path.WIN_DIR_MASK``), or ``None``. A read
+    that failed is a finding of that rule, so it refuses too."""
+    from messagefoundry.auth.anchor_path import DIRECTORY, WinTrust, evaluate_windows_object
+
+    if probes.read_folder_above is not None:
+        sec = probes.read_folder_above(folder)
+    else:
+        sec = _as_anchor_security(probes.read_path(folder))
+    trust = WinTrust(probes.self_sid, probes.owner_in_admins)
+    findings = evaluate_windows_object(str(folder), DIRECTORY, sec, trust)
+    return findings[0].reason if findings else None
+
+
+def _as_anchor_security(sec: _WinPathSecurity) -> WinSecurity:
+    """``sec`` as ``anchor_path.WinSecurity``, every entry with no flags: what a probe with no
+    folder-above reader gives :func:`_folder_above_problem`."""
+    from messagefoundry.auth.anchor_path import WinSecurity
+
+    if sec.status != 0:
+        detail = f": {sec.status_text}" if sec.status_text else ""
+        return WinSecurity(owner=None, aces=(), error=f"Win32 error {sec.status}{detail}")
+    if not sec.dacl_present:
+        return WinSecurity(owner=sec.owner_sid, aces=None)
+    if sec.aces is None:
+        return WinSecurity(owner=sec.owner_sid, aces=(), error="its DACL could not be enumerated")
+    return WinSecurity(
+        owner=sec.owner_sid, aces=tuple((kind, 0, mask, sid) for kind, mask, sid in sec.aces)
+    )
 
 
 def _assert_safe_config_source_windows(
@@ -11644,8 +11871,10 @@ def _assert_safe_config_source_windows(
     lead: str,
     refuse: Callable[[str], None],
     first_is_required: bool = False,
+    above: Sequence[Path] = (),
 ) -> None:
-    """Windows NTFS-DACL/owner check mirroring the POSIX guard (SEC-003), over ``paths``.
+    """Windows NTFS-DACL/owner check mirroring the POSIX guard (SEC-003), over ``paths``, and the
+    folder-in-a-chain rule over ``above`` (:func:`_check_trusted_paths`).
 
     Reads the Win32 inputs through :func:`_win32_config_source_probes` and hands them to the pure
     :func:`_enforce_windows_paths`, which makes every decision, including what a failed read means.
@@ -11663,6 +11892,7 @@ def _assert_safe_config_source_windows(
         lead=lead,
         refuse=refuse,
         first_is_required=first_is_required,
+        above=above,
     )
 
 
@@ -11919,11 +12149,23 @@ def _win32_config_source_probes() -> _WinConfigSourceProbes:
             if sd_ptr:
                 kernel32.LocalFree(sd_ptr)
 
+    hosts: list[Any] = []
+
+    def _read_folder_above(path: Path) -> WinSecurity:
+        # The anchor walk's own reader, built on first use: most loads have no folder above.
+        from messagefoundry.auth.anchor_path import DIRECTORY, windows_host_readers
+
+        if not hosts:
+            hosts.append(windows_host_readers())
+        read: Callable[[str, str], WinSecurity] = hosts[0].read_security
+        return read(str(path), DIRECTORY)
+
     return _WinConfigSourceProbes(
         # The run-as account's SID, so a config dir the service account itself owns passes.
         self_sid=win32_sid.process_user_sid(advapi32, kernel32),
         read_path=_read_path,
         owner_in_admins=_owner_in_admins,
+        read_folder_above=_read_folder_above,
     )
 
 
@@ -11983,6 +12225,13 @@ def _refuse_unvetted_link(message: str) -> NoReturn:
     raise WiringError(message)
 
 
+def _refuse_unvetted_path(message: str) -> NoReturn:
+    """Raise ``WiringError(message)`` for a path the POSIX policy could not ``stat`` for any reason
+    but nothing being there, whatever the dev/test escape says: nothing about it was vetted, as for
+    a link :func:`_refuse_unvetted_link` refuses (vault BACKLOG #2596 step 4)."""
+    raise WiringError(message)
+
+
 def _assert_safe_config_source(directory: Path) -> None:
     """Refuse to execute config Python from a writable-by-others location.
 
@@ -11993,11 +12242,10 @@ def _assert_safe_config_source(directory: Path) -> None:
     uid; when the engine runs as root, only a root owner is trusted** -- the owner rule
     :func:`messagefoundry.auth.anchor_path.posix_path_verdict` applies to a trust anchor. A
     root-owned, read-only config is therefore accepted under a service-account engine. This check
-    reads the paths :func:`config_source_trust_paths` lists (following links): the directory, its
-    ``*.py``, its ``__pycache__``, ``connections.toml`` and code-set tables, and for a link what it
-    resolves to. It does not read the directories above it, except where that function lists a
-    link's target or the folder holding it there; docs/SERVICE.md states what the layout then still
-    depends on. On Windows the equivalent NTFS-DACL check now runs in-process
+    reads both lists :func:`_config_source_trust_lists` returns, the paths
+    :func:`config_source_trust_paths` lists (following links) and the folders above a link's paths;
+    docs/SERVICE.md states what the layout then still depends on. On
+    Windows the equivalent NTFS-DACL check now runs in-process
     (:func:`_assert_safe_config_source_windows`, SEC-003): the owner and DACL of each of those
     paths is parsed via ctypes and a source is refused when its DACL grants a broad/low-privilege
     principal a write-class right, **or when its owner is neither the engine's own account nor an
@@ -12019,7 +12267,7 @@ def _assert_safe_config_source(directory: Path) -> None:
     try:
         # Include _*.py: the loader skips them as top-level modules, but a sibling can import them,
         # so a writable/foreign-owned helper is just as much an injection vector (review M-21).
-        paths = config_source_trust_paths(directory, refuse=_refuse_unvetted_link)
+        paths, above = _config_source_trust_lists(directory, refuse=_refuse_unvetted_link)
     except OSError as exc:
         if is_missing_directory(exc):
             # Moved away since the caller's own check: missing, as that check answers (#3157).
@@ -12031,6 +12279,8 @@ def _assert_safe_config_source(directory: Path) -> None:
             lead=_CONFIG_SOURCE_LEAD,
             refuse=_refuse_unsafe_config_source,
             first_is_required=True,
+            above=above,
+            unvetted=_refuse_unvetted_path,
         )
     except _ConfigDirUnreached as exc:
         # As a plain WiringError, so a log that names the refusal's type names a public one.
@@ -12059,24 +12309,55 @@ def _check_trusted_paths(
     lead: str,
     refuse: Callable[[str], None],
     first_is_required: bool = False,
+    above: Sequence[Path] = (),
+    unvetted: Callable[[str], None] | None = None,
 ) -> None:
     """Hand ``refuse`` a reason for each path in ``paths`` the config-source policy would refuse:
-    the owner and DACL on Windows, the mode and owning uid on POSIX. Every caller of the policy, the
-    config load and the ``serve`` start check, comes through here."""
+    the owner and DACL on Windows, the mode and owning uid on POSIX. Every caller of the policy
+    comes through here, at least the config load, the ``serve`` start check and the install report
+    (:func:`untrusted_install_paths`).
+
+    **A path it cannot read.** On POSIX a path in ``paths``, or a folder in ``above``, whose
+    ``stat`` (``lstat`` for a folder above) fails for any reason but nothing being there is handed
+    to ``unvetted`` (``refuse`` when none is given): nothing about it was vetted. The config load
+    and the ``serve`` start check hand :func:`_refuse_unvetted_path`, which the dev/test escape
+    does not downgrade, as for a link that cannot be resolved; the install report hands its own
+    list. A path in ``paths`` with nothing there is skipped, and a folder above with nothing there
+    is handed to ``refuse``. On Windows a read of the owner and DACL that fails is handed to
+    ``refuse``, which the escape downgrades (ADR 0036 Amendment B), and so is a folder above whose
+    read fails: :func:`_enforce_windows_paths` says which failures it skips.
+
+    Each of ``above``, the folders above a trust-list link's paths (vault BACKLOG #2596 step 4),
+    is judged instead by the rule the trust-anchor walk applies to a folder in a chain
+    (``anchor_path``): its owner, and who may delete or rename an entry in it, rename it, or change
+    its access list or owner. A right only to add a name is not refused, since it cannot replace an
+    existing one; on Windows an inherit-only entry grants nothing on the folder itself, and on POSIX
+    a sticky folder others can write passes, since the folder below it is vetted for its own owner.
+    ``WIN_DIR_MASK`` does not vet the right to write a folder's attributes or extended attributes;
+    docs/SERVICE.md says what that is measured to leave. Every other refusal goes through
+    ``refuse``, so the dev/test escape downgrades it."""
     if sys.platform == "win32":
         _assert_safe_config_source_windows(
-            paths, lead=lead, refuse=refuse, first_is_required=first_is_required
+            paths, lead=lead, refuse=refuse, first_is_required=first_is_required, above=above
         )
     elif os.name == "posix":
-        _enforce_posix_paths(paths, lead=lead, refuse=refuse)
+        _enforce_posix_paths(paths, lead=lead, refuse=refuse, above=above, unvetted=unvetted)
 
 
 def _enforce_posix_paths(
-    paths: Sequence[Path], *, lead: str, refuse: Callable[[str], None]
+    paths: Sequence[Path],
+    *,
+    lead: str,
+    refuse: Callable[[str], None],
+    above: Sequence[Path] = (),
+    unvetted: Callable[[str], None] | None = None,
 ) -> None:
     """Hand ``refuse`` a reason for each path in ``paths`` another account could write: a group- or
-    world-writable mode, or an owner other than root or the engine's own effective uid. Each message
-    starts with ``lead``. A path that cannot be stat'ed is skipped."""
+    world-writable mode, or an owner other than root or the engine's own effective uid; and for each
+    of ``above`` the folder-in-a-chain rule refuses. Each message starts with ``lead``. What a path
+    that cannot be stat'ed is handed to is in :func:`_check_trusted_paths` (vault BACKLOG #2596
+    step 4)."""
+    unread = refuse if unvetted is None else unvetted
     if sys.platform == "win32":  # pragma: no cover - callers reach this arm off Windows only
         return
     # The EFFECTIVE uid is the account the executed code runs as, so it is the one to compare. Called
@@ -12097,7 +12378,9 @@ def _enforce_posix_paths(
     for path in paths:
         try:
             st = path.stat()
-        except OSError:
+        except OSError as exc:
+            if not is_missing_directory(exc):
+                unread(_posix_unread(lead, path, exc))
             continue
         if st.st_mode & _GROUP_WORLD_WRITABLE:
             refuse(
@@ -12115,6 +12398,35 @@ def _enforce_posix_paths(
                 f"uid {euid} and trusts only an owner that is {owner_rule}; uid {st.st_uid} "
                 "could rewrite what the engine loads (see docs/SERVICE.md)"
             )
+    if above:
+        from messagefoundry.auth.anchor_path import PosixStat, posix_folder_findings
+
+    for folder in above:
+        try:
+            # lstat, as the anchor walk reads each folder: a folder replaced by a link since the
+            # walk is not a directory, and refuses.
+            st = folder.lstat()
+        except OSError as exc:
+            # A folder above something the walk reached: nothing there is a change since the walk,
+            # so it is refused rather than skipped.
+            (refuse if is_missing_directory(exc) else unread)(_posix_unread(lead, folder, exc))
+            continue
+        found = posix_folder_findings(
+            str(folder), PosixStat(uid=st.st_uid, mode=st.st_mode), euid=euid
+        )
+        if found:
+            refuse(
+                f"{lead} folder above a link {folder}: {found[0].reason}; see docs/SERVICE.md "
+                "for required permissions"
+            )
+
+
+def _posix_unread(lead: str, path: Path, exc: OSError) -> str:
+    """The POSIX policy's refusal of a path it could not ``stat``."""
+    return (
+        f"{lead} {path}: it could not be read ({exc.strerror or type(exc).__name__}), so it "
+        "cannot be shown safe to load; see docs/SERVICE.md"
+    )
 
 
 # --- the serve start check (vault BACKLOG #2626 step 3) ------------------------------------------------
@@ -12265,10 +12577,12 @@ def _windows_link_target(text: str) -> str:
     directory, or a path rooted with no drive (``\\x``), which may name the object namespace.
 
     Read through the anchor walk's own reader of a link target (``anchor_path._strip_nt_target``),
-    so a device prefix that walk refuses is refused here too: any prefix but an all-backslash
-    ``\\\\?\\`` or ``\\??\\``, and a verbatim one holding a ``/``, a ``.`` or ``..`` name, or an
-    empty name. Win32 rewrites a ``\\\\.\\`` or forward-slash prefix before the open, so
-    stripping one, as this once did, walked a path the open may not reach (vault BACKLOG #5515)."""
+    so a device prefix that walk refuses is refused here too, by the one list in its
+    ``windows_chain``: at least any prefix but an all-backslash ``\\\\?\\`` or ``\\??\\``, a verbatim
+    one holding a ``/``, a ``.`` or ``..`` name, or an empty name, and one that strips to a name
+    ``ntpath.isreserved`` reports. Win32 rewrites a ``\\\\.\\`` or forward-slash prefix before the
+    open, so stripping one, as this once did, walked a path the open may not reach (vault BACKLOG
+    #5515)."""
     from messagefoundry.auth.anchor_path import _drive_relative, _strip_nt_target
 
     plain = _strip_nt_target(text)
@@ -12322,7 +12636,9 @@ def assert_trusted_start_paths(
     reads later, such as a key, certificate or CRL file. Those have their own checks where they are
     read, or none."""
     paths = _file_and_folder(files, folders, lead=lead)
-    _check_trusted_paths(paths, lead=lead, refuse=_refuse_unsafe_config_source)
+    _check_trusted_paths(
+        paths, lead=lead, refuse=_refuse_unsafe_config_source, unvetted=_refuse_unvetted_path
+    )
 
 
 def _file_and_folder(
@@ -13015,7 +13331,10 @@ def validate_config(
     snapshot = read_config_snapshot(directory, strict=False)
     registry = Registry()
     diagnostics: list[Diagnostic] = [
-        Diagnostic(message=f"could not read {rel}", file=str(directory / rel))
+        Diagnostic(
+            message=unreadable_text((rel,), permissions_hint=False),
+            file=scrub_log_argument(str(directory / rel)),
+        )
         for rel in snapshot.unreadable_loaded
     ]
     # Tracked separately from `diagnostics` on purpose — see the empty-graph note at the end of this

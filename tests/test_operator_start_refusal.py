@@ -372,12 +372,12 @@ async def test_a_gate_refused_window_open_alerts_once_over_three_ticks(
         await runner.stop()
 
 
-# --- Lander hold 6730392844, item 3: a build the executor never began runs on the loop ----------
+# --- Lander hold 6730392844, item 3: a build the executor never began still runs -----------------
 
 
 @pytest.mark.parametrize("fault", ["cancelled", "broken", "shut-down"])
 @pytest.mark.parametrize("action", ["start", "restart"])
-async def test_an_executor_fault_on_an_operator_start_builds_on_the_loop_and_starts(
+async def test_an_executor_fault_on_an_operator_start_builds_off_the_loop_and_starts(
     store: MessageStore,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -385,8 +385,8 @@ async def test_an_executor_fault_on_an_operator_start_builds_on_the_loop_and_sta
     fault: str,
 ) -> None:
     """The executor cancels the inbound's build, fails it as a broken pool, or refuses it because
-    it was shut down. The build never began, so it runs on the loop instead, as every build did
-    before builds left the loop, and the start succeeds, with a WARNING naming the cause. Red
+    it was shut down. The build never began, so it runs on a thread of its own instead (BACKLOG
+    #5747), and the start succeeds, with a WARNING naming the cause. Red
     (Lander hold 6730392844, item 3): the start raised an executor fault and answered 409, so an
     executor fault left the inbound down where main started it. Before that (Lander hold
     6703229134, item 2), a bare RuntimeError or BrokenThreadPool escaped as a 500."""
@@ -428,7 +428,7 @@ async def test_an_executor_fault_on_an_operator_start_builds_on_the_loop_and_sta
             "shut-down": "Executor shutdown has been called",
         }[fault]
         assert any(
-            "runs on the event loop" in rec.getMessage() and cause in rec.getMessage()
+            "runs on its own thread" in rec.getMessage() and cause in rec.getMessage()
             for rec in caplog.records
             if rec.levelno == logging.WARNING
         ), [rec.getMessage() for rec in caplog.records]
@@ -451,8 +451,8 @@ async def test_an_engine_restart_whose_build_submit_is_refused_leaves_the_inboun
     store: MessageStore, caplog: pytest.LogCaptureFixture
 ) -> None:
     """An engine-driven restart, as an alert rule drives one, meets a pool that refuses a new
-    thread at submit. The build never began, so it runs on the loop, and the inbound is running
-    again after the restart, as on main, which built on the loop. Red (Lander hold 6730392844,
+    thread at submit. The build never began, so it runs on a thread of its own, and the inbound
+    is running again after the restart. Red (Lander hold 6730392844,
     item 3): the restart raised an executor fault and left the inbound down, recorded failed."""
     reg = Registry()
     reg.add_inbound(
@@ -485,7 +485,7 @@ async def test_an_engine_restart_whose_build_submit_is_refused_leaves_the_inboun
         assert rr.inbound_running("IB_UP")
         assert rr.inbound_failed("IB_UP") is None
         assert any(
-            "runs on the event loop" in rec.getMessage()
+            "runs on its own thread" in rec.getMessage()
             and "can't start new thread" in rec.getMessage()
             for rec in caplog.records
         )
@@ -495,7 +495,7 @@ async def test_an_engine_restart_whose_build_submit_is_refused_leaves_the_inboun
 
 async def test_a_build_the_pool_queued_before_it_failed_to_start_a_thread_is_built_once() -> None:
     """A pool can queue the work item and then raise from its thread start. The build is made on
-    the loop, so a later dequeue must build nothing, or the build would run twice and one
+    a fallback thread, so a later dequeue must build nothing, or the build would run twice and one
     connector would be built that no caller would close."""
     loop = asyncio.get_running_loop()
     runs: list[object] = []
@@ -518,9 +518,13 @@ async def test_a_build_the_pool_queued_before_it_failed_to_start_a_thread_is_bui
     assert runs == [answer]
 
 
-async def test_a_refusal_the_on_loop_build_raises_does_not_chain_the_executor_fault() -> None:
-    """A build made on the loop after a refused submit raises its own refusal with no context, so
-    its traceback never reads as if the executor caused the config refusal."""
+@pytest.mark.parametrize("threads", ["start", "none"])
+async def test_a_refusal_the_fallback_build_raises_does_not_chain_the_executor_fault(
+    threads: str,
+) -> None:
+    """A build made after a ``RuntimeError`` at submit, on a thread of its own or, when that
+    thread's start raises, on the loop, raises its own refusal with no context, so its traceback
+    never reads as if the executor caused the config refusal."""
     loop = asyncio.get_running_loop()
 
     def refuse_submit(_executor: Any, _fn: Callable[[], object], *_args: Any) -> Any:
@@ -531,6 +535,10 @@ async def test_a_refusal_the_on_loop_build_raises_does_not_chain_the_executor_fa
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(loop, "run_in_executor", refuse_submit)
+        if threads == "none":
+            patch.setattr(
+                wiring_runner, "_start_build_thread", lambda _run: RuntimeError("no thread")
+            )
         with pytest.raises(WiringError) as raised:
             await wiring_runner._build_off_loop(None, build)
     assert raised.value.__context__ is None
@@ -590,10 +598,11 @@ class _RaisingFilter(logging.Filter):
         raise RuntimeError("a log filter failed")
 
 
+@pytest.mark.parametrize("threads", ["start", "none"])
 @pytest.mark.parametrize("outcome", ["built", "refused"])
 @pytest.mark.parametrize("fault", ["cancelled", "broken", "refused", "worker-took"])
 async def test_a_raising_log_filter_never_strands_a_build_the_executor_never_began(
-    fault: str, outcome: str
+    fault: str, outcome: str, threads: str
 ) -> None:
     """The executor cancels the queued build, fails it as a broken pool, refuses it at submit,
     or fails after a worker took it, and the WARNING that says so raises, from a log filter. The
@@ -637,6 +646,10 @@ async def test_a_raising_log_filter_never_strands_a_build_the_executor_never_beg
     try:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(loop, "run_in_executor", faulty)
+            if threads == "none":
+                patch.setattr(
+                    wiring_runner, "_start_build_thread", lambda _run: RuntimeError("no thread")
+                )
             if outcome == "built":
                 answer = await asyncio.wait_for(wiring_runner._build_off_loop(None, build), 5)
             else:
@@ -664,9 +677,10 @@ async def test_a_raising_log_filter_never_strands_a_build_the_executor_never_beg
     ), handled
 
 
+@pytest.mark.parametrize("threads", ["start", "none"])
 @pytest.mark.parametrize("fault", ["cancelled", "refused"])
 async def test_a_raising_handler_filter_that_also_breaks_the_loop_handler_never_strands_a_build(
-    fault: str,
+    fault: str, threads: str
 ) -> None:
     """A raising filter sits on a root handler, so the loop's default exception handler, which
     logs through the same handler, fails too when it is handed the WARNING's fault. The build
@@ -696,6 +710,10 @@ async def test_a_raising_handler_filter_that_also_breaks_the_loop_handler_never_
     try:
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(loop, "run_in_executor", faulty)
+            if threads == "none":
+                patch.setattr(
+                    wiring_runner, "_start_build_thread", lambda _run: RuntimeError("no thread")
+                )
             answer = await asyncio.wait_for(wiring_runner._build_off_loop(None, build), 5)
         await asyncio.sleep(0)  # the loop is still running after the done callback's pass
     finally:
