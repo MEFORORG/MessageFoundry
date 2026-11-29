@@ -197,7 +197,8 @@ function ConvertFrom-ConsoleDecoded {
     # gives git's bytes back, read here as UTF-8, so a git-derived string written by Write-Restore is
     # byte for byte what the old console write emitted. Only for display: every comparison against a
     # record keeps the console decoding, because seat.ps1 stored its fields that way (BACKLOG #5865).
-    # A RECORDED branch is then folded to one line, because what comes back can hold a line break.
+    # A RECORDED branch was folded when its record was read, and its callers fold it again after this,
+    # because what comes back can hold a line break. Either fold can change the text it prints.
     param([string]$Text)
     if (-not $Text) { return $Text }
     try {
@@ -236,7 +237,8 @@ function Get-PassedOverLines {
 
 function Get-DamagedLines {
     # What each kind of damage holds, as lines, newest kind first. The caller's own line names the first
-    # kind's newest file, so only the other kind's is named here, and each goal follows its own file.
+    # kind's newest file, so only the other kind's is named here. A kind's goal follows its newest file,
+    # and a goal that comes from an older file of that kind has that file named on the next line.
     param($Kinds)
     $named = $true
     foreach ($kind in $Kinds) {

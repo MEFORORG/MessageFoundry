@@ -163,14 +163,14 @@ def _make_repo(root: Path) -> Worktree:
     )
 
 
-# Sets the console code page, checks that it took, then runs the hook in the same process. `Stop`
-# makes a hook that is missing or will not parse exit non-zero here, as it does when run directly.
+# Sets [Console]::OutputEncoding, which is what the hook reads, then runs the hook in the same process.
+# It does not check the page the console itself took: reading the property back returns the value just
+# set. `Stop` makes a hook that is missing or will not parse exit non-zero, as it does run directly.
 _NO_SUCH_PAGE = 90
 _ON_PAGE = f"""param([string]$Hook, [int]$Page)
 $ErrorActionPreference = 'Stop'
 try {{
     [Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding($Page)
-    if ([Console]::OutputEncoding.CodePage -ne $Page) {{ throw 'the page did not take' }}
 }} catch {{
     [Console]::Error.WriteLine("cannot set console code page ${{Page}}: $_")
     exit {_NO_SUCH_PAGE}
@@ -1396,7 +1396,7 @@ def test_neither_kind_of_damage_hides_the_other(
         assert block.pop(1) == "    (2 newer damaged records in all)", out
     else:
         assert "SEAT: not restored. 2 DAMAGED record(s)" in out, out
-    # Each goal sits under its own file.
+    # Each goal here comes from its kind's newest file, so it sits under that file.
     assert block[1] == f"    {marked} '{newer['branch']}'): {newer['goal']}", block
     assert _names_file(block[2], "    also DAMAGED: ", older_file), block
     assert block[3:] == [f"    {marked} '{older['branch']}'): {older['goal']}"], block
