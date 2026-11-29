@@ -572,17 +572,17 @@ class Findings:
     #:     checked_absences - proved_absences - static_screened - skipped_absences
     #:         == claims that ended in a problem-only branch
     #:
-    #: A PROBLEM-ONLY BRANCH raises a problem and increments no counter at all. There are EIGHT of
-    #: them today, in the order :func:`_prove_one` can reach them — a ``mutation_path`` that escapes
-    #: the tree, one that is not a file, a mutation that is not valid Python, a mutation that
-    #: redefines a symbol with a signature the target does not declare (those two are
+    #: A PROBLEM-ONLY BRANCH raises a problem and increments no counter at all. There are at least
+    #: these, in the order :func:`_prove_one` can reach them — a ``mutation_path`` that escapes
+    #: the tree, one that is not a file, a mutation that is not valid Python, a mutation with an
+    #: accessor decorator read from what the screen sees is not a property, a mutation that
+    #: redefines a symbol with a signature the target does not declare (those three are
     #: :func:`_screen_mutation`, and the reason a refusal is problem-only rather than counted is
     #: argued there), a baseline that is not green, a scratch target that did not restore after the
     #: mutated run, an UNPROVEN mutated-green, and a mutated run that errored rather than failed.
     #:
-    #: **The identity does not depend on that eight.** It holds for any number of problem-only
-    #: branches, which is what makes it safe to add one; the count is an aid to the reader and the
-    #: only thing a new branch falsifies. It is asserted by
+    #: **The identity does not depend on that list.** It holds for any number of problem-only
+    #: branches, which is what makes it safe to add one. It is asserted by
     #: ``test_prove_absences_counters_close_against_the_population``, which computes BOTH sides from a
     #: real run rather than checking the left side against a typed-in constant.
     #:
@@ -2753,6 +2753,19 @@ class _Reading:
         return all("builtins.staticmethod" in self.decorators.get(n, ()) for n in (m, s))
 
     classes: dict[ast.ClassDef, _ScopeState] = field(default_factory=dict)
+    #: Each def decorated as an accessor of a binding this reading sees is not a property, by the
+    #: text of that binding (:func:`_is_accessor`).
+    not_accessors: dict[_DefNode, str] = field(default_factory=dict)
+    #: Each def decorated as an accessor of a property reached through another name
+    #: (``@Base.x.setter``), which binds a property (:func:`_is_accessor`).
+    accessors: set[_DefNode] = field(default_factory=set)
+    #: The members of each class with a decorator, a metaclass or another keyword, any of which may
+    #: rebind them.
+    wrapped: set[_DefNode] = field(default_factory=set)
+    #: Each attribute name either source stores or deletes on anything (:func:`_not_a_property`).
+    attr_stores: frozenset[str] = frozenset()
+    #: Whether either source calls anything named ``setattr``, ``delattr`` or ``__setattr__``.
+    any_setattr: bool = False
     #: At least some of the names whose origin at a def may not be the one this reading resolves:
     #: those the loops enclosing the statement being read may bind (:func:`_loop_bound`), and those
     #: any function declares ``global``, which a call may rebind at any point. A name rebound
@@ -2870,35 +2883,124 @@ def _bind_walrus_in(expr: ast.AST, state: _ScopeState) -> None:
         stack.extend(ast.iter_child_nodes(item))
 
 
-def _is_accessor(node: _FunctionNode, state: _ScopeState, reading: _Reading) -> bool:
+def _scope_for(name: str, state: _ScopeState, outer: _ScopeState | None) -> _ScopeState:
+    """The scope a name read in `state` resolves in: `state` where it binds the name or is the
+    module scope, else the module scope `outer` (a class body sees its own names, then the
+    module's)."""
+    return state if name in state.defs or outer is None else outer
+
+
+def _property_shape(node: _DefNode, reading: _Reading) -> bool | None:
+    """Whether `node` binds a property as this reading sees it: ``True`` for a def whose outermost
+    decorator other than a passthrough one is ``property`` and for an accessor reached through
+    another name (:attr:`_Reading.accessors`), ``False`` for a class or a def whose such decorator
+    is named and is not ``property``, and ``None`` where that decorator cannot be named."""
+    if node in reading.accessors:
+        return True
+    if isinstance(node, ast.ClassDef):
+        return False
+    outer = reading.outer.get(node, _UNNAMED)
+    if outer == _UNNAMED:
+        return None
+    return outer == "builtins.property"
+
+
+def _not_a_property(
+    base: ast.expr, name: str, state: _ScopeState, outer: _ScopeState | None, reading: _Reading
+) -> bool:
+    """Whether ``base.name`` is, as this reading sees it, not a property: `base` is a name whose
+    every live binding is a class this reading ran, with no base, decorator, metaclass or other
+    keyword, and in each such class's own scope every live ``name`` is a def :func:`_property_shape`
+    reads as not a property. Where any of that cannot be read this is ``False``, at least for a
+    class with a base (it may inherit ``name``, a metaclass or an ``__init_subclass__``), a member
+    bound by assignment or as a nested class, an imported class, and where either source stores an
+    attribute named ``name`` on anything or calls anything named ``setattr``, ``delattr`` or
+    ``__setattr__``. Other routes that rebind a class member, at least ``exec`` and a write
+    through ``vars()`` in a class body, are not seen."""
+    if not isinstance(base, ast.Name):
+        return False
+    if reading.any_setattr or name in reading.attr_stores:
+        return False
+    classes = _scope_for(base.id, state, outer).defs.get(base.id)
+    if not classes:
+        return False
+    for cls in classes:
+        if (
+            not isinstance(cls, ast.ClassDef)
+            or cls not in reading.classes
+            or cls.bases
+            or cls.decorator_list
+            or cls.keywords
+        ):
+            return False
+        entry = reading.classes[cls].defs.get(name)
+        if not entry:
+            return False
+        if any(
+            isinstance(e, ast.ClassDef) or _property_shape(e, reading) is not False for e in entry
+        ):
+            return False
+    return True
+
+
+def _accessor_decorators(node: _FunctionNode) -> list[ast.Attribute]:
+    """`node`'s ``@<expr>.setter``, ``.getter`` and ``.deleter`` decorators."""
+    return [d for d in node.decorator_list if isinstance(d, ast.Attribute) and d.attr in _ACCESSORS]
+
+
+def _is_accessor(
+    node: _FunctionNode, state: _ScopeState, reading: _Reading, outer: _ScopeState | None = None
+) -> bool:
     """A ``@x.setter``, ``@x.getter`` or ``@x.deleter`` def named ``x`` while every live ``x`` in
     this scope is a def decorated as a builtin property: it adds an accessor to that property, so
-    it does not replace the property's shape. So is one whose decorator reaches ``x`` through
-    another name (``@Base.x.setter``), the shape of an override of one accessor of an inherited
-    property; it binds a property built on that one, and is not compared."""
-    if any(
-        isinstance(d, ast.Attribute)
-        and d.attr in _ACCESSORS
-        and isinstance(d.value, ast.Attribute)
-        and d.value.attr == node.name
-        for d in node.decorator_list
-    ):
-        return True
+    it does not replace the property's shape.
+
+    One whose decorator reaches ``x`` through another name (``@Base.x.setter``), the shape of an
+    override of one accessor of an inherited property, binds a property built on that one: it is
+    recorded in :attr:`_Reading.accessors` and replaces what ``x`` was bound to, and
+    :func:`_node_mismatch` compares it with a live definition by whether each binds a property.
+
+    Where this reading can see that the binding the accessor decorator reads is not a property
+    (:func:`_not_a_property`), the def is not an accessor: it is recorded in
+    :attr:`_Reading.not_accessors`, and :func:`_screen_mutation` refuses a mutation that holds
+    one (BACKLOG #5590)."""
+    decorators = _accessor_decorators(node)
+    reached = [
+        d.value.value
+        for d in decorators
+        if isinstance(d.value, ast.Attribute) and d.value.attr == node.name
+    ]
+    if reached:
+        for base in reached:
+            if _not_a_property(base, node.name, state, outer, reading):
+                reading.not_accessors[node] = f"{ast.unparse(base)}.{node.name}"
+                return False
+        if node.decorator_list[0] in decorators:
+            reading.accessors.add(node)
+            return False
+        return True  # a decorator above the accessor may bind anything: not compared, as before
     entry = state.defs.get(node.name)
     if not entry:
         return False
-    if not any(
-        isinstance(d, ast.Attribute)
-        and d.attr in _ACCESSORS
-        and isinstance(d.value, ast.Name)
-        and d.value.id == node.name
-        for d in node.decorator_list
-    ):
+    if not any(isinstance(d.value, ast.Name) and d.value.id == node.name for d in decorators):
         return False
-    return all(
-        not isinstance(e, ast.ClassDef) and "builtins.property" in reading.decorators.get(e, ())
+    if all(
+        e in reading.accessors
+        or (
+            not isinstance(e, ast.ClassDef) and "builtins.property" in reading.decorators.get(e, ())
+        )
         for e in entry
-    )
+    ):
+        return True
+    if all(
+        not isinstance(e, ast.ClassDef)
+        and _property_shape(e, reading) is False
+        and "builtins.property" not in reading.decorators.get(e, ())
+        and not (reading.any_setattr or node.name in reading.attr_stores)
+        for e in entry
+    ):
+        reading.not_accessors[node] = node.name
+    return False
 
 
 def _unknown_key(
@@ -2912,8 +3014,7 @@ def _unknown_key(
     names: list[str] = []
     for sub in ast.walk(decorator):
         if isinstance(sub, ast.Name):
-            scope = state if sub.id in state.defs or outer is None else outer
-            entry = scope.defs.get(sub.id)
+            entry = _scope_for(sub.id, state, outer).defs.get(sub.id)
             if not entry:
                 return f"@{id(node)}"
             names.append(f"{sub.id}=" + ",".join(str(id(e)) for e in entry))
@@ -3013,7 +3114,11 @@ def _run_stmt(
             module = outer if outer is not None else state
             fresh = _ScopeState(bindings=dict(module.bindings))
             reading.classes[node] = _run_block(node.body, fresh, reading, module, generous=generous)
-        elif _is_accessor(node, state, reading):
+            if node.decorator_list or node.keywords:
+                reading.wrapped.update(
+                    d for entry in reading.classes[node].defs.values() if entry for d in entry
+                )
+        elif _is_accessor(node, state, reading, outer):
             return state
         state.defs[node.name] = (node,)
         state.bindings[node.name] = None
@@ -3170,6 +3275,7 @@ def _signature(
     *,
     method: bool = False,
     static: bool | None = None,
+    star_bound: bool = False,
 ) -> tuple[object, ...]:
     """The call-compatible shape of a signature, one value per :data:`_SIGNATURE_FIELDS` entry:
     what a CALL SITE can observe, and some things no call sees, at least the names of the ``*args``
@@ -3197,7 +3303,11 @@ def _signature(
     ``this`` and ``self, /`` are one shape); it is recorded as a leading ``<bound>``. That includes
     ``__new__``, which has no ``staticmethod`` decorator to read. A caller can pass that parameter,
     as ``C.m(obj)`` or ``C.__new__(C)`` do, and by keyword, so renaming it, ``cls`` to ``klass``
-    for example, can break such a call and still pass this screen. `static` says whether to read
+    for example, can break such a call and still pass this screen. With `star_bound`, such a
+    method with no positional parameter but a ``*args`` records a ``<bound>`` too, since ``*args``
+    takes the bound argument: :func:`_node_mismatch` reads a mutation's ``def m(*args)`` as
+    standing for a live ``def m(self, *args)`` that way, though a call passing ``self=`` by keyword
+    breaks on the first. `static` says whether to read
     `fn` as a ``staticmethod``; when it is ``None``, whether `decorators` holds
     ``builtins.staticmethod`` says.
     """
@@ -3206,9 +3316,13 @@ def _signature(
     positional = [p.arg for p in args.args]
     if static is None:
         static = "builtins.staticmethod" in decorators
-    if method and not static and (posonly or positional):
-        (posonly if posonly else positional).pop(0)
-        posonly.insert(0, "<bound>")
+    if method and not static:
+        if posonly or positional:
+            (posonly if posonly else positional).pop(0)
+            posonly.insert(0, "<bound>")
+        elif star_bound and args.vararg:
+            # ``def m(*args)`` takes the bound argument as ``args[0]`` (BACKLOG #5590).
+            posonly.insert(0, "<bound>")
     return (
         isinstance(fn, ast.AsyncFunctionDef),
         _is_generator(fn),
@@ -3233,8 +3347,8 @@ def _signature_clause(
 
 
 class _OuterClause(str):
-    """A refusal clause from :func:`_outer_clause`. It carries its own `tail`, because the tail
-    :func:`_screen_mutation` gives a signature clause is not true of it."""
+    """A refusal clause from :func:`_outer_clause` or :func:`_accessor_clause`. It carries its own
+    `tail`, because the tail :func:`_screen_mutation` gives a signature clause is not true of it."""
 
     tail: str
 
@@ -3261,6 +3375,43 @@ def _outer_clause(qual: str, path: str, outer: tuple[str | None, str | None]) ->
     return clause
 
 
+def _accessor_clause(qual: str, binding: str) -> _OuterClause:
+    """The refusal for a def decorated as an accessor of `binding`, which the reading sees is not
+    a property."""
+    clause = _OuterClause(
+        f"decorates {qual}() as an accessor of {binding}, which this screen reads as not a property"
+    )
+    clause.tail = (
+        "A setter, getter or deleter decorator read from something other than a property can raise "
+        "where the class is built, before any call runs, so the observable may go red for that and "
+        "not for the reintroduction. Decorate the def as the live definition does; the mutation "
+        "lives in a different repository from the symbol it shadows, so nothing else keeps the two "
+        "in step"
+    )
+    return clause
+
+
+def _accessor_shape_clause(qual: str, path: str, mine_is_property: bool | None) -> _OuterClause:
+    """The refusal for an accessor reached through another name compared with a live definition
+    that does not bind a property, or the reverse."""
+    mine, live = (
+        ("a property", "something that is not a property")
+        if mine_is_property
+        else ("something that is not a property", "a property")
+    )
+    clause = _OuterClause(
+        f"redefines {qual}() so that it binds {mine} where {path} binds {live}, one side through "
+        "an accessor decorator such as @Base.x.setter (as this screen resolves them)"
+    )
+    clause.tail = (
+        "A call that reads the member as a value or calls it may get something else, so the "
+        "observable may go red for that change and not for the reintroduction. Copy the live "
+        "decorators; the mutation lives in a different repository from the symbol it shadows, so "
+        "nothing else keeps the two in step"
+    )
+    return clause
+
+
 def _node_mismatch(
     m: _DefNode, s: _DefNode, qual: str, path: str, reading: _Reading, *, method: bool
 ) -> str | None:
@@ -3276,6 +3427,23 @@ def _node_mismatch(
             reading.classes[m].defs, reading.classes[s].defs, f"{qual}.", path, reading, method=True
         )
     assert not isinstance(m, ast.ClassDef) and not isinstance(s, ast.ClassDef)
+    if m in reading.accessors or s in reading.accessors:
+        # An accessor reached through another name binds a property whose getter and setter
+        # signatures differ by design, so only whether each side binds a property is compared.
+        # Where either source stores an attribute of that name, or calls setattr or delattr, the
+        # reading cannot tell what a class member of that name ends up bound to.
+        # So can a class decorator or metaclass around either.
+        if (
+            m in reading.wrapped
+            or s in reading.wrapped
+            or reading.any_setattr
+            or m.name in reading.attr_stores
+        ):
+            return None
+        shapes = (_property_shape(m, reading), _property_shape(s, reading))
+        if None in shapes or shapes[0] == shapes[1]:
+            return None
+        return _accessor_shape_clause(qual, path, shapes[0])
     outer = reading.outer_mismatch(m, s, method=method)
     if outer is not None:
         return _outer_clause(qual, path, outer)
@@ -3283,6 +3451,13 @@ def _node_mismatch(
     static = reading.both_static(m, s) or None
     mine = _signature(m, mdecs, method=method, static=static)
     live = _signature(s, sdecs, method=method, static=static)
+    if mine != live and method:
+        # ``def m(*args)`` takes every call ``def m(self, *args)`` takes, so the mutation's
+        # ``*args`` may stand for the live bound parameter; not the reverse, since
+        # ``def m(self, *args)`` refuses the call ``C.m()`` that ``def m(*args)`` takes.
+        folded = _signature(m, mdecs, method=method, static=static, star_bound=True)
+        if folded == live:
+            return None
     return None if mine == live else _signature_clause(qual, path, mine, live)
 
 
@@ -3326,6 +3501,27 @@ def _scope_mismatch(
     return None
 
 
+def _attr_stores(*trees: ast.Module) -> tuple[frozenset[str], bool]:
+    """:attr:`_Reading.attr_stores` and :attr:`_Reading.any_setattr` for `trees`."""
+    names: set[str] = set()
+    calls = False
+    for tree in trees:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                names.add(node.attr)
+            elif isinstance(node, ast.Call):
+                func = node.func
+                called = (
+                    func.id
+                    if isinstance(func, ast.Name)
+                    else func.attr
+                    if isinstance(func, ast.Attribute)
+                    else None
+                )
+                calls = calls or called in ("setattr", "delattr", "__setattr__", "__delattr__")
+    return frozenset(names), calls
+
+
 def _screen_mutation(a: Absence, cell_id: str, target: Path, findings: Findings) -> bool:
     """Refuse a mutation that would redden the observable for a reason other than the change it
     claims. ``False`` means refused, and a PROVE-ERROR has been recorded.
@@ -3333,13 +3529,15 @@ def _screen_mutation(a: Absence, cell_id: str, target: Path, findings: Findings)
     Runs on the live-proof AND the static-screen path: a mutation whose signature does not match the
     symbol it shadows is a defective claim whether or not anyone executes it.
 
-    TWO CHECKS, and the second only adds refusals. The first compares each module-level function the
+    TWO CHECKS, after the accessor refusal below, and the second only adds refusals. The first compares each module-level function the
     mutation defines with the target's last module-level function of that name (:func:`_toplevel`).
     The second reads both in order (:func:`_run_block`), the mutation continuing from where the
     target ends, since it is appended: it refuses a mutation definition, at module level or inside a
     redefined class, that matches none of the target's definitions still possibly live for its name.
     It compares nothing for a name the target may leave bound to something other than a ``def`` or
     ``class``, such as an import under ``try:`` with a fallback ``def`` (:func:`_scope_mismatch`).
+    Before either, a mutation is refused where the second check's reading records one of its defs
+    as decorated as an accessor of a binding it sees is not a property (:func:`_is_accessor`).
 
     A REFUSAL IS PROBLEM-ONLY: it appends a PROVE-ERROR and increments NO counter, which is why the
     accounting identity on :class:`Findings` still closes. That was a choice between three options and
@@ -3374,8 +3572,9 @@ def _screen_mutation(a: Absence, cell_id: str, target: Path, findings: Findings)
             for node in ast.walk(tree)
             if isinstance(node, ast.Global)
             for name in node.names
-        )
+        ),
     )
+    reading.attr_stores, reading.any_setattr = _attr_stores(source, mutation)
     walked: tuple[_ScopeState, _ScopeState] | None
     try:
         live = _run_block(source.body, _ScopeState(), reading, generous=True)
@@ -3386,6 +3585,19 @@ def _screen_mutation(a: Absence, cell_id: str, target: Path, findings: Findings)
         # stopped before reading them all.
         walked = None
         reading = _Reading()
+    broken = [
+        node
+        for node in ast.walk(mutation)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node in reading.not_accessors
+    ]
+    if broken:
+        first = min(broken, key=lambda n: (n.lineno, n.col_offset))
+        clause = _accessor_clause(first.name, reading.not_accessors[first])
+        findings.problems.append(
+            f"{cell_id}: absence claim PROVE-ERROR — the mutation {clause}. {clause.tail}"
+        )
+        return False
     mut_sigs, _ = _toplevel(mutation)
     src_sigs, _ = _toplevel(source)
     mismatch: str | None = None
@@ -3429,18 +3641,47 @@ def _screen_mutation(a: Absence, cell_id: str, target: Path, findings: Findings)
 
 
 def _inventory(tree: Path) -> dict[str, int]:
-    """Relative path -> size for every file in the scratch tree, skipping derived bytecode.
+    """Relative path -> size for every file in the scratch tree, and -1 for every directory,
+    skipping ``__pycache__`` directories and the ``.pyc`` files in them.
 
     The pristine copy is reused across claims, so something has to notice if a pytest run WROTE into
-    it -- residue from claim N would otherwise be attributed to claim N+1's mutation. Names and sizes
-    are a stat-only sweep, roughly two orders of magnitude cheaper than the copy it replaces.
-    Honest residual: it cannot see a same-length in-place rewrite.
+    it -- residue from claim N would otherwise be attributed to claim N+1's mutation, and residue
+    from a baseline run to the mutated run after it. Names and sizes are a stat-only sweep, roughly
+    two orders of magnitude cheaper than the copy it replaces. Honest residual: it cannot see at
+    least a same-length in-place rewrite, or a write to a ``.pyc`` file.
     """
     out: dict[str, int] = {}
     for p in tree.rglob("*"):
-        if p.is_file() and "__pycache__" not in p.parts:
-            out[str(p.relative_to(tree))] = p.stat().st_size
+        if p.name == "__pycache__" or (p.suffix == ".pyc" and p.parent.name == "__pycache__"):
+            continue
+        rel = p.relative_to(tree).as_posix()
+        if p.is_dir():
+            out[rel + "/"] = -1
+        elif p.is_file():
+            out[rel] = p.stat().st_size
     return out
+
+
+@dataclass
+class _Scratch:
+    """The one pristine copy of `root` a pass reuses, under `base`, with its :func:`_inventory`."""
+
+    root: Path
+    base: Path
+    path: Path = field(init=False)
+    inventory: dict[str, int] = field(init=False)
+    generation: int = 0
+
+    def __post_init__(self) -> None:
+        self.build()
+
+    def build(self) -> None:
+        """Replace the copy with a fresh one, removing the one it replaces."""
+        if self.generation:
+            shutil.rmtree(self.path, ignore_errors=True)
+        self.path = _copy_scratch(self.root, self.base / f"tree_{self.generation}")
+        self.inventory = _inventory(self.path)
+        self.generation += 1
 
 
 def _drop_pycache(target: Path) -> None:
@@ -3458,7 +3699,7 @@ def _prove_one(
     a: Absence,
     cell_id: str,
     root: Path,
-    scratch: Path,
+    tree: _Scratch,
     findings: Findings,
     baselines: dict[str, int],
     *,
@@ -3497,8 +3738,20 @@ def _prove_one(
         # now pay for one baseline.
         baseline = baselines.get(a.observable)
         if baseline is None:
-            baseline = _run_node(scratch, a.observable, python, timeout)
+            baseline = _run_node(tree.path, a.observable, python, timeout)
             baselines[a.observable] = baseline
+            if baseline == 0 and _inventory(tree.path) != tree.inventory:
+                # The mutated run would otherwise run on a tree the baseline did not measure, so a
+                # red there could be the baseline's residue, as with an observable that fails once
+                # a file it wrote exists (BACKLOG #5590). The baseline measured a pristine copy, so
+                # it stands for the fresh one, and so do the other cached baselines.
+                tree.build()
+                findings.advise(
+                    "scratch",
+                    f"{cell_id}: the baseline run of observable {a.observable!r} wrote into the "
+                    "scratch tree, so the tree was rebuilt before the mutated run. An observable "
+                    "that writes into the tree it is measuring is worth a look",
+                )
         if baseline != 0:
             # An already-red or uncollectable observable cannot attribute its red to the mutation.
             findings.problems.append(
@@ -3511,11 +3764,11 @@ def _prove_one(
         # claim (measured at roughly 1.2s a copy). `finally` so a crash in the run cannot leave the
         # shared tree mutated -- that would silently poison every later claim, which is the hazard the
         # per-claim copy was buying protection from and the reason the restore is verified below.
-        target_in_scratch = scratch / a.mutation_path
+        target_in_scratch = tree.path / a.mutation_path
         original = target_in_scratch.read_bytes()
         try:
-            _apply_mutation(scratch, a.mutation_path, a.mutation)
-            mutated = _run_node(scratch, a.observable, python, timeout)
+            _apply_mutation(tree.path, a.mutation_path, a.mutation)
+            mutated = _run_node(tree.path, a.observable, python, timeout)
         finally:
             target_in_scratch.write_bytes(original)
             _drop_pycache(target_in_scratch)
@@ -3580,9 +3833,7 @@ def prove_absences(
         # ONE pristine copy for the whole pass. It was one per claim, which re-copied the entire tree
         # to apply a few lines and then threw it away -- at 1.2s a copy that is pure overhead
         # proportional to adoption, and adoption is the thing this mode exists to grow.
-        generation = 0
-        scratch = _copy_scratch(resolved_root, base / f"tree_{generation}")
-        inventory = _inventory(scratch)
+        scratch = _Scratch(resolved_root, base)
         for c in cells:
             for a in c.absence:
                 # The POPULATION, recorded before any outcome branch, so it is right whichever branch
@@ -3603,11 +3854,8 @@ def prove_absences(
                 # reuse is CHECKED rather than assumed: on any change beyond the file just restored,
                 # rebuild and say so. Cached baselines are dropped with it -- they were measured
                 # against a tree that no longer exists.
-                now = _inventory(scratch)
-                if now != inventory:
-                    generation += 1
-                    scratch = _copy_scratch(resolved_root, base / f"tree_{generation}")
-                    inventory = _inventory(scratch)
+                if _inventory(scratch.path) != scratch.inventory:
+                    scratch.build()
                     baselines.clear()
                     # NOT an anchor fact at all. Counted apart because it used to land in the
                     # numerator of a sentence about anchors, under --prove-absences.
