@@ -674,9 +674,12 @@ async def test_a_copy_sent_during_stop_neither_acks_nor_displaces_the_worker_sen
         stopping = asyncio.create_task(relay.stop())
         await asyncio.sleep(0.1)  # stop() has begun: the sentinel is queued or about to be
         reply = b""
-        with contextlib.suppress(OSError):  # the relay may already have reset the connection
+        with contextlib.suppress(ConnectionError):  # the relay may already have reset it
             writer.write(mllp.frame(SAMPLE))
             await writer.drain()
+        # Not under the suppress: TimeoutError is an OSError, and a connection held open past
+        # the bound must fail here rather than read as "not ACKed".
+        with contextlib.suppress(ConnectionError):
             async with asyncio.timeout(2.0):
                 reply = await reader.read(4096)
         mefor.release.set()
