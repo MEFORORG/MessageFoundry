@@ -427,8 +427,9 @@ def dispatch(root: Path, payload: dict) -> dict:
     deadline: float | None = None
     # Claude Code treats any SessionStart hook failure as non-blocking, so each SessionStart step below
     # that can fault on a malformed setting or output reports it and keeps every other hook's context.
-    # Elsewhere a fault propagates.
-    hooks_config = config.get("hooks") or {}
+    # Elsewhere a fault propagates. Only an absent key means no hooks: a present value that is
+    # falsy or wrongly typed is malformed, or a null PreToolUse list would skip every guard.
+    hooks_config = config.get("hooks", {})
     hooks_fault = None
     if not isinstance(hooks_config, dict):
         if event != "SessionStart":
@@ -468,12 +469,11 @@ def dispatch(root: Path, payload: dict) -> dict:
             )
         }
     )
-    try:
-        groups = list(hooks_config.get(event) or [])
-    except (AttributeError, TypeError) as exc:
+    groups = hooks_config.get(event, [])
+    if not isinstance(groups, list):
         if event != "SessionStart":
-            raise
-        _session_start_fault(result, f"hook list is malformed: {exc}")
+            raise TypeError(f"settings hooks.{event} is not a list")
+        _session_start_fault(result, f"hook list is malformed: hooks.{event} is not a list")
         groups = []
     for group_index, group in enumerate(groups):
         try:
