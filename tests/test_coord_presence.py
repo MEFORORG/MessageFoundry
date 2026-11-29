@@ -504,7 +504,12 @@ def test_a_record_the_fence_cannot_convert_makes_its_repository_unavailable(
     library no longer throws on it: it counts the placed record as unplaceable, so that repository
     is still UNAVAILABLE, now through its receipt. The default run never places that record."""
     write_session(config_root, pid=os.getpid(), cwd=repo, session_id="b8b8b8b8-0008")
-    bad = {"pid": 4242, "sessionId": "c9c9c9c9-0009", "cwd": str(other_repo), "startedAt": "abc"}
+    bad = {
+        "pid": never_live_pid(),
+        "sessionId": "c9c9c9c9-0009",
+        "cwd": str(other_repo),
+        "startedAt": "abc",
+    }
     (config_root / "sessions" / "bad.json").write_text(json.dumps(bad), encoding="utf-8")
 
     assert (
