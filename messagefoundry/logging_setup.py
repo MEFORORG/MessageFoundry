@@ -202,8 +202,9 @@ def _log_finished_audit_line(logger: logging.Logger, document: str) -> None:
     Handler runs in this process under the default ``[sandbox].mode = off``, and in-process Python
     is not contained here. Code that sets out to can still import this private function and call
     it, set the context variable, replace the filters, remove the handlers, or write to a sink
-    directly. What the check gives is that no log call, whatever object it passes, skips
-    redaction unless it comes through this function."""
+    directly. Beyond that, the skip covers at least any call on the audit logger that passes
+    this very string object, with no ``args``, while this function's call is in flight, such as
+    one a handler or filter makes from inside it. No shipped code makes one."""
     line = scrub_control_chars(document)
     token = _finished_line_in_flight.set(line)
     try:

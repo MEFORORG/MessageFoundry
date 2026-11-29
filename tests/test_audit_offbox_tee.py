@@ -24,6 +24,7 @@ import logging
 import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -833,8 +834,8 @@ def test_a_value_with_no_c0_control_ships_as_the_old_line_did(
             continue
         assert not audit_tee._parses(_tee_line(old)), (old, new)
         json.loads(_tee_line(new))
-        old_words = set(_WORD.findall(_ESCAPE_TEXT.sub(" ", old)))
-        new_words = set(_WORD.findall(_ESCAPE_TEXT.sub(" ", new)))
+        old_words = Counter(_WORD.findall(_ESCAPE_TEXT.sub(" ", old)))
+        new_words = Counter(_WORD.findall(_ESCAPE_TEXT.sub(" ", new)))
         assert not [w for w in _WORD.findall(value) if w in new_words - old_words], (old, new)
 
 
@@ -1525,6 +1526,7 @@ def test_a_field_scrub_fault_ships_a_whole_record_hiding_the_text(monkeypatch, c
     monkeypatch.setattr(audit_tee, "scrub_log_text", boom)
     monkeypatch.setattr(audit_tee, "_chain_message_passes", boom)
     monkeypatch.setattr(audit_tee, "_FIELD_SCRUB_FAULT_LOGGED", True)
+    monkeypatch.setattr(audit_tee, "_RECORD_SCRUB_FAULT_LOGGED", True)
     (line,) = _tee_lines([{"actor": "password=hunter2", "detail": "DOE JANE"}], capsys)
     parsed = json.loads(line.split("messagefoundry.audit: ", 1)[1])
     assert "hunter2" not in line and "DOE" not in line
@@ -2193,3 +2195,63 @@ def test_a_field_cut_more_than_once_counts_all_it_dropped() -> None:
     match = re.search(r"dropped ([\d_]+) more", actor)
     assert match is not None, actor[-120:]
     assert int(match.group(1).replace("_", "")) >= len(value) - len(actor)
+
+
+def test_a_spliced_json_detail_is_finished_value_by_value(monkeypatch) -> None:
+    """Review round-72ba06c5: a JSON detail the passes rewrote into another JSON object, with keys
+    lost or renamed, shipped as that object. Now it keeps its keys or ships hidden whole.
+    Synthetic values."""
+    cases: list[dict[str, str | None]] = [
+        {"detail": json.dumps({"user": "password: '}", "outcome": "'", "path": "JANE"})},
+        {"detail": json.dumps({"session": "ref", "note": "Jos\xe9"}, ensure_ascii=False)},
+    ]
+    shipped = [json.loads(ln)["detail"] for ln in _raw_tee_lines(cases, monkeypatch, scrub=True)]
+    # Never spliced: the detail keeps its keys, or ships hidden whole where the values read alone
+    # would show a word, here ``outcome``, that the chain's reading of the whole detail hid.
+    assert json.loads(shipped[0]) == "[redacted]"
+    assert set(json.loads(shipped[1])) == {"session", "note"}
+    assert json.loads(shipped[1])["note"] == "Jos\xe9"
+    # A detail the C0 field scrub changed is not finished value by value: read alone, a value
+    # loses that scrub's reading. It ships hidden whole, the safe direction.
+    (c0,) = _raw_tee_lines(
+        [{"detail": json.dumps({"session": "ref", "error": "a\x01b", "outcome": "ok"})}],
+        monkeypatch,
+        scrub=True,
+    )
+    assert json.loads(json.loads(c0)["detail"]) == "[redacted]"
+
+
+def test_a_json_detail_with_a_repeated_key_is_not_collapsed() -> None:
+    """The value-by-value path would keep only the last of two equal keys, so it refuses."""
+    assert audit_tee._finished_json_values("detail", '{"a": 1, "a": 2}') is None
+
+
+#: Values the tee's settling passes and the shipped filters are compared over.
+_CHAIN_CORPUS = (
+    "plain text",
+    "password=hunter2 next",
+    'token=b"syn thetic"',
+    "PID|1||123456^^^HOSP^MR||DOE^JANE",
+    "GET /cb?code=abc&state=def",
+    "Authorization: Bearer abc.def.ghi",
+    "mfb64:v1:" + "QUJD" * 8,
+    _SYNTHETIC_KEY_BLOCK,
+)
+
+
+@pytest.mark.parametrize("text", _CHAIN_CORPUS)
+def test_the_tee_passes_rewrite_a_message_as_the_shipped_filters_do(text: str) -> None:
+    """``_chain_message_passes`` is a copy of the message rewrites ``_install_phi_filters``
+    installs, without the control scrub. A filter added there and not here would redact every
+    line but the tee's, so the two are held to one reading over a corpus."""
+    from messagefoundry.logging_setup import (
+        ControlCharScrubFilter,
+        _chain_message_passes,
+        _shipped_filters,
+    )
+
+    record = logging.LogRecord("t", logging.INFO, __file__, 1, "%s", (text,), None)
+    for log_filter in _shipped_filters():
+        if not isinstance(log_filter, ControlCharScrubFilter):
+            log_filter.filter(record)
+    assert _chain_message_passes(text) == record.getMessage()

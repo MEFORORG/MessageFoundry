@@ -483,14 +483,38 @@ def _finished_detail(detail: str) -> str:
     # The bar in _finished is judged against the bounded text alone.
     candidate = bounded if kept is detail else _bounded_detail(kept, note, bounded)
     final = _finished("detail", bounded, candidate)
-    if _parses(bounded) and (final == _FIELD_REDACTED or not _parses(final)):
+    if _parses(bounded) and not _same_shape(bounded, final):
         # The passes read a JSON detail as plain text, where a key and its value can read as one
-        # credential span, as ``"session": "ref"`` does, and the result no longer parses. Each
-        # value is then finished on its own, and the whole is held to the same bar.
-        return _finished_json_values("detail", bounded) or json.dumps(_FIELD_REDACTED)
+        # credential span, as ``"session": "ref"`` does: the result no longer parses, or parses
+        # with keys lost or renamed, or the detail was hidden whole. Each value is then finished
+        # on its own, and the whole is held to the same bar. Not where the C0 field scrub changed
+        # the detail: a value read alone after its control is decoded loses that scrub's reading,
+        # and the bar, read over the escaped text, would not catch what it hid.
+        per_value = _finished_json_values("detail", bounded) if kept is detail else None
+        return per_value or json.dumps(_FIELD_REDACTED)
     if final == _FIELD_REDACTED:
         return _bounded_detail(_FIELD_REDACTED, note, bounded)
     return final
+
+
+def _shape(node: object) -> object:
+    """``node``'s keys and nesting, with every scalar as ``None``."""
+    if isinstance(node, dict):
+        return {k: _shape(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [_shape(v) for v in node]
+    return None
+
+
+def _same_shape(text: str, result: str) -> bool:
+    """Whether ``result`` parses as JSON with the keys and nesting ``text``, a JSON text, has,
+    so that the passes changed values only. A placeholder for the whole detail does not."""
+    if result in (_FIELD_REDACTED, json.dumps(_FIELD_REDACTED)) and text != result:
+        return False
+    try:
+        return bool(_shape(json.loads(result)) == _shape(json.loads(text)))
+    except (ValueError, RecursionError):
+        return False
 
 
 class _KeyChanged(Exception):
@@ -499,12 +523,15 @@ class _KeyChanged(Exception):
 
 def _finished_json_values(key: str, text: str) -> str | None:
     """``text``, a JSON text, with each string value in it finished on its own by
-    :func:`_finished`, re-encoded by ``json.dumps``'s defaults, except that a value whose pair
+    :func:`_finished`, re-encoded by ``json.dumps`` without ``ensure_ascii``, except that a
+    value whose pair
     with its key the passes rewrite ships as :data:`_FIELD_REDACTED`. ``None`` where that result shows
     a word, counted, beyond what the modelled sinks leave of ``text`` as the member ``key``
     (:func:`_within_bar`), where a key in it is text the passes would rewrite, or where the nest
-    is too deep to walk. A value read alone loses the context of the key before it, so the bar
-    over the whole text is what holds it to the chain's reading."""
+    is too deep to walk, or where an object in it repeats a key, which the re-encode would
+    collapse. A value read alone loses the context of the key before it, so the bar over the whole
+    text is what holds it to the chain's reading. The re-encode can respell a number, which can
+    then fail the bar and hide the whole detail."""
 
     def walk(node: object) -> object:
         if isinstance(node, str):
@@ -524,8 +551,14 @@ def _finished_json_values(key: str, text: str) -> str | None:
             }
         return node
 
+    def no_repeats(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        if len({k for k, _ in pairs}) != len(pairs):
+            raise _KeyChanged
+        return dict(pairs)
+
     try:
-        candidate = json.dumps(walk(json.loads(text)))
+        parsed = json.loads(text, object_pairs_hook=no_repeats)
+        candidate = json.dumps(walk(parsed), ensure_ascii=False)
     except (_KeyChanged, RecursionError):
         return None
     shown = scrub_control_chars(json.dumps(candidate, ensure_ascii=False)[1:-1])
