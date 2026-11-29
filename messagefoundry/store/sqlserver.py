@@ -709,6 +709,23 @@ def _is_transient_write_conflict(exc: BaseException) -> bool:
     return "HYT00" in s or f"({_DEADLOCK_NATIVE_ERROR})" in s
 
 
+#: :meth:`SqlServerStore.replay` runs at low deadlock priority, so a deadlock it meets with a delivery
+#: write picks the replay as the victim (BACKLOG #5730). ``SET DEADLOCK_PRIORITY`` is session-scoped and
+#: survives the commit and a rollback, so the pooled connection is put back to the default after.
+_DEADLOCK_PRIORITY_LOW: Final = "SET DEADLOCK_PRIORITY LOW"
+_DEADLOCK_PRIORITY_RESET: Final = "SET DEADLOCK_PRIORITY NORMAL"
+#: How often :meth:`SqlServerStore.replay` runs when it is the deadlock victim, and its backoff in
+#: seconds per 1-based attempt. A victim's transaction is rolled back whole, so a re-run is safe.
+_REPLAY_DEADLOCK_ATTEMPTS = 3
+_REPLAY_DEADLOCK_BACKOFF = 0.05
+
+
+def _is_deadlock_victim(exc: BaseException) -> bool:
+    """True iff ``exc`` says this transaction lost a deadlock: native error 1205 on a statement, or
+    ``sp_getapplock`` return code -3 (:class:`_ApplockDeadlock`)."""
+    return isinstance(exc, _ApplockDeadlock) or f"({_DEADLOCK_NATIVE_ERROR})" in str(exc)
+
+
 # add_cipher_invocations bounds: a HOLDLOCK-serialized burst of concurrent increments on ONE key can
 # make a waiter give up (HYT00) or be a deadlock victim (1205) on a slow/contended server — the very
 # engine-shard fleet the method promises to survive. Both roll back with no committed effect, so a
@@ -1280,12 +1297,20 @@ class _ApplockTimeout(RuntimeError):
     are unchanged; the schema open alone tells it apart, to name its own setting."""
 
 
+class _ApplockDeadlock(RuntimeError):
+    """``sp_getapplock`` returned ``-3``: the lock request was chosen as a deadlock victim. A
+    ``RuntimeError`` like every other refusal :func:`_applock_result` raises, so existing callers
+    are unchanged; :func:`_is_deadlock_victim` tells it apart."""
+
+
 def _applock_result(row: Any, resource: str) -> None:
     """Raise on a negative ``sp_getapplock`` return code (timeout/cancel/deadlock/bad-param) rather than
     proceeding unserialized — a swallowed timeout would fork the audit chain or double-finalize."""
     rc = int(row[0]) if row and row[0] is not None else -999
     if rc == -1:
         raise _ApplockTimeout(f"sp_getapplock({resource!r}) failed: rc={rc}")
+    if rc == -3:
+        raise _ApplockDeadlock(f"sp_getapplock({resource!r}) failed: rc={rc}")
     if rc < 0:  # -2 cancelled, -3 deadlock victim, -999 bad param
         raise RuntimeError(f"sp_getapplock({resource!r}) failed: rc={rc}")
 
@@ -5935,6 +5960,27 @@ class SqlServerStore(ServerCipherWalk):
             )
             # Its future is deliberately not awaited, as in _rollback_or_discard.
             _detach_connection(conn)
+
+    async def _reset_deadlock_priority(self, conn: Any) -> None:
+        """After a failed :meth:`replay` attempt has rolled back, put the session's deadlock
+        priority back to the default, so the pooled connection does not keep LOW. Followed by a
+        second rollback, as :meth:`_reset_lock_timeout` is, which ends any implicit transaction the
+        reset opened. A failed reset is logged, not raised, so it cannot mask the replay's own
+        error, and the connection is discarded rather than pooled."""
+        try:
+            async with self._cursor(conn) as cur:
+                await cur.execute(_DEADLOCK_PRIORITY_RESET)
+            await conn.rollback()
+        except Exception as exc:  # noqa: BLE001 - a reset failure must not mask the real outcome
+            # Its future is deliberately not awaited, as in _rollback_or_discard. Class only at
+            # WARNING, as there: the traceback chains the replay's own error.
+            _detach_connection(conn)
+            log.warning(
+                "sqlserver: could not reset DEADLOCK_PRIORITY after a failed replay (%s);"
+                " discarding the connection",
+                type(exc).__name__,
+            )
+            log.debug("sqlserver: the failed reset's traceback", exc_info=True)
 
     async def _verify_schema_external(self, expected: str) -> None:
         """External mode's whole open-time schema step (#305): reads only, no DDL, no applock.
@@ -14100,14 +14146,39 @@ class SqlServerStore(ServerCipherWalk):
         ``stuck`` count read, ``inflight`` included. The reasons, and why a ``pending`` row is
         locked too, are :meth:`PostgresStore.replay`'s; the order is the one the other writers take
         (rows, then the applock, then the message row). A row inserted after the plain read is not
-        locked by it, and the UPDATE can still meet one while it holds the applock. The re-queue count is the UPDATE's OUTPUT rowset, never
+        locked by it, and the UPDATE can still meet one while it holds the applock. That can close
+        a deadlock with a writer holding that row and waiting on the applock, so each attempt runs
+        at ``DEADLOCK_PRIORITY LOW``, making the replay the victim, and a lost deadlock re-runs the
+        whole replay, at most :data:`_REPLAY_DEADLOCK_ATTEMPTS` times, before its error is raised.
+        The re-queue count is the UPDATE's OUTPUT rowset, never
         ``cursor.rowcount``, which ``SET NOCOUNT ON`` would turn to -1, a nonzero count that would
         flip the status and write a ``replayed`` event for a replay that re-queued nothing."""
         audit = require_mutation_audit(audit, "store.replay")  # BACKLOG #5069
         now = time.time() if now is None else now
+        for attempt in range(1, _REPLAY_DEADLOCK_ATTEMPTS + 1):
+            try:
+                return await self._replay_once(message_id, now, audit)
+            except Exception as exc:
+                if not _is_deadlock_victim(exc) or attempt == _REPLAY_DEADLOCK_ATTEMPTS:
+                    raise
+                log.debug(
+                    "replay lost a deadlock, attempt %d of %d; retrying",
+                    attempt,
+                    _REPLAY_DEADLOCK_ATTEMPTS,
+                )
+            await asyncio.sleep(_REPLAY_DEADLOCK_BACKOFF * attempt)
+        raise AssertionError("unreachable: the last attempt returns or raises")
+
+    async def _replay_once(self, message_id: str, now: float, audit: OperatorAudit[int]) -> int:
+        """One attempt of :meth:`replay`, in one transaction at low deadlock priority."""
+        lowered = False
         async with AuditedWrite(now) as written, self._acquire() as conn:
             try:
                 async with self._cursor(conn) as cur:
+                    # Raised first: a SET the server applied whose round trip then failed must
+                    # still be reset.
+                    lowered = True
+                    await cur.execute(_DEADLOCK_PRIORITY_LOW)
                     # A plain read names the rows (it takes no lock under RCSI); each is then
                     # locked by id in seq order, the order a FIFO lane's batch locks them in.
                     await cur.execute("SELECT id, seq FROM queue WHERE message_id=?", (message_id,))
@@ -14174,11 +14245,16 @@ class SqlServerStore(ServerCipherWalk):
                             cur, message_id, "replayed", None, f"{count} destination(s)", now
                         )
                     await self._append_operator_audit(cur, written, audit, count)
+                    await cur.execute(_DEADLOCK_PRIORITY_RESET)
+                    lowered = False
                     await self._commit(conn)
             except Exception:
                 # BACKLOG #2624: the transaction may hold the audit applock and an
                 # audit row. After the cursor closes, so a detached close cannot race it.
                 await self._rollback_or_discard(conn)
+                # A connection that discard took out of the pool closes with its session.
+                if lowered and not getattr(conn, "closed", False):
+                    await self._reset_deadlock_priority(conn)
                 raise
         return count
 
