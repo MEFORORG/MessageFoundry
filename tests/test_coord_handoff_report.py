@@ -317,15 +317,17 @@ class TestPerBoxDirectoriesAreHeld:
         assert proc.returncode == 0, proc.stdout + proc.stderr
         assert not (sandbox / "coord" / "handoffs" / "box-aaaa").exists()
 
-    def _live_box(self, sandbox: Path, transcript_age_hours: float) -> Path:
+    def _live_box(
+        self, sandbox: Path, transcript_age_hours: float, session_id: str | None = None
+    ) -> Path:
         """A box whose seat record names its worktree, with no heartbeat and a transcript."""
         wt = sandbox / "wt-of-box"
         d = sandbox / "coord" / "seats" / "box-aaaa"
         d.mkdir(parents=True)
-        (d / "sess.json").write_text(
-            json.dumps({"boxKey": "box-aaaa", "worktree": str(wt), "asOf": "2026-11-14T00:00:00Z"}),
-            encoding="utf-8",
-        )
+        rec = {"boxKey": "box-aaaa", "worktree": str(wt), "asOf": "2026-11-14T00:00:00Z"}
+        if session_id:
+            rec["sessionId"] = session_id
+        (d / "sess.json").write_text(json.dumps(rec), encoding="utf-8")
         root = sandbox / "cfg"
         slug = re.sub(r"[:\\/.]", "-", str(wt))
         proj = root / "projects" / slug
@@ -343,6 +345,42 @@ class TestPerBoxDirectoriesAreHeld:
         proc = run(sandbox, "-Retire", "box-aaaa", config_root=root)
         assert proc.returncode == 1, proc.stdout + proc.stderr
         assert "STALE-IN-A-LIVE-BOX" in proc.stdout
+
+    _BOX_SESSION = "5598aaaa-1111-2222-3333-444444444444"
+
+    def _register(self, root: Path, session_id: str) -> None:
+        """A registry record the fence reads LIVE: this test process's pid, registered now."""
+        sessions = root / "sessions"
+        sessions.mkdir(parents=True)
+        (sessions / f"{os.getpid()}.json").write_text(
+            json.dumps(
+                {"pid": os.getpid(), "sessionId": session_id, "startedAt": int(time.time() * 1000)}
+            ),
+            encoding="utf-8",
+        )
+
+    def test_a_stale_document_in_a_box_whose_session_is_live_is_held(self, sandbox: Path) -> None:
+        """The session half of the hold: the transcript is as old as the document, so only the
+        fence on the session the box's seat record names can hold it. Read with no session, the
+        fence never ran, and the stale document retired (BACKLOG #5598)."""
+        put_box(sandbox, "box-aaaa", age_hours=72)
+        root = self._live_box(sandbox, transcript_age_hours=72, session_id=self._BOX_SESSION)
+        self._register(root, self._BOX_SESSION)
+        proc = run(sandbox, "-Retire", "box-aaaa", config_root=root)
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        assert "STALE-IN-A-LIVE-BOX" in proc.stdout
+        assert (sandbox / "coord" / "handoffs" / "box-aaaa" / "HANDOFF.md").is_file()
+
+    def test_and_it_moves_when_the_live_session_is_another_box(self, sandbox: Path) -> None:
+        """PAIR: the same live registry record, but the box's seat record names another session,
+        so the fence reads no record for it and nothing holds the box."""
+        put_box(sandbox, "box-aaaa", age_hours=72)
+        root = self._live_box(sandbox, transcript_age_hours=72, session_id=self._BOX_SESSION)
+        self._register(root, "5598bbbb-1111-2222-3333-444444444444")
+        proc = run(sandbox, "-Retire", "box-aaaa", config_root=root)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "STALE-IN-A-LIVE-BOX" not in proc.stdout
+        assert not (sandbox / "coord" / "handoffs" / "box-aaaa").exists()
 
     _NO_WORKTREE_BODIES = (
         "null",
