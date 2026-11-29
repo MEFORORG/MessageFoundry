@@ -31,6 +31,7 @@ the ``body_ref`` column differ. So every deliverable row holds exactly one seale
 
 from __future__ import annotations
 
+import builtins
 import json
 import logging
 import pathlib
@@ -38,7 +39,7 @@ import time
 import traceback
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol, cast
 
 from messagefoundry.config.models import RetryPolicy
 from messagefoundry.store.crypto import (
@@ -292,7 +293,7 @@ async def settle_unsettled_claim(
     write succeeded. The other, on a server store, is a DEAD write its epoch fence refused, which
     leaves the row to the new leader and its tag failure unreported here. A row whose ``mark_failed``
     raises is reported here whether or not the claim's own report wrote an audit row for it first,
-    so it can have two. This report sets ``contain_alert`` (owner ruling 2026-11-29), so an alert
+    so it can have two. This report sets ``contain_alert`` (BACKLOG #5723), so an alert
     error of a :data:`PROGRAMMING_ERRORS` type reaches the handler below as a new instance of a
     built-in type with no text, and the report itself logs any other alert error by its type and
     swallows it. If this report raises, an ERROR line here names the row id and the error's type.
@@ -841,12 +842,14 @@ async def report_queue_tag_failure(
     ``ERROR``. A caller whose dead-letter write failed reports the tag failure all the same, with
     ``outcome`` saying so (BACKLOG #5735). The audit row and the alert name the row by a short id
     prefix and its stage, never a row value. An audit write failure is logged at ERROR by its type,
-    with no exception text, and swallowed, and the alert step runs after it either way. The audit
+    with no exception text, and swallowed. The audit
     detail's ``cause`` is ``error.cause``, whose values :data:`QUEUE_TAG_CAUSES` defines (BACKLOG
     #5884).
 
     An error the alert step raises propagates, unless ``contain_alert`` is set. Only
-    :func:`settle_unsettled_claim` sets it (owner ruling 2026-11-29, BACKLOG #5723). Then an error
+    :func:`settle_unsettled_claim` sets it. The owner ruled on 2026-11-29 for claim_ready ("Accept,
+    narrow catch"); limiting ``contain_alert`` to :func:`settle_unsettled_claim` is the Manager's
+    reading of that ruling's scope (BACKLOG #5723). Then an error
     of a type in :data:`PROGRAMMING_ERRORS` is raised again as a new instance, with no text, of the
     nearest built-in type it derives from, and any other is logged at ERROR by its type, with no
     exception text, and swallowed."""
@@ -909,8 +912,10 @@ def _textless(error: Exception) -> Exception:
     Only a built-in constructor runs, never a subclass's own code, and each built-in subclass of
     those types accepts no arguments (``tests/test_b5723_claim_ready_poison.py`` checks)."""
     for kind in type(error).__mro__:
-        if kind.__module__ == "builtins" and issubclass(kind, PROGRAMMING_ERRORS):
-            return kind()
+        # Identity against the builtins module's own class, so a subclass that sets its
+        # ``__module__`` to "builtins" cannot pass for a built-in and run its own constructor.
+        if getattr(builtins, kind.__name__, None) is kind and issubclass(kind, PROGRAMMING_ERRORS):
+            return cast("Exception", kind())
     return TypeError()  # not reached for an error of a PROGRAMMING_ERRORS type
 
 

@@ -220,8 +220,8 @@ _ALERT_ERROR_TYPES: list[type[Exception]] = [
 async def test_the_report_lets_every_alert_error_propagate_by_default(
     kind: type[Exception], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Owner ruling 2026-11-29, read narrowly: only the claim_ready settle path contains an alert
-    error. Every other caller gets origin/main's report, which has no try around the alert step,
+    """The owner ruled on 2026-11-29 for claim_ready; the Manager reads that as limiting containment
+    to the claim_ready settle path. Only that path contains an alert error. Every other caller gets origin/main's report, which has no try around the alert step,
     so any error there propagates, after the audit row was attempted."""
 
     error = kind("SYNTH")
@@ -243,7 +243,8 @@ def test_only_the_settle_path_contains_the_alert() -> None:
     """Every call of the report in the engine passes no ``contain_alert``, except the one in
     ``settle_unsettled_claim``, so those callers behave as on origin/main. A ``**kwargs`` call
     counts as containing, and so does any other mention of the name that is not a plain call (a
-    ``functools.partial`` or an alias), so a widening cannot hide behind one."""
+    ``functools.partial`` or an attribute access). An import alias (``import ... as``) is not
+    seen: the alias is a different name, and a call through it is not matched."""
     import ast
 
     import messagefoundry
@@ -421,7 +422,7 @@ class _NeedsArgs(KeyError):
 async def test_the_contained_report_raises_a_programming_error_with_no_text_or_chain(
     kind: type[Exception], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Owner ruling 2026-11-29: an error of a PROGRAMMING_ERRORS type in the alert step is raised
+    """An error of a PROGRAMMING_ERRORS type in the alert step is raised
     again on the settle path, as a new instance of its nearest built-in type, with no text and
     nothing on its chain."""
     error = kind("SYNTH")
@@ -449,7 +450,7 @@ async def test_the_contained_report_raises_a_programming_error_with_no_text_or_c
 async def test_sqlite_claim_ready_settles_outside_its_handler_and_contains_the_alert(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """claim_ready keeps the ruling's behaviour: a poison row whose fallback report's alert step
+    """claim_ready contains the alert error: a poison row whose fallback report's alert step
     raises a KeyError is named on an ERROR line and the claim returns the healthy row. The settle
     runs with no exception being handled, so nothing it raises carries the claim's error."""
     import sys
@@ -686,3 +687,22 @@ async def test_an_engine_error_in_the_server_open_dead_letters_nothing(backend: 
     with pytest.raises(KeyError):
         await _server_claim(backend, stub)
     assert stub.marked == []
+
+
+def test_textless_ignores_a_class_that_claims_the_builtins_module() -> None:
+    """A subclass that sets ``__module__`` to "builtins" is not a built-in: ``_textless`` must
+    skip it, never run its constructor, and return the real built-in it derives from."""
+    ran: list[str] = []
+
+    class Spoof(KeyError):
+        __module__ = "builtins"
+
+        def __init__(self, *a: object) -> None:
+            ran.append("ctor")
+            super().__init__(*a)
+
+    spoof = Spoof("SYNTH text")
+    ran.clear()  # building the spoof ran its own constructor; only _textless's run counts
+    out = queue_tag._textless(spoof)
+    assert type(out) is KeyError and out.args == ()
+    assert ran == []
