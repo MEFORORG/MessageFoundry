@@ -340,15 +340,18 @@ def refuse_a_digest_proxy_on_the_token_hop(s: Mapping[str, Any], *, connection: 
     web proxy set up for Digest (vault BACKLOG #2989 items 11, 20 and 21).
 
     :func:`~messagefoundry.transports.rest.proxy_auth_handler_from_settings` calls it for a Digest
-    proxy credential, before it judges that credential's hop, only for a caller that sets its
-    ``builds_token_hop``: at least the REST and FHIR outbounds, and ``fhir.FhirLookupExecutor``
-    where it builds a SMART bearer. This refusal runs after that function's own Digest refusal for
-    an ``https`` ``url``.
+    proxy credential, before it judges that credential's hop, only where its ``builds_token_hop``
+    is set. Callers set that flag through
+    :func:`~messagefoundry.transports.rest.egress_route_from_settings`, and the
+    ``builds_token_hop`` statement in ``proxy_auth_handler_from_settings``'s docstring names them.
+    This refusal runs after that function's own Digest refusal for an ``https`` ``url``.
     So it can fire only where the caller's own ``url`` is not ``https`` and its token
     URL names a host. A token URL that names no host passes here and is refused by the build.
     One that names a host is checked first by the provider constructor's own ``_check_token_url``, so a URL that check refuses is refused for itself.
-    Where this refusal fires, it comes before any record of the proxy credential crossing. The
-    rule is
+    Where this refusal fires, it comes before this call's own record of the proxy credential
+    crossing. It does not undo an earlier one: in a ``fhir.FhirLookupExecutor`` build with several
+    lookups, a lookup built earlier in the same loop may already have recorded its own crossing
+    (BACKLOG #5529). The rule is
     :func:`~messagefoundry.transports.rest.digest_proxy_meets_the_token_connect`, with the
     connection's ``proxy_no_proxy`` as the bypass list, and the refusal is the provider's own
     (:meth:`~messagefoundry.transports.smart._TokenEndpointProvider.digest_proxy_refusal`). A mapping
