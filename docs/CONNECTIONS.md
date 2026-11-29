@@ -2771,12 +2771,14 @@ A `DatabaseRef(...)` reference sync reads a partner database too, so it gets the
   cursor close or an outside cancel landed before the bound, the job is the cursor close, with a
   rollback in the second case, and the connection, returned open to its pool, which the
   sync closes, is closed after the cap has let go, so a close that hangs there is not held by the
-  cap. So a set and login holds, in one engine process, at most one such call, except on these paths, where no cap is
-  recorded:
+  cap. So a set and login holds, in one engine process, at most one such call, except on at least these paths, where no cap is
+  recorded, or the record ends:
   - No close job starts: on a connection the engine could not put a call gate on, which is
     logged at ERROR, the call is left running with its handle dropped; or the pool's executor is
     shut down.
   - Starting the close job raises.
+  - On the fallback for a cursor with no raw pyodbc cursor (a test double, or an aioodbc that logged
+    an ERROR for it), the close job is a task, and loop teardown cancels it; its record then ends.
   - Two syncs of one set already running when both leave a call behind can each leave one, since
     each passed the check before either recorded, at least on a reload that overlaps a pass.
   - A call outside the statement is not under the cap: at least the login role probe's, the pool
