@@ -1260,6 +1260,70 @@ async def test_the_postgres_scan_reads_no_keep_forever_connection() -> None:
     assert "m.channel_id <> ALL($6::text[])" in sql
     assert args[5] == ["IB_ALSO", "IB_KEEP"]
 
+    # The retention runner's own shape: a keep-forever global window, and a finite cutoff only for
+    # the connections that opt in. The read then names those, so no other connection is read.
+    reads.clear()
+    await store.strip_embedded_documents(
+        older_than=float("-inf"),
+        now=PRUNED_AT,
+        connection_cutoffs={"IB_DOCS": DAY, "IB_KEEP": float("-inf"), "IB_MORE": 2 * DAY},
+    )
+    [(sql, args)] = reads
+    assert "m.channel_id = ANY($6::text[])" in sql
+    assert args[5] == ["IB_DOCS", "IB_MORE"]
+
+
+async def test_the_postgres_write_splits_a_batch_by_bytes_in_one_transaction() -> None:
+    """BACKLOG #5651: a batch of large bodies is written by several guarded UPDATEs, each under
+    the byte cap, all in the batch's one transaction, so no statement nears PostgreSQL's 1 GiB
+    limit on an array or a message. A single row over the cap still goes alone."""
+    from messagefoundry.store.postgres import PostgresStore
+
+    statements: list[tuple[list[str], int]] = []
+    depth = {"n": 0, "opened": 0}
+
+    class Txn:
+        async def __aenter__(self) -> None:
+            depth["n"] += 1
+            depth["opened"] += 1
+
+        async def __aexit__(self, *_exc: object) -> None:
+            depth["n"] -= 1
+
+    class Conn:
+        def transaction(self) -> Txn:
+            return Txn()
+
+        async def fetch(self, _sql: str, *args: Any) -> list[dict[str, Any]]:
+            statements.append((list(args[1]), depth["n"]))
+            return [{"id": i} for i in args[1]]
+
+    @contextlib.asynccontextmanager
+    async def acquire(**_kwargs: Any) -> AsyncIterator[Conn]:
+        yield Conn()
+
+    rows = [{**_LOCK_ROW, "id": f"M-{i}"} for i in range(5)]
+    pages = [rows, []]
+
+    async def fetchall(_sql: str, *_args: Any) -> list[Any]:
+        return pages.pop(0)
+
+    store: Any = object.__new__(PostgresStore)
+    store._cipher = IdentityCipher()
+    store._timed_acquire = acquire
+    store._fetchall = fetchall
+    # Room for two rows' stored and new cells per statement, not three: a stripped cell is a short
+    # tombstone, so a row costs a little more than its stored body.
+    store._STRIP_WRITE_BYTES = int(2.5 * len(MFB64_BODY))
+
+    result = await store.strip_embedded_documents(
+        older_than=float("-inf"), now=PRUNED_AT, connection_cutoffs={"IB": 4 * DAY}
+    )
+
+    assert result.messages_stripped == 5
+    assert [ids for ids, _ in statements] == [["M-0", "M-1"], ["M-2", "M-3"], ["M-4"]]
+    assert all(in_txn == 1 for _, in_txn in statements) and depth["opened"] == 1
+
 
 async def test_the_sqlserver_write_rolls_back_the_whole_batch_on_a_failure() -> None:
     """BACKLOG #5651: the SQL Server write takes no row locks and catches no per-row error: a

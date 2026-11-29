@@ -124,11 +124,21 @@ async def test_a_detail_sealed_under_the_old_spelling_still_opens_and_rotation_r
 
 
 async def test_the_old_spelling_does_not_open_another_rows_cell() -> None:
-    # The fallback binds the same key's old bytes, never a looser match: a detail sealed for one
-    # event does not open at another event's row under either spelling.
+    # The fallback binds the same key's old bytes, never a looser match: a detail sealed at one
+    # timestamp does not open at a row that differs only in its timestamp, under either spelling.
     cipher = _keyed()
     old = cipher.encrypt(DETAIL, aad=_old_spelling("m-1", 1000.0, "received"))
-    other = cell_aad("message_events", "detail", "m-1", 1000.0, "routed")
+    other = cell_aad("message_events", "detail", "m-1", 2000.0, "received")
     assert isinstance(other, LegacySpelledAAD)
     with pytest.raises(CipherError):
         cipher.decrypt(old, aad=other)
+
+
+def test_only_an_integral_float_key_carries_an_old_spelling() -> None:
+    # A plain str or int, and a non-integral float, spell the same both ways, so they carry none.
+    for pk in (("m-1", 1000, "received"), ("m-1", 1000.5, "received"), ("m-1", "1000.0")):
+        assert type(cell_aad("message_events", "detail", *pk)) is bytes
+    neg = cell_aad("message_events", "detail", "m-1", -0.0, "received")
+    assert isinstance(neg, LegacySpelledAAD) and neg.legacy == _old_spelling(
+        "m-1", -0.0, "received"
+    )

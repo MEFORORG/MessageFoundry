@@ -12889,6 +12889,10 @@ class PostgresStore(ServerCipherWalk):
                 )
         return purged
 
+    #: The most characters of stored and new cells one strip write-back UPDATE carries (BACKLOG
+    #: #5651), far under PostgreSQL's 1 GiB limit on an array datum and on a Bind message.
+    _STRIP_WRITE_BYTES = 64 * 2**20
+
     async def strip_embedded_documents(
         self,
         *,
@@ -12906,10 +12910,16 @@ class PostgresStore(ServerCipherWalk):
         stamp = time.time() if now is None else now
         inflight = [OutboxStatus.PENDING.value, OutboxStatus.INFLIGHT.value]
         # BACKLOG #5651 step 11: a keep-forever connection's rows are never stripped, so the scan
-        # does not read their bodies. channel_id is NOT NULL, so <> ALL of an empty list keeps all.
-        keep_forever = sorted(
-            c for c, cutoff in (connection_cutoffs or {}).items() if cutoff == float("-inf")
-        )
+        # does not read their bodies. With a keep-forever global window only the connections given
+        # a finite cutoff can be stripped, so the read names those; otherwise it leaves out the ones
+        # set to keep forever. channel_id is NOT NULL, so <> ALL of an empty list keeps every row.
+        cutoffs = connection_cutoffs or {}
+        if older_than == float("-inf"):
+            channel_sql = "m.channel_id = ANY($6::text[])"
+            channels = sorted(c for c, cutoff in cutoffs.items() if cutoff != float("-inf"))
+        else:
+            channel_sql = "m.channel_id <> ALL($6::text[])"
+            channels = sorted(c for c, cutoff in cutoffs.items() if cutoff == float("-inf"))
 
         async def fetch(scan_cutoff: float, after: StripCursor, limit: int) -> list[Any]:
             # BACKLOG #5651: one keyset batch on (received_at, id), so the scan stays on
@@ -12922,7 +12932,7 @@ class PostgresStore(ServerCipherWalk):
                 " WHERE m.received_at < $1"
                 " AND m.received_at >= $3 AND (m.received_at > $3 OR m.id > $4)"
                 " AND m.raw <> '' AND m.documents_pruned IS NULL"
-                " AND m.channel_id <> ALL($6::text[])"
+                f" AND {channel_sql}"
                 " AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.message_id = m.id"
                 " AND q.status = ANY($2::text[])) ORDER BY m.received_at, m.id LIMIT $5",
                 scan_cutoff,
@@ -12930,29 +12940,45 @@ class PostgresStore(ServerCipherWalk):
                 at,
                 last_id,
                 limit,
-                keep_forever,
+                channels,
             )
+
+        def chunks(updates: Sequence[StripUpdate]) -> Iterator[Sequence[StripUpdate]]:
+            # Consecutive runs of at most _STRIP_WRITE_BYTES of cells, at least one row each.
+            start = size = 0
+            for i, u in enumerate(updates):
+                cost = len(u.stored) + len(u.new_cell)
+                if i > start and size + cost > self._STRIP_WRITE_BYTES:
+                    yield updates[start:i]
+                    start, size = i, 0
+                size += cost
+            if start < len(updates):
+                yield updates[start:]
 
         async def write(updates: Sequence[StripUpdate]) -> list[StripUpdate]:
             # The compare-and-swap guard, and its limit, are document_strip's: its module docstring
             # states both. One guarded UPDATE for the whole batch (BACKLOG #5651 step 12); under
             # READ COMMITTED a row another writer changed first is re-checked against the guard
-            # and left alone, as each per-row UPDATE left it. A failure rolls back the whole batch.
+            # and left alone, as each per-row UPDATE left it. The UPDATE is split by bytes, so no
+            # one statement's arrays near PostgreSQL's 1 GiB limit on a datum and on a message,
+            # however large the bodies. A failure rolls back the whole batch.
+            ids: set[str] = set()
             async with self._timed_acquire() as conn, conn.transaction():
-                changed = await conn.fetch(
-                    "UPDATE messages m SET raw = u.new_cell, documents_pruned = $1"
-                    " FROM pg_catalog.unnest($2::text[], $3::text[], $4::text[])"
-                    " AS u(id, new_cell, stored)"
-                    " WHERE m.id = u.id AND m.documents_pruned IS NULL AND m.raw = u.stored"
-                    " AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.message_id = m.id"
-                    " AND q.status = ANY($5::text[])) RETURNING m.id",
-                    stamp,
-                    [u.message_id for u in updates],
-                    [u.new_cell for u in updates],
-                    [u.stored for u in updates],
-                    inflight,
-                )
-            ids = {r["id"] for r in changed}
+                for chunk in chunks(updates):
+                    changed = await conn.fetch(
+                        "UPDATE messages m SET raw = u.new_cell, documents_pruned = $1"
+                        " FROM pg_catalog.unnest($2::text[], $3::text[], $4::text[])"
+                        " AS u(id, new_cell, stored)"
+                        " WHERE m.id = u.id AND m.documents_pruned IS NULL AND m.raw = u.stored"
+                        " AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.message_id = m.id"
+                        " AND q.status = ANY($5::text[])) RETURNING m.id",
+                        stamp,
+                        [u.message_id for u in chunk],
+                        [u.new_cell for u in chunk],
+                        [u.stored for u in chunk],
+                        inflight,
+                    )
+                    ids.update(r["id"] for r in changed)
             return [u for u in updates if u.message_id in ids]
 
         return await run_strip_pass(

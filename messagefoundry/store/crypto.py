@@ -332,10 +332,10 @@ _GCM_RESERVE_REFILL_AT = _GCM_RESERVE_BLOCK // 2
 # migration, so it is deliberate. NOT related to the mfenc marker version. BACKLOG #5962 is the
 # recorded exception: it changed at least v1's spelling of an integral float ("1000.0" became "1000")
 # and of a mixin-Enum member ("E.A" became its value) under the same tag, with no migration. A cell
-# sealed under the old spelling of either, such as a connection_event reason written with now=1000.0,
-# still opens on the AES-GCM cipher: cell_aad hands it a LegacySpelledAAD carrying the old bytes, and
-# AesGcmCipher.decrypt tries those once when the current spelling fails the tag. Every seal binds the
-# current spelling, so a rotation re-seals such a cell under it.
+# sealed under the old spelling of an integral float, such as a connection_event reason written with
+# now=1000.0, still opens on the AES-GCM cipher: see LegacySpelledAAD. One sealed under an Enum
+# member's old spelling does not, since a read rebuilds the key from the column, which hands back
+# the member's value.
 _AAD_SCHEME = b"mfenc-aad/v1"
 
 
@@ -362,10 +362,9 @@ def cell_aad(table: str, column: str, *pk: object) -> bytes:
     builds the AAD for a row's cells before it knows whether any is sealed: a NULL cell, a keyless
     store, or a v1 cell sealed with no AAD binds nothing, and reads as it did before BACKLOG #5962.
 
-    When a bound key's spelling differs from the one the code before BACKLOG #5962 bound
-    (``str()`` of each component, strict UTF-8), the value returned is a :class:`LegacySpelledAAD`
-    carrying those old bytes too, so a cell sealed before the change still opens on a cipher that
-    reads them; see that class for which do."""
+    When a bound key holds an integral float, which the code before BACKLOG #5962 spelled by
+    ``str()`` (``1000.0``), the value returned is a :class:`LegacySpelledAAD` carrying that old
+    spelling too."""
     components: list[bytes] = []
     refusal: str | None = None
     for p in pk:
@@ -376,13 +375,15 @@ def cell_aad(table: str, column: str, *pk: object) -> bytes:
     aad = _frame((*head, *components))
     if refusal is not None:
         return UnboundAAD(aad, refusal)
-    if all(type(p) in (str, int) for p in pk):
-        return aad  # str() spelled a plain str or int as _aad_component does
-    try:
-        legacy = _frame((*head, *(str(p).encode("utf-8") for p in pk)))
-    except UnicodeEncodeError:
-        return aad  # the old code raised here, so it sealed nothing under such a key
-    return aad if legacy == aad else LegacySpelledAAD(aad, legacy)
+    if not any(isinstance(p, float) and float.is_integer(p) for p in pk):
+        return aad  # only an integral float's spelling changed for a key a read can rebuild
+    old = [
+        str.encode(float.__repr__(p), "ascii")
+        if isinstance(p, float) and float.is_integer(p)
+        else c
+        for p, c in zip(pk, components, strict=True)
+    ]
+    return LegacySpelledAAD(aad, _frame((*head, *old)))
 
 
 def _frame(fields: Iterable[bytes]) -> bytes:
@@ -391,17 +392,17 @@ def _frame(fields: Iterable[bytes]) -> bytes:
 
 
 class LegacySpelledAAD(bytes):
-    """A :func:`cell_aad` whose key the code before BACKLOG #5962 spelled differently, at least an
-    integral float (``1000.0`` was bound as ``1000.0``, now ``1000``) and a mixin Enum member.
+    """A :func:`cell_aad` whose key holds an integral float, which the code before BACKLOG #5962
+    spelled ``1000.0`` and the current code spells ``1000``.
 
-    Its bytes are the current spelling, which every seal binds. ``legacy`` is the old spelling,
-    which :meth:`AesGcmCipher.decrypt` tries once, only when no configured key opens the cell under
-    the current one, so a cell sealed before the change still opens and a rotation re-seals it under
-    the current spelling. The old bytes are what the code before the change bound for this same
-    key, so the fallback opens what that code opened at this row, and the collisions it allows are
-    that code's, such as an integral float with the string of its ``str()``. The Transit cipher does not read
-    ``legacy``: a Transit cell sealed under the old spelling still fails its tag. Concatenating or
-    slicing one gives a plain ``bytes`` that carries no ``legacy``."""
+    Its bytes are the current spelling, which every seal binds. ``legacy`` is the same key with each
+    integral float spelled the old way, which :meth:`AesGcmCipher.decrypt` tries once, only when no
+    configured key opens the cell under the current spelling. A rotation to a new key re-seals such
+    a cell under the current spelling; a store whose key never changes keeps it, and nothing counts
+    the cells that open only this way. The fallback widens what such a cell accepts: a ciphertext
+    sealed under the current spelling of a row whose key holds the string ``"1000.0"`` in that
+    position also opens here. The Transit cipher does not read ``legacy``. Concatenating, slicing or
+    copying one through ``bytes()`` gives a plain ``bytes`` that carries no ``legacy``."""
 
     legacy: bytes
 
@@ -2450,7 +2451,8 @@ class AesGcmCipher(_UnmarkedPolicy):
         # THE COST, ON FALLBACK ROWS ONLY: one tag check per keyring key on every read. For a v4 row
         # it is also one sub-key derivation per keyring key, and each takes a slot in the bounded
         # sub-key cache, so fallback reads across many salts evict sooner. A row whose named key opens
-        # it pays nothing extra. The earlier reasons for leaving the short-circuit (the input comes
+        # it pays nothing extra. A cell whose AAD is a LegacySpelledAAD and that fails under the
+        # current spelling pays the whole walk twice, once per spelling (BACKLOG #5962). The earlier reasons for leaving the short-circuit (the input comes
         # from the store, not a request; the per-key cost is a constant-time GMAC check) still
         # describe the impact. They never answered the absolute verb, and the decision above does.
         #
