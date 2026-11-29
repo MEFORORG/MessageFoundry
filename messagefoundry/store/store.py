@@ -1375,7 +1375,8 @@ ATTACHMENT_READ_PAGE = 4
 class AttachmentIntegrityError(KeyError):
     """:func:`read_attachment_pages` found an attachment's stored chunks do not make up the
     document its header and content address name (BACKLOG #5728). A :class:`KeyError`, so a caller
-    that catches one still catches this; delivery refuses it permanently instead of retrying it."""
+    that catches one still catches this; delivery sends it to the outbound's internal-error
+    policy as store corruption instead of retrying it."""
 
 
 async def read_attachment_pages(
