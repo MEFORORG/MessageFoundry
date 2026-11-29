@@ -19,9 +19,19 @@ import pytest
 
 from messagefoundry.config.models import RetryPolicy
 from messagefoundry.store import MessageStore
-from messagefoundry.store.crypto import CipherError, generate_key, make_cipher
+from messagefoundry.store.crypto import (
+    CipherError,
+    CipherUnavailableError,
+    generate_key,
+    make_cipher,
+)
 from messagefoundry.store.postgres import PostgresStore
-from messagefoundry.store.queue_tag import settle_unsettled_claim
+from messagefoundry.store.queue_tag import (
+    QUEUE_TAG_FAILED_ACTION,
+    QueueTagError,
+    no_retry,
+    settle_unsettled_claim,
+)
 from messagefoundry.store.sqlserver import SqlServerStore
 from tests._claim_ready_poison_contract import run_poison_scenario
 
@@ -51,58 +61,118 @@ async def test_sqlite_poison_rows_do_not_block_or_livelock_the_lane(
 # --- the settle helper ----------------------------------------------------------------------
 
 
-class _Marker:
-    def __init__(self, fail_with: Exception | None = None) -> None:
-        self.calls: list[tuple[str, RetryPolicy]] = []
-        self.fail_with = fail_with
+class _Sink:
+    """The store side the helper needs: an audit sink and the fallback dead-letter."""
 
-    async def mark_failed(
-        self, outbox_id: str, error: str, retry: RetryPolicy, now: float | None = None
-    ) -> None:
-        self.calls.append((outbox_id, retry))
+    def __init__(self, fail_with: Exception | None = None, *, dead: int = 1) -> None:
+        self.dead_lettered: list[str] = []
+        self.audited: list[str] = []
+        self.fail_with = fail_with
+        self.dead = dead
+
+    async def record_audit(self, action: str, **_kw: Any) -> None:
+        self.audited.append(action)
+
+    async def dead_letter(self, row_id: str, _error: str) -> Any:
+        self.dead_lettered.append(row_id)
         if self.fail_with is not None:
             raise self.fail_with
+        return SimpleNamespace(dead=self.dead)
 
 
-async def test_an_engine_error_dead_letters_the_row_with_no_retry(
+_ROW = {"id": "row-1", "message_id": "m", "stage": "outbound", "channel_id": "IB"}
+
+
+async def _settle(sink: _Sink, error: Exception, open_error: BaseException | None) -> None:
+    await settle_unsettled_claim(
+        sink,
+        make_cipher(generate_key(), write_v2=True),
+        _ROW,
+        error,
+        open_error=open_error,
+        dead_letter=sink.dead_letter,
+    )
+
+
+async def test_a_refused_row_whose_dead_letter_hits_an_engine_error_is_dead_lettered(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    marker = _Marker()
+    sink = _Sink()
     caplog.set_level(logging.ERROR)
-    await settle_unsettled_claim(marker, "row-1", TypeError("secret text"))
-    assert [(i, p.max_attempts) for i, p in marker.calls] == [("row-1", 0)]
-    assert any("row-1" in r.getMessage() for r in caplog.records)
-    assert not any("secret text" in r.getMessage() for r in caplog.records)
+    await _settle(sink, TypeError("secret text"), CipherError("bad cell"))
+    assert sink.dead_lettered == ["row-1"]
+    assert sink.audited == []  # not a tag failure
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("row-1" in m and "TypeError at " in m for m in messages), messages
+    assert not any("secret text" in m for m in messages)
 
 
-async def test_a_store_fault_is_not_dead_lettered(caplog: pytest.LogCaptureFixture) -> None:
-    """BACKLOG #5735: a fault in a write says nothing about the row, so it is left as it stands."""
-    marker = _Marker()
+async def test_a_tag_failed_row_settled_here_is_still_reported() -> None:
+    """The review's finding: the dead-letter path that hit the engine error never reached the
+    tag-failure report, so the fallback runs it."""
+    sink = _Sink()
+    await _settle(sink, TypeError("bug"), QueueTagError("t"))
+    assert sink.dead_lettered == ["row-1"]
+    assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
+
+
+async def test_a_row_already_dead_is_not_reported_again() -> None:
+    sink = _Sink(dead=0)  # mark_failed declined a resolved row
+    await _settle(sink, TypeError("bug"), QueueTagError("t"))
+    assert sink.audited == []
+
+
+@pytest.mark.parametrize(
+    ("error", "open_error"),
+    [
+        (OSError("connection reset"), CipherError("bad cell")),  # a store fault
+        (TypeError("bug"), None),  # an engine error in the open itself, on every row
+        (TypeError("bug"), CipherUnavailableError("down")),  # after a no-verdict fault
+        (ValueError("not a bug"), CipherError("bad cell")),
+    ],
+    ids=["store-fault", "open-engine-error", "no-verdict", "other"],
+)
+async def test_a_row_that_is_not_poison_is_left_as_it_stands(
+    error: Exception, open_error: BaseException | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """BACKLOG #5735: none of these says the row's own cell is bad, so none dead-letters it."""
+    sink = _Sink()
     caplog.set_level(logging.ERROR)
-    await settle_unsettled_claim(marker, "row-1", OSError("connection reset"))
-    assert marker.calls == []
+    await _settle(sink, error, open_error)
+    assert sink.dead_lettered == []
     assert any("row-1" in r.getMessage() and r.levelno == logging.ERROR for r in caplog.records)
 
 
 async def test_a_failing_fallback_dead_letter_is_logged_not_raised(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    marker = _Marker(fail_with=AttributeError("also broken"))
+    sink = _Sink(fail_with=AttributeError("also broken"))
     caplog.set_level(logging.ERROR)
-    await settle_unsettled_claim(marker, "row-1", TypeError("bug"))
-    assert len(marker.calls) == 1
+    await _settle(sink, TypeError("bug"), CipherError("bad cell"))
+    assert sink.dead_lettered == ["row-1"]
     assert any("could not dead-letter" in r.getMessage() for r in caplog.records)
+
+
+def test_each_fallback_gets_its_own_policy() -> None:
+    first = no_retry()
+    first.max_attempts = 100
+    assert no_retry().max_attempts == 0
 
 
 # --- the server claim loops, on a stub ------------------------------------------------------
 
 
-def _server_stub(backend: str, rows: list[dict[str, Any]], poison: set[str]) -> SimpleNamespace:
+def _server_stub(
+    backend: str,
+    rows: list[dict[str, Any]],
+    poison: set[str],
+    open_error: Exception | None = None,
+) -> SimpleNamespace:
     marked: list[str] = []
 
     def _open(row: dict[str, Any], *_a: Any) -> Any:
         if row["id"] in poison:
-            raise CipherError("bad cell")
+            raise open_error if open_error is not None else CipherError("bad cell")
         return SimpleNamespace(id=row["id"]) if backend == "postgres" else "body"
 
     async def _dead_letter_unopenable(*_a: Any) -> None:
@@ -110,9 +180,10 @@ def _server_stub(backend: str, rows: list[dict[str, Any]], poison: set[str]) -> 
 
     async def mark_failed(
         outbox_id: str, _error: str, retry: RetryPolicy, _now: float | None = None
-    ) -> None:
+    ) -> Any:
         assert retry.max_attempts == 0
         marked.append(outbox_id)
+        return SimpleNamespace(dead=1)
 
     stub = SimpleNamespace(
         _settings=SimpleNamespace(lease_ttl_seconds=30.0),
@@ -195,3 +266,14 @@ async def test_the_server_claim_of_only_poison_rows_settles_each_and_raises(back
     with pytest.raises(TypeError):
         await _server_claim(backend, stub)
     assert stub.marked == poison
+
+
+@pytest.mark.parametrize("backend", ["postgres", "sqlserver"])
+async def test_an_engine_error_in_the_server_open_dead_letters_nothing(backend: str) -> None:
+    """The review's finding: a bug that fails every row's open must not drain the lane into DEAD.
+    The rows are left as they stand, and the claim raises, since nothing opened."""
+    rows = [f"p{i}" for i in range(3)]
+    stub = _server_stub(backend, _rows(rows), set(rows), open_error=KeyError("payload"))
+    with pytest.raises(KeyError):
+        await _server_claim(backend, stub)
+    assert stub.marked == []

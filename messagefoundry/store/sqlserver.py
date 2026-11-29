@@ -195,6 +195,7 @@ from messagefoundry.store.queue_tag import (
     QueueTagError,
     alert_queue_tag_failure,
     is_transient_open_failure,
+    no_retry,
     no_verdict_fault,
     open_queue_cell,
     queue_open_fault,
@@ -11894,39 +11895,51 @@ class SqlServerStore(ServerCipherWalk):
                 raise
         items = []
         unsettled: Exception | None = None
+        open_error: Exception | None = None
         for row in rows:
             d = dict(zip(columns, row))  # noqa: B905
+            open_error = None
             try:
                 try:
                     payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
                 except CipherError as exc:
+                    open_error = exc
                     if await self._dead_letter_unopenable(d, stage, exc) is not None:
                         await self._set_aside_claimed([d], now)
                     continue
+                items.append(
+                    OutboxItem(
+                        id=d["id"],
+                        message_id=d["message_id"],
+                        channel_id=d["channel_id"],
+                        destination_name=d["destination_name"],
+                        handler_name=d["handler_name"],
+                        payload=payload,
+                        attempts=d["attempts"],
+                        stage=stage,
+                    )
+                )
             except Exception as failed:  # noqa: BLE001 -- settled per row, raised below if nothing opened
                 # BACKLOG #5723: one row's failed handling must not throw away the rows already
                 # opened, nor leave the rest of the batch inflight. The SQLite twin is the same.
-                await settle_unsettled_claim(self, d["id"], failed)
-                unsettled = unsettled or failed
-                continue
-            items.append(
-                OutboxItem(
-                    id=d["id"],
-                    message_id=d["message_id"],
-                    channel_id=d["channel_id"],
-                    destination_name=d["destination_name"],
-                    handler_name=d["handler_name"],
-                    payload=payload,
-                    attempts=d["attempts"],
-                    stage=stage,
+                await settle_unsettled_claim(
+                    self,
+                    self._cipher,
+                    {**d, "stage": stage},
+                    failed,
+                    open_error=open_error,
+                    dead_letter=lambda rid, err: self.mark_failed(rid, err, no_retry()),
                 )
-            )
-        if unsettled is not None and not items:
-            try:
+                if unsettled is None:
+                    unsettled = failed
+        try:
+            if unsettled is not None and not items:
                 raise unsettled
-            finally:
-                unsettled = None  # no frame-traceback cycle
-        return items
+            return items
+        finally:
+            # A held error's traceback reaches this frame, whose locals hold the opened bodies, so
+            # drop both references on every exit rather than leave the cycle to the GC.
+            unsettled = open_error = None
 
     def _open_claimed(self, d: dict[str, Any], stage: str) -> str:
         """A claimed row's body, opened under its routing tag (BACKLOG #2593).

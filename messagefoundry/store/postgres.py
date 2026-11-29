@@ -199,6 +199,7 @@ from messagefoundry.store.queue_tag import (
     QueueTagError,
     alert_queue_tag_failure,
     is_transient_open_failure,
+    no_retry,
     no_verdict_fault,
     open_queue_cell,
     queue_open_fault,
@@ -5587,24 +5588,37 @@ class PostgresStore(ServerCipherWalk):
         rows = await self._fetchall(sql, *claim_args)
         items: list[OutboxItem] = []
         unsettled: Exception | None = None
+        open_error: Exception | None = None
         for row in rows:
+            open_error = None
             try:
                 try:
                     items.append(await cipher_call(self._cipher, self._outbox_item, row))
                 except CipherError as exc:
+                    open_error = exc
                     if await self._dead_letter_unopenable(row, exc) is not None:
                         await self._set_aside_claimed([row], now)
             except Exception as failed:  # noqa: BLE001 -- settled per row, raised below if nothing opened
                 # BACKLOG #5723: one row's failed handling must not throw away the rows already
                 # opened, nor leave the rest of the batch inflight. The SQLite twin is the same.
-                await settle_unsettled_claim(self, row["id"], failed)
-                unsettled = unsettled or failed
-        if unsettled is not None and not items:
-            try:
+                await settle_unsettled_claim(
+                    self,
+                    self._cipher,
+                    row,
+                    failed,
+                    open_error=open_error,
+                    dead_letter=lambda rid, err: self.mark_failed(rid, err, no_retry()),
+                )
+                if unsettled is None:
+                    unsettled = failed
+        try:
+            if unsettled is not None and not items:
                 raise unsettled
-            finally:
-                unsettled = None  # no frame-traceback cycle
-        return items
+            return items
+        finally:
+            # A held error's traceback reaches this frame, whose locals hold the opened bodies, so
+            # drop both references on every exit rather than leave the cycle to the GC.
+            unsettled = open_error = None
 
     def set_leader_epoch(self, epoch: int | None, *, lease_key: str | None = None) -> None:
         # H1: the engine pushes the held leader epoch + lease key here on promotion (read from the

@@ -33,8 +33,10 @@ from __future__ import annotations
 
 import json
 import logging
+import pathlib
 import time
-from collections.abc import Iterable, Mapping, Sequence
+import traceback
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Protocol
 
@@ -68,6 +70,7 @@ __all__ = [
     "no_verdict_fault",
     "queue_open_fault",
     "release_unreturned",
+    "no_retry",
     "settle_unsettled_claim",
     "set_aside_deadline",
     "CorruptQueueCellError",
@@ -145,6 +148,9 @@ def set_aside_deadline(claim_now: float | None) -> float:
 
 #: The errors a claim never contains as a failed dead-letter write (BACKLOG #5735): each names a
 #: fault in the engine's own code, which must stay loud, never one in the store or the key service.
+#: The unordered claim is the exception: it settles such a row alone and logs it at ERROR when
+#: healthy rows come back with it, and raises it only when none did (BACKLOG #5723,
+#: :func:`settle_unsettled_claim`).
 PROGRAMMING_ERRORS: Final = (AssertionError, AttributeError, LookupError, NameError, TypeError)
 
 
@@ -224,67 +230,109 @@ async def release_unreturned(store: _Releaser, lanes: Iterable[Iterable[Any]]) -
         )
 
 
-class _FailMarker(Protocol):
-    async def mark_failed(
-        self, outbox_id: str, error: str, retry: RetryPolicy, now: float | None = None
-    ) -> Any: ...
+class _DeadLetterOutcome(Protocol):
+    @property
+    def dead(self) -> int: ...
 
 
-#: The policy the unordered claim's fallback dead-letter passes to ``mark_failed`` (BACKLOG
-#: #5723): no retry, so the write takes ``mark_failed``'s DEAD branch, whatever the row's attempts.
-_NO_RETRY: Final = RetryPolicy(max_attempts=0)
+def no_retry() -> RetryPolicy:
+    """The policy the unordered claim's fallback dead-letter passes to ``mark_failed`` (BACKLOG
+    #5723): no retry, so the write takes ``mark_failed``'s DEAD branch whatever the row's attempts.
+    A fresh policy per call, because a ``RetryPolicy`` is mutable and a shared one could be changed
+    into a retry that re-pends the poison row."""
+    return RetryPolicy(max_attempts=0)
 
 
-async def settle_unsettled_claim(store: _FailMarker, row_id: str, error: Exception) -> None:
+def _raised_at(error: BaseException) -> str:
+    """Where ``error`` was raised, as ``file:line in function``, from its innermost frame. Names
+    code, never a value, so an ERROR line can locate an engine bug without the error's text."""
+    frames = traceback.extract_tb(error.__traceback__)
+    if not frames:
+        return "an unknown frame"
+    last = frames[-1]
+    return f"{pathlib.PurePath(last.filename).name}:{last.lineno} in {last.name}"
+
+
+async def settle_unsettled_claim(
+    store: _AuditSink,
+    cipher: object,
+    row: Any,
+    error: Exception,
+    *,
+    open_error: BaseException | None,
+    dead_letter: Callable[[str, str], Awaitable[_DeadLetterOutcome]],
+) -> None:
     """Settle one row of an unordered claim (``claim_ready``) whose open, or the handling of its
     failed open, raised ``error`` (BACKLOG #5723), so the claim can still return the rest of its
     batch. Before this, the error propagated out of the claim and threw away the rows it had
     already opened, leaving the whole batch ``inflight`` until the next start.
 
-    An error in the engine's own code (:data:`PROGRAMMING_ERRORS`) marks a poison row: retrying it
-    can only fail the same way, and re-pending it would put it first in every later claim. So it is
-    dead-lettered through ``mark_failed`` with no retry, a second write path that does not run the
-    dead-letter write that may have just failed, and its message is finalized to ``ERROR`` there.
-    A row already settled (its dead-letter committed before the error) is left as it is, since
-    ``mark_failed``'s DEAD branch declines a resolved row. If that write fails too, the row stays
-    as it stands, ``inflight`` unless its dead-letter already committed, until
-    ``reset_stale_inflight`` at the next start, as a claim that raised left every row before.
+    ``open_error`` is what the row's open raised, or ``None`` when the open itself raised
+    ``error``. The row is a **poison row** only when both say so: the open was refused for the
+    row's own cell (a :class:`CipherError` that is not a no-verdict fault,
+    :func:`is_transient_open_failure`), and its dead-letter path then hit an error in the engine's
+    own code (:data:`PROGRAMMING_ERRORS`). Retrying it can only fail the same way, and re-pending
+    it would put it first in every later claim, so ``dead_letter`` writes it DEAD by a second path,
+    the backend's ``mark_failed`` with :func:`no_retry`, which does not run the dead-letter write
+    that may have just failed. Its message is finalized there once its other rows resolve. A row
+    whose tag failed is then reported (:func:`report_queue_tag_failure`) as its dead-letter would
+    have reported it. A row already settled, its dead-letter committed before the error, is left
+    as it is: ``mark_failed`` declines a resolved row, and the report already ran or was refused.
 
-    Any other error is a store fault in a write the claim could not complete, at least a failed
-    set-aside after a key service gave no verdict. That says nothing about the row, so it is not
-    dead-lettered (BACKLOG #5735) and is left as it stands, as above.
+    Every other case is left as it stands, ``inflight`` unless its dead-letter committed, and is
+    never dead-lettered: an engine error in the open itself (which would hit every row, so
+    dead-lettering would drain the lane), any error after a no-verdict fault (BACKLOG #5735: it
+    says nothing about the row), and a store fault. ``reset_stale_inflight`` at the next start
+    re-pends it, and on PostgreSQL so does the claim's lease expiry; a claim that raised left every
+    row of its batch so before.
 
-    Each case writes an ERROR line naming the row id and the error's type only, never its text,
-    which can echo a stored value. The claim itself still raises the first such error when no row
-    of its batch opened, so an engine error is not reduced to a log line when there is nothing to
-    deliver; it is when healthy rows come back with it."""
+    Each case writes an ERROR line naming the row id, the error's type and where it was raised,
+    never its text, which can echo a stored value. The claim itself still raises the first such
+    error when no row of its batch opened."""
+    row_id = str(row["id"])
     name = type(error).__name__
-    if not isinstance(error, PROGRAMMING_ERRORS):
+    poison = (
+        isinstance(error, PROGRAMMING_ERRORS)
+        and isinstance(open_error, CipherError)
+        and not is_transient_open_failure(open_error)
+    )
+    if not poison:
         _log.error(
-            "claimed queue row %s could not be settled (%s); it is left as it stands, inflight"
-            " unless its dead-letter committed, until the next start, and the rest of the claim"
-            " is returned",
+            "claimed queue row %s could not be settled (%s at %s); it is left as it stands,"
+            " inflight unless its dead-letter committed, and the rest of the claim is returned",
             row_id,
             name,
+            _raised_at(error),
         )
         return
     _log.error(
-        "claimed queue row %s hit an engine error (%s) in its open or dead-letter path;"
+        "claimed queue row %s does not open and its dead-letter hit an engine error (%s at %s);"
         " dead-lettering it through mark_failed, and the rest of the claim is returned",
         row_id,
         name,
+        _raised_at(error),
     )
     try:
-        await store.mark_failed(
-            row_id, f"the claim could not open or dead-letter this row ({name})", _NO_RETRY
+        outcome = await dead_letter(
+            row_id, f"undecryptable payload; its dead-letter write failed ({name})"
         )
     except Exception as failed:  # noqa: BLE001 -- the claim's healthy rows must still be returned
         _log.error(
             "could not dead-letter claimed queue row %s (%s); it is left as it stands, inflight"
-            " unless its dead-letter committed, until the next start",
+            " unless its dead-letter committed",
             row_id,
             type(failed).__name__,
         )
+        return
+    if isinstance(open_error, QueueTagError) and outcome.dead:
+        try:
+            await report_queue_tag_failure(store, cipher, row, error=open_error)
+        except Exception as failed:  # noqa: BLE001 -- the row is settled; the report is logged
+            _log.error(
+                "could not report the tag failure of dead-lettered queue row %s (%s)",
+                row_id,
+                type(failed).__name__,
+            )
 
 
 #: The audit action written when a claimed queue row is refused by :func:`open_queue_cell` or a

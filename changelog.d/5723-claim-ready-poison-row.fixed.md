@@ -3,9 +3,12 @@
   on SQLite, PostgreSQL and SQL Server. It threw away the rows it had already opened and left
   the whole batch `inflight` until the next start, so a lane with many such rows delivered
   nothing past them. The claim now settles that row on its own and returns the rest. A row whose
-  handling hit an error in the engine's own code is dead-lettered through the retry path with no
-  retry, and its message is finalized to `ERROR`, so it never comes back first in a later claim.
-  A row whose write failed for a store fault is left as it stands until the next start and is not
-  dead-lettered. Each case writes an ERROR line with the row id and the error's type. The claim
-  still raises the first such error when none of its rows opened; when healthy rows come back
-  with it, the ERROR line is the only signal. (`BACKLOG #5723`)
+  own cell was refused, and whose dead-letter then hit an error in the engine's own code, is
+  dead-lettered through the retry path with no retry, so it never comes back first in a later
+  claim; its message goes to `ERROR` once its other rows resolve, and a tag failure is still
+  audited and alerted. Any other row whose open or settling raised is left as it stands and is
+  not dead-lettered, at least an engine error in the open itself and any error after a key
+  service gave no verdict, until the next start or, on PostgreSQL, its lease expiry re-pends it.
+  Each case writes an ERROR line with the row id, the error's type and where it was raised. The
+  claim still raises the first such error when none of its rows opened; when healthy rows come
+  back with it, the ERROR line is the only signal. (`BACKLOG #5723`)

@@ -195,6 +195,7 @@ from messagefoundry.store.queue_tag import (
     QueueTagError,
     alert_queue_tag_failure,
     is_transient_open_failure,
+    no_retry,
     no_verdict_fault,
     open_queue_cell,
     queue_open_fault,
@@ -16114,11 +16115,14 @@ class MessageStore:
         # draining (review H-1). Dead-letter the bad row and deliver the rest.
         items: list[OutboxItem] = []
         unsettled: Exception | None = None
+        open_error: Exception | None = None
         for row in rows:
+            open_error = None
             try:
                 try:
                     items.append(await self._outbox_item_from_row(row))
                 except Exception as exc:
+                    open_error = exc
                     # STANDALONE: this runs post-claim-commit; force an immediate inline commit so it
                     # never tries to join a group batch (Hazard A — a claim's dead-letter must not
                     # group).
@@ -16126,15 +16130,27 @@ class MessageStore:
                         await self._set_aside_claimed([row], now)
             except Exception as failed:  # noqa: BLE001 -- settled per row, raised below if nothing opened
                 # BACKLOG #5723: one row's failed handling must not throw away the rows already
-                # opened, nor leave the rest of the batch inflight.
-                await settle_unsettled_claim(self, row["id"], failed)
-                unsettled = unsettled or failed
-        if unsettled is not None and not items:
-            try:
+                # opened, nor leave the rest of the batch inflight. Standalone too (Hazard A).
+                await settle_unsettled_claim(
+                    self,
+                    self._cipher,
+                    row,
+                    failed,
+                    open_error=open_error,
+                    dead_letter=lambda rid, err: self.mark_failed(
+                        rid, err, no_retry(), _standalone=True
+                    ),
+                )
+                if unsettled is None:
+                    unsettled = failed
+        try:
+            if unsettled is not None and not items:
                 raise unsettled
-            finally:
-                unsettled = None  # no frame-traceback cycle
-        return items
+            return items
+        finally:
+            # A held error's traceback reaches this frame, whose locals hold the opened bodies, so
+            # drop both references on every exit rather than leave the cycle to the GC.
+            unsettled = open_error = None
 
     async def _outbox_item_from_row(self, row: aiosqlite.Row) -> OutboxItem:
         """Build an :class:`OutboxItem` from a claimed queue row, dereferencing a shared body if any.
@@ -17879,7 +17895,13 @@ class MessageStore:
         ]
 
     async def mark_failed(
-        self, outbox_id: str, error: str, retry: RetryPolicy, now: float | None = None
+        self,
+        outbox_id: str,
+        error: str,
+        retry: RetryPolicy,
+        now: float | None = None,
+        *,
+        _standalone: bool = False,
     ) -> FailOutcome:
         """Reschedule with exponential backoff, or dead-letter if retries are exhausted. Returns a
         :class:`FailOutcome`: its ``retry_at`` is the new ``next_attempt_at`` on the retry branch,
@@ -17954,6 +17976,16 @@ class MessageStore:
             if status == OutboxStatus.DEAD.value:
                 await self._maybe_finalize_message(row["message_id"], now)
 
+        if _standalone:
+            # The unordered claim's fallback dead-letter (BACKLOG #5723) runs post-claim-commit, so
+            # it commits inline and never joins a group batch, as dead_letter_now's arm (Hazard A).
+            try:
+                async with _writer_txn(self._db, self._lock):
+                    await _body()
+                    await self._commit()
+            except _AbortMember:
+                pass  # a resolved or vanished row: _writer_txn rolled it back under the lock
+            return outcome
         await self._run_grouped(_body)
         return outcome
 
