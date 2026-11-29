@@ -593,36 +593,38 @@ the store key, and the secrets directory for the rest (see
 Removing the variable cannot be undone if it holds the only copy of a key: data under that key
 can then no longer be read, at least the encrypted columns and any backup archive sealed under it.
 Where step 2 names no new home for the variable, stop: this procedure does not cover it, and
-removing the variable with no new home may lose the value.
+removing the variable with no new home may lose the value. Where more than one engine service on
+the host reads the variable, take steps 1, 2 and 4 for each of them.
 
 1. Read the value from the machine-wide environment itself into a plain variable in an elevated
-   shell, printing nothing, for example
+   PowerShell 7 shell (`pwsh`), printing nothing, for example
    `$value = [Environment]::GetEnvironmentVariable('MEFOR_STORE_ENCRYPTION_KEY', 'Machine')`.
    A shell's own copy may differ, at least where a user-scope variable of the same name overrides
    it or the shell started before the value last changed. Keep an offline copy of any key,
    written from `$value` straight to the offline medium without printing it, for the reason the
    paragraph *While a list holds a value* below gives. Close the shell once the steps are done.
-   For the store key under `[store].cipher_provider = "aesgcm"`, the default, also note the
-   `key_id` that `GET /security/posture` reports now, the fingerprint of the key the running
-   store uses (`active_key_id` in `messagefoundry/store/crypto.py`), and compare it with the
-   fingerprint of `$value`:
+   For `MEFOR_STORE_ENCRYPTION_KEY`, also note the `key_id` that `GET /security/posture`
+   reports now, the fingerprint of the key the running store uses (`active_key_id` in
+   `messagefoundry/store/crypto.py`). **If you cannot read it, stop.** Under
+   `[store].key_provider = "auto"`, the default, or `"env"`, compare it with the fingerprint of
+   `$value`:
    `[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Convert]::FromBase64String($value))).Substring(0,16).ToLower()`.
-   **If they differ, stop:** the running service holds a key other than the one you read, and
-   this page names no way to read it.
+   **If that line fails or the two differ, stop:** the running service may hold a key other than
+   the one you read, and this page names no way to read it.
 2. Give the value its new home.
-   - **`MEFOR_STORE_ENCRYPTION_KEY`, only under `[store].key_provider = "auto"`, the default, or
-     `"env"`.** Those two read the variable (`AutoKeyProvider` and `EnvKeyProvider` in
-     `messagefoundry/store/keyprovider.py`). In the step 1 shell, set
-     `$env:MEFOR_STORE_ENCRYPTION_KEY = $value`, protect it into a key file as
-     [Protect the store encryption key at rest](#protect-the-store-encryption-key-at-rest-wp-11d)
-     says, without `--generate`, which would mint a different key, and clear it again with
+   - **`MEFOR_STORE_ENCRYPTION_KEY`, only under `[store].cipher_provider = "aesgcm"`, the
+     default.** Under `[store].key_provider = "auto"` or `"env"`, the two that read the variable
+     (`AutoKeyProvider` and `EnvKeyProvider` in `messagefoundry/store/keyprovider.py`): in the
+     step 1 shell, set `$env:MEFOR_STORE_ENCRYPTION_KEY = $value`, protect it into a key file
+     as [Protect the store encryption key at rest](#protect-the-store-encryption-key-at-rest-wp-11d)
+     says, without `--generate`, for the reason that section gives, and clear it again with
      `Remove-Item Env:MEFOR_STORE_ENCRYPTION_KEY`. Point `[store].encryption_key_file` at the
      file and set `[store].key_provider = "dpapi"`, which reads the file and not the variable
-     (`DpapiKeyProvider`). Under any other key provider, step 2 names no new home.
-   - **`MEFOR_STORE_ENCRYPTION_KEYS_RETIRED`:** the shell of each command that needs it, never the
-     service, as [Protect the store encryption key at rest](#protect-the-store-encryption-key-at-rest-wp-11d)
-     says. Keep its offline copy for as long as the `encryption_keys_retired` row of
-     [CONFIGURATION.md](CONFIGURATION.md#store--message-store--db) says anything needs it.
+     (`DpapiKeyProvider`). Under `"dpapi"`, `"host"` or `"vault"`, the provider does not read the
+     variable as the store key (`DpapiKeyProvider`, `HostKeyProvider`,
+     `messagefoundry/store/keyprovider_vault.py`), so its new home is the offline copy alone.
+     Under any other cipher, step 2 names none.
+   - **`MEFOR_STORE_ENCRYPTION_KEYS_RETIRED`:** step 2 names no new home.
    - **Any other variable:** where *What is refused* in
      [SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#store_key_in_service_environment-service_environment_unobservable-and-secret_in_service_environment-secrets-in-the-windows-services-environment)
      sends it. Where that section names no home for it, step 2 names none.
@@ -636,11 +638,12 @@ removing the variable with no new home may lose the value.
      shows nothing where the engine did not find its service, at least where it names
      `service_environment_unobservable`. The engine never names a `MEFOR_VALUE_*` variable from
      the machine-wide environment, so for one of those this check shows nothing.
-   - **For the store key under `[store].cipher_provider = "aesgcm"`:** `GET /security/posture`
-     reports `encryption_enabled` true and the same `key_id` you noted in step 1, so the store
-     opened under the key it used before. A different `key_id`, or `encryption_enabled` false,
-     means it did not: stop the service before it writes more, and this page names no further
-     step. Under any other cipher, this page names no check that confirms the key file.
+   - **For `MEFOR_STORE_ENCRYPTION_KEY`:** `GET /security/posture` reports `encryption_enabled`
+     true and the `key_id` you noted in step 1, so the store opened under the key it used before.
+     If it reports a different `key_id`, or `encryption_enabled` false, stop the service before it
+     writes more. Where step 2 protected the key into a key file, then write a new one from the
+     offline copy as the paragraph *If a start refuses on the store key file* below says; for any
+     other case this page names no further step.
    - **For any other variable,** this page names no report that confirms its new home. A start
      does not show that a file you put in the secrets directory is read.
 
@@ -1084,10 +1087,11 @@ NSSM environment.
 > changes only when it is rewritten, so after a rotation at the source, rewrite it and restart
 > the service. The store key does not go there: protect it into a DPAPI key file on the host with
 > `messagefoundry protect-key`, which reads a key you already hold from
-> `MEFOR_STORE_ENCRYPTION_KEY` in the shell that runs it; `--generate` mints a new one. A credential
-> behind a `[secrets].provider = "env"` reference is not read from the directory; the
+> `MEFOR_STORE_ENCRYPTION_KEY` in the shell that runs it. A credential behind a
+> `[secrets].provider = "env"` reference is not read from the directory. For a reference whose
+> name starts with `MEFOR_VALUE_`, the
 > [SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#store_key_in_service_environment-service_environment_unobservable-and-secret_in_service_environment-secrets-in-the-windows-services-environment)
-> section says how to supply it instead. For a credential that neither the directory nor a
+> section says what to do instead; for any other, this page names no protected route. For a credential that neither the directory nor a
 > reference field supplies, such as one a library reads for itself, this page names no protected
 > route. **Do not export a secret from a service-start wrapper.**
 > It lands in the engine's environment; what the engine reads, names and refuses there, and what
