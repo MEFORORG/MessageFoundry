@@ -1760,7 +1760,40 @@ def test_a_screened_error_names_where_it_was_raised(exc: BaseException) -> None:
     with pytest.raises(dicom_module.DicomLibraryError) as raised:
         dicom_module._call_screened(_raiser(exc))
     assert type(exc).__name__ in str(raised.value)  # CONTROL
+    assert dicom_module._MESSAGE_WITHHELD not in str(raised.value)  # CONTROL: the kept branch
     assert "in fail)" in str(raised.value)
+
+
+@pytest.mark.usefixtures("_no_gc")
+def test_the_no_gc_instrument_sees_a_cycle() -> None:
+    # The CONTROL for the freed tests: an error bound to a local of the frame that raised it stays
+    # alive with the collector off, as the screen's error did before it stopped binding one.
+    class Bound(Exception):
+        """A Python class, since a builtin exception takes no weak reference."""
+
+    ref: weakref.ref[BaseException] | None = None
+
+    def bound() -> None:
+        failure = Bound(_UNPINNED)
+        raise failure
+
+    try:
+        bound()
+    except Bound as exc:
+        ref = weakref.ref(exc)
+    assert ref is not None and ref() is not None
+
+
+def test_a_memory_error_carries_no_library_note() -> None:
+    def fail() -> None:
+        error = MemoryError()
+        error.add_note(f"the library noted {_UID}")
+        raise error
+
+    with pytest.raises(MemoryError) as raised:
+        dicom_module._call_screened(fail)
+    assert type(raised.value) is MemoryError  # CONTROL
+    assert _UID not in "".join(traceback.format_exception(raised.value))
 
 
 @pytest.mark.usefixtures("_no_gc")
