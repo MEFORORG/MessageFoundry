@@ -121,6 +121,9 @@ suite("b20031: a Win32 alias of the workspace folder is placed by real location 
     const values = spellings(tmp, ws);
     assert.ok(values.length > 1000, `only ${values.length} spellings`);
     assert.deepStrictEqual(lostRefusals(escapesByLink, originMainEscapesByLink, ws, values), []);
+    // The floor holds by construction (escapesByLink runs origin/main's checks first), so this only
+    // guards against a later edit; the new refusals show the real-location step ran on the set.
+    assert.ok(values.some((v) => escapesByLink(ws, v) && !originMainEscapesByLink(ws, v)));
   });
 
   test("differential: the same, for a workspace folder at a drive root", () => {
@@ -135,8 +138,6 @@ suite("b20031: a Win32 alias of the workspace folder is placed by real location 
       path.join(ws, "plain"),
       path.join(ws, "plain", "new.toml"),
       "plain",
-      `\\\\?\\${path.join(ws, "plain")}`,
-      `\\??\\${path.join(ws, "plain")}`,
       path.join(tmp, "outside"),
       path.join(tmp, "outside", "new", "new.toml"),
       path.join(tmp, "alias", "plain"),
@@ -176,15 +177,18 @@ suite("b20031: a Win32 alias of the workspace folder is placed by real location 
       [shareWs, `${shareWs}::$INDEX_ALLOCATION\\out`],
       [shareWs, `\\\\.\\${ws}\\out`],
       [shareWs, `${tmp}\\ws.\\out`],
-      // The admin share of the folder's drive, which reaches the junction where it can be read.
-      [ws, `\\\\localhost\\${letter}$\\${rest}\\out`],
+      // A device UNC prefix, with a doubled separator too, which Node's fs collapses.
       [ws, `\\\\?\\UNC\\localhost\\${letter}$\\${rest}\\out`],
+      [ws, `\\\\?\\UNC\\\\localhost\\${letter}$\\${rest}\\out`],
+      [ws, "\\??\\UNC\\"],
+      [ws, "\\??\\UNC\\srv"],
       // A trailing dot or space, and a stream suffix, on the folder's name.
       [ws, `${ws}.\\out`],
       [ws, `${ws} \\out`],
       [ws, `${ws}::$INDEX_ALLOCATION\\out`],
       // Device prefixes before the folder.
       [ws, `\\\\?\\${ws}\\out`],
+      [ws, `\\\\?\\${ws}\\plain`],
       [ws, `\\??\\${ws}\\out`],
       [ws, `\\\\.\\${ws}\\out`],
       [ws, `//?/${ws.replace(/\\/g, "/")}/out`],
@@ -198,6 +202,22 @@ suite("b20031: a Win32 alias of the workspace folder is placed by real location 
     }
     // The red: origin/main accepted at least one of them.
     assert.ok(bypasses.some(([folder, value]) => !originMainEscapesByLink(folder, value)));
+  });
+
+  test("the loopback admin share of the folder's drive reaches the folder's links", function () {
+    // Needs the X$ share on localhost, which a host may disable; the read can also be slow.
+    this.timeout(20000);
+    const letter = ws[0];
+    const share = `\\\\localhost\\${letter}$\\`;
+    try {
+      fs.statSync(share);
+    } catch {
+      this.skip();
+    }
+    const value = `${share}${ws.slice(3)}\\out`;
+    assert.strictEqual(originMainEscapesByLink(ws, value), false, "origin/main accepted it (the red)");
+    assert.strictEqual(escapesByLink(ws, value), true);
+    assert.strictEqual(escapesByLink(ws, `${share}${ws.slice(3)}\\plain`), false);
   });
 
   test("for a workspace folder at a drive root, device and bare-drive spellings are refused", () => {

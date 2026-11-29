@@ -356,7 +356,7 @@ export type PathSettingKey = "configDir" | "serviceConfig" | "messageSetsDir";
  * A-Z that a file system may fold is asked whether it names the workspace folder, and if so it is
  * checked (escapesUnderCaseVariant, BACKLOG #5832). On a Windows host, a value spelled outside may
  * still be the workspace folder by another spelling (a Win32 alias), so after those spelling checks
- * it is placed by real location, and a device-prefixed value is checked as the path after its prefix
+ * it is placed by real location, and a value with a Win32 device prefix is refused
  * (escapesByRealLocation, #8339 item 1). That step only adds refusals: every value the spelling
  * checks refuse is still refused.
  *
@@ -418,17 +418,15 @@ const NODE_LINK_FS: LinkFs = {
  * {@link escapesByLink}'s check, on a Windows host, of where `value` really is, for a value the
  * spelling checks passed (BACKLOG #5404, #8339 item 1). True refuses.
  *
- * A value with a device prefix ({@link WIN32_DEVICE_PREFIX}) is refused unless the path after the
- * prefix is a drive, a colon and a separator, or `UNC` and a separator. A kept one is refused when
- * that path has a `..` component, or when path.resolve reads the value as inside the folder but the
- * path after the prefix is not spelled inside it, as it reads `\??\UNC\srv\share\cfg` for a folder
- * at a drive root; that refusal makes no file-system call, so a workspace value cannot make the
- * extension host open a share. Otherwise the path after the prefix is checked by
- * {@link escapesByLink} as a plain spelling, a UNC path for `UNC`.
+ * A value with a device prefix ({@link WIN32_DEVICE_PREFIX}) is refused outright, with no read by
+ * this step: where Win32 and Node take such a path is not modelled from its spelling, and
+ * path.resolve can read one as inside the folder (`\??\UNC\srv\share\cfg`, for a folder at a drive
+ * root) that a Win32 open takes elsewhere. Spelled with its drive letter or share instead, the same
+ * path is placed as below.
  *
  * Any other value spelled inside the folder was placed by real path already, by the spelling checks.
  * One spelled outside it is placed by real location: every server, share, folder and file name on
- * it is first refused, before any file-system call, when it ends in a dot or a space, holds a colon
+ * it is first refused, before this step reads anything, when it ends in a dot or a space, holds a colon
  * or is a Windows device name, since Node reads such a name as written while a Win32 open may reach
  * another entry. Then {@link reachesWorkspace} reads each folder on it, shallowest first, by real
  * path and by device and file id. When one is the workspace folder or inside it, the value is
@@ -443,21 +441,13 @@ const NODE_LINK_FS: LinkFs = {
  * where the workspace folder reports no file id, an alias only a file id would place is not placed.
  * Only a junction, a directory symbolic link and a UNC loopback admin share were measured to be
  * placed (reachesWorkspace says where); other aliases, at least an 8.3 short name and a subst or
- * mapped drive, are unmeasured. The reads are synchronous, and for a value on a share they reach
- * that share.
+ * mapped drive, are unmeasured. A non-ASCII case variant of the folder is read twice, by the
+ * spelling checks' probe and by this walk. The reads are synchronous, and for a value on a share
+ * they reach that share, so an unreachable one holds the extension host while they wait.
  */
 function escapesByRealLocation(ws: string, value: string): boolean {
-  const device = WIN32_DEVICE_PREFIX.exec(value);
-  if (device !== null) {
-    const tail = value.slice(device[0].length);
-    const plain = /^[A-Za-z]:[\\/]/.test(tail) ? tail : /^UNC[\\/]/i.test(tail) ? `\\\\${tail.slice(4)}` : undefined;
-    if (plain === undefined || climbs(plain, true)) {
-      return true;
-    }
-    if (committedRelativePath(ws, value) !== undefined && committedRelativePath(ws, plain) === undefined) {
-      return true;
-    }
-    return escapesByLink(ws, plain, true);
+  if (WIN32_DEVICE_PREFIX.test(value)) {
+    return true;
   }
   if (committedRelativePath(ws, value) !== undefined) {
     return false;
@@ -551,9 +541,8 @@ function linkEscapeCause(subject: string): string {
     `${subject} inside the workspace folder, or on Windows a path that may reach it by another ` +
     "spelling, that may lead out of it, or that Windows may open as another name or a device. At least " +
     "one of these holds: a symbolic link or junction on the path leads out, the path climbs with '..', a " +
-    "folder or file name on it is a Windows device name such as nul or com1, it has a Windows device " +
-    "prefix such as \\\\?\\ or \\\\.\\ that is not followed by a drive and a separator or by UNC, a server, " +
-    "share, folder or file name on it " +
+    "folder or file name on it is a Windows device name such as nul or com1, it starts with a Windows " +
+    "device prefix such as \\\\?\\, \\\\.\\ or \\??\\, a server, share, folder or file name on it " +
     "ends in a dot or a space or holds a colon, or its real path cannot be read. Remove the link, the " +
     "'..' or the colon, rename the folder or file, correct the setting value, or make the workspace " +
     "folder readable, so the path is a plain " +

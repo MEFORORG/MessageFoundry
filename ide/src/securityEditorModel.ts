@@ -4,7 +4,6 @@
 // The host-side checks of the Security Settings editor (securityEditor.ts), kept free of `vscode` so
 // the unit suite runs them (BACKLOG #5411). The editor writes the `[security]` posture, so each
 // check fails closed: a refusal names what is wrong and nothing is run.
-import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { isPathWithin, isSamePath, nonAsciiCaseVariant, sameIgnoringAnyCase, segmentsBelow } from "./pathFold";
@@ -23,7 +22,9 @@ import {
 } from "./workspaceContainment";
 
 // The link-check file-system reads and the alias placement moved to workspaceContainment.ts, so the
-// writers' escapesByLink and this editor share one placement (BACKLOG #5404, #8339 item 1).
+// writers' escapesByLink and this editor run one placement function (BACKLOG #5404, #8339 item 1).
+// They read the file system differently: escapesByLink falls back to the JS realpath where the
+// native one fails, while securityEditor.ts passes the native one alone, so the editor refuses there.
 export { NO_FILE_ID, securityFileId, type LinkFs } from "./workspaceContainment";
 
 /**

@@ -3,7 +3,8 @@
 // FROZEN BASELINE, test-only: ide/src/workspaceContainment.ts as it stood at engine origin/main
 // 77f775a9872, before BACKLOG #5404's real-location check (#8339 item 1). The differential suite
 // (b20031-ide-realpath.test.ts) asserts the shipped escapesByLink refuses every value this copy
-// refuses. Do not edit it to follow the shipped module; only its pathFold import path was changed.
+// refuses. Do not edit it to follow the shipped module; only its import of pathFold was pointed at the
+// frozen copy beside it.
 // Resolve a workspace-relative setting to a directory that is provably inside the workspace folder.
 //
 // `messagefoundry.configDir` and its siblings are window-scoped, so a checked-in
@@ -14,7 +15,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 // ASCII-only case fold on Windows, not path.relative's toLowerCase() (pathFold.ts, BACKLOG #5832).
-import { isPathWithin as isWithin, isSamePath, nonAsciiCaseVariant, segmentsBelow } from "../../pathFold";
+import { isPathWithin as isWithin, isSamePath, nonAsciiCaseVariant, segmentsBelow } from "./pathFold.origin-main";
 
 function realpath(p: string): string {
   try {
