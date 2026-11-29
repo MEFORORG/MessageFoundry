@@ -18,7 +18,6 @@ from typing import Any
 import pytest
 
 import messagefoundry.store.queue_tag as queue_tag
-import messagefoundry.store.store as sqlite_store
 from messagefoundry.config.models import RetryPolicy
 from messagefoundry.store import MessageStore, OutboxStatus
 from messagefoundry.store.crypto import (
@@ -126,12 +125,17 @@ async def test_a_tag_failed_row_whose_fallback_fails_is_still_reported() -> None
     assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
 
 
-async def test_a_row_already_dead_is_still_reported() -> None:
+async def test_a_row_already_dead_is_still_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     """Review finding 4: a dead-letter that committed before the engine error means the claim's
     own report is what raised, so the fallback reports the tag failure rather than dropping it."""
+    outcomes: list[str] = []
+    monkeypatch.setattr(
+        queue_tag, "alert_queue_tag_failure", lambda *_a, outcome, **_kw: outcomes.append(outcome)
+    )
     sink = _Sink(dead=0)  # mark_failed declined a resolved row
     await _settle(sink, TypeError("bug"), QueueTagError("t"))
     assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
+    assert outcomes == ["was already dead-lettered or removed, or is left to another node"]
 
 
 async def test_a_failing_fallback_report_is_an_error_line(
@@ -154,12 +158,13 @@ async def test_a_failing_fallback_report_is_an_error_line(
     )
 
 
-async def test_sqlite_a_tag_failure_whose_report_raises_after_the_dead_letter_is_audited(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+async def test_sqlite_a_tag_failure_whose_report_raises_after_the_dead_letter_is_not_silent(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """Review finding 4, on real SQLite: the dead-letter commits, then the claim's own tag-failure
-    report raises an engine error. The row stays DEAD, the healthy row comes back, and the tag
-    failure still leaves its audit row."""
+    report raises an engine error in its alert step, after its audit row. The row stays DEAD and
+    the healthy row comes back. The fallback reports again, which writes a second audit row and
+    fails the same way, so it leaves an ERROR line naming the row and the error's type."""
     store = await MessageStore.open(
         tmp_path / "report.db", cipher=make_cipher(generate_key(), write_v2=True)
     )
@@ -178,8 +183,8 @@ async def test_sqlite_a_tag_failure_whose_report_raises_after_the_dead_letter_is
                 raise QueueTagError("t")
             return await opener(row)
 
-        async def _broken_report(*_a: Any, **_kw: Any) -> None:
-            raise TypeError("report_queue_tag_failure() got an unexpected keyword argument")
+        def _broken_alert(*_a: Any, **_kw: Any) -> None:
+            raise KeyError("stage")
 
         audited: list[str] = []
         record_audit = store.record_audit
@@ -189,14 +194,23 @@ async def test_sqlite_a_tag_failure_whose_report_raises_after_the_dead_letter_is
             return await record_audit(action, **kw)
 
         monkeypatch.setattr(store, "_outbox_item_from_row", _open)
-        monkeypatch.setattr(sqlite_store, "report_queue_tag_failure", _broken_report)
+        # The one function both reports call, so it fails the claim's and the fallback's alike.
+        monkeypatch.setattr(queue_tag, "alert_queue_tag_failure", _broken_alert)
         monkeypatch.setattr(store, "record_audit", _record_audit)
+        caplog.set_level(logging.ERROR)
 
         items = await store.claim_ready(10, now=10.0, destination_name=dest)
         assert [i.message_id for i in items] == [healthy]
         rows = list(await store.outbox_for(bad))
         assert [str(r["status"]) for r in rows] == [OutboxStatus.DEAD.value]
-        assert audited == [QUEUE_TAG_FAILED_ACTION]
+        assert audited == [QUEUE_TAG_FAILED_ACTION, QUEUE_TAG_FAILED_ACTION]
+        row_id = str(rows[0]["id"])
+        assert any(
+            "could not report the tag failure" in r.getMessage()
+            and row_id in r.getMessage()
+            and "KeyError" in r.getMessage()
+            for r in caplog.records
+        )
     finally:
         await store.close()
 

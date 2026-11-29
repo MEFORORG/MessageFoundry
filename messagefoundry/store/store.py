@@ -16416,8 +16416,9 @@ class MessageStore:
         stalls the lane and never reorders the surviving tail), as :meth:`claim_ready` does. A row
         that could not be opened for a reason that is not the row (BACKLOG #5735) ends the list
         instead, and it and every later claimed row are set aside (:meth:`_set_aside_claimed`).
-        Unlike :meth:`claim_ready`, which contains such an error to its one row (BACKLOG #5723), an
-        error raised by that dead-letter or set-aside handling propagates out of this claim, and
+        Unlike :meth:`claim_ready`, which settles such a row alone and raises the error only when
+        no row of its batch opened (BACKLOG #5723), an error raised by that dead-letter or set-aside
+        handling propagates out of this claim, and
         the claimed rows it had not settled stay ``inflight`` until :meth:`reset_stale_inflight`.
         """
         now = time.time() if now is None else now
@@ -16462,9 +16463,9 @@ class MessageStore:
             await self._commit()
         # Decrypt per row OUTSIDE the lock; a single undecryptable payload (corrupt blob / rotated key)
         # must not blow up the whole claim — dead-letter the bad row STANDALONE and deliver the rest
-        # (the surviving tail keeps its order, as claim_ready and the single claim's H-1 handling do).
+        # (the surviving tail keeps its order, as in claim_ready and the single claim's H-1 path).
         # A row that is not refused for its own content stops the list and is set aside (#5735). An
-        # error in that handling propagates here, where claim_ready contains it to the row (#5723).
+        # error in that handling propagates here; claim_ready settles that row alone (#5723).
         items: list[OutboxItem] = []
         ordered = list(claimed_rows)
         for i, row in enumerate(ordered):
