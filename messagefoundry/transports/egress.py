@@ -29,7 +29,14 @@ from messagefoundry.config.settings import (
     pinned_host_port,
 )
 from messagefoundry.config.wiring import WiringError, resolve_env_settings
-from messagefoundry.hostlist import canonical_host, parse_allow_entry, port_number, port_or_zero
+from messagefoundry.hostlist import (
+    bracketed_host_refusal,
+    canonical_host,
+    host_is_bracketed,
+    parse_allow_entry,
+    port_number,
+    port_or_zero,
+)
 from messagefoundry.secretscrub import credential_query_params
 from messagefoundry.transports.base import _ECH_ROUTING_DESTINATIONS
 from messagefoundry.transports.db_endpoint import database_dial_endpoint
@@ -81,6 +88,29 @@ def _allowlist_for(conn_type: ConnectorType, egress: EgressSettings) -> list[str
     return []
 
 
+def refuse_bracketed_host(settings: Mapping[str, Any], label: str) -> None:
+    """Refuse (raise :class:`WiringError`) a connection whose ``host`` setting is written in
+    brackets, such as ``[::1]`` (BACKLOG #5915 step 8, a fail-closed tightening).
+
+    Brackets belong to a URL and to an ``[egress]`` allowlist entry, where they set an IPv6 address
+    apart from its port. A bracketed ``host`` matches no allowlist entry, and resolvers disagree on
+    it (:func:`~messagefoundry.hostlist.host_is_bracketed`), so the configured text, the allowlist
+    check and the dialled host would not be one address. Refused at every build, whatever the
+    allowlists say, rather than stripped. The value is not quoted: a pasted URL may carry a
+    credential. A host that is not text is left to its connector's own checks."""
+    host = settings.get("host")
+    if not isinstance(host, str) or not host_is_bracketed(host):
+        return
+    log.warning("connection refused at build: %s host is written in brackets", label)
+    raise WiringError(
+        bracketed_host_refusal(
+            f"{label}: its host",
+            ", and keep the brackets for the [egress] allowlist entry that admits it, such as "
+            "'[::1]' or '[::1]:<port>'",
+        )
+    )
+
+
 def check_source_allowed(source: Source, name: str, egress: EgressSettings) -> None:
     """Fail-closed connect-allowlist for an inbound connector that **dials out** to a server to receive
     (today: the DATABASE source, which polls a SQL host). Reuses ``[egress].allowed_db``: although the
@@ -94,7 +124,12 @@ def check_source_allowed(source: Source, name: str, egress: EgressSettings) -> N
     governs only the TCP *destination* (see :func:`check_egress_allowed`).
 
     Under ``[egress].deny_by_default`` a DATABASE/REMOTEFILE source whose allowlist is empty is refused
-    outright; a listener source (TCP/MLLP/File) never dials out, so it is unaffected."""
+    outright; a listener source (TCP/MLLP/File) never dials out, so it is unaffected.
+
+    Every source is first refused when its ``host`` is written in brackets
+    (:func:`refuse_bracketed_host`). A listener's ``host`` is its bind address, which
+    ``inbound()`` and ``[inbound].bind_host`` already refuse in brackets at load."""
+    refuse_bracketed_host(source.settings, f"inbound {name!r}")
     if egress.deny_by_default:
         if source.type is ConnectorType.DATABASE and not egress.allowed_db:
             raise WiringError(
@@ -589,13 +624,17 @@ def check_egress_allowed(
     refusal. The runner's lane builds pass it, because the line is logged before them, at least:
     a start, an operator start and a schedule window's opening log it in
     :func:`warn_url_query_credentials_before_build` just before the build (BACKLOG #4997), and a
-    reload's builds follow its build check, which has logged it (vault BACKLOG #2910)."""
+    reload's builds follow its build check, which has logged it (vault BACKLOG #2910).
+
+    A destination whose ``host`` is written in brackets is refused before any allowlist is read,
+    under any allowlist (:func:`refuse_bracketed_host`)."""
     # ASVS 14.2.1: a recorded loosening, never a silent one. Before every refusal, so a lane a
     # refusal takes down is still recorded.
     if warn_query_credentials:
         warn_url_query_credentials(
             f"outbound {dest.name!r}", dest.settings, connector_type=dest.type
         )
+    refuse_bracketed_host(dest.settings, f"outbound {dest.name!r}")
     # ADR 0126 forward proxy: an http-family destination may dial through an operator-chosen proxy that
     # receives a Proxy-Authorization credential. Gated by its OWN [egress].allowed_proxy list, BEFORE
     # and independently of the per-transport destination chain below — an empty allowed_http says

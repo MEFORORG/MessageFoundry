@@ -153,6 +153,7 @@ from messagefoundry.exception_origin import (
     raised_only_by_the_engine,
     worded_by_the_engine,
 )
+from messagefoundry.hostlist import bracketed_host_refusal, host_is_bracketed
 from messagefoundry.parsing.message import Message, RawMessage, snapshot_payload
 from messagefoundry.redaction import (
     _BUILTIN_EXC_RENDERS,
@@ -9715,6 +9716,11 @@ def build_inbound_connection(
             raise WiringError(
                 f"inbound connection {name!r}: bind_address must be a non-empty host/IP, not blank"
             )
+        if host_is_bracketed(bind_address):
+            # BACKLOG #5915 step 8, a fail-closed tightening: an inbound connection's own
+            # bind_address is refused here at load when written in brackets. Nothing else is
+            # checked here, and no other host setting is covered by this call.
+            raise WiringError(bracketed_host_refusal(f"inbound connection {name!r}: bind_address"))
     allowlist = _check_source_ip_allowlist(name, listens, source_ip_allowlist)
     # Corepoint-style event-log overrides (#46). capture_ack="Response Sent" only makes sense when the
     # inbound actually returns an HL7 ACK, so True requires an HL7v2 content_type with ACKs enabled

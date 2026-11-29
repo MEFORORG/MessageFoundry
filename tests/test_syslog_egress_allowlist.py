@@ -128,7 +128,7 @@ def test_a_collector_outside_the_list_is_refused_at_start(
         f"error: the syslog collector [logging].forward_host {VERIFIED_LOG_FORWARDING_HOST!r} "
         "port 514 is not in the [egress].allowed_syslog allowlist; refusing to start. List the "
         "collector in [egress].allowed_syslog as 'host' or '[v6]' (any port), or 'host:port' or "
-        "'[v6]:port', and give an IPv6 forward_host unbracketed."
+        "'[v6]:port'."
     ]
     assert recorder.forwards == [], "a forwarder was installed for a refused collector"
     assert recorder.spawned == 0
@@ -149,7 +149,7 @@ def test_an_unset_list_is_refused_at_start_under_the_deny_default(
     assert len(errors) == 1 and "[egress].allowed_syslog is empty" in errors[0], errors
     assert errors[0].endswith(
         "refusing to start. List the collector in [egress].allowed_syslog as 'host' or '[v6]' "
-        "(any port), or 'host:port' or '[v6]:port', and give an IPv6 forward_host unbracketed."
+        "(any port), or 'host:port' or '[v6]:port'."
     )
     assert recorder.forwards == [] and recorder.spawned == 0
 
