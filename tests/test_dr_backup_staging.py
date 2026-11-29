@@ -779,8 +779,9 @@ async def test_a_config_dir_holding_the_data_dir_does_not_bundle_the_staging(
 async def test_a_failed_build_names_its_leftover_in_the_audited_error(
     tmp_path, monkeypatch
 ) -> None:
-    """When the build fails AND its teardown leaves plaintext, the error the audit row records names
-    the directory first, so the 200-character cut of the failure record cannot drop it."""
+    """When the build fails AND its teardown leaves plaintext, the error leads with the directory,
+    and the audit row records it whole in its own field, so the 200-character cut of the row's
+    `error` cannot drop it (vault BACKLOG #5887)."""
     import json
 
     data_dir = tmp_path / "data"
@@ -807,7 +808,10 @@ async def test_a_failed_build_names_its_leftover_in_the_audited_error(
     assert caught.value.kind == "write"
     assert str(caught.value).startswith(leftover)
     (row,) = rows
-    assert "SYNTHETIC-DIR" in json.loads(row["detail"])["error"]
+    # Whole in its own field (vault BACKLOG #5887), so the cut of `error` keeps the cause.
+    detail = json.loads(row["detail"])
+    assert detail["staging_leftover"] == leftover
+    assert "SYNTHETIC-DIR" not in detail["error"]
 
 
 async def test_a_refused_config_only_build_names_its_leftover_too(tmp_path, monkeypatch) -> None:
@@ -841,7 +845,10 @@ async def test_a_refused_config_only_build_names_its_leftover_too(tmp_path, monk
     assert str(caught.value).startswith(leftover)
     assert "added no regular file" in str(caught.value)
     (row,) = rows
-    assert "SYNTHETIC-DIR" in json.loads(row["detail"])["error"]
+    # Whole in its own field (vault BACKLOG #5887), so the cut of `error` keeps the cause.
+    detail = json.loads(row["detail"])
+    assert detail["staging_leftover"] == leftover
+    assert "SYNTHETIC-DIR" not in detail["error"]
 
 
 async def test_a_staging_leftover_after_a_good_build_is_alerted_and_audited(

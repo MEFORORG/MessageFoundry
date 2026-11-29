@@ -35,7 +35,9 @@ the event loop via :func:`asyncio.to_thread`.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
+import contextvars
 import ctypes
 import errno
 import functools
@@ -267,11 +269,57 @@ class BackupError(RuntimeError):
     :data:`CLEANUP_ALERT_SUBJECT`, for a good run whose staging could not be cleared (see
     :attr:`BackupResult.staging_leftover`). Carries the ``kind`` so the caller can pass it to ``AlertSink.backup_failed`` and
     record it in the ``dr_backup`` ERROR audit row — the message is the ``safe_exc``-scrubbed cause
-    (PHI-free)."""
+    (PHI-free).
 
-    def __init__(self, kind: str, message: str) -> None:
-        super().__init__(message)
+    ``staging_leftover`` is the PHI-free sentence naming a staging directory the failed run could
+    not clear, when there is one. It leads the message, ahead of ``message``, so an alert's cut
+    reaches it first; the ``dr_backup`` ERROR audit row records it whole in a field of its own and
+    ``message`` alone as its ``error``, so the 200-character cut there keeps the archive's ``.part``
+    name and the cause too (vault BACKLOG #5887, added step 1)."""
+
+    def __init__(self, kind: str, message: str, *, staging_leftover: str | None = None) -> None:
+        super().__init__(_lead(staging_leftover, message))
         self.kind = kind
+        self.staging_leftover = staging_leftover
+        #: The failure without the leftover: the text the audit row's ``error`` field is cut from.
+        self.cause = message
+
+
+def _with_leftover(exc: BackupError, leftover: str, lead: str) -> BackupError:
+    """``exc`` again under its own kind, with ``lead`` before its cause and ``leftover`` leading any
+    leftover it already carried."""
+    return BackupError(
+        exc.kind, f"{lead}{exc.cause}", staging_leftover=_lead(leftover, exc.staging_leftover)
+    )
+
+
+#: The attribute :func:`_note_leftover` lists its notes under, so :func:`_notes_leftover` reads
+#: those and not a note another module or a library added to the same error.
+_LEFTOVER_NOTES = "_mefor_staging_leftovers"
+
+
+def _note_leftover(exc: BaseException, leftover: str) -> None:
+    """Add the staging leftover sentence ``leftover`` to ``exc`` as a note, and record it as one."""
+    exc.add_note(leftover)
+    noted: list[str] = [*getattr(exc, _LEFTOVER_NOTES, ()), leftover]
+    with contextlib.suppress(AttributeError, TypeError):  # an error that takes no attribute
+        setattr(exc, _LEFTOVER_NOTES, noted)
+
+
+def _notes_leftover(exc: BaseException) -> str | None:
+    """The staging leftovers :func:`_note_leftover` added to ``exc``, in order, or ``None``."""
+    leftover: str | None = None
+    for note in reversed(getattr(exc, _LEFTOVER_NOTES, None) or []):
+        leftover = _lead(str(note), leftover)
+    return leftover
+
+
+def _lead[R: (str, str | None)](first: str | None, rest: R) -> R | str:
+    """``first`` ahead of ``rest``, joined by :func:`join_before_checks`; whichever is set when
+    the other is ``None``."""
+    if first is None:
+        return rest
+    return first if rest is None else join_before_checks(first, "; ", rest)
 
 
 @dataclass(frozen=True)
@@ -292,6 +340,9 @@ class VerifyResult:
     #: migration makes readable, is authenticated toward the verdict but not counted here
     #: (:func:`_full_open_check`).
     decrypted_cells: int = 0
+    #: The sentence naming a verify staging directory its teardown could not clear, which also
+    #: ends ``reason``; ``None`` when it was cleared (vault BACKLOG #5887).
+    staging_leftover: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -709,7 +760,9 @@ class BackupRunner:
             raise
         except Exception as exc:  # any unexpected failure → a generic backup_failed (no body leaks)
             await self._record_failure("backup", exc, now)
-            raise BackupError("backup", _error_reason(exc)) from exc
+            raise BackupError(
+                "backup", _error_reason(exc), staging_leftover=_notes_leftover(exc)
+            ) from exc
         await self._record_success(result, now)
         return result
 
@@ -742,8 +795,10 @@ class BackupRunner:
         dest_dir = Path(s.destination)
         self._ensure_destination(dest_dir)
 
-        # The key SOURCE is the existing store DEK (ADR 0019). Resolve it the same way open_store does.
-        key = self._resolve_key()
+        # The key SOURCE is the existing store DEK (ADR 0019). Resolve it the same way open_store does,
+        # off the loop where `_resolve_off_loop` allows, so a key service that does not answer stalls
+        # this pass and not the engine (vault BACKLOG #5888).
+        key = await _resolve_off_loop(self._store_settings, self._resolve_key)
         if key is None and not s.allow_unencrypted:
             # Fail-closed: a no-key instance refuses to write a cleartext archive unless the explicit,
             # audited [backup].allow_unencrypted escape is set (parallel to [store].allow_unencrypted_phi).
@@ -965,10 +1020,8 @@ class BackupRunner:
                 raise
             if isinstance(exc, BackupError):
                 # First, so the 200-character cut the failure record applies keeps the directory.
-                raise BackupError(
-                    exc.kind, join_before_checks(leftover, "; ", f"the run failed: {exc}")
-                ) from exc
-            exc.add_note(leftover)
+                raise _with_leftover(exc, leftover, "the run failed: ") from exc
+            _note_leftover(exc, leftover)
             raise
 
         verify: VerifyResult | None = None
@@ -980,14 +1033,15 @@ class BackupRunner:
                 staging_root=staging_root,
                 secure=secure,
             )
-        except BackupError as exc:
+        except BaseException as exc:
             if staging_leftover is None:
                 raise
             # The staging teardown failed too; that must not ride only in the log. It leads, so the
             # 200-character cut the failure record applies keeps the directory.
-            raise BackupError(
-                exc.kind, join_before_checks(staging_leftover, "; ", f"the run failed: {exc}")
-            ) from exc
+            if isinstance(exc, BackupError):
+                raise _with_leftover(exc, staging_leftover, "the run failed: ") from exc
+            _note_leftover(exc, staging_leftover)
+            raise
 
         # keep-N prune runs only after that rename, so the candidate set contains this archive and
         # every earlier archive that also passed — and nothing that failed (AC-6).
@@ -1062,15 +1116,12 @@ class BackupRunner:
                     f"{_sqlite_error_reason(exc)}"
                 )
                 # A verify staging directory its teardown could not clear rides on the exception
-                # as a note, and may hold decrypted bytes. It LEADS, ahead of the archive's
-                # location, so the 200-character cut the failure record applies reaches it first.
-                # That keeps a short leftover's path, not every one: a leftover whose path comes
-                # after a long sentence (`_rewritten_staging_refusal`) can still lose it, and a
-                # long leftover pushes the `.part` name, which under `allow_unencrypted` is itself
-                # a plaintext archive, and the cause past the cut.
-                for note in reversed(getattr(exc, "__notes__", None) or []):
-                    message = join_before_checks(str(note), "; ", message)
-                raise BackupError("write", message) from exc
+                # as a note, and may hold decrypted bytes. It LEADS the message, ahead of the
+                # archive's location, so an alert's cut reaches it first, and the audit row
+                # records it whole in its own field, so the cut of that row's `error` keeps the
+                # `.part` name, which under `allow_unencrypted` is itself a plaintext archive,
+                # and the cause (vault BACKLOG #5887, added step 1).
+                raise BackupError("write", message, staging_leftover=_notes_leftover(exc)) from exc
             if not verify.ok:
                 # A verify FAIL means the archive is unusable, so it never earns the canonical name
                 # (AC-6). Skipping only THIS run's prune — what this path used to do — does not
@@ -1078,15 +1129,22 @@ class BackupRunner:
                 # counted it as a retention slot and evicted an older GOOD copy instead
                 # (BACKLOG #1587). Deferring the eviction one run is not preventing it.
                 kept = self._keep_failed_archive(staging_path, archive_path)
+                # A verify staging directory its teardown could not clear ends the reason; it is
+                # taken off there to lead instead, and to be a field of the audit row (#5887).
+                left = verify.staging_leftover
+                why = verify.reason or "archive did not verify"
+                if left is not None:
+                    why = why.removesuffix(f", but {left}")
+                    why = f"{why}, but its verify staging directory could not be cleared"
                 raise BackupError(
                     "verify",
                     join_before_checks(
-                        f"restore-verify {verify.status}: "
-                        f"{verify.reason or 'archive did not verify'}",
+                        f"restore-verify {verify.status}: {why}",
                         " ",
                         f"(kept for diagnosis as {kept.name}; it holds no retention slot, and "
                         "nothing in the engine expires it)",
                     ),
+                    staging_leftover=left,
                 )
 
         # Only now does the archive earn the canonical name.
@@ -1238,17 +1296,15 @@ class BackupRunner:
             if isinstance(exc, BackupError):
                 # A refusal the build raised itself (vault BACKLOG #5220): the leftover leads for the
                 # same reason, and a note would not reach the audit row or the alert.
-                raise BackupError(
-                    exc.kind, join_before_checks(leftover, "; ", f"the build failed: {exc}")
-                ) from exc
+                raise _with_leftover(exc, leftover, "the build failed: ") from exc
             if isinstance(exc, OSError | BackupCodecError):
                 # Named in the error itself, first, so the audit row and the alert carry it; a note
                 # would not survive the loop wrapping this into a BackupError.
                 kind = "write" if isinstance(exc, OSError) else "encrypt"
                 raise BackupError(
-                    kind, join_before_checks(leftover, "; ", f"the build failed: {safe_exc(exc)}")
+                    kind, f"the build failed: {safe_exc(exc)}", staging_leftover=leftover
                 ) from exc
-            exc.add_note(leftover)
+            _note_leftover(exc, leftover)
             raise
         return (*built, work.release())
 
@@ -1600,6 +1656,18 @@ class BackupRunner:
     async def _record_failure(self, kind: str, exc: BaseException, now: float) -> None:
         reason = _error_reason(exc) if isinstance(exc, BaseException) else str(exc)
         detail = {"outcome": "error", "kind": kind, "error": reason}
+        leftover = exc.staging_leftover if isinstance(exc, BackupError) else _notes_leftover(exc)
+        if leftover is not None:
+            # Whole, in its own field, as a good run's row records it: a path and file names,
+            # PHI-free. `error` is then the cause alone, so its cut keeps the `.part` name and the
+            # cause, which the leftover leading the message pushed past it (vault BACKLOG #5887).
+            # Any other error carries its leftover as a note, which `safe_exc` does not render,
+            # so the alert gets it put first here.
+            detail["staging_leftover"] = leftover
+            if isinstance(exc, BackupError):
+                detail["error"] = _error_reason(BackupError(exc.kind, exc.cause))
+            else:
+                reason = safe_text(_lead(leftover, reason))
         try:
             await self._store.record_audit(
                 "dr_backup", actor="system", detail=json.dumps(detail, sort_keys=True), now=now
@@ -1998,7 +2066,7 @@ def _verify_archive_blocking(
         # living only in the log.
         leftover = work.release()
         if leftover is not None:
-            exc.add_note(leftover)
+            _note_leftover(exc, leftover)
         raise
     leftover = work.release()
     if leftover is None:
@@ -2008,7 +2076,12 @@ def _verify_archive_blocking(
     status = "FAIL" if result.status == "PASS" else result.status
     prefix = "the archive verified" if result.status == "PASS" else "the verify failed"
     detail = f" ({result.reason})" if result.reason else ""
-    return replace(result, status=status, reason=f"{prefix}{detail}, but {leftover}")
+    return replace(
+        result,
+        status=status,
+        reason=f"{prefix}{detail}, but {leftover}",
+        staging_leftover=leftover,
+    )
 
 
 def _verify_failure(exc: BaseException) -> VerifyResult:
@@ -4577,6 +4650,101 @@ def _decode_store_key(key_b64: str) -> bytes:
     raise StoreCipherConfigError(reason)
 
 
+#: The ``[store].key_provider`` names whose key resolve may leave the event loop whatever else is
+#: set (vault BACKLOG #5888): ``env`` reads settings and ``vault`` asks Transit for a key's type and
+#: a decrypt, and neither loads a key file.
+_OFF_LOOP_KEY_PROVIDERS: tuple[str, ...] = ("env", "vault")
+#: The names that leave it only with no ``encryption_key_file`` set, even one ``auto`` would not
+#: load beside an env key: a key file's read runs that file's once-per-process access check
+#: (``secrets_dpapi.load_protected_key``), which a thread left behind would hold. Every other name
+#: stays on the loop: ``host``, whose resolve can convert and delete a custody handoff, so a thread
+#: a timeout leaves behind would still write custody after the caller gave up, and could be killed
+#: part way at exit; and any name the resolve refuses at once.
+_OFF_LOOP_WITHOUT_A_KEY_FILE: tuple[str, ...] = ("auto", "dpapi")
+
+
+def _key_resolves_off_loop(store_settings: object) -> bool:
+    """Whether :func:`_resolve_off_loop` may take this store's key resolve to its own thread."""
+    if not isinstance(store_settings, StoreSettings):
+        return False
+    name = store_settings.key_provider
+    if name in _OFF_LOOP_KEY_PROVIDERS:
+        return True
+    return name in _OFF_LOOP_WITHOUT_A_KEY_FILE and not store_settings.encryption_key_file
+
+
+async def _resolve_off_loop[T](store_settings: object, resolve: Callable[[], T]) -> T:
+    """``resolve()``, run in a daemon thread of its own when :func:`_key_resolves_off_loop` allows
+    it, else on the loop (vault BACKLOG #5888).
+
+    A slow key provider, a Vault that does not answer, then blocks only that thread, so the engine
+    keeps serving and a caller's timeout, the DR takeover's among them, can fire. The timeout ends
+    the wait, never the thread: one left behind runs until the provider returns. Its result, the
+    key included, never reaches anything the caller's exception or this frame holds: the thread
+    hands it over only while the caller still waits, under a lock the caller's give-up takes too,
+    and drops it otherwise, so once that thread ends the result is unreachable from here. The
+    futures that signal the hand-off carry no result. It is a daemon thread outside the shared
+    executor, so it holds no pool worker and does not hold up process exit; what such a thread
+    can do part way is why the two provider lists above are short. A thread that will not start
+    resolves on the loop, as before. Errors reach the caller as the resolve raised them, so its
+    key-error handling is unchanged; the key seam's errors carry no key (BACKLOG #3471, #4882)."""
+    if not _key_resolves_off_loop(store_settings):
+        return resolve()
+    signal: concurrent.futures.Future[None] = concurrent.futures.Future()
+    lock = threading.Lock()
+    handed: list[T] = []  # the result, while the caller still waits for it
+    abandoned = threading.Event()
+    context = contextvars.copy_context()
+
+    def work() -> None:
+        if not signal.set_running_or_notify_cancel():
+            return
+        try:
+            result = context.run(resolve)
+        except BaseException as exc:  # noqa: BLE001 -- handed to the waiting caller, unchanged
+            signal.set_exception(exc)
+            return
+        with lock:
+            if not abandoned.is_set():
+                handed.append(result)
+        del result  # a caller that gave up gets nothing, and this frame keeps nothing
+        signal.set_result(None)
+
+    try:
+        threading.Thread(target=work, name="mefor-dr-key-resolve", daemon=True).start()
+    except RuntimeError:
+        started = False
+    else:
+        started = True
+    if started:
+        try:
+            await asyncio.wrap_future(signal)
+        except BaseException:
+            with lock:
+                abandoned.set()
+                handed.clear()  # one that landed as the wait ended
+            raise
+        with lock:
+            return handed.pop()
+    # Outside the handler, so a key refusal carries no context of the failed start (BACKLOG #3471).
+    log.warning(
+        "DR key resolve: no thread could be started, so the store key resolves on the event "
+        "loop, and a caller's timeout cannot fire until it returns"
+    )
+    return resolve()
+
+
+def _decrypt_keyring(store_settings: object, *, posture: HopPosture | None) -> list[bytes]:
+    """The store's decrypt-capable keyring, active key first, each key decoded."""
+    return [
+        _decode_store_key(k)
+        for k in resolve_decrypt_keys(
+            store_settings,  # type: ignore[arg-type]
+            posture=posture,
+        )
+    ]
+
+
 async def run_restore_verify(
     archive_path: str,
     *,
@@ -4597,14 +4765,12 @@ async def run_restore_verify(
     # falsely refuse a perfectly recoverable archive (AC-5: compare to the resolved key, incl. retired).
     # `posture` is the caller's, for the Vault hop the key resolve and a full verify can dial
     # (vault BACKLOG #2983). The engine's DR activation passes its own; the `restore-verify`
-    # command holds none, and `None` counts as enforcing on that hop.
-    keys = [
-        _decode_store_key(k)
-        for k in resolve_decrypt_keys(
-            store_settings,  # type: ignore[arg-type]
-            posture=posture,
-        )
-    ]
+    # command holds none, and `None` counts as enforcing on that hop. Off the loop where
+    # `_resolve_off_loop` allows, so the activation's takeover timeout can fire on a key service
+    # that does not answer (vault BACKLOG #5888).
+    keys = await _resolve_off_loop(
+        store_settings, functools.partial(_decrypt_keyring, store_settings, posture=posture)
+    )
     # `staging_root=None` is a standalone verify: a private directory under the OS temp dir, never
     # where the backup runner stages. See the staging-location block above `_Staging` (BACKLOG #1174).
     return await asyncio.to_thread(
@@ -5549,14 +5715,12 @@ async def run_restore(
 
     ``posture`` is the caller's, for the Vault hop the key resolve can dial, as on
     :func:`run_restore_verify`. ``None`` counts as enforcing on that hop; the ``restore`` command
-    passes none."""
-    keys = [
-        _decode_store_key(k)
-        for k in resolve_decrypt_keys(
-            store_settings,  # type: ignore[arg-type]
-            posture=posture,
-        )
-    ]
+    passes none.
+
+    Unlike :func:`run_restore_verify`, the keyring resolves on the loop (vault BACKLOG #5888): the
+    ``restore`` command is the one caller, and nothing else runs on its loop, so a slow key provider
+    holds up only the restore it would hold up anyway."""
+    keys = _decrypt_keyring(store_settings, posture=posture)
     return await asyncio.to_thread(
         _restore_blocking,
         archive_path=archive_path,
@@ -6118,7 +6282,7 @@ def _restore_blocking(
                         joined = f"{joined.rstrip('.')}."
                     refusal = BackupError(refusal.kind, joined)
                 else:
-                    exc.add_note(leftover)
+                    _note_leftover(exc, leftover)
             if refusal is exc:
                 raise
             raise refusal from exc

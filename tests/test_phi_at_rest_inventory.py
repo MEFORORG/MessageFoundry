@@ -846,7 +846,7 @@ def test_pl1_encryption_rule_carves_out_the_backup_codec() -> None:
 #: ``_restore_blocking`` (the `restore` subcommand, BACKLOG #1717) was added to this set rather than
 #: waived, and the carve-out is re-derived for it rather than assumed. It unseals with ``match_key``,
 #: which ``_select_decrypt_key`` picks by the archive header's ``key_id`` out of the set ``run_restore``
-#: resolved with ``resolve_decrypt_keys`` — the ACTIVE key plus RETIRED ones, so an archive sealed
+#: resolved with ``resolve_decrypt_keys`` (through ``_decrypt_keyring``) — the ACTIVE key plus RETIRED ones, so an archive sealed
 #: before a rotation still restores (ADR 0049 AC-5). Do not write ``_resolve_key`` here: that is
 #: ``BackupRunner._resolve_key``, the SEAL side, and it wraps ``resolve_active_key`` alone. Either way
 #: the material is RAW DEK BYTES and never a store cipher, which is the half §3's sentence turns on.
@@ -866,7 +866,7 @@ def test_pl1_encryption_rule_carves_out_the_backup_codec() -> None:
 #: ``_verify_in_staging`` (BACKLOG #1721) is the verify's steps 2 to 4, split out of
 #: ``_verify_archive_blocking`` so that caller can always discard the staging directory. It unseals
 #: with the ``match_key`` its caller picked by the header's ``key_id`` out of ``keys``. At least two
-#: callers supply ``keys``: ``run_restore_verify`` resolves them with ``resolve_decrypt_keys``, and
+#: callers supply ``keys``: ``run_restore_verify`` resolves them with ``resolve_decrypt_keys`` (through ``_decrypt_keyring``), and
 #: ``_do_backup`` passes the one key ``BackupRunner._resolve_key`` got from ``resolve_active_key``.
 #: Either way they are RAW DEK BYTES, never a store cipher.
 #: Its full-verify leg reads cells only through ``_full_open_check``, which is in

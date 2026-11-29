@@ -276,7 +276,7 @@ async def test_a_volume_fault_in_a_backups_verify_fails_the_run_naming_the_archi
 
     def _faulted_verify(**_kw: object) -> object:
         exc = _coded(sqlite3.OperationalError, "disk I/O error", sqlite3.SQLITE_IOERR)
-        exc.add_note("staging directory mefor-verify-x could not be removed")
+        dr_backup._note_leftover(exc, "staging directory mefor-verify-x could not be removed")
         raise exc
 
     monkeypatch.setattr(dr_backup, "_verify_archive_blocking", _faulted_verify)
@@ -314,7 +314,7 @@ async def test_the_leftover_plaintext_path_survives_the_failure_records_cut(
 
     def _faulted_verify(**_kw: object) -> object:
         exc = _coded(sqlite3.OperationalError, "disk I/O error", sqlite3.SQLITE_IOERR)
-        exc.add_note(leftover)
+        dr_backup._note_leftover(exc, leftover)
         raise exc
 
     monkeypatch.setattr(dr_backup, "_verify_archive_blocking", _faulted_verify)
