@@ -376,6 +376,8 @@ def cell_aad(table: str, column: str, *pk: object) -> bytes:
     aad = _frame((*head, *components))
     if refusal is not None:
         return UnboundAAD(aad, refusal)
+    if all(type(p) in (str, int) for p in pk):
+        return aad  # str() spelled a plain str or int as _aad_component does
     try:
         legacy = _frame((*head, *(str(p).encode("utf-8") for p in pk)))
     except UnicodeEncodeError:
@@ -2455,24 +2457,23 @@ class AesGcmCipher(_UnmarkedPolicy):
         # NOT a licence to reuse any of this reasoning for the recovery-code walk: #1167 names that as
         # the one move that would NOT be an honest pass.
         named = key_id in self._keyring
-        decrypted: bytes | None = None
-        # A cell sealed before BACKLOG #5962 bound its key's old spelling: tried only once the
-        # current spelling has failed under every key, so a current cell pays nothing for it.
-        spellings = [gcm_aad]
-        if isinstance(gcm_aad, LegacySpelledAAD):
-            spellings.append(gcm_aad.legacy)
-        for spelling in spellings:
+
+        def open_under(spelling: bytes | None) -> bytes | None:
+            opened_first: bytes | None = None
             for index, aes in enumerate(self._candidates(key_id, salt)):
                 try:
                     opened = aes.decrypt(nonce, ct, spelling)
                 except InvalidTag:
                     continue
-                if decrypted is None:
-                    decrypted = opened  # the first key that verified wins, as before
+                if opened_first is None:
+                    opened_first = opened  # the first key that verified wins, as before
                 if named and index == 0:
                     break  # the fast path: the marker named this key in plaintext
-            if decrypted is not None:
-                break
+            return opened_first
+
+        decrypted = open_under(gcm_aad)
+        if decrypted is None and isinstance(gcm_aad, LegacySpelledAAD):
+            decrypted = open_under(gcm_aad.legacy)  # a cell sealed before BACKLOG #5962
         if decrypted is not None:
             # Copy the plaintext into an owned, lockable buffer so its mutable lifetime is bounded and it
             # is wiped after decoding. RESIDUAL (documented): `cryptography.decrypt` returns an IMMUTABLE

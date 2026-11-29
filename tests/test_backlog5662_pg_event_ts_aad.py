@@ -36,7 +36,8 @@ DETAIL = "synthetic event detail"
 
 def _old_spelling(*pk: object) -> bytes:
     """The ``message_events.detail`` AAD the code before BACKLOG #5962 bound: ``str()`` of each
-    component, strict UTF-8, under the same scheme tag and framing."""
+    component, strict UTF-8, under the same scheme tag and framing. Written out here rather than
+    read from ``LegacySpelledAAD.legacy``, so the test does not check the code against itself."""
     fields = (b"mfenc-aad/v1", b"message_events", b"detail", *(str(p).encode() for p in pk))
     return b"".join(len(f).to_bytes(4, "big") + f for f in fields)
 

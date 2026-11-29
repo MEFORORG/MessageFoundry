@@ -1182,11 +1182,12 @@ _LOCK_ROW = {"id": "M-LOCK", "channel_id": "IB", "raw": MFB64_BODY, "received_at
 
 async def test_the_postgres_write_is_only_guarded_updates_inside_one_transaction() -> None:
     """BACKLOG #5651: the Postgres write takes no row locks; it is the guarded UPDATEs alone, all in
-    one transaction with no savepoint, so a failure rolls back the whole batch. Each UPDATE carries
-    the compare-and-swap guard. No server runs here, so a recording connection stands in for one."""
+    one transaction with no savepoint, so a failure rolls back the whole batch. The batch is one
+    UPDATE carrying the compare-and-swap guard for each row (step 12), and only the rows it returns
+    are counted. No server runs here, so a recording connection stands in for one."""
     from messagefoundry.store.postgres import PostgresStore
 
-    calls: list[tuple[str, int]] = []
+    calls: list[tuple[str, int, tuple[Any, ...]]] = []
     depth = {"n": 0, "max": 0}
 
     class Txn:
@@ -1201,15 +1202,17 @@ async def test_the_postgres_write_is_only_guarded_updates_inside_one_transaction
         def transaction(self) -> Txn:
             return Txn()
 
-        async def execute(self, sql: str, *_args: Any) -> str:
-            calls.append((sql, depth["n"]))
-            return "UPDATE 1"
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+            calls.append((sql, depth["n"], args))
+            # The guard refuses the second row, as a concurrent writer's change would make it.
+            return [{"id": args[1][0]}]
 
     @contextlib.asynccontextmanager
     async def acquire(**_kwargs: Any) -> AsyncIterator[Conn]:
         yield Conn()
 
-    pages = [[_LOCK_ROW], []]
+    second = {**_LOCK_ROW, "id": "M-LOCK-2"}
+    pages = [[_LOCK_ROW, second], []]
 
     async def fetchall(_sql: str, *_args: Any) -> list[Any]:
         return pages.pop(0)
@@ -1224,10 +1227,38 @@ async def test_the_postgres_write_is_only_guarded_updates_inside_one_transaction
     )
 
     assert result.messages_stripped == 1
-    [(sql, in_txn)] = calls
+    [(sql, in_txn, args)] = calls
     assert sql.startswith("UPDATE messages") and in_txn == 1 and depth["max"] == 1
-    for part in ("documents_pruned IS NULL", "raw=$4", "NOT EXISTS (SELECT 1 FROM queue"):
+    for part in ("documents_pruned IS NULL", "m.raw = u.stored", "NOT EXISTS (SELECT 1 FROM queue"):
         assert part in sql
+    # Each row's comparand is the cell exactly as the batch read it, beside its id.
+    assert args[1] == ["M-LOCK", "M-LOCK-2"] and args[3] == [MFB64_BODY, MFB64_BODY]
+
+
+async def test_the_postgres_scan_reads_no_keep_forever_connection() -> None:
+    """BACKLOG #5651 step 11: a keep-forever connection's rows are never stripped, so the Postgres
+    batch read excludes them in SQL rather than reading their bodies and skipping each one."""
+    from messagefoundry.store.postgres import PostgresStore
+
+    reads: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetchall(sql: str, *args: Any) -> list[Any]:
+        reads.append((sql, args))
+        return []
+
+    store: Any = object.__new__(PostgresStore)
+    store._cipher = IdentityCipher()
+    store._fetchall = fetchall
+
+    await store.strip_embedded_documents(
+        older_than=4 * DAY,
+        now=PRUNED_AT,
+        connection_cutoffs={"IB_KEEP": float("-inf"), "IB_SHORT": DAY, "IB_ALSO": float("-inf")},
+    )
+
+    [(sql, args)] = reads
+    assert "m.channel_id <> ALL($6::text[])" in sql
+    assert args[5] == ["IB_ALSO", "IB_KEEP"]
 
 
 async def test_the_sqlserver_write_rolls_back_the_whole_batch_on_a_failure() -> None:

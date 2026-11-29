@@ -15,8 +15,9 @@ store backends and the retention runner without a cycle.
 The pass is shaped the same way on every backend, by :func:`run_strip_pass` (BACKLOG #5651). It
 scans candidates in keyset batches of at most :data:`STRIP_BATCH_ROWS` rows, ordered by
 ``(received_at, id)`` so the scan stays on the ``(received_at, id)`` index. The read is bounded by
-the loosest finite cutoff only: a row older than that but on a connection with a tighter or a
-keep-forever window is still read, body included, and then skipped by :func:`cutoff_for`. It runs the
+the loosest finite cutoff only: a row older than that but on a connection with a tighter window is
+still read, body included, and then skipped by :func:`cutoff_for`, and so is one on a keep-forever
+connection, except on PostgreSQL, whose read leaves those connections out. It runs the
 decrypt, strip and encrypt of a batch through :func:`transform_strip_batch` in a worker thread,
 holding no pooled connection, so the crypto never runs on the event loop. A backend supplies only
 the batch read and the guarded write.
