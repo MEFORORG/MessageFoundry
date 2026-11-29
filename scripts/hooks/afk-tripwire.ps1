@@ -45,11 +45,21 @@
 
     It reads the text at least twice: with no escapes, as it always did, and with the escapes of the
     shell that runs it (bash's backslash for the Bash tool and `bash -c`, PowerShell's backtick and
-    doubled quote for the PowerShell tool and `pwsh -Command`; both when the tool is unknown). It
-    records an act any reading sees. A reading that ignored `\"` closed the span there, so the span's
-    real closing quote opened another, and a later act read as quoted text. A bash reading of text
-    that holds both `$` and `'` is made twice, once with the older rule for where $'...' opens, so
-    no act the older reading saw goes unrecorded.
+    doubled quote for the PowerShell tool and `pwsh -Command`; both when the tool is unknown). A
+    search keeps an act any of its readings sees. A reading that ignored `\"` closed the span there,
+    so the span's real closing quote opened another, and a later act read as quoted text.
+
+    IT SEARCHES ONCE OR TWICE. A bash reading has two rules for where $'...' opens, and each search
+    uses one of them at every depth. The first search uses the older rule, so it makes only the
+    readings this hook made before the newer rule came in, and what it finds is written as before.
+    Only if it finds nothing, and the command holds both `$` and `'`, does a second search run with
+    the newer rule. So a command that has both an act the first search finds and one only the newer
+    rule sees may list only the first; and neither search sees an act that needs one rule outside a
+    nested body and the other inside it. The order is there for the hook's time limit: hits are
+    written only once all parsing ends, so reading the newer rule too could lose an act the first
+    search found. A timeout can still stop either search. Stopping the first loses what it would
+    have found, as it always did. Stopping the second loses what the newer rule would have found,
+    on a command where the older readings had found nothing to record.
 
     WHAT IT DOES NOT SEE (SAIDS section 9: a rule is not a control until something enforces it).
     A script file that runs one of these acts, an alias or variable that spells the command, git
@@ -98,8 +108,8 @@ function Split-TripwireSegments([string]$Text, [string]$Dialect = 'literal', [sw
 
       In 'bash', $'...' opens only after a `$` bash reads as one. An escaped `\$` opens nothing, nor
       does the second `$` of `$$`; a `$` followed by a line join still opens it. -EveryDollar keeps
-      the older rule, any `$` just before the quote; Find-Tripwires reads it too so no act the older
-      reading saw goes unrecorded.
+      the older rule, any `$` just before the quote. The hook searches with -EveryDollar first, and
+      without it only when that search finds nothing (HOW IT READS A COMMAND, in the header).
     #>
     # True while the last character read, line joins aside, is a `$` that would open $'...'.
     $dollarOpens = $false
@@ -330,7 +340,7 @@ function Find-GitSubcommandTripwires($Argv, [int]$k, $Hits) {
     }
 }
 
-function Find-Tripwires([string]$Command, [int]$Depth, $Hits, [string]$Shell = '') {
+function Find-Tripwires([string]$Command, [int]$Depth, $Hits, [string]$Shell = '', [switch]$EveryDollar) {
     if ($Depth -gt 2 -or -not $Command) { return }
     # Heredoc bodies and here-strings are file content or messages, not commands. The delimiter may
     # be quoted or backslash-escaped, and may hold dots and dashes (`<<"END-OF-MSG"`, `<<\EOF`).
@@ -349,21 +359,16 @@ function Find-Tripwires([string]$Command, [int]$Depth, $Hits, [string]$Shell = '
     # literal one, so it is skipped. Either character counts for either shell, because the literal
     # reading joins a line ending in either, and each shell joins only on its own. A doubled quote
     # alone changes content, never where spans end.
-    # -EveryDollar changes only whether a `'` after a `$` opens $'...', so without both characters
-    # the two bash readings are the same and the older one is skipped.
+    # -EveryDollar goes to every nested body too, so one search reads with one $'...' rule.
     $dialects = @('literal')
     if ($text.Contains('\') -or $text.Contains('`')) {
-        if ($Shell -in @('bash', '')) {
-            $dialects += 'bash'
-            if ($text.Contains('$') -and $text.Contains("'")) { $dialects += 'bash-every-dollar' }
-        }
+        if ($Shell -in @('bash', '')) { $dialects += 'bash' }
         if ($Shell -in @('pwsh', '')) { $dialects += 'pwsh' }
     }
     $scannedBodies = [System.Collections.Generic.HashSet[string]]::new()
     $segments = [System.Collections.Generic.List[object]]::new()
     foreach ($dialect in $dialects) {
-        $read = if ($dialect -eq 'bash-every-dollar') { Split-TripwireSegments $text 'bash' -EveryDollar } else { Split-TripwireSegments $text $dialect }
-        foreach ($s in $read) { $segments.Add($s) }
+        foreach ($s in (Split-TripwireSegments $text $dialect -EveryDollar:$EveryDollar)) { $segments.Add($s) }
     }
     foreach ($seg in $segments) {
         if (@($seg | Where-Object { -not $_.Q -and $_.T -match '^-AllowOrphanedAllocations(:\$?true)?$' }).Count) {
@@ -390,7 +395,7 @@ function Find-Tripwires([string]$Command, [int]$Depth, $Hits, [string]$Shell = '
                     $body = (@($argv | Select-Object -Skip ($a + 1) | ForEach-Object { $_.T }) -join ' ')
                     $inner = if ($prog -in @('pwsh', 'powershell')) { 'pwsh' } elseif ($prog -eq 'cmd') { 'cmd' } else { 'bash' }
                     # Two readings often give one body; read it once.
-                    if ($scannedBodies.Add("$inner|$body")) { Find-Tripwires $body ($Depth + 1) $Hits $inner }
+                    if ($scannedBodies.Add("$inner|$body")) { Find-Tripwires $body ($Depth + 1) $Hits $inner -EveryDollar:$EveryDollar }
                     break
                 }
                 if ($prog -in @('pwsh', 'powershell') -and $t -match '^-(f|fi|fil|file)$' -and $a + 1 -lt $argv.Count) {
@@ -424,7 +429,13 @@ try {
     $toolProp = $j.PSObject.Properties['tool_name']
     $toolName = if ($toolProp) { [string]$toolProp.Value } else { '' }
     $shell = if ($toolName -eq 'Bash') { 'bash' } elseif ($toolName -eq 'PowerShell') { 'pwsh' } else { '' }
-    Find-Tripwires ([string]$cmdProp.Value) 0 $hits $shell
+    # Two searches, in this order; HOW IT READS A COMMAND says why and what the second can miss. The
+    # two $'...' rules differ only where a `'` follows a `$`, so a command without both characters
+    # skips the second. A nested body can gain a `'` the command lacks, where a here-string became
+    # `''` above it, and this check does not see that one.
+    $command = [string]$cmdProp.Value
+    Find-Tripwires $command 0 $hits $shell -EveryDollar
+    if (-not $hits.Count -and $command.Contains('$') -and $command.Contains("'")) { Find-Tripwires $command 0 $hits $shell }
     if (-not $hits.Count) { exit 0 }
     $what = (@($hits | Select-Object -Unique) -join ', ')
 

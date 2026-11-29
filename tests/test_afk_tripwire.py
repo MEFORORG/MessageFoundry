@@ -13,6 +13,7 @@ repository (tests/_fake_gh.py), so a record lands in the sandbox's spool and a g
 
 from __future__ import annotations
 
+import itertools
 import json
 import shutil
 from pathlib import Path
@@ -332,6 +333,123 @@ def test_a_cloud_session_is_told_but_writes_no_record(sb: Sandbox) -> None:
 def test_unreadable_payloads_fail_open_silently(sb: Sandbox, raw: str) -> None:
     proc = sb.run(HOOK, stdin=raw, CLAUDE_CODE_REMOTE="true")
     assert proc.returncode == 0 and proc.stdout == "", (proc.stdout, proc.stderr)
+
+
+# ------------------------------------------------------------------ the two searches
+
+# BACKLOG #5587: the first search makes only the readings main's hook (2c5ee633840) made before the
+# newer rule for where $'...' opens. The newer rule gets a search of its own, only when the first
+# finds nothing and the command holds both `$` and `'`. "main" below is that commit's hook.
+
+_SPLIT_ANCHOR = "    $segs = [System.Collections.Generic.List[object]]::new()\n"
+_SPLIT_COUNTER = (
+    "    [System.IO.File]::AppendAllText($env:TRIPWIRE_SPLIT_LOG,"
+    ' $(if ($EveryDollar) { "older`n" } else { "newer`n" }))\n'
+)
+
+
+def _run_counting_splits(
+    sb: Sandbox, command: str, tool: str = "Bash"
+) -> tuple[str | None, list[str]]:
+    """The hook's context, and one word per split call, in order: `older` for a call with the older
+    $'...' rule (-EveryDollar), `newer` for one without it.
+
+    Only the sandbox's own copy of the hook, in the test's temporary folder, is changed to log its
+    calls. It runs as a cloud session, so it writes no decision record."""
+    hook = sb.repo / HOOK.relative_to(ROOT)
+    source = hook.read_text(encoding="utf-8")
+    assert source.count(_SPLIT_ANCHOR) == 1, "the counter needs exactly one place to go"
+    source = source.replace(_SPLIT_ANCHOR, _SPLIT_COUNTER + _SPLIT_ANCHOR)
+    hook.write_text(source, encoding="utf-8", newline="\n")
+    log = sb.repo / "split-calls.txt"
+    proc = sb.run(
+        HOOK,
+        stdin=_payload(command, tool),
+        CLAUDE_CODE_REMOTE="true",
+        TRIPWIRE_SPLIT_LOG=str(log),
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    return _context(proc.stdout), log.read_text(encoding="utf-8").split()
+
+
+def test_a_nested_act_main_records_needs_no_more_splits_than_mains_readings(sb: Sandbox) -> None:
+    """Each reading can give a different `-c` body, so one more reading multiplies at every depth.
+    Counted the same way on this command, main's hook makes 14 split calls, and the one at
+    d25f1abeec0, which read both $'...' rules together, makes 24. Hits are written only once all
+    parsing ends, so extra calls can use up the hook's time limit and lose the record. It counts
+    calls, not seconds, because a time depends on the machine."""
+    context, calls = _run_counting_splits(
+        sb, "bash -c bash -c git push o o o --force \\$'\\\\\\$\\'\\\\\\\\a'"
+    )
+    assert context is not None and "git push --force" in context
+    assert len(calls) <= 14, calls
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("git push --force origin b ; echo \\$'x\\' y'", id="top-level"),
+        pytest.param("bash -c \"git reset --hard\" ; echo \\$'x\\'", id="nested"),
+    ],
+)
+def test_the_second_search_does_not_run_once_the_first_finds_an_act(
+    sb: Sandbox, command: str
+) -> None:
+    """Each command holds both `$` and `'`, so only the first search's hit stops the second."""
+    context, calls = _run_counting_splits(sb, command)
+    assert context is not None, f"{command!r} did not trip"
+    assert calls and set(calls) == {"older"}, calls
+
+
+@pytest.mark.parametrize(
+    ("tool", "command", "act"),
+    [
+        pytest.param(
+            "Bash",
+            "echo \"a\\\"b\" \\$'x\\' ; git push --force origin b ; echo 'z'",
+            "git push --force",
+            id="top-level",
+        ),
+        pytest.param(
+            "Bash",
+            "bash -c \"echo \\\\' \\\\\\$'x\\\\' ; git push --force origin b ; echo 'z'\"",
+            "git push --force",
+            id="nested-escaped-dollar",
+        ),
+        pytest.param(
+            "Bash",
+            "bash -c \"echo \\\\' \\$\\$'x\\\\' ; git reset --hard ; echo 'z'\"",
+            "git reset --hard",
+            id="nested-pid-dollar",
+        ),
+        pytest.param(
+            "PowerShell",
+            "bash -c \"echo \\' $$'x\\' ; git reset --hard ; echo 'z'\"",
+            "git reset --hard",
+            id="nested-under-powershell",
+        ),
+    ],
+)
+def test_the_second_search_runs_when_the_first_finds_nothing(
+    sb: Sandbox, tool: str, command: str, act: str
+) -> None:
+    """Only the newer rule sees each act, so main records none of them."""
+    context, calls = _run_counting_splits(sb, command, tool)
+    assert context is not None and act in context, f"{command!r} did not trip"
+    assert [rule for rule, _ in itertools.groupby(calls)] == ["older", "newer"], calls
+
+
+def test_a_command_with_both_kinds_of_act_records_only_what_main_records(sb: Sandbox) -> None:
+    """A KNOWN LIMIT, NOT FULL COVERAGE. Only the newer $'...' rule sees the second act here. The
+    first search finds the first act, so the second search never runs, and the record and the
+    reminder leave the second act out. That is exactly what main records for this command. The
+    searches run in this order because hits are written only once all parsing ends: reading the
+    newer rule as well could use up the hook's time limit and lose both acts."""
+    context = _run(
+        sb,
+        "git reset --hard ; echo \"a\\\"b\" \\$'x\\' ; git push --force origin b ; echo 'z'",
+    )
+    assert context is not None and "this command carries git reset --hard. Under" in context
 
 
 # ------------------------------------------------------------------ through the dispatcher
