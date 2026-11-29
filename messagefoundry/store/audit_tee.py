@@ -53,6 +53,7 @@ from messagefoundry.logging_setup import (
     sink_readings,
 )
 from messagefoundry.redaction import (
+    _DEFAULT_LIMIT,
     _REDACT_WINDOW,
     _REDACTED,
     clamp_untrusted,
@@ -500,7 +501,12 @@ def _finished_detail(detail: str) -> str:
         # the detail: a value read alone after its control is decoded loses that scrub's reading,
         # and the bar, read over the escaped text, would not catch what it hid.
         per_value = _finished_json_values("detail", bounded) if kept is detail else None
-        return per_value or json.dumps(_FIELD_REDACTED)
+        # The re-encode can lengthen the detail, a placeholder for a short value or an escape for
+        # a character included, so safe_text's bound is held again here. A detail that parses is
+        # one safe_text did not truncate, so it was within the limit.
+        if per_value is None or len(per_value) > _DEFAULT_LIMIT:
+            return json.dumps(_FIELD_REDACTED)
+        return per_value
     if final == _FIELD_REDACTED:
         return _bounded_detail(_FIELD_REDACTED, note, bounded)
     return final
@@ -585,13 +591,42 @@ def _finished_json_values(key: str, text: str) -> str | None:
     return candidate if _within_bar(key, (text, candidate), shown) else None
 
 
+def _spelled(value: object) -> int:
+    """How many characters ``value`` takes on the tee line, its quotes included."""
+    return len(scrub_control_chars(json.dumps(value, ensure_ascii=False)))
+
+
+def _tee_cut(text: str, window: int) -> str:
+    """``text`` cut by :func:`~messagefoundry.redaction.clamp_untrusted` to ``window``, its note
+    ending ``cut to fit the line]``: the text past the cut was scanned, and is cut to fit."""
+    return _CLAMP_NOTE_END.sub(_TEE_CUT_NOTE_END, clamp_untrusted(text, window=window), count=1)
+
+
+def _cut_to_spell(text: str, budget: int) -> str | None:
+    """``text`` cut, as :func:`_tee_cut` cuts it, at the longest window whose result takes at
+    most ``budget`` characters on the line, or ``None`` if no cut does. Searched, not scaled by
+    length: an escape takes up to six characters on the line, so a cut scaled by the field's mean
+    spelling keeps too much where the escapes sit at its front (BACKLOG #5649)."""
+    best: str | None = None
+    lo, hi = 0, len(text) - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        cut = _tee_cut(text, mid)
+        if _spelled(cut) <= budget:
+            best, lo = cut, mid + 1
+        else:
+            hi = mid - 1
+    return best
+
+
 def _tee_line(record: dict[str, object]) -> str:
     """``record`` as the finished line, no longer than the handler chain's redaction window.
 
     The chain bounded the whole line, and it no longer reads this one, so the bound moves here.
     A line over the window has its longest text field, by length on the line, cut by
-    :func:`~messagefoundry.redaction.clamp_untrusted`, and this repeats until the line fits. That
-    cut falls at whitespace and appends its note, which here ends ``cut to fit the line]``, not
+    :func:`~messagefoundry.redaction.clamp_untrusted` at the longest window that brings the line
+    to the bound, measured as the line spells the cut (:func:`_cut_to_spell`), and this repeats
+    until the line fits. That cut falls at whitespace and appends its note, which here ends ``cut to fit the line]``, not
     ``unscanned]``, since :func:`_finished` scanned the text it drops. So a field with no
     whitespace before the cut ships as the note alone. A field the cut cannot shorten ships as
     :data:`_FIELD_REDACTED`. A ``None`` field is never cut, and among fields of equal length
@@ -607,27 +642,60 @@ def _tee_line(record: dict[str, object]) -> str:
             return line
         # By length on the line, where one control can take six characters. A None field is
         # never cut, so it keeps its null; among equals the engine's own action is cut last.
-        spelled = {
-            k: len(scrub_control_chars(json.dumps(fields[k], ensure_ascii=False)))
-            for k in _TEXT_FIELDS
-            if fields[k] is not None
-        }
+        spelled = {k: _spelled(fields[k]) for k in _TEXT_FIELDS if fields[k] is not None}
         if not spelled:
             break
         key = max(spelled, key=lambda k: (spelled[k], k != "action"))
         value = str(fields[key] or "")
-        keep = len(value) * max(spelled[key] - excess, 0) // spelled[key]
-        # Cut from the record's own text, so a field cut twice carries one note counting all of
-        # what was dropped, not a note for the last cut alone.
-        cut = clamp_untrusted(str(record[key] or ""), window=keep)
-        # The text past this cut was scanned; it is cut to fit the line, so the note says that.
-        cut = _CLAMP_NOTE_END.sub(_TEE_CUT_NOTE_END, cut, count=1)
-        fields[key] = cut if len(cut) < len(value) else _FIELD_REDACTED
+        cut = _cut_to_spell(str(record[key] or ""), spelled[key] - excess)
+        fields[key] = cut if cut is not None and len(cut) < len(value) else _FIELD_REDACTED
     line = scrub_control_chars(json.dumps(fields, ensure_ascii=False))
     if len(line) <= _REDACT_WINDOW:
         return line
     hidden = {k: _FIELD_REDACTED for k in _TEXT_FIELDS if record[k] is not None}
     return scrub_control_chars(json.dumps({**record, **hidden}, ensure_ascii=False))
+
+
+#: Whether this process has logged a fault in bounding or logging a finished line; see
+#: :func:`_log_minimal_record`. Apart from the other flags, so one class of fault cannot silence
+#: another.
+_LINE_FAULT_LOGGED = False
+
+
+def _log_line_fault(exc: Exception) -> None:
+    """Log, once per process, a fault in bounding or logging a finished line, by type only."""
+    global _LINE_FAULT_LOGGED
+    if not _LINE_FAULT_LOGGED:
+        _LINE_FAULT_LOGGED = True
+        log.warning(
+            "the audit tee could not bound or log a record (%s); it ships with its anchors and "
+            "action only, and further such faults in this process are not logged",
+            type(exc).__name__,
+        )
+
+
+def _log_minimal_record(record: dict[str, object]) -> None:
+    """Log ``record``, a finished record whose line could not be bounded or logged, with its
+    anchors and its finished ``action``, and every other text field that is not ``None`` as
+    :data:`_FIELD_REDACTED`, so no field text ships and the record is not lost. ``action`` ships
+    as :data:`_FIELD_REDACTED` too where it is not a string or the line would pass the window.
+
+    Logged as a finished line first, then, if that call faults too, by an ordinary log call. The
+    second reaches the handlers' text passes, which may rewrite the line; it holds no field text
+    for them to miss."""
+    minimal = {
+        **record,
+        **{k: None if record[k] is None else _FIELD_REDACTED for k in _TEXT_FIELDS},
+        "action": record["action"],
+    }
+    line = scrub_control_chars(json.dumps(minimal, ensure_ascii=False))
+    if not isinstance(record["action"], str) or len(line) > _REDACT_WINDOW:
+        minimal["action"] = _FIELD_REDACTED
+        line = scrub_control_chars(json.dumps(minimal, ensure_ascii=False))
+    try:
+        _log_finished_audit_line(audit_logger, line)
+    except Exception:  # noqa: BLE001 - the finished-line call faulted; this line holds no text
+        audit_logger.info(line)
 
 
 def emit_audit_tee(
@@ -724,7 +792,9 @@ def emit_audit_tee(
     one call whose message the handlers' text passes leave alone; that function says what the
     check does not stop. Its control characters are escaped when it is built, with
     escapes valid inside a JSON string (:mod:`messagefoundry.controlchars`). A fault while finishing
-    a field hides that field whole and never ships it raw; the other fields still ship.
+    a field hides that field whole and never ships it raw; the other fields still ship. A fault in
+    bounding or logging the line ships the record with its anchors and ``action`` and no other
+    field text (:func:`_log_minimal_record`), and logs the fault's type once per process.
 
     **A C0 control in a text field is read before it is encoded (BACKLOG #3045).** ``json.dumps``
     escapes the 32 C0 controls, and each escape ends in a word character, so a pattern needing a
@@ -789,26 +859,30 @@ def emit_audit_tee(
             except Exception as exc:  # noqa: BLE001 - no filter reads this line; never ship raw
                 _log_record_fault(exc)
                 scrubbed[k] = _FIELD_REDACTED
-        line = _tee_line(
-            {
-                "event": "audit",
-                "ts": ts,
-                "action": scrubbed["action"],
-                "actor": scrubbed["actor"],
-                "channel_id": scrubbed["channel_id"],
-                "client": scrubbed["client"],
-                # Anchor fields (BACKLOG #1198): the row's position in the chain and its head hash.
-                # Discrete fields so a SIEM can index them without parsing the redacted blob. See
-                # the docstring for what they close and what the default transport leaves open.
-                "row_id": row_id,
-                "seq": seq,
-                "row_hash": row_hash,
-                "detail": scrubbed["detail"],
-            }
-        )
+        record: dict[str, object] = {
+            "event": "audit",
+            "ts": ts,
+            "action": scrubbed["action"],
+            "actor": scrubbed["actor"],
+            "channel_id": scrubbed["channel_id"],
+            "client": scrubbed["client"],
+            # Anchor fields (BACKLOG #1198): the row's position in the chain and its head hash.
+            # Discrete fields so a SIEM can index them without parsing the redacted blob. See
+            # the docstring for what they close and what the default transport leaves open.
+            "row_id": row_id,
+            "seq": seq,
+            "row_hash": row_hash,
+            "detail": scrubbed["detail"],
+        }
         # Inside the guard: a sink that cannot be built must not fail the caller's audit write either.
         ensure_logger_sink(audit_logger)
-        _log_finished_audit_line(audit_logger, line)
+        try:
+            _log_finished_audit_line(audit_logger, _tee_line(record))
+        except Exception as exc:  # noqa: BLE001 - the record must still ship, with no field text
+            # Logged only once the minimal record shipped, so the warning says what happened; a
+            # sink that refuses that too is the handler below's.
+            _log_minimal_record(record)
+            _log_line_fault(exc)
     except Exception as exc:  # noqa: BLE001 — the audit row is durable; the off-box tee is best-effort
         # Once per process, and never naming the row (BACKLOG #1131). A line per failed row named
         # its action, and its COUNT tracked the rows, the hidden lock rows included; ``GET

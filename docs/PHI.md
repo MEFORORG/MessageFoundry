@@ -2360,8 +2360,8 @@ passes do not rewrite that line. So a typed value cannot break the record or cos
 field can ship changed or whole as `[redacted]`. The residuals the `emit_audit_tee` docstring in
 [`store/audit_tee.py`](../messagefoundry/store/audit_tee.py) lists include at least these: text
 beside a control character can still pass; fields are read one at a time, so a label in one
-field no longer hides text in the next, as `password=` in `actor` hid `channel_id` and `client`
-before; and a reader that re-redacts the stored line as text, such as `GET /logs/tail` or a
+field no longer reads into the next, where before `password=` in `actor` hid the separator after
+it, though not the text of `channel_id` or `client`; and a reader that re-redacts the stored line as text, such as `GET /logs/tail` or a
 support bundle, is outside this guarantee and can still rewrite or break its copy.
 
 ### Logging inventory (16.1.1 / 16.2.3)

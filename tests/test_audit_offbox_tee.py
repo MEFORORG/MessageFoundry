@@ -2397,3 +2397,93 @@ def test_the_tee_passes_rewrite_a_message_as_the_shipped_filters_do(text: str) -
         if not isinstance(log_filter, ControlCharScrubFilter):
             log_filter.filter(record)
     assert _chain_message_passes(text) == record.getMessage()
+
+
+# --- Review round 3 (BACKLOG #5649): the line bound and its faults --------------------------------
+
+
+def _emit_one(**fields: str | None) -> None:
+    emit_audit_tee(
+        ts=1.0,
+        row_id=7,
+        seq=7,
+        row_hash=_HASH,
+        **{  # type: ignore[arg-type]
+            "action": "auth.login_failed",
+            "actor": "DOE JANE",
+            "channel_id": "IB_ACME_ADT",
+            "client": None,
+            "detail": "password=hunter2",
+            **fields,
+        },
+    )
+
+
+@pytest.mark.parametrize("target", ["_tee_line", "_log_finished_audit_line"])
+def test_a_line_fault_still_ships_the_anchors_and_action(
+    target: str, monkeypatch, audit_capture, caplog
+) -> None:
+    """Review round 3: a fault in bounding or logging the line dropped the whole record, where
+    the code before kept a guard. The record still ships, its anchors and action, no field text,
+    and the fault is logged by type only. Synthetic values."""
+
+    def boom(*_args: object) -> str:
+        raise RuntimeError("synthetic DOE JANE")
+
+    monkeypatch.setattr(audit_tee, target, boom)
+    monkeypatch.setattr(audit_tee, "_LINE_FAULT_LOGGED", False, raising=False)
+    with caplog.at_level(logging.WARNING, logger=audit_tee.__name__):
+        _emit_one()
+    rec = _only(audit_capture)
+    assert rec["seq"] == 7 and rec["row_id"] == 7 and rec["row_hash"] == _HASH
+    assert rec["action"] == "auth.login_failed" and rec["ts"] == 1.0
+    assert rec["actor"] == rec["channel_id"] == rec["detail"] == "[redacted]"
+    assert rec["client"] is None
+    assert "DOE" not in audit_capture.messages[0] and "hunter2" not in audit_capture.messages[0]
+    faults = [r.getMessage() for r in caplog.records if r.name == audit_tee.__name__]
+    assert faults and all("DOE" not in m for m in faults)
+    assert any("RuntimeError" in m for m in faults)
+
+
+def test_the_line_bound_cuts_a_field_whose_escapes_sit_at_its_front() -> None:
+    """Review round 3: a cut scaled by the field's mean spelling kept too much of a field whose
+    escapes sit at its front, and the rounds ran out and hid every text field. Only the long
+    field is cut, and the line fits. Synthetic values."""
+    from messagefoundry.redaction import _REDACT_WINDOW
+
+    actor = chr(0x01) * 8000 + "word " * 9000
+    record: dict[str, object] = {
+        "event": "audit",
+        "ts": 1.0,
+        "action": "auth.login_failed",
+        "actor": actor,
+        "channel_id": "IB_ACME_ADT",
+        "client": "10.0.0.9",
+        "row_id": 1,
+        "seq": 1,
+        "row_hash": _HASH,
+        "detail": "ok",
+    }
+    line = audit_tee._tee_line(record)
+    assert len(line) <= _REDACT_WINDOW
+    parsed = json.loads(line)
+    assert parsed["channel_id"] == "IB_ACME_ADT" and parsed["client"] == "10.0.0.9"
+    assert parsed["detail"] == "ok" and parsed["action"] == "auth.login_failed"
+    assert parsed["actor"].startswith(chr(0x01) * 8000 + "word")
+    assert parsed["actor"].endswith("cut to fit the line]")
+
+
+def test_a_json_detail_finished_value_by_value_stays_within_the_bound() -> None:
+    """Review round 3: re-encoding a JSON detail value by value can lengthen it, a placeholder
+    for each short credential value, past ``safe_text``'s bound. Synthetic values."""
+    from messagefoundry.redaction import _DEFAULT_LIMIT, safe_text
+
+    keys = ("password", "passwd", "pwd", "api_key", "secret", "token", "apikey", "pass")
+    detail = json.dumps(dict.fromkeys(keys, 1) | {"note": "restart"})
+    assert len(safe_text(detail)) <= _DEFAULT_LIMIT and audit_tee._parses(safe_text(detail))
+    # The control: re-encoded value by value, the detail passes the bound.
+    per_value = audit_tee._finished_json_values("detail", detail)
+    assert per_value is not None and len(per_value) > _DEFAULT_LIMIT
+    finished = audit_tee._finished_detail(detail)
+    assert len(finished) <= _DEFAULT_LIMIT
+    assert audit_tee._parses(finished)
