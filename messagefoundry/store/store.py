@@ -153,10 +153,10 @@ from messagefoundry.store.crypto import (
     allows_unmarked,
     audit_key_id,
     cell_aad,
-    cipher_blocks_on_io,
     cipher_info,
     cipher_meta_key,
     decrypt_json_cell,
+    encrypt_many,
     report_sealed_surface,
     reseal_rotation_fingerprints,
     rotation_fingerprint_cipher,
@@ -226,6 +226,7 @@ from messagefoundry.store.row_seal import (
     SealPager,
     TransitSealUnavailableError,
     cipher_bulk_call,
+    cipher_bulk_off_loop,
     cipher_call,
     classify_unrotated,
     require_seal_for_write,
@@ -15618,32 +15619,35 @@ class MessageStore:
         commit — a rolled-back write never leaks into :meth:`reference_view`. Replaces the whole set
         (build-new-then-flip), so it is idempotent on a re-run with the same rows.
 
-        BACKLOG #5688: before the writer lock is taken, the snapshot's AES-GCM invocations are
-        reserved in the persisted bound (ASVS 11.3.4), so its total leads every encrypt in the
-        burst, and the encoding, the at-rest encrypts and the read cache's seal run off the loop: on
-        the Transit bulk pool under a cipher that blocks on I/O, else in a worker thread."""
+        BACKLOG #5688: first the snapshot's AES-GCM invocations are reserved in the persisted bound
+        (ASVS 11.3.4), in a writer transaction of their own, so its total leads every encrypt in the
+        burst. The writer lock is taken before the bound's pass lock, the order
+        :meth:`checkpoint_cipher_invocations` takes them in (BACKLOG #5608). Then the encoding, the
+        at-rest encrypts and the read cache's seal run off the loop, outside the writer lock: on the
+        Transit bulk pool under a cipher that blocks on I/O, else in a worker thread."""
         items = list(rows.items())  # read on the loop, so the worker never iterates a live mapping
-        await reserve_invocations_ahead(self._cipher, self.add_cipher_invocations, len(items))
+        if items and bounded_cipher(self._cipher) is not None:
+
+            async def add(key_id: str, count: int) -> int:
+                try:
+                    return await self._add_cipher_invocations_locked(key_id, count)
+                except BaseException as exc:
+                    await _unwind_and_raise(self._db, exc, role="writer")
+
+            async with _writer_guard(self._db, self._lock):
+                await reserve_invocations_ahead(self._cipher, add, len(items))
         cipher = self._cipher
 
         def build() -> tuple[SealedDict[str], list[tuple[str, str, str, str]]]:
             encoded = [(k, encode_reference_value(v)) for k, v in items]
-            encrypted = [
-                (
-                    name,
-                    version,
-                    k,
-                    cipher.encrypt(text, aad=cell_aad("reference", "value", name, version, k)),
-                )
-                for k, text in encoded
-            ]
+            sealed = encrypt_many(
+                cipher,
+                [(text, cell_aad("reference", "value", name, version, k)) for k, text in encoded],
+            )
+            encrypted = [(name, version, k, v) for (k, _), v in zip(encoded, sealed, strict=True)]
             return sealed_reference_set(name, encoded), encrypted
 
-        cache, encrypted = await (
-            cipher_bulk_call(cipher, build)
-            if cipher_blocks_on_io(cipher)
-            else asyncio.to_thread(build)
-        )
+        cache, encrypted = await cipher_bulk_off_loop(cipher, build)
         async with _writer_txn(self._db, self._lock):
             # Drop the set's prior version(s) — we keep only the active snapshot per name.
             await self._db.execute("DELETE FROM reference WHERE name=?", (name,))

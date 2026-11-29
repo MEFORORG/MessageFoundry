@@ -1,8 +1,9 @@
-- **A reference snapshot write reserves its invocations, encrypts off the loop, and leaves no
-  orphan rows.** On every backend, writing a reference snapshot now reserves its AES-GCM
-  invocations in the persisted per-key bound before the first encrypt (ASVS 11.3.4), and runs the
-  JSON encoding, the at-rest encrypts and the read cache's seal off the event loop. On Postgres and
-  SQL Server the write's transaction first takes a lock per reference set, so two processes writing
-  one set at once no longer both delete before either commits and leave one version's rows behind
-  the version that won. Postgres inserts the rows in one batch. The Postgres and SQL Server changes
-  are tested against offline fakes, not a live server.
+- **A reference snapshot write reserves its invocations first, encrypts off the loop, and takes a
+  per-set lock.** On every backend, writing a reference snapshot now reserves its AES-GCM
+  invocations in the persisted per-key bound before the first encrypt (ASVS 11.3.4). It also runs
+  the JSON encoding, the at-rest encrypts (batched under Transit) and the read cache's seal off the
+  event loop. On Postgres and SQL Server the write's transaction takes a lock per reference set
+  before its DELETE, so two processes writing the same set wait for each other instead of each
+  leaving the other's rows behind. Postgres inserts the rows in batches. The reference purge does
+  not take that lock. The Postgres and SQL Server changes were tested against offline fakes, not a
+  live server.

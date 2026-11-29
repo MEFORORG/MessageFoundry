@@ -147,10 +147,10 @@ from messagefoundry.store.crypto import (
     StoreKeylessError,
     allows_unmarked,
     cell_aad,
-    cipher_blocks_on_io,
     cipher_info,
     cipher_meta_key,
     decrypt_json_cell,
+    encrypt_many,
     report_sealed_surface,
     reseal_rotation_fingerprints,
     rotation_fingerprint_cipher,
@@ -216,6 +216,7 @@ from messagefoundry.store.row_seal import (
     RowSealError,
     SealPager,
     cipher_bulk_call,
+    cipher_bulk_off_loop,
     cipher_call,
     classify_unrotated,
     reseal_pass_refusals,
@@ -10603,12 +10604,13 @@ class SqlServerStore(ServerCipherWalk):
         is idempotent on a re-run with the same rows.
 
         BACKLOG #5688: the invocations are reserved and the rows encoded and encrypted off the loop
-        before the transaction opens, as on SQLite. The transaction's first statement is a per-set
-        ``sp_getapplock``: two processes writing one set at once are not ordered by
+        before the transaction opens, as on SQLite. Before its DELETE the transaction takes a
+        per-set ``sp_getapplock``, after a one-row read of ``reference_version`` that opens the
+        transaction the applock needs: two processes writing one set at once are not ordered by
         ``reference_sync``'s in-process lock, and under RCSI the second writer's DELETE would not see
         the first's uncommitted rows, leaving them orphaned beside the version that won. The
-        resource names a digest of the set name, since ``@Resource`` takes at most 255 characters
-        and a set name may be 256."""
+        resource names a digest of the set name with trailing spaces stripped, since SQL Server
+        compares names without them and ``@Resource`` takes at most 255 characters."""
         self._guard_reference_widths(name, rows)
         items = list(rows.items())  # read on the loop, so the worker never iterates a live mapping
         await reserve_invocations_ahead(self._cipher, self.add_cipher_invocations, len(items))
@@ -10616,26 +10618,23 @@ class SqlServerStore(ServerCipherWalk):
 
         def build() -> tuple[SealedDict[str], list[tuple[str, str, str, str]]]:
             encoded = [(k, encode_reference_value(v)) for k, v in items]
-            encrypted = [
-                (
-                    name,
-                    version,
-                    k,
-                    cipher.encrypt(text, aad=cell_aad("reference", "value", name, version, k)),
-                )
-                for k, text in encoded
-            ]
+            sealed = encrypt_many(
+                cipher,
+                [(text, cell_aad("reference", "value", name, version, k)) for k, text in encoded],
+            )
+            encrypted = [(name, version, k, v) for (k, _), v in zip(encoded, sealed, strict=True)]
             return sealed_reference_set(name, encoded), encrypted
 
-        cache, encrypted = await (
-            cipher_bulk_call(cipher, build)
-            if cipher_blocks_on_io(cipher)
-            else asyncio.to_thread(build)
-        )
+        cache, encrypted = await cipher_bulk_off_loop(cipher, build)
         now = time.time()
-        resource = "mefor:reference:" + hashlib.sha256(name.encode()).hexdigest()
+        resource = "mefor:reference:" + hashlib.sha256(name.rstrip(" ").encode()).hexdigest()
         async with self._acquire() as conn, self._cursor(conn) as cur:
             try:
+                # The SELECT opens the transaction the applock needs, as in put_attachment.
+                await cur.execute(
+                    "SELECT TOP (1) name FROM reference_version WHERE name=?", (name,)
+                )
+                await cur.fetchall()
                 await self._applock(cur, resource)
                 # Drop the set's prior version(s) — we keep only the active snapshot per name.
                 await cur.execute("DELETE FROM reference WHERE name=?", (name,))
@@ -10654,7 +10653,8 @@ class SqlServerStore(ServerCipherWalk):
                 )
                 await self._commit(conn)
             except Exception:
-                await conn.rollback()
+                # The transaction may hold the applock and the DELETE's row locks (BACKLOG #1940).
+                await self._rollback_or_discard(conn)
                 raise
         # Commit succeeded → swap the active snapshot in the read cache (sealed, BACKLOG #1174) AND
         # record the active version, so a follower's converge_reference_cache() (Track B Step 6) can
@@ -11536,7 +11536,7 @@ class SqlServerStore(ServerCipherWalk):
                 candidates = [r[0] for r in await cur.fetchall() if r[0] not in declared]
                 for name in candidates:
                     # Eligibility RE-ASSERTED inside the delete. `declared` is computed by the caller
-                    # outside any lock and write_reference_snapshot takes no applock here, so a config
+                    # outside any lock and this purge takes no reference applock, so a config
                     # reload can commit a fresh patient-keyed snapshot between the SELECT above and
                     # this statement. This predicate is the only thing preventing a routine reload from
                     # destroying live data. `older_than` is bound TWICE (T-SQL has no named params).

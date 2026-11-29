@@ -32,7 +32,7 @@ from typing import Any
 import pytest
 
 from messagefoundry.config.settings import StoreSettings
-from messagefoundry.store import MessageStore, crypto
+from messagefoundry.store import MessageStore, crypto, row_seal
 from messagefoundry.store.crypto import AesGcmCipher, IdentityCipher, generate_key, make_cipher
 from messagefoundry.store.postgres import PostgresStore
 from messagefoundry.store.sqlserver import SqlServerStore
@@ -102,6 +102,65 @@ async def test_sqlite_snapshot_encrypts_off_the_event_loop(
         assert loop_thread not in threads, "a reference cell was encrypted on the event loop"
     finally:
         await store.close()
+
+
+async def test_sqlite_snapshot_reservation_keeps_the_checkpoint_lock_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reservation must take the writer lock before the bound's pass lock, as the checkpoint
+    does (BACKLOG #5608). Taking the pass lock first and then queueing on the writer lock behind a
+    checkpoint that holds the writer lock and waits on the pass lock wedges both for good."""
+    monkeypatch.setattr(crypto, "_GCM_RESERVE_BLOCK", 8)
+    monkeypatch.setattr(crypto, "_GCM_RESERVE_REFILL_AT", 4)
+    cipher = _aes()
+    store = await MessageStore.open(
+        tmp_path / "ref.db", cipher=cipher, audit_mac_key=cipher.audit_mac_key()
+    )
+    try:
+        for i in range(8):  # spend the reserve, so both the checkpoint and the write must add
+            cipher.encrypt("synthetic", aad=crypto.cell_aad("t", "c", str(i)))
+        await store._lock.acquire()
+        checkpoint = asyncio.create_task(store.checkpoint_cipher_invocations())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        write = asyncio.create_task(
+            store.write_reference_snapshot(name="codes", version="v1", rows=_ROWS)
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+        store._lock.release()
+        done, pending = await asyncio.wait({checkpoint, write}, timeout=5)
+        for task in pending:
+            task.cancel()
+        assert not pending, "the snapshot's reservation and a checkpoint deadlocked"
+        for task in done:
+            task.result()
+    finally:
+        await store.close()
+
+
+async def test_a_cancelled_off_loop_burst_waits_for_its_worker() -> None:
+    """A cancelled write must not return while its worker still encrypts, or a close could settle
+    the bound before those invocations are spent."""
+    started = threading.Event()
+    release = threading.Event()
+    finished: list[bool] = []
+
+    def burst() -> None:
+        started.set()
+        release.wait(5)
+        finished.append(True)
+
+    task = asyncio.create_task(row_seal.cipher_bulk_off_loop(IdentityCipher(), burst))
+    while not started.is_set():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done(), "the cancellation returned while the worker was still running"
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert finished == [True]
 
 
 # --- Postgres (offline) ----------------------------------------------------------------------------
@@ -277,6 +336,7 @@ async def test_postgres_snapshot_reserves_first_and_encrypts_off_the_loop(
 class _SsConn:
     def __init__(self, db: _Db) -> None:
         self.txn = _Txn(db)
+        self.opened = False  # whether a table statement has opened the transaction
 
     async def commit(self) -> None:
         await self.txn.commit()
@@ -294,8 +354,15 @@ class _SsCursor:
         txn = self.conn.txn
         self._one = None
         if "sp_getapplock" in sql:
-            await txn.lock(params[0])
-            self._one = (0,)
+            # As the real pool: a batch of SET/DECLARE/EXEC opens no transaction, so an applock
+            # with no table statement before it has no transaction to attach to.
+            if not self.conn.opened:
+                self._one = (-999,)
+            else:
+                await txn.lock(params[0])
+                self._one = (0,)
+        elif sql.startswith("SELECT TOP (1) name FROM reference_version"):
+            self.conn.opened = True
         elif sql.startswith("DELETE FROM reference "):
             txn.delete(params[0])
         elif sql.startswith("INSERT INTO reference "):
@@ -308,6 +375,9 @@ class _SsCursor:
 
     async def fetchone(self) -> Any:
         return self._one
+
+    async def fetchall(self) -> list[Any]:
+        return []
 
 
 def _ss_store(db: _Db) -> SqlServerStore:
@@ -341,3 +411,12 @@ async def test_sqlserver_overlapping_snapshots_leave_no_orphan_rows() -> None:
 
     await _overlapping_writes(write, db)
     _no_orphans(db, "codes")
+
+
+async def test_sqlserver_names_equal_up_to_trailing_spaces_share_one_lock() -> None:
+    # SQL Server compares the name column without trailing spaces, so both names are one row set.
+    db = _Db()
+    store = _ss_store(db)
+    await store.write_reference_snapshot(name="codes", version="v1", rows={"k": 1})
+    await store.write_reference_snapshot(name="codes  ", version="v2", rows={"k": 2})
+    assert len(db.locks) == 1, sorted(db.locks)

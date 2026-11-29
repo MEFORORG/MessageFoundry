@@ -842,6 +842,26 @@ async def cipher_bulk_call[**P, T](
     return call(*args, **kwargs)
 
 
+async def cipher_bulk_off_loop[T](cipher: object, call: Callable[[], T]) -> T:
+    """``call()`` never on the loop: on the Transit bulk pool when ``cipher`` blocks on I/O, as
+    :func:`cipher_bulk_call` runs it, else in a worker thread (BACKLOG #5688).
+
+    For a bulk encrypt the caller reserved in the persisted invocation bound first. A cancelled
+    caller waits for the worker to end before the cancellation propagates, because the worker
+    keeps encrypting: returning at once would let a store close settle the bound while invocations
+    are still being spent, which under-counts them. A second cancellation stops that wait."""
+    work = asyncio.ensure_future(
+        _in_transit_bulk_pool(call) if cipher_blocks_on_io(cipher) else asyncio.to_thread(call)
+    )
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        await asyncio.wait([work])
+        if not work.cancelled():
+            work.exception()  # retrieved, so the loop never reports it as unretrieved
+        raise
+
+
 def _batch_cost(plaintext: str, aad: bytes | None) -> int:
     """What ``TransitCipher.encrypt_many`` counts a value as against :data:`BATCH_MAX_CHARS`."""
     return b64_chars(len(plaintext.encode("utf-8"))) + batch_chars("", aad)
