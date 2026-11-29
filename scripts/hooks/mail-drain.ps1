@@ -1134,18 +1134,22 @@ try {
                     $nowKey = ConvertTo-BoxKey -Path $nowRoot
                     $nowInbox = Join-Path $root "box/$nowKey/inbox"
                     $nowUtc = [DateTime]::UtcNow
-                    # ONE MESSAGE PER STEM, AND THE DELIVERY LOOP'S FIRST FILE DECIDES IT (BACKLOG #5864).
-                    # That loop reads the inbox in name order and takes the first file under a stem; a later
-                    # file under it is a duplicate it leaves in the inbox. So a stem whose first file does
-                    # not parse as a message, or is addressed to another session, is not counted on the
-                    # strength of a later file: the delivery loop never shows that later file. Two cases
-                    # decide nothing and the scan reads on, as it did before:
-                    #   - An expired first file. That box's drain sweeps it, and on its next pass the next
-                    #     file under the stem is first and is shown. The pass that sweeps does not show it.
-                    #   - A first file this scan cannot read. Get-Content fails at once on a locked file,
-                    #     while the delivery loop retries, so a read failure says nothing about the file.
-                    # It still differs from the delivery loop in at least these ways: it lists files only,
-                    # and it does not apply this session's shown markers.
+                    # ONE MESSAGE PER STEM, READ IN THE DELIVERY LOOP'S ORDER (BACKLOG #5864). That loop
+                    # reads the inbox in name order and takes the first file under a stem; a later file
+                    # under it is a duplicate it leaves in the inbox, and shows only once every file before
+                    # it has left. A file that does not parse as a message object never leaves: the
+                    # delivery loop counts it unreadable on every pass. So a stem is not counted on a file
+                    # behind one of those. Every other file ahead of it does leave, and so decides
+                    # nothing, as before this change:
+                    #   - An expired file. That box's drain sweeps it.
+                    #   - A file addressed to another session. Its addressee consumes it, or it expires.
+                    #   - A file this scan cannot read. Get-Content fails at once on a locked file, while
+                    #     the delivery loop retries, so a read failure says nothing about the file.
+                    # So what is counted is what the box's drain shows on some pass, not on its next one.
+                    # It still differs from that drain in at least these ways: it lists files only; it
+                    # sorts in this process's culture, not the drain's; it does not apply this session's
+                    # shown markers; an access-denied file decides nothing here and is unreadable there;
+                    # and with no session id it skips every addressed message, which the drain shows.
                     $decided = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
                     $waiting = @(foreach ($f in @(Get-ChildItem -LiteralPath $nowInbox -Filter '*.json' -File -EA SilentlyContinue | Sort-Object Name)) {
                             $parts = Split-MailFileName -Name $f.Name
@@ -1159,9 +1163,9 @@ try {
                             try { $m = $raw | ConvertFrom-Json -EA Stop } catch { }
                             if ($m -isnot [System.Management.Automation.PSCustomObject]) { [void]$decided.Add($parts.Stem); continue }
                             if (Test-MailExpired -Message $m -LastWriteUtc $f.LastWriteTimeUtc -NowUtc $nowUtc) { continue }
-                            [void]$decided.Add($parts.Stem)
                             $to = if ($m.to -and $m.to.sessionId) { [string]$m.to.sessionId } else { '' }
                             if ($to -and $to -ne $sessionId) { continue }
+                            [void]$decided.Add($parts.Stem)
                             $parts.Stem
                         })
                     if ($waiting.Count -gt 0) {
