@@ -4221,12 +4221,14 @@ async def _close_and_release(
     **``discard`` closes the connection instead of returning it open (BACKLOG #5010).** A caller
     whose own rollback failed passes it, since the transaction may still be open on a live session
     and the next borrower's commit would commit it. A ``DatabaseRef`` sync whose wall-clock bound
-    abandoned its statement or its cursor close passes it too (BACKLOG #5891): that connection is
-    closed with no rollback, once the abandoned call, and any ``SQLCancel`` issued against it
+    fired before its cursor close, in the statement or the ``cursor()`` call, passes it too
+    (BACKLOG #5891): that connection is closed with no rollback, once the abandoned call, and any
+    ``SQLCancel`` issued against it
     (:meth:`~messagefoundry.odbc_call_gate.CallGate.cancel_running`), has returned. The handle is
     dropped here, before any await, so no path below can lend the connection again; the job that
-    closes the cursor then closes the handle, and the pool gets the connection back closed (:func:`_release`). Where the executor is
-    shut down, no job runs, and the handle is left for pyodbc to close when it is collected.
+    closes the cursor then closes the handle, and the pool gets the connection back closed
+    (:func:`_release`). Where the executor is shut down, no job runs, and the handle is left for
+    pyodbc to close when it is collected.
 
     **A connection-class failure discards the connection too (BACKLOG #5748).** When the exception
     in flight through the caller's ``finally`` carries SQLSTATE class 08 (:func:`_connection_lost`),
@@ -4311,8 +4313,10 @@ async def _close_and_release(
 
 def _cancel_running_statement(conn: Any, cur: Any) -> bool:
     """Cancel the statement running on ``cur``, with ``SQLCancel``, and say whether a cancel was
-    started (BACKLOG #5891). Never waits for the cancel, and never raises. ``False`` does not mean
-    nothing is running (:meth:`~messagefoundry.odbc_call_gate.CallGate.cancel_running`).
+    started (BACKLOG #5891). Never waits for the cancel. Raises no ``Exception``; a
+    ``BaseException`` that is not one, from starting the cancel's thread, is raised again, so a
+    caller runs its cleanup in a ``finally``. ``False`` does not mean nothing is running
+    (:meth:`~messagefoundry.odbc_call_gate.CallGate.cancel_running`).
 
     pyodbc 5.3.0's ``Cursor.cancel`` calls ``SQLCancel`` and is made to be called from another
     thread while that cursor's call runs; aioodbc 0.5.0's ``Cursor`` has no ``cancel`` of its own,

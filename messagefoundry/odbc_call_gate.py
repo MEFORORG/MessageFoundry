@@ -284,9 +284,10 @@ class CallGate:
         **A thread that fails to start is logged, and leaves the count as it found it**, whatever
         it raises: otherwise the returning call would wait for a cancel that never runs, and the
         connection would wedge. Whichever of the thread and that failure path claims the cancel
-        first decides it, so a thread that did start still runs it, and the count drops once. An
-        ``Exception`` from the start is then answered ``False`` or ``True`` by that claim; any
-        other ``BaseException`` is raised again, once the count is restored."""
+        first decides it, and the count drops once. Where the thread claimed first, it runs the
+        cancel and the answer is ``True``; where the failure path did, no cancel runs, even on a
+        thread that did start, and the answer is ``False``. Any ``BaseException`` that is not an
+        ``Exception`` is raised again instead, once the count is settled."""
         with self._state:
             if not self._running:
                 return False

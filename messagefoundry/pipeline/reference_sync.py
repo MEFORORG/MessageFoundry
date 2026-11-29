@@ -105,10 +105,10 @@ class ReferenceStatementTimedOut(ReferenceSyncError):
 class ReferenceStatementStillRunning(ReferenceSyncError):
     """A ``DatabaseRef`` sync was not started: a call an earlier sync of the set abandoned at its
     wall-clock bound, at least its statement, its cursor close or the ``cursor()`` call, has not
-    returned yet, or the close or discard of its connection that waits for it has not ended
-    (BACKLOG #5891). Nothing was dialled, and the last-good snapshot keeps serving. What clears
-    it, at least: that close or discard ending, the set pointed at another login, server or
-    database, and an engine restart."""
+    returned yet, or the close job that waits for it, the connection's discard or the cursor
+    close, has not ended (BACKLOG #5891). Nothing was dialled, and the last-good snapshot keeps
+    serving. What clears it, at least: that close job ending, the set pointed at another login,
+    server or database, and an engine restart."""
 
 
 class ReferenceStatementTimeoutRefused(ReferenceSyncError):
@@ -357,13 +357,17 @@ async def _load_database_source(
     #5891, decided under the owner's delegation of 2026-11-29). The cancel is ``SQLCancel``, which
     a driver may ignore; the discard closes the connection once the abandoned call returns, and
     never lends it again. ``abandoned`` caps such calls at one per set and login: it holds, keyed as
-    ``probed`` is, the future of the close or discard of each connection a sync abandoned at the
-    bound, in its statement or its cursor close, and a sync of that set while one is not done is
-    refused before anything is dialled, as :class:`ReferenceStatementStillRunning`. That future is
-    done once the close or discard has ended, which is after the abandoned call, and any cancel
-    against it, has returned; :func:`~messagefoundry.transports.database._close_and_release`'s
-    ``settles`` names where no close starts, so no cap is held. Two syncs already running when both reach the bound can each leave one. ``None``
-    applies no cap."""
+    ``probed`` is, the future of the close job
+    (:func:`~messagefoundry.transports.database._close_and_release`'s ``settles``) of each sync
+    the bound abandoned, and a sync of that set while one is not done is refused before anything
+    is dialled, as :class:`ReferenceStatementStillRunning`. That job runs only after the abandoned
+    call, and any cancel against it, has returned. Where the bound fired in the statement or the
+    ``cursor()`` call, the job is the discard, cursor and connection close both. Where it fired in
+    the cursor close, the connection is not discarded: the job is that cursor close, and the
+    connection, returned open to its pool, which the sync closes, is closed after the cap has let
+    go. No cap is
+    held where no close job starts (``settles`` names where). Two syncs already running when both
+    reach the bound can each leave one. ``None`` applies no cap."""
     from messagefoundry.transports.database import (
         LoginRoleVerdict,
         _apply_statement_timeout,
@@ -519,17 +523,22 @@ async def _load_database_source(
                     # one that cut the statement: that one keeps the statement's outcome below.
                     expired = deadline.expired()
                     if expired:
-                        # BACKLOG #5891: cancel the abandoned statement, then discard its
-                        # connection rather than return it. The cancel shortens the call only
+                        # BACKLOG #5891: discard the abandoned statement's connection rather than
+                        # return it, and cancel the statement. The cancel shortens the call only
                         # where the driver honours it; the cap below is the control.
-                        _cancel_running_statement(conn, cur)
                         discard = True
-                    # A cancellation, the deadline's included, returns the connection only once
-                    # its statement and cursor close have ended (BACKLOG #2394), and does not wait
-                    # for them. The pool close below stops waiting for such a held connection at a
-                    # bound where the pool is tracked (docs/CONNECTIONS.md, *The statement
-                    # timeout*, names where it is not).
-                    await _close_and_release(pool, conn, cur, discard=discard, settles=closing)
+                    try:
+                        if expired:
+                            _cancel_running_statement(conn, cur)
+                    finally:
+                        # Even when the cancel's thread start raises a BaseException, so the
+                        # discard and the cap's future still happen. A cancellation, the
+                        # deadline's included, returns the connection only once its statement
+                        # and cursor close have ended (BACKLOG #2394), and does not wait for
+                        # them. The pool close below stops waiting for such a held connection at
+                        # a bound where the pool is tracked (docs/CONNECTIONS.md, *The statement
+                        # timeout*, names where it is not).
+                        await _close_and_release(pool, conn, cur, discard=discard, settles=closing)
         except TimeoutError:
             if not deadline.expired():
                 raise

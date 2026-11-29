@@ -44,7 +44,7 @@ from messagefoundry.transports import database
 from tests._odbc_cancel_fakes import USE_AFTER_FREE, WAIT, AioConn, Pool, RawConn, wait_until
 
 _EGRESS = EgressSettings(deny_by_default=False)
-_Abandoned = dict[tuple[str, ...], list[asyncio.Future[None]]]
+_Abandoned = dict[tuple[str, ...], list[asyncio.Future[Any]]]
 _REF = "SELECT r FROM ref"
 _SETTINGS: dict[str, Any] = {
     "server": "db.example",
@@ -336,7 +336,7 @@ async def test_the_refusal_says_what_clears_the_cap(
     assert "restarts" in text, text
 
 
-@pytest.mark.parametrize("error", [MemoryError, OSError, KeyboardInterrupt])
+@pytest.mark.parametrize("error", [RuntimeError, MemoryError, OSError, KeyboardInterrupt])
 def test_a_cancel_thread_that_fails_to_start_restores_the_count(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: type[BaseException]
 ) -> None:
@@ -383,3 +383,33 @@ def test_a_cancel_thread_that_fails_to_start_restores_the_count(
             gate._cancelled.notify_all()
         leave.set()
         worker.join(WAIT)
+
+
+class _Interrupt(BaseException):
+    """A ``BaseException`` that is not an ``Exception``, as a ``KeyboardInterrupt`` from a thread
+    start is, but one asyncio hands back through the task rather than out of the loop."""
+
+
+async def test_a_base_exception_from_the_cancel_start_still_discards_the_connection(
+    monkeypatch: pytest.MonkeyPatch, rig: _Rig
+) -> None:
+    """Red at 371cfe9f1bd and 031476b2955: the cancel ran before the close, unguarded, so a
+    ``BaseException`` it raised again skipped the discard and the cap's future, and the
+    connection was neither closed nor given back. Now the close runs in a ``finally``."""
+    _serve(monkeypatch, rig, honours_cancel=False)
+
+    def interrupted(_conn: Any, _cur: Any) -> bool:
+        raise _Interrupt
+
+    monkeypatch.setattr(database, "_cancel_running_statement", interrupted)
+    abandoned: _Abandoned = {}
+    with pytest.raises(_Interrupt):
+        await asyncio.wait_for(
+            _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned),
+            WAIT,
+        )
+    assert "execute:end" not in rig.log, "the arm is vacuous: the statement had returned"
+    rig.release.set()
+    assert await wait_until(lambda: bool(rig.pools[0].back_closed)), rig.log
+    assert rig.pools[0].back_closed == [True], "the connection was not discarded"
+    assert "conn.close" in rig.log, rig.log
