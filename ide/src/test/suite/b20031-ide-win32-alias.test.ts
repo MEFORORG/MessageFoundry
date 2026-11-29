@@ -170,6 +170,18 @@ suite("b20031: a Win32 alias of the workspace folder is checked by link (BACKLOG
     assert.strictEqual(escapesByLink(root, `\\??\\${path.join(ws, "plain")}`), false);
   });
 
+  test("a bare drive after a device prefix is refused for a drive-root folder", () => {
+    // Win32 opens `\\?\C:` and `\??\C:` as the raw volume device, not the drive's root folder.
+    // A device-prefixed value must not be read as `C:\`. Measured: origin/main refused `\??\C:` by
+    // its colon (path.resolve reads it as inside a drive-root folder) and read the other two as
+    // outside; 46c9d328393 mapped the first two to `C:\` and accepted them.
+    const root = ws.slice(0, 3);
+    const drive = ws.slice(0, 2);
+    for (const value of [`\\??\\${drive}`, `\\\\?\\${drive}`, `\\\\.\\${drive}`]) {
+      assert.strictEqual(escapesByLink(root, value), true, value);
+    }
+  });
+
   test("a \\\\?\\ path that climbs with '..' is refused", () => {
     assert.strictEqual(escapesByLink(ws, `\\\\?\\${ws}\\..\\ws\\plain`), true);
   });

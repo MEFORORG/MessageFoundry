@@ -288,8 +288,8 @@ const WIN32_DEVICE_PREFIX = /^(\\\\\?\\|\\\?\?\\)|^[\\/][\\/][?.][\\/]/;
  * For a value spelled outside `ws`, or a device-prefixed value whatever its spelling, how a Win32
  * open may reach the folder another way (BACKLOG #5404, #8339 item 1): undefined when no alias into
  * the folder is found, a path to check as spelled, or null to refuse. Read on the value as written,
- * since resolving it first turns `/` into `\`. A `\\?\` or `\??\` prefix before a drive or `UNC\`
- * whose path after it is spelled inside the folder gives that path, kept as written, for the
+ * since resolving it first turns `/` into `\`. A `\\?\` or `\??\` prefix before a drive and a
+ * separator, or `UNC\`, whose path after it is spelled inside the folder gives that path, kept as written, for the
  * caller's checks, a `..` in it included. Every other value is read the way Win32 path
  * normalization, or a caller's abspath, may read it, and which entry that reaches is not modelled;
  * if this over-reading lands inside the folder, taken both as spelled and over-read the same way
@@ -314,8 +314,11 @@ function win32Alias(ws: string, value: string): string | null | undefined {
     const tail = value.slice(device[0].length);
     if (device[1] !== undefined) {
       let asWritten: string | undefined;
-      if (/^[A-Za-z]:([\\/]|$)/.test(tail)) {
-        asWritten = tail.length === 2 ? `${tail}\\` : tail;
+      // A bare `X:` tail is not read as the drive's root: Win32 opens `\\?\X:` and `\??\X:` as the
+      // raw volume device, so it falls to the over-reading below, which refuses it for a folder on
+      // that drive's root.
+      if (/^[A-Za-z]:[\\/]/.test(tail)) {
+        asWritten = tail;
       } else if (/^UNC[\\/]/i.test(tail)) {
         asWritten = `\\\\${tail.slice(4)}`;
       }
