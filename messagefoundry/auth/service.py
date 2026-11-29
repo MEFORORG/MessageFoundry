@@ -764,8 +764,10 @@ def _client_limiter_key(client: str | None) -> str:
 
     It only folds the text uvicorn hands over; which forwarded address is the client stays
     uvicorn's call (ADR 0151 D-1). A zone id is kept on an address that is neither loopback nor
-    IPv4-mapped. At least the sign-in failure-burst signal and the HTTP listener's intake limiter
-    key the raw address text without this fold."""
+    IPv4-mapped. At least the sign-in failure-burst signal keys the raw address text without this
+    fold. The HTTP listener's intake limiter does not use this key: it keys its own, by rules
+    ``transports.http_listener`` states at ``_peer_budget_key``, ``_budget_key`` and the
+    ``trusted_proxies`` walk (BACKLOG #5525)."""
     return _host_key(client) if client else "unknown"
 
 
