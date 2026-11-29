@@ -9122,7 +9122,11 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(404, f"attachment content unavailable: {attachment_id}") from exc
         if verbatim is None:
-            await refuse("damaged", "attachment content is damaged")
+            await refuse(
+                "damaged",
+                "attachment content is damaged; ask the sender to resend it or restore the"
+                " store from a backup",
+            )
 
         try:
             body: bytes | None = base64.b64decode("".join(verbatim.split()), validate=True)
@@ -9317,12 +9321,15 @@ def create_app(
             # A message whose only Sends went into a pass-through inbound lands here too: its
             # completion markers are never replayed (BACKLOG #1580), so name that case as well. So
             # does a message with a row still in flight and nothing else to re-queue: replay
-            # leaves it to its worker rather than re-send its delivered legs (BACKLOG #5730).
+            # leaves it to its worker rather than re-send its delivered legs (BACKLOG #5730). And so
+            # does one whose rows changed between two attempts of one replay, which then changes
+            # nothing (PR 3461 hold, item 6), so the text names that case and its remedy too.
             raise HTTPException(
                 409,
-                f"message {message_id} has no deliveries to replay "
-                "(it errored, was filtered, routed nowhere, has a row still in flight, or its"
-                " only sends went into a pass-through inbound, which replay never retransmits)",
+                f"replay re-queued nothing for message {message_id}: it errored, was filtered,"
+                " routed nowhere, has a row still in flight, or its only sends went into a"
+                " pass-through inbound, which replay never retransmits; or its rows changed"
+                " while the replay ran, so check it and try again",
             )
         return ReplayResult(message_id=message_id, requeued=requeued)
 

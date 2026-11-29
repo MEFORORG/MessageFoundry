@@ -1195,11 +1195,54 @@ async def test_damaged_stored_chunks_are_refused_and_audited_as_a_refusal(
     with caplog.at_level(logging.WARNING):
         r = await client.get(f"/messages/{mid}/attachments/{ref}")
     assert r.status_code == 422
-    assert r.json()["detail"] == "attachment content is damaged"
+    # PR 3461 hold, item 8: the refusal names its remedy.
+    assert r.json()["detail"] == (
+        "attachment content is damaged; ask the sender to resend it or restore the store from"
+        " a backup"
+    )
     logged = "\n".join(rec.getMessage() for rec in caplog.records)
     assert "attachment download refused: damaged" in logged
     assert "U1lOVEhF" not in logged
     await _assert_one_refusal_row(engine, mid, ref, "damaged")
+
+
+@pytest.mark.parametrize("swap", [True, False], ids=["moved", "altered"])
+async def test_a_chunk_that_does_not_decrypt_is_a_500_with_no_audit_row(
+    engine: Engine, caplog: pytest.LogCaptureFixture, swap: bool
+) -> None:
+    """PR 3461 hold, item 5. A chunk that does not decrypt under store encryption, one moved to
+    another ``seq`` or one altered, is not the ``damaged`` refusal: the route answers 500, logs an
+    ERROR, and writes no audit row. The docs say so rather than imply the refusal's audit row. The
+    cell-bound writer, ``aad_bind``'s default: under the v1 writer a moved chunk still decrypts,
+    and the content hash then refuses it as ``damaged``."""
+    from messagefoundry.store.crypto import generate_key, make_cipher
+
+    engine.store._cipher = make_cipher(generate_key(), write_v2=True)  # type: ignore[attr-defined]
+    ref = await engine.store.put_attachment(["U1lOVEhF", "VElDLWRhbWFnZWQ="], "application/pdf")
+    mid = await engine.store.enqueue_ingress(channel_id="ch1", raw=ADT, attachment_refs=[ref])
+    db: Any = engine.store._db  # type: ignore[attr-defined]
+    if swap:  # the two chunks trade places, one step at a time under the (id, seq) key
+        for frm, to in ((0, 2), (1, 0), (2, 1)):
+            await db.execute(
+                "UPDATE attachment_chunk SET seq=? WHERE attachment_id=? AND seq=?", (to, ref, frm)
+            )
+    else:
+        await db.execute(
+            "UPDATE attachment_chunk SET ciphertext = ciphertext || 'x'"
+            " WHERE attachment_id=? AND seq=0",
+            (ref,),
+        )
+    await db.commit()
+    transport = httpx.ASGITransport(
+        app=create_app(engine, allow_no_auth=True), raise_app_exceptions=False
+    )
+    with caplog.at_level(logging.WARNING):
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+            r = await c.get(f"/messages/{mid}/attachments/{ref}")
+    assert r.status_code == 500
+    assert any(rec.levelno >= logging.ERROR for rec in caplog.records), caplog.text
+    audit = await engine.store.list_audit()
+    assert not [a for a in audit if a["action"].startswith("attachment_download")]
 
 
 async def test_an_attachment_gone_since_the_linkage_read_is_still_a_404(
