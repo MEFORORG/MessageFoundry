@@ -292,6 +292,138 @@ async def test_the_startup_unwind_cancels_a_running_control_action(
     assert "control_action task(s) still running at shutdown were cancelled" in caplog.text
 
 
+async def test_a_start_during_the_control_task_wait_sends_an_alert_emitted_then() -> None:
+    """RED at aa8a0a09172: start() stayed a no-op until the whole close ended, so the alert stayed
+    queued. On main the drain was already let go by then, and start() began a new one."""
+    in_wait, release = asyncio.Event(), asyncio.Event()
+
+    async def _slow_to_stop(action: str, target: str, *, default_target: bool) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            in_wait.set()
+            await release.wait()
+            raise
+
+    good = _Recording("email")
+    sink = NotifierAlertSink([good])
+    sink.set_control_callback(_slow_to_stop)
+    sink.start()
+    sink._dispatch_control("restart", "IB_TEST_ADT", default_target=False)
+    await asyncio.sleep(0)
+    close = asyncio.create_task(sink.aclose())
+    try:
+        await asyncio.wait_for(in_wait.wait(), 5.0)  # the close waits on the control task
+        sink.connection_stopped("OB_W0", detail="probe")
+        sink.start()
+    finally:
+        release.set()
+    await asyncio.wait_for(close, 5.0)
+    await _wait_for(lambda: _names(good) == ["OB_W0"])
+    await asyncio.wait_for(sink.aclose(), 5.0)
+    assert sink.undelivered == 0
+
+
+async def test_an_alert_one_full_queue_refused_mid_close_is_reported_for_every_transport(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An alert emitted while the close waits on a full queue is never left queued unsaid for any
+    transport: each that did not get it in this close logs it. RED at aa8a0a09172: the full
+    transport logged its drop, and the other kept the alert queued with no line. On main the one
+    full queue dropped it with a WARNING that stands for every transport."""
+    gated, good = _Gated("webhook"), _Recording("email")
+    try:
+        sink = NotifierAlertSink([gated, good], max_queue=1)
+    except TypeError:  # origin/main: one queue, with no bound argument
+        sink = NotifierAlertSink([gated, good])
+        sink._queue = asyncio.Queue(maxsize=1)  # type: ignore[attr-defined]
+    sink.start()
+    sink.connection_stopped("OB_F0", detail="probe")
+    await asyncio.wait_for(gated.entered.wait(), 5.0)
+    sink.connection_stopped("OB_F1", detail="probe")  # fills the gated transport's queue
+    await asyncio.sleep(0.05)
+    caplog.set_level(logging.WARNING)
+    close = asyncio.create_task(sink.aclose())
+    try:
+        await asyncio.sleep(0.05)
+        sink.connection_stopped("OB_FX", detail="probe")  # during the close
+    finally:
+        gated.release.set()
+    await asyncio.wait_for(close, 5.0)
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    for t in (gated, good):
+        if "OB_FX" in _names(t):
+            continue
+        assert any(t.name in m or m.startswith("NotifierAlertSink queue full") for m in warnings), (
+            t.name,
+            warnings,
+        )
+
+
+async def test_a_cut_close_raises_the_end_of_a_lane_dead_before_it() -> None:
+    """A send lets a BaseException out on one alert, and a later alert hangs on the other
+    transport. Main's one drain died on the first alert and its close raised that end at once.
+    RED at aa8a0a09172: the close waited on the hung transport, was cut, and only logged it."""
+
+    class _EscapesOnce(_Recording):
+        async def send(self, event: dict[str, Any], **kw: Any) -> None:
+            if event["connection"] == "OB_G0":
+                raise _Escape("SECRET-TEXT")
+            await super().send(event, **kw)
+
+    class _HangsOnLater(_Recording):
+        async def send(self, event: dict[str, Any], **kw: Any) -> None:
+            if event["connection"] != "OB_G0":
+                await asyncio.Event().wait()
+            await super().send(event, **kw)
+
+    odd, slow = _EscapesOnce("webhook"), _HangsOnLater("email")
+    sink = NotifierAlertSink([odd, slow])
+    sink.start()
+    sink.connection_stopped("OB_G0", detail="probe")
+    await _wait_for(lambda: _names(slow) == ["OB_G0"])
+    await asyncio.sleep(0.05)
+    sink.connection_stopped("OB_G1", detail="probe")
+    await asyncio.sleep(0.05)
+    with pytest.raises(_Escape):
+        await asyncio.wait_for(sink.aclose(), 0.2)
+
+
+async def test_a_clean_close_after_a_cut_one_does_not_raise_a_replaced_end() -> None:
+    """A task cancelled elsewhere, replaced by a start(), then a close that is cut: the end is
+    spent, so a later clean close raises nothing. RED at aa8a0a09172: the cut close left the
+    replaced end held, and the clean close raised a CancelledError. Main's first close raised
+    the cancel at once, and its next start and close were clean."""
+
+    class _HangsWhileSet(_Recording):
+        hang = True
+
+        async def send(self, event: dict[str, Any], **kw: Any) -> None:
+            if self.hang:
+                await asyncio.Event().wait()
+            await super().send(event, **kw)
+
+    t = _HangsWhileSet("email")
+    sink = NotifierAlertSink([t])
+    sink.start()
+    task = next(iter(getattr(sink, "_lanes", [sink])))._task
+    assert task is not None
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    sink.start()
+    sink.connection_stopped("OB_P0", detail="probe")
+    await asyncio.sleep(0.05)
+    with pytest.raises((asyncio.CancelledError, TimeoutError)):
+        await asyncio.wait_for(sink.aclose(), 0.2)
+    t.hang = False
+    sink.start()
+    sink.connection_stopped("OB_P1", detail="probe")
+    await asyncio.wait_for(sink.aclose(), 5.0)  # raises nothing
+    # Main sent OB_P0 here, which its first close never reached, then ended on that close's
+    # leftover sentinel; the head's cut reached OB_P0's send and sends OB_P1.
+    assert _names(t)
+
+
 # --- lane ends ------------------------------------------------------------------------------------
 
 
@@ -447,7 +579,9 @@ async def test_the_unwind_still_raises_the_end_of_a_lane_its_start_replaced(
 
 async def test_a_cut_close_reads_the_end_of_a_dead_lane(caplog: pytest.LogCaptureFixture) -> None:
     """A lane dead with an exception is skipped by the close; when the close is cut, its end is
-    still read and logged by type, so asyncio never logs it unretrieved with its text."""
+    still read and logged by type, so asyncio never logs it unretrieved with its text, and raised
+    in place of the cut's cancel. Head-only: on origin/main the one drain still waited on the
+    hung sibling send of the same alert, so the cut raised its cancel and lost the end."""
 
     class _Escapes(_Recording):
         async def send(self, event: dict[str, Any], **kw: Any) -> None:
@@ -461,7 +595,7 @@ async def test_a_cut_close_reads_the_end_of_a_dead_lane(caplog: pytest.LogCaptur
     assert dead is not None
     await asyncio.wait({dead})
     await asyncio.wait_for(hung.entered.wait(), 5.0)
-    with pytest.raises(TimeoutError):
+    with pytest.raises(_Escape):
         await asyncio.wait_for(sink.aclose(), 0.2)
     del dead
     gc.collect()

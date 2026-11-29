@@ -1467,7 +1467,9 @@ class NotifierAlertSink:
         # any (BACKLOG #5907 step 4): one count per alert, whatever the number of its transports.
         # api.app's startup unwind (_unwind_failed_start) logs it after its close.
         self._undelivered = 0
-        # Set while aclose runs, so a start() then is a no-op, as on a sink with one drain.
+        # Set while aclose drains and cuts the transports' tasks, so a start() then is a no-op, as
+        # on a sink with one drain; cleared before its control-task wait, where main's start()
+        # started a new drain.
         self._closing = False
         # Whether start() ran since the last close ended, a sink with no transport included.
         self._started = False
@@ -2595,7 +2597,8 @@ class NotifierAlertSink:
 
     def start(self) -> None:
         """Start each transport's drain task once an event loop is running (the ASGI lifespan
-        does this), and start again any that ended. A no-op while :meth:`aclose` runs."""
+        does this), and start again any that ended. A no-op while :meth:`aclose` drains and cuts
+        them, though not during its control-task wait."""
         if self._closing:
             return
         self._started = True
@@ -2899,12 +2902,16 @@ class NotifierAlertSink:
         such end by type and raises the first exception one ended with, or else a
         ``CancelledError`` for one cancelled from elsewhere, counting an end a start() replaced.
         A task already ended is not given a sentinel, so a full queue nothing drains cannot hang
-        the close.
+        the close. Whatever a transport's queue still holds once its task ended, the close logs
+        by transport with its count, so an alert one transport sent in this close and another did
+        not is never left queued unsaid.
 
         A close cancelled, while a sentinel waits on a full queue or while a task drains, cancels
         every transport's task and waits for each (BACKLOG #5907), so the startup unwind's cut
         does not leave a drain running after the store closed; a send that outlives the drain's
-        grace is still left running (:meth:`_cut_sends`)."""
+        grace is still left running (:meth:`_cut_sends`). A cut close raises the first exception a
+        task ended with, a replaced one's included, in place of the cancel, as the close of one
+        dead drain raised it, and clears every replaced end."""
         self._closing = True
         lanes = [(lane, lane._task) for lane in self._lanes if lane._task is not None]
         ends_read = False
@@ -2941,20 +2948,28 @@ class NotifierAlertSink:
                 if cut:
                     await asyncio.gather(*cut, return_exceptions=True)
             finally:
+                # A cut close never reaches _raise_lane_ends. It reads each end here instead, by
+                # type only, so asyncio never logs it unretrieved with its text, and raises the
+                # first exception a task or a replaced task (prior_end) ended with, as the close
+                # of one drain raised a dead drain's end at once rather than waiting to be cut.
+                # Every prior_end is cleared, so a later clean close does not raise it again.
+                held: BaseException | None = None
                 for lane, task in lanes:
-                    # A cut close never reaches _raise_lane_ends: read the end here, by type only,
-                    # so asyncio never logs it unretrieved with its text.
-                    if (
-                        not ends_read
-                        and task.done()
-                        and not task.cancelled()
-                        and (exc := task.exception()) is not None
-                    ):
-                        log.warning(
-                            "alert transport %s queue task ended with %s",
-                            lane.transport.name,
-                            type(exc).__name__,
-                        )
+                    if not ends_read:
+                        prior, lane.prior_end = lane.prior_end, None
+                        if prior is not None and not isinstance(prior, asyncio.CancelledError):
+                            held = held or prior
+                        if (
+                            task.done()
+                            and not task.cancelled()
+                            and (exc := task.exception()) is not None
+                        ):
+                            log.warning(
+                                "alert transport %s queue task ended with %s",
+                                lane.transport.name,
+                                type(exc).__name__,
+                            )
+                            held = held or exc
                     if lane._task is task:
                         lane._task = None
                         if task.done() and not lane._queue.empty():
@@ -2962,24 +2977,35 @@ class NotifierAlertSink:
                             # a later start() would end on it at once, leaving every alert
                             # queued after it undrained.
                             lane._drop_sentinels()
+                            # What is left, this close did not send to this transport: counted
+                            # and logged per transport, never left queued unsaid, whatever it did
+                            # for another transport. A later start() sends it.
+                            if left := lane._queue.qsize():
+                                log.warning(
+                                    "alert transport %s: the close left %d alert(s) queued "
+                                    "for it, unsent until a later start",
+                                    lane.transport.name,
+                                    left,
+                                )
                 self._started = False
-                try:
-                    # In a finally of its own (BACKLOG #5907 step 3), so a second cancel landing
-                    # on the drain's wait still cancels the control tasks dispatched before the
-                    # drain wait ends. Read after that wait, so a task dispatched during it is
-                    # cancelled too.
-                    pending = [task for task in self._control_tasks if not task.done()]
-                    for task in pending:
-                        task.cancel()
-                    if pending:
-                        log.warning(
-                            "%d alert control_action task(s) still running at shutdown were "
-                            "cancelled",
-                            len(pending),
-                        )
-                        await asyncio.gather(*pending, return_exceptions=True)
-                finally:
-                    self._closing = False
+                # Cleared before the control-task wait, so a start() during that wait starts the
+                # transports' tasks again and an alert emitted then is sent, as once one drain's
+                # close had let its task go.
+                self._closing = False
+                # In the cut wait's finally (BACKLOG #5907 step 3), so a second cancel landing on
+                # the drain's wait still cancels the control tasks dispatched before the drain
+                # wait ends. Read after that wait, so a task dispatched during it is cancelled too.
+                pending = [task for task in self._control_tasks if not task.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    log.warning(
+                        "%d alert control_action task(s) still running at shutdown were cancelled",
+                        len(pending),
+                    )
+                    await asyncio.gather(*pending, return_exceptions=True)
+                if held is not None:
+                    raise held
 
     @staticmethod
     def _raise_lane_ends(lanes: list[tuple[_TransportLane, asyncio.Task[None]]]) -> None:

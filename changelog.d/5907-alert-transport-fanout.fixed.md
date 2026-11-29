@@ -7,5 +7,6 @@
   for a later start or cancels is unchanged, with at least these differences: a start restarts a
   transport task that had ended, logging a WARNING with its exception's type; a close no longer
   hangs on a full queue whose task had ended, and drains the healthy transports before it raises
-  a transport task's end; and a start after a cut close now drains what was queued after the cut.
+  a transport task's end; a start after a cut close now drains what was queued after the cut;
+  and a close logs a WARNING naming each transport it left alerts queued for, with their count.
   (`BACKLOG #5907`)
