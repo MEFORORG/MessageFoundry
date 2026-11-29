@@ -687,6 +687,37 @@ def unopenable_log_text(exc: BaseException) -> str:
     return type(exc).__name__
 
 
+def log_unopenable(
+    logger: logging.Logger,
+    row_id: object,
+    exc: BaseException,
+    *,
+    wrote: bool | None,
+    failed: BaseException | None = None,
+) -> None:
+    """The WARNING for a claimed row whose payload could not be opened, written after the
+    dead-letter write and from what it returned (lane B review F2, BACKLOG #5724): ``wrote`` is
+    that write's outcome, or ``None`` when it raised ``failed``. Every form names the row and the
+    fault, as :func:`unopenable_log_text` allows; only a row this call wrote says
+    ``dead-lettered``."""
+    fault = unopenable_log_text(exc)
+    if wrote is None:
+        logger.warning(
+            "undecryptable queue row %s (%s) %s (%s)",
+            row_id,
+            fault,
+            UNOPENABLE_WRITE_FAILED_OUTCOME,
+            type(failed).__name__,
+        )
+    else:
+        logger.warning(
+            "undecryptable queue row %s (%s) %s",
+            row_id,
+            fault,
+            "was dead-lettered" if wrote else UNOPENABLE_NOT_WRITTEN_OUTCOME,
+        )
+
+
 class _AuditSink(Protocol):
     async def record_audit(
         self,

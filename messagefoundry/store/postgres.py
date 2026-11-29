@@ -201,6 +201,7 @@ from messagefoundry.store.queue_tag import (
     QueueTagError,
     alert_queue_tag_failure,
     is_transient_open_failure,
+    log_unopenable,
     no_verdict_fault,
     open_queue_cell,
     queue_open_fault,
@@ -210,7 +211,6 @@ from messagefoundry.store.queue_tag import (
     report_queue_tag_failure,
     reseal_unless_tag_failure,
     set_aside_deadline,
-    unopenable_log_text,
 )
 from messagefoundry.store.row_seal import (
     SEAL_PREFIX,
@@ -6164,26 +6164,21 @@ class PostgresStore(ServerCipherWalk):
         the caller does with it."""
         if is_transient_open_failure(exc):
             return queue_open_fault(exc)
-        # A string, never the error: a record keeps its args, and the error's traceback holds the
-        # claim frame's locals, which can include other rows' opened bodies (BACKLOG #5884).
-        log.warning(
-            "dead-lettering undecryptable queue row %s: %s", row["id"], unopenable_log_text(exc)
-        )
         try:
             wrote = await self.dead_letter_now(row["id"], f"undecryptable payload: {exc}")
         except PROGRAMMING_ERRORS:
             raise
         except Exception as failed:  # noqa: BLE001 -- a store fault, which the caller contains
-            log.warning(
-                "could not dead-letter queue row %s (%s); it is retried",
-                row["id"],
-                type(failed).__name__,
-            )
+            # A string, never the error: a record keeps its args, and the error's traceback
+            # holds the claim frame's locals, which can include other rows' opened bodies
+            # (BACKLOG #5884).
+            log_unopenable(log, row["id"], exc, wrote=None, failed=failed)
             if isinstance(exc, QueueTagError):
                 await report_queue_tag_failure(
                     self, self._cipher, row, error=exc, outcome=UNOPENABLE_WRITE_FAILED_OUTCOME
                 )
             return queue_open_fault(failed)
+        log_unopenable(log, row["id"], exc, wrote=wrote)
         if isinstance(exc, QueueTagError):
             # BACKLOG #5724: the tag verdict stands whoever settled the row, so the audit row is
             # written either way and its detail holds no outcome; only the WARNING and the alert

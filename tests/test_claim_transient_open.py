@@ -721,6 +721,54 @@ async def test_the_server_classifier_says_when_the_dead_letter_was_not_written(
             assert not any("dead-lettered" in m for m in warned), warned
 
 
+@pytest.mark.parametrize("backend", ["sqlite", "sqlserver", "postgres"])
+async def test_the_unopenable_warning_follows_the_write(
+    backend: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Lane B review F2: the undecryptable-row WARNING is written after the dead-letter write and
+    says what it did, for a cipher error that is not a tag failure too. Nothing is logged before
+    the write; a row this call did not write never says ``dead-lettered``; a write that raises
+    still names the row and the fault."""
+    caplog.set_level(logging.WARNING)
+    exc = CipherError("does not open")
+    for fail_with, writes, wording in (
+        (None, True, "was dead-lettered"),
+        (None, False, "was not settled by this call"),
+        (OSError("disk"), True, "could not be written as a dead letter, and is retried (OSError)"),
+    ):
+        caplog.clear()
+        fake = _FakeServer(fail_with, writes=writes)
+        before: list[int] = []
+
+        async def write(
+            outbox_id: str,
+            error: str,
+            _fake: _FakeServer = fake,
+            _before: list[int] = before,
+            **_kw: Any,
+        ) -> bool:
+            _before.append(len([r for r in caplog.records if r.levelno >= logging.WARNING]))
+            return await _fake.dead_letter_now(outbox_id, error)
+
+        if backend == "sqlite":
+            store: Any = MessageStore.__new__(MessageStore)
+            store._cipher = make_cipher(generate_key(), write_v2=True)
+            store.dead_letter_now = write
+            row = {"id": "row-1", "message_id": "m", "stage": "outbound", "channel_id": "IB"}
+            result = await store._dead_letter_unopenable(row, exc)
+        else:
+            store = _server_store(backend, fake)
+            store.dead_letter_now = write
+            result = await _classify(backend, store, exc)
+        assert (result is None) == (fail_with is None), (backend, result)
+        assert before == [0], before  # nothing logged ahead of the write
+        warned = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+        line = [m for m in warned if "undecryptable queue row row-1 (CipherError)" in m]
+        assert len(line) == 1 and wording in line[0], (backend, writes, warned)
+        if not (fail_with is None and writes):
+            assert not any("dead-lettered" in m for m in warned), warned
+
+
 def test_the_unwritten_outcomes_never_say_dead_lettered() -> None:
     """Lane B review F4: the wiring runner promises that a search for ``dead-lettered`` finds only
     rows written. The two outcomes a queue-tag report carries when nothing was written keep that
