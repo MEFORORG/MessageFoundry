@@ -562,9 +562,7 @@ sweep used to read only the current worktree's box, so the only boxes it ever re
 still being drained.
 
 **Widening it gave the first pass a five-week backlog, and the drain is killed at 20 seconds.** The
-installer registers the hook with `"timeout": 20` on each of its rows, wherever it has run. The
-retention phases run at `SessionStart` and `Stop` only: a `UserPromptSubmit` drain skips them, because
-it runs before the prompt reaches the model and a full-budget pass would delay the prompt. A pass
+installer registers the hook with `"timeout": 20` on each of its rows, wherever it has run. A pass
 killed there renders nothing at all -- no counter block, no partial line -- and a pass cut short
 inside the message loop never reaches `receipts/`, the largest class of all. So the record that grows
 fastest would be the one that silently never drains.

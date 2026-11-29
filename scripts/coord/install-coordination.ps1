@@ -76,8 +76,8 @@ param(
     # to the coordination hooks.
     [string[]]$SettingsPath,
     # Limit the operation to these events (install, uninstall and -Status alike). `-Only
-    # UserPromptSubmit -Uninstall` removes every UserPromptSubmit row (announce, the runbook take
-    # prompt and the mail drain) WITHOUT disarming the collision gate or the SessionStart banner. To
+    # UserPromptSubmit -Uninstall` removes every UserPromptSubmit row (at least announce, the runbook
+    # take prompt and the mail drain) WITHOUT disarming the collision gate or the SessionStart banner. To
     # remove the announce row ALONE, the 2am remedy, use `-Script announce-session -Uninstall`.
     [string[]]$Only,
     [string[]]$Except,
