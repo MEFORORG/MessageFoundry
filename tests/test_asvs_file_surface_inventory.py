@@ -257,7 +257,7 @@ _FRAME_READER_CALLS = frozenset({"MLLPDecoder", "X12FrameReader", "decoder"})
 _FRAME_CAP_KEYWORDS = frozenset({"max_frame_bytes", "max_interchange_bytes"})
 
 #: ``<file>::<unit>`` whose frame reader decodes the operator's own bytes, not another party's reply,
-#: so it takes no cap -> why. Keyed by unit, not file, so a new reader elsewhere in the same file is
+#: so the reply cap does not apply to it -> why. Keyed by unit, not file, so a new reader elsewhere in the same file is
 #: still checked. Pinned so a new uncapped reader cannot pass by a doc edit alone.
 HARNESS_OWN_BYTES_READERS: dict[str, str] = {
     "harness/fuzz/mutate.py::decode_frames": (

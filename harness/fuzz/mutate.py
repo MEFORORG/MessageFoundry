@@ -66,8 +66,9 @@ _MAX_LONG_VALUE = 64 * 1024
 
 @dataclass(frozen=True)
 class Case:
-    """One fuzz case: ``data`` is exactly what the transport sends, as MLLP wire bytes. Those are
-    one whole frame except in the ``frame`` layer, whose edits may leave no complete frame at all.
+    """One fuzz case: ``data`` is the case's MLLP wire bytes, which the transport sends up to any
+    frame over the cap (:func:`decode_frames`). Those are one whole frame except in the ``frame``
+    layer, whose edits may leave no complete frame at all.
     ``control_id`` is MSH-10 as the tolerant parser reads it from the first frame the engine would
     decode, or None when there is none; it is a prediction, the ACK's MSA-2 is the truth."""
 
@@ -149,11 +150,12 @@ def frames(wire: bytes) -> list[bytes]:
 
 
 def decode_frames(wire: bytes) -> tuple[list[bytes], int | None]:
-    """:func:`frames`, and where the list ended at a frame over the cap: how many bytes of ``wire``
-    the listener reads up to and including the one that trips its cap, or None when no frame is
-    over it. The campaign sends only those bytes. Sent more, the listener would close with bytes of
-    the send unread, and the kernel could reset the connection and drop acknowledgements it had
-    already written; sent exactly these, it has read everything it was sent when it closes."""
+    """:func:`frames`, and where to cut the send. The cut is how many bytes of ``wire`` the
+    listener reads up to the one that trips its default cap, that byte included. It is None when no
+    frame is over the cap. The campaign sends only those bytes. Sent more, the listener would close
+    with bytes unread, and the kernel could reset the connection and drop acknowledgements already
+    written. Sent exactly these, the listener has read everything when it closes. An inbound that
+    sets a higher ``max_frame_bytes``, or none, is never sent such a frame whole."""
     found: list[bytes] = []
     try:
         for payload in MLLPDecoder(max_frame_bytes=DEFAULT_MAX_FRAME_BYTES).feed(wire):

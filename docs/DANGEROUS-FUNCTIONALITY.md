@@ -1363,9 +1363,9 @@ reads the code and fails when one of these no longer matches it:
   when a file its `innerHTML` sentence names is missing or writes no HTML into its page;
 - section 10: the count of HTML writes. It also checks that the console's Python starts no
   process, imports no `ctypes` or archive library, and imports nothing by name;
-- section 11: the harness's process-start table and its form column, the import-by-name list and
-  the config-loader list, each with its count, and the parser table. A new `ctypes` or archive
-  import under `harness/` fails too. So does a new assignment to an attribute of an imported
+- section 11: the harness's process-start table and its form column, the import-by-name list,
+  the config-loader list and the native-library list, each with its count, and the parser table. A
+  new archive import under `harness/` fails too. So does a new assignment to an attribute of an imported
   module, or one the section does not name.
 
 The checks read TypeScript and JavaScript by pattern, so a call named in a trailing comment counts.
