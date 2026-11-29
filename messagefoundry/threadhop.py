@@ -15,7 +15,8 @@ that is committing through the loop, then stalls until that wait times out. Eith
 logged at WARNING every time. It is not for author or embedder code, or anything whose result
 changes with the thread it runs on. The runner's connector builds have their own copy of the
 executor half of this, which also closes what a cancelled build made (``_build_off_loop`` in
-:mod:`messagefoundry.pipeline.wiring_runner`), and runs a refused build on the loop.
+:mod:`messagefoundry.pipeline.wiring_runner`), and runs a refused build on a thread of its own,
+and on the loop only when no thread can start.
 
 **Keep this a leaf.** It imports the stdlib and :mod:`messagefoundry.redaction` only, so
 ``transports/``, ``auth/`` and ``pipeline/`` can all import it."""

@@ -2982,11 +2982,16 @@ for the config directory itself: at least one that is missing, and one moved awa
 reload's target check and its read of the directory. An executor fault is named by its own type,
 at least when a worker-thread hop with no fallback meets it. The row never
 carries the error's text. A connector build or build check that the executor refused at submit,
-before a worker took it, or cancelled or failed before it began, runs on the event loop instead,
-with a WARNING in the engine log, so that hop does not fail; a bad config is still refused. The
-refused-executor hop list follows (BACKLOG #5755). At least these hops fall back too, except that
-each runs on a thread of its own rather than on the loop: some trust-anchor reads (at least a
-lane's anchor check, the settings preflight and the registry anchor preflight), a reload's target
+before a worker took it, or cancelled or failed before it began, runs on a thread of its own
+instead, and on the event loop only when no thread can be started, with a WARNING in the engine
+log either way, so that hop does not fail; a bad config is still refused (BACKLOG #5747). The
+refused-executor hop list follows (BACKLOG #5755). At least these hops also fall back, each to a
+thread of its own rather than the loop, though not quite the same way: their fallback counts only a
+`RuntimeError` from the thread start as no thread, so any other fault starting it, at least a
+`MemoryError`, is not caught there, and the hop fails, or, for work the executor cancelled or
+failed while queued, its caller may be left waiting. A start can also raise after its thread
+began, so a hop that failed that way may still run its work, with nothing left to take the
+result. The hops: some trust-anchor reads (at least a lane's anchor check, the settings preflight and the registry anchor preflight), a reload's target
 check, its content snapshot and its reload snapshot of the config directory, its approval check, a
 DICOM listener's start and stop, and the sandbox session closes. Only when no thread can be
 started does such a hop run on the event loop, which then blocks while it runs: an anchor read on
