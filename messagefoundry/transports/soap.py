@@ -582,10 +582,16 @@ def _classify_soap(status: int, body: str) -> DeliveryError | None:
     response falls back to the HTTP status. The Fault and the WS-Security code are searched for from
     where :func:`_find_fault` starts. This is the classification of the reply alone: on an HTTP 401
     with a bearer token provider, ``_post`` retries some WS-Security faults instead (BACKLOG #5798;
-    docs/CONNECTIONS.md, its WS-Security mode section, says which)."""
+    docs/CONNECTIONS.md, its WS-Security mode section, says which).
+
+    BACKLOG #5912 closing step 22: the class is read from the code text with each terminated
+    comment and processing instruction left out (:func:`_scan_markup`), so a class word inside one,
+    ``soap:Server<!-- was Client -->`` say, does not decide. A CDATA section and an opener with no
+    terminator stay in, as text. Which text is the code is :func:`_fault_code`'s, unchanged. The
+    strip covers only the class: the WS-Security code search below still reads the raw reply."""
     fault, start = _find_fault(body)
     if fault:
-        code = _fault_code(body, fault)
+        code = _scan_markup(_fault_code(body, fault))[0]
         # The code is a slice of the reply after start, so this search covers it too.
         if _WSSE_FAULT_RE.search(body, start):
             return NegativeAckError(

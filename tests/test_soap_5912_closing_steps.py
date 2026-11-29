@@ -207,3 +207,83 @@ def test_a_body_tag_inside_the_xml_declaration_still_takes_the_step_over() -> No
         "soap:Server</faultcode></soap:Fault></soap:Body></soap:Envelope>"
     )
     assert _outcome(_classify_soap(200, body)) == "transient"
+
+
+# --- step 22: comment and processing-instruction text inside a code element does not decide -----
+
+#: Each code element holds terminated comment or processing-instruction text that names a class
+#: the code itself does not, and the outcome once that text is left out. Before the fix the
+#: classifier searched the raw code text, so the markup's class word decided, or came first.
+_MARKUP_TEXT_IN_THE_CODE = {
+    "soap11-server-with-a-client-comment": (
+        "<soap:Fault><faultcode>soap:Server<!-- was Client --></faultcode></soap:Fault>",
+        "transient",
+    ),
+    "soap12-receiver-with-a-sender-pi": (
+        "<env:Fault><env:Code><env:Value>env:Receiver<?note Sender?></env:Value></env:Code>"
+        "</env:Fault>",
+        "transient",
+    ),
+    "fallback-server-with-a-client-comment": (
+        "<soap:Fault><faultstring>busy</faultstring><faultcode>soap:Server<!-- Client -->"
+        "</faultcode></soap:Fault>",
+        "transient",
+    ),
+    # The other direction: a code that names no class is unrecognized, so permanent, even where
+    # a comment inside it names one.
+    "unrecognized-code-with-a-server-comment": (
+        "<soap:Fault><faultcode>soap:Busy<!-- Server --></faultcode></soap:Fault>",
+        "soap-fault",
+    ),
+}
+
+
+def _unwrapped(body: str) -> str:
+    """``body`` with the comment and processing-instruction delimiters removed, so their text is
+    plain code text, as the classifier read it before step 22."""
+    for delimiter in ("<!--", "-->", "<?", "?>"):
+        body = body.replace(delimiter, "")
+    return body
+
+
+@pytest.mark.parametrize(
+    ("body", "outcome"),
+    list(_MARKUP_TEXT_IN_THE_CODE.values()),
+    ids=list(_MARKUP_TEXT_IN_THE_CODE),
+)
+def test_markup_text_inside_the_code_does_not_decide_the_class(body: str, outcome: str) -> None:
+    """BACKLOG #5912 closing step 22: ``soap:Server<!-- was Client -->`` read as Sender. The code
+    read itself is unchanged: ``_fault_code`` still returns the raw text. Control: with the markup
+    delimiters removed, its text decides, and the outcome differs, so each shape exercises the
+    fix."""
+    raw = _fault_code(body)
+    assert "<!--" in raw or "<?" in raw
+    control = _unwrapped(body)
+    assert _outcome(_classify_soap(200, control)) != outcome, "the shape must exercise the fix"
+    assert _outcome(_classify_soap(200, body)) == outcome
+    assert _outcome(_classify_soap(500, body)) == outcome
+
+
+#: Text the step 22 strip keeps, and its outcome: a CDATA section is character data, and an
+#: opener with no terminator is read as text, as the first-child read reads it.
+_TEXT_THE_STRIP_KEEPS = {
+    "cdata-held-receiver": (
+        "<Fault><faultcode><![CDATA[soap:Server]]></faultcode></Fault>",
+        "transient",
+    ),
+    "cdata-held-sender-beside-a-receiver": (
+        "<Fault><faultcode>soap:Server<![CDATA[ Client ]]></faultcode></Fault>",
+        "soap-sender",
+    ),
+    "unterminated-comment-after-the-code": (
+        "<Fault><faultcode>soap:Server<!-- </faultcode></Fault>",
+        "transient",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("body", "outcome"), list(_TEXT_THE_STRIP_KEEPS.values()), ids=list(_TEXT_THE_STRIP_KEEPS)
+)
+def test_cdata_and_unterminated_markup_still_decide_the_class(body: str, outcome: str) -> None:
+    assert _outcome(_classify_soap(200, body)) == outcome
