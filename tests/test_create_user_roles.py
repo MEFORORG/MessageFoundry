@@ -10,13 +10,15 @@ rows leaves no account. Synthetic accounts only.
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from messagefoundry.auth.service import AuthService
 from messagefoundry.config.settings import AuthSettings
-from messagefoundry.store.store import _USER_ROLE_INSERT, MessageStore
+from messagefoundry.store.crypto import generate_key, make_cipher
+from messagefoundry.store.store import _USER_ROLE_INSERT, MessageStore, user_seal_ok_async
 from tests._create_user_roles_contract import assert_create_user_roles_contract
 
 
@@ -33,6 +35,23 @@ async def test_create_user_writes_its_roles_in_its_own_transaction(
     store: MessageStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await assert_create_user_roles_contract(store, monkeypatch)
+
+
+async def test_create_user_with_roles_seals_them_on_a_keyed_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The contract on a keyed store, where the seal check is live: the role write the contract
+    makes after the create verifies the record the create sealed, role rows included."""
+    keyed = await MessageStore.open(
+        tmp_path / "keyed.db", cipher=make_cipher(generate_key(), write_v2=True)
+    )
+    try:
+        assert keyed._row_sealer is not None, "no sealer, so the seal check asserts nothing"
+        await assert_create_user_roles_contract(keyed, monkeypatch)
+        record = await keyed._read_user_record("id-born")
+        assert record is not None and await user_seal_ok_async(keyed._row_sealer, record)
+    finally:
+        await keyed.close()
 
 
 async def test_a_fault_at_the_role_rows_leaves_no_account(

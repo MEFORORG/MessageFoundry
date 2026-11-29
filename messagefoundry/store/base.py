@@ -2527,7 +2527,7 @@ class AuthStore(Protocol):
         ``role_ids`` are written in the SAME transaction too, each assigned at the row's creation
         time by ``assigned_by``, as :meth:`set_user_roles` writes them, so no account commits
         without the roles it was created with (BACKLOG #5968). An id with no ``roles`` row as the
-        transaction reads it raises :class:`UnknownRoleError`, and a role deleted after that read
+        write's check reads it raises :class:`UnknownRoleError`, and a role deleted after that read
         fails the ``user_roles`` foreign key with the driver's integrity error; either way nothing
         is written.
 

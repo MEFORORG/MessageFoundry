@@ -21721,9 +21721,7 @@ class AuthService:
         # Hashed before the insert so the handler below covers the store call alone.
         password_hash = await self._argon2(hash_password, temp)
         try:
-            # BACKLOG #5968: ONE store transaction writes the account, its roles and its
-            # `user.created` row, so no account commits without the roles it names: a refused or
-            # failed role write, a refused append or a crash leaves no account row at all.
+            # BACKLOG #5968: one transaction; AuthStore.create_user states the contract.
             await self._store.create_user(
                 user_id=user_id,
                 username=username,
@@ -21748,16 +21746,18 @@ class AuthService:
                 ),
             )
         except Exception as exc:
+            # A custom role deleted after the caller's check, refused as UnknownRoleError or as a
+            # role foreign-key error, is read first, so a role refusal stays the 400 it is.
+            role_refusal = await self._role_write_refusal(exc, roles)
+            if role_refusal is exc:
+                raise
+            if role_refusal is not None:
+                raise role_refusal from exc
             # Re-read rather than assume the name index fired: only a row now holding the name
             # makes this a username conflict. The create wrote nothing, so the row is another's.
             if _is_integrity_refusal(exc) and await self._username_held(username):
                 raise UsernameTaken(USERNAME_TAKEN) from exc
-            # A custom role deleted after the caller's check: the store refused it, as
-            # UnknownRoleError or as a role foreign-key error, and the create rolled back.
-            role_refusal = await self._role_write_refusal(exc, roles)
-            if role_refusal is None or role_refusal is exc:
-                raise
-            raise role_refusal from exc
+            raise
         # The address create_user seeded. None means nobody to tell yet: the holder is asked for one
         # at first sign-in (the NOTIFY_EMAIL_SET path) rather than told about this afterwards. Only an
         # internal caller reaches that arm now; both admin surfaces require an address (#2018).

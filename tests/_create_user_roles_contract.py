@@ -72,7 +72,7 @@ async def assert_create_user_roles_contract(store: Any, monkeypatch: pytest.Monk
         m.setattr(store, "_insert_role_grants", failing)
         with pytest.raises(RuntimeError, match="synthetic fault"):
             await _create(store, "orphan", [ROLE])
-    # Control: the fault fired, after the account INSERT ran in the same transaction.
+    # Control: the fault fired. The reads below show the account INSERT did not outlive it.
     assert calls == ["role rows"]
     assert await store.get_user("id-orphan") is None
     assert await store.get_user_by_username("orphan") is None

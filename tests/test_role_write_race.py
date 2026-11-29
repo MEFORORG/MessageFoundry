@@ -5,9 +5,9 @@
 ``_validate_roles`` reads the custom roles in a call of its own, before the write. A delete that
 commits in between reaches the write, which the store refuses: with ``UnknownRoleError`` from
 ``existing_roles_only``, or with the driver's integrity error from a role foreign key. Each route
-that writes roles answers that 400, as its up-front check does, never 500. ``POST /users`` also
-removes the roleless account its first write committed, so a retry under the same name is not
-refused as taken.
+that writes roles answers that 400, as its up-front check does, never 500. ``POST /users`` writes
+the account, its roles and its audit row in one store transaction, so a refused create leaves no
+account and a retry under the same name is not refused as taken.
 
 The race is staged by deleting the role inside the store write the route reaches, after the
 route's check read it as present.
@@ -139,6 +139,29 @@ async def test_create_user_racing_a_role_delete_is_400_and_leaves_no_account(
         retry = {"username": "newbie", "roles": ["viewer"], "email": "newbie@example.org"}
         r = await c.post("/users", headers=headers, json=retry)
         assert r.status_code == 201, r.text
+
+
+async def test_create_user_refused_by_the_role_foreign_key_is_400(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other half of the race: the role is deleted after the store's own role read, so the
+    ``user_roles`` foreign key refuses the create with the driver's integrity error. The service
+    reads that as the deleted role, before it asks whether the username is held."""
+    service = await _service(engine)
+    async with _client(engine, service) as c:
+        headers = await _admin_headers(service, c)
+        role_id = await _custom_role(service)
+
+        async def fk_refused(*_args: Any, **_kwargs: Any) -> Any:
+            await service.delete_custom_role(role_id, actor="other-admin")
+            raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")
+
+        monkeypatch.setattr(service.store, "create_user", fk_refused)
+        body = {"username": "fk", "roles": [role_id], "email": "fk@example.org"}
+        r = await c.post("/users", headers=headers, json=body)
+        assert r.status_code == 400, r.text
+        assert r.json()["detail"] == f"unknown role(s): {role_id}"
+        assert await service.store.get_user_by_username("fk") is None
 
 
 async def test_set_roles_racing_a_role_delete_is_400_and_writes_nothing(

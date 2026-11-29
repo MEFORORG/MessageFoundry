@@ -5846,8 +5846,9 @@ class UnknownRoleError(LookupError):
 def refuse_unknown_birth_roles(record: UserAuthzRecord, present: Iterable[str]) -> None:
     """Raise :class:`UnknownRoleError` when a new account's ``record`` names a role id that has no
     ``roles`` row, given the ids that have one (BACKLOG #5968). Each backend's ``create_user`` calls
-    it inside the transaction that writes the account and its role rows, so a refusal writes
-    nothing. A new account holds no role yet, so every id it names is one the write adds."""
+    it before it writes the account and its role rows, so a refusal writes nothing; a role deleted
+    after the read is the ``user_roles`` foreign key's to refuse. A new account holds no role yet,
+    so every id it names is one the write adds."""
     existing_roles_only(UserAuthzRecord(record.row), record, present)
 
 
@@ -21152,8 +21153,9 @@ class MessageStore:
         sealed = await seal_user_async(self._row_sealer, record)
         async with _writer_guard(self._db, self._lock):
             if sealed.roles:
-                # BACKLOG #5968: checked under the writer lock, so no role delete lands between the
-                # check and the role rows below.
+                # BACKLOG #5968. The read runs before sqlite3's implicit BEGIN, and the writer
+                # lock is per process, so a delete from another process can still land after it;
+                # the user_roles foreign key then refuses the rows below and the create rolls back.
                 cur = await self._db.execute("SELECT id FROM roles")
                 refuse_unknown_birth_roles(sealed, [str(r["id"]) for r in await cur.fetchall()])
             # BACKLOG #2592: the whole row, sealed, in one INSERT.
