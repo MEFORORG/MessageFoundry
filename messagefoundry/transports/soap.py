@@ -93,8 +93,8 @@ from messagefoundry.transports.base import (
     NegativeAckError,
     count_setting,
     encode_wire_body,
-    positive_seconds,
     register_destination,
+    request_timeout_seconds,
 )
 from messagefoundry.transports.bounded_read import (
     EgressReplyError,
@@ -791,8 +791,8 @@ class SoapDestination(DestinationConnector):
         self.url = url
         # BACKLOG #2060: names this hop in a bounded-read refusal, which never carries the URL.
         self._hop = hop_identity("SOAP", config.name)
-        # BACKLOG #5959: above zero, as REST's; positive_seconds says why.
-        self.timeout: float = positive_seconds(
+        # BACKLOG #5959: above zero and within the socket bound; request_timeout_seconds says why.
+        self.timeout: float = request_timeout_seconds(
             s.get("timeout_seconds", 30.0), knob="timeout_seconds", transport="SOAP destination"
         )
         self.encoding: str = s.get("encoding", "utf-8")
