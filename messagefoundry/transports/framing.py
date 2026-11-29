@@ -34,6 +34,7 @@ from messagefoundry.parsing.sniff import _LEADING_WS_STR
 from messagefoundry.parsing.split import _sends_more_than_one_message
 from messagefoundry.parsing.x12.delimiters import _SEGMENT_WHITESPACE, discover_delimiters, isa_end
 from messagefoundry.parsing.x12.errors import X12PeekError
+from messagefoundry.parsing.x12.validate import _SEGMENT_ID
 from messagefoundry.transports.base import NegativeAckError, encode_wire_body
 
 __all__ = [
@@ -400,8 +401,9 @@ def _isa_reply_delimiters(body: str) -> frozenset[str]:
       distinct, or the element separator or terminator inside an ISA element);
     - the terminator is a character ``str.isspace`` reads as whitespace, other than CR or LF, such
       as NEL or U+2028: an empty ISA16 followed by a line break reads as that just as well;
-    - what follows the ISA, past cosmetic whitespace, is not a segment id of two or three upper-case
-      letters or digits followed by the element separator;
+    - what follows the ISA, past cosmetic whitespace, is not a segment id, as the X12 validator's
+      ``_SEGMENT_ID`` spells one (an upper-case letter, then one or two letters or digits),
+      followed by the element separator;
     - the reply, past trailing cosmetic whitespace that is not part of the terminator, does not end
       with the terminator.
 
@@ -417,8 +419,8 @@ def _isa_reply_delimiters(body: str) -> frozenset[str]:
         return frozenset()
     cosmetic = "".join(c for c in _SEGMENT_WHITESPACE if c not in terminator)
     rest = body[isa_end(0, delims) :].lstrip(cosmetic)
-    tag = len(rest) - len(rest.lstrip("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"))
-    if not 2 <= tag <= 3 or rest[tag : tag + 1] != delims.element:
+    tag = _SEGMENT_ID.match(rest)
+    if tag is None or rest[tag.end() : tag.end() + 1] != delims.element:
         return frozenset()
     if not body.rstrip(cosmetic).endswith(terminator):
         return frozenset()

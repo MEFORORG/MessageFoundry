@@ -177,9 +177,8 @@ _TRANSIENT_ERRNOS = frozenset(
 )
 # Windows codes, checked before the errno: the errno CPython maps a Windows code to does not say
 # whether the failure clears by itself, so these are judged by the code. The share and network
-# codes are path_reach's, the one list the engine keeps of them (BACKLOG #5717 step 7):
-# UNREACHABLE_WINERRORS (53, 67) and NETWORK_LOSS_WINERRORS (51, 59, 64, 1222, 1231, 1232). The rest
-# are the file source's own: ERROR_NOT_READY 21, ERROR_SHARING_VIOLATION 32, ERROR_LOCK_VIOLATION 33,
+# codes are path_reach's UNREACHABLE_WINERRORS and NETWORK_LOSS_WINERRORS, the one list the engine
+# keeps of them (BACKLOG #5717 step 7). The rest are the file source's own: ERROR_NOT_READY 21, ERROR_SHARING_VIOLATION 32, ERROR_LOCK_VIOLATION 33,
 # ERROR_DEV_NOT_EXIST 55, ERROR_SEM_TIMEOUT 121, ERROR_VC_DISCONNECTED 240,
 # ERROR_CONNECTION_ABORTED 1236, ERROR_NO_SYSTEM_RESOURCES 1450, ERROR_NOT_CONNECTED 2250, and
 # ERROR_GEN_FAILURE 31, ERROR_NETWORK_BUSY 54, ERROR_TOO_MANY_SESS 69, ERROR_SHARING_PAUSED 70,
