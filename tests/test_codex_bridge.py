@@ -325,7 +325,8 @@ def test_registered_command_runs_from_a_subdirectory(tmp_path):
 
 
 # --- The registered line, end to end: a hook's exit 2 reaches Codex as 2 where the outer shell
-# keeps it, and every fault path is at least as strict as main's exit code (non-zero, as on main).
+# keeps it, and every fault path is at least as strict as main's: a PreToolUse fault inside the
+# bridge is a deny on exit 0, and one before it still exits non-zero, as on main.
 
 _DENY = {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny"}}
 _PAYLOAD = {"session_id": "x", "hook_event_name": "PreToolUse", "tool_name": "Bash"}
@@ -431,10 +432,21 @@ _FAULTS = {
 @pytest.mark.parametrize("shell", _outer_shells())
 @pytest.mark.parametrize("fault", list(_FAULTS))
 def test_every_fault_path_is_at_least_as_strict_as_mains_exit_code(tmp_path, shell, fault):
-    """On origin/main each of these exits non-zero through the registered line, never 0."""
+    """On origin/main each of these exits non-zero through the registered line, which Codex may read
+    as non-blocking. A fault inside the bridge's PreToolUse dispatch is now a deny on exit 0, the
+    shape Codex documents as denying the call (BACKLOG #5879); one before it, an unparseable payload
+    or a missing .venv, still exits non-zero, docs/CODEX.md's remaining known gap."""
     settings_text, payload, venv = _FAULTS[fault]
     completed = _run_registered(tmp_path, shell, settings_text, payload, venv)
-    assert completed.returncode != 0, (completed.stdout, completed.stderr)
+    if fault in _BEFORE_DISPATCH:
+        assert completed.returncode != 0, (completed.stdout, completed.stderr)
+        return
+    assert completed.returncode == 0, (completed.stdout, completed.stderr)
+    specific = json.loads(completed.stdout)["hookSpecificOutput"]
+    assert specific["permissionDecision"] == "deny", completed.stdout
+
+
+_BEFORE_DISPATCH = {"unparseable-payload", "no-venv"}
 
 
 @pytest.mark.skipif(shutil.which("pwsh") is None, reason="requires PowerShell")
@@ -583,5 +595,10 @@ def test_every_fault_path_exits_as_on_main(tmp_path, path, fault):
             completed = _direct(root, "hook", "--block-exit", "10", payload=payload)
         else:
             completed = _invoke_file(root, "hook", payload=payload)
+    if fault not in _BEFORE_DISPATCH:
+        # BACKLOG #5879: a fault inside PreToolUse dispatch is now a deny on exit 0, on every path.
+        assert completed.returncode == 0, (completed.stdout, completed.stderr)
+        assert json.loads(completed.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+        return
     expected = 1 if not venv else _MAIN_FAULT_EXIT[path]
     assert completed.returncode == expected, (completed.stdout, completed.stderr)

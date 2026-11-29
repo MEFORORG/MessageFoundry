@@ -44,20 +44,33 @@ the other hooks' context is kept, as in Claude Code. So is a malformed
 SessionStart hook list, matcher group or hook entry, a hook timeout that is not
 a positive finite number, and hook output the bridge cannot merge, at least a
 message or context that is not text and a `hookSpecificOutput` that is not an
-object. A wrongly typed field the bridge can merge is passed on. On other
-events these still fail the event.
+object. A wrongly typed field the bridge can merge is passed on. On PreToolUse
+these deny the tool call, as below; on other events they still fail the event.
 
-The bridge does not fail closed on a fault; this is a known gap. At least these
-end the bridge or its launcher with a non-zero exit, and no deny or block
-output, which the registered line delivers to Codex as 1: a hook that exits
-non-zero other than 2, or times out, on any event but SessionStart, and, on any
-event, unreadable settings, a bad payload or a missing `.venv`. The bridge then
-prints none of the event's output, so what earlier hooks returned, a deny
-included, is lost, and later hooks of the event do not run. How Codex handles
-that 1 is not measured here. The assumed behaviour is that Codex treats an exit
-other than 0 or 2 as a non-blocking error, so the event is not blocked: a
-PreToolUse fault lets the tool run, a PostToolUse fault loses the event's
-feedback, and an event with no tool, such as Stop or UserPromptSubmit, proceeds.
+On PreToolUse, a fault the bridge catches fails closed. At least malformed or
+unreadable settings, a missing session id, a malformed hook entry, a hook that
+exits non-zero other than 2, cannot start or times out, hook output the bridge
+cannot use or re-serialise, and an internal error in dispatch end in a deny on
+exit 0. Codex's hook documentation names exit 0 with a `hookSpecificOutput`
+`permissionDecision` of `deny` as a way to deny a tool call. The deny carries
+only `hookEventName`, `permissionDecision` and a fixed
+`permissionDecisionReason` naming the fault's class, never a raw value; the
+detail goes to stderr. What earlier hooks returned is dropped, and later hooks
+of the event do not run. The bridge tells a fault's class from the step it was
+in and the exception it raised, so the class is a best reading, not a proof.
+
+Elsewhere the bridge does not fail closed on a fault; this is a known gap. At
+least these end the bridge or its launcher with a non-zero exit, and no deny or
+block output, which the registered line delivers to Codex as 1: a hook that
+exits non-zero other than 2, or times out, on any event but SessionStart and
+PreToolUse, and, on any event, PreToolUse included, a payload the bridge cannot
+parse or a missing `.venv`. The bridge then prints none of the event's output,
+so what earlier hooks returned, a deny included, is lost, and later hooks of
+the event do not run. How Codex handles that 1 is not measured here. The
+assumed behaviour is that Codex treats an exit other than 0 or 2 as a
+non-blocking error, so the event is not blocked: such a PreToolUse fault lets
+the tool run, a PostToolUse fault loses the event's feedback, and an event with
+no tool, such as Stop or UserPromptSubmit, proceeds.
 On any event but SessionStart, a hook's deliberate exit 2 leaves the registered
 line as 2 when it is run directly, because `invoke.ps1` ends its process with 2 for it.
 Whether Codex's own launcher keeps that 2 is unverified; an outer

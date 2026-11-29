@@ -447,9 +447,97 @@ def _merged(result: dict, update: dict) -> dict:
     return trial
 
 
-def dispatch(root: Path, payload: dict) -> dict:
+class _MalformedOutput(ValueError):
+    """A hook's JSON output that is not an object: its output's fault, not its entry's."""
+
+
+class _Phase:
+    """Where dispatch is, so hook_output can name a fault's class without echoing its value."""
+
+    kind = "payload"
+
+
+#: A fault's class, by the phase dispatch was in and the exception it raised; the text after
+#: "because" in the deny reason. Fixed, so no raw setting or output reaches the model.
+_FAULT_REASONS = {
+    "payload": "the hook payload is malformed",
+    "settings": "the Claude hook settings are unreadable or malformed",
+    "hook-settings": "a Claude hook entry is malformed",
+    "timeout": "a Claude hook timed out",
+    "hook-failed": "a Claude hook could not run or exited with an error",
+    "output": "a Claude hook returned output the bridge cannot use",
+    "internal": "the bridge hit an internal error",
+}
+_PHASE_FAULTS: dict[str, tuple[type[BaseException], ...]] = {
+    "payload": (ValueError, KeyError, TypeError, AttributeError),
+    "settings": (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        RecursionError,
+        re.error,
+    ),
+    "output": (ValueError, KeyError, TypeError, AttributeError, RecursionError),
+}
+
+
+def _fault_reason(kind: str) -> str:
+    return f"Codex bridge: this tool call is denied because {_FAULT_REASONS[kind]}."
+
+
+def _fault_kind(phase: str, exc: BaseException) -> str:
+    if phase == "hook":
+        # A hook's own run: its timeout, its launch or exit, output nested too deep for json.loads,
+        # and otherwise a fault in the entry itself, such as its type, timeout, shell or command.
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return "timeout"
+        if isinstance(exc, OSError | subprocess.SubprocessError):
+            return "hook-failed"
+        if isinstance(exc, RecursionError | _MalformedOutput):
+            return "output"
+        if isinstance(exc, ValueError | KeyError | TypeError | AttributeError | OverflowError):
+            return "hook-settings"
+        return "internal"
+    expected = _PHASE_FAULTS.get(phase, ())
+    return phase if isinstance(exc, expected) else "internal"
+
+
+def hook_output(root: Path, payload: object) -> dict:
+    """dispatch's output, except that a PreToolUse fault is a deny.
+
+    Codex's hook documentation names exit 0 with a permissionDecision deny as the way to deny a tool
+    call, and says an error can let the tool run, so a fault, which `__main__` would turn into a
+    non-zero exit, must not reach it on PreToolUse. A hook's exit 2 is a block, not a fault, and is
+    still raised. Every other event keeps its fault behaviour; SessionStart reports and continues.
+    """
+    if not (isinstance(payload, dict) and payload.get("hook_event_name") == "PreToolUse"):
+        return dispatch(root, payload)  # type: ignore[arg-type]
+    phase = _Phase()
+    try:
+        return dispatch(root, payload, phase)
+    except HookBlocked:
+        raise
+    except Exception as exc:  # noqa: BLE001 - every fault on PreToolUse becomes a deny
+        kind = _fault_kind(phase.kind, exc)
+        # On stderr only: the detail can name a setting, never the model-visible reason.
+        print(f"Codex bridge: PreToolUse fault ({kind}), tool call denied: {exc}", file=sys.stderr)
+        return {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": _fault_reason(kind),
+            }
+        }
+
+
+def dispatch(root: Path, payload: dict, phase: _Phase | None = None) -> dict:
+    phase = phase or _Phase()
+    phase.kind = "payload"
     event = payload["hook_event_name"]
     env = child_environment(root, payload.get("session_id", ""))
+    phase.kind = "settings"
     config = json.loads((root / ".claude/settings.json").read_text(encoding="utf-8-sig"))
     if config.get("disableAllHooks"):
         return {}
@@ -506,6 +594,7 @@ def dispatch(root: Path, payload: dict) -> dict:
         _session_start_fault(result, f"hook list is malformed: hooks.{event} is not a list")
         groups = []
     for group_index, group in enumerate(groups):
+        phase.kind = "settings"
         try:
             matcher = group.get("matcher", "")
             if matcher not in ("", "*") and not any(
@@ -521,6 +610,7 @@ def dispatch(root: Path, payload: dict) -> dict:
             _session_start_fault(result, f"hook group {group_index} is malformed: {exc}")
             continue
         for hook_index, hook in enumerate(hooks):
+            phase.kind = "hook"
             try:
                 if deadline is None:
                     # Read only once a hook will run, so an event with none skips the file. The
@@ -528,6 +618,7 @@ def dispatch(root: Path, payload: dict) -> dict:
                     cap = outer_timeout(root, event)
                     deadline = time.monotonic() + cap - min(OUTER_TIMEOUT_MARGIN, cap / 2)
                 update = _hook_update(root, hook, payload, env, event, deadline)
+                phase.kind = "output"
                 if update is not None:
                     _check_update(update)
                     result = _merged(result, update)
@@ -538,6 +629,7 @@ def dispatch(root: Path, payload: dict) -> dict:
                 if event != "SessionStart":
                     raise
                 _session_start_fault(result, f"hook {_hook_label(hook, hook_index)} failed: {exc}")
+    phase.kind = "internal"
     return result
 
 
@@ -603,7 +695,7 @@ def _hook_update(
         )
         return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": output}}
     if not isinstance(update, dict):
-        raise ValueError("Hook JSON output is not an object")
+        raise _MalformedOutput("Hook JSON output is not an object")
     return update
 
 
@@ -642,7 +734,7 @@ def main() -> int:
     if args.mode == "hook":
         payload = json.load(sys.stdin)
         try:
-            result = dispatch(ROOT, payload)
+            result = hook_output(ROOT, payload)
         except HookBlocked as exc:
             print(f"Codex bridge: {exc}", file=sys.stderr)
             return block_exit

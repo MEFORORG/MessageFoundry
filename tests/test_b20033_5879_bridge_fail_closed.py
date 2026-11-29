@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """BACKLOG #5879's fixes on the Codex bridge: a present but falsy or wrongly typed hooks value
-raises outside SessionStart (an exit 2 that docs/CODEX.md's known gap covers, not a deny), an unrecognised permissionDecision is emitted as deny, and output that
-cannot be re-serialised is that hook's malformed output. Disposable sources only."""
+raises from dispatch outside SessionStart, an unrecognised permissionDecision is emitted as deny,
+output that cannot be re-serialised is that hook's malformed output, and hook_output turns any
+PreToolUse fault into a fixed deny on exit 0. Disposable sources only."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -222,3 +225,186 @@ def test_a_setting_fault_names_the_setting_not_its_value(bridge, tmp_path, extra
         bridge.dispatch(tmp_path, _PRE_TOOL)
     assert _RAW not in str(caught.value)
     assert setting in str(caught.value)
+
+
+# --- A PreToolUse fault is a deny, never a non-zero exit Codex reads as non-blocking ------------
+#
+# Codex's hook documentation names two ways to deny a tool call: exit 0 with a hookSpecificOutput
+# permissionDecision deny, or exit 2. It does not say what another exit does, and its cloud section
+# says an error can let the tool run, so a fault the bridge catches is printed as the first shape
+# and exits 0. Other events keep their fault behaviour.
+
+_RAW_VALUE = "RAW-VALUE-7c31"
+
+
+def _assert_fault_deny(bridge, result: dict, kind: str) -> None:
+    specific = result["hookSpecificOutput"]
+    assert specific["hookEventName"] == "PreToolUse"
+    assert specific["permissionDecision"] == "deny"
+    assert specific["permissionDecisionReason"] == bridge._fault_reason(kind)
+    assert kind in bridge._FAULT_REASONS
+    assert set(result) == {"hookSpecificOutput"}
+    assert set(specific) == {"hookEventName", "permissionDecision", "permissionDecisionReason"}
+    assert _RAW_VALUE not in json.dumps(result)
+
+
+def _exits(code: int) -> dict:
+    return {
+        "type": "command",
+        "command": sys.executable,
+        "args": ["-c", f"raise SystemExit({code})"],
+    }
+
+
+def _prints(text: str, **extra: object) -> dict:
+    return {
+        "type": "command",
+        "command": sys.executable,
+        "args": ["-c", f"print({text!r})"],
+        **extra,
+    }
+
+
+_FAULT_CASES: dict[str, tuple[object, str]] = {
+    "hooks-null": ({"hooks": None}, "settings"),
+    "event-null": ({"hooks": {"PreToolUse": None}}, "settings"),
+    "group-hooks-null": ({"hooks": {"PreToolUse": [{"hooks": None}]}}, "settings"),
+    "bad-matcher": ({"hooks": {"PreToolUse": [{"matcher": "(", "hooks": []}]}}, "settings"),
+    "group-not-object": ({"hooks": {"PreToolUse": [_RAW_VALUE]}}, "settings"),
+    "unsupported-type": (
+        {"hooks": {"PreToolUse": [{"hooks": [{"type": _RAW_VALUE, "command": "x"}]}]}},
+        "hook-settings",
+    ),
+    "bad-timeout": (
+        {"hooks": {"PreToolUse": [{"hooks": [{**_exits(0), "timeout": _RAW_VALUE}]}]}},
+        "hook-settings",
+    ),
+    "missing-command": (
+        {"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "args": []}]}]}},
+        "hook-settings",
+    ),
+    "exit-1": ({"hooks": {"PreToolUse": [{"hooks": [_exits(1)]}]}}, "hook-failed"),
+    "non-object-output": (
+        {"hooks": {"PreToolUse": [{"hooks": [_prints(f'["{_RAW_VALUE}"]')]}]}},
+        "output",
+    ),
+    "null-output": ({"hooks": {"PreToolUse": [{"hooks": [_prints("null")]}]}}, "output"),
+    "context-not-text": (
+        {
+            "hooks": {
+                "PreToolUse": [
+                    {"hooks": [_prints('{"hookSpecificOutput": {"additionalContext": [1]}}')]}
+                ]
+            }
+        },
+        "output",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_FAULT_CASES))
+def test_a_pre_tool_use_fault_is_a_fixed_deny(bridge, tmp_path, case):
+    config, kind = _FAULT_CASES[case]
+    _write(tmp_path, config)
+    _assert_fault_deny(bridge, bridge.hook_output(tmp_path, _PRE_TOOL), kind)
+
+
+def test_unreadable_pre_tool_use_settings_are_a_settings_deny(bridge, tmp_path):
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude/settings.json").write_text("{" + _RAW_VALUE, encoding="utf-8")
+    _assert_fault_deny(bridge, bridge.hook_output(tmp_path, _PRE_TOOL), "settings")
+    (tmp_path / ".claude/settings.json").unlink()
+    _assert_fault_deny(bridge, bridge.hook_output(tmp_path, _PRE_TOOL), "settings")
+
+
+def test_a_missing_session_id_is_a_payload_deny(bridge, tmp_path):
+    _write(tmp_path, {})
+    payload = {**_PRE_TOOL, "session_id": ""}
+    _assert_fault_deny(bridge, bridge.hook_output(tmp_path, payload), "payload")
+
+
+def test_a_pre_tool_use_hook_timeout_is_a_timeout_deny(bridge, tmp_path):
+    hook = {**_exits(0), "args": ["-c", "import time; time.sleep(30)"], "timeout": 0.5}
+    _write(tmp_path, {"hooks": {"PreToolUse": [{"hooks": [hook]}]}})
+    _assert_fault_deny(bridge, bridge.hook_output(tmp_path, _PRE_TOOL), "timeout")
+
+
+def test_a_hook_that_cannot_start_is_a_hook_failed_deny(bridge, tmp_path):
+    hook = {"type": "command", "command": str(tmp_path / "no-such-program"), "args": []}
+    _write(tmp_path, {"hooks": {"PreToolUse": [{"hooks": [hook]}]}})
+    _assert_fault_deny(bridge, bridge.hook_output(tmp_path, _PRE_TOOL), "hook-failed")
+
+
+def test_pre_tool_use_output_too_deep_to_serialise_is_an_output_deny(bridge, tmp_path, monkeypatch):
+    _patched(bridge, monkeypatch, "PreToolUse")
+    _write(tmp_path, {"hooks": {"PreToolUse": [{"hooks": [_hook("earlier"), _hook("deep")]}]}})
+    _assert_fault_deny(bridge, bridge.hook_output(tmp_path, _PRE_TOOL), "output")
+
+
+def test_an_internal_error_in_dispatch_is_an_internal_deny(bridge, tmp_path, monkeypatch):
+    def broken(result, update):
+        raise ZeroDivisionError(_RAW_VALUE)
+
+    monkeypatch.setattr(bridge, "merge_output", broken)
+    _write(tmp_path, {"hooks": {"PreToolUse": [{"hooks": [_prints("{}")]}]}})
+    _assert_fault_deny(bridge, bridge.hook_output(tmp_path, _PRE_TOOL), "internal")
+
+
+def test_a_fault_deny_drops_an_earlier_allow(bridge, tmp_path):
+    allow = _prints('{"hookSpecificOutput": {"permissionDecision": "allow"}}')
+    _write(tmp_path, {"hooks": {"PreToolUse": [{"hooks": [allow, _exits(1)]}]}})
+    _assert_fault_deny(bridge, bridge.hook_output(tmp_path, _PRE_TOOL), "hook-failed")
+
+
+def test_a_hooks_exit_2_still_blocks_through_hook_output(bridge, tmp_path):
+    _write(tmp_path, {"hooks": {"PreToolUse": [{"hooks": [_exits(2)]}]}})
+    with pytest.raises(bridge.HookBlocked):
+        bridge.hook_output(tmp_path, _PRE_TOOL)
+
+
+def test_a_clean_pre_tool_use_run_is_unchanged(bridge, tmp_path):
+    """Positive control: hook_output passes a clean run's merged output on as it is."""
+    allow = _prints('{"hookSpecificOutput": {"permissionDecision": "allow"}}')
+    _write(tmp_path, {"hooks": {"PreToolUse": [{"hooks": [allow]}]}})
+    assert bridge.hook_output(tmp_path, _PRE_TOOL) == {
+        "hookSpecificOutput": {"permissionDecision": "allow"}
+    }
+
+
+@pytest.mark.parametrize("event", ["PostToolUse", "PermissionRequest", "Stop"])
+def test_other_events_keep_their_fault_behaviour(bridge, tmp_path, event):
+    _write(tmp_path, {"hooks": {event: [{"hooks": [_exits(1)]}]}})
+    payload = {"session_id": "x", "hook_event_name": event, "tool_name": "Bash"}
+    with pytest.raises(subprocess.CalledProcessError):
+        bridge.hook_output(tmp_path, payload)
+
+
+def _main(tmp_path: Path, config: object) -> subprocess.CompletedProcess[str]:
+    scripts = tmp_path / "scripts/codex"
+    scripts.mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts/codex/bridge.py", scripts / "bridge.py")
+    _write(tmp_path, config)
+    return subprocess.run(
+        [sys.executable, str(scripts / "bridge.py"), "hook"],
+        cwd=tmp_path,
+        input=json.dumps(_PRE_TOOL),
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=60,
+    )
+
+
+@pytest.mark.parametrize(
+    "config,kind",
+    [
+        ({"hooks": {"PreToolUse": None}}, "settings"),
+        ({"hooks": {"PreToolUse": [{"hooks": [_exits(1)]}]}}, "hook-failed"),
+    ],
+    ids=["event-null", "exit-1"],
+)
+def test_main_prints_the_fault_deny_and_exits_0(bridge, tmp_path, config, kind):
+    completed = _main(tmp_path, config)
+    assert completed.returncode == 0, completed.stderr
+    _assert_fault_deny(bridge, json.loads(completed.stdout), kind)
+    assert "PreToolUse fault" in completed.stderr

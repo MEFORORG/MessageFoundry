@@ -7,8 +7,9 @@ a hook that prints an allow. On the bridge these tests were written against, the
 makes the bridge raise: it emits nothing, the registered line exits 1, and the earlier decision is
 dropped too (docs/CODEX.md states that gap). These tests pin that exit code, the bridge's fault
 line naming the exit-1 hook, and that no allow reaches stdout. They do not show that a deny
-survives a fault; it does not. A fail-closed fix for that gap that changes the exit code would
-have to update the exit-code assertion here, deliberately.
+survives a fault; it does not. BACKLOG #5879's fail-closed fix changed the PreToolUse case
+deliberately: there the fault is now the bridge's own deny, on exit 0, and still no allow; the
+other two cases still pin exit 1.
 
 A withdrawn change for BACKLOG #5496 (engine commit 6a8c02a9b2a, never merged; it may be reachable
 only from that branch's pull-request head ref) ran the later hooks and exited 0 on each case here,
@@ -141,7 +142,13 @@ _WITH_ALLOW = [name for name, (_, _, after) in _CASES.items() if after]
 def test_a_failed_hook_fails_the_event_and_lets_no_allow_out(tmp_path: Path, case: str) -> None:
     event, before, after = _CASES[case]
     completed = _run_registered(tmp_path, event, [*before, _EXIT_1, *after])
-    assert completed.returncode == 1, (completed.stdout, completed.stderr)
+    if event == _PRE:
+        # BACKLOG #5879: a PreToolUse fault is a deny on exit 0, the shape Codex documents.
+        assert completed.returncode == 0, (completed.stdout, completed.stderr)
+        specific = json.loads(completed.stdout)["hookSpecificOutput"]
+        assert specific["permissionDecision"] == "deny", completed.stdout
+    else:
+        assert completed.returncode == 1, (completed.stdout, completed.stderr)
     # The bridge's fault line names the exit-1 hook's argv, so the failure is that hook's, not a
     # launcher failure or another hook's crash.
     assert "returned non-zero exit status 1" in completed.stderr, completed.stderr
