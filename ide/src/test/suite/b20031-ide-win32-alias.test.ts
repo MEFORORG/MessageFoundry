@@ -148,6 +148,28 @@ suite("b20031: a Win32 alias of the workspace folder is checked by link (BACKLOG
     assert.strictEqual(escapesByLink(shareWs, `${tmp}\\other.\\out`), false);
   });
 
+  test("a drive-spelled case variant of a folder opened through an X$ share is refused", () => {
+    // The file-system probe compares with the folder as spelled, so the share-spelled folder's
+    // drive spelling with an e-acute folded by NTFS was never checked. Spelling only, no I/O.
+    assert.strictEqual(escapesByLink("\\\\localhost\\C$\\p\\w\u00e9", "C:\\p\\w\u00c9\\out"), true);
+    assert.strictEqual(escapesByLink("\\\\localhost\\C$\\p\\w\u00e9", "C:\\p\\w\u00e9\\out"), true);
+  });
+
+  test("a \\??\\ path read as inside a drive-root folder is refused unless it maps inside", () => {
+    // path.resolve roots `\??\...` on the folder's drive, so for a folder at a drive root it read as
+    // inside and skipped the alias step, while a Win32 open goes where the prefix says.
+    const root = ws.slice(0, 3);
+    for (const value of [
+      "\\??\\UNC\\srv\\share\\cfg",
+      "\\??\\Volume{00000000-0000-0000-0000-000000000000}\\cfg",
+      "\\??\\GLOBALROOT\\Device\\HarddiskVolume1\\cfg",
+    ]) {
+      assert.strictEqual(escapesByLink(root, value), true, value);
+    }
+    // Control: the same prefix before a plain folder on the root's own drive is checked as that folder.
+    assert.strictEqual(escapesByLink(root, `\\??\\${path.join(ws, "plain")}`), false);
+  });
+
   test("a \\\\?\\ path that climbs with '..' is refused", () => {
     assert.strictEqual(escapesByLink(ws, `\\\\?\\${ws}\\..\\ws\\plain`), true);
   });

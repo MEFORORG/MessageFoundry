@@ -215,7 +215,9 @@ export type PathSettingKey = "configDir" | "serviceConfig" | "messageSetsDir";
  * prefix is checked as that path. Any other value is refused when win32Alias's over-reading of it
  * lands inside the folder, the folder taken both as spelled and over-read the same way; the
  * over-reading is spelling only, and win32Alias says what it drops and maps. A device path naming no
- * drive or share is refused. A Win32 alias the over-reading does not reach, at least one of the
+ * drive or share is refused. A device-prefixed value takes this step even when path.resolve reads
+ * it as inside the folder, as it does `\??\...` for a folder at a drive root, and is refused unless
+ * win32Alias places it inside. A Win32 alias the over-reading does not reach, at least one of the
  * classes win32Alias names as unmapped, is not checked.
  *
  * For a value spelled inside the folder, at least these spellings are refused outright, before any
@@ -241,10 +243,13 @@ export function escapesByLink(ws: string | undefined, value: string, win32: bool
   }
   const rel = committedRelativePath(ws, value);
   // The alias is placed with the host's path module, so the step runs on a Windows host only: on
-  // POSIX a Win32 spelling reads as one name inside the folder.
-  if (win32 && rel === undefined && path.sep === "\\") {
+  // POSIX a Win32 spelling reads as one name inside the folder. A device-prefixed value takes the
+  // step even when its spelling reads as inside: path.resolve roots `\??\...` on the folder's own
+  // drive, so for a folder at a drive root it reads as inside, while a Win32 open of it goes where
+  // the prefix says. Such a value that win32Alias does not place inside the folder is refused.
+  if (win32 && path.sep === "\\" && (rel === undefined || WIN32_DEVICE_PREFIX.test(value))) {
     const alias = win32Alias(ws, value);
-    if (alias === null) {
+    if (alias === null || (alias === undefined && rel !== undefined)) {
       return true;
     }
     if (alias !== undefined) {
@@ -275,8 +280,12 @@ function climbs(value: string, win32: boolean): boolean {
   return value.split(win32 ? /[\\/]/ : /[/]/).includes("..");
 }
 
+/** A Win32 device or NT path prefix: `\\?\` or `\??\` (group 1, which keep the path after them as
+ *  written), or any other `\\.\`, `//?/` or mixed-separator form. */
+const WIN32_DEVICE_PREFIX = /^(\\\\\?\\|\\\?\?\\)|^[\\/][\\/][?.][\\/]/;
+
 /**
- * For a value spelled outside `ws`, how a Win32 open may reach the folder another way (BACKLOG
+ * For a value spelled outside `ws`, or a device-prefixed value whatever its spelling, how a Win32 open may reach the folder another way (BACKLOG
  * #5404, #8339 item 1): undefined when no alias into the folder is found, a path to check as
  * spelled, or null to refuse. Read on the value as written, since resolving it first turns `/` into
  * `\`. A `\\?\` or `\??\` prefix before a drive or `UNC\` whose path after it is spelled inside the
@@ -289,13 +298,14 @@ function climbs(value: string, win32: boolean): boolean {
  * name, a UNC server and share name included, loses an NTFS stream suffix from its first colon, as
  * `ws::$INDEX_ALLOCATION`, and then every trailing dot and space, though Win32 is measured to drop
  * only one dot from a folder name and to keep its spaces; and a share named as a drive letter and
- * `$`, on any server, such as `C$.` once its dot is dropped, is read as that drive. A device path naming anything but a drive or share, such as `\\?\Volume{...}`, gives null,
+ * `$`, on any server, such as `C$.` once its dot is dropped, is read as that drive. A device path
+ * naming anything but a drive or share, such as `\\?\Volume{...}`, gives null,
  * since where it leads cannot be told by spelling. Spelling only, with no I/O; it reads the host's
  * path module, so the caller runs it on a Windows host only. Open limits: at least an 8.3 short
  * name, a subst or mapped drive, and a server alias of a share other than `X$` are not mapped.
  */
 function win32Alias(ws: string, value: string): string | null | undefined {
-  const device = /^(\\\\\?\\|\\\?\?\\)|^[\\/][\\/][?.][\\/]/.exec(value);
+  const device = WIN32_DEVICE_PREFIX.exec(value);
   let normalized: string;
   let resolved: string | undefined;
   if (device !== null) {
@@ -338,9 +348,10 @@ function win32Alias(ws: string, value: string): string | null | undefined {
   if (folders.some((f) => committedRelativePath(f, normalized) !== undefined)) {
     return null;
   }
-  // A value Win32 reads as spelled and that differs from the folder only by a case outside A-Z is
-  // left to the caller's file-system probe (escapesUnderCaseVariant).
-  if (normalized === resolved) {
+  // A value Win32 reads as spelled and that differs from the folder as spelled only by a case
+  // outside A-Z is left to the caller's file-system probe (escapesUnderCaseVariant), which compares
+  // with the folder as spelled only; a case variant of the over-read folder alone is refused.
+  if (normalized === resolved && nonAsciiCaseVariant(folder, normalized, true) !== undefined) {
     return undefined;
   }
   return folders.some((f) => nonAsciiCaseVariant(f, normalized, true) !== undefined) ? null : undefined;
