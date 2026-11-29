@@ -131,7 +131,7 @@ param(
     # session that starts next week is not told to act on something from last Tuesday.
     #
     # RAISED 720 -> 4320 (12h -> 72h) on 2026-08-11, because 12h was measured to be SHORTER THAN THE GAP
-    # IT HAD TO SURVIVE. The delivery points are SessionStart and Stop, so a recipient that is closed --
+    # IT HAD TO SURVIVE. The delivery points are SessionStart, UserPromptSubmit and Stop, so a recipient that is closed --
     # or idle -- overnight receives nothing until someone opens it. At 720 an ordinary overnight gap
     # expired the mail. Expiry is the only place in this transport where a message is genuinely LOST
     # rather than merely late, and it was reachable by doing nothing.
@@ -242,14 +242,14 @@ function Get-EndedSeatWarning {
         $ended = Get-CoordSeatEnded -Dir (Join-Path $SeatsDir $Key)
         if (-not $ended) { return $null }
         # Hedged, because the drain never reads lifecycle: where the drain hook is wired, a session
-        # that closed and stays open, even idle, can drain the box when it finishes its next turn,
+        # that closed and stays open, even idle, can drain the box when it takes its next turn,
         # and so can another session that started in that worktree (the drain reads the box of the
         # worktree a session started in, so one that cd'd in does not). The drain runs at
-        # SessionStart and Stop, so the consequent names both, and says "may" because at least a
-        # root that does not wire the hook drains at neither.
+        # SessionStart, UserPromptSubmit and Stop, so the consequent names a start and a turn, and
+        # says "may" because at least a root that does not wire the hook drains at none of them.
         return ("WARNING: the newest seat record for $(Get-PrintableField $Label) reads lifecycle " +
             "'$($ended.Lifecycle)' at $($ended.At). This mail may sit unread until a session starts " +
-            "in that worktree or one that started there finishes another turn, or expire unshown at its TTL.")
+            "in that worktree or one that started there takes another turn, or expire unshown at its TTL.")
     } catch { return $null }
 }
 

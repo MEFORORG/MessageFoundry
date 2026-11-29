@@ -408,7 +408,7 @@ def test_the_closed_seat_warning_does_not_say_only_a_future_session_reads_it(
     warnings = [ln for ln in proc.stderr.splitlines() if "WARNING" in ln]
     assert len(warnings) == 1, proc.stderr
     assert "read only by a future session" not in warnings[0]
-    assert "or one that started there finishes another turn" in warnings[0]
+    assert "or one that started there takes another turn" in warnings[0]
 
 
 def test_a_send_to_an_open_seat_does_not_warn(repo: Path, shared: Path) -> None:

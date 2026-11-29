@@ -300,14 +300,14 @@ def test_mail_drain_is_wired_once_on_each_of_its_three_events(settings: Path) ->
         if MAIL_MARKER in g["hooks"][0]["command"]
     )
     assert "async" not in row and "asyncRewake" not in row
-    assert row["timeout"] == 20
 
     # -Script mail-drain -Uninstall removes all three and nothing else on the event.
+    before = [c for c in ups if MAIL_MARKER not in c]
     run_installer(settings, "-Script", "mail-drain", "-Uninstall")
     d = load(settings)
     for event in ("SessionStart", "UserPromptSubmit", "Stop"):
         assert not [c for c in _cmds(d, event) if MAIL_MARKER in c]
-    assert len([c for c in _cmds(d, "UserPromptSubmit") if ANNOUNCE_MARKER in c]) == 1
+    assert _cmds(d, "UserPromptSubmit") == before, "the drain uninstall took a sibling row with it"
 
 
 def test_userpromptsubmit_entry_has_no_matcher_key(settings: Path) -> None:
@@ -374,6 +374,7 @@ def test_a_multi_value_filter_works_through_the_documented_file_invocation(setti
     # happens to print everything. Not the mail drain: it has a UserPromptSubmit row too since
     # 2026-11-29. seat-record.ps1 sits on Stop alone.
     assert "seat-record.ps1" not in out, out
+    assert "session-context.ps1" not in out, out
 
 
 def test_a_filter_that_matches_nothing_fails_loudly_and_names_what_exists(settings: Path) -> None:

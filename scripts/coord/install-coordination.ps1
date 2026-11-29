@@ -49,7 +49,7 @@
     pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Status
     pwsh -NoProfile -File scripts\coord\install-coordination.ps1
     pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Uninstall
-    pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Only UserPromptSubmit -Uninstall
+    pwsh -NoProfile -File scripts\coord\install-coordination.ps1 -Script announce-session -Uninstall
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -78,6 +78,8 @@ param(
     # Limit the operation to these events (install, uninstall and -Status alike). Announce lives on its
     # own event, so `-Only UserPromptSubmit -Uninstall` removes it WITHOUT disarming the collision gate
     # or the SessionStart banner. Without this the only 2am remedy is a hand-edit of the user settings.
+    # UserPromptSubmit now also carries the runbook take prompt and the mail drain, so to remove the
+    # announce row ALONE use `-Script announce-session -Uninstall`.
     [string[]]$Only,
     [string[]]$Except,
     # Limit to the rows whose Script matches. -Only filters by EVENT, and an event can carry more than
@@ -316,21 +318,17 @@ $WIRING = @(
     @{ Event = "Stop"; Matcher = $null; Script = "scripts/hooks/runbook-done-prompt.ps1"; Timeout = 25; Msg = "Checking for an unrecorded runbook batch PR"; Marker = $BATCH_DONE_MARKER; Shim = "notice"
         Notice = "[runbook] scripts/hooks/runbook-done-prompt.ps1 is missing from this checkout -- the runbook done prompt is wired but resolving nothing." }
     @{ Event = "UserPromptSubmit"; Matcher = $null; Script = "scripts/hooks/announce-session.ps1"; Timeout = 15; Msg = "Announcing to sessions in this repo"; Marker = $ANNOUNCE_MARKER; Shim = "announce" }
-    # The async mail drain, on TWO events and deliberately not on PreToolUse.
+    # The async mail drain, on THREE events and deliberately not on PreToolUse.
     #   SessionStart     -- mail that was waiting before you arrived.
-    #   UserPromptSubmit -- mail that landed while the session sat idle at a prompt. Without this row
-    #                       it was shown only at the END of the next turn, too late to act on in it:
-    #                       measured 2026-11-29, a reply queued at 01:40:12Z, a prompt after it, and
-    #                       the mail shown only by the Stop drain at 01:41:42Z. The event is
-    #                       NON-CONSUMING in mail-drain.ps1 (its consuming allowlist is Stop alone),
-    #                       so this row shows the mail and leaves it in the inbox. The next Stop shows
-    #                       it again and consumes it: the duplicate SessionStart already pays.
+    #   UserPromptSubmit -- mail that landed while the session sat idle at a prompt; without this row it
+    #                       was shown only at the end of the next turn. The event is NON-CONSUMING in
+    #                       mail-drain.ps1, so the next Stop shows the mail again and consumes it.
+    #                       docs/SESSION-MAIL.md, "When mail is shown", holds the measurement and cost.
     #   Stop             -- mail that landed during the turn. The docs are explicit that injecting at
     #                       Stop resumes rather than ends the conversation, so the session can act on it.
     # Measured on this repo's recent transcripts: 19.0 tool calls per turn at the mean. A PreToolUse
-    # matcher would pay the ~366ms spawn ~19 times per turn for the same practical latency, which is
-    # exactly the standing tax that keeps steer-inject opt-in. Stop and UserPromptSubmit each pay it
-    # once per turn (measured 2026-11-29: about 0.7 s per UserPromptSubmit drain on this host).
+    # matcher would pay the ~366ms spawn ~19 times per turn, which is exactly the standing tax that
+    # keeps steer-inject opt-in. Stop and UserPromptSubmit each pay one drain per turn.
     @{ Event = "SessionStart"; Matcher = $null; Script = "scripts/hooks/mail-drain.ps1"; Timeout = 20; Msg = "Checking session mail"; Marker = $MAIL_MARKER; Shim = "std" }
     @{ Event = "UserPromptSubmit"; Matcher = $null; Script = "scripts/hooks/mail-drain.ps1"; Timeout = 20; Msg = "Checking session mail"; Marker = $MAIL_MARKER; Shim = "std" }
     @{ Event = "Stop"; Matcher = $null; Script = "scripts/hooks/mail-drain.ps1"; Timeout = 20; Msg = "Checking session mail"; Marker = $MAIL_MARKER; Shim = "std" }

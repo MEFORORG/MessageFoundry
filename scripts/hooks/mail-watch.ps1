@@ -5,7 +5,7 @@
     Hook (asyncRewake): wake this session the moment mail arrives, instead of at the next turn boundary.
 
 .DESCRIPTION
-    The URGENT tier. scripts/hooks/mail-drain.ps1 delivers at SessionStart and Stop, which is the right
+    The URGENT tier. scripts/hooks/mail-drain.ps1 delivers at SessionStart, UserPromptSubmit and Stop, which is the right
     default and costs one process per turn. This delivers MID-TURN, on the SENDER's clock, for the case
     where waiting for the recipient to finish what it is doing is the whole problem.
 

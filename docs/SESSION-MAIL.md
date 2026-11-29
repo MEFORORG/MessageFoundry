@@ -53,7 +53,13 @@ was shown only at the end of the next turn, too late to act on in it. Measured t
 at 01:40:12Z, the owner's prompt after it, and the mail shown only by the `Stop` drain at 01:41:42Z.
 `UserPromptSubmit` is non-consuming, like `SessionStart`, so mail shown there is shown again, and
 consumed, at that turn's `Stop`: the duplicate described in [Showing is not
-consuming](#showing-is-not-consuming). **A session that never takes a turn is still not reached**: no
+consuming](#showing-is-not-consuming). The `Stop` frame then says that some of its messages may be
+repeats; like any `Stop` delivery, it re-invokes the model. The drain costs
+about 0.7 s per prompt on the host where that measurement was taken, run against its live spool on
+2026-11-29, and a long retention sweep can make one pass much slower: the drain's own sizing comment
+gives 7 to 14 s for a full-budget pass, inside its 20 s timeout. **The `UserPromptSubmit` row is tested
+against fixture settings and fixture mail only. The end-to-end verification below predates it and does
+not cover it.** **A session that never takes a turn is still not reached**: no
 hook fires while a session sits idle with nobody typing, and the tier that tried to cover that window is
 retired (see the urgent-tier paragraph below).
 
@@ -210,7 +216,8 @@ at the first drain of its box after the switch is removed. Its receipt then read
 `observedUtc`, **even if a session was shown that message before OFF went up**, so that receipt does
 not prove the message was never seen. The drain says OFF is up as context at
 SessionStart. At Stop it says so on stderr, because output there would re-wake the session, and the
-model does not receive stderr from a hook that exits 0. The switch takes effect in **already-running**
+model does not receive stderr from a hook that exits 0. At UserPromptSubmit it also uses stderr, so a
+standing switch is not added to context on every prompt. The switch takes effect in **already-running**
 sessions, which an environment variable cannot, and that is the point of it being a file. Delete it
 to resume.
 
@@ -918,9 +925,9 @@ not depend on it, so this blocks the urgent tier only, not the channel.
 **4. The `Stop`-event cost is accepted, but only for this shape.** The drain is wired on `SessionStart`,
 `UserPromptSubmit` and `Stop` and deliberately **not** on `PreToolUse`. Measured on this repo's recent
 transcripts: 19.0 tool calls per turn at the mean, and roughly 366ms per `PreToolUse` invocation of
-which about 267ms is bare `pwsh` startup that no tuning removes. `Stop` and `UserPromptSubmit` each pay
-that once per turn for the same practical latency on anything that is not urgent; a `UserPromptSubmit`
-drain measured about 0.7 s on 2026-11-29, felt as a delay before the prompt is processed. Any proposal to move the drain to a per-tool-call event has to
+which about 267ms is bare `pwsh` startup that no tuning removes. `Stop` and `UserPromptSubmit` each run
+one drain per turn instead; what a `UserPromptSubmit` drain costs, and what it buys, is under [When mail
+is shown](#status-live-on-every-config-root-and-verified-end-to-end-through-the-installed-hook). Any proposal to move the drain to a per-tool-call event has to
 re-argue that number.
 
 ---

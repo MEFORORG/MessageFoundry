@@ -293,8 +293,8 @@ $RETAIN_DAYS = 7
 # deletes take 5.2 s and the pass 10.5 s; at FIVE times, 8.7 s and 14.0 s. Both are inside 20 s.
 #
 # WHAT IT COSTS. The first widened pass had 33,159 deletable files measured across the spool, so the
-# message phase needs 24 passes and the receipt phase 10. The hook fires at SessionStart and at every
-# Stop, so an ordinary working day clears it. A backlog that drains over a day is not the problem; a
+# message phase needs 24 passes and the receipt phase 10. The hook fires at SessionStart, at every
+# UserPromptSubmit and at every Stop, so an ordinary working day clears it. A backlog that drains over a day is not the problem; a
 # pass that is killed before it reaches receipts/ is.
 #
 # EACH PHASE GETS ITS OWN BUDGET RATHER THAN A SHARE OF ONE. Three phases delete: seen/ and expired/
@@ -387,8 +387,10 @@ function Write-StateNotice {
     # A notice about the channel's state rather than about mail. Output at Stop re-wakes the model, so
     # there it goes to stderr, which wakes nothing. THE MODEL DOES NOT RECEIVE STDERR from a hook that
     # exits 0: that line is for whoever reads the hook's output, and the model hears at SessionStart.
+    # UserPromptSubmit goes to stderr too: it fires on every prompt, and a standing condition such as the
+    # OFF switch would otherwise be added to context on each one. SessionStart still says it once.
     param([bool]$Consuming, [string]$Event, [string]$Text)
-    if ($Consuming) { try { [Console]::Error.WriteLine($Text) } catch { } }
+    if ($Consuming -or $Event -eq 'UserPromptSubmit') { try { [Console]::Error.WriteLine($Text) } catch { } }
     else { Write-Injection -Event $Event -Text $Text }
 }
 
@@ -915,10 +917,11 @@ try {
     # other. Marker state can only ever SUPPRESS A RE-DISPLAY.
     #
     # Stop is in the list because reaching it PROVES a turn happened, which is what a phantom session
-    # never does. UserPromptSubmit is wired, but deliberately OUT of this list even though it fires in a
-    # real session, so it shows and holds like SessionStart: it has
-    # not been measured against the phantom, and this list is meant to be extended by MEASUREMENT
-    # rather than by inference. Adding a member is a measurement, not an edit.
+    # never does. UserPromptSubmit is wired, but OUT of this list, so it shows and holds like
+    # SessionStart. docs/SESSION-MAIL.md's urgent-tier table records it as firing once per real turn and
+    # never for a phantom; that one observation was made for arming a watcher, not for consuming, and
+    # a consume there would lose mail if the prompt never became a turn. This list is meant to be
+    # extended by MEASUREMENT rather than by inference. Adding a member is a measurement, not an edit.
     $consuming = ($eventName -eq 'Stop')
 
     # With a fault there is no session directory, so the queue is located from where the drain runs,
@@ -959,7 +962,7 @@ try {
     # A ROOT THAT DOES NOT ANSWER IS NOT AN EMPTY BOX, AND THIS HOOK MUST NOT HANG OR BLOCK. The
     # resolver answers a dead share in one bounded probe and caches the verdict, and on Error the drain
     # reads nothing and says so ONCE in a line -- as context at SessionStart, on stderr at Stop, because
-    # output at Stop re-wakes the model. It never falls back to the local queue: mail sent from the
+    # output at Stop re-wakes the model, and on stderr at UserPromptSubmit, which fires on every prompt. It never falls back to the local queue: mail sent from the
     # other PC is not there, so a local read would render "no mail" for mail that exists.
     $localCoordRoot = Join-Path $common.Trim() 'mefor-coord'
     # A missing resolver is the same skip as a dead root: never a read of a local copy of a shared kind.
@@ -1645,6 +1648,9 @@ try {
             OriginalBytes = [System.Text.Encoding]::UTF8.GetByteCount($rawBody)
             ReceiptPath   = $receiptPath
             MarkerPath    = $markerPath
+            # WORDING ONLY, never a consume input: a marker can be inherited from another session
+            # (see above), so the frame below may only say the message MAY be a repeat.
+            MarkedBefore  = [bool]($consuming -and $markerPath -and (Test-FilePresent -Path $markerPath))
         }
     }
 
@@ -1888,6 +1894,14 @@ try {
         "[mefor-mail] $($delivered.Count) message(s) from peer session(s), shown at $asOf via $eventName. They stay" +
         " in the inbox and are consumed at this session's next turn boundary, so a session that never takes a turn" +
         " cannot lose them."
+    }
+    # The guaranteed duplicate, said rather than left for the reader to discover: mail shown at
+    # SessionStart or UserPromptSubmit is rendered again by the consuming Stop drain.
+    $maybeRepeats = @($delivered | Where-Object { $_.Item.MarkedBefore }).Count
+    if ($maybeRepeats -gt 0) {
+        $lines += "[mefor-mail] $maybeRepeats of these may already have been shown to this session at an earlier" +
+        " event (SessionStart or UserPromptSubmit); a consuming drain re-renders what it consumes. A message" +
+        " you have already acted on needs no second action and no reply."
     }
     $lines += $MAIL_PREAMBLE
     $lines += ""
