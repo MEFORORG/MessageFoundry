@@ -40,7 +40,7 @@ from messagefoundry.parsing import binary
 from messagefoundry.parsing.message import Message
 from messagefoundry.pipeline.retention import RetentionRunner
 from messagefoundry.store import MessageStore, document_strip
-from messagefoundry.store.cell_tag import NONCONFORMING_ROW_ID, CellTagError
+from messagefoundry.store.cell_tag import CellTagError
 from messagefoundry.store.crypto import CipherUnavailableError, IdentityCipher
 from messagefoundry.store.document_strip import StripResult
 from messagefoundry.store.store import OutboxStatus, load_audit_chain
@@ -1155,8 +1155,7 @@ async def test_refused_cells_of_a_batch_whose_transform_raises_are_still_audited
     with pytest.raises(CipherError, match="rotate the store key"):
         await _run_pass(_keyset_fetch(_plain_rows(2)), never, report, cipher=Ceiling())
 
-    # Only M-0 is refused; its id is not of the store's shape, so it is named by the fixed token.
-    assert [[f.row_ref for f in r] for r in reported] == [[NONCONFORMING_ROW_ID]]
+    assert [[f.row_ref for f in r] for r in reported] == [["M-0"]]
 
 
 async def test_a_failed_batch_read_logs_its_traceback_at_debug(

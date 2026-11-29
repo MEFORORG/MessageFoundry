@@ -558,8 +558,7 @@ from messagefoundry.store.cell_tag import (
     MalformedCriteriaError,
     NonTextCellError,
     SealedBlankCellError,
-    recorded_row_id,
-    row_ref,
+    masked_row_ref,
 )
 from messagefoundry.store.content_search import (
     DEFAULT_SCAN_LIMIT as DEFAULT_CONTENT_SCAN_LIMIT,
@@ -10753,13 +10752,13 @@ def create_app(
             # BACKLOG #5523: a refused recall of a stored preset writes the route's own audit row,
             # naming the caller, the preset, the status, the error class and any key id the cipher
             # named, never a cipher text or a criterion. A drift refusal also has the store's
-            # tag-failed row, which names the same whole preset id (item 26); this one records who
-            # asked. The caller raises the refusal, after any except clause has ended. Best effort,
+            # tag-failed row, which names the same whole preset id when it has the store's shape
+            # (item 26); this one records who asked, and names the id as sent, as before #5523. The caller raises the refusal, after any except clause has ended. Best effort,
             # as the store's tag-failed row is: during a Transit outage this write fails too, and
             # the refusal must still be the answer, not a 500.
             detail: dict[str, Any] = {
                 "presets": len(ids),
-                "refused": recorded_row_id(preset_id),
+                "refused": preset_id,
                 "status": refusal.status_code,
                 "cause": cause,
             }
@@ -10796,7 +10795,7 @@ def create_app(
             if (more := _layered_due((preset_id, f"audit:{cause}:{failed}"))) is not None:
                 _log.error(
                     "layered search could not audit its refusal of preset %s (%s %s; %s)%s",
-                    recorded_row_id(preset_id),
+                    preset_id,
                     str(refusal.status_code),
                     cause,
                     failed,
@@ -10815,12 +10814,14 @@ def create_app(
             # BACKLOG #5523 items 2 and 14: a refusal the store raised no alert for, once per
             # preset, cause and configured key per interval. The sink's own per-subject cooldown
             # applies on top. Drift goes under the store's own drift subject, so a key refusal on
-            # its subject never holds a drift page back. Off-box, so it names the preset as the
-            # store's alerts do (cell_tag.row_ref: a 12-character prefix of an id of the store's
-            # shape, else a fixed token, as a planted row can carry any id), and no key.
+            # its subject never holds a drift page back. Off-box, so it names the preset by
+            # cell_tag.masked_row_ref (a 12-character prefix of an id of the store's shape, else a
+            # fixed token, as a planted row can carry any id), and no key. This alert only: the
+            # route's audit row and log lines name the id as sent, and the store's own alert names
+            # 12 characters of it, whatever its shape.
             if not _layered_refusal_log.due((preset_id, f"alert:{cause}:{configured_key}")):
                 return
-            reason = f"the layered search refused preset {row_ref(preset_id)}: {cause}"
+            reason = f"the layered search refused preset {masked_row_ref(preset_id)}: {cause}"
             sink = alert_sink_for(request.app.state)
             if drift:
                 alert_cell_tag_failure(sink, "search_presets", reason)
@@ -10882,7 +10883,7 @@ def create_app(
                 if (more := _layered_due((preset_id, f"{cause}:{exc}"))) is not None:
                     _log.warning(
                         "layered search answered 503 on preset %s: %s%s",
-                        recorded_row_id(preset_id),
+                        preset_id,
                         str(exc),
                         more,
                     )
@@ -10917,7 +10918,7 @@ def create_app(
                     # Transit one or a plant (BACKLOG #5523 item 7).
                     _log.error(
                         "layered search refused preset %s: %s%s%s",
-                        recorded_row_id(preset_id),
+                        preset_id,
                         f"{cause}; the store opened with no encryption key, so configure the "
                         "[store] key that sealed it, or treat the cell as written outside the store"
                         if keyless
@@ -10955,7 +10956,7 @@ def create_app(
                 if (more := _layered_due((preset_id, "malformed"))) is not None:
                     _log.warning(
                         "layered search refused preset %s: its criteria are malformed%s",
-                        recorded_row_id(preset_id),
+                        preset_id,
                         more,
                     )
                 raise await refuse(

@@ -1090,7 +1090,8 @@ def test_criteria_that_are_not_a_preset_object_are_drift(
 async def test_the_tag_failed_row_names_the_whole_row_id(monkeypatch: pytest.MonkeyPatch) -> None:
     """BACKLOG #5523 item 26: the route's refusal row names the whole preset id, and the store's
     tag-failed row named only a 12-character prefix, so the two were linked by a prefix alone.
-    The audit row now names the whole id; the alert and the error text keep the prefix."""
+    The audit row now names the whole id of the store's shape; the alert and the error text keep
+    the prefix. Any other id is named by its 12-character prefix, as before #5523."""
     rows: list[str | None] = []
 
     class _Sink:
@@ -1104,30 +1105,29 @@ async def test_the_tag_failed_row_names_the_whole_row_id(monkeypatch: pytest.Mon
     assert [json.loads(d or "{}") for d in rows] == [{"cell": "criteria", "row": whole}]
     assert err.row_ref == whole[:12] and whole not in str(err) and whole not in err.alert_reason()
     # A planted row that shares the 12-character prefix does not mute the real row's report, and
-    # two planted rows do not mute each other: the memo is keyed by a fixed-size key of the id as given, though each
-    # planted id is recorded only as the fixed token.
+    # two planted rows do not mute each other: the memo is keyed by a fixed-size key of the id as
+    # given, though each planted id is recorded by its prefix.
     for decoy in (whole[:12] + "-decoy", whole[:12] + "-decoy2"):
         await report_cell_tag_failure(
             _Sink(), CellTagError("search_presets", "criteria", decoy, None)
         )
     recorded = [json.loads(d or "{}")["row"] for d in rows]
-    assert recorded == [whole, NONCONFORMING_ROW_ID, NONCONFORMING_ROW_ID]
+    assert recorded == [whole, whole[:12], whole[:12]]
     # A planted id is bounded, so it cannot grow the audit chain without limit.
     long_id = "x" * 10_000
     await report_cell_tag_failure(
         _Sink(), CellTagError("search_presets", "criteria", long_id, None)
     )
-    assert json.loads(rows[-1] or "{}")["row"] == NONCONFORMING_ROW_ID
+    assert json.loads(rows[-1] or "{}")["row"] == "x" * 12
 
 
-async def test_a_planted_row_id_reaches_no_output(
+async def test_a_planted_row_id_is_named_by_its_prefix_in_the_stores_outputs(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """BACKLOG #5523, review findings 10 and 571e9bcf47-1/2: a planted row id went into the audit
-    chain as stored text, then as an unkeyed digest a low-entropy id can be guessed back from, and
-    12 raw characters of it, control characters included, into the WARNING, the off-box alert and
-    the error text. Only an id of the shape the store writes is named, whole or by prefix; any
-    other is named only as the fixed token, with no content and no digest, in every output."""
+    """BACKLOG #5523, the hold on engine PR 3470: the store's outputs for a row id not of its shape
+    name the id's 12-character prefix, as origin/main does, so two planted rows read apart: the
+    tag-failed audit row, the WARNING, the alert and the error text. Only the layered-search
+    route's own alert masks such an id (``masked_row_ref``)."""
     monkeypatch.setattr(cell_tag, "_reported", {})
     monkeypatch.setattr(cell_tag, "_reported_audit", {})
     cipher = make_cipher(generate_key(), write_v2=True)
@@ -1138,48 +1138,32 @@ async def test_a_planted_row_id_reaches_no_output(
     sealed = cipher.encrypt(
         '{"target": "raw", "limit": 50}', aad=preset_criteria_aad(preset_id=real, owner_user_id="u")
     )
-    planted = "SYNTHLAST^SYNTHFIRST\r\nMSH|^~\\&|SYNTHDOB\x00\x1b[31m"
-    assert any(ord(c) < 0x20 for c in planted)  # control: the plant carries control characters
     rows: list[str | None] = []
 
     class _Sink:
         async def record_audit(self, action: str, **kw: Any) -> None:
             rows.append(kw.get("detail"))
 
-    class _FailingSink:
-        async def record_audit(self, action: str, **kw: Any) -> None:
-            raise sqlite3.OperationalError("synthetic")
-
-    def outputs(err: CellTagError) -> list[str]:
-        return [str(err), err.row_ref, err.alert_reason()]
-
     with caplog.at_level(logging.WARNING, logger=cell_tag.__name__):
-        # Control: a conforming id is named by its prefix in every output.
-        with pytest.raises(CellTagError) as ok:
-            open_preset_criteria(cipher, sealed, preset_id=real[::-1], owner_user_id="u")
-        assert all(real[::-1][:12] in text for text in outputs(ok.value))
-        for stored_id in (planted, "1234"):  # "1234": a low-entropy id a digest would give away
+        for stored_id in ("SYNTH-A-PLANT-0001", "SYNTH-B-PLANT-0002"):
             with pytest.raises(CellTagError) as refused:
                 open_preset_criteria(cipher, sealed, preset_id=stored_id, owner_user_id="u")
             err = refused.value
-            assert err.row_ref == NONCONFORMING_ROW_ID
+            assert err.row_ref == stored_id[:12]
             await report_cell_tag_failure(_Sink(), err)
-            cell_tag._reported_audit.clear()
-            err.audited = False
-            await report_cell_tag_failure(_FailingSink(), err)
             detail = rows[-1]
-            assert detail is not None and json.loads(detail)["row"] == NONCONFORMING_ROW_ID
-            # The refusal's WARNING (with the alert's reason) and the failed audit write's ERROR.
-            warning, error = (r.getMessage() for r in caplog.records[-2:])
-            assert "was refused" in warning and "could not be written" in error  # control
-            for text in (*outputs(err), alerts[-1], detail, warning, error):
-                assert NONCONFORMING_ROW_ID in text, text
-                assert "SYNTH" not in text and "MSH" not in text and "1234" not in text, text
-                assert not any(ord(c) < 0x20 for c in text), text
-                assert "sha256" not in text and "\\u0000" not in text, text
-    assert len(alerts) == 3  # control: the alert path ran for every id
-    # Upper-case hex is not the store's shape either.
-    assert cell_tag.recorded_row_id("A" * 32) == NONCONFORMING_ROW_ID
+            assert detail is not None and json.loads(detail)["row"] == stored_id[:12]
+            warnings = [r.getMessage() for r in caplog.records if "was refused" in r.getMessage()]
+            assert warnings  # control: the refusal's WARNING
+            for text in (str(err), err.alert_reason(), alerts[-1], warnings[-1]):
+                assert stored_id[:12] in text, text
+    assert len(alerts) == 2  # control: the alert path ran for each id
+    assert len({json.loads(d or "{}")["row"] for d in rows}) == 2
+    # The route alert's mask: a store-shaped id by its prefix, any other (upper-case hex included)
+    # as the fixed token.
+    assert cell_tag.masked_row_ref(real) == real[:12]
+    assert cell_tag.masked_row_ref("A" * 32) == NONCONFORMING_ROW_ID
+    assert cell_tag.recorded_row_id("A" * 32) == "A" * 12
 
 
 def test_a_refused_cell_names_the_key_its_marker_names() -> None:

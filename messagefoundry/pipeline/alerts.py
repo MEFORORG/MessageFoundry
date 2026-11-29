@@ -1981,7 +1981,7 @@ PRESET_REFUSAL_SUBJECT = "search_presets-refused"
 
 def alert_preset_refusal(sink: AlertSink, reason: str) -> None:
     """Raise ``integrity_drift`` under :data:`PRESET_REFUSAL_SUBJECT`. The reason names a preset by
-    ``cell_tag.row_ref`` and an error class, never a criterion. Never raises: an alert failure must
+    ``cell_tag.masked_row_ref`` and an error class, never a criterion. Never raises: an alert failure must
     not change the refusal the route answers."""
     try:
         sink.integrity_drift(PRESET_REFUSAL_SUBJECT, reason=reason, drift_count=1)
@@ -1993,9 +1993,10 @@ def alert_cell_tag_failure(sink: AlertSink, table: str, reason: str) -> None:
     """Raise ``integrity_drift`` for a store cell its tag-checked open refused, whatever the cause
     the reason states: a failed row tag, or for a queue row any cause
     ``store.queue_tag.QUEUE_TAG_CAUSES`` names. The reason names a stage
-    and a short row-id prefix. A cell-tag reason names the prefix only of an id matching the
-    store's shape, and any other id only as ``store.cell_tag.NONCONFORMING_ROW_ID``. A queue row's
-    reason is built in ``store.queue_tag`` and is not covered by that rule. Never raises."""
+    and a short row-id prefix, never a cell value. The store's cell-tag reason names 12 characters
+    of the id, whatever its shape, so a row planted with an id of its own choosing decides them;
+    the layered-search route's reason names a preset by ``store.cell_tag.masked_row_ref``. A queue
+    row's reason is built in ``store.queue_tag``. Never raises."""
     if table == "queue":
         subject = QUEUE_TAG_SUBJECT
     elif table == QUEUE_CORRUPT_SUBJECT:

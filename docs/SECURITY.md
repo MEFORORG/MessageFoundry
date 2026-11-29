@@ -5146,20 +5146,27 @@ unconditional dedicated rows (`message_view`, `message_search`) regardless, and 
 `GET /messages/{id}/responses` (`response.read`) and `GET /search/layered` (`preset.layered_search`).
 **Refused presets (BACKLOG #5523).** When `GET /search/layered` refuses a stored preset as it
 loads it, it tries to write a `preset.layered_search` row. The row names at least the number of
-presets layered, the preset id (the fixed token `<non-conforming id>` for an id not of the
-shape the store writes), the status and the cause, and the key id the cipher read
-from the value where it read one. A refusal row has `refused` in its detail. A refusal of the
-composed layers writes no such row. The write is best effort: a failed write does not change the
-answer, and it is logged at ERROR.
+presets layered, the preset id as the caller sent it, whatever its shape, the status and the
+cause, and the key id the cipher read from the value where it read one. A refusal row has `refused`
+in its detail. A refusal of the composed layers writes no such row. The write is best effort: a
+failed write does not change the answer, and it is logged at ERROR. The route's refusal log lines
+name the preset id as sent too, and so does the 423 or 503 answer.
+
+A 423 on a stored preset is cleared by re-saving the preset under the same name (`POST
+/search/presets`), which rewrites its criteria under the same id, or by deleting it. `DELETE
+/search/presets/{id}` takes only an id of the shape the store writes, so a preset with any other
+id is cleared by re-saving it. Where the log says the store opened with no key, or names a key the
+store does not hold, configuring that key in `[store]` also clears it.
 
 The store refuses criteria it never writes: a NULL, empty or non-text cell, a sealed one that opens
 to an empty string, and text that is not a JSON object naming `target` and `limit`. Each is drift.
 The store logs a WARNING and writes the `integrity.preset_tag_failed` row on every store. That row
-names the preset id when it has the shape the store writes, so it links to the route's row, and
-otherwise only the fixed token `<non-conforming id>`, with no part or digest of the id. The
-store's WARNING, its alert and its error text follow the same rule, with a 12-character prefix in
-place of the whole id. On a
-keyed store the store also raises the `integrity_drift` alert, under `search_presets-tag`. On a
+names the preset id when it has the shape the store writes (32 lowercase hex characters), so it
+links to the route's row, and otherwise the id's first 12 characters. The store's WARNING, its
+alert and its error text name the id's first 12 characters, whatever its shape. A row planted
+outside the store chooses its own id, so those 12 characters are that row's own text, which
+can hold control characters. On a keyed store the store also raises the `integrity_drift` alert,
+under `search_presets-tag`. On a
 keyless store the route raises that alert instead, under the same subject. The shape check reads
 the shape only, and has at least these gaps. A keyless store has no tag, so a planted object that names both keys still reads as
 a filter there. A keyed store with `[store].allow_unmarked_ciphertext = true` has the same gap: it
@@ -5175,8 +5182,9 @@ a store opened with no key. An AAD the code built wrong is alerted as a corrupt 
 in-process cipher when the cell's marker names a key the store holds. When the marker names a key
 the store does not hold, it is logged and not alerted, as measured; under Vault Transit it is
 logged and not alerted too. A key service
-outage answers 503 and raises no alert. The alert names a 12-character prefix of a preset id of the shape the store writes, else the fixed
-token `<non-conforming id>`, and no key. On
+outage answers 503 and raises no alert. The route's own alert, under either subject, names a
+12-character prefix of a preset id of the shape the store writes, else the fixed token
+`<non-conforming id>`, and no key. The route's audit row and log lines, listed above, name the id unmasked. On
 a store a key wrote and that is reopened with no key, the keyed audit chain refuses the route's
 row, so the only records are the route's ERROR lines and the alert.
 
@@ -5184,6 +5192,10 @@ At least these are rate-limited, best effort, in memory per engine process: the 
 alert and `integrity.preset_tag_failed` row, and the route's refusal logs and alert. The route
 counts each of its log lines muted in the interval, and its next such line names the count. The AlertSink's
 per-subject re-alert cooldown applies on top, so an operator may see fewer alerts than refusals.
+
+The engine's `uvicorn.access` log line for the request carries the raw query string, `presets`
+included, so it names each preset id the caller sent, whatever its shape; the engine's log filters
+remove only the values they recognise, such as credentials.
 
 **Roles and visibility.** `messages:view_raw` is **not** a superset of `messages:view_summary` —
 `Identity.has()` is a flat membership check. The built-in roles happen to grant them nested

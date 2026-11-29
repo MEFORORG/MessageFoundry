@@ -1416,19 +1416,20 @@ async def test_a_sealed_criteria_cell_on_a_keyless_store_answers_423_not_malform
     ],
     ids=["drift-alert", "error-log"],
 )
-async def test_a_planted_preset_id_reaches_no_output_but_as_the_fixed_token(
+async def test_two_planted_preset_ids_stay_apart_in_every_record_but_the_route_alert(
     engine: Engine, caplog: pytest.LogCaptureFixture, planted: str, cause: str
 ) -> None:
-    """BACKLOG #5523 (wave review): the layered route named the first 12 characters of a
-    caller-supplied preset id in its off-box alert, and the whole id in its logs and audit row. A
-    row planted outside the store can carry any id, SYNTH text and control characters included, as
-    the store's own rows treat it (``cell_tag.row_ref``): only an id of the store's shape appears,
-    any other as the fixed token. Control: a row of the store's shape is named by its id."""
+    """BACKLOG #5523, the hold on engine PR 3470: two preset rows planted outside the store with
+    ids not of the store's shape read apart, as on origin/main. The route's audit rows and log
+    lines name each whole id, and the store's tag-failed rows name each id's 12-character prefix.
+    Only the route's own new alert names such an id as the fixed token (``masked_row_ref``).
+    Control: a row of the store's shape is named whole, and by its prefix in the alert."""
     pytest.importorskip("psutil")
     from messagefoundry.api import create_app
     from messagefoundry.store.cell_tag import NONCONFORMING_ROW_ID
 
-    bad = "SYNTH-DOE^JANE\x1b[31m\x07-MRN999\x00end"
+    plants = ("SYNTH-A^DOE-0001\x1b[31m", "SYNTH-B^ROE-0002")
+    assert plants[0][:12] != plants[1][:12]  # control: the prefixes differ
     service = await _user(engine, Role.OPERATOR, "op")
     transport = httpx.ASGITransport(app=create_app(engine, auth=service))
     async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
@@ -1439,39 +1440,44 @@ async def test_a_planted_preset_id_reaches_no_output_but_as_the_fixed_token(
         assert r.status_code == 200, r.text
         good = r.json()["id"]
         assert isinstance(engine.store, MessageStore)  # a SQLite engine: the raw write needs _db
-        await engine.store._db.execute(
-            "INSERT INTO search_presets (id, owner_user_id, name, criteria, created_at, updated_at)"
-            " SELECT ?, owner_user_id, 'planted', ?, created_at, updated_at"
-            " FROM search_presets WHERE id=?",
-            (bad, planted, good),
-        )
+        for n, bad in enumerate(plants):
+            await engine.store._db.execute(
+                "INSERT INTO search_presets"
+                " (id, owner_user_id, name, criteria, created_at, updated_at)"
+                " SELECT ?, owner_user_id, ?, ?, created_at, updated_at"
+                " FROM search_presets WHERE id=?",
+                (bad, f"planted{n}", planted, good),
+            )
         await engine.store._db.execute(
             "UPDATE search_presets SET criteria=? WHERE id=?", (planted, good)
         )
         await engine.store._db.commit()
         caplog.set_level(logging.INFO)
-        r = await c.get("/search/layered", params={"presets": bad}, headers=h)
-        assert r.status_code == 423, r.text
-        r = await c.get("/search/layered", params={"presets": good}, headers=h)
-        assert r.status_code == 423, r.text  # control
+        for pid in (*plants, good):
+            r = await c.get("/search/layered", params={"presets": pid}, headers=h)
+            assert r.status_code == 423, r.text
     audits = await _refusal_audits(engine)
-    assert sorted(a["refused"] for a in audits) == sorted([NONCONFORMING_ROW_ID, good])
+    assert sorted(a["refused"] for a in audits) == sorted([*plants, good])
+    tagged = [
+        json.loads(a["detail"] or "{}")["row"]
+        for a in await engine.store.list_audit(action=PRESET_TAG_FAILED_ACTION)
+    ]
     if cause == "MalformedCriteriaError":
+        # Drift: the store's tag-failed rows tell the two plants apart, and name the
+        # store-shaped id whole.
+        assert sorted(tagged) == sorted([plants[0][:12], plants[1][:12], good])
         assert _refusal_alerts(caplog, "search_presets-tag") == [
+            f"the layered search refused preset {NONCONFORMING_ROW_ID}: {cause}",
             f"the layered search refused preset {NONCONFORMING_ROW_ID}: {cause}",
             f"the layered search refused preset {good[:12]}: {cause}",
         ]
     else:
-        assert [rec.getMessage().split(":")[0] for rec in _layered_refusal_log(caplog)] == [
-            f"layered search refused preset {NONCONFORMING_ROW_ID}",
-            f"layered search refused preset {good}",
+        assert tagged == []  # not drift: no tag-failed row
+        assert [rec.getMessage().split(": ")[0] for rec in _layered_refusal_log(caplog)] == [
+            f"layered search refused preset {pid}" for pid in (*plants, good)
         ]
-    # The engine's own logs only: the test client's request line echoes the URL it sent.
-    engine_logs = "\n".join(
-        rec.getMessage() for rec in caplog.records if rec.name.startswith("messagefoundry")
-    )
-    everything = engine_logs + json.dumps(
-        [dict(a) for a in await engine.store.list_audit(limit=500)]
-    )
-    for planted_text in ("SYNTH", "DOE", "MRN999", "\x1b", "\x07", "\x00"):
-        assert planted_text not in everything, planted_text
+        assert _refusal_alerts(caplog) == [
+            f"the layered search refused preset {NONCONFORMING_ROW_ID}: {cause}",
+            f"the layered search refused preset {NONCONFORMING_ROW_ID}: {cause}",
+            f"the layered search refused preset {good[:12]}: {cause}",
+        ]

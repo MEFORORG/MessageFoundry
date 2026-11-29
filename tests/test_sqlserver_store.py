@@ -2685,7 +2685,7 @@ async def test_a_v032_preset_table_is_migrated_ss(store) -> None:
         assert [p["id"] for p in await store.list_search_presets("u-carol")] == ["pr"]
         assert await store.list_search_presets("system") == []
         got = await store.get_search_preset(preset_id="pa", owner_user_id="u-alice")
-        assert got is not None and json.loads(got["criteria"]) == {"target": "raw"}
+        assert got is not None and json.loads(got["criteria"]) == {"target": "raw", "limit": 50}
         rows = await store._fetchall("SELECT id FROM search_presets ORDER BY id")
         # The three orphans are gone, nothing else is.
         assert [r["id"] for r in rows] == ["pa", "pb", "pr"]

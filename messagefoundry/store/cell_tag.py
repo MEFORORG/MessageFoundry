@@ -91,6 +91,7 @@ __all__ = [
     "dead_letter_on_cell_tag",
     "dead_letters_on_cell_tag",
     "is_row_tagged",
+    "masked_row_ref",
     "message_cell_aad",
     "open_listed_cell",
     "open_message_cell",
@@ -98,12 +99,11 @@ __all__ = [
     "open_preset_criteria",
     "open_tagged_cell",
     "preset_criteria_aad",
-    "refused_for_key",
     "recorded_row_id",
+    "refused_for_key",
     "report_cell_tag_failure",
     "report_cell_tag_failures",
     "require_preset_criteria",
-    "row_ref",
     "row_tag_aad",
     "row_tag_columns",
     "withhold_message_cells",
@@ -134,33 +134,31 @@ _TAG_FAILED_ACTION: Final[Mapping[str, str]] = {
 _MESSAGE_KIND: Final = "message-cell"
 _PRESET_KIND: Final = "preset-criteria"
 
-#: How much of a row id an alert, a log line or an error text names. The tag-failed audit row names
-#: the whole id, so it links to the row a route writes for the same refusal (BACKLOG #5523 item 26).
-#: Only an id matching the store's shape (:data:`_ROW_ID_SHAPE`) is named at all; the shape
-#: check does not prove the store made the id. Any other id is replaced by :data:`NONCONFORMING_ROW_ID`.
+#: How much of a row id the store's WARNING, its alert and the error text name, whatever the id's
+#: shape, as before BACKLOG #5523. The tag-failed audit row names more: :func:`recorded_row_id`.
 _ROW_REF_LEN: Final = 12
 #: The shape of every id the store writes: ``uuid4().hex``. A row planted outside the store may
-#: carry any id, control characters or PHI-like text included (BACKLOG #5523, review findings 10
-#: and 571e9bcf47-1).
+#: carry any id. Matching it does not prove the store made the id.
 _ROW_ID_SHAPE: Final = re.compile(r"[0-9a-f]{32}")
-#: What every output that leaves the store (the audit row, an alert, a log line, the error text)
-#: names in place of an id not of :data:`_ROW_ID_SHAPE`. A fixed token, with no content and no
-#: digest: an unkeyed digest of a low-entropy id can be reversed by guessing (review finding
-#: 571e9bcf47-2).
+#: What the layered-search route's own ``integrity_drift`` alert names in place of a preset id not
+#: of :data:`_ROW_ID_SHAPE`, by :func:`masked_row_ref` (BACKLOG #5523). That alert only: every
+#: other record of a refusal names the id as it did before #5523, whatever its shape.
 NONCONFORMING_ROW_ID: Final = "<non-conforming id>"
 
 
 def recorded_row_id(row_id: object) -> str:
-    """``row_id`` when it has the shape the store writes, else :data:`NONCONFORMING_ROW_ID`."""
+    """The id the tag-failed audit row names: ``row_id`` whole when it has the shape the store
+    writes, so the row links to a route's row for the same refusal (BACKLOG #5523 item 26), else
+    its 12-character prefix, as before #5523."""
     text = str(row_id)
-    return text if _ROW_ID_SHAPE.fullmatch(text) else NONCONFORMING_ROW_ID
+    return text if _ROW_ID_SHAPE.fullmatch(text) else text[:_ROW_REF_LEN]
 
 
-def row_ref(row_id: object) -> str:
-    """The prefix of ``row_id`` an alert, a log line or the error text names, or
-    :data:`NONCONFORMING_ROW_ID` for an id not of the store's shape."""
-    recorded = recorded_row_id(row_id)
-    return recorded if recorded == NONCONFORMING_ROW_ID else recorded[:_ROW_REF_LEN]
+def masked_row_ref(row_id: object) -> str:
+    """What the layered-search route's own alert names: the 12-character prefix of ``row_id`` when
+    it has the store's shape, else :data:`NONCONFORMING_ROW_ID`. No other output uses it."""
+    text = str(row_id)
+    return text[:_ROW_REF_LEN] if _ROW_ID_SHAPE.fullmatch(text) else NONCONFORMING_ROW_ID
 
 
 #: The keys every preset write's criteria carry: the API dumps the whole criteria model, defaults
@@ -252,9 +250,9 @@ class CellTagError(CipherError):
     """A message cell or a preset's criteria did not open under the tag its own row builds.
 
     A subclass of :class:`CipherError`, so every path that already refuses an undecryptable cell
-    refuses this one the same way. Its text names the cell and a short row-id prefix, never a row
-    value; the tag-failed audit row names the row id (BACKLOG #5523 item 26). An id the store never
-    writes is named, in either, only as :data:`NONCONFORMING_ROW_ID`."""
+    refuses this one the same way. Its text names the cell and a 12-character row-id prefix, never a
+    row value; the tag-failed audit row names the id as :func:`recorded_row_id` gives it (BACKLOG
+    #5523 item 26)."""
 
     #: Whether this is tag drift: the cell was sealed for another row, or changed outside the
     #: store's writers. Only drift writes the tag-failed audit row and raises the
@@ -269,19 +267,17 @@ class CellTagError(CipherError):
         _require_tagged_table(table)
         self.table = table
         self.column = column
+        text = str(row_id)
         #: The row id as :func:`recorded_row_id` gives it, for the tag-failed audit row (BACKLOG
-        #: #5523 item 26): the whole id when it has the store's shape, else the fixed token. Never
-        #: in an alert or the error text.
-        self.row_id = recorded_row_id(row_id)
-        #: What an alert, a log line and the error text name: :func:`row_ref`.
-        self.row_ref = row_ref(row_id)
-        #: A fixed-size key for the in-memory report memos only, never an output: a conforming id
-        #: as is, any other id as its process-seeded hash, so a huge planted id cannot grow the
-        #: memo. Every non-conforming id records as the same token, and one planted row must not
-        #: mute another's report; a hash collision would mute one, at about 2**-64 odds.
-        self._memo_id = (
-            self.row_id if self.row_id != NONCONFORMING_ROW_ID else f"~{hash(str(row_id)):x}"
-        )
+        #: #5523 item 26): the whole id when it has the store's shape, else its 12-character prefix.
+        self.row_id = recorded_row_id(text)
+        #: What the store's WARNING, its alert and the error text name: a 12-character prefix.
+        self.row_ref = text[:_ROW_REF_LEN]
+        #: A fixed-size key for the in-memory report memos only, never an output: an id of the
+        #: store's shape as is, any other id as its process-seeded hash, so a huge planted id cannot
+        #: grow the memo, and two planted ids sharing a prefix do not mute each other's report; a
+        #: hash collision would mute one, at about 2**-64 odds.
+        self._memo_id = text if _ROW_ID_SHAPE.fullmatch(text) else f"~{hash(text):x}"
         self.channel_id = channel_id
         #: Set once this error needs no further audit write: its row was written, or the cell's row
         #: was written within the interval. So nested boundaries report it once.
@@ -694,8 +690,8 @@ _reported_lock = threading.Lock()
 
 def _memo_key(err: CellTagError) -> _Key:
     # By class, not only by drift: a corrupt or unmarked read never mutes a moved cell (BACKLOG #5650).
-    # By the conforming id or a fixed-size hash of any other id, not the 12-character prefix: a planted row
-    # sharing a prefix, or another planted row, must not mute a row's report (BACKLOG #5523 item 26).
+    # By an id of the store's shape, or a fixed-size hash of any other id, not the 12-character
+    # prefix: a planted row sharing a prefix must not mute a row's report (BACKLOG #5523 item 26).
     return (err.table, err.column, err._memo_id, type(err))
 
 
@@ -973,7 +969,8 @@ async def report_cell_tag_failure(store: _AuditSink, err: CellTagError) -> None:
             action,
             actor="system",
             channel_id=err.channel_id,
-            # The whole id, so the row links to a route's row for the same refusal (item 26).
+            # The whole id when it has the store's shape, so the row links to a route's row for
+            # the same refusal (item 26); else its 12-character prefix, as before.
             detail=json.dumps({"cell": err.column, "row": err.row_id}, sort_keys=True),
         )
     except Exception as exc:  # noqa: BLE001 -- the refusal stands whatever the audit write does

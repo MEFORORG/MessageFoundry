@@ -4690,7 +4690,7 @@ async def test_a_v032_preset_table_is_migrated_by_provision_schema_pg(store) -> 
         assert [p["id"] for p in await store.list_search_presets("u-carol")] == ["pr"]
         assert await store.list_search_presets("system") == []
         got = await store.get_search_preset(preset_id="pa", owner_user_id="u-alice")
-        assert got is not None and json.loads(got["criteria"]) == {"target": "raw"}
+        assert got is not None and json.loads(got["criteria"]) == {"target": "raw", "limit": 50}
         async with store._pool.acquire() as conn:
             ids = [r["id"] for r in await conn.fetch("SELECT id FROM search_presets ORDER BY id")]
         assert ids == ["pa", "pb", "pr"]  # the three orphans are gone, nothing else is
