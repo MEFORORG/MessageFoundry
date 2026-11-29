@@ -183,13 +183,15 @@ def test_scan_file_site_code_skips_noisy_file_types(sf, tmp_path: Path) -> None:
         assert sf.scan_file(p) == [], name
 
 
-def test_scan_file_skips_binary(sf, tmp_path: Path) -> None:
-    # NUL in the head => treated as binary, not scanned. The ACME token (which the fixture WOULD flag as
-    # text) and the address are ignored. The address is a TEST-NET (allowed) literal, so this source line
-    # is clean even under the real scanner.
+def test_scan_file_reads_binary(sf, tmp_path: Path) -> None:
+    # NUL in the head used to mean binary, not scanned, so the ACME token passed (BACKLOG #5583). Binary
+    # bytes are now read as text too. The address is a TEST-NET (allowed) literal, so this source line
+    # is clean even under the real scanner, and the clean blob is the control.
     p = tmp_path / "blob.bin"
-    p.write_bytes(b"\x00\x01\x02 ACME 203.0.113.9")
+    p.write_bytes(b"\x00\x01\x02 plain 203.0.113.9")
     assert sf.scan_file(p) == []
+    p.write_bytes(b"\x00\x01\x02 ACME 203.0.113.9")
+    assert any("customer name (ACME)" in h for h in sf.scan_file(p))
 
 
 def test_scan_file_clean_text_has_no_hits(sf, tmp_path: Path) -> None:
@@ -217,15 +219,15 @@ def test_a_file_under_docs_security_is_flagged_by_its_path_alone(sf, tmp_path: P
 
 
 def test_the_path_detector_fires_on_a_binary_file_too(sf, tmp_path: Path) -> None:
-    """The interaction with ``test_scan_file_skips_binary``, which is why the check runs BEFORE the read.
+    """Why the check runs BEFORE the read.
 
-    A PDF or a diagram under docs/security/ is exactly as much of a leak as the markdown beside it, and
-    the content scanner drops binaries unread. Ordering the location rule after that read would have
-    made every non-text file in the corpus invisible -- the widest possible hole in a leak gate.
+    A PDF or a diagram under docs/security/ is exactly as much of a leak as the markdown beside it,
+    and the content scanner dropped binaries unread. Ordering the location rule after that read would
+    have made every non-text file in the corpus invisible -- the widest possible hole in a leak gate.
     """
     p = tmp_path / "diagram.pdf"
     p.write_bytes(b"\x00\x01\x02 not text at all")
-    assert sf.scan_file(p) == []  # binary in an ordinary location is still skipped
+    assert sf.scan_file(p) == []  # binary with no token in an ordinary location is clean
     assert len(sf.scan_file(p, "docs/security/diagram.pdf")) == 1
 
 
@@ -428,7 +430,7 @@ def test_the_run_reports_how_many_files_it_examined(
     assert sf_main.main(["--path", str(clean)]) == 0
     err = capsys.readouterr().err
     assert (
-        "scan_forbidden: examined 1 file(s) across 1 named path(s); 0 more were binary, not regular"
+        "scan_forbidden: examined 1 file(s) across 1 named path(s); 0 more were not regular"
         " files, unreadable or under a forbidden path, so their content was not scanned."
     ) in err.splitlines(), err
 
@@ -2673,7 +2675,7 @@ def test_an_unlistable_directory_fails_the_walk_as_an_instrument(
     assert str(tmp_path) not in err.split("UNREADABLE", 1)[-1], "the hit must not echo the root"
     # The summary counts the directory it could not list, rather than saying none was unreadable.
     assert (
-        "scan_forbidden: examined 1 file(s) across 1 named path(s); 1 more were binary, not regular"
+        "scan_forbidden: examined 1 file(s) across 1 named path(s); 1 more were not regular"
         " files, unreadable or under a forbidden path, so their content was not scanned."
     ) in err.splitlines(), err
 
@@ -2687,7 +2689,7 @@ def test_a_missing_path_root_is_not_counted_as_a_file_set_aside(
     err = capsys.readouterr().err
     assert "nope/:0: does not exist, so its files were not scanned (fail closed)" in err, err
     assert (
-        "scan_forbidden: examined 0 file(s) across 1 named path(s); 0 more were binary, not regular"
+        "scan_forbidden: examined 0 file(s) across 1 named path(s); 0 more were not regular"
         " files, unreadable or under a forbidden path, so their content was not scanned."
     ) in err.splitlines(), err
 
@@ -2734,21 +2736,6 @@ def test_an_unreadable_file_is_a_hit_not_a_clean_file(
     hits = sf.scan_file(p, "locked.md")
     assert hits and "unreadable" in hits[0] and "not scanned" in hits[0], hits
     assert str(tmp_path) not in hits[0], "the hit must not echo the absolute path"
-
-
-def test_a_binary_file_does_not_count_as_scanned(
-    sf_main, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """BACKLOG #5583. A run whose files were all binary examined nothing, and must say so."""
-    root = tmp_path / "bin"
-    root.mkdir()
-    (root / "blob.bin").write_bytes(b"\x00\x01\x02 ACME 203.0.113.9")
-    assert sf_main.main(["--path", str(root)]) == 2
-    capsys.readouterr()
-    (root / "ok.md").write_text("fine\n", encoding="utf-8")
-    assert sf_main.main(["--path", str(root)]) == 0
-    err = capsys.readouterr().err
-    assert "examined 1 file(s)" in err and "1 more were binary" in err, err
 
 
 @pytest.mark.parametrize(
@@ -3796,3 +3783,41 @@ def test_a_walked_directory_replaced_by_a_file_is_passed_over(
 
     monkeypatch.setattr(os, "scandir", refuse)
     assert sf_main.main(["--path", str(root)]) == 0
+
+
+#: Files the head test used to call binary, each holding the synthetic token: UTF-8 text with a NUL
+#: in its head, UTF-16 text without a mark whose characters are mostly above U+00FF (so the shape
+#: test does not take it as wide text), a UTF-8 head before a UTF-16 tail past the head, and a blob
+#: of binary bytes around ASCII text (BACKLOG #5583).
+_NUL_FILES = {
+    "utf8-with-a-nul": b"header\x00\ncontact ACME here\n",
+    "bomless-utf16-mostly-cjk": ("中文" * 40 + " ACME " + "中" * 40).encode("utf-16-le"),
+    "utf16-tail-past-the-head": b"x" * 5000 + "\ncontact ACME\n".encode("utf-16-le"),
+    "binary-around-text": b"\x00\x01\x02 ACME 203.0.113.9",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_NUL_FILES))
+def test_a_file_with_a_nul_is_still_scanned_for_tokens(sf, tmp_path: Path, name: str) -> None:
+    """BACKLOG #5583. A NUL in the head that was not UTF-16-shaped meant binary, and its content was
+    never read, so a token in it passed the gate; a NUL past the head left a UTF-16 tail unread."""
+    p = tmp_path / f"{name}.dat"
+    p.write_bytes(_NUL_FILES[name])
+    hits = sf.scan_file(p)
+    assert any("customer name (ACME)" in h for h in hits), hits
+
+
+def test_a_path_run_over_a_binary_file_with_a_token_fails(
+    sf_main, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """BACKLOG #5583. A binary holding a token is a content hit, exit 1, where a run whose files were
+    all binary used to set them aside and refuse, and counts as scanned."""
+    root = tmp_path / "bin"
+    root.mkdir()
+    (root / "blob.bin").write_bytes(_NUL_FILES["binary-around-text"])
+    assert sf_main.main(["--path", str(root)]) == 1
+    assert "examined 1 file(s)" in capsys.readouterr().err
+    # The control: binary bytes with no token are a clean, scanned file.
+    (root / "blob.bin").write_bytes(b"\x00\x01\x02\xff\xfe\x00 plain bytes")
+    assert sf_main.main(["--path", str(root)]) == 0
+    assert "examined 1 file(s)" in capsys.readouterr().err

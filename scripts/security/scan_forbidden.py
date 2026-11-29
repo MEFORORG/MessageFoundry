@@ -2598,23 +2598,33 @@ def _wide_shape(body: bytes, codec: str, bom: bytes) -> bool:
     return len(nuls) >= 3 and nuls.count(0) * 10 >= len(nuls) * 9
 
 
-def _read_text(path: Path) -> list[str] | None:
-    """The file's readings as text, one unless the bytes disagree with a byte-order mark, or ``None``
-    for binary. Raises ``OSError`` when the file cannot be read, which
+def _read_text(path: Path) -> list[str]:
+    """The file's readings as text: one, unless the bytes disagree with a byte-order mark or hold a
+    NUL that the UTF-16 shape does not explain. Raises ``OSError`` when the file cannot be read, which
     ``scan_file`` reports as a hit: an unread file is not a clean one (BACKLOG #5583).
 
     A NUL near the start used to mean binary outright, so UTF-16 and UTF-32 text, which a Windows tool
-    writes routinely, went unscanned. A byte-order mark or the UTF-16 shape now decodes it first."""
-    # The head alone decides binary, so a large binary is not read whole only to be set aside.
+    writes routinely, went unscanned. A byte-order mark or the UTF-16 shape now decodes it first.
+    Every other file with a NUL anywhere in it, binary included, is read several ways rather than set
+    aside: a NUL in the head of UTF-8 text, UTF-16 text whose characters are mostly above U+00FF, or a
+    UTF-16 tail past the head each hid a token from the gate (BACKLOG #5583, fail closed)."""
     with path.open("rb") as f:
         head = f.read(_HEAD_BYTES)
-        bom_codec = next(((bom, codec) for bom, codec in _BOMS if head.startswith(bom)), None)
-        wide = None
-        if bom_codec is None and b"\x00" in head:
-            wide = _bomless_utf16(head)
-            if wide is None:
-                return None
         data = head + f.read()
+    bom_codec = next(((bom, codec) for bom, codec in _BOMS if head.startswith(bom)), None)
+    if bom_codec is None and b"\x00" in data:
+        wide = _bomless_utf16(head) if b"\x00" in head else None
+        if wide is not None:
+            return [data.decode(wide, errors="replace")]
+        # Which reading holds a token cannot be told from the bytes, so each is scanned. Dropping the
+        # NULs joins the ASCII characters of UTF-16 text in either byte order and alignment, which
+        # every token is written in; the plain UTF-8 reading keeps the word boundary a NUL gave.
+        return [
+            data.decode("utf-8", errors="replace"),
+            data.replace(b"\x00", b"").decode("utf-8", errors="replace"),
+            data.decode("utf-16-le", errors="replace"),
+            data.decode("utf-16-be", errors="replace"),
+        ]
     if bom_codec is not None:
         bom, codec = bom_codec
         wide_text = data.decode(codec, errors="replace")
@@ -2629,7 +2639,7 @@ def _read_text(path: Path) -> list[str] | None:
             utf16 = "utf-16-le" if bom == codecs.BOM_UTF32_LE else "utf-16-be"
             readings.append(data.decode(utf16, errors="replace"))
         return readings
-    return [data.decode(wide or "utf-8", errors="replace")]
+    return [data.decode("utf-8", errors="replace")]
 
 
 def scan_file(path: Path, rel_posix: str | None = None, *, show_context: bool = False) -> list[str]:
@@ -2675,10 +2685,10 @@ def _name_hits(path: Path, posix: str, where: tuple[str, ...] = ()) -> tuple[lis
         return [f"{path.as_posix()}:0: {reason}"], True
     hits: list[str] = []
     # The NAME is half of what #321 found: one of the two leaked identifiers was a feed module's
-    # filename, and a module need not repeat its own name in its text. Placed before the binary
-    # early-return for the same reason the location rule above is -- a DICOM or PDF sample named with
-    # a site code is exactly as much of a leak as the .py beside it, and _read_text drops binaries
-    # unread. Line 0 because the finding is the file, not a location inside it. Unlike a location-rule
+    # filename, and a module need not repeat its own name in its text. Placed before the content read
+    # for the same reason the location rule above is -- a DICOM or PDF sample named with a site code is
+    # exactly as much of a leak as the .py beside it, and an unreadable file's content is never
+    # read. Line 0 because the finding is the file, not a location inside it. Unlike a location-rule
     # hit this does NOT stop the scan: the content still has to be judged.
     #
     # This one hit necessarily carries the offending string, because the string is the path and every
@@ -2776,8 +2786,8 @@ def _first_match(patterns: tuple[re.Pattern[str], ...], line: str) -> str | None
     return None
 
 
-#: What ``_scan_file`` did with a file's content: read it as text, set it aside unread (binary, or
-#: under a forbidden path), or fail to read it at all.
+#: What ``_scan_file`` did with a file's content: read it as text, set it aside unread (a skipped
+#: path, or under a forbidden path), or fail to read it at all.
 _FileState = Literal["read", "unread", "unreadable"]
 
 
@@ -2788,14 +2798,14 @@ def _scan_file(
     show_context: bool = False,
     where: tuple[str, ...] = (),
 ) -> tuple[list[str], _FileState]:
-    """``scan_file``'s hits, and what became of the file's content. A binary file is judged by its name
-    and location only, so the run must not count it as scanned, and an unreadable one is an instrument
-    failure, not a clean file (BACKLOG #5583)."""
+    """``scan_file``'s hits, and what became of the file's content. A binary file is read as text the
+    ways ``_read_text`` names, and an unreadable one is an instrument failure, not a clean file
+    (BACKLOG #5583)."""
     posix = rel_posix if rel_posix is not None else path.as_posix()
     # The location rule first: a skipped name under docs/security is still a hit (_location_reason).
     if _is_skipped(posix) and _location_reason(posix, where) is None:
         return [], "unread"
-    # LOCATION before content, and deliberately before the binary/unreadable early-return below: a
+    # LOCATION before content, and deliberately before the unreadable early-return below: a
     # forbidden path is a hit whatever its bytes are, and a PDF or an image under docs/security/ is
     # exactly as much of a leak as the markdown beside it. Reported at line 0 because the finding is
     # the path itself and there is no line to point at -- the reason names the file, not a location
@@ -2810,8 +2820,6 @@ def _scan_file(
         why = errno.errorcode.get(exc.errno or 0, type(exc).__name__)
         hits.append(f"{posix}:0: unreadable ({why}), so its content was not scanned (fail closed)")
         return hits, "unreadable"
-    if texts is None:
-        return hits, "unread"
     # Each reading is numbered on its own, so a hit names a line of that reading, never one past
     # its end, and a finding two readings share on one line is reported once (BACKLOG #8244).
     seen: set[str] = set()
@@ -3412,9 +3420,9 @@ def main(argv: list[str]) -> int:
             print(f"scan_forbidden: {why} (fail closed).", file=sys.stderr)
             return 2
 
-    # Only a file whose content was read as text counts as scanned. A binary file is judged by its name
-    # and location only, and an unreadable one fails the run with exit 2; counting either as scanned let
-    # a run whose files were all unread report coverage it did not have (BACKLOG #5583). A directory the
+    # Only a file whose content was read as text counts as scanned; a binary file is read as text too
+    # (_read_text). An unreadable one fails the run with exit 2; counting it as scanned let a run whose
+    # files were all unread report coverage it did not have (BACKLOG #5583). A directory the
     # --path walk could not list is unreadable in the same way.
     try:
         candidates, hits = _candidate_files(paths, path_mode=path_mode)
@@ -3493,19 +3501,19 @@ def main(argv: list[str]) -> int:
     if path_mode:
         print(
             f"scan_forbidden: examined {scanned} file(s) across {len(paths)} named path(s); "
-            f"{unread} more were binary, not regular files, unreadable or under a forbidden path, "
+            f"{unread} more were not regular files, unreadable or under a forbidden path, "
             "so their content was not scanned.",
             file=sys.stderr,
         )
 
-    # A --path scan that examined ZERO files is not a pass: an empty or wrong tree, all-binary content,
-    # or every file under a directory the walk skipped. Refuse rather than report a vacuous clean.
+    # A --path scan that examined ZERO files is not a pass: an empty or wrong tree, or every file
+    # skipped or under a directory the walk skipped. Refuse rather than report a vacuous clean.
     # A hit outranks the refusal: a run whose only file sits under a forbidden path still reports it.
     if path_mode and scanned == 0 and not hits:
         print(
             "scan_forbidden: --path examined ZERO files (all skipped or unread, or empty tree) — refusing "
-            "(fail closed). Check that the path names the tree meant: an empty or all-binary tree, or one "
-            "whose every file sits under a skipped build/venv/dist/… directory, scans nothing.",
+            "(fail closed). Check that the path names the tree meant: an empty tree, or one whose every "
+            "file is skipped or sits under a skipped build/venv/dist/… directory, scans nothing.",
             file=sys.stderr,
         )
         return 2
