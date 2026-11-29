@@ -1,0 +1,550 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""BACKLOG #5609: the Transit cipher keeps the store token it read once at build alive.
+
+The fake Vault below holds one token with a TTL on a clock the test moves. Every Transit call after
+the token's expiry is refused, as Vault refuses a lapsed token, and ``renew-self`` extends it by its
+TTL again. Before the fix nothing renewed the token, so a call made past the first TTL failed.
+
+The renewal runs on a thread of its own (``_TokenRenewal.start``), never on the caller's thread or
+the event loop. ``tests/conftest.py`` turns that thread off for every test, so these tests drive
+``_TokenRenewal.step`` on the clock they move, and start the real thread where the thread itself is
+what they test. No test holds a credential: the hop's token is whatever ``supply_vault_hop`` set,
+and the logging tests read it from the environment only to check that no record carries it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import logging
+import os
+import threading
+import time
+from typing import Any
+
+import pytest
+
+from messagefoundry.config.settings import ServiceSettings, StoreSettings
+from messagefoundry.privilege_check import vault_consumers, vault_hop
+from messagefoundry.privilege_probes import VaultTokenReading
+from messagefoundry.store import crypto_transit
+from messagefoundry.store.crypto import CipherError, CipherUnavailableError
+from messagefoundry.store.crypto_transit import StoreVaultTokenExpired, build_transit_cipher
+from tests.test_crypto_transit import _FakeTransit, _use_fake
+
+#: Text a fake Vault error and reply carry, so a test can show no log record repeats either.
+_REPLY_CANARY = "reply-text-that-must-not-be-logged"
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _Forbidden(Exception):
+    """Stands in for hvac's ``Forbidden``: Vault's answer to a lapsed token."""
+
+
+class _Token:
+    """One Vault token with a TTL on ``clock``. ``ttl`` 0 is a token with no TTL. Each call to a
+    token endpoint records the thread it ran on."""
+
+    def __init__(self, clock: Any, *, ttl: int, renewable: bool) -> None:
+        self.clock = clock
+        self.ttl = ttl
+        self.renewable = renewable
+        self.expires_at: float | None = clock() + ttl if ttl else None
+        self.renewals = 0
+        self.lookups = 0
+        self.threads: set[int] = set()
+
+    def live(self) -> None:
+        if self.expires_at is not None and self.clock() >= self.expires_at:
+            raise _Forbidden(f"permission denied {_REPLY_CANARY}")
+
+    def lookup_self(self) -> dict[str, Any]:
+        self.threads.add(threading.get_ident())
+        self.live()
+        self.lookups += 1
+        left = 0 if self.expires_at is None else int(self.expires_at - self.clock())
+        return {"data": {"ttl": left, "renewable": self.renewable, "id_hint": _REPLY_CANARY}}
+
+    def renew_self(self) -> dict[str, Any]:
+        self.threads.add(threading.get_ident())
+        self.live()
+        if not self.renewable:
+            raise _Forbidden("lease is not renewable")
+        self.renewals += 1
+        self.expires_at = self.clock() + self.ttl
+        return {"auth": {"lease_duration": self.ttl, "renewable": True}}
+
+
+class _ExpiringTransit(_FakeTransit):
+    """The fake Transit, refusing every call once the token has lapsed, and counting calls."""
+
+    def __init__(self, token: _Token) -> None:
+        super().__init__()
+        self.token = token
+        self.calls = 0
+
+    def encrypt_data(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls += 1
+        self.token.live()
+        return super().encrypt_data(**kwargs)
+
+    def decrypt_data(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls += 1
+        self.token.live()
+        return super().decrypt_data(**kwargs)
+
+
+class _Client:
+    def __init__(self, transit: _ExpiringTransit) -> None:
+        self.secrets = type("S", (), {"transit": transit})()
+        self.auth = type("A", (), {"token": transit.token})()
+
+
+def _cipher(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    ttl: int,
+    renewable: bool,
+    clock: Any = None,
+) -> tuple[Any, Any, _Token, _ExpiringTransit]:
+    """A cipher built through ``build_transit_cipher`` on the fake Vault, its renewal on ``clock``
+    (a moved ``_Clock`` when none is given), and the renewal thread NOT started."""
+    clock = _Clock() if clock is None else clock
+    token = _Token(clock, ttl=ttl, renewable=renewable)
+    transit = _ExpiringTransit(token)
+    _use_fake(monkeypatch, transit)
+    # The rate limit is process-global; a fresh one per test, so no earlier warning hides this one.
+    monkeypatch.setattr(crypto_transit, "_logged_at", {})
+    monkeypatch.setattr(crypto_transit, "_build_client", lambda addr, tok, **_: _Client(transit))
+    real = crypto_transit._TokenRenewal
+
+    def renewal(factory: Any) -> Any:
+        return real(factory, clock=clock)
+
+    monkeypatch.setattr(crypto_transit, "_TokenRenewal", renewal)
+    cipher = build_transit_cipher(StoreSettings())
+    return cipher, cipher._token_renewal, token, transit
+
+
+def _hop_token() -> str:
+    token = os.environ.get("MEFOR_STORE_VAULT_TOKEN", "")
+    assert token, "supply_vault_hop names the hop's token"
+    return token
+
+
+def _assert_no_secret_logged(caplog: pytest.LogCaptureFixture) -> None:
+    text = caplog.text + " ".join(str(r.args) for r in caplog.records)
+    assert _hop_token() not in text
+    assert _REPLY_CANARY not in text
+
+
+def test_a_renewable_token_is_renewed_so_calls_past_its_first_ttl_succeed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Red at origin/main: nothing renews the token, so the decrypt at 300 s is refused."""
+    cipher, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=True)
+    clock = token.clock
+    sealed = cipher.encrypt("value")
+    assert renewal.step() == 50  # the lookup: renew once half the TTL has passed
+    for _ in range(6):  # 300 s in all, three TTLs, one renewal step every 50 s
+        clock.now += 50
+        assert renewal.step() == 50
+        assert cipher.decrypt(sealed) == "value"
+    assert token.renewals == 6 and token.lookups == 1
+
+
+def test_no_transit_call_renews_or_looks_up_the_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The renewal never runs on a Transit caller's thread, so a store call never waits on it,
+    however far past due it is. The parked build renewed on the first call after half the TTL."""
+    cipher, _, token, _ = _cipher(monkeypatch, ttl=100, renewable=True)
+    sealed = cipher.encrypt("value")
+    token.clock.now += 60  # past half the TTL
+    assert cipher.decrypt(sealed) == "value"
+    cipher.audit_hmac(b"synthetic row")
+    assert token.lookups == 0 and token.renewals == 0 and not token.threads
+
+
+def test_the_renewal_thread_renews_off_the_calling_thread_and_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real thread on the real clock: a 4 s token is renewed while the event loop runs
+    Transit calls, and every token call ran on the renewal thread, none on the loop's."""
+    cipher, renewal, token, _ = _cipher(monkeypatch, ttl=4, renewable=True, clock=time.time)
+    loop_thread: set[int] = set()
+
+    async def calls() -> None:
+        loop_thread.add(threading.get_ident())
+        sealed = cipher.encrypt("value")
+        deadline = time.monotonic() + 10
+        while token.renewals < 2 and time.monotonic() < deadline:
+            assert cipher.decrypt(sealed) == "value"
+            await asyncio.sleep(0.05)
+
+    thread = renewal.start(cipher)
+    try:
+        asyncio.run(calls())
+    finally:
+        renewal.stop()
+        thread.join(timeout=5)
+    assert token.renewals >= 2, "the renewal thread did not renew a 4 s token within 10 s"
+    assert token.threads == {thread.ident}
+    assert not token.threads & loop_thread
+    assert not thread.is_alive()
+
+
+def test_the_renewal_thread_stops_once_the_cipher_is_collected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cipher, renewal, _, _ = _cipher(monkeypatch, ttl=100, renewable=True, clock=time.time)
+    thread = renewal.start(cipher)
+    del cipher
+    gc.collect()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+
+
+def test_build_starts_the_renewal_thread_when_it_is_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    started: list[object] = []
+    monkeypatch.setattr(crypto_transit, "_RENEW_IN_BACKGROUND", True)
+    monkeypatch.setattr(
+        crypto_transit._TokenRenewal, "start", lambda self, owner: started.append(owner)
+    )
+    _use_fake(monkeypatch)
+    cipher = build_transit_cipher(StoreSettings())
+    assert started == [cipher]
+
+
+def test_a_failed_renewal_is_logged_at_error_by_type_and_tried_again(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger=crypto_transit.log.name)
+    cipher, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=True)
+    clock = token.clock
+    sealed = cipher.encrypt("value")
+    renewal.step()  # the lookup
+    real = token.renew_self
+    calls = {"n": 0}
+
+    def flaky() -> dict[str, Any]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConnectionError(f"vault unreachable {_REPLY_CANARY}")
+        return real()
+
+    monkeypatch.setattr(token, "renew_self", flaky)
+    clock.now += 50
+    assert renewal.step() == 25  # 50 s were left, so the retry comes after half of them
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "renewal failed (ConnectionError)" in errors[0].getMessage()
+    assert "lapses in 50 s" in errors[0].getMessage()
+    _assert_no_secret_logged(caplog)
+    assert cipher.decrypt(sealed) == "value"  # the failure failed no store call
+    clock.now += 25
+    assert renewal.step() == 50
+    assert token.renewals == 1
+    clock.now += 60  # past the first TTL
+    assert cipher.decrypt(sealed) == "value"
+
+
+def test_a_lapsed_token_is_reported_at_error_and_every_call_is_refused_by_name(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Once a lookup past the expiry fails, the store refuses each Transit call itself, naming the
+    lapsed token, and sends nothing to Vault. A decrypt reads as no verdict on the value."""
+    caplog.set_level(logging.WARNING, logger=crypto_transit.log.name)
+    cipher, renewal, token, transit = _cipher(monkeypatch, ttl=100, renewable=True)
+    clock = token.clock
+    sealed = cipher.encrypt("value")
+    renewal.step()
+    monkeypatch.setattr(token, "renew_self", lambda: (_ for _ in ()).throw(_Forbidden("no")))
+    clock.now += 50
+    renewal.step()  # fails, 50 s left
+    assert not renewal.expired
+    clock.now += 60  # past the expiry: the next step looks the token up, and that fails too
+    assert renewal.step() == crypto_transit._RENEW_RETRY_S
+    assert renewal.expired
+    lapsed = [r for r in caplog.records if "has expired" in r.getMessage()]
+    assert [r.levelno for r in lapsed] == [logging.ERROR]
+    assert "lookup-self failed: _Forbidden" in lapsed[0].getMessage()
+    _assert_no_secret_logged(caplog)
+    before = transit.calls
+    with pytest.raises(CipherUnavailableError) as decrypt_refusal:
+        cipher.decrypt(sealed)
+    with pytest.raises(CipherError) as encrypt_refusal:
+        cipher.encrypt("value")
+    with pytest.raises(CipherError):
+        cipher.audit_hmac(b"synthetic row")
+    assert transit.calls == before, "a lapsed token still sent Transit requests"
+    for refusal in (decrypt_refusal, encrypt_refusal):
+        assert "StoreVaultTokenExpired" in str(refusal.value)
+        assert isinstance(refusal.value.__cause__, StoreVaultTokenExpired)
+
+
+def test_a_lapsed_reading_is_lifted_when_the_token_answers_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lookup past the expiry that failed because Vault was unreachable does not refuse calls
+    for good: a later lookup that answers with a TTL lifts the refusal."""
+    cipher, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=True)
+    renewal.step()
+    renewal._expires_at = token.clock.now  # the engine's reading lapsed; Vault's token did not
+    down = {"now": True}
+    real = token.lookup_self
+
+    def unreachable() -> dict[str, Any]:
+        if down["now"]:
+            raise ConnectionError
+        return real()
+
+    monkeypatch.setattr(token, "lookup_self", unreachable)
+    renewal.step()
+    assert renewal.expired
+    with pytest.raises(CipherError):
+        cipher.encrypt("value")
+    down["now"] = False
+    renewal.step()
+    assert not renewal.expired
+    assert cipher.decrypt(cipher.encrypt("value")) == "value"
+
+
+def test_a_token_that_is_not_renewable_is_warned_then_confirmed_lapsed(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger=crypto_transit.log.name)
+    cipher, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=False)
+    assert renewal.step() == 100 + crypto_transit._RENEW_MIN_WAIT_S
+    assert "not renewable and expires in 100 s" in caplog.text
+    token.clock.now += 101
+    renewal.step()
+    assert renewal.expired and token.renewals == 0
+    with pytest.raises(CipherError, match="StoreVaultTokenExpired"):
+        cipher.encrypt("value")
+
+
+def test_a_token_with_no_ttl_ends_the_thread_and_is_never_renewed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cipher, renewal, token, _ = _cipher(monkeypatch, ttl=0, renewable=False)
+    assert renewal.step() is None
+    token.clock.now += 10_000
+    assert cipher.decrypt(cipher.encrypt("value")) == "value"
+    assert token.lookups == 1 and token.renewals == 0
+
+
+def test_a_ttl_of_zero_after_a_known_ttl_reads_as_lapsing_not_as_never_expiring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A token answers ttl 0 in its last second. Mutation: read it as no TTL, which ends the
+    thread and leaves the lapse unreported."""
+    _, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=False)
+    renewal.step()
+    token.clock.now += 99.5  # the lookup rounds the half second left down to 0
+    assert renewal.step() == crypto_transit._RENEW_MIN_WAIT_S
+    token.clock.now += 1
+    renewal.step()
+    assert renewal.expired
+
+
+def test_a_lookup_reply_with_no_ttl_is_logged_and_looked_up_again(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A reply whose ``ttl`` is missing or not an int, as a proxy could answer, is not read as a
+    token that never expires. Mutation: read a missing ttl as no TTL; the thread then ends."""
+    caplog.set_level(logging.WARNING, logger=crypto_transit.log.name)
+    _, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=True)
+    real = token.lookup_self
+    answers = [{"data": {"ttl": "100", "renewable": True}}]
+    monkeypatch.setattr(token, "lookup_self", lambda: answers.pop() if answers else real())
+    assert renewal.step() == crypto_transit._RENEW_RETRY_S
+    assert [r.levelno for r in caplog.records] == [logging.ERROR]
+    assert "answered with no ttl" in caplog.text
+    token.clock.now += 60
+    assert renewal.step() == 20  # 40 s left: renew after half of them
+    token.clock.now += 20
+    renewal.step()
+    assert token.renewals == 1
+
+
+def test_a_failed_first_lookup_is_tried_again_so_renewal_still_starts(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger=crypto_transit.log.name)
+    _, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=True)
+    real = token.lookup_self
+    calls = {"n": 0}
+
+    def flaky() -> dict[str, Any]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConnectionError(_REPLY_CANARY)
+        return real()
+
+    monkeypatch.setattr(token, "lookup_self", flaky)
+    assert renewal.step() == crypto_transit._RENEW_RETRY_S
+    assert not renewal.expired  # nothing was known, so nothing is read as lapsed
+    assert "lookup-self failed (ConnectionError)" in caplog.text
+    _assert_no_secret_logged(caplog)
+    token.clock.now += 60
+    assert renewal.step() == 20
+    token.clock.now += 20
+    renewal.step()
+    assert token.renewals == 1
+
+
+def test_a_client_that_cannot_be_built_is_logged_by_type_and_tried_again(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger=crypto_transit.log.name)
+
+    def refuse() -> Any:
+        raise ValueError(_REPLY_CANARY)
+
+    renewal = crypto_transit._TokenRenewal(refuse, clock=_Clock())
+    assert renewal.step() == crypto_transit._RENEW_RETRY_S
+    assert [r.levelno for r in caplog.records] == [logging.ERROR]
+    assert "could not build a Vault client (ValueError)" in caplog.text
+    assert _REPLY_CANARY not in caplog.text
+
+
+def test_a_renewal_with_no_lease_is_logged_and_the_token_looked_up_again(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger=crypto_transit.log.name)
+    _, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=True)
+    renewal.step()
+    monkeypatch.setattr(token, "renew_self", lambda: {"auth": {}})
+    token.clock.now += 50
+    renewal.step()
+    assert "renewal answered with no lease" in caplog.text
+    lookups = token.lookups
+    token.clock.now += 25
+    renewal.step()
+    assert token.lookups == lookups + 1
+
+
+def test_a_shorter_lease_than_before_is_reported_as_the_max_ttl_nearing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger=crypto_transit.log.name)
+    _, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=True)
+    clock = token.clock
+    renewal.step()
+    leases = iter([100, 40])
+
+    def capped() -> dict[str, Any]:
+        lease = next(leases)
+        token.expires_at = clock.now + lease
+        return {"auth": {"lease_duration": lease, "renewable": True}}
+
+    monkeypatch.setattr(token, "renew_self", capped)
+    clock.now += 50
+    renewal.step()
+    assert "max TTL" not in caplog.text
+    clock.now += 50
+    assert renewal.step() == 20
+    assert "granted 40 s, less than the 100 s before" in caplog.text
+
+
+def test_a_failing_log_handler_does_not_end_the_renewal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=True)
+
+    def broken(*_: object, **__: object) -> None:
+        raise RuntimeError("handler down")
+
+    monkeypatch.setattr(crypto_transit.log, "error", broken)
+    monkeypatch.setattr(token, "lookup_self", lambda: (_ for _ in ()).throw(ConnectionError()))
+    assert renewal.step() == crypto_transit._RENEW_RETRY_S
+
+
+# --- the privilege check ---------------------------------------------------------------------------
+
+
+def test_the_renewal_paths_are_in_the_capabilities_the_probe_asks_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_fake(monkeypatch)
+    required = crypto_transit.transit_cipher_required_capabilities()
+    assert required["auth/token/lookup-self"] == frozenset({"read"})
+    assert required["auth/token/renew-self"] == frozenset({"update"})
+
+
+def test_the_transit_minimal_grant_names_the_token_renewal() -> None:
+    settings = ServiceSettings.model_validate({"store": {"cipher_provider": "vault_transit"}})
+    (consumer,) = vault_consumers(settings)
+    assert "update on auth/token/renew-self when the token is renewable" in consumer.minimal
+
+
+def _reading(
+    required: dict[str, frozenset[str]],
+    capabilities: dict[str, tuple[str, ...]],
+    *,
+    ttl: int | None,
+    renewable: bool | None,
+) -> VaultTokenReading:
+    return VaultTokenReading(
+        looked_up=True,
+        policies=("mefor-store",),
+        ttl=ttl,
+        renewable=renewable,
+        required=required,
+        capabilities=capabilities,
+    )
+
+
+@pytest.mark.parametrize(
+    ("ttl", "renewable", "reported"),
+    [(3600, True, True), (3600, False, False), (0, False, False), (None, None, True)],
+)
+def test_renew_self_is_reported_lacking_only_on_a_token_the_cipher_renews(
+    ttl: int | None, renewable: bool | None, reported: bool
+) -> None:
+    settings = ServiceSettings.model_validate({"store": {"cipher_provider": "vault_transit"}})
+    (consumer,) = vault_consumers(settings)
+    required = {"auth/token/renew-self": frozenset({"update"})}
+    reading = _reading(required, {"auth/token/renew-self": ("deny",)}, ttl=ttl, renewable=renewable)
+    detail = vault_hop(consumer, reading).detail
+    assert ("auth/token/renew-self lacks update" in detail) is reported
+
+
+def test_the_token_own_paths_are_not_a_shared_token_over_grant() -> None:
+    """One token serving the Transit cipher and the connector secrets holds renew-self and
+    lookup-self for both; the secrets hop does not read them as the cipher's grant leaking to
+    it. A Transit path still does."""
+    settings = ServiceSettings.model_validate({"store": {"cipher_provider": "vault_transit"}})
+    (consumer,) = vault_consumers(settings)
+    mine = _reading(
+        {"kv/data/mefor/ad": frozenset({"read"})},
+        {"kv/data/mefor/ad": ("read",)},
+        ttl=3600,
+        renewable=True,
+    )
+    transit_required = {
+        "auth/token/lookup-self": frozenset({"read"}),
+        "auth/token/renew-self": frozenset({"update"}),
+        "transit/encrypt/mefor-data": frozenset({"update"}),
+    }
+    other = _reading(
+        transit_required,
+        {
+            "auth/token/lookup-self": ("read",),
+            "auth/token/renew-self": ("update",),
+            "transit/encrypt/mefor-data": ("update",),
+        },
+        ttl=3600,
+        renewable=True,
+    )
+    detail = vault_hop(consumer, mine, shared={"vault.store": other}).detail
+    assert "auth/token/renew-self" not in detail
+    assert "auth/token/lookup-self" not in detail
+    assert "so it also holds update on transit/encrypt/mefor-data" in detail

@@ -529,6 +529,17 @@ def _no_held_store_pin_refusal() -> None:
         anchors._STORE_PIN_FIRST_CHECKED.clear()  # a release compares with it
 
 
+@pytest.fixture(autouse=True)
+def _no_transit_token_renewal_thread(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Build every Transit cipher without its token renewal thread (BACKLOG #5609). Most fake
+    Vault clients here answer no token endpoint, so a thread would log a failed lookup at ERROR
+    into whichever test is running. The renewal tests drive ``_TokenRenewal.step`` themselves, or
+    start the thread by hand."""
+    from messagefoundry.store import crypto_transit
+
+    monkeypatch.setattr(crypto_transit, "_RENEW_IN_BACKGROUND", False)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _no_libpq_root_certificate_read() -> Iterator[None]:
     """Keep every psqlODBC build off the runner's own libpq root certificate (BACKLOG #3090, step

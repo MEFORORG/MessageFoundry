@@ -560,9 +560,25 @@ class _RecordingTransit:
         return {"data": {"valid": True}}
 
 
+class _RecordingToken:
+    """The token endpoints the Transit cipher's renewal calls (BACKLOG #5609), recorded alike."""
+
+    def __init__(self, transit: _RecordingTransit) -> None:
+        self._paths = transit.paths
+
+    def lookup_self(self) -> dict[str, Any]:
+        self._paths.add("auth/token/lookup-self")
+        return {"data": {"ttl": 60, "renewable": True}}
+
+    def renew_self(self) -> dict[str, Any]:
+        self._paths.add("auth/token/renew-self")
+        return {"auth": {"lease_duration": 60, "renewable": True}}
+
+
 class _TransitClient:
     def __init__(self, transit: _RecordingTransit) -> None:
         self.secrets = type("S", (), {"transit": transit})()
+        self.auth = type("A", (), {"token": _RecordingToken(transit)})()
 
 
 def test_the_kek_paths_are_the_ones_the_key_provider_calls(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -597,6 +613,12 @@ def test_the_transit_paths_are_the_ones_the_cipher_calls(
     cipher.audit_hmac(b"synthetic row")
     # The row seal check (ADR 0217): the one path a seal adds beyond the audit chain's hmac.
     cipher.verify_seal_hmac(cipher.seal_key_name, b"\x00" * 32, "vault:v1:synthetic-mac")
+    # The token renewal (BACKLOG #5609), on this thread rather than its own: a lookup, then a
+    # renewal of the renewable 60 s token.
+    renewal = cipher._token_renewal
+    assert renewal is not None
+    renewal.step()
+    renewal.step()
     assert transit.paths == set(crypto_transit.transit_cipher_required_capabilities())
 
 

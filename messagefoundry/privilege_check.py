@@ -270,6 +270,12 @@ _SELF_READ_GRANT = (
     "serve and this check run"
 )
 
+#: A token's own endpoints, which a provider calls on the token it holds (BACKLOG #5609). One token
+#: serving two hops holds them for both, so a grant on them is not read as one hop's grant leaking
+#: to the other.
+_RENEW_SELF_PATH = "auth/token/renew-self"
+_TOKEN_SELF_PATHS = frozenset({"auth/token/lookup-self", _RENEW_SELF_PATH})
+
 #: Which provider uses a token, and so which paths its probe asks about.
 VaultKind = Literal["kek", "transit", "kv"]
 
@@ -302,7 +308,9 @@ def vault_consumers(settings: ServiceSettings) -> list[VaultConsumer]:
                 "store Transit cipher (token in MEFOR_STORE_VAULT_TOKEN)",
                 "read on transit/keys/<data key> and transit/keys/<audit key>; update on "
                 "transit/encrypt/<data key>, transit/decrypt/<data key>, transit/hmac/<audit key> "
-                "and transit/verify/<audit key>; " + _SELF_READ_GRANT,
+                "and transit/verify/<audit key>; update on auth/token/renew-self when the token is "
+                "renewable and has a TTL, for the cipher's token renewal (BACKLOG #5609), which "
+                "also reads lookup-self; " + _SELF_READ_GRANT,
             )
         )
     elif store.key_provider == "vault":
@@ -393,10 +401,12 @@ def vault_hop(
 
     Over-granted: a ``root`` policy; any capability beyond the one a configured path needs; any
     capability but ``deny`` on an administrative path the engine never calls; or, when ``shared``
-    names other hops that hold the SAME token, any grant on a path only those hops need. One token
+    names other hops that hold the SAME token, any grant on a path only those hops need, except the
+    token's own ``auth/token/lookup-self`` and ``auth/token/renew-self`` (BACKLOG #5609). One token
     serving two hops holds the union of both grants, so each hop holds more than its own least
     grant. A capability the engine needs and the token lacks is reported but is not an over-grant:
-    the engine's own call would fail. Unobservable: any part of the reading could not be made, and
+    the engine's own call would fail. ``auth/token/renew-self`` is not reported as lacking on a
+    token the lookup read as not renewable or as having no TTL, since nothing renews that token. Unobservable: any part of the reading could not be made, and
     no over-grant was seen. Over-grant wins, as it does in the exit code.
 
     **Two classes (ADR 0216, owner ruling 2026-10-04).** The root policy and any grant on an
@@ -434,6 +444,8 @@ def vault_hop(
         got = set(reading.capabilities[path])
         excess = got - needed - {"deny"}  # needed never holds root, so a root grant is excess
         missing = set() if "root" in got else needed - got
+        if path == _RENEW_SELF_PATH and (reading.renewable is False or reading.ttl == 0):
+            missing = set()  # the cipher never renews this token (BACKLOG #5609)
         if excess:
             over.append(f"{path} also grants {_caps(excess)} (needs {_caps(needed)})")
         if missing:
@@ -445,7 +457,7 @@ def vault_hop(
     for other_hop, other in (shared or {}).items():
         for path in other.required:
             extra = set(other.capabilities.get(path, ())) - {"deny"}
-            if path not in reading.required and extra:
+            if path not in reading.required and path not in _TOKEN_SELF_PATHS and extra:
                 over.append(
                     f"the same token serves {other_hop}, so it also holds {_caps(extra)} on {path}"
                 )
