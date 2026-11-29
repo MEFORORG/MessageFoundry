@@ -381,7 +381,8 @@ class UncommittedWriteError(RuntimeError):
 
 
 class AbandonedTransactionError(RuntimeError):
-    """A :func:`_writer_guard` found another block's transaction open and could not roll it back.
+    """A writer found another block's transaction open and could not roll it back
+    (:func:`_roll_back_abandoned`).
 
     The guard refuses the writer rather than run it on a connection that may still hold that
     transaction; the caller's write did not happen (BACKLOG #1803)."""
@@ -427,6 +428,32 @@ def _log_dead_orphans(
     return len(killed)
 
 
+async def _roll_back_abandoned(db: aiosqlite.Connection) -> None:
+    """Roll back a transaction left open on the writer connection ``db``, with the writer lock held.
+
+    The entry check of :func:`_writer_guard`, whose docstring says why a transaction open at that
+    point is abandoned work and why it is rolled back rather than raised, and of
+    :func:`_writer_txn` before a ``BEGIN IMMEDIATE``. There a transaction left open would fail the
+    ``BEGIN`` once, an error the guard's callers never saw (PR 3461 hold, item 7). Raises
+    :class:`AbandonedTransactionError` if the transaction is still open after both rollbacks."""
+    if not db.in_transaction:
+        return
+    log.error(
+        "sqlite: writer lock taken with a transaction still open (a block let go of the lock"
+        " without closing it, or its rollback is still pending); rolling it back so this"
+        " writer neither commits it nor fails for it (BACKLOG #1803)"
+    )
+    if await _unwind_txn(db, role="writer"):
+        raise asyncio.CancelledError
+    if db.in_transaction:
+        await db.rollback()
+    if db.in_transaction:
+        raise AbandonedTransactionError(
+            "the writer connection still holds an abandoned transaction after the entry"
+            " rollback; refusing to run a writer that would join it (BACKLOG #1803)"
+        )
+
+
 @asynccontextmanager
 async def _writer_guard(db: aiosqlite.Connection, lock: asyncio.Lock) -> AsyncIterator[None]:
     """Hold ``lock`` over a SHORT writer and never let the block leave a transaction open.
@@ -464,23 +491,10 @@ async def _writer_guard(db: aiosqlite.Connection, lock: asyncio.Lock) -> AsyncIt
     statements would have. After a failure it most likely fails again, and that error propagates
     before the block runs. If the transaction is somehow still open after it, the guard raises
     :class:`AbandonedTransactionError`. In no case does the block run inside the stranger's
-    transaction, which is the torn write this guard exists to stop."""
+    transaction, which is the torn write this guard exists to stop. The entry check is
+    :func:`_roll_back_abandoned`, which :func:`_writer_txn` also runs before a ``BEGIN IMMEDIATE``."""
     async with lock:
-        if db.in_transaction:
-            log.error(
-                "sqlite: writer lock taken with a transaction still open (a block let go of the lock"
-                " without closing it, or its rollback is still pending); rolling it back so this"
-                " writer neither commits it nor fails for it (BACKLOG #1803)"
-            )
-            if await _unwind_txn(db, role="writer"):
-                raise asyncio.CancelledError
-            if db.in_transaction:
-                await db.rollback()
-            if db.in_transaction:
-                raise AbandonedTransactionError(
-                    "the writer connection still holds an abandoned transaction after the entry"
-                    " rollback; refusing to run a writer that would join it (BACKLOG #1803)"
-                )
+        await _roll_back_abandoned(db)
         try:
             yield
             if db.in_transaction:
@@ -505,7 +519,10 @@ async def _writer_txn(
     read then fails that write with ``SQLITE_BUSY_SNAPSHOT`` rather than wait (BACKLOG #3078 F5).
     The ``asyncio`` lock already serializes this process, so only a block that must decide on a
     read across processes needs it: at least the first-administrator grant, and ``purge_state``,
-    whose read names the keys it evicts (BACKLOG #5734).
+    whose read names the keys it evicts (BACKLOG #5734). Before that ``BEGIN``, a transaction left
+    open on the connection is rolled back as :func:`_writer_guard` rolls it back on entry
+    (:func:`_roll_back_abandoned`), so a writer moved from the guard to ``immediate`` does not fail
+    once where the guard would have recovered (PR 3461 hold, item 7).
 
     **Every writer that opens an EXPLICIT transaction goes through here** — ``execute("BEGIN")``
     appears nowhere else on ``self._db``, and ``tests/test_writer_txn_is_the_only_begin.py`` keeps it
@@ -532,6 +549,8 @@ async def _writer_txn(
     NOTHING, so any path leaving the block between the ``BEGIN`` and the ``COMMIT`` has to
     ``rollback()`` itself first or it leaves the transaction open for the next writer."""
     async with lock:
+        if immediate:
+            await _roll_back_abandoned(db)
         try:
             if immediate:
                 await db.execute("BEGIN IMMEDIATE")
