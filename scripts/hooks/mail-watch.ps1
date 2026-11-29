@@ -178,6 +178,8 @@ try {
     # the next UserPromptSubmit drain, and its frame says it is a wake rather than a prompt's drain.
     $armEvent = [string]$hook.hook_event_name
     $skip = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    # Files the wake drain declined as not this session's; see the drain call below.
+    $notMine = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     if ($armEvent -eq 'UserPromptSubmit') {
         foreach ($oldKey in $oldKeys) { Move-LegacyInbox -Root $root -Key $key -LegacyKey $oldKey }
         if (Test-Path -LiteralPath $inboxDir) {
@@ -224,7 +226,7 @@ try {
             # it, and a one-shot watcher fires at most once anyway.
             $pending = @(Get-ChildItem -LiteralPath $inboxDir -Filter *.json -File -EA SilentlyContinue |
                 Where-Object {
-                    if ($skip.Contains($_.Name)) { return $false }
+                    if ($skip.Contains($_.Name) -or $notMine.Contains($_.Name)) { return $false }
                     if (-not $sessionKey) { return $true }
                     $p = Split-MailFileName -Name $_.Name
                     if (-not $p) { return $false }   # a name we did not mint; the drain will not show it
@@ -239,13 +241,21 @@ try {
                 # hook's stream, and marks the mail only after that write, so a delivery that never
                 # went out leaves nothing marked. Its exit 2 says it wrote one.
                 $names = @($pending | ForEach-Object { $_.Name }) -join '/'
-                $null = ($stdinRaw | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') -Wake -WakeNames $names)
+                $out = ($stdinRaw | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') -Wake -WakeNames $names)
                 # stderr, then exit 2. That pair IS the delivery.
                 if ($LASTEXITCODE -eq 2) { exit 2 }
-                # Nothing deliverable: expired, or addressed to another session sharing this box. Skip
-                # those files and keep watching, so standing mail for someone else cannot spend this
-                # one-shot watcher on every poll of every turn.
-                foreach ($f in $pending) { [void]$skip.Add($f.Name) }
+                # Nothing shown. ONLY a file the drain POSITIVELY names as not this session's mail (for
+                # another session sharing this box, or a duplicate of a stem it shows) leaves the
+                # watch, so standing mail for someone else cannot run the drain on every poll. Anything
+                # else is asked again next poll: a root that did not answer, a drain that timed out or
+                # crashed, a claim a sibling took, mail over the caps. Skipping those would blind this
+                # watcher to that mail for the rest of its window. The cost is a drain run per poll
+                # while such a file stays, a file the drain cannot read included.
+                $answer = $null
+                if ($out) { try { $answer = ($out -join '') | ConvertFrom-Json -EA Stop } catch { } }
+                if ($answer -and $answer.PSObject.Properties['notMine']) {
+                    foreach ($n in @($answer.notMine)) { if ($n -is [string]) { [void]$notMine.Add($n) } }
+                }
             }
         }
         Start-Sleep -Seconds $PollSeconds
