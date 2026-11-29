@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
-"""A throwaway CA and its empty CRL, for the revocation-guard tests. All synthetic.
+"""A throwaway CA, its empty CRL and CRLs that list revoked serials, for the revocation-guard
+tests. All synthetic.
 
 Several revocation-guard test files built this pair by hand (vault BACKLOG #2977 item 12). Those
 that import this module share it now, and each still writes the shapes it needs; other test files
