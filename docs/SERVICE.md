@@ -591,8 +591,9 @@ the store key, and the secrets directory for the rest (see
 **To remove a variable from the machine-wide environment, stop the service, remove it, then
 restart the host.** A service takes its environment from the Service Control Manager, which reads
 the machine-wide environment when Windows starts, so until the host restarts the service may
-still start with the value you removed, and the engine may no longer find it in that registry
-key. Stop the service first because NSSM restarts a refused engine by itself. That Windows
+still start with the value you removed, while the engine no longer finds it in that registry
+key and so no longer refuses it on that ground. Stop the service first because NSSM restarts a
+refused engine by itself, and that restart may start it holding the removed value. That Windows
 behaviour is not measured by this project.
 
 **While a list holds a value `serve` or `supervise` refused, edit it in the registry, never with
@@ -1007,15 +1008,18 @@ NSSM environment.
 > Each one's settings and preconditions are in [CONFIGURATION.md](CONFIGURATION.md), under
 > [`[store]`](CONFIGURATION.md#store--message-store--db) and
 > [`[secrets]`](CONFIGURATION.md#secrets--connector-secretprovider-selection). For any other source, such as
-> Windows Credential Manager or Azure Key Vault via a **managed identity**, have your provisioning
-> tool write each secret the secrets directory supplies into that directory, under the rules
-> [CONFIGURATION.md](CONFIGURATION.md#the-secrets-directory-mefor_secrets_directory) states, among
-> them that a file is created there rather than moved in. The store key does not go there: mint
-> its DPAPI key file on the host with `messagefoundry protect-key`, as
+> Windows Credential Manager or Azure Key Vault via a **managed identity**, put each secret the
+> secrets directory supplies into that directory, created there rather than moved in, as
 > [Protect the store encryption key at rest](#protect-the-store-encryption-key-at-rest-wp-11d)
-> says. A credential the directory does not supply, such as one behind a
-> `[secrets].provider = "env"` reference, has no protected channel from such a source; use
-> `[secrets].provider = "vault"` for it. **Do not export a secret from a service-start wrapper.**
+> says. Who may write which file there, with narrower rules for a Vault token, is in
+> [CONFIGURATION.md](CONFIGURATION.md#the-secrets-directory-mefor_secrets_directory). A file
+> changes only when it is rewritten, so after a rotation at the source, rewrite it and restart
+> the service. The store key does not go there: protect it into a DPAPI key file on the host with
+> `messagefoundry protect-key`, which reads a key you already hold from
+> `MEFOR_STORE_ENCRYPTION_KEY` in the shell that runs it; `--generate` mints a new one. A credential
+> behind a `[secrets].provider = "env"` reference is not read from the directory; the
+> [SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#store_key_in_service_environment-service_environment_unobservable-and-secret_in_service_environment-secrets-in-the-windows-services-environment)
+> section says how to supply it instead. **Do not export a secret from a service-start wrapper.**
 > It lands in the engine's environment; what the engine reads, names and refuses there, and what
 > it cannot check, is in
 > [SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#store_key_in_service_environment-service_environment_unobservable-and-secret_in_service_environment-secrets-in-the-windows-services-environment).

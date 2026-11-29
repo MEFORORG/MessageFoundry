@@ -2763,8 +2763,9 @@ count is above `0` (vault BACKLOG #2613).
   the first reading an app built without them takes.
 - **How to clear them:** remove each variable the entry names or counts from the registry value
   it names, NSSM's list or the service's own `Environment` value, and from the machine-wide
-  environment. After a removal from the machine-wide environment, restart the host as
-  [SERVICE.md](SERVICE.md#start--stop--status) says. Keep the
+  environment. For the machine-wide environment, stop the service, remove the variable, then
+  restart the host, as [SERVICE.md](SERVICE.md#start--stop--status) says in its paragraph on
+  that environment. Keep the
   store key in a DPAPI-protected key file. Let NSSM start the interpreter directly.
 - **`secret_from_outside_service_lists`: another engine secret reaches the service from outside
   its lists.** An engine secret other than a store key is in the engine's own environment, the
@@ -2776,7 +2777,8 @@ count is above `0` (vault BACKLOG #2613).
   `python.exe` wrapper's, is named here and not refused. A store key from outside the lists is named as
   `store_key_in_service_environment` and not refused. The rule each follows is stated once, in
   the `messagefoundry/serviceenv.py` module docstring. Move it to the secrets directory and
-  remove it from where it is set (vault BACKLOG #2595).
+  remove it from where it is set, in the order *How to clear them* gives for the machine-wide
+  environment (vault BACKLOG #2595).
 - **Not covered**, at least: a service host other than NSSM, an `nssm.exe` under another name,
   a variable named by a `[secrets].provider = "env"` reference, whose name only your config
   knows, unless that name starts with `MEFOR_VALUE_`, and a `MEFOR_VALUE_*` variable that
