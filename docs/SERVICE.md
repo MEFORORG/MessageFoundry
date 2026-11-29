@@ -588,12 +588,12 @@ in the machine-wide environment's registry key, where the engine could read that
 key file for
 the store key, and the secrets directory for the rest (see
 [Protect the store encryption key at rest](#protect-the-store-encryption-key-at-rest-wp-11d)).
-**After you remove a variable from the machine-wide environment, restart the host before you
-start the service again.** A service takes its environment from the Service Control Manager,
-which reads the machine-wide environment when Windows starts, so until the host restarts the
-service may still start with the value you removed, and the engine, no longer finding it in
-that registry key, names it rather than refusing it. That Windows behaviour is not measured by
-this project.
+**To remove a variable from the machine-wide environment, stop the service, remove it, then
+restart the host.** A service takes its environment from the Service Control Manager, which reads
+the machine-wide environment when Windows starts, so until the host restarts the service may
+still start with the value you removed, and the engine may no longer find it in that registry
+key. Stop the service first because NSSM restarts a refused engine by itself. That Windows
+behaviour is not measured by this project.
 
 **While a list holds a value `serve` or `supervise` refused, edit it in the registry, never with
 `nssm get` or `nssm set`.** `nssm get` prints every value in the list, and `nssm set` takes the
@@ -1006,18 +1006,20 @@ NSSM environment.
 >
 > Each one's settings and preconditions are in [CONFIGURATION.md](CONFIGURATION.md), under
 > [`[store]`](CONFIGURATION.md#store--message-store--db) and
-> [`[secrets]`](CONFIGURATION.md#secrets--connector-secretprovider-selection). For any other source, have your
-> provisioning tool create the secret as a file in the service's secrets directory, one file per
-> setting named as its variable, as
+> [`[secrets]`](CONFIGURATION.md#secrets--connector-secretprovider-selection). For any other source, such as
+> Windows Credential Manager or Azure Key Vault via a **managed identity**, have your provisioning
+> tool write each secret the secrets directory supplies into that directory, under the rules
+> [CONFIGURATION.md](CONFIGURATION.md#the-secrets-directory-mefor_secrets_directory) states, among
+> them that a file is created there rather than moved in. The store key does not go there: mint
+> its DPAPI key file on the host with `messagefoundry protect-key`, as
 > [Protect the store encryption key at rest](#protect-the-store-encryption-key-at-rest-wp-11d)
-> says, or place the DPAPI key file the same way. That covers Windows Credential Manager, Azure Key
-> Vault via a **managed identity**, and any credential with no reference field that the directory
-> supplies: an engine secret setting or a `MEFOR_VALUE_*` value. **Do not export it from a
-> service-start wrapper instead.** That puts the secret in the engine's environment, which the
-> engine names as a loosening, or under a wrapper it cannot place, such as `cmd.exe`, cannot
-> check at all
-> ([SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#store_key_in_service_environment-service_environment_unobservable-and-secret_in_service_environment-secrets-in-the-windows-services-environment)). An AD **gMSA** has no
-> secret to export: for the SQL Server store, run the service as the gMSA with
+> says. A credential the directory does not supply, such as one behind a
+> `[secrets].provider = "env"` reference, has no protected channel from such a source; use
+> `[secrets].provider = "vault"` for it. **Do not export a secret from a service-start wrapper.**
+> It lands in the engine's environment; what the engine reads, names and refuses there, and what
+> it cannot check, is in
+> [SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#store_key_in_service_environment-service_environment_unobservable-and-secret_in_service_environment-secrets-in-the-windows-services-environment).
+> An AD **gMSA** has no secret to supply: for the SQL Server store, run the service as the gMSA with
 > `[store].auth = "integrated"`, as the walkthrough linked above describes.
 
 ### Lock down the config directory (CONFIG-2)

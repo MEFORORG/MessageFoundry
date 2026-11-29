@@ -2763,7 +2763,8 @@ count is above `0` (vault BACKLOG #2613).
   the first reading an app built without them takes.
 - **How to clear them:** remove each variable the entry names or counts from the registry value
   it names, NSSM's list or the service's own `Environment` value, and from the machine-wide
-  environment. Keep the
+  environment. After a removal from the machine-wide environment, restart the host as
+  [SERVICE.md](SERVICE.md#start--stop--status) says. Keep the
   store key in a DPAPI-protected key file. Let NSSM start the interpreter directly.
 - **`secret_from_outside_service_lists`: another engine secret reaches the service from outside
   its lists.** An engine secret other than a store key is in the engine's own environment, the
