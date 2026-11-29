@@ -15,12 +15,18 @@ from __future__ import annotations
 
 import inspect
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from types import MappingProxyType
 
 #: ``urlsplit`` without its ``functools.lru_cache`` layer, so a split here adds no key to the
 #: process-wide cache (vault BACKLOG #3454, #5287). ``transports/proxy_address.py`` says what that
 #: does and does not keep out of the cache.
 UNCACHED_URLSPLIT: Callable[[str], urllib.parse.SplitResult] = inspect.unwrap(urllib.parse.urlsplit)
+
+#: The port urllib dials for an ``http`` or ``https`` URL that names none, as one shared table
+#: (BACKLOG #5528), which at least ``config.settings``, ``config.wiring`` and ``transports.egress``
+#: read, with ``config.tls_probe``.
+HTTP_DEFAULT_PORTS: Mapping[str, int] = MappingProxyType({"http": 80, "https": 443})
 
 # WP-L3-09 (ASVS 4.2.5): bound the resolved outbound URL at construction. ``transports/rest.py``
 # bounds the header values beside it and says why 8 KiB.

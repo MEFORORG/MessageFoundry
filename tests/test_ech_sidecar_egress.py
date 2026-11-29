@@ -16,6 +16,7 @@ refuses an ECH connection even under ``[security].block_unlisted_outbound = fals
 from __future__ import annotations
 
 import logging
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -23,10 +24,20 @@ import pytest
 from pydantic import ValidationError
 
 from messagefoundry.config.models import ConnectorType, Destination
-from messagefoundry.config.settings import EgressSettings, ServiceSettings, load_settings
+from messagefoundry.config.settings import (
+    EgressSettings,
+    ServiceSettings,
+    load_settings,
+    pinned_host_port,
+)
 from messagefoundry.config.wiring import WiringError
-from messagefoundry.transports.egress import check_egress_allowed, http_dial_port
+from messagefoundry.transports.egress import (
+    check_egress_allowed,
+    ech_sidecar_dialled,
+    http_dial_port,
+)
 from messagefoundry.transports.rest import RestDestination
+from messagefoundry.urlscreen import HTTP_DEFAULT_PORTS
 from tests._egress_policy import permitting
 
 _PARTNER = "https://partner.example.org/api"
@@ -388,3 +399,103 @@ def test_an_env_entry_with_no_port_is_refused_at_load(tmp_path: Path) -> None:
     """The load-time validator runs on the environment's value too, not only on the file's."""
     with pytest.raises(ValueError, match=r"allowed_ech_sidecar"):
         _load_env(tmp_path, "127.0.0.1")
+
+
+# --- BACKLOG #5528 items 7, 9, 14, 18, 21, 22, 23 and 30(a) (batch 20029) ------------------------
+
+
+def test_an_unlisted_refusal_names_a_loopback_host_behind_an_encoded_at() -> None:
+    """Items 7 and 21: the refusal printed the host through url_host_label, which withholds it
+    with a credential note when the path holds an encoded '@'. The resolver has already read that
+    host as loopback, so the refusal names it."""
+    with pytest.raises(WiringError) as caught:
+        check_egress_allowed(_ech("http://127.0.0.1:6379/a%40b"), _egress("127.0.0.1:8123"))
+    text = str(caught.value)
+    assert "host '127.0.0.1' at port 6379 is not in" in text
+    assert "a%40b" not in text
+
+
+def test_the_gate_reads_the_sidecar_without_urllibs_split_cache() -> None:
+    """Item 30(a): the refusal path read the sidecar through the cached urlsplit, so a refused
+    sidecar URL became a key in urllib's process-wide cache."""
+    cached = urllib.parse.urlsplit
+    cached.cache_clear()  # type: ignore[attr-defined]
+    egress = _egress("127.0.0.1:8123")
+    with pytest.raises(WiringError):
+        check_egress_allowed(_ech("http://127.0.0.1:6380/cache-probe-a"), egress)
+    size = cached.cache_info().currsize  # type: ignore[attr-defined]
+    # A second, different sidecar URL: the partner URL's split is a hit, so any new key is the
+    # sidecar's, however the code that split it bound the cached function.
+    with pytest.raises(WiringError):
+        check_egress_allowed(_ech("http://127.0.0.1:6380/cache-probe-b"), egress)
+    assert cached.cache_info().currsize == size  # type: ignore[attr-defined]
+    # Positive control for the probe: a cached split of a new sidecar URL does add a key.
+    cached("http://127.0.0.1:6380/cache-probe-c")
+    assert cached.cache_info().currsize == size + 1  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize(
+    ("entry", "reason"),
+    [
+        ("sidecar.example.org:8123", "a host that is not this machine's loopback"),
+        ("10.0.0.5:8123", "a host that is not this machine's loopback"),
+        (":8123", "names no host, or"),
+        ("127.0.0.1:0", "names no port from 1 to 65535"),
+        ("127.0.0.1:99999", "names no port from 1 to 65535"),
+        ("127.0.0.1", "names no port from 1 to 65535"),
+        # A non-ASCII space (U+00A0) beside the port is refused, not stripped as ASCII space is.
+        ("127.0.0.1:\u00a08123", "names no port from 1 to 65535"),
+        ("\u00a0127.0.0.1:8123", "a host that is not this machine's loopback"),
+        ("[127.0.0.1]:8123", "puts a host that is not an IPv6 address in brackets"),
+        ("::1:8123", "has a ':' in its host"),
+        ("http://127.0.0.1:8123", "has a ':' in its host"),
+    ],
+)
+def test_the_load_refusal_names_which_half_of_the_entry_is_wrong(entry: str, reason: str) -> None:
+    """Item 14: the refusal said "is not a loopback 'host:port'" even when the host was loopback
+    and only the port was wrong."""
+    with pytest.raises(ValidationError) as caught:
+        EgressSettings(allowed_ech_sidecar=[entry])
+    assert reason in str(caught.value)
+
+
+def test_space_around_the_entrys_port_is_read_as_around_its_host() -> None:
+    """Item 22: whitespace was stripped around the host but not the port, so ``127.0.0.1: 8123``
+    was refused while ``127.0.0.1 :8123`` loaded."""
+    assert pinned_host_port("127.0.0.1: 8123") == pinned_host_port("127.0.0.1 :8123")
+    assert pinned_host_port("127.0.0.1: 8123") == ("127.0.0.1", 8123)
+    check_egress_allowed(_ech("http://127.0.0.1:8123"), _egress("127.0.0.1 : 8123"))
+
+
+def test_one_default_port_table() -> None:
+    """Item 9: the egress gate, the settings origin check and the wiring origin reader each held
+    their own copy of the http/https default-port table."""
+    from messagefoundry.config import settings, tls_probe, wiring
+    from messagefoundry.transports import egress
+
+    assert dict(HTTP_DEFAULT_PORTS) == {"http": 80, "https": 443}
+    for module in (settings, wiring, egress, tls_probe):
+        assert module.HTTP_DEFAULT_PORTS is HTTP_DEFAULT_PORTS, module.__name__
+        assert not hasattr(module, "_HTTP_DEFAULT_PORTS"), module.__name__
+        assert not hasattr(module, "_DEFAULT_PORTS"), module.__name__
+
+
+@pytest.mark.parametrize(
+    ("sidecar", "dialled"),
+    [
+        ("http://127.0.0.1:8123", ("127.0.0.1", 8123)),
+        ("http://127.0.0.1", ("127.0.0.1", 80)),
+        ("https://LOCALHOST/svc", ("localhost", 443)),
+        ("http://[0:0:0:0:0:0:0:1]:8123", ("::1", 8123)),
+        ("http://[::ffff:127.0.0.1]:8123", ("127.0.0.1", 8123)),
+        ("http://sidecar.example.org:8123", None),
+        ("ftp://127.0.0.1:8123", None),
+        ("http://127.0.0.1:notaport", None),
+    ],
+)
+def test_the_dialled_sidecar_address_is_derived_once(
+    sidecar: str, dialled: tuple[str, int] | None
+) -> None:
+    """Items 18 and 23: the gate built ``[host]:port`` by hand and parsed it back, and the test
+    policy re-derived the same address. Both now read ech_sidecar_dialled, which never raises."""
+    assert ech_sidecar_dialled(sidecar) == dialled
