@@ -227,6 +227,20 @@ DENIED: list[tuple[str, str, str, str]] = [
         "Bash",
         "worktree remove",
     ),
+    # Review round 754f52048c.
+    ("git config --remove-section --file .git/config core", "primary", "Bash", "changing 'core'"),
+    (
+        "if true; then GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0={h} GIT_CONFIG_VALUE_0=/nope git commit -m x; fi",
+        "primary",
+        "Bash",
+        "SHARED git",
+    ),
+    (
+        "env -u FOO GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0={h} GIT_CONFIG_VALUE_0=/nope git commit -m x",
+        "primary",
+        "Bash",
+        "SHARED git",
+    ),
     # #8240 item 50: a `config` word inside a `-c` value hid the `-C` after it.
     ("git -c foo.config=1 -C '{p}' config {k}", "outside", "Bash", "SHARED git"),
 ]
@@ -267,6 +281,7 @@ ALLOWED: list[tuple[str, str, str]] = [
     ("git -c foo.config=1 log", "primary", "Bash"),
     # Removing the aliases cannot redirect a command, so it is not refused.
     ("git config --remove-section alias", "primary", "Bash"),
+    ("git config --rename-section alias aliases-old", "primary", "Bash"),
     # A mention of the variable that is no assignment sets nothing (review round 4759b9781c).
     ("grep -rn GIT_CONFIG_KEY_0={h} tests && git diff --stat", "primary", "Bash"),
     ("echo GIT_CONFIG_KEY_0={h}; git status", "primary", "Bash"),

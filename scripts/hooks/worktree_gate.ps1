@@ -1226,9 +1226,14 @@ function Test-TrueSeparatorIn([string]$Text) {
 #     user.name=$(git config user.name) config <key>`, where the inner `config` anchored the disarm
 #     match; `git --git-dir='<p>/.git' -c user.name=$( git log -1) config <key>`; the same behind
 #     `GIT_DIR='<p>/.git'`). The inner invocations are judged by the earlier strings.
+#   * A WORD THE SHELL JOINS, AN ENVIRONMENT `-c`, AND THE JOINED OUTER TEXT (BACKLOG #5588,
+#     #5655 step 7). Get-JoinedWordsReading's string, the environment reading's, and the joined
+#     reading of the outer string; each says what it reads at its own call below, and
+#     tests/test_worktree_gate_shell_words.py holds their measured rows.
 #
-# COST: each string is a full pass of the four rules, and a command can yield up to eleven (the
-# command, the rewrite, eight hoists, the outer reading). A hoist carries the text before its cut, so a
+# COST: each string is a full pass of the four rules, and a command can yield up to fourteen (the
+# command, the rewrite, the joined and environment readings, eight hoists, the outer reading and
+# its joined reading; eleven before BACKLOG #5588 and #5655 step 7 added three). A hoist carries the text before its cut, so a
 # pass re-reads that text and re-asks git about the invocations in it; Invoke-GitRead's note says
 # which answers it keeps. A hoist is not cut down to its own segment: the text before it carries the
 # chdir and the assignments the hoist exists to read (`cd <p> && echo $(date); git -C <o> log $(git
@@ -1677,8 +1682,8 @@ function Get-AddedCommandReadings([string]$Cmd, [string]$Convention) {
     # GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n>, and GIT_CONFIG_PARAMETERS, as `-c` overrides, so
     # `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/nope git commit` in the
     # primary was ALLOWED on origin/main 2c5ee633840, in each host's spelling. An assignment to one of
-    # them is read where it can set the variable: at the start of a command after other assignments,
-    # as an argument of `env`, `export`, `declare`, `typeset`, `readonly`, `local` or `set`, quoted or
+    # them is read where it can set the variable, at least: at the start of a command after other assignments,
+    # after `then`, `do`, `else`, `elif`, `!` or `time`, as an argument of `env` (after its options), `export`, `declare`, `typeset`, `readonly`, `local` or `set`, quoted or
     # not, and as PowerShell's `$env:` or `${env:}`. Where its value, with quotes and escapes dropped,
     # names a key on rule 3c's disarm list, every `git` word after it, path-qualified or inside a
     # quoted payload included, is spelled `git -c <key>=`, so rule 3c judges the `-c` git would apply.
@@ -1689,7 +1694,7 @@ function Get-AddedCommandReadings([string]$Cmd, [string]$Convention) {
     # an allow.
     $envCfg = $null
     $envKey = $null
-    $envHits = [regex]::Matches($named, '(?<=(?:^|[;&|(){}\r\n`]|\b(?:env|export|declare|typeset|readonly|local|set)\b)[ \t]*(?:(?:-\S+|[A-Za-z_]\w*=\S*|''[^''\r\n]*''|"[^"\r\n]*")[ \t]+)*[''"]?|\$\{?env:)GIT_CONFIG_(?:KEY_\d+|PARAMETERS)\}?[''"]?[ \t]*=[ \t]*(?<val>(?:"[^"\r\n]*"|''[^''\r\n]*''|[^\s;&|"''])*)',
+    $envHits = [regex]::Matches($named, '(?<=(?:^|[;&|(){}\r\n`!]|\b(?:then|do|else|elif|time|export|declare|typeset|readonly|local|set)\b|\benv\b(?:[ \t]+[^\s;&|]+)*?)[ \t]*(?:(?:-\S+|[A-Za-z_]\w*=\S*|''[^''\r\n]*''|"[^"\r\n]*")[ \t]+)*[''"]?|\$\{?env:)GIT_CONFIG_(?:KEY_\d+|PARAMETERS)\}?[''"]?[ \t]*=[ \t]*(?<val>(?:"[^"\r\n]*"|''[^''\r\n]*''|[^\s;&|"''])*)',
                                 [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
     if ($envHits.Count -gt 0) {
         $envMap = Get-QuoteStateMap $named $Convention
@@ -4684,6 +4689,19 @@ if ($tool -in @("Bash", "PowerShell")) {
     # whose every exit is a `continue` or a deny, so judging more matches can only add a deny.
     # `git config alias.lg log ; git -C '<primary>' config core.hooksPath /nope` was allowed, because the
     # harmless alias write was the only match this rule read.
+    # Rule 3c's section patterns (#8240 item 48), built once; the note in the segment loop below says
+    # what they read. An option may take one value (`--file <path>`). A rename's FIRST name is judged
+    # for core, include and includeIf, and its second for those and alias: moving the aliases away
+    # redirects nothing, as removing them does not.
+    $secEnd = '(?=[\s|;&)}<>]|$)'
+    $secWord = '[^\s|;&)}<>-][^\s|;&)}<>]*'
+    $secOpt = "(?:\s+-[^\s|;&)}<>]*(?:\s+$secWord)??)*"
+    $secIncl = "include$secEnd|includeif\.[^\s|;&)}<>]*"
+    $secPatterns = foreach ($anchor in @('\bconfig\b[^|;&]*?\s', '(?<!\S)config\s(?:[^|;&]*?\s)?')) {
+        "(?<via>$anchor(?:--rem[\w-]*|remove-section)$secOpt\s+)(?<key>core$secEnd|$secIncl)(?<rest>[^|;&]*)"
+        "(?<via>$anchor(?:--ren[\w-]*|rename-section)$secOpt\s+)(?<key>core$secEnd|$secIncl)(?<rest>[^|;&]*)"
+        "(?<via>$anchor(?:--ren[\w-]*|rename-section)$secOpt\s+$secWord$secOpt\s+)(?<key>(?:core|alias)$secEnd|$secIncl)(?<rest>[^|;&]*)"
+    }
     $disarms = foreach ($seg in (Get-ScannableSegments $cmd (Get-HostConvention $tool))) {
         if ($seg.Scan -cnotmatch $gitInvocation) { continue }
         $first = $true
@@ -4711,20 +4729,11 @@ if ($tool -in @("Bash", "PowerShell")) {
         # with no danger key ever written; both were ALLOWED on origin/main 2c5ee633840. git spells them
         # `--remove-section`/`--rename-section`, takes a unique prefix (`--rem`, `--ren`) and options in
         # any order, and since 2.46 also `remove-section`/`rename-section`. Removing `core`, `include`
-        # or an `includeIf` section is judged, and a rename to or from those or `alias`. The section is
+        # or an `includeIf` section is judged, and a rename as the note on $secPatterns says. The section is
         # read as $badKey. Each match is judged only where a git word owns it, as a later match above
         # is, and AFTER every match above, so none of those loses its place as the first. The `config`
         # word is read both as `\bconfig\b` and as a word of its own; the next loop says why. Not read,
-        # at least: a section name the scan blanks or splits, and an option value between the mode and
-        # the name.
-        $secEnd = '(?=[\s|;&)}<>]|$)'
-        $secOpt = '(?:\s+-[^\s|;&)}<>]*)*'
-        $secWord = '[^\s|;&)}<>-][^\s|;&)}<>]*'
-        $secIncl = "include$secEnd|includeif\.[^\s|;&)}<>]*"
-        $secPatterns = foreach ($anchor in @('\bconfig\b[^|;&]*?\s', '(?<!\S)config\s(?:[^|;&]*?\s)?')) {
-            "(?<via>$anchor(?:--rem[\w-]*|remove-section)$secOpt\s+)(?<key>core$secEnd|$secIncl)(?<rest>[^|;&]*)"
-            "(?<via>$anchor(?:--ren[\w-]*|rename-section)$secOpt(?:\s+$secWord$secOpt)??\s+)(?<key>(?:core|alias)$secEnd|$secIncl)(?<rest>[^|;&]*)"
-        }
+        # at least: a section name the scan blanks or splits, and an option that takes more than one value.
         $secSeen = [System.Collections.Generic.HashSet[int]]::new()
         foreach ($pat in $secPatterns) {
             foreach ($m in [regex]::Matches($seg.Scan, $pat, [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)) {
