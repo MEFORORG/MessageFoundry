@@ -1482,10 +1482,11 @@ first attempt still deletes it. It leaves any other file in place and warns, and
 one the same way when its first delete did not work. Later takes time out until that file goes. To clear
 it (on any doubt, leave it):
 
-1. Read the file that the warning names, and note its text and `LastWriteTime`.
-2. If it names a pid and a host you can check, run `Get-Process -Id <pid>` on that host. If that finds a
-   process, wait for it to end, even if it is the process that warned. If it never ends, the pid may
-   have been reused, so let step 3 decide.
+1. Read the file that the warning names, and note its text and `LastWriteTime`. Go on only once you can
+   read it: wait if something has it open, or fix its permissions.
+2. If it names a pid and a host, run `Get-Process -Id <pid>` on that host. If that finds a process, wait
+   for it to end, even if it is the process that warned, unless its `StartTime` is later than the file's
+   `at=` time, which means the pid was reused. Where you cannot check that pid or host, step 3 decides.
 3. Always go on only when nothing on any machine that uses this clone is running what the lock guards. A
    holder can die and leave its `git` still running. For `worktree-add.lock`, look for `git worktree add`
    and for `new.ps1`, which `spawn.ps1` and `rescue.ps1` also run.
@@ -1493,7 +1494,7 @@ it (on any doubt, leave it):
    holder may have it, so start again. Otherwise delete it there, with that machine's name as `<HOST>`:
 
    ```powershell
-   if ([Environment]::MachineName -ne '<HOST>') { Write-Host "STOP     this must run on <HOST>, but this is $([Environment]::MachineName); nothing ran" } else { Remove-Item -LiteralPath '<path>' }
+   if ([Environment]::MachineName -ne '<HOST>') { Write-Host "STOP     this must run on <HOST>, but this is $([Environment]::MachineName); nothing ran" } else { Remove-Item -LiteralPath '<path>' -Force }
    ```
 
 **Cross-session staging guard.** A `PreToolUse` hook in the tracked `.claude/settings.json`

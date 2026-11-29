@@ -120,9 +120,10 @@ function Remove-CoordLockFile([string]$Path, [string]$Wrote, [switch]$Partial) {
     $first = $true
     $judged = $null
     while ($true) {
-        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'gone' }
+        $check = -not ($Partial -and $first)
+        if ($check -and -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'gone' }
         $bytes = Read-CoordLockBytes $Path
-        if ($null -ne $bytes -and -not ($Partial -and $first)) {
+        if ($check -and $null -ne $bytes) {
             $text = [System.Text.Encoding]::UTF8.GetString($bytes)
             # $Wrote is tested first because no record arrives as '', which an empty file would match.
             # Equals, because -ceq ignores NUL.
@@ -349,7 +350,7 @@ function Exit-CoordLock {
         "Exit-CoordLock: left the lock at '$path' alone: $why, and it could not be confirmed as the lock " +
         "being released. Remove it only after confirming that ${proof}nothing on any machine that uses " +
         "this clone is running what it guards. docs/WORKTREES.md, 'Creating a worktree is serialised', " +
-        "has the steps."
+        "has the steps, including for a pid or host you cannot check."
     }
     else {
         "Exit-CoordLock: could not remove the lock at '$path'. If no session is inside its critical " +

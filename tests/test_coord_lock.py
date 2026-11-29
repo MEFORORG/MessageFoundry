@@ -1014,6 +1014,9 @@ def test_a_release_whose_record_is_stale_keeps_a_lock_whose_pid_or_host_differs(
     assert "LEFT" in proc.stdout, out
     assert "left the lock" in out, out
     assert "only after confirming that pid" in out, out
+    assert "and that nothing on any machine" in out, out
+    assert "a pid or host you cannot check" in out, out
+    assert "Remove-Item" not in out, out
     assert _lock_file(repo).read_text(encoding="utf-8").endswith("at=2026-07-29T00:00:00.0000000Z")
 
 
@@ -1118,6 +1121,20 @@ def test_a_failed_write_cleanup_removes_a_zero_filled_file(repo: Path, shell: st
     assert not _lock_file(repo).exists(), "the orphaned lock would wedge every later caller"
     following = acquire(repo)
     assert "ACQUIRED" in following.stdout, following.stderr
+
+
+def test_a_failed_write_cleanup_deletes_before_any_check_can_fail(repo: Path) -> None:
+    """Main deleted without looking first, so a failed look must not leave the file."""
+    script = (
+        f". '{LOCK}'; {_ZERO_FILLING_STREAM}\n"
+        "function Open-CoordLockFile([string]$Path) { New-Object B6ZeroFillingStream $Path }\n"
+        "function Test-Path { throw [UnauthorizedAccessException]::new('simulated') }\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}'; Write-Output 'ACQUIRED'"
+    )
+    proc = _pwsh(script, timeout=60)
+    assert "ACQUIRED" not in proc.stdout, proc.stdout
+    assert "simulated zero-filled write" in proc.stderr, proc.stderr
+    assert not _lock_file(repo).exists(), "the orphaned lock would wedge every later caller"
 
 
 def test_a_failed_write_cleanup_retry_keeps_a_lock_that_took_its_files_place(repo: Path) -> None:
