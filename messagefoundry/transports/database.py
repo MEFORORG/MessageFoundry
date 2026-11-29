@@ -1352,8 +1352,7 @@ def _capath_entry_clear(path: str, name: str) -> bool:
     """Whether the ``sslcapath`` entry ``name``, at ``path`` in a folder whose own walk cleared it,
     is clear. A link, an entry the probe cannot read, a name holding a ``:`` and one ending in a
     space or a dot take the full walk (:func:`_path_verdict`). Any other entry is cleared by one
-    ``lstat`` rather than a walk from the volume root, so the walk's checks do not run on it, at
-    least its refusal of a DOS device name in the entry or its folder (not yet closed)."""
+    ``lstat`` rather than a walk from the volume root, so the walk's checks do not run on it."""
     if ":" not in name and not name.endswith((" ", ".")):
         try:
             kind, _target = _win_probe(path)

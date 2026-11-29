@@ -2333,7 +2333,7 @@ running, so what the build's checks would refuse of a path that leads to another
 build is refused there as a setting.
 The check is defence in depth, not a guarantee. It misses at least: links to some object paths;
 paths that change after a check, an entry added to an `SSLCAPATH` folder included; who can write
-an `SSLCAPATH` folder; a DOS device name in an `SSLCAPATH` entry or its folder (not yet closed);
+an `SSLCAPATH` folder; a DOS device name in an `SSLCAPATH` entry or its folder;
 and, on POSIX, anything beyond the spelling. The owner, 2026-11-03,
 accepted two of these as recorded limits: a path that changes after a check, which also leaves
 the anchor check below a swap window, and the contents of an `SSLCAPATH` folder, which that
