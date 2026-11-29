@@ -36,6 +36,7 @@ from collections.abc import (
     Collection,
     Iterable,
     Mapping,
+    MutableMapping,
     Sequence,
 )
 from contextlib import AbstractAsyncContextManager
@@ -266,6 +267,30 @@ def seed_filter_clause(table: str) -> str:
     by exact name, or nothing. Each backend's :meth:`Store.table_occupancy` calls this one."""
     seed = SCHEMA_SEED_FILTERS.get(table)
     return "" if seed is None else f" WHERE {seed}"
+
+
+def evict_purged_reference(
+    ref_cache: MutableMapping[str, Any],
+    versions: MutableMapping[str, str],
+    name: str,
+    *,
+    cached_before: str | None,
+    purged_version: str | None,
+) -> None:
+    """Drop one purged reference set from a server store's cache after its purge committed
+    (BACKLOG #5733), unless a write the purge did not cover has replaced it since.
+
+    ``cached_before`` is the version the handle held before the purge's pointer UPDATE, and
+    ``purged_version`` the ``purged:<v>`` version that UPDATE wrote, or ``None`` when it marked
+    nothing but the DELETE still removed rows. Converge may already have installed the purged
+    pointer, or a pre-purge read of the old one, so those count as the purge's too. Any other version
+    is a newer write's and stays: versions are unique per write (see ``reference_sync``)."""
+    ours: set[str | None] = {cached_before}
+    if purged_version is not None:
+        ours |= {purged_version, purged_version.removeprefix("purged:")}
+    if versions.get(name) in ours:
+        ref_cache.pop(name, None)
+        versions.pop(name, None)
 
 
 class ReferenceKeyCollision(ValueError):

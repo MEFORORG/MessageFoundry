@@ -24016,11 +24016,17 @@ class MessageStore:
                 "authorize purging any — the caller must skip the phase instead."
             )
         async with _writer_guard(self._db, self._lock):
+            # A pointer already marked purged is a candidate again only while rows remain under its
+            # name, so a finished purge is not re-run on every pass.
             cur = await self._db.execute(
-                "SELECT name FROM reference_version WHERE synced_at < ?", (older_than,)
+                "SELECT name FROM reference_version p WHERE p.synced_at < ?"
+                " AND (p.version NOT LIKE 'purged:%'"
+                "      OR EXISTS (SELECT 1 FROM reference r WHERE r.name = p.name))",
+                (older_than,),
             )
             candidates = [r[0] for r in await cur.fetchall() if r[0] not in declared]
             deleted = 0
+            evicted: list[str] = []
             for name in candidates:
                 # The eligibility predicate is RE-ASSERTED inside the delete, not read above and
                 # trusted. `declared` is computed by the caller outside this lock, so a config reload
@@ -24033,9 +24039,8 @@ class MessageStore:
                     "             WHERE v.name = ? AND v.synced_at < ?)",
                     (name, name, older_than),
                 )
-                if not cur.rowcount:
-                    continue  # a concurrent re-sync won the race — leave it alone
-                deleted += int(cur.rowcount)
+                removed = int(cur.rowcount)
+                deleted += removed
                 # KEEP the pointer row, but BUMP its version. Deleting the pointer is invisible to
                 # converge_reference_cache (it only adds/updates names present in a fresh read), so a
                 # cluster follower would serve the purged PHI from RAM until restart. Keeping it
@@ -24043,17 +24048,24 @@ class MessageStore:
                 # unchanged version means the follower's populated cache is never revisited. Bumping it
                 # makes the deletion propagate through the mechanism that already exists, rather than
                 # bolting a second removal path onto every backend.
-                await self._db.execute(
+                #
+                # Runs even when the DELETE matched nothing, so an aged zero-row set is still marked
+                # (BACKLOG #5733). The age predicate is what keeps a re-synced set unmarked.
+                cur = await self._db.execute(
                     "UPDATE reference_version SET row_count = 0, version = 'purged:' || version"
-                    " WHERE name = ? AND version NOT LIKE 'purged:%'",
-                    (name,),
+                    " WHERE name = ? AND synced_at < ? AND version NOT LIKE 'purged:%'",
+                    (name, older_than),
                 )
                 # SQLite keeps no per-set version map (it is single-node and the sole writer, which is
                 # why converge_reference_cache is a no-op here) — evicting the read-through cache is
                 # the whole of the local convergence story. The server backends, which DO track
                 # versions, rely on the bumped pointer above.
-                self._reference_cache.pop(name, None)
+                if removed or cur.rowcount > 0:
+                    evicted.append(name)
             await self._commit()
+            # Evict only after the commit, so a failed commit leaves the cache matching the store.
+            for name in evicted:
+                self._reference_cache.pop(name, None)
             return deleted
 
     async def purge_dead_letters(
