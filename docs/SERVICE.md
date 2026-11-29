@@ -588,9 +588,38 @@ in the machine-wide environment's registry key, where the engine could read that
 key file for
 the store key, and the secrets directory for the rest (see
 [Protect the store encryption key at rest](#protect-the-store-encryption-key-at-rest-wp-11d)).
-**To remove a variable from the machine-wide environment, stop the service, remove it, then
-restart the host.** A service takes its environment from the Service Control Manager, which reads
-the machine-wide environment when Windows starts, so until the host restarts the service may
+
+**To remove a variable from the machine-wide environment, take these steps in this order.**
+Removing the variable cannot be undone if it holds the only copy of a key: data under that key,
+at least the encrypted columns and a keyed audit chain, can then no longer be read or verified.
+
+1. Keep an offline copy of any key the variable holds. Write it straight to the offline medium,
+   for example with `Set-Content`, without printing it, for the reason the paragraph *While a
+   list holds a value* below gives.
+2. Give the value its new home. Where each kind of value goes is listed under *What is refused* in
+   [SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#store_key_in_service_environment-service_environment_unobservable-and-secret_in_service_environment-secrets-in-the-windows-services-environment),
+   with these exceptions. The store key goes into a DPAPI key file made as
+   [Protect the store encryption key at rest](#protect-the-store-encryption-key-at-rest-wp-11d)
+   says: run `messagefoundry protect-key --out <new path>` without `--generate`, in a shell where
+   `MEFOR_STORE_ENCRYPTION_KEY` holds the key, with `--grant-account '<service account>'` for any
+   service account other than LocalSystem, then point `[store].encryption_key_file` at that path.
+   A retired store key goes into no file: it belongs in the shell that runs
+   `messagefoundry rotate-key`, so remove it only once the rotation has finished.
+3. Confirm the engine reads the new home while the variable is still there. `protect-key` exits 0
+   once the file exists, but it does not read the key back, and an administrator reading a file
+   does not show that the service account can. For the store key, set
+   `[store].key_provider = "dpapi"`, which reads only the key file, and restart the service: a store key in the
+   machine-wide environment is named, not refused, so the service starts only if its account can
+   unprotect the file; leave it at `dpapi`, or set it back to `auto`, after step 4. For a
+   secrets-directory file, a file wins over its variable, so a service
+   restart reads the file where the variable does not refuse the start.
+4. Stop the service, remove the variable, and restart the host.
+
+If the service then fails to start on the key file, protect the key again from the offline copy,
+to a new path and with the right `--grant-account`; setting the variable again reaches the
+service only after another host restart.
+
+A service takes its environment from the Service Control Manager, which reads the machine-wide environment when Windows starts, so until the host restarts the service may
 still start with the value you removed, while the engine no longer finds it in that registry
 key and so no longer refuses it on that ground. Stop the service first because NSSM restarts a
 refused engine by itself, and that restart may start it holding the removed value. That Windows
