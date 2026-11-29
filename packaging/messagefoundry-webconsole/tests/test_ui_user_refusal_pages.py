@@ -139,6 +139,34 @@ async def test_a_refused_update_keeps_its_own_refusal_when_the_page_read_fails_i
     assert refusal in r.text and "stand-in" not in r.text
 
 
+async def test_a_refused_update_keeps_its_own_refusal_when_the_role_list_fails_in_the_store(
+    keyed: tuple[Engine, Path],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The re-render also reads the role list, and a store refusal from that read (a
+    ``RuntimeError``, as the acquire timeout is) used to escape as a 500 and replace the update's
+    own refusal. Now the refusal and its 400 are the answer, as a page. Control: the same refusal
+    with the role list working renders the detail page."""
+    engine, _path = keyed
+    service, _alerts, intact, _victim = await _setup(engine)
+    refusal = "the notification address can be changed but not cleared"
+    form = {"notify_email": "", "notify_email_shown": "old@example.org"}
+
+    async def refused_store() -> None:
+        raise RuntimeError("stand-in: the store refused")
+
+    async with _client(engine, service) as c:
+        await cookie_login(c, "root")
+        await mint_bound_proof(c, f"/ui/users/{intact}")
+        ok = await c.post(f"/ui/users/{intact}/update", data=form, headers=SAME_ORIGIN)
+        await mint_bound_proof(c, f"/ui/users/{intact}")
+        monkeypatch.setattr(service, "list_custom_roles", refused_store)
+        r = await c.post(f"/ui/users/{intact}/update", data=form, headers=SAME_ORIGIN)
+    assert ok.status_code == 400 and refusal in ok.text and "User: intact" in ok.text  # control
+    assert r.status_code == 400 and _is_page(r)
+    assert refusal in r.text and "stand-in" not in r.text
+
+
 async def test_a_refused_federated_link_keeps_its_own_refusal_when_the_page_read_is_unavailable(
     keyed: tuple[Engine, Path],  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,

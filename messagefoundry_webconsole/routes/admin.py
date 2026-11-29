@@ -458,7 +458,16 @@ def register(app: FastAPI, deps: UiDeps) -> None:
             if isinstance(read, HTMLResponse):
                 return read
             user = read
-        all_roles = await admin.list_roles(service=service, _=identity)
+        # The role list is a store read too: on a re-render its refusal must not replace the
+        # action's own with a 500 either (BACKLOG #5559 added item 7).
+        all_roles = await _read_or_refused(
+            admin.list_roles(service=service, _=identity),
+            user_id,
+            action_error=error,
+            action_status=status_code,
+        )
+        if isinstance(all_roles, HTMLResponse):
+            return all_roles
         return HTMLResponse(
             pages.user_detail_page(
                 # BACKLOG #1141: a must-change account's page states when its credential dies.
