@@ -292,6 +292,14 @@ def test_the_newer_of_the_two_boxes_names_the_seat(sb: Sandbox) -> None:
     assert got == {"hosted": "hosted-seat", "legacy": "legacy-seat"}
 
 
+def test_a_blank_registry_seat_is_logged_as_on_main_when_seat_is_omitted(sb: Sandbox) -> None:
+    """BACKLOG #5597: only a whitespace -Seat the caller PASSED is refused. With -Seat omitted, a
+    blank seat read from the registry is logged as it stands, as decision.ps1 at origin/main does."""
+    hosted, _ = _box_keys(sb)
+    _seat_file(sb.coord / "seats", hosted, {"seat": "  ", "seatSource": "declared"})
+    assert _logged_seat(sb) == "  "
+
+
 def test_a_declared_seat_beats_a_newer_derived_one(sb: Sandbox) -> None:
     """seat.ps1's rule: declared wins, and a derived seat fills only a vacuum."""
     hosted, legacy = _box_keys(sb)

@@ -84,8 +84,9 @@
     id; the session id defaults to $env:CLAUDE_CODE_SESSION_ID. Only this worktree's two boxes and
     this host's records count, so a seat declared from another worktree is not found. A record that
     cannot be read names no seat. Under -NoPost a registry on a share (above) names no seat. A
-    decision with no seat is refused, and so is one whose -Seat is given blank: blank is not
-    omitted, so the registry is not read for it.
+    decision with no seat is refused, and -Log also refuses a decision whose whitespace-only -Seat
+    was passed explicitly: the registry is not read for it, and it would name no seat. A seat read
+    from the registry is taken as it stands. -Gate and -List treat a whitespace -Seat as before.
 
 .EXAMPLE
     decision.ps1 -Log -Item 3905 -Class B -Recommendation 'split the fix into two PRs' `
@@ -493,18 +494,20 @@ if ($List) {
 
 # -Log. Refuse a record missing what its kind needs, before anything is written.
 if (-not $Session) { $Session = [string]$env:CLAUDE_CODE_SESSION_ID }
+# A whitespace-only -Seat the caller passed skips the registry read below and names no seat, so a
+# reversal of its decision would be charged to none (BACKLOG #5597). Only that one is refused: a
+# seat the registry supplies is taken as it stands.
+$seatGivenBlank = $PSBoundParameters.ContainsKey('Seat') -and $Seat -and -not $Seat.Trim()
 if (-not $Seat) { $Seat = Resolve-SeatFromRegistry $Session -Offline:$NoPost }
 $missing = switch ($Kind) {
-    # The seat is tested trimmed, as the gate and the budget read it: a blank -Seat names no seat, so
-    # its reversal would be charged to none (BACKLOG #5597).
-    'decision' { @(@{ Item = $Item; Class = $Class; Recommendation = $Recommendation; Seat = (ConvertTo-DecisionSeatLabel $Seat) }.GetEnumerator() | Where-Object { -not $_.Value } | ForEach-Object Key) }
+    'decision' { @(@{ Item = $Item; Class = $Class; Recommendation = $Recommendation; Seat = $(if ($seatGivenBlank) { '' } else { $Seat }) }.GetEnumerator() | Where-Object { -not $_.Value } | ForEach-Object Key) }
     'tripwire' { @(if (-not $Note) { 'Note' }) }
     'rating' { @(if (-not $Ref) { 'Ref' }; if (-not $Rating) { 'Rating' }) }
     'outcome' { @(if (-not $Ref) { 'Ref' }; if (-not $Outcome) { 'Outcome' }) }
 }
 if ($missing) {
-    # A blank -Seat skipped the registry read above, so say so rather than send the caller there.
-    $blank = if ($Seat -and @($missing) -contains 'Seat') { ' -Seat was given blank; name a seat, or omit -Seat to read the seat registry.' } else { '' }
+    # Say the -Seat given was blank, rather than send the caller to the registry.
+    $blank = if ($seatGivenBlank -and @($missing) -contains 'Seat') { ' -Seat was given blank; name a seat, or omit -Seat to read the seat registry.' } else { '' }
     [Console]::Error.WriteLine("decision.ps1: a $Kind record needs $((@($missing) | Sort-Object) -join ', ').$blank Nothing was written.")
     exit 2
 }
