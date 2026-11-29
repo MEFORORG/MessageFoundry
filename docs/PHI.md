@@ -2352,9 +2352,12 @@ audit evidence is emitted even when `[logging].level` is `WARNING`. **Not used:*
 **Each tee record is one whole JSON object on every sink (BACKLOG #5649).** The tee scrubs each
 text field with the log filters' text passes, then serializes the record, and the handlers' text
 passes do not rewrite that line. So a typed value cannot break the record or cost it a field. A
-field can ship changed or whole as `[redacted]`. Text beside a control character can still pass
-in the cases the `emit_audit_tee` docstring in
-[`store/audit_tee.py`](../messagefoundry/store/audit_tee.py) lists.
+field can ship changed or whole as `[redacted]`. The residuals the `emit_audit_tee` docstring in
+[`store/audit_tee.py`](../messagefoundry/store/audit_tee.py) lists include at least these: text
+beside a control character can still pass; fields are read one at a time, so a label in one
+field no longer hides text in the next, as `password=` in `actor` hid `channel_id` and `client`
+before; and a reader that re-redacts the stored line as text, such as `GET /logs/tail` or a
+support bundle, is outside this guarantee and can still rewrite or break its copy.
 
 ### Logging inventory (16.1.1 / 16.2.3)
 

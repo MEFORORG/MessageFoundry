@@ -47,6 +47,7 @@ from messagefoundry.logging_setup import (
     AUDIT_LOGGER_NAME,
     _chain_message_passes,
     _log_finished_audit_line,
+    _message_pass_filters,
     ensure_logger_sink,
     scrub_log_text,
     sink_readings,
@@ -218,6 +219,10 @@ _FIELD_SCRUB_FAULT_LOGGED = False
 #: Whether this process has logged a fault that hid every text field of a record; apart from
 #: :data:`_FIELD_SCRUB_FAULT_LOGGED`, so one class of fault cannot silence the other.
 _RECORD_SCRUB_FAULT_LOGGED = False
+#: The end of :func:`~messagefoundry.redaction.clamp_untrusted`'s note, and what :func:`_tee_line`
+#: writes in its place.
+_CLAMP_NOTE_END = re.compile(r"more chars unscanned\]\Z")
+_TEE_CUT_NOTE_END = "more chars, cut to fit the line]"
 #: The record's free-text fields, the ones :func:`_tee_line` may cut to keep the line bounded.
 _TEXT_FIELDS = ("action", "actor", "channel_id", "client", "detail")
 
@@ -424,8 +429,9 @@ def _settled(text: str) -> str | None:
     :func:`~messagefoundry.logging_setup._chain_message_passes` runs them, change it no more, or
     ``None`` if they still do after the shipped chain's own cap. A further pass can redact more
     than the first."""
+    filters = _message_pass_filters()
     for _ in range(_SHIPPED_READING_MAX_PASSES):
-        out = _chain_message_passes(text)
+        out = _chain_message_passes(text, filters)
         if out == text:
             return out
         text = out
@@ -536,10 +542,11 @@ class _KeyChanged(Exception):
 
 def _finished_json_values(key: str, text: str) -> str | None:
     """``text``, a JSON text, with each string value in it finished on its own by
-    :func:`_finished`, re-encoded by ``json.dumps`` without ``ensure_ascii``, except that a value
-    of any JSON type whose pair with its key the passes rewrite (:func:`_pair_rewritten`) ships as
-    :data:`_FIELD_REDACTED`. ``None`` where that result shows
-    a word, counted, beyond what the modelled sinks leave of ``text`` as the member ``key``
+    :func:`_finished`, re-encoded by ``json.dumps`` with ``ensure_ascii`` where ``text`` is all
+    ASCII and without it otherwise, except that a value of any JSON type whose pair with its key
+    the passes rewrite (:func:`_pair_rewritten`) ships as :data:`_FIELD_REDACTED`. ``None`` where
+    that result shows a word, counted, beyond what the modelled sinks leave of ``text`` as the
+    member ``key``
     (:func:`_within_bar`), where a key in it is text the passes would rewrite, or where the nest
     is too deep to walk, or where an object in it repeats a key, which the re-encode would
     collapse. A value read alone loses the context of the key before it, so the bar over the whole
@@ -571,7 +578,9 @@ def _finished_json_values(key: str, text: str) -> str | None:
 
     try:
         parsed = json.loads(text, object_pairs_hook=no_repeats)
-        candidate = json.dumps(walk(parsed), ensure_ascii=False)
+        # Spelled as the writer spelled it, so a detail written with ASCII escapes keeps them and
+        # the bar reads the same words in both.
+        candidate = json.dumps(walk(parsed), ensure_ascii=text.isascii())
     except (_KeyChanged, RecursionError):
         return None
     shown = scrub_control_chars(json.dumps(candidate, ensure_ascii=False)[1:-1])
@@ -584,10 +593,11 @@ def _tee_line(record: dict[str, object]) -> str:
     The chain bounded the whole line, and it no longer reads this one, so the bound moves here.
     A line over the window has its longest text field, by length on the line, cut by
     :func:`~messagefoundry.redaction.clamp_untrusted`, and this repeats until the line fits. That
-    cut falls at whitespace and appends its note, so a field with no whitespace before the cut
-    ships as the note alone. A field the cut cannot shorten ships as :data:`_FIELD_REDACTED`. If
-    the line is still over the window after one round per text field and one more, every text
-    field that is not ``None`` ships as :data:`_FIELD_REDACTED`. Each key stays present, so the
+    cut falls at whitespace and appends its note, which here ends ``cut to fit the line]``, not
+    ``unscanned]``, since :func:`_finished` scanned the text it drops. So a field with no
+    whitespace before the cut ships as the note alone. A field the cut cannot shorten ships as
+    :data:`_FIELD_REDACTED`. If the line is still over the window after one round per text field
+    and one more, every text field that is not ``None`` ships as :data:`_FIELD_REDACTED`. Each key stays present, so the
     line still parses and keeps its anchors. A cut ``detail`` that was a JSON text may no longer
     parse as JSON on its own."""
     fields = dict(record)
@@ -607,6 +617,8 @@ def _tee_line(record: dict[str, object]) -> str:
         # Cut from the record's own text, so a field cut twice carries one note counting all of
         # what was dropped, not a note for the last cut alone.
         cut = clamp_untrusted(str(record[key] or ""), window=keep)
+        # The text past this cut was scanned; it is cut to fit the line, so the note says that.
+        cut = _CLAMP_NOTE_END.sub(_TEE_CUT_NOTE_END, cut, count=1)
         fields[key] = cut if len(cut) < len(value) else _FIELD_REDACTED
     line = scrub_control_chars(json.dumps(fields, ensure_ascii=False))
     if len(line) <= _REDACT_WINDOW:

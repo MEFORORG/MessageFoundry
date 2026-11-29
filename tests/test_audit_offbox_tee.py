@@ -1301,10 +1301,9 @@ def test_each_sink_gets_each_tee_line_once_redacted(tmp_path: Path, capsys, monk
         assert len(tee) == 1, (sink, tee)
         assert chr(0x7F) not in tee[0], sink
         assert "DOE" not in tee[0] and "19800101" not in tee[0], sink
-        # Not parsed as JSON: the HL7 redaction cuts to the end of the line and takes the closing
-        # quote with it on every sink, a residual emit_audit_tee's docstring names and #2612 does
-        # not touch. The anchor fields come before ``detail``, so they survive it. The forwarder
+        # The anchors are read as text, so one check serves every sink's framing: the forwarder
         # renders JSON by default, which escapes the tee document's quotes inside its own.
+        # test_every_sink_gets_a_whole_parsing_record parses each sink's document (BACKLOG #5649).
         assert f'"seq": 1, "row_hash": "{_HASH}"' in tee[0].replace('\\"', '"'), sink
 
 
@@ -1538,7 +1537,7 @@ def test_a_finished_line_stays_one_physical_line_of_escaped_text() -> None:
 def test_a_field_scrub_fault_ships_a_whole_record_hiding_the_text(monkeypatch, capsys) -> None:
     """Fail closed: the filters will not read this line, so a fault must not ship the raw text."""
 
-    def boom(_text: str) -> str:
+    def boom(_text: str, *_args: object) -> str:
         raise RuntimeError("synthetic")
 
     # Both readers the tee scrubs a field with: the field scrub's and the settling chain's.
@@ -2179,7 +2178,7 @@ def test_a_record_fault_logs_even_after_a_field_fault_was_logged(monkeypatch, ca
     """Review round-05a577f4: a fault that hides every text field has its own once-per-process
     warning, so an earlier single-field fault cannot silence it."""
 
-    def boom(_text: str) -> str:
+    def boom(_text: str, *_args: object) -> str:
         raise RuntimeError("synthetic")
 
     monkeypatch.setattr(audit_tee, "_FIELD_SCRUB_FAULT_LOGGED", True)
@@ -2264,6 +2263,54 @@ def test_a_credential_keyed_value_of_any_type_is_hidden(
     assert shipped[key] == "[redacted]", line
     assert shipped["outcome"] == "ok"
     assert secret not in json.dumps(shipped).lower()
+
+
+def test_an_ascii_escaped_json_detail_keeps_its_other_values() -> None:
+    """Review round-e4ca3ff134: the value-by-value path re-encoded without ``ensure_ascii``, so a
+    detail a default ``json.dumps`` wrote, with ``\\u00e9``, shipped hidden whole. Synthetic."""
+    shipped = json.loads(
+        audit_tee._finished_detail(json.dumps({"session": "ref", "note": "Jos\xe9"}))
+    )
+    assert shipped == {"session": "[redacted]", "note": "Jos\xe9"}
+
+
+def test_a_filter_added_to_the_shipped_chain_reaches_the_tee(monkeypatch) -> None:
+    """Review round-e4ca3ff134: the tee's passes were a copy of the installed filters, so a filter
+    added there and not here would skip the tee line and redact nothing in it. They are now the
+    installed filters themselves. Synthetic value."""
+    from messagefoundry import logging_setup
+
+    class _Extra(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            record.msg, record.args = record.getMessage().replace("zqxsecret", "[gone]"), ()
+            return True
+
+    real = logging_setup._shipped_filters
+    monkeypatch.setattr(logging_setup, "_shipped_filters", lambda: (*real(), _Extra()))
+    assert logging_setup._chain_message_passes("a zqxsecret b") == "a [gone] b"
+    assert audit_tee._settled("a zqxsecret b") == "a [gone] b"
+
+
+def test_a_cut_to_fit_the_line_does_not_say_unscanned() -> None:
+    """Review round-e4ca3ff134: the line bound's note said the text it dropped went unscanned,
+    which the field scrub had read. Synthetic value."""
+    line = audit_tee._tee_line(
+        {
+            "event": "audit",
+            "ts": 1.0,
+            "action": "x",
+            "actor": "a b " * 40000,
+            "channel_id": None,
+            "client": None,
+            "row_id": 1,
+            "seq": 1,
+            "row_hash": _HASH,
+            "detail": None,
+        }
+    )
+    actor = json.loads(line)["actor"]
+    assert actor.endswith("more chars, cut to fit the line]"), actor[-80:]
+    assert "unscanned" not in actor
 
 
 def test_a_json_detail_with_a_repeated_key_is_not_collapsed() -> None:

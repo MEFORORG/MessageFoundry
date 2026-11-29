@@ -299,8 +299,9 @@ class _SafeExcFormatter(logging.Formatter):
 class RedactionFilter(logging.Filter):
     """Scrub HL7-shaped PHI from each emitted record — the rendered **message** and the formatted
     **exception traceback** (chained ``__cause__``/``__context__`` included) — via
-    :func:`~messagefoundry.redaction.redact` (PHI.md §7, Gate #1). The one message it passes over
-    is the audit tee's finished line, which the tee scrubbed field by field before serializing it
+    :func:`~messagefoundry.redaction.redact` (PHI.md §7, Gate #1). It passes over the message of
+    the audit tee's finished line, which the tee scrubbed field by field before serializing it,
+    and at least the other records :func:`_log_finished_audit_line` names
     (:func:`_is_finished_line`, BACKLOG #5649).
 
     Inbound HL7 is PHI-bearing and a Router/Handler is user code that can ``raise ValueError(f"…{raw}")``;
@@ -740,7 +741,7 @@ _UNLOGGABLE_REPORTED: set[str] = set()
 
 class CredentialQueryScrubFilter(logging.Filter):
     """Redact credential-bearing **query parameters** from each emitted record (ADR 0142 AC-10),
-    passing over only the audit tee's finished line, as :class:`RedactionFilter` says.
+    passing over the audit tee's finished line, as :class:`RedactionFilter` says.
 
     The motivating case is uvicorn's access log: ``GET /ui/oidc/callback?code=…&state=…`` is emitted at
     INFO by ``uvicorn.access``, which :func:`configure_logging` deliberately routes to the same stdout
@@ -765,7 +766,7 @@ class CredentialQueryScrubFilter(logging.Filter):
 class CredentialScrubFilter(logging.Filter):
     """Redact credential VALUES from each emitted record -- the rendered **message**, the formatted
     **exception traceback**, and ``stack_info`` -- via
-    :func:`~messagefoundry.secretscrub.scrub_credentials` (BACKLOG #1478). It passes over only the
+    :func:`~messagefoundry.secretscrub.scrub_credentials` (BACKLOG #1478). It passes over the
     message of the audit tee's finished line, as :class:`RedactionFilter` says.
 
     THE GAP THIS CLOSES. Before it, the three filters :func:`_install_phi_filters` installed carried no
@@ -789,7 +790,7 @@ class CredentialScrubFilter(logging.Filter):
 class BinaryCarriageScrubFilter(logging.Filter):
     """Replace an ``mfb64:v1:`` binary-carriage body in each emitted record -- message, exception
     traceback and ``stack_info`` -- via :func:`~messagefoundry.redaction.redact_binary_carriage`
-    (BACKLOG #5378). It passes over only the message of the audit tee's finished line, as
+    (BACKLOG #5378). It passes over the message of the audit tee's finished line, as
     :class:`RedactionFilter` says.
 
     ORDER. Installed **after** :class:`CredentialScrubFilter`, the last label pass, and **before**
@@ -1418,17 +1419,26 @@ def scrub_log_text(text: str) -> str:
     )
 
 
-def _chain_message_passes(text: str) -> str:
-    """``text`` through the message rewrites :func:`_install_phi_filters` installs, in its order and
-    as those filters make them, the masked tails and the PRIVATE KEY block mask included: PHI
-    redaction (bounded), the credential query scrub, the credential scrub, then the binary-carriage
-    pass. The control scrub is left out, so a control character stays as it is.
+def _message_pass_filters() -> tuple[logging.Filter, ...]:
+    """The filters :func:`_shipped_filters` builds, without :class:`ControlCharScrubFilter`, in the
+    order :func:`_install_phi_filters` installs them. For :func:`_chain_message_passes`."""
+    return tuple(f for f in _shipped_filters() if not isinstance(f, ControlCharScrubFilter))
+
+
+def _chain_message_passes(text: str, filters: tuple[logging.Filter, ...] | None = None) -> str:
+    """``text`` as the filters :func:`_install_phi_filters` installs rewrite a record whose message
+    it is, one pass, without the control scrub, so a control character stays as it is. The filters
+    are those objects themselves (:func:`_message_pass_filters`, or ``filters`` where a caller
+    built them once), not a copy, so a filter added there is run here too.
 
     For the audit tee, whose finished line those filters do not rewrite (BACKLOG #5649): it runs
     each field through this until one more run changes it no more, and holds the result to what
-    the filters leave of the field on each modelled sink. The filters' own ``prepare_log_record`` step reads
-    a record's arguments and traceback, which a plain string does not have."""
-    return redact_binary_carriage(_credential_passes(_redact_masking_key_blocks(text)))
+    the filters leave of the field on each modelled sink. A plain string has no arguments or
+    traceback for the filters' other steps to read."""
+    record = logging.LogRecord(__name__, logging.WARNING, __file__, 0, "%s", (text,), None)
+    for log_filter in _message_pass_filters() if filters is None else filters:
+        log_filter.filter(record)
+    return record.getMessage()
 
 
 def _build_syslog_handler(
