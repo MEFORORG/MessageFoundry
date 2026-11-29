@@ -554,10 +554,11 @@ Steps marked **OWNER** are the owner's alone.
 | The owner will not accept two ordered pull requests for a coupled change | Option 3 in D, with its copy and its smaller gate. |
 | The co-change rate stays near 20 of 36 after step 2 narrows the surface | The seam is not real yet. Stop after step 4 and leave the harness in tree until it is. |
 
-**What this ADR must not break.** The reliability and count-and-log invariants in `CLAUDE.md`
-section 2 are certified by the load, failover and engine-shard legs. (Since BACKLOG #5984 the
-engine-shard certification legs are skipped.) No step above may remove one of those legs from the
-engine's merge gate, even for one pull request.
+**What this ADR must not break.** The load, failover and engine-shard legs exist to certify the
+reliability and count-and-log invariants in `CLAUDE.md` section 2. No step above may remove any of
+these legs, skipped or not, from the engine's merge gate, even for one pull request. *(Note
+2026-11-29, BACKLOG #5984: both engine-shard certification legs are skipped, so neither certifies
+anything now.)*
 
 ## Acceptance Criteria
 

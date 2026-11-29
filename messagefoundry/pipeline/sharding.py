@@ -147,7 +147,7 @@ def require_converging_transform_state(
     ``converge_state_cache`` read-through. Only a store whose ``converges_transform_state`` is true
     has one (Postgres, with its per-namespace ``state_version``). Over any other store a sibling would
     serve the state it loaded at its own start, for as long as it runs, so the topology is refused
-    rather than run on stale state (BACKLOG #5984, decision d20261129T034300086-774279). Keyed on
+    (BACKLOG #5984, decision d20261129T034300086-774279). Keyed on
     the topology, not on whether the graph uses state, since no load can tell that. A single engine
     shard is one process and is unaffected, as is a cluster, whose standby re-reads the cache on
     promotion.
@@ -163,8 +163,9 @@ def require_converging_transform_state(
         f"{store_backend.value!r} store, which cannot share transform state between processes: each "
         "engine shard holds its own state cache, and this store has no state read-through, so "
         "a state_get on one engine shard would not see a SetState another engine shard wrote "
-        "until it restarts. Refusing to start rather than run on stale state. Set "
-        "[store].backend = 'postgres', which converges transform state across engine shards, or "
+        "until it restarts. Refusing to start. Set "
+        "[store].backend = 'postgres', which converges transform state across engine shards with "
+        "a lag that has no upper limit (docs/CONFIGURATION.md), or "
         "run the config as one engine (no shard tags, or a single engine shard)."
     )
 

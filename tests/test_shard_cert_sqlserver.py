@@ -17,13 +17,14 @@ live instead.
 drives MLLP load, and checks the ADR 0073 invariants from the sink/drain signal:
 
 * **baseline** — no kill: zero acknowledged loss, per-lane FIFO (non-vacuous), no duplicate delivery,
-  no stranded INFLIGHT, clean drain. Checks that the single-delivery-consumer-per-outbound-lane
-  assignment drains every shared destination exactly once across the fleet.
+  no stranded INFLIGHT, clean drain. Checks that each expected copy of each ACKed message
+  arrives once. A double-consumed lane can still pass every check.
 * **kill leg** — SIGKILL the shard owning the most lanes mid-load, restart it (supervisor-style); its
   startup ownership-scoped ``reset_stale_inflight(owned=...)`` recovers ONLY its lanes while siblings
-  are untouched, and the whole fleet drains with the same invariants (bounded at-least-once dups
-  allowed across the crash). No check in this leg shows that the siblings' rows were untouched; at
-  least ``tests/test_shard_recovery_sqlserver.py`` checks that, in one process.
+  are untouched, and the whole fleet drains with the same invariants (with no limit on
+  repeats). This leg does not check that the killed engine shard had in-flight rows, which rows its
+  reset recovered, or that the siblings' rows were untouched. At least
+  ``tests/test_shard_recovery_sqlserver.py`` checks the last two, in one process.
 
 The two legs are the LOCAL CORRECTNESS half of the throughput plan's clean-4-engine-no-loss bench.
 When they run, they check safety at a modest rate on one box. The throughput/sizing number needs the
@@ -93,7 +94,7 @@ def _assert_certified(report: ShardCertReport) -> None:
 @pytest.mark.flaky(reruns=1)
 def test_shardcert_baseline_no_loss() -> None:
     """4 shards on one SS store, overlapping destinations, no kill: zero loss / zero dup / per-lane
-    FIFO / no stranded — the single-consumer assignment drains every shared lane exactly once."""
+    FIFO / no stranded. A double-consumed lane can still pass every check."""
     import asyncio
 
     # The fleet provisions its own rig Administrator, so the shared store may hold none yet.
@@ -117,8 +118,8 @@ def test_shardcert_baseline_no_loss() -> None:
 @pytest.mark.timeout(360)
 @pytest.mark.flaky(reruns=1)
 def test_shardcert_kill_leg_scoped_recovery() -> None:
-    """SIGKILL the shard owning the most lanes mid-load, restart it: ownership-scoped recovery re-pends
-    only its lanes, siblings untouched, fleet drains with zero acknowledged loss + per-lane FIFO."""
+    """SIGKILL the shard owning the most lanes mid-load, restart it; the fleet drains with
+    zero acknowledged loss + per-lane FIFO."""
     import asyncio
 
     # The fleet provisions its own rig Administrator, so the shared store may hold none yet.

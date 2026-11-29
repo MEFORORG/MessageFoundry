@@ -9,8 +9,9 @@ the driver learns it and opens one MLLP connection per (shard, lane) = ``N*lanes
 drive reconciles no-loss via the ENGINE's store-truth (drained + no stranded non-terminal rows). Every
 network collaborator (the ``serve --shard`` subprocess, the health/port preflights, the store reset, the
 stranded-INFLIGHT query, the correlation sink, the senders, the ``/stats`` poller) is faked — there is no
-real cross-box packet flow here (that + the ~450-500 msg/s number is the AWS rig's job; the live
-single-box SS certification is ``tests/test_shard_cert_sqlserver.py``).
+real cross-box packet flow here (that + the ~450-500 msg/s number is the AWS rig's job; the
+single-box SS certification legs in ``tests/test_shard_cert_sqlserver.py`` are skipped, BACKLOG
+#5984).
 
 The two-box functions are SEPARATE from the single-box ``run_shardcert``: this file exercises only the
 new engine/driver halves + the CLI arg-threading; the #836 single-box path + rate-ladder are unchanged.

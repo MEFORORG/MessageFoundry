@@ -2792,7 +2792,8 @@ _SCHEMA: list[str] = [
     # Cross-process upload-quota reservation (ASVS 2.3.4, BACKLOG #1112), one row per upload in
     # flight (vault BACKLOG #3180) — see the SQLite `_SCHEMA` for the rationale. Engine shards over
     # SQL Server are refused at start until it converges transform state (BACKLOG #5984,
-    # `require_converging_transform_state`); the table is kept for when they run again. No PHI (two ids, a size and a timestamp). BIN2 collation
+    # `require_converging_transform_state`); at least a single engine still uses this table for the
+    # upload quota. No PHI (two ids, a size and a timestamp). BIN2 collation
     # matches the other id-keyed tables.
     # The table this one replaced held one row per uploader (vault BACKLOG #3180). Nothing reads
     # it. In _SCHEMA, so the drop moves _schema_hash() and a provisioning run carries it too.

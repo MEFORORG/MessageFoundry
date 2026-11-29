@@ -5,8 +5,8 @@
 Non-gated (no SQL Server): these build the ``harness/config/shardcert`` graph via the SAME
 inbound()/outbound() factories the loader uses and inspect the resulting flat endpoint list — the
 persistent-outbound knob (W1), the per-shard lane-count knob (many-thin-lanes), and the contiguous
-port layout. The live 4-shard SS certification/sizing drive is gated in
-``tests/test_shard_cert_sqlserver.py``.
+port layout. The 4-engine-shard SS certification legs in
+``tests/test_shard_cert_sqlserver.py`` are skipped (BACKLOG #5984).
 """
 
 from __future__ import annotations

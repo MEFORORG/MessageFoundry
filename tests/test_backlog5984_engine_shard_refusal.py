@@ -213,7 +213,7 @@ def test_the_guard_is_a_no_op_for_one_engine_shard_or_a_converging_store() -> No
 
 
 @pytest.mark.parametrize("dry_run", [True, False])
-async def test_a_first_load_reload_refuses_an_engine_shard_before_any_other_step(
+async def test_a_first_load_reload_refuses_an_engine_shard_dry_run_included(
     tmp_path: Path, dry_run: bool
 ) -> None:
     """`serve --shard a` started with no graph: a reload (dry run included) refuses right after the

@@ -1778,7 +1778,9 @@ class Engine:
                 f"reload changes the engine-shard set ({old_ids} -> {new_ids}) — outbound-lane "
                 "ownership (ADR 0073) is pinned to the engine-shard universe, so an engine-shard "
                 "set change requires a coordinated full-fleet restart (stop supervise, apply the "
-                "config, start), not a per-engine-shard reload"
+                "config, start), not a per-engine-shard reload. With more than one engine shard, "
+                "that start is refused over any store but Postgres (docs/CONFIGURATION.md, "
+                "BACKLOG #5984)"
             )
 
     def _refuse_non_converging_engine_shards(self, registry: Registry) -> None:
