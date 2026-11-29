@@ -121,6 +121,7 @@ __all__ = [
     "port_setting",
     "positive_seconds",
     "request_timeout_seconds",
+    "nonnegative_seconds",
     "MAX_REQUEST_TIMEOUT_SECONDS",
     "positive_cap",
     "resolve_poll_ceiling",
@@ -315,8 +316,22 @@ def request_timeout_seconds(value: Any, *, knob: str, transport: str) -> float:
     if seconds > MAX_REQUEST_TIMEOUT_SECONDS:
         raise ValueError(
             f"{transport} {knob} must be at most {MAX_REQUEST_TIMEOUT_SECONDS:.0f} seconds, the "
-            "largest socket timeout Windows accepts (value withheld); set a shorter timeout"
+            "largest whole number of seconds Windows accepts as a socket timeout (value withheld); "
+            "set a shorter timeout"
         )
+    return seconds
+
+
+def nonnegative_seconds(value: Any, *, knob: str, transport: str) -> float:
+    """:func:`float_setting`, then refuse a negative, withholding it (BACKLOG #5959).
+
+    For a number of seconds where zero has a meaning and a negative is a typo: at least the SMART
+    and OAuth2 token hops' ``expiry_skew_seconds``, where zero re-mints at the server's stated
+    expiry. The hop clamped a negative to zero in silence, so a typo built a hop that skewed nothing
+    while its config said otherwise. A NaN or an infinity is refused by :func:`float_setting`."""
+    seconds = float_setting(value, knob=knob, transport=transport)
+    if seconds < 0:
+        raise ValueError(f"{transport} {knob} must be zero or more seconds (value withheld)")
     return seconds
 
 

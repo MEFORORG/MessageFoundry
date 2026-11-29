@@ -995,8 +995,9 @@ def test_a_request_timeout_above_the_socket_bound_is_refused_at_build(
     ``OverflowError``. Each is refused when the connection is built, naming the key, the bound and
     the remedy, and withholding the value. The control is the next test."""
     message = (
-        rf"^{re.escape(transport)} {key} must be at most 2147483 seconds, the largest socket "
-        r"timeout Windows accepts \(value withheld\); set a shorter timeout$"
+        rf"^{re.escape(transport)} {key} must be at most 2147483 seconds, the largest whole "
+        r"number of seconds Windows accepts as a socket timeout \(value withheld\); set a shorter "
+        r"timeout$"
     )
     with pytest.raises(ValueError, match=message) as caught:
         build({key: bad})
@@ -1022,20 +1023,19 @@ def test_the_bound_is_the_largest_timeout_a_socket_accepts() -> None:
     """The bound is the platform's, measured: ``settimeout`` takes it on every platform, and Windows
     refuses the next millisecond, which the refusal above names as its cause.
 
-    Red mutation: raise :data:`MAX_REQUEST_TIMEOUT_SECONDS` past 2147483.647."""
+    Red mutation: move :data:`MAX_REQUEST_TIMEOUT_SECONDS` off 2147483, either way."""
     import socket
     import sys
 
     with socket.socket() as sock:
         sock.settimeout(MAX_REQUEST_TIMEOUT_SECONDS)
         assert sock.gettimeout() == MAX_REQUEST_TIMEOUT_SECONDS
-    assert MAX_REQUEST_TIMEOUT_SECONDS <= 2_147_483.647
+    # The largest whole number of seconds at or under the Windows limit, so no larger whole bound
+    # would hold and no smaller one is the platform's.
+    assert math.floor(2_147_483.647) == MAX_REQUEST_TIMEOUT_SECONDS
     if sys.platform == "win32":
-        with socket.socket() as peer:
-            peer.bind(("127.0.0.1", 0))
-            peer.listen(1)
-            with pytest.raises(OverflowError):
-                socket.create_connection(peer.getsockname(), timeout=2_147_483.648)
+        with socket.socket() as sock, pytest.raises(OverflowError):
+            sock.settimeout(2_147_483.648)
 
 
 _RANGE_REFUSALS = [

@@ -64,7 +64,7 @@ from messagefoundry.redaction import json_loads_or_refusal
 from messagefoundry.transports.base import (
     DeliveryError,
     NegativeAckError,
-    float_setting,
+    nonnegative_seconds,
     request_timeout_seconds,
 )
 from messagefoundry.transports.bounded_read import (
@@ -292,21 +292,6 @@ def _parse_token_reply(body: str, *, endpoint: str) -> tuple[str, float]:
     return token, ttl
 
 
-def expiry_skew_setting(value: Any, *, knob: str, transport: str) -> float:
-    """Read a token hop's expiry skew: :func:`~messagefoundry.transports.base.float_setting`, then
-    refuse a negative, withholding it (BACKLOG #5959).
-
-    Zero passes: it re-mints at the server's stated expiry. A negative used to be clamped to zero
-    in silence, so a typo built a hop that skewed nothing while its config said otherwise. The
-    settings readers refused a NaN or an infinity already, but a provider built directly did not:
-    an infinity built a hop that cached nothing and posted for a token on every request, and a NaN
-    became zero. Both are refused here, which every provider's build runs."""
-    skew = float_setting(value, knob=knob, transport=transport)
-    if skew < 0:
-        raise ValueError(f"{transport} {knob} must be zero or more seconds (value withheld)")
-    return skew
-
-
 def token_cache_seconds(ttl: float, skew: float) -> float:
     """How long to cache a token that the server says lives ``ttl`` seconds: until ``skew`` seconds
     before that expiry, never negative and never past the ceiling. The ceiling applies after the
@@ -429,13 +414,14 @@ class _TokenEndpointProvider(abc.ABC):
         set up for Digest or if it verifies with no revocation check, and set up the empty cache."""
         self.token_url = token_url
         # BACKLOG #5959: both checked here too, so a provider built directly, not through a settings
-        # reader, is held to the same rules; expiry_skew_setting and request_timeout_seconds say
-        # why. Raised as the provider's own error, as its other configuration refusals are, outside
+        # reader, is held to the same rules; nonnegative_seconds and request_timeout_seconds say
+        # why. The max(0.0, skew) this replaces also let an infinity through, which built a hop that
+        # cached no token and posted for one on every request, and turned a NaN into zero. Raised as the provider's own error, as its other configuration refusals are, outside
         # the except block so it carries no context (both withhold the value either way).
         hop = f"{self._LABEL} token endpoint"
         refusal: str | None = None
         try:
-            self.expiry_skew_seconds = expiry_skew_setting(
+            self.expiry_skew_seconds = nonnegative_seconds(
                 expiry_skew_seconds, knob="expiry_skew_seconds", transport=hop
             )
             self.timeout_seconds = request_timeout_seconds(
@@ -845,9 +831,21 @@ def refuse_unusable_smart_settings(s: Mapping[str, Any]) -> None:
     reads no wire and records no crossing, so the ``FhirLookup`` executor runs it for every lookup
     before any lookup reaches a hop gate. Values are read as :func:`token_provider_from_settings`
     reads them. Does nothing when SMART auth is off. The proxy headers the token hop adds are not
-    measured here; the provider measures them after its token hop opens."""
+    measured here; the provider measures them after its token hop opens. It also refuses the
+    ``smart_timeout_seconds`` and ``smart_expiry_skew_seconds`` the reader would refuse (BACKLOG
+    #5959)."""
     if not smart_auth_configured(s):
         return
+    request_timeout_seconds(
+        s.get("smart_timeout_seconds", _DEFAULT_TOKEN_TIMEOUT),
+        knob="smart_timeout_seconds",
+        transport="SMART",
+    )
+    nonnegative_seconds(
+        s.get("smart_expiry_skew_seconds", _DEFAULT_EXPIRY_SKEW),
+        knob="smart_expiry_skew_seconds",
+        transport="SMART",
+    )
     _refuse_unencodable_smart_values(
         str(s["smart_scope"]) if s.get("smart_scope") else None,
         str(s.get("smart_private_key") or ""),
@@ -894,7 +892,7 @@ def token_provider_from_settings(
         private_key_password=(
             str(s["smart_private_key_password"]) if s.get("smart_private_key_password") else None
         ),
-        expiry_skew_seconds=expiry_skew_setting(
+        expiry_skew_seconds=nonnegative_seconds(
             s.get("smart_expiry_skew_seconds", _DEFAULT_EXPIRY_SKEW),
             knob="smart_expiry_skew_seconds",
             transport="SMART",

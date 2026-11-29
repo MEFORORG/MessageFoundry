@@ -51,7 +51,7 @@ from messagefoundry.config.tls_policy import (
     hop_name_prefix,
 )
 from messagefoundry.controlchars import has_lone_surrogate
-from messagefoundry.transports.base import request_timeout_seconds
+from messagefoundry.transports.base import nonnegative_seconds, request_timeout_seconds
 from messagefoundry.transports.bounded_read import _TCHARS
 from messagefoundry.transports.rest import (
     HttpAuthError,
@@ -67,7 +67,6 @@ from messagefoundry.transports.rest import (
 from messagefoundry.transports.smart import (
     SmartBackendTokenProvider,
     _TokenEndpointProvider,
-    expiry_skew_setting,
     smart_auth_configured,
     token_provider_from_settings,
 )
@@ -408,7 +407,7 @@ def oauth2_cc_provider_from_settings(
         scope=(str(s["oauth2_scope"]) if s.get("oauth2_scope") else None),
         auth_style=str(s.get("oauth2_auth_style", "basic")),
         audience=(str(s["oauth2_audience"]) if s.get("oauth2_audience") else None),
-        expiry_skew_seconds=expiry_skew_setting(
+        expiry_skew_seconds=nonnegative_seconds(
             s.get("oauth2_expiry_skew_seconds", _DEFAULT_EXPIRY_SKEW),
             knob="oauth2_expiry_skew_seconds",
             transport="OAuth2",

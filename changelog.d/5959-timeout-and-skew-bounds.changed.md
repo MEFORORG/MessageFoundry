@@ -4,7 +4,7 @@
   `smart_timeout_seconds` or `oauth2_timeout_seconds` above 2147483 seconds (about 24.8 days):
   Windows holds a socket timeout as a C `int` of milliseconds, so a larger one built a connection
   whose every request raised `OverflowError`. Set a shorter timeout. The SMART and OAuth2 token
-  hops refuse a negative, NaN or infinite `expiry_skew_seconds` (`smart_expiry_skew_seconds`,
-  `oauth2_expiry_skew_seconds`), which was clamped to zero, or for an infinity built a hop that
-  cached no token; set a finite number of seconds, `0` or more. Each refusal names the key and
-  withholds the value. (`BACKLOG #5959`)
+  hops refuse a negative `smart_expiry_skew_seconds` or `oauth2_expiry_skew_seconds`, which was
+  clamped to zero in silence; set `0` or more. A provider built directly in Python also refuses a
+  NaN or infinite `expiry_skew_seconds`, which the settings keys already refused. Each refusal
+  names the key and withholds the value. (`BACKLOG #5959`)

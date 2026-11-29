@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from messagefoundry.config.models import SignatureAlgorithm
+from messagefoundry.transports.base import MAX_REQUEST_TIMEOUT_SECONDS
 from messagefoundry.transports.http_auth import (
     HttpAuthError,
     OAuth2ClientCredentialsProvider,
@@ -101,10 +102,11 @@ def test_a_token_hop_built_directly_refuses_a_bad_timeout(
 
 
 @pytest.mark.parametrize("build", [_smart, _oauth2], ids=["smart", "oauth2"])
+@pytest.mark.parametrize("good", [0.5, 30.0, MAX_REQUEST_TIMEOUT_SECONDS])
 def test_control_a_positive_timeout_builds_each_token_hop(
-    ec_pem: str, build: Callable[[str, float], Any]
+    ec_pem: str, build: Callable[[str, float], Any], good: float
 ) -> None:
-    assert build(ec_pem, 0.5).timeout_seconds == 0.5
+    assert build(ec_pem, good).timeout_seconds == good
 
 
 _SMART_SETTINGS = {
@@ -133,10 +135,32 @@ def test_the_smart_settings_reader_refuses_an_infinite_timeout(bad: Any) -> None
     assert ei.value.__cause__ is None and ei.value.__context__ is None
 
 
-def test_control_the_smart_settings_reader_builds_a_positive_timeout(ec_pem: str) -> None:
-    settings = {**_SMART_SETTINGS, "smart_private_key": ec_pem, "smart_timeout_seconds": 0.5}
+@pytest.mark.parametrize("good", [0.5, MAX_REQUEST_TIMEOUT_SECONDS])
+def test_control_the_smart_settings_reader_builds_a_positive_timeout(
+    ec_pem: str, good: float
+) -> None:
+    settings = {**_SMART_SETTINGS, "smart_private_key": ec_pem, "smart_timeout_seconds": good}
     provider = token_provider_from_settings(settings)
-    assert provider is not None and provider.timeout_seconds == 0.5
+    assert provider is not None and provider.timeout_seconds == good
+
+
+@pytest.mark.parametrize(
+    ("key", "bad"),
+    [
+        pytest.param("smart_timeout_seconds", 3e6, id="timeout"),
+        pytest.param("smart_expiry_skew_seconds", -1, id="skew"),
+    ],
+)
+def test_the_fhir_lookup_preflight_refuses_a_bad_smart_timing(key: str, bad: float) -> None:
+    """BACKLOG #5959: the FhirLookup executor runs ``refuse_unusable_smart_settings`` for every
+    lookup before any lookup reaches a hop gate, so a bad timing on one lookup is refused before
+    another records a crossing."""
+    from messagefoundry.transports.smart import refuse_unusable_smart_settings
+
+    settings = {**_SMART_SETTINGS, "smart_private_key": "unused", key: bad}
+    with pytest.raises(ValueError, match=rf"^SMART {key} .*\(value withheld"):
+        refuse_unusable_smart_settings(settings)
+    refuse_unusable_smart_settings({**_SMART_SETTINGS, "smart_private_key": "unused"})
 
 
 def _smart_skew(ec_pem: str, skew: Any) -> SmartBackendTokenProvider:
