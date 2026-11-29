@@ -955,7 +955,11 @@ def _batch_dead_letter_tail(written: int, members: int) -> str:
     takes the not-written wording (BACKLOG #5724). The fence rolls a batch back whole, so when some
     were written the rest were skipped as settled or gone, never fenced."""
     if written == 0:  # first, so an empty batch is never logged as written
-        return f"no member written by this call: {_NOT_DEAD_LETTERED_TAIL}"
+        return (
+            "no member written by this call: each was already settled or gone, or the epoch fence"
+            " rolled the batch back, which re-pends its rows or, if that fails, leaves them in"
+            " flight for recovery"
+        )
     if written == members:
         return _DEAD_LETTERED
     return f"{written} of them {_DEAD_LETTERED}, the rest already settled or gone"
@@ -12252,8 +12256,9 @@ class RegistryRunner:
                 wrote = await self.store.dead_letter_now(
                     item.id, f"internal error: {safe_exc(exc)}"
                 )
-            except Exception:
-                # The internal error is still named when the dead-letter write itself fails.
+            except BaseException:
+                # The internal error is still named when the dead-letter write itself fails or is
+                # cancelled.
                 log.warning(
                     "delivery worker %r: internal error delivering %s (%s); the dead-letter write"
                     " failed",
@@ -12782,7 +12787,7 @@ class RegistryRunner:
                 written = await self.store.dead_letter_batch(
                     ids, _member_error(f"internal error: {safe_exc(exc)}", current)
                 )
-            except Exception:
+            except BaseException:
                 log.warning(  # as the single row: the internal error is still named
                     "delivery worker %r: framing/internal error delivering a batch of %d (%s%s);"
                     " the dead-letter write failed",

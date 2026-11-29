@@ -33,6 +33,7 @@ from messagefoundry.store.sqlserver import SqlServerStore
 from tests.test_adr0157_sqlserver_fence_offline import _Conn, _Cursor, _store, _updates
 
 _AT_CAP = RetryPolicy(max_attempts=1)
+_RETRYING = RetryPolicy(max_attempts=100)  # the fakes report 3 attempts, so this re-pends
 
 
 def _rows_in_neither_order(status: dict[str, str]) -> list[tuple[int, str]]:
@@ -521,8 +522,12 @@ async def test_a_batch_with_no_open_member_makes_no_key_service_call() -> None:
     async def refuse(_value: str | None, *, aad: bytes) -> str | None:
         raise AssertionError("sealed a reason no member needed")
 
-    for write in ("dead_letter_batch", "mark_batch_failed"):
-        args: tuple[Any, ...] = ("late", _AT_CAP) if write == "mark_batch_failed" else ("late",)
+    for write, policy in (
+        ("dead_letter_batch", None),
+        ("mark_batch_failed", _AT_CAP),
+        ("mark_batch_failed", _RETRYING),  # the retry branch skips a resolved member too
+    ):
+        args: tuple[Any, ...] = ("late",) if policy is None else ("late", policy)
         conn = _PgConn({"a": "done", "b": "cancelled"})
         store, _order = _pg_store(conn)
         store._aenc = refuse  # type: ignore[method-assign,assignment]
@@ -549,3 +554,38 @@ async def test_a_member_that_reopened_after_the_pre_read_is_still_sealed() -> No
         await getattr(store, write)(["a"], *args, now=1.0)
         assert _seals_around_first_lock(conn.calls) == (0, 1), write
         assert [a[2] for _s, a in _pg_updates(conn)] == ["late"], write
+
+
+async def test_the_retry_branch_seals_no_resolved_member_under_the_locks() -> None:
+    """Round 2: on the retry branch a resolved member reached the seal fallback under the batch's
+    locks. Only the open members' reasons are sealed, all before the first lock."""
+    conn = _PgConn({"c": "inflight", "a": "done", "b": "cancelled"})
+    store, _order = _pg_store(conn)
+    store._aenc = _recording_seal(conn.calls)  # type: ignore[method-assign]
+    failed = await store.mark_batch_failed(["c", "a", "b"], "late", _RETRYING, now=1.0)
+    assert failed.retry_at is not None
+    assert _seals_around_first_lock(conn.calls) == (1, 0)
+    assert [a[4] for _s, a in _pg_updates(conn)] == ["c"]
+
+    cur = _RowCursor({"c": "inflight", "a": "done", "b": "cancelled"})
+    mssql, _conn, _released = _mssql(cur)
+    mssql._aenc = _recording_seal(cur.calls)  # type: ignore[method-assign]
+    await mssql.mark_batch_failed(["c", "a", "b"], "late", _RETRYING, now=1.0)
+    assert _seals_around_first_lock(cur.calls) == (1, 0)
+    assert [p[4] for _s, p in _updates(cur)] == ["c"]
+
+
+async def test_sqlserver_a_member_that_reopened_after_the_pre_read_is_still_sealed() -> None:
+    for write in ("dead_letter_batch", "mark_batch_failed"):
+        args: tuple[Any, ...] = ("late", _AT_CAP) if write == "mark_batch_failed" else ("late",)
+        cur = _RowCursor({"a": "pending"})
+        store, _conn, _released = _mssql(cur)
+
+        async def stale_pre_read(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+            return [{"id": "a", "status": "done"}]
+
+        store._fetchall = stale_pre_read  # type: ignore[method-assign]
+        store._aenc = _recording_seal(cur.calls)  # type: ignore[method-assign]
+        await getattr(store, write)(["a"], *args, now=1.0)
+        assert _seals_around_first_lock(cur.calls) == (0, 1), write
+        assert [p[2] for _s, p in _updates(cur)] == ["late"], write

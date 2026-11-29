@@ -8053,6 +8053,8 @@ class PostgresStore(ServerCipherWalk):
         (an AES-GCM invocation) and a batch with none open makes no key-service call. A member that
         reopens after this read is sealed under its lock by :meth:`_reason_for`."""
         ids = list(dict.fromkeys(outbox_ids))
+        if not ids:
+            return {}
         rows = await self._fetchall("SELECT id, status FROM queue WHERE id = ANY($1::text[])", ids)
         open_ids = {str(r["id"]) for r in rows if r["status"] not in _RESOLVED_STATUSES}
         return {
@@ -8140,8 +8142,10 @@ class PostgresStore(ServerCipherWalk):
                 changed = 0
                 for outbox_id, row in present:
                     # ADR 0157 Amendment D (BACKLOG #5724): the DEAD branch skips a resolved member,
-                    # read under its lock above, and its UPDATE carries no status term (C3).
-                    if not retrying and row["status"] in _RESOLVED_STATUSES:
+                    # read under its lock above, and its UPDATE carries no status term (C3). The retry
+                    # branch skips it here too, as its status term would: that lock holds the status,
+                    # so the skip changes nothing written and seals no reason under the lock.
+                    if row["status"] in _RESOLVED_STATUSES:
                         continue
                     args = (
                         status,
@@ -12894,8 +12898,8 @@ class PostgresStore(ServerCipherWalk):
                 # had read it as still in flight. A data-modifying CTE runs to completion although
                 # the outer SELECT never reads it, so only the counted one returns rows, and each
                 # touches rows no other one does: the outbound and RESPONSE queue blanks differ in
-                # stage. One statement also means one command_timeout covers every blank, where each
-                # used to have its own. A dead RESPONSE work-row's
+                # stage. One statement would put every blank under one command_timeout, where each
+                # used to have its own, so it is given their sum. A dead RESPONSE work-row's
                 # reference goes with the reply it names, so `_REPLAYABLE_BODY` refuses the row
                 # (BACKLOG #1560; the SQLite twin says why). Captured replies (ADR 0013) are PHI on
                 # the same window as the body; nulled in place (row kept, FK to messages(id) never
@@ -12925,6 +12929,13 @@ class PostgresStore(ServerCipherWalk):
                     [OutboxStatus.DONE.value, OutboxStatus.CANCELLED.value],
                     Stage.RESPONSE.value,
                     OutboxStatus.DEAD.value,
+                    # The budget the five statements this replaced had between them, each its own
+                    # command_timeout; 0 (no limit) stays unlimited.
+                    timeout=(
+                        _PURGE_BLANKS * self._settings.command_timeout
+                        if self._settings.command_timeout
+                        else None
+                    ),
                 )
                 purged = int(row["purged"]) if row is not None else 0
                 holders = list(row["holders"]) if row is not None else []
@@ -13476,6 +13487,12 @@ def _rowcount(command_tag: str) -> int:
         return int(token)
     except ValueError:
         return 0
+
+
+#: How many statements :meth:`PostgresStore.purge_message_bodies` blanked with before BACKLOG #5739
+#: made them one: the body, outbound, RESPONSE-token, reply and event-detail blanks. Its one
+#: statement gets that many command_timeouts.
+_PURGE_BLANKS: Final = 5
 
 
 def _pg_cutoff_case(

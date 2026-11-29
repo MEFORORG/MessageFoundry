@@ -13259,8 +13259,10 @@ class SqlServerStore(ServerCipherWalk):
                 changed = 0
                 for outbox_id, message_id, destination_name, attempts, row_status in present:
                     # ADR 0157 Amendment D (BACKLOG #5724): the DEAD branch skips a resolved member,
-                    # read under its lock above, and its UPDATE carries no status term (C3).
-                    if not retrying and row_status in _RESOLVED_STATUSES:
+                    # read under its lock above, and its UPDATE carries no status term (C3). The retry
+                    # branch skips it here too, as its status term would: that lock holds the status,
+                    # so the skip changes nothing written and seals no reason under the lock.
+                    if row_status in _RESOLVED_STATUSES:
                         continue
                     params = (
                         status,

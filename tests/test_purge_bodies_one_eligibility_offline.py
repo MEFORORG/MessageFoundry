@@ -21,6 +21,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
+from messagefoundry.config.settings import StoreSettings
 from messagefoundry.store.crypto import IdentityCipher
 from messagefoundry.store.postgres import PostgresStore
 from tests.test_adr0157_sqlserver_fence_offline import _Conn, _store
@@ -34,12 +35,14 @@ class _PgConn:
         self.purged = purged
         self.holders = holders
         self.calls: list[tuple[str, tuple[Any, ...]]] = []
+        self.timeouts: list[Any] = []
 
     @asynccontextmanager
     async def transaction(self, **_kw: Any) -> AsyncIterator[None]:
         yield
 
-    async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any]:
+    async def fetchrow(self, sql: str, *args: Any, **kw: Any) -> dict[str, Any]:
+        self.timeouts.append(kw.get("timeout"))
         self.calls.append((sql, args))
         return {"purged": self.purged, "holders": list(self.holders)}
 
@@ -54,9 +57,10 @@ class _PgConn:
         return "UPDATE 0"
 
 
-def _pg(conn: _PgConn) -> tuple[PostgresStore, list[tuple[str, int]]]:
+def _pg(conn: _PgConn, *, command_timeout: int = 30) -> tuple[PostgresStore, list[tuple[str, int]]]:
     store = object.__new__(PostgresStore)
     store._cipher = IdentityCipher()
+    store._settings = StoreSettings(command_timeout=command_timeout)
     decrefs: list[tuple[str, int]] = []
 
     @asynccontextmanager
@@ -167,3 +171,13 @@ async def test_sqlserver_releases_only_from_the_eligible_table_and_counts_from_o
         "DROP TABLE #eligible",
         "DROP TABLE #purged",
     ]
+
+
+async def test_postgres_the_one_blank_gets_the_five_statements_budget() -> None:
+    """Five statements each had a command_timeout; the one that replaced them gets their sum, and
+    no limit stays no limit."""
+    for configured, expected in ((30, 150), (0, None)):
+        conn = _PgConn(purged=0, holders=[])
+        store, _decrefs = _pg(conn, command_timeout=configured)
+        await store.purge_message_bodies(older_than=100.0)
+        assert conn.timeouts == [expected], configured
