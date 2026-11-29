@@ -1,0 +1,144 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""mail-watch.ps1 armed at UserPromptSubmit wakes on ARRIVALS only, says it is a wake, and consumes nothing.
+
+The 2026-11-29 revival (ADR 0161, BACKLOG #1215) arms the watcher on UserPromptSubmit, beside that
+event's own drain. The properties pinned here, each with a control where one is meaningful:
+
+- Mail already in the inbox at arm time is the prompt drain's, so it must not spend the one-shot
+  watcher. The control is the same mail with no event, which still wakes (the earlier behaviour).
+- A wake leads with a line saying it is a wake, because the drain's UserPromptSubmit frame says the
+  mail arrived before the prompt. The drain stays non-consuming, so a wake that never reaches the
+  session leaves the mail in the inbox for the next drain.
+- Mail the drain will not show this session (addressed to another session sharing the box) must not
+  end the watch, and must not produce a wake that only repeats mail the prompt already showed.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import time
+from pathlib import Path
+
+from _session_mail_harness import (
+    HOOKS,
+    SELF_ID,
+    box_files,
+    mail_root,
+    repo,
+    requires_pwsh_on_windows,
+    run_drain,
+    seed,
+)
+
+__all__ = ["repo"]  # re-exported so pytest resolves the fixture in this module
+
+pytestmark = requires_pwsh_on_windows
+
+WATCH = HOOKS / "mail-watch.ps1"
+OTHER_SESSION = "99999999-8888-7777-6666-555555555555"
+
+
+def _start(repo_path: Path, event: str | None, max_wait: int) -> subprocess.Popen[str]:
+    payload: dict[str, str] = {"cwd": str(repo_path), "session_id": SELF_ID}
+    if event:
+        payload["hook_event_name"] = event
+    proc = subprocess.Popen(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(WATCH),
+            "-MaxWaitSeconds",
+            str(max_wait),
+            "-PollSeconds",
+            "1",
+        ],
+        cwd=str(repo_path),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdin is not None
+    proc.stdin.write(json.dumps(payload))
+    proc.stdin.close()
+    return proc
+
+
+def _wait_armed(repo_path: Path) -> None:
+    """The claim file is written just before the arm-time snapshot; allow the snapshot to finish."""
+    owner = mail_root(repo_path) / "watch" / f"{SELF_ID}.owner"
+    deadline = time.monotonic() + 30
+    while not owner.exists():
+        assert time.monotonic() < deadline, "the watcher never armed"
+        time.sleep(0.2)
+    time.sleep(2)
+
+
+def _finish(proc: subprocess.Popen[str], timeout: int = 60) -> tuple[int, str]:
+    """communicate(), so a large injection cannot fill the pipe; a kill, so a failure leaks nothing."""
+    try:
+        _, err = proc.communicate(timeout=timeout)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+    return proc.returncode, err
+
+
+def _inbox(repo_path: Path) -> list[str]:
+    boxes = list((mail_root(repo_path) / "box").glob("*"))
+    assert len(boxes) == 1, boxes
+    return box_files(repo_path, boxes[0].name, "inbox")
+
+
+def test_mail_waiting_at_a_prompt_arming_does_not_wake(repo: Path, tmp_path: Path) -> None:
+    seed(repo, tmp_path, [{"body": "already waiting"}])
+    rc, err = _finish(_start(repo, "UserPromptSubmit", max_wait=5))
+    assert rc == 0, err
+    assert "already waiting" not in err
+
+
+def test_control_the_same_waiting_mail_wakes_with_no_event(repo: Path, tmp_path: Path) -> None:
+    seed(repo, tmp_path, [{"body": "already waiting"}])
+    rc, err = _finish(_start(repo, None, max_wait=15))
+    assert rc == 2, err
+    assert "already waiting" in err
+
+
+def test_an_arrival_after_a_prompt_arming_wakes_as_a_wake_and_consumes_nothing(
+    repo: Path, tmp_path: Path
+) -> None:
+    proc = _start(repo, "UserPromptSubmit", max_wait=30)
+    try:
+        _wait_armed(repo)
+        seed(repo, tmp_path, [{"body": "arrived later"}])
+    finally:
+        rc, err = _finish(proc)
+    assert rc == 2, err
+    assert "arrived later" in err
+    assert err.lstrip().startswith("[mefor-mail] WAKE:"), err
+    assert len(_inbox(repo)) == 1, "the wake consumed the mail it showed"
+
+
+def test_mail_for_another_session_neither_ends_the_watch_nor_repeats_held_mail(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Held mail the prompt showed, then a foreign arrival: no wake. Then a real arrival: a wake."""
+    seed(repo, tmp_path, [{"body": "held from the prompt"}])
+    run_drain(repo, event="UserPromptSubmit")
+    proc = _start(repo, "UserPromptSubmit", max_wait=40)
+    try:
+        _wait_armed(repo)
+        seed(repo, tmp_path, [{"body": "not for me", "toSessionId": OTHER_SESSION}])
+        time.sleep(4)
+        assert proc.poll() is None, "the watcher ended on mail the drain will not show this session"
+        seed(repo, tmp_path, [{"body": "mine"}])
+    finally:
+        rc, err = _finish(proc)
+    assert rc == 2, err
+    assert "mine" in err, err
+    assert "not for me" not in err and "held from the prompt" not in err, err
