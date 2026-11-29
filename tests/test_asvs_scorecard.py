@@ -2720,6 +2720,45 @@ def test_prove_absences_screen_accepts_an_override_of_one_inherited_accessor(
     assert _screen(getter, prop, tmp_path) == []
 
 
+def test_prove_absences_screen_refuses_an_accessor_of_a_binding_that_is_not_a_property(
+    tmp_path: Path,
+) -> None:
+    """``@C.x.setter`` where the live ``C.x`` is a plain method or a nested class reads ``setter``
+    from something with none, so building the class raises before any call runs. Accepted on main,
+    which took any ``@C.x.setter`` as an accessor, as PR 3144 finding 2 found. BACKLOG #5590.
+
+    The refusal does not rest on the signature: the same-signature getter is refused too. The
+    controls: an accessor of a live property, of a property the class inherits, of a name bound by
+    assignment and of an imported class are each still accepted, as on main."""
+    plain = "class C:\n    def x(self): ...\n"
+    setter = "class C(C):\n    @C.x.setter\n    def x(self, v): ...\n"
+    problems = _screen(setter, plain, tmp_path)
+    assert len(problems) == 1 and "accessor of C.x" in problems[0], problems
+    assert _refused("class C(C):\n    @C.x.getter\n    def x(self): ...\n", plain, tmp_path)
+    nested = "class C:\n    class x:\n        pass\n"
+    assert _refused("class C(C):\n    @C.x.deleter\n    def x(self): ...\n", nested, tmp_path)
+    prop = "class C:\n    @property\n    def x(self): ...\n"
+    assert _screen(setter, prop, tmp_path) == []
+    inherited = (
+        "class B:\n    @property\n    def x(self): ...\n\nclass C(B):\n    def x(self): ...\n"
+    )
+    assert (
+        _screen("class C(C):\n    @B.x.setter\n    def x(self, v): ...\n", inherited, tmp_path)
+        == []
+    )
+    sub = (
+        "class B:\n    @property\n    def x(self): ...\n\nclass A(B):\n    pass\n\n"
+        "class C(A):\n    def x(self): ...\n"
+    )
+    assert _screen("class C(C):\n    @A.x.setter\n    def x(self, v): ...\n", sub, tmp_path) == []
+    assigned = "class C:\n    x = property(lambda self: 1)\n"
+    assert _screen(setter, assigned, tmp_path) == []
+    imported = "from base import C\n\nclass D(C):\n    def x(self): ...\n"
+    assert (
+        _screen("class D(D):\n    @C.x.setter\n    def x(self, v): ...\n", imported, tmp_path) == []
+    )
+
+
 def test_prove_absences_screen_reads_a_global_in_a_method_as_a_module_name(
     tmp_path: Path,
 ) -> None:

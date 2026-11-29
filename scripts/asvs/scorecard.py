@@ -2753,6 +2753,9 @@ class _Reading:
         return all("builtins.staticmethod" in self.decorators.get(n, ()) for n in (m, s))
 
     classes: dict[ast.ClassDef, _ScopeState] = field(default_factory=dict)
+    #: Each def decorated as an accessor of a binding this reading sees is not a property, by the
+    #: text of that binding (:func:`_is_accessor`).
+    not_accessors: dict[_DefNode, str] = field(default_factory=dict)
     #: At least some of the names whose origin at a def may not be the one this reading resolves:
     #: those the loops enclosing the statement being read may bind (:func:`_loop_bound`), and those
     #: any function declares ``global``, which a call may rebind at any point. A name rebound
@@ -2870,19 +2873,60 @@ def _bind_walrus_in(expr: ast.AST, state: _ScopeState) -> None:
         stack.extend(ast.iter_child_nodes(item))
 
 
-def _is_accessor(node: _FunctionNode, state: _ScopeState, reading: _Reading) -> bool:
+def _not_a_property(
+    base: ast.expr, name: str, state: _ScopeState, outer: _ScopeState | None, reading: _Reading
+) -> bool:
+    """Whether ``base.name`` is, as this reading sees it, not a property: `base` is a name whose
+    every live binding is a class this reading ran, and in each such class's own scope every live
+    ``name`` is a class, or a def whose outermost decorator other than a passthrough one is named
+    and is not ``property`` (:attr:`_Reading.outer`). Where any of that cannot be read, such as a
+    class that inherits ``name``, binds it by assignment, or is imported, this is ``False``. A
+    rebinding of ``base.name`` by attribute assignment or ``setattr`` is not seen."""
+    if not isinstance(base, ast.Name):
+        return False
+    scope = state if base.id in state.defs or outer is None else outer
+    classes = scope.defs.get(base.id)
+    if not classes:
+        return False
+    for cls in classes:
+        if not isinstance(cls, ast.ClassDef) or cls not in reading.classes:
+            return False
+        entry = reading.classes[cls].defs.get(name)
+        if not entry:
+            return False
+        for e in entry:
+            if isinstance(e, ast.ClassDef):
+                continue
+            if reading.outer.get(e, _UNNAMED) in (_UNNAMED, "builtins.property"):
+                return False
+    return True
+
+
+def _is_accessor(
+    node: _FunctionNode, state: _ScopeState, reading: _Reading, outer: _ScopeState | None = None
+) -> bool:
     """A ``@x.setter``, ``@x.getter`` or ``@x.deleter`` def named ``x`` while every live ``x`` in
     this scope is a def decorated as a builtin property: it adds an accessor to that property, so
     it does not replace the property's shape. So is one whose decorator reaches ``x`` through
     another name (``@Base.x.setter``), the shape of an override of one accessor of an inherited
-    property; it binds a property built on that one, and is not compared."""
-    if any(
-        isinstance(d, ast.Attribute)
+    property; it binds a property built on that one, and is not compared. Where this reading can
+    see that ``Base.x`` is not a property (:func:`_not_a_property`), the def is not an accessor:
+    it is recorded in :attr:`_Reading.not_accessors`, and :func:`_node_mismatch` refuses it
+    wherever it is compared with a live definition, so not where the live class has no
+    definition of that name (BACKLOG #5590)."""
+    reached = [
+        d.value.value
+        for d in node.decorator_list
+        if isinstance(d, ast.Attribute)
         and d.attr in _ACCESSORS
         and isinstance(d.value, ast.Attribute)
         and d.value.attr == node.name
-        for d in node.decorator_list
-    ):
+    ]
+    if reached:
+        for base in reached:
+            if _not_a_property(base, node.name, state, outer, reading):
+                reading.not_accessors[node] = f"{ast.unparse(base)}.{node.name}"
+                return False
         return True
     entry = state.defs.get(node.name)
     if not entry:
@@ -3013,7 +3057,7 @@ def _run_stmt(
             module = outer if outer is not None else state
             fresh = _ScopeState(bindings=dict(module.bindings))
             reading.classes[node] = _run_block(node.body, fresh, reading, module, generous=generous)
-        elif _is_accessor(node, state, reading):
+        elif _is_accessor(node, state, reading, outer):
             return state
         state.defs[node.name] = (node,)
         state.bindings[node.name] = None
@@ -3241,8 +3285,8 @@ def _signature_clause(
 
 
 class _OuterClause(str):
-    """A refusal clause from :func:`_outer_clause`. It carries its own `tail`, because the tail
-    :func:`_screen_mutation` gives a signature clause is not true of it."""
+    """A refusal clause from :func:`_outer_clause` or :func:`_accessor_clause`. It carries its own
+    `tail`, because the tail :func:`_screen_mutation` gives a signature clause is not true of it."""
 
     tail: str
 
@@ -3269,6 +3313,22 @@ def _outer_clause(qual: str, path: str, outer: tuple[str | None, str | None]) ->
     return clause
 
 
+def _accessor_clause(qual: str, binding: str) -> _OuterClause:
+    """The refusal for a def decorated as an accessor of `binding`, which the reading sees is not
+    a property."""
+    clause = _OuterClause(
+        f"decorates {qual}() as an accessor of {binding}, which this screen reads as not a property"
+    )
+    clause.tail = (
+        "A setter, getter or deleter decorator read from something other than a property can raise "
+        "where the class is built, before any call runs, so the observable may go red for that and "
+        "not for the reintroduction. Decorate the def as the live definition does; the mutation "
+        "lives in a different repository from the symbol it shadows, so nothing else keeps the two "
+        "in step"
+    )
+    return clause
+
+
 def _node_mismatch(
     m: _DefNode, s: _DefNode, qual: str, path: str, reading: _Reading, *, method: bool
 ) -> str | None:
@@ -3284,6 +3344,8 @@ def _node_mismatch(
             reading.classes[m].defs, reading.classes[s].defs, f"{qual}.", path, reading, method=True
         )
     assert not isinstance(m, ast.ClassDef) and not isinstance(s, ast.ClassDef)
+    if m in reading.not_accessors:
+        return _accessor_clause(qual, reading.not_accessors[m])
     outer = reading.outer_mismatch(m, s, method=method)
     if outer is not None:
         return _outer_clause(qual, path, outer)
