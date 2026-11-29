@@ -3918,6 +3918,43 @@ async def test_reference_empty_snapshot_present_after_reopen(store) -> None:
         await reopened.close()
 
 
+async def test_purge_reference_snapshots_marks_aged_orphans_and_spares_fresh_ones(store) -> None:
+    """BACKLOG #5733, live: the per-set lock, the DELETE and the pointer mark run on the server, the
+    count is the rows removed, an aged zero-row orphan is marked, and a set synced after the cutoff
+    is neither emptied nor marked. Proves the statements parse and the lock is granted; it does not
+    race a sync against the purge."""
+    import time
+
+    async def pointer(name: str) -> tuple[str, int]:
+        row = await store._fetchone(
+            "SELECT version, row_count FROM reference_version WHERE name=?", (name,)
+        )
+        assert row is not None
+        return str(row["version"]), int(row["row_count"])
+
+    await store.write_reference_snapshot(name="keep", version="k1", rows={"A": "1"})
+    await store.write_reference_snapshot(name="old", version="o1", rows={"A": "1", "B": "2"})
+    await store.write_reference_snapshot(name="empty", version="e1", rows={})
+    cutoff = time.time() + 60.0
+    await store.write_reference_snapshot(name="fresh", version="f1", rows={"A": "1"})
+    await store._execute(
+        "UPDATE reference_version SET synced_at = ? WHERE name = 'fresh'", (cutoff + 60.0,)
+    )
+
+    deleted = await store.purge_reference_snapshots(older_than=cutoff, declared={"keep"})
+    assert deleted == 2
+    assert await pointer("old") == ("purged:o1", 0)
+    assert await pointer("empty") == ("purged:e1", 0)
+    assert await pointer("fresh") == ("f1", 1)
+    assert await pointer("keep") == ("k1", 1)
+    view = store.reference_view()
+    assert "old" not in view and "empty" not in view
+    assert view["fresh"] == {"A": "1"}
+    # A second pass finds nothing left to mark or delete.
+    assert await store.purge_reference_snapshots(older_than=cutoff, declared={"keep"}) == 0
+    assert await pointer("old") == ("purged:o1", 0)
+
+
 async def test_converge_reference_cache_follower_read_through(store) -> None:
     """Track B Step 6: a FOLLOWER handle converges its read cache from a snapshot another handle (the
     leader) wrote into the shared DB — without re-reading the external source. Idempotent + the

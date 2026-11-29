@@ -111,6 +111,7 @@ from messagefoundry.store.base import (
     SchemaNotProvisionedError,
     SchemaProvisionResult,
     ServerCipherWalk,
+    StoreAcquireTimeout,
     StoreGrantsMissingError,
     StoreNotFoundError,
     _codec_chain_reading,
@@ -524,6 +525,9 @@ _LOCK_CLASS_ADMIN_GUARD = 5
 # Vault BACKLOG #3180: one lock per uploader, so two engine shards' upload reserves for the same
 # uploader cannot both read the same in-flight sums and both insert a slot.
 _LOCK_CLASS_UPLOAD_QUOTA = 6
+# BACKLOG #5733: one lock per reference set, taken by its sync and its purge, so a purge's DELETE
+# and pointer mark never interleave with a sync of the same set.
+_LOCK_CLASS_REFERENCE = 7
 _AUDIT_LOCK = "mefor_audit_chain"
 _ADMIN_GUARD_LOCK = "mefor_last_admin"
 #: The ``$n`` twin of the SQLite store's ``_SQL_ADMIN_GUARD_HOLDERS`` (BACKLOG #2592), read by
@@ -5522,7 +5526,11 @@ class PostgresStore(ServerCipherWalk):
             )
             for k, text in encoded
         ]
-        async with self._timed_acquire() as conn, conn.transaction():
+        # Read committed is pinned because the statements after the lock wait must see what a purge
+        # holding it committed (BACKLOG #5733).
+        async with self._timed_acquire() as conn, conn.transaction(isolation="read_committed"):
+            # The per-set lock purge_reference_snapshots also takes (BACKLOG #5733).
+            await self._advisory_lock(conn, _LOCK_CLASS_REFERENCE, name)
             await conn.execute("DELETE FROM reference WHERE name=$1", name)
             for n, ver, k, v in encrypted:
                 await conn.execute(
@@ -13160,36 +13168,71 @@ class PostgresStore(ServerCipherWalk):
         )
         candidates = [r["name"] for r in rows if r["name"] not in declared]
         deleted = 0
-        for name in candidates:
-            # Eligibility RE-ASSERTED inside the delete. `declared` is computed by the caller outside
-            # any store lock, so a config reload can land a fresh patient-keyed snapshot between the
-            # SELECT above and this statement. Postgres has no equivalent of SQLite's process-wide
-            # `self._lock`, so this predicate is the ONLY thing standing between a routine reload and
-            # deleting live data — do not "simplify" it away because the SELECT already filtered.
-            result = await self._pool.execute(
-                "DELETE FROM reference WHERE name = $1"
-                " AND EXISTS (SELECT 1 FROM reference_version v"
-                "             WHERE v.name = $1 AND v.synced_at < $2)",
-                name,
-                older_than,
-            )
-            count = _rowcount(result)
-            if not count:
-                continue  # a concurrent re-sync won the race — leave it alone
-            deleted += count
-            # KEEP the pointer, BUMP the version. converge_reference_cache only reloads a set whose
-            # active version DIFFERS from the one this handle reflects, so leaving the version alone
-            # would let every follower keep serving the purged PHI out of `_reference_cache` until the
-            # process restarts — and deleting the pointer outright is worse, because converge only ever
-            # adds/updates names present in a fresh read and would never notice. Bumping routes the
-            # deletion through the convergence path that already exists.
-            await self._pool.execute(
-                "UPDATE reference_version SET row_count = 0, version = 'purged:' || version"
-                " WHERE name = $1 AND version NOT LIKE 'purged:%'",
-                name,
-            )
-            self._reference_cache.pop(name, None)
-            self._reference_versions.pop(name, None)
+        for tried, name in enumerate(candidates):
+            # BACKLOG #5733: read before the UPDATE. A version that differs from this one after the
+            # commit was installed by a write the purge did not cover, so it must stay cached.
+            cached_before = self._reference_versions.get(name)
+            try:
+                # One transaction per set, under the per-set lock write_reference_snapshot also
+                # takes, so a sync of this set commits wholly before the DELETE or starts after the
+                # commit (BACKLOG #5733). Read committed is pinned so the statements after the lock
+                # wait read what that sync committed.
+                async with (
+                    self._timed_acquire(record=False) as conn,
+                    conn.transaction(isolation="read_committed"),
+                ):
+                    await self._advisory_lock(conn, _LOCK_CLASS_REFERENCE, name)
+                    # Eligibility RE-ASSERTED inside the delete. `declared` is computed by the caller
+                    # outside any store lock, so a config reload can land a fresh patient-keyed
+                    # snapshot between the SELECT above and this statement. Do not "simplify" it
+                    # away because the SELECT already filtered.
+                    result = await conn.execute(
+                        "DELETE FROM reference WHERE name = $1"
+                        " AND EXISTS (SELECT 1 FROM reference_version v"
+                        "             WHERE v.name = $1 AND v.synced_at < $2)",
+                        name,
+                        older_than,
+                    )
+                    # KEEP the pointer, BUMP the version. converge_reference_cache only reloads a
+                    # set whose active version DIFFERS from the one this handle reflects, so leaving
+                    # the version alone would let every follower keep serving the purged PHI out of
+                    # `_reference_cache` until the process restarts — and deleting the pointer
+                    # outright is worse, because converge only ever adds/updates names present in a
+                    # fresh read and would never notice. Bumping routes the deletion through the
+                    # convergence path that already exists. Carries the age predicate, so a
+                    # re-synced set is not marked, and runs even on a zero-row DELETE, so an aged
+                    # empty set is marked.
+                    purged_version = await conn.fetchval(
+                        "UPDATE reference_version SET row_count = 0, version = 'purged:' || version"
+                        " WHERE name = $1 AND synced_at < $2 AND version NOT LIKE 'purged:%'"
+                        " RETURNING version",
+                        name,
+                        older_than,
+                    )
+            except StoreAcquireTimeout:
+                # The bounded borrow is new here. Raising would abort the retention pass and lose
+                # the audit row for what it already purged, so stop and let the next pass resume.
+                log.warning(
+                    "reference-snapshot purge stopped with %d of %d candidate sets not tried:"
+                    " store pool busy",
+                    len(candidates) - tried,
+                    len(candidates),
+                )
+                break
+            deleted += _rowcount(result)
+            if purged_version is None:
+                continue  # re-synced since the candidate read, or already marked
+            # No await from this read through both pops. converge may already have installed the
+            # purged pointer, or a pre-purge read of the old one, so the pre-bump and the purged
+            # version both count as this purge's; any other version is a newer write's and stays
+            # (versions are unique per write, see reference_sync).
+            if self._reference_versions.get(name) in (
+                cached_before,
+                purged_version,
+                purged_version.removeprefix("purged:"),
+            ):
+                self._reference_cache.pop(name, None)
+                self._reference_versions.pop(name, None)
         return deleted
 
     async def purge_dead_letters(
