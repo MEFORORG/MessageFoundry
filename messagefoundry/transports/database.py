@@ -60,7 +60,7 @@ import re
 import sys
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -80,11 +80,17 @@ from messagefoundry.auth.anchor_path import (
     windows_chain,
 )
 from messagefoundry.auth.trust_anchors import (
+    _CONNECTION_ANCHOR_KEYS,
     ENCRYPTION_HEADER_SCOPE,
     PRIVATE_KEY_SCOPE,
+    AnchorReadFault,
+    AnchorSettingRefused,
+    TrustAnchorError,
     has_encryption_header_bytes,
     has_private_key_label_bytes,
+    inbound_lane_reads_ca,
     read_if_regular,
+    refuse_lane_anchor_at_connect,
 )
 from messagefoundry.config.db_lookup import DbLookupError
 from messagefoundry.config.models import (
@@ -105,7 +111,9 @@ from messagefoundry.config.settings import (
 )
 from messagefoundry.config.tls_policy import (
     HOP_ATTESTATION_LEVER,
+    HopPosture,
     InsecureHopRefused,
+    current_hop_posture,
     hop_name_prefix,
 )
 from messagefoundry.config.wiring import _is_text_codec
@@ -124,7 +132,7 @@ from messagefoundry.odbc_call_gate import (
     require_call_gate,
 )
 from messagefoundry.odbc_dsn import odbc_brace, odbc_connection_string
-from messagefoundry.odbc_env import disable_driver_manager_pooling
+from messagefoundry.odbc_env import disable_driver_manager_pooling, is_odbc_connect
 from messagefoundry.path_reach import UNREACHABLE_WINERRORS
 from messagefoundry.redaction import (
     UNDER_A_DRIVER_ERROR,
@@ -1567,7 +1575,9 @@ def _refuse_encrypted_driver_ca(
     so it never meets that file.
 
     **It runs when the connection is built, not at each connect.** What checks the file after
-    that, and what does not, is ``auth.trust_anchors`` module item 12."""
+    that, and what does not, is ``auth.trust_anchors`` module item 12: at least the lane check, and
+    each pool connect's re-check of the spelling the driver is handed (:class:`_CaGatedExecutor`),
+    which takes these content checks too."""
     for setting, data in _driver_file_spellings(
         named,
         "sslca",
@@ -1798,8 +1808,9 @@ def _refuse_encrypted_libpq_root_cert(
 
     **It reads the environment of the process that builds the connection**, so ``messagefoundry
     check`` and a dry run judge their own machine's file, not the service's. **It runs when the
-    connection is built, not at each connect**, as the ``sslca`` check does, and the file is no
-    lane anchor: no ACL, change or audit check covers it. Nor is a ``sslrootcert`` read that a
+    connection is built, not at each connect**, as the build's ``sslca`` content check does, and
+    the file is no lane anchor: no ACL, change or audit check covers it, and unlike an ``sslca``,
+    no pool connect checks it again (:class:`_CaGatedExecutor`). Nor is a ``sslrootcert`` read that a
     libpq service file, or a DSN registered with the driver manager, names."""
     if (
         family != "psqlodbc"
@@ -3297,14 +3308,32 @@ class AutocommitNotConfirmed(RuntimeError):
     the DSN nor the server."""
 
 
+class CaRefusedAtConnect(Exception):
+    """A new pool connection of a generic DATABASE lane was refused before it dialled, because its
+    ``odbc_params`` ``sslca`` failed the lane's trust-anchor check at that connect (vault BACKLOG
+    #3090, step 7; :class:`_CaGatedExecutor`). Its text is fixed: the refused setting and a
+    pointer to the server log, never the path or the refusal's own text, which name the CA's
+    folders and its SHA-256 and so go to the server log only, as a build refusal's do.
+
+    ``transient`` marks a read fault the next read may not repeat, such as a file mid-rename or a
+    share lost for a moment (``trust_anchors._transient_read_fault``): the connect is still
+    refused, but :func:`_connect` retries it rather than stop the lane."""
+
+    def __init__(self, text: str, *, transient: bool = False) -> None:
+        super().__init__(text)
+        self.transient = transient
+
+
 #: Errors the engine raises with fixed text and no driver message, so a credential-free renderer
 #: may print it, remedy included (BACKLOG #5348): every ``DeliveryError`` and ``NegativeAckError``
-#: this module builds (:func:`_credential_free_cause` states the bound), and the two borrow
-#: refusals, whose texts are literals naming neither the DSN nor the server.
+#: this module builds (:func:`_credential_free_cause` states the bound), the two borrow
+#: refusals, whose texts are literals naming neither the DSN nor the server, and the connect-time
+#: ``sslca`` refusal, whose text names only the setting.
 _ENGINE_FIXED_TEXT: tuple[type[BaseException], ...] = (
     DeliveryError,
     AutocommitNotConfirmed,
     UngatedConnectionError,
+    CaRefusedAtConnect,
 )
 
 #: The bound on an engine error's text where :func:`_credential_free_cause` and
@@ -3824,7 +3853,14 @@ class _AutocommitPool:
         return getattr(self._pool, name)
 
 
-async def _make_pool(dsn: str, pool_max: int, *, autocommit: bool, login_timeout: int) -> Any:
+async def _make_pool(
+    dsn: str,
+    pool_max: int,
+    *,
+    autocommit: bool,
+    login_timeout: int,
+    connect_check: Callable[[], None] | None = None,
+) -> Any:
     """Create an aioodbc connection pool for ``dsn`` (lazy driver import). The destination wraps
     execute+commit itself (``autocommit=False``); the source marks each row in its own auto-committed
     statement (``autocommit=True``).
@@ -3849,11 +3885,21 @@ async def _make_pool(dsn: str, pool_max: int, *, autocommit: bool, login_timeout
     statement holds a thread of its own pool, never one of the event loop's default executor that
     every other connector, build and ``to_thread`` hop shares. The executor is shut down once a
     close of the pool has ended (:func:`_pool_closing`), or when the pool is collected unclosed.
-    A caller with a ``statement_timeout`` records it with :func:`_bound_statements`."""
+    A caller with a ``statement_timeout`` records it with :func:`_bound_statements`.
+
+    **With ``connect_check``, every connection the pool opens runs it first** (vault BACKLOG #3090,
+    step 7): the executor is then a :class:`_CaGatedExecutor`, which says when the check runs and
+    what it refuses. :func:`_sslca_connect_check` builds the check a generic lane that names a
+    driver file keyword takes; every other pool passes ``None`` and gets a plain executor."""
     aioodbc = _import_aioodbc()
     disable_driver_manager_pooling()  # BACKLOG #2049; why is in messagefoundry/odbc_env.py
     size = max(1, pool_max)
-    executor = ThreadPoolExecutor(max_workers=size + 4, thread_name_prefix="mefor-database")
+    workers, prefix = size + 4, "mefor-database"
+    executor = (
+        ThreadPoolExecutor(max_workers=workers, thread_name_prefix=prefix)
+        if connect_check is None
+        else _CaGatedExecutor(connect_check, max_workers=workers, thread_name_prefix=prefix)
+    )
     try:
         pool = await aioodbc.create_pool(
             dsn=dsn,
@@ -3869,6 +3915,102 @@ async def _make_pool(dsn: str, pool_max: int, *, autocommit: bool, login_timeout
         raise
     _register_executor(pool, executor)
     return _AutocommitPool(pool) if autocommit else pool
+
+
+class _CaGatedExecutor(ThreadPoolExecutor):
+    """A generic DATABASE pool's executor, which runs the lane's ``sslca`` check before each
+    ``pyodbc.connect`` the pool makes (vault BACKLOG #3090, step 7). The pool opens connections
+    itself, at its first fill and as it grows or replaces one, and the driver reads the ``sslca``
+    file at each of those connects. aioodbc 0.5.0, pinned exactly, runs each through this executor
+    as a ``functools.partial`` of ``pyodbc.connect``, the shape the SQL Server store pin's
+    ``_PinGatedExecutor`` keys on (:func:`~messagefoundry.odbc_env.is_odbc_connect`), so this is
+    where a pool connect can be checked before it dials. Every other call runs as before.
+
+    **The check runs on the worker thread, right before ``pyodbc.connect``,** not in ``submit``,
+    which the event loop calls: it reads the file and, on Windows, runs ``icacls``, so it must not
+    block the loop. The store pin's gate refuses in ``submit``, since it reads only a hold kept in
+    memory. A check that raises is the connect's failure: the connect never runs.
+
+    **The gate depends on that shape**, as the store pin's does: an aioodbc that stopped handing
+    this executor to its connects, dialled off it, or wrapped the connect in another callable
+    would dial with no check. ``tests/test_database_sslca_per_connect.py`` drives the installed
+    aioodbc's own ``create_pool`` over a stub ``pyodbc.connect`` where the ``sqlserver`` extra is
+    installed, and fails if the connect is not checked."""
+
+    def __init__(self, check: Callable[[], None], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._connect_check = check
+
+    def submit[**P, T](self, fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Future[T]:
+        if is_odbc_connect(fn):
+            return super().submit(_checked_connect, self._connect_check, fn, *args, **kwargs)
+        return super().submit(fn, *args, **kwargs)
+
+
+def _checked_connect[**P, T](
+    check: Callable[[], None], fn: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
+) -> T:
+    """Run ``check``, then ``fn``, on the pool's worker thread (:class:`_CaGatedExecutor`)."""
+    check()
+    return fn(*args, **kwargs)
+
+
+def _sslca_connect_check(
+    direction: str, name: str | None, settings: Mapping[str, Any]
+) -> Callable[[], None] | None:
+    """The check each new pool connection of this DATABASE lane runs before the driver reads its
+    ``sslca`` (vault BACKLOG #3090, step 7), or ``None`` for a lane whose lane check reads no
+    driver file (:func:`~messagefoundry.auth.trust_anchors.inbound_lane_reads_ca`), the SQL Server
+    preset included, and for an unnamed connection, which no lane check names either.
+
+    It is the lane check's own judgement, run with no store
+    (:func:`~messagefoundry.auth.trust_anchors.refuse_lane_anchor_at_connect`): the build's
+    remote-path rules on every driver file keyword, then the ACL, path and content checks of the
+    ``sslca`` spelling the driver is handed. ``direction`` and ``name`` are the lane check's, so a
+    refusal names the setting it names. The ``[security].enforcement`` dial is read now, at
+    construction, from the posture the runner stamps (``current_hop_posture``); an unstamped build
+    counts as enforcing, as an unproven posture never relaxes a hop. A refused file, and one the
+    check cannot read, raise :class:`CaRefusedAtConnect`, marked ``transient`` for a read fault
+    the next read may not repeat; the refusal's own text goes to the server log at WARNING, once
+    for each new refusal and at DEBUG while it repeats.
+
+    The settings are copied at construction, ``odbc_params`` included, so the check judges the
+    values the DSN was built from even if the mapping is edited later."""
+    if name is None or not inbound_lane_reads_ca(ConnectorType.DATABASE, settings):
+        return None
+    enforcing = (current_hop_posture() or HopPosture.fail_closed(enforcing=None)).enforcing
+    # Only the keys the lane check reads, so the closure holds no credential or statement.
+    frozen = {k: settings[k] for k in _CONNECTION_ANCHOR_KEYS if k in settings}
+    if isinstance(params := frozen.get("odbc_params"), Mapping):
+        frozen["odbc_params"] = dict(params)
+    last: str | None = None
+
+    def check() -> None:
+        nonlocal last
+        refused: CaRefusedAtConnect | None = None
+        try:
+            refuse_lane_anchor_at_connect(direction, name, frozen, enforcing=enforcing)
+        except (TrustAnchorError, AnchorSettingRefused) as exc:
+            text = str(exc)
+            level = logging.DEBUG if text == last else logging.WARNING
+            last = text
+            logger.log(level, "DATABASE %s connection %r: %s", direction, name, text)
+            # A refused setting names the keyword only in its own text, so it is named broadly.
+            setting = (
+                getattr(exc, "setting", None) or f"{direction} connection {name!r} odbc_params"
+            )
+            refused = CaRefusedAtConnect(
+                f"{setting}: a new pool connection was refused before it dialled, because a "
+                "driver file failed the engine's check at connect; the server log names why",
+                transient=isinstance(exc, AnchorReadFault) and exc.transient,
+            )
+        else:
+            last = None
+        if refused is not None:
+            # Raised outside the handler, so the chain carries no refusal text naming the path.
+            raise refused
+
+    return check
 
 
 #: Each pool's executor, and the statement timeout its borrows carry (BACKLOG #5756). Keyed by the
@@ -4504,6 +4646,12 @@ async def _connect(get_pool: Callable[[], Any], timeout: float) -> tuple[Any, An
         return pool, await _acquire(pool, timeout)
     except DeliveryError:
         raise
+    except CaRefusedAtConnect as exc:
+        # A refused driver file is a config_fault, as a build that refuses it fails the lane
+        # (vault BACKLOG #3090, step 7); a read fault the next read may not repeat is retried.
+        if exc.transient:
+            raise DeliveryError(str(exc)) from exc
+        raise NegativeAckError(str(exc), code="db", permanent=True, config_fault=True) from exc
     except _DriverMissingError as exc:
         raise NegativeAckError(str(exc), code="db", permanent=True, config_fault=True) from exc
     except Exception as exc:
@@ -4746,6 +4894,8 @@ class DatabaseDestination(DestinationConnector):
         if self._cleartext_guard is not None:
             self._cleartext_guard.enforce_construction()
         self._sql, self._param_names = _parse_named_params(str(s["statement"]))
+        # vault BACKLOG #3090 step 7: each pool connect re-checks the sslca, as the lane check does.
+        self._connect_check = _sslca_connect_check("outbound", config.name, s)
         self._login_timeout = _login_timeout(s, f"DATABASE connection {config.name!r}")
         self._statement_timeout = _statement_timeout(s, f"DATABASE connection {config.name!r}")
         self._pool_max = count_setting(
@@ -4796,6 +4946,7 @@ class DatabaseDestination(DestinationConnector):
                         self._pool_max,
                         autocommit=False,
                         login_timeout=self._login_timeout,
+                        connect_check=self._connect_check,
                     ),
                     self._statement_timeout,
                 )
@@ -5158,6 +5309,8 @@ class DatabaseSource(SourceConnector):
         if self._cleartext_guard is not None:
             self._cleartext_guard.enforce_construction()
         self._poll_sql = str(s["poll_statement"])
+        # vault BACKLOG #3090 step 7: each pool connect re-checks the sslca, as the lane check does.
+        self._connect_check = _sslca_connect_check("inbound", config.name, s)
         mark = s.get("mark_statement")
         # mark_statement is optional (a read-only/idempotent feed may omit it); its :name params bind
         # from the polled row's columns, reusing the destination's named-parameter translation.
@@ -5393,6 +5546,7 @@ class DatabaseSource(SourceConnector):
                         self._pool_max,
                         autocommit=True,
                         login_timeout=self._login_timeout,
+                        connect_check=self._connect_check,
                     ),
                     self._statement_timeout,
                 )

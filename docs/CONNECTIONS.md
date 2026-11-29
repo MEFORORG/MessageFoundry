@@ -2372,10 +2372,18 @@ the whole reload, and the running lane is not stopped. A file swapped since the 
 audited as `changed`. Under `SSLmode=disable` (or `SSLMODE=DISABLED`), where the driver reads no
 CA, the file-keyword refusal above still applies to `SSLCA`, and the file is not checked as an
 anchor. There is no pin for this file. A missing file or a directory is left to the driver here
-too, and a pipe or device is refused unread. **What it does not
-cover**, at least: a running lane's pool goes on reading the file at each new connect until the
-lane is rebuilt, even after a later check refuses it; any check-then-load leaves a swap window, as
-for `SSLKEY`; and an `SSLCAPATH` directory is not checked this way at all, though its entries
+too, and a pipe or device is refused unread. **Each new connection the lane's pool opens takes
+the same check again** (vault BACKLOG #3090, step 7), just before the driver dials, with no audit
+row: a file that now fails it, or that the engine cannot read, refuses that connection. On an outbound
+lane the refusal is a configuration fault, which `credential_fault_policy` handles: by default the
+lane stops with its queue kept. A read fault the next read may not repeat, at least a file caught
+mid-rename or a share lost for a moment, is retried as a transient failure instead; a read the
+engine is denied is not, so it stops the lane. A `DatabasePoll` logs the failure and tries
+again at its next poll. **What it does not
+cover**, at least: a connection the pool already holds keeps running on the file as it was; a file
+swapped for another that passes is used with no `changed` row until the next lane check; any
+check-then-load leaves a swap window, as for `SSLKEY`, which at a connect lasts from the engine's
+read until the driver opens the file during the TLS handshake, after it dials; and an `SSLCAPATH` directory is not checked this way at all, though its entries
 take the entry check above. The swap window and the rest of the `SSLCAPATH` limit are the
 recorded limits that paragraph names. A padded or boolean value of any file keyword is refused here too, as the build refuses it, before
 any spelling is read.

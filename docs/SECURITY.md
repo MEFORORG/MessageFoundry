@@ -8903,7 +8903,11 @@ trusts the certificate beside it, so before this a key passed every check and sa
 engine treats as public trust material. The refusal names the setting, never the content. For an
 anchor whose hop reads the file again by path, the swap gap above holds for a key too: a key
 swapped in after the check reaches the hop unchecked, and a reload does not catch it for a
-connection it does not read or rebuild.
+connection it does not read or rebuild. For a generic DATABASE connection's `sslca` the gap
+is narrower but not closed: each new pool connection checks the file again first and refuses a
+key it finds (vault BACKLOG #3090, step 7), but a key swapped in between that check's read and the
+driver's own open of the file still reaches the hop, and a connection already open is not closed;
+[CONNECTIONS.md](CONNECTIONS.md), Generic ODBC, says what that check leaves.
 
 **The engine finds a swapped file at the next start or reload, not when a hop reads it.** Each hop
 reads the file again by path, on its own schedule. The SMTP hop reads it at every send, so a file

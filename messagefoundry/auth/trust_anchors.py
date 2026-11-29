@@ -329,10 +329,23 @@ byte-identical behaviour (no preflight runs, no audit rows, no new settings effe
     (:func:`read_if_regular`). Only a driver file's value goes through the remote-path check before
     that stat; a ``tls_ca_file`` does not.
 
-    **Not covered**, at least, as in item 9: the driver reads the file by path, at every connect
-    its pool opens. A running lane is not stopped when its file fails a later check: its pool goes on
-    reading the file at each new connect until the lane is rebuilt, and the refused reload is the
-    only signal. Any check-then-load leaves a swap window, as for ``sslkey``. There is no pin:
+    **Each connect the lane's pool opens checks the file again** (vault BACKLOG #3090, step 7):
+    its first fill, every grow and every replacement. The pool's executor
+    (``transports.database._CaGatedExecutor``) runs :func:`refuse_lane_anchor_at_connect`, this
+    check's judgement less its store, on the worker thread right before ``pyodbc.connect``, at the
+    ``[security].enforcement`` dial the connection was built under. A file it refuses, or cannot
+    read, refuses that connect. On an outbound lane that is a ``config_fault``, as a build refusal
+    fails the lane, except a read fault the next read may not repeat (:class:`AnchorReadFault`),
+    which is retried; a ``DatabasePoll`` tries again at its next tick.
+
+    **Not covered**, at least, as in item 9: the driver reads the file by path. A connection the
+    pool already holds is not closed when its file fails a later check; it was opened on the file
+    as it was then. A connect's re-check writes no audit row and keeps no baseline, so a file
+    swapped for another that passes connects, with no ``changed`` row until the next lane check.
+    It checks only the spelling the driver is handed, as the lane check does. Any check-then-load
+    leaves a swap window, as for ``sslkey``: here it runs from the re-check's read of the file to
+    the driver's own open of it inside ``pyodbc.connect``, which comes during the TLS handshake,
+    after the dial, so it spans at least the path and ACL reads and the dial. There is no pin:
     ``odbc_params`` has no pin setting. An ``sslcapath`` CA directory, which a driver also reads
     to choose whom to trust, is not an anchor at all: no ACL, path, content or audit check covers
     it or its entries, only the remote-path check of the folder and, on Windows, the check of its
@@ -455,6 +468,23 @@ class TrustAnchorError(Exception):
         self.setting = setting
         self.fixed_text = fixed_text
         self.scope = scope
+
+
+class AnchorReadFault(TrustAnchorError):
+    """A trust anchor that could not be read, refused as :func:`_unreadable_anchor` words it, with
+    ``transient`` saying whether the next read may not repeat the fault: what
+    :func:`_transient_read_fault` counts, less any ``PermissionError``, since a file the engine is
+    denied may stay denied, and a refusal that stops the lane keeps its queue where a retry would
+    drain it. Raised by :func:`refuse_lane_anchor_at_connect`, so a connect that met such a fault
+    can be retried rather than stop its lane (vault BACKLOG #3090, step 7)."""
+
+    transient: bool = False
+
+    @classmethod
+    def of(cls, spec: AnchorSpec, exc: OSError) -> AnchorReadFault:
+        refusal = cls(str(_unreadable_anchor(spec, exc)), setting=spec.setting)
+        refusal.transient = not isinstance(exc, PermissionError) and _transient_read_fault(exc)
+        return refusal
 
 
 class AnchorSettingRefused(ValueError):
@@ -2485,6 +2515,7 @@ def database_ca_anchor_spec(
     if not files:
         return None
     from messagefoundry.transports.database import (
+        _MAX_DRIVER_CA_FILE_BYTES,
         driver_file_rule,
         driver_file_spellings,
         file_keyword_verdicts,
@@ -2526,6 +2557,9 @@ def database_ca_anchor_spec(
         path,
         loads_verified_bytes=False,  # the driver reads the file by path, at each connect
         refuses_encryption_header=True,
+        # The build's own read cap, so the lane check and each connect refuse a file the build
+        # would refuse for its size, and never read more of one (vault BACKLOG #3090, step 7).
+        max_bytes=_MAX_DRIVER_CA_FILE_BYTES,
     )
 
 
@@ -3270,12 +3304,9 @@ async def _preflight_checks(
             # CA the encryption-header check (module item 12): the rest of the shape check would
             # refuse a TRUSTED CERTIFICATE block its build accepts.
             try:
-                if spec.loads_verified_bytes:
-                    await to_thread_or_loop(_ANCHOR_HOP, anchor_cadata, verdict.data, spec)
-                else:
-                    pin_warning = await to_thread_or_loop(
-                        _ANCHOR_HOP, _refuse_by_path_content, verdict.data, spec
-                    )
+                pin_warning = await to_thread_or_loop(
+                    _ANCHOR_HOP, _judge_content, verdict.data, spec
+                )
             except TrustAnchorError as exc:
                 shape_error = exc
     except (OSError, ValueError) as exc:
@@ -3351,6 +3382,65 @@ async def _preflight_checks(
     if store_fault is not None:
         raise store_fault
     return verdict.fingerprint
+
+
+def _judge_content(data: bytes, spec: AnchorSpec) -> PinReason | None:
+    """The content checks an anchor takes once its pin did not fail: :func:`anchor_cadata`'s
+    shape check for a consumer that loads the checked bytes, or :func:`_refuse_by_path_content`
+    for one that reads the file again by path. Raises :class:`TrustAnchorError` for content it
+    refuses; returns a server pin's warning, or ``None``. One body for the audited preflight
+    (:func:`_preflight_checks`) and the connect-time lane check
+    (:func:`refuse_lane_anchor_at_connect`), so the two judge content alike."""
+    if spec.loads_verified_bytes:
+        anchor_cadata(data, spec)
+        return None
+    return _refuse_by_path_content(data, spec)
+
+
+def refuse_lane_anchor_at_connect(
+    direction: str, name: str, settings: Mapping[str, Any], *, enforcing: bool
+) -> None:
+    """The lane check's judgement of one lane's CA, for a connection the lane's pool opens after
+    the build (vault BACKLOG #3090, step 7; module item 12). The pool's executor runs it on the
+    thread that then runs ``pyodbc.connect``, just before that call, so it blocks no event loop.
+
+    It is the check :func:`make_lane_anchor_check` runs, less what needs the store: the same spec
+    (:func:`lane_anchor_spec`, which applies the build's remote-path rules again and picks the
+    spelling the driver is handed), the same read (:func:`evaluate_anchor`), the same content
+    checks (:func:`_judge_content`) and the same posture fork (:func:`_enforce_verdict`), in the
+    order :func:`_preflight_checks` runs them. ``enforcing`` is the ``[security].enforcement`` dial
+    the lane check was built with. It writes no audit row and keeps no memory, so a file swapped
+    since the build is judged afresh, not refused for having changed, and leaves no ``changed`` row.
+
+    Raises :class:`AnchorSettingRefused` where the lane check does: for a value the spec refuses,
+    and for a path the OS will not take or a pin that does not parse. It raises
+    :class:`AnchorReadFault` for a file it cannot read, so a fault never skips the check, and
+    :class:`TrustAnchorError` for a refused file. A ``MemoryError`` is raised as it is. ``None``
+    from the spec, at least for a missing file, a directory, or a CA the driver never reads,
+    passes, as the build leaves those to the driver."""
+    try:
+        spec = lane_anchor_spec(direction, name, settings)
+    except ValueError as exc:
+        raise AnchorSettingRefused(str(exc)) from exc
+    if spec is None:
+        return
+    try:
+        verdict = evaluate_anchor(spec)
+    except (ValueError, TrustAnchorError) as exc:
+        # As the lane check classes them: a setting refused before the file was judged.
+        raise AnchorSettingRefused(str(exc)) from exc
+    except OSError as exc:
+        raise AnchorReadFault.of(spec, exc) from exc
+    try:
+        # The posture fork first, then the content, so the refusal raised is the preflight's.
+        # A pin that failed raises in the fork, so the content of failed bytes is never parsed.
+        _enforce_verdict(spec, verdict, enforcing=enforcing)
+        # A lane spec is never a server pin, so this returns no warning to log.
+        _judge_content(verdict.data, spec)
+    except TrustAnchorError as refusal:
+        if refusal.setting is None:
+            refusal.setting = spec.setting
+        raise
 
 
 async def run_anchor_preflight(

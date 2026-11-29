@@ -1846,8 +1846,18 @@ OPERATION_INVENTORY: dict[str, frozenset[str]] = {
     # stands and is kept here: it refuses an insecure hop and has messagefoundry/odbc_dsn.py append
     # Encrypt= and TrustServerCertificate= to a DSN string (BACKLOG #3714), a first-party TLS posture
     # decision with no crypto-shaped expression for any pattern instrument to match (an INSTRUMENT
-    # LIMIT, named in BACKLOG #1164).
-    "messagefoundry/transports/database.py": frozenset({"key_cert:via messagefoundry.keywrap"}),
+    # LIMIT, named in BACKLOG #1164). Vault BACKLOG #3090 step 7: each pool connect of a generic
+    # lane runs the lane anchor check on its sslca (trust_anchors.refuse_lane_anchor_at_connect),
+    # which hashes the file and judges its content, as the lane check at build does.
+    "messagefoundry/transports/database.py": frozenset(
+        {
+            "key_cert:via messagefoundry.keywrap",
+            "compare:via messagefoundry.auth.trust_anchors",  # the pin compare in evaluate_anchor
+            "hash:via messagefoundry.auth.trust_anchors",
+            "key_cert:via messagefoundry.auth.trust_anchors",
+            "tls_context:via messagefoundry.auth.trust_anchors",
+        }
+    ),
     "messagefoundry/transports/dicom.py": frozenset(
         {
             "sign_verify:via messagefoundry.config.tls_policy",

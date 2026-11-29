@@ -36,11 +36,11 @@ from messagefoundry.auth.trust_anchors import (
     store_pin_anchor_spec,
 )
 from messagefoundry.config.settings import StoreSettings
+from messagefoundry.odbc_env import is_odbc_connect
 from messagefoundry.store.sqlserver import (
     SqlServerStore,
     StorePinConnectRefused,
     _build_pool_executor,
-    _is_odbc_connect,
     check_pinned_certificate,
     refuse_connect_after_pin_refusal,
 )
@@ -448,7 +448,7 @@ async def test_the_installed_aioodbc_submits_its_connect_in_the_shape_the_gate_r
     monkeypatch: pytest.MonkeyPatch, minsize: int
 ) -> None:
     """The canary for the gate's dependency on aioodbc: ``_PinGatedExecutor`` refuses a call only
-    when :func:`~messagefoundry.store.sqlserver._is_odbc_connect` reads it as ``pyodbc.connect``,
+    when :func:`~messagefoundry.odbc_env.is_odbc_connect` reads it as ``pyodbc.connect``,
     bare or as a ``functools.partial``. This drives the installed aioodbc's own ``create_pool``,
     as the store opens its pool, into an executor with no gate that records each call, over a
     stub ``pyodbc.connect``: once as the pool fills to its minimum at creation, and once as a pool
@@ -488,7 +488,7 @@ async def test_the_installed_aioodbc_submits_its_connect_in_the_shape_the_gate_r
     finally:
         executor.shutdown(wait=True)
     assert dialled == ["DRIVER=x"]
-    assert [fn for fn in submitted if _is_odbc_connect(fn)], submitted
+    assert [fn for fn in submitted if is_odbc_connect(fn)], submitted
 
 
 @pytest.mark.parametrize(
