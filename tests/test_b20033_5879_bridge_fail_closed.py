@@ -34,7 +34,7 @@ def _write(root: Path, config: object) -> None:
 
 # --- A present but falsy or wrongly typed hooks value is not "no hooks" ------------------------
 
-_FALSY = [None, False, 0, [], ""]
+_FALSY: list[object] = [None, False, 0, [], ""]
 
 
 @pytest.mark.parametrize("value", _FALSY, ids=repr)
