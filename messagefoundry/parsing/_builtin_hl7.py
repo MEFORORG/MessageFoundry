@@ -48,7 +48,8 @@ from __future__ import annotations
 import copy
 import operator
 import re
-from collections.abc import Callable
+import sys
+from collections.abc import Callable, Iterator
 from functools import lru_cache
 from typing import TypedDict
 
@@ -63,6 +64,8 @@ __all__ = [
     "parse",
     "clone",
     "extract_field",
+    "field_values",
+    "escape_outside_headers",
     "extract_part",
     "raw_field",
     "set_field",
@@ -579,6 +582,153 @@ def extract_field(
     if sub_num <= len(comp_subs):
         return unescape(comp_subs[sub_num - 1], seps) or None
     return None  # "" -> None (valid over-index)
+
+
+def field_values(
+    msg: ParsedMessage,
+    seg_id: str,
+    fld: int,
+    comp: int | None,
+    sub: int | None,
+    *,
+    limit: int | None = None,
+) -> Iterator[str]:
+    """Every non-empty value of a field path, across all segment occurrences and field repetitions,
+    in message order (BACKLOG #5883). The first value is what a ``Peek.field`` read returns, if that
+    read returns one.
+
+    Each value comes from :func:`extract_field`, so its numbering, descent and unescaping apply. A
+    whole-field read (``comp is None``) and a header's delimiter field yield once per occurrence: the
+    first is already the structural text of every repetition, and the second is never split. A
+    repetition the path runs past, or that ``extract_field`` raises on, yields nothing, as
+    ``Peek.field`` reads such a value as absent, and the walk goes on.
+
+    A later occurrence's whole-field text made only of the message's component, repetition and
+    sub-component separators holds no value and yields nothing. The first occurrence yields what
+    ``Peek.field`` reads, even when that text is only separators.
+
+    Some shapes are not widened, because the parse could misread them, and read as ``Peek.field``
+    does. A repetition character the governing header did not declare, or one shared with another
+    separator, does not reliably mark a repetition, so only the first is read; later occurrences
+    still are. The governing header is the nearest header at or above the occurrence, so a later
+    header declaring only its component separator leaves the lines after it unsplit; there a later
+    whole field holding a repetition character is not read as only separators. A split leaving an
+    odd count of escape characters in any piece may have cut an escape sequence, so only the first
+    is read there too. That also catches a stray escape:
+    ``AAA~BBB~C:\\DIR`` holds three real repetitions and the walk reads only ``AAA``. The parse
+    splits every line on the first header's separators, so the walk stops at a later header declaring
+    others; when the first occurrence lies past such a header, only its first value is read. A
+    malformed header-like line such as ``BHSZ|note`` counts as such a header. So a search can still
+    under-report: a stray escape limits its field to the first repetition, and a header-like line
+    ends the walk.
+
+    ``extract_field`` finds an occurrence by scanning from the top, so calling it with each
+    ``occurrence`` would be quadratic in segments. It is called here on a one-segment view instead,
+    holding one repetition at a time, so the walk is linear in the message and keeps no component
+    split of a field. An empty repetition is skipped unsplit. A blank line is not an occurrence and
+    raises nothing here; a ``Peek``-parsed message holds none.
+
+    ``limit``, when given, caps the repetitions read, an empty one included, and the walk stops
+    there; at least one is always read, so the first value is still what ``Peek.field`` reads. A
+    component read splits a field no further than the cap, and a field whose repetitions are not
+    walked is cut at its first repetition character before ``extract_field`` reads it. When the
+    unsplit rest holds an escape character the escape rule above cannot judge it, so that field
+    reads only its first repetition. A whole-field read still hands ``extract_field`` the whole
+    text. A ``limit`` below 1 raises ``ValueError`` here, before the walk starts.
+    """
+    if limit is not None and limit < 1:
+        raise ValueError(f"limit must be at least 1, got {limit}")
+    return _walk_field_values(msg, seg_id, fld, comp, sub, sys.maxsize if limit is None else limit)
+
+
+def _walk_field_values(
+    msg: ParsedMessage, seg_id: str, fld: int, comp: int | None, sub: int | None, remaining: int
+) -> Iterator[str]:
+    """The generator behind :func:`field_values`, which validated ``remaining`` (its limit)."""
+    seps = msg["seps"]
+    _field_sep, comp_sep, rep_sep, sub_sep, esc = seps
+    rep_collides = rep_sep in (comp_sep, sub_sep, esc)
+    delimiter = is_delimiter_field(seg_id, fld)
+    unmarked_rep = True  # set from the first header, which segments[0] always is
+    seen = crossed = False
+    for index, seg in enumerate(msg["segments"]):
+        if seg["id"] in HEADER_IDS:
+            if index and _extract_separators(header_line_head(seg)) != seps:
+                if seen:
+                    return
+                crossed = True
+            else:
+                # Each header governs the lines after it, so a later header that declares no
+                # repetition character leaves its own lines unsplit, as the first header would.
+                unmarked_rep = rep_collides or len(_field_text(seg["fields"][2])) < 2
+        if seg["id"] != seg_id or _is_fieldless(msg, index):
+            continue
+        if remaining == 0:
+            return
+        later = seen
+        seen = True
+        _ensure_split(msg, index)
+        fields = seg["fields"]
+        if fld >= len(fields):
+            if crossed:
+                return
+            continue
+        text = _field_text(fields[fld])
+        # Under a header that did not declare it, the repetition character is data, not structure.
+        structural = comp_sep + sub_sep if unmarked_rep else comp_sep + rep_sep + sub_sep
+        if later and comp is None and not delimiter and not text.strip(structural):
+            continue
+        parts = [text]
+        if comp is not None and not delimiter:
+            if unmarked_rep or crossed:
+                # extract_field reads only the first repetition of what it is given, so cut there:
+                # the value is the same and the rest of a huge field is never split.
+                parts = [text.split(rep_sep, 1)[0]]
+            else:
+                # Split no further than the budget reads; a last piece past it is the unread rest.
+                split = text.split(rep_sep, remaining)
+                rest = split.pop() if len(split) > remaining else ""
+                # The rest's own pieces are not counted, so an escape in it is judged as unknown.
+                if esc in rest or any(part.count(esc) % 2 for part in split):
+                    parts = [split[0]]
+                else:
+                    parts = split
+        held: list[str | FieldEntry] = list(fields)
+        view: ParsedMessage = {
+            "_lazy": {},
+            "segments": [{"id": seg_id, "fields": held}],
+            "raw": None,
+            "seps": seps,
+        }
+        for part in parts:  # never longer than ``remaining``, which is at least 1 here
+            remaining -= 1
+            if not part:
+                continue
+            held[fld] = part
+            try:
+                value = extract_field(view, seg_id, fld, comp, sub)
+            except (IndexError, ValueError):
+                continue
+            if value is not None:
+                yield value
+        if crossed:
+            return
+
+
+def escape_outside_headers(msg: ParsedMessage) -> bool:
+    """Whether the message's escape character occurs anywhere but in a header's own encoding
+    characters (MSH-2, BHS-2, FHS-2), where a header that declares it always holds it. Where it does
+    not, no read unescapes anything, so every value read is a slice of ``msg["raw"]``."""
+    raw = msg["raw"]
+    esc = msg["seps"][4]
+    if raw is None:
+        return True
+    declared = sum(
+        _field_text(seg["fields"][2]).count(esc)
+        for seg in msg["segments"]
+        if seg["id"] in HEADER_IDS and len(seg["fields"]) > 2
+    )
+    return raw.count(esc) > declared
 
 
 def extract_part(
