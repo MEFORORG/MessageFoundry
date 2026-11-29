@@ -279,13 +279,26 @@ class CallGate:
         must pass a cancel for the cursor of the call that is running: the gate does not know
         which cursor that is. A ``cancel`` that raises is logged by its error's class only. One
         that never returns holds the connection, the worker thread of the call it cancelled, and
-        its call's handed-over jobs, for as long."""
+        its call's handed-over jobs, for as long.
+
+        **A thread that fails to start is logged, and leaves the count as it found it**, whatever
+        it raises: otherwise the returning call would wait for a cancel that never runs, and the
+        connection would wedge. Whichever of the thread and that failure path claims the cancel
+        first decides it, so a thread that did start still runs it, and the count drops once. An
+        ``Exception`` from the start is then answered ``False`` or ``True`` by that claim; any
+        other ``BaseException`` is raised again, once the count is restored."""
         with self._state:
             if not self._running:
                 return False
             self._cancelling += 1
+        claimed: str | None = None  # "thread" or "failed", set under ``_state``
 
         def _cancel() -> None:
+            nonlocal claimed
+            with self._state:
+                if claimed is not None:
+                    return  # the start was reported failed and the count already restored
+                claimed = "thread"
             try:
                 cancel()
             except Exception as exc:  # noqa: BLE001 - a driver's own error class; nobody awaits it
@@ -296,11 +309,22 @@ class CallGate:
 
         try:
             threading.Thread(target=_cancel, name="mefor-odbc-cancel", daemon=True).start()
-        except RuntimeError:
-            # No thread to cancel on, so the call runs to its end, as it would with no cancel.
-            self._end_cancel()
-            log.warning("odbc: no thread could be started to cancel a running call")
-            return False
+        except BaseException as exc:
+            with self._state:
+                started = claimed == "thread"
+                if not started:
+                    # No cancel runs, so the call runs to its end, as it would with no cancel.
+                    claimed = "failed"
+                    self._cancelling -= 1
+                    self._cancelled.notify_all()
+            log.warning(
+                "odbc: starting a thread to cancel a running call failed: %s%s",
+                type(exc).__name__,
+                "; the thread had started and runs the cancel" if started else "",
+            )
+            if not isinstance(exc, Exception):
+                raise
+            return started
         return True
 
     def _end_cancel(self) -> None:

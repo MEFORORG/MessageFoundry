@@ -2757,11 +2757,14 @@ A `DatabaseRef(...)` reference sync reads a partner database too, so it gets the
   session and worker threads until it returns, and a cancel that never returns holds them too,
   even after the statement has; either can also hold an engine stop. Any call abandoned at the
   bound, the cursor close's included, counts against a cap of one per set and the login keys the
-  role probe remembers (at least server, port, database, auth and username): while one runs,
-  each sync of that set fails as `ReferenceStatementStillRunning` before anything is dialled, and
-  the last-good snapshot keeps serving. A call that never returns holds the set so until an engine
-  restart, or until the set is pointed at another login, server or database, which the cap does
-  not hold. Two syncs of one set already running when both reach the bound can each leave one, at
+  role probe remembers (at least server, port, database, auth and username). The cap holds until
+  the close or discard of that call's connection has ended, which is only after the call, and any
+  cancel against it, has returned: until then each sync of that set fails as
+  `ReferenceStatementStillRunning` before anything is dialled, and the last-good snapshot keeps
+  serving. A call that never returns holds the set so until an engine restart, or until the set
+  is pointed at another login, server or database, which the cap does not hold. The cap holds
+  nothing where no close could be started, at least on a pool whose executor was already shut
+  down. Two syncs of one set already running when both reach the bound can each leave one, at
   least on a reload that overlaps a pass. The login role
   probe that runs before the statement is not under the wall-clock bound; it runs at least on a
   set's first sync, after its login, server or database changes, and on each pass after a probe

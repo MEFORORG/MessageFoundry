@@ -297,3 +297,89 @@ def test_a_returning_call_waits_for_its_cancel_before_any_job() -> None:
     assert gate.cancel_running(cancel) is True
     worker.join(WAIT)
     assert log == ["statement:end", "cancel:end", "job"], log
+
+
+async def test_the_cap_holds_until_the_discard_on_a_cursor_with_no_raw_cursor_has_ended(
+    monkeypatch: pytest.MonkeyPatch, rig: _Rig
+) -> None:
+    """Red at 371cfe9f1bd: the cap's future was a separate no-op handed to the running call, which
+    ran as the statement returned, before the fallback's cursor close and connection close, so the
+    cap let go while the discard was still to run. Now the cap waits on the close's own future."""
+    _serve(monkeypatch, rig, honours_cancel=False)
+    # A cursor with no raw pyodbc cursor (an aioodbc that renamed ``_impl``): the close is a task.
+    monkeypatch.setattr(database, "raw_cursor", lambda _cur: None)
+    abandoned: _Abandoned = {}
+    with pytest.raises(ReferenceStatementTimedOut):
+        await asyncio.wait_for(
+            _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned),
+            WAIT,
+        )
+    (held,) = abandoned.values()
+    assert len(held) == 1 and not held[0].done()
+    rig.release.set()
+    await asyncio.wait_for(held[0], WAIT)
+    assert "conn.close" in rig.log, f"the cap let go before the discard had run: {rig.log}"
+
+
+async def test_the_refusal_says_what_clears_the_cap(
+    monkeypatch: pytest.MonkeyPatch, rig: _Rig
+) -> None:
+    """Red at 371cfe9f1bd: the refusal named only the call returning and a restart."""
+    _serve(monkeypatch, rig, honours_cancel=False)
+    abandoned: _Abandoned = {}
+    with pytest.raises(ReferenceStatementTimedOut):
+        await _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned)
+    with pytest.raises(ReferenceStatementStillRunning) as refused:
+        await _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned)
+    text = str(refused.value)
+    assert "close" in text and "another login, server or database" in text, text
+    assert "restarts" in text, text
+
+
+@pytest.mark.parametrize("error", [MemoryError, OSError, KeyboardInterrupt])
+def test_a_cancel_thread_that_fails_to_start_restores_the_count(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: type[BaseException]
+) -> None:
+    """Red at 371cfe9f1bd for anything but RuntimeError: the count stayed raised, so the running
+    call, as it returned, waited for a cancel that never ran, and the connection wedged. Now every
+    failure restores it and is logged; a non-``Exception`` is raised again after that."""
+    gate = CallGate()
+    entered, leave = threading.Event(), threading.Event()
+    log: list[str] = []
+
+    def statement() -> None:
+        entered.set()
+        leave.wait(WAIT)
+        log.append("statement:end")
+
+    worker = threading.Thread(target=gate.run, args=(statement,), daemon=True)
+    worker.start()
+    assert entered.wait(WAIT)
+    assert gate.run_after_running_call(lambda: log.append("job"))
+
+    def refuse(_self: threading.Thread) -> None:
+        raise error("no thread")
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(threading.Thread, "start", refuse)
+            if issubclass(error, Exception):
+                assert gate.cancel_running(lambda: log.append("cancel")) is False
+            else:
+                with pytest.raises(error):
+                    gate.cancel_running(lambda: log.append("cancel"))
+        leave.set()
+        worker.join(WAIT)
+        assert not worker.is_alive(), "the returning call waited on a cancel that never started"
+        assert log == ["statement:end", "job"], log
+        assert any(
+            "cancel a running call failed" in r.getMessage() and error.__name__ in r.getMessage()
+            for r in caplog.records
+        ), caplog.records
+    finally:
+        # Unwedge a worker the failure left waiting, so a red arm does not hang the run.
+        with gate._state:
+            gate._cancelling = 0
+            gate._cancelled.notify_all()
+        leave.set()
+        worker.join(WAIT)

@@ -4157,7 +4157,14 @@ async def _close_cursor(cur: Any) -> None:
             logger.debug("DATABASE: cursor close failed, ignored: %s", _safe_db_error(exc))
 
 
-async def _close_and_release(pool: Any, conn: Any, cur: Any, *, discard: bool = False) -> None:
+async def _close_and_release(
+    pool: Any,
+    conn: Any,
+    cur: Any,
+    *,
+    discard: bool = False,
+    settles: list[asyncio.Future[Any]] | None = None,
+) -> None:
     """Close ``cur``, then return ``conn`` to ``pool``, and never return it while the close may
     still be running on its worker thread (PR 2593 Lander hold).
 
@@ -4185,9 +4192,10 @@ async def _close_and_release(pool: Any, conn: Any, cur: Any, *, discard: bool = 
     waiting for it at a bound (:func:`_close_pool_bounded`). The connection's
     ``statement_timeout`` bounds that time, unless at least it is ``0``, the pool set none, or
     the driver connection carries no timeout, where nothing bounds it (BACKLOG #5756; a
-    ``DatabaseRef`` sync's pool sets one since BACKLOG #5891, and that sync's wall-clock deadline
-    abandons such a call rather than bounding it; ADR 0159, amendment of 2026-10-30, recorded the
-    connector before it had one).
+    ``DatabaseRef`` sync's pool sets one since BACKLOG #5891. That sync's wall-clock deadline
+    abandons such a call, issues ``SQLCancel`` against it where it can, which a driver may ignore,
+    and discards the connection, so it shortens the call at most and bounds nothing; ADR 0159,
+    amendment of 2026-10-30, recorded the connector before it had one).
 
     **The cancel paths the gate itself closes (BACKLOG #2394).** A cancellation during
     ``conn.cursor()`` reaches this function with no cursor. On a gated connection the rollback
@@ -4212,16 +4220,28 @@ async def _close_and_release(pool: Any, conn: Any, cur: Any, *, discard: bool = 
 
     **``discard`` closes the connection instead of returning it open (BACKLOG #5010).** A caller
     whose own rollback failed passes it, since the transaction may still be open on a live session
-    and the next borrower's commit would commit it. The handle is dropped here, before any await,
-    so no path below can lend the connection again; the job that closes the cursor then closes the
-    handle, and the pool gets the connection back closed (:func:`_release`). Where the executor is
+    and the next borrower's commit would commit it. A ``DatabaseRef`` sync whose wall-clock bound
+    abandoned its statement or its cursor close passes it too (BACKLOG #5891): that connection is
+    closed with no rollback, once the abandoned call, and any ``SQLCancel`` issued against it
+    (:meth:`~messagefoundry.odbc_call_gate.CallGate.cancel_running`), has returned. The handle is
+    dropped here, before any await, so no path below can lend the connection again; the job that
+    closes the cursor then closes the handle, and the pool gets the connection back closed (:func:`_release`). Where the executor is
     shut down, no job runs, and the handle is left for pyodbc to close when it is collected.
 
     **A connection-class failure discards the connection too (BACKLOG #5748).** When the exception
     in flight through the caller's ``finally`` carries SQLSTATE class 08 (:func:`_connection_lost`),
     the handle is presumed dead, so it is closed rather than lent to the next borrower. A caller
     that has already handled its exception, as the login role probe does, passes ``discard``
-    itself."""
+    itself.
+
+    **``settles`` receives the future of the close job this call starts** (BACKLOG #5891), as soon
+    as it is started, on the cancel path too, where this function does not wait for it. That
+    future is done only once the job has ended: the cursor close, and with ``discard`` the
+    connection close, run after any call still running on ``conn`` has returned. On the fallback
+    for a cursor with no raw pyodbc cursor it is a task, which loop teardown can cancel before
+    the job ends. Nothing is appended where no job starts: with no cursor and nothing to close or
+    roll back, on an ungated connection's cancel path, and where the pool's executor is shut
+    down."""
     cancelled = _unwinding_a_cancel()
     if not discard and not cancelled and _connection_lost(sys.exc_info()[1]):
         discard = True
@@ -4271,6 +4291,8 @@ async def _close_and_release(pool: Any, conn: Any, cur: Any, *, discard: bool = 
         # The loop holds a task only weakly; keep this one alive until its done-callback has run.
         _DETACHED_SETTLES.add(work)
         work.add_done_callback(_DETACHED_SETTLES.discard)
+    if settles is not None:
+        settles.append(work)
     if cur is not None:
         what = "a cursor close"
     else:
@@ -4309,29 +4331,6 @@ def _cancel_running_statement(conn: Any, cur: Any) -> bool:
     if gate is None or not callable(cancel):
         return False
     return gate.cancel_running(cancel)
-
-
-def _settled_after_running_call(conn: Any, pool: Any) -> asyncio.Future[None] | None:
-    """A future that resolves once the call running on ``conn`` has returned and every job handed
-    to it before this call, such as a close or a discard, has run (BACKLOG #5891). ``None`` where
-    ``conn`` has no call gate, or its pool's executor is shut down.
-
-    It is a no-op job handed to the gate after the others, so it runs after them on a running
-    call's own thread, as that call returns; a call waiting for a cancel still reads as running.
-    With nothing running it runs through the gate on the pool's executor, and may then run before
-    a close queued there just before it. Like :func:`_thread_settled`'s, it never resolves if the
-    loop closes first, and then logs that loop line for itself, though it holds no connection."""
-    gate = call_gate(conn)
-    if gate is None:
-        return None
-    try:
-        return _thread_settled(_no_op, gate=gate, pool=pool)
-    except RuntimeError:
-        return None
-
-
-def _no_op() -> None:
-    """A job that does nothing: :func:`_settled_after_running_call` reads only when it ran."""
 
 
 async def _close_cursor_then_drop(cur: Any, raw: Any, gate: CallGate | None, pool: Any) -> None:
