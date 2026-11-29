@@ -512,7 +512,9 @@ def test_a_legacy_seat_id_with_an_unreadable_host_is_refused(repo: Path, shared:
     rec["host"] = 123  # present but not text: NOT CHECKABLE HERE, and it names no box
     f.write_text(json.dumps(rec), encoding="utf-8")
     proc = _send(repo, shared, legacy, "to nobody")
-    assert proc.returncode != 0
+    # Pin the refusal itself, not just a non-zero exit: the pre-fix code also exited non-zero here,
+    # through the caller's "not a seat id", which sends the operator looking for a typo.
+    _refused(proc, shared, "names no readable host")
     assert not (shared / "mail" / "box").exists()
 
 
