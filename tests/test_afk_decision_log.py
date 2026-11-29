@@ -438,6 +438,13 @@ def test_the_sandbox_does_not_pass_the_coord_root_or_agent_through(
     ("args", "needs"),
     [
         pytest.param(("-Log", "-Class", "B", "-Seat", "m"), "Item, Recommendation", id="decision"),
+        # BACKLOG #5597: a blank -Seat skipped the registry read and was written, so the decision's
+        # reversal would be charged to no seat's budget.
+        pytest.param(
+            ("-Log", "-Item", "1", "-Class", "B", "-Seat", "  ", "-Recommendation", "x"),
+            "needs Seat",
+            id="whitespace-seat",
+        ),
         pytest.param(("-Log", "-Kind", "rating", "-Ref", "x1"), "", id="bad-ref"),
         pytest.param(("-Log", "-Kind", "outcome"), "Outcome, Ref", id="outcome"),
         pytest.param(("-Log", "-Kind", "tripwire"), "Note", id="tripwire"),

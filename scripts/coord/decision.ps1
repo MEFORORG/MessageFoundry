@@ -493,7 +493,9 @@ if ($List) {
 if (-not $Session) { $Session = [string]$env:CLAUDE_CODE_SESSION_ID }
 if (-not $Seat) { $Seat = Resolve-SeatFromRegistry $Session -Offline:$NoPost }
 $missing = switch ($Kind) {
-    'decision' { @(@{ Item = $Item; Class = $Class; Recommendation = $Recommendation; Seat = $Seat }.GetEnumerator() | Where-Object { -not $_.Value } | ForEach-Object Key) }
+    # The seat is tested as the gate and the budget read it: a blank -Seat names no seat, so its
+    # reversal would be charged to none (BACKLOG #5597).
+    'decision' { @(@{ Item = $Item; Class = $Class; Recommendation = $Recommendation; Seat = (ConvertTo-DecisionSeat $Seat) }.GetEnumerator() | Where-Object { -not $_.Value } | ForEach-Object Key) }
     'tripwire' { @(if (-not $Note) { 'Note' }) }
     'rating' { @(if (-not $Ref) { 'Ref' }; if (-not $Rating) { 'Rating' }) }
     'outcome' { @(if (-not $Ref) { 'Ref' }; if (-not $Outcome) { 'Outcome' }) }
