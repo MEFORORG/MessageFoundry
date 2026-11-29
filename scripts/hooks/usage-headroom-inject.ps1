@@ -759,7 +759,8 @@ if (-not $j.seven_day) {
 # minutes_to_reset: that one is rounded for the run-out bands, so 59m50s would print 1h00m (BACKLOG #5877).
 function Get-ResetText($w) {
     $s = $w.seconds_to_reset -as [long]
-    if ($null -eq $s -or $s -le 0) { return "" }
+    # usage.ps1 reports a passed reset as a gone window with no seconds, so 0 here is a live last second.
+    if ($null -eq $s -or $s -lt 0) { return "" }
     $m = [long][math]::Floor($s / 60)
     return ("   resets in {0}h{1:00}m" -f [math]::Floor($m / 60), ($m % 60))
 }

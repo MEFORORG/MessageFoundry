@@ -218,6 +218,16 @@ def test_the_countdown_is_truncated_as_the_status_line_prints_it(tmp_path: Path)
     assert re.search(r"resets in 0h\d\dm", ctx) and "resets in 1h00m" not in ctx, ctx
 
 
+def test_the_countdown_still_prints_in_the_last_minute(tmp_path: Path) -> None:
+    """Under a minute left is 0h00m, as the status line prints it. The rounded-minutes gate dropped the
+    countdown once those minutes reached 0. A reset already passed prints no countdown: that is
+    test_a_reading_whose_reset_has_passed_prints_no_number."""
+    state = tmp_path / "s"
+    collect(state, {"session_id": "f", "rate_limits": {"seven_day": window(41.2, 50)}})
+    ctx = context_of(state)
+    assert "resets in 0h00m" in ctx, ctx
+
+
 def test_a_document_still_carrying_five_hour_prints_no_line_for_it(tmp_path: Path) -> None:
     """Anthropic removed the five-hour limit. An older latest.json may still name it, and the block
     must carry only the weekly line, whose number is the positive control."""

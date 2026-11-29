@@ -853,16 +853,21 @@ function Get-WindowReport($w, [string]$ReadRoot) {
     $resetEpoch = $w.resets_at_epoch
     $minsToReset = $null
     $secsToReset = $null
+    $span = $null
     if ($resetEpoch) {
-        try {
-            $span = ([System.DateTimeOffset]::FromUnixTimeSeconds([long]$resetEpoch) - [System.DateTimeOffset]::UtcNow).TotalSeconds
-            # ROUNDED, for the run-out bands below and the decision gate, which compare it with rounded
-            # minutes_to_empty. Never print it: 59m50s rounds to 60, which reads 1h00m (BACKLOG #5877).
-            $minsToReset = [math]::Round($span / 60.0, 0)
-            # TRUNCATED, for the printers only, which count down as the status line does.
-            $secsToReset = [math]::Max(0, [long][math]::Floor($span))
-        }
-        catch { }
+        try { $span = ([System.DateTimeOffset]::FromUnixTimeSeconds([long]$resetEpoch) - [System.DateTimeOffset]::UtcNow).TotalSeconds } catch { }
+    }
+    # The reset can pass between Test-WindowResetPassed above and the read here. That is the same gone
+    # window, by the same -le test, never a live reading with a zero or negative countdown.
+    if ($null -ne $span -and $span -le 0) {
+        return [ordered]@{ label = $Label; state = "UNKNOWN"; reason = "no current reading: this window's reset has passed"; used_percentage = $null }
+    }
+    if ($null -ne $span) {
+        # ROUNDED, as before, for the run-out bands below and the decision gate; never printed as the
+        # countdown, because 59m50s rounds to 60 and reads 1h00m (BACKLOG #5877).
+        $minsToReset = [math]::Round($span / 60.0, 0)
+        # TRUNCATED, for the countdown the printers show, as the status line counts down.
+        $secsToReset = [long][math]::Floor($span)
     }
 
     $o = [ordered]@{

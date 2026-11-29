@@ -45,6 +45,7 @@ convention in a docstring does not hold a line.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -2040,6 +2041,10 @@ def test_the_reader_prints_the_countdown_truncated_rather_than_rounded(tmp_path:
     _, d = read(tmp_path)
     secs = d["seven_day"]["seconds_to_reset"]
     assert secs is not None and 0 < secs < 3600, d
+    # The bands' minutes stay rounded: flooring them loosened the run-out CRITICAL tests (review
+    # round-d315836cd8). seconds_to_reset is truncated from the same span, so it is under a second short.
+    rounded = {math.floor(secs / 60 + 0.5), math.floor((secs + 1) / 60 + 0.5)}
+    assert d["seven_day"]["minutes_to_reset"] in rounded, d
     _, _, human = reader("-StateDir", str(tmp_path), pin=None)
     assert re.search(r"resets in 0h\d\dm", human) and "resets in 1h00m" not in human, human
 
