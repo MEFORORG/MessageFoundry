@@ -338,7 +338,7 @@ async def test_the_line_needs_no_status_read_after_the_write(
 async def test_a_batch_whose_first_member_vanished_still_logs(
     store: MessageStore, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Item 3: the store decides from the first member still present; the runner read rows[0].
+    # Item 3: the store decides from the first member still open; the runner read rows[0].
     caplog.set_level(logging.WARNING, logger=LOGGER)
     await _enqueue(store, 2)
     claimed = await store.claim_ready(limit=2, now=1e12, destination_name=OUT)
@@ -480,7 +480,7 @@ async def test_a_stop_that_dead_letters_at_the_cap_names_what_to_replay(
     (line,) = said
     text = line.getMessage()
     if batch:
-        assert f"batch row {item.id}, the first one still present, had made 1 attempt(s)" in text
+        assert f"batch row {item.id}, the first one still open, had made 1 attempt(s)" in text
         assert "dead-lettered the batch instead of re-pending it, on that row's" in text
         assert f"the store reports 2 row(s) from 2 message(s), {mids[0]}, {mids[1]};" in text
         assert "each is an outbound row: replay them from the dead-letter queue" in text
@@ -645,7 +645,7 @@ def test_held_reports_the_rows_a_pair_holds() -> None:
 async def test_a_stop_on_a_batch_dead_letters_members_below_the_cap(
     store: MessageStore, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # mark_batch_failed decides from the first member still present. Here that member is past the
+    # mark_batch_failed decides from the first member still open. Here that member is past the
     # cap and the second is below it: both are dead-lettered, and the line says so.
     caplog.set_level(logging.WARNING, logger=LOGGER)
     runner = _stepped_runner(store, _Crashes(), RetryPolicy(max_attempts=2, **FAST))
@@ -672,7 +672,7 @@ async def test_a_stop_on_a_batch_dead_letters_members_below_the_cap(
     ]
     (line,) = [r for r in caplog.records if _STOP_SAID in r.getMessage()]
     text = line.getMessage()
-    assert f"batch row {head.id}, the first one still present, had made 6 attempt(s)" in text
+    assert f"batch row {head.id}, the first one still open, had made 6 attempt(s)" in text
     assert "on that row's attempts alone; the store reports 2 row(s)" in text
 
 

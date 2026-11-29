@@ -879,7 +879,7 @@ def _note_stop_dead_letter(worker: str, name: str, failed: FailOutcome, stage: s
     row that always crashes. Ids and counts only, never the error text.
 
     The line counts and names from ``failed``, the store's report, not from the arm's own list of
-    rows. A batch takes one disposition from its first member still present, on that member's
+    rows. A batch takes one disposition from its first member still open, on that member's
     attempts alone. docs/USER-GUIDE.md, *A lane stopped processing*, also says how to replay a
     dead row, by stage."""
     if not failed.dead:
@@ -909,7 +909,7 @@ def _note_stop_dead_letter(worker: str, name: str, failed: FailOutcome, stage: s
     if len(messages) > _STOP_LINE_MAX_MESSAGES:
         named = f"the first {_STOP_LINE_MAX_MESSAGES}: {named}"
     log.warning(
-        "%s %r: batch row %s, the first one still present, had made %d attempt(s), at or past its "
+        "%s %r: batch row %s, the first one still open, had made %d attempt(s), at or past its "
         "retry cap, so the stop dead-lettered the batch instead of re-pending it, on that row's "
         "attempts alone; the store reports %d row(s) from %d message(s), %s; "
         + (
@@ -12699,10 +12699,10 @@ class RegistryRunner:
         except Exception as exc:
             # A framing error (unparseable/non-HL7 head) or an internal/code error — NOT the partner's
             # fault. The per-connection policy decides: STOP halts the lane and alerts, and
-            # mark_batch_failed re-pends the batch, or dead-letters its members still present when
+            # mark_batch_failed re-pends the batch, or dead-letters its members still open when
             # the first of them has reached a finite cap, whatever the others' attempts (it skips a
-            # vanished member, and on the retry branch a terminal one); CONTINUE (default)
-            # dead-letters the members still present (bad data can never frame/deliver —
+            # vanished member and a resolved one); CONTINUE (default)
+            # dead-letters the members still open (bad data can never frame/deliver —
             # replayable from the DLQ) so a code bug or a mis-typed feed can't wedge the lane.
             # A fault one member's own step raised (its re-attach, its frame check, or the head's
             # MSH-10 read) names that member by its outbox id, never its content, in the log,

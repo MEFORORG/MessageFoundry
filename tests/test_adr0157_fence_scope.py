@@ -158,9 +158,8 @@ _EXPECTED: dict[str, tuple[int, int]] = {
     # Its dead-letter at the cap (vault BACKLOG #4607 step 6). Its increment sets no status.
     "record_worker_death": (1, 1),
     # --- Bring-up sweeps + operator paths: unguarded, allowlisted. ---
-    "dead_letter_missing_destinations": (1, 0),
-    "dead_letter_missing_handlers": (1, 0),
-    "dead_letter_missing_inbounds": (1, 0),
+    # The three missing-lane sweeps share this one write (BACKLOG #5729).
+    "_dead_letter_orphans": (1, 0),
     "replay": (1, 0),
     "replay_dead": (1, 0),
     "cancel_queued": (1, 0),
@@ -199,15 +198,12 @@ _UNGUARDED_REASONS: dict[str, str] = {
     "reclaim_expired_leases": (
         "Owner-BLIND periodic recovery, by its own docstring. Bounded to already-expired row leases."
     ),
-    "dead_letter_missing_destinations": (
-        "ADR 0157 D11: also writes over PENDING rows, where D1's re-pend fallback is meaningless. Runs"
-        " only from _start_graph, and the successor re-runs the identical sweep. Flagged for the owner,"
-        " not silently skipped."
-    ),
-    "dead_letter_missing_handlers": "ADR 0157 D11: the twin of dead_letter_missing_destinations.",
-    "dead_letter_missing_inbounds": (
-        "ADR 0157 D11: the third lane key, same standing as its two siblings — also writes over"
-        " PENDING rows, runs only from _start_graph, and the successor re-runs the identical sweep."
+    "_dead_letter_orphans": (
+        "ADR 0157 D11, for all three missing-lane sweeps: also writes over PENDING rows, where D1's"
+        " re-pend fallback is meaningless. Runs only from _start_graph, and the successor re-runs the"
+        " identical sweep. Flagged for the owner, not silently skipped. It carries a status term"
+        " instead (BACKLOG #5729), which is safe because it has no fence for a miss to be confused"
+        " with."
     ),
     "replay": "Operator action. Guarding it would leave an operator on a standby unable to act.",
     "replay_dead": (

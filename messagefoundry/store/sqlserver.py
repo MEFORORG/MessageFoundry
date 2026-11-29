@@ -348,8 +348,10 @@ from messagefoundry.store.store import (
     WorkerDeathOutcome,
     _alert_summary,
     _append_channel_scope,
+    _batch_head,
     _connection_event_where,
     _dead_target_pairs,
+    _log_dead_orphans,
     _opt_float,
     _PresealedUserWrite,
     _PresealStaleError,
@@ -7287,12 +7289,12 @@ class SqlServerStore(ServerCipherWalk):
     async def _prepare_orphan_dead_letters(
         self, orphans: Sequence[Any], error: str, now: float, *, by_destination: bool
     ) -> list[tuple[Any, str | None, tuple[str, tuple[Any, ...]] | None]]:
-        """For each startup orphan row ``(id, message_id, name)``: the row, its sealed
+        """For each startup orphan row ``(id, message_id, name, seq)``: the row, its sealed
         ``last_error``, and its ``dead`` event statement (``None`` when the verbosity gate drops it),
         the event naming the row's destination when ``by_destination``.
 
-        A sweep calls this BEFORE :meth:`_lock_finalize_batch`, so the finalize applocks it then
-        holds to the commit never wait on the Transit pool (BACKLOG #3929)."""
+        :meth:`_dead_letter_orphans` calls this before it takes any lock, so no row lock or finalize
+        applock it then holds to the commit waits on the Transit pool (BACKLOG #3929)."""
         prepared: list[tuple[Any, str | None, tuple[str, tuple[Any, ...]] | None]] = []
         for row in orphans:
             last_error = await self._aenc(error, aad=cell_aad("queue", "last_error", row[0]))
@@ -7305,6 +7307,56 @@ class SqlServerStore(ServerCipherWalk):
 
             prepared.append((row, last_error, await self._prepare_event("dead", error, build)))
         return prepared
+
+    async def _dead_letter_orphans(
+        self, cur: Any, orphans: Sequence[Any], error: str, now: float, *, by_destination: bool
+    ) -> list[Any]:
+        """Dead-letter a startup sweep's orphan rows ``(id, message_id, name, seq)`` on ``cur``'s
+        open transaction; returns the rows changed. The caller commits.
+
+        BACKLOG #5729: the candidate SELECT takes no lock, so each UPDATE carries a status term and
+        a row settled since (cancelled, purged, completed) is skipped, event and finalize included;
+        the OUTPUT rowset says so, never ``cursor.rowcount``, for the reason :meth:`_exec_terminal`
+        gives. These sweeps carry no epoch fence, so that term cannot hide a fence miss (ADR 0157
+        C3). Each reason is sealed and each event built first, on the pool, so no lock taken below
+        waits on it (BACKLOG #3929). The locks then go in the order the other writers take them: the
+        row locks first, through the UPDATEs in ``seq`` order, the order a FIFO lane's batch reaches
+        ``mark_batch_done`` in, then the finalize applocks in canonical order, then each changed
+        message's finalize once. Taking the applocks first inverted that order against
+        ``mark_done``, ``dead_letter_now`` and ``cancel_queued``, which lock a row before its
+        message's applock. A writer that locks several rows out of ``seq`` order, such as a batch on
+        an unordered lane, can still deadlock against a sweep, and SQL Server then rolls one of the
+        two back (error 1205)."""
+        prepared = await self._prepare_orphan_dead_letters(
+            sorted(orphans, key=lambda r: r[3]), error, now, by_destination=by_destination
+        )
+        dead: list[Any] = []
+        for row, last_error, built in prepared:
+            await cur.execute(
+                "UPDATE queue SET status=?, next_attempt_at=?, last_error=?, updated_at=?,"
+                " owner=NULL, lease_expires_at=NULL" + _RESOLVE_OUTPUT + " WHERE id=?"
+                " AND status IN (?, ?)",
+                (
+                    OutboxStatus.DEAD.value,
+                    now,
+                    last_error,  # H4
+                    now,
+                    row[0],
+                    OutboxStatus.PENDING.value,
+                    OutboxStatus.INFLIGHT.value,
+                ),
+            )
+            if not await cur.fetchall():
+                continue
+            dead.append(row)
+            if built is not None:
+                await cur.execute(*built)
+        if dead:
+            message_ids = sorted({r[1] for r in dead})
+            await self._lock_finalize_batch(cur, message_ids)
+            for message_id in message_ids:
+                await self._maybe_finalize(cur, message_id, now)
+        return dead
 
     async def _maybe_finalize(self, cur: Any, message_id: str, now: float) -> None:
         """Recompute and persist a message's terminal disposition — the SOLE authority for it. Scans
@@ -10703,66 +10755,31 @@ class SqlServerStore(ServerCipherWalk):
     ) -> int:
         """Dead-letter non-terminal routed queue rows whose handler_name is no longer in the registry
         (a removed/renamed handler) — no transform worker would drain them, so they'd strand forever.
-        Call ONCE at startup, AFTER reset_stale_inflight. Per-message finalize applocks are pre-acquired
-        in sorted id order to avoid multi-message deadlock; a killed routed row -> DEAD -> the finalizer
-        resolves the message to ERROR."""
+        Call ONCE at startup, AFTER reset_stale_inflight. A killed routed row -> DEAD -> the finalizer
+        resolves the message to ERROR; the lock order is :meth:`_dead_letter_orphans`'s."""
         now = time.time() if now is None else now
         async with self._acquire() as conn, self._cursor(conn) as cur:
             try:
                 await cur.execute(
-                    "SELECT id, message_id, handler_name FROM queue"
+                    "SELECT id, message_id, handler_name, seq FROM queue"
                     " WHERE stage=? AND status IN (?, ?)",
                     (Stage.ROUTED.value, OutboxStatus.PENDING.value, OutboxStatus.INFLIGHT.value),
                 )
-                rows = await cur.fetchall()  # positional: (id, message_id, handler_name)
+                rows = await cur.fetchall()  # positional: (id, message_id, handler_name, seq)
                 orphans = [r for r in rows if r[2] not in valid_names]
                 if not orphans:
                     await self._commit(conn)
                     return 0
                 error = "handler removed from registry"
-                # Sealed and built first: the finalize applocks are then never held on the pool.
-                prepared = await self._prepare_orphan_dead_letters(
-                    orphans, error, now, by_destination=False
+                dead = await self._dead_letter_orphans(
+                    cur, orphans, error, now, by_destination=False
                 )
-                await self._lock_finalize_batch(cur, {r[1] for r in orphans})
-                dead: list[Any] = []
-                for row, last_error, built in prepared:
-                    # The SELECT took no lock, so a row may have left its statuses since (cancelled,
-                    # purged, completed); sealing first, on the pool, only widens that window. The
-                    # status term leaves such a row as it is, and the OUTPUT rowset says so: never
-                    # cursor.rowcount, for the reason _exec_terminal gives.
-                    await cur.execute(
-                        "UPDATE queue SET status=?, next_attempt_at=?, last_error=?, updated_at=?,"
-                        " owner=NULL, lease_expires_at=NULL" + _RESOLVE_OUTPUT + " WHERE id=?"
-                        " AND status IN (?, ?)",
-                        (
-                            OutboxStatus.DEAD.value,
-                            now,
-                            last_error,  # H4
-                            now,
-                            row[0],
-                            OutboxStatus.PENDING.value,
-                            OutboxStatus.INFLIGHT.value,
-                        ),
-                    )
-                    if not await cur.fetchall():
-                        continue
-                    dead.append(row)
-                    if built is not None:
-                        await cur.execute(*built)
-                    await self._maybe_finalize(cur, row[1], now)
                 # Every orphan may have moved, leaving nothing written: then a read-only release (A1).
                 await (self._commit if dead else self._commit_read)(conn)
             except Exception:
                 await conn.rollback()
                 raise
-        if dead:
-            log.warning(
-                "dead-lettered %d orphaned routed row(s) at startup for missing handler(s): %s",
-                len(dead),
-                ", ".join(sorted({str(r[2]) for r in dead})),  # handler_name is nullable
-            )
-        return len(dead)
+        return _log_dead_orphans(dead, 2, "routed", "handler")
 
     async def dead_letter_missing_inbounds(
         self, valid_names: set[str], now: float | None = None
@@ -10772,14 +10789,13 @@ class SqlServerStore(ServerCipherWalk):
         re-ingress worker is spawned for it and no dispatcher claims its lane, so they'd strand
         forever. Outbound rows key on destination_name and drain regardless of origin, so they are
         excluded. Call ONCE at startup, AFTER reset_stale_inflight. ``valid_names`` is the WHOLE
-        deployment's inbound names, never one engine shard's slice. Per-message finalize applocks are
-        pre-acquired in sorted id order to avoid multi-message deadlock; a killed row -> DEAD -> the
-        finalizer resolves the message to ERROR."""
+        deployment's inbound names, never one engine shard's slice. A killed row -> DEAD -> the
+        finalizer resolves the message to ERROR; the lock order is :meth:`_dead_letter_orphans`'s."""
         now = time.time() if now is None else now
         async with self._acquire() as conn, self._cursor(conn) as cur:
             try:
                 await cur.execute(
-                    "SELECT id, message_id, channel_id FROM queue"
+                    "SELECT id, message_id, channel_id, seq FROM queue"
                     " WHERE stage IN (?, ?, ?) AND status IN (?, ?)",
                     (
                         Stage.INGRESS.value,
@@ -10789,56 +10805,21 @@ class SqlServerStore(ServerCipherWalk):
                         OutboxStatus.INFLIGHT.value,
                     ),
                 )
-                rows = await cur.fetchall()  # positional: (id, message_id, channel_id)
+                rows = await cur.fetchall()  # positional: (id, message_id, channel_id, seq)
                 orphans = [r for r in rows if r[2] not in valid_names]
                 if not orphans:
                     await self._commit(conn)
                     return 0
                 error = "inbound removed from registry"
-                # Sealed and built first: the finalize applocks are then never held on the pool.
-                prepared = await self._prepare_orphan_dead_letters(
-                    orphans, error, now, by_destination=False
+                dead = await self._dead_letter_orphans(
+                    cur, orphans, error, now, by_destination=False
                 )
-                await self._lock_finalize_batch(cur, {r[1] for r in orphans})
-                dead: list[Any] = []
-                for row, last_error, built in prepared:
-                    # The SELECT took no lock, so a row may have left its statuses since (cancelled,
-                    # purged, completed); sealing first, on the pool, only widens that window. The
-                    # status term leaves such a row as it is, and the OUTPUT rowset says so: never
-                    # cursor.rowcount, for the reason _exec_terminal gives.
-                    await cur.execute(
-                        "UPDATE queue SET status=?, next_attempt_at=?, last_error=?, updated_at=?,"
-                        " owner=NULL, lease_expires_at=NULL" + _RESOLVE_OUTPUT + " WHERE id=?"
-                        " AND status IN (?, ?)",
-                        (
-                            OutboxStatus.DEAD.value,
-                            now,
-                            last_error,  # H4
-                            now,
-                            row[0],
-                            OutboxStatus.PENDING.value,
-                            OutboxStatus.INFLIGHT.value,
-                        ),
-                    )
-                    if not await cur.fetchall():
-                        continue
-                    dead.append(row)
-                    if built is not None:
-                        await cur.execute(*built)
-                    await self._maybe_finalize(cur, row[1], now)
                 # Every orphan may have moved, leaving nothing written: then a read-only release (A1).
                 await (self._commit if dead else self._commit_read)(conn)
             except Exception:
                 await conn.rollback()
                 raise
-        if dead:
-            log.warning(
-                "dead-lettered %d orphaned ingress/routed/response row(s) at startup for missing"
-                " inbound(s): %s",
-                len(dead),
-                ", ".join(sorted({str(r[2]) for r in dead})),
-            )
-        return len(dead)
+        return _log_dead_orphans(dead, 2, "ingress/routed/response", "inbound")
 
     # --- retention / purge + maintenance (PHI.md §8) -------------------------
     # The RetentionRunner drives these once the staged pipeline is enabled. Bodies are blanked to ''
@@ -13159,27 +13140,33 @@ class SqlServerStore(ServerCipherWalk):
         :meth:`mark_failed` (ADR 0082). One disposition, decided from the head member's attempts and
         applied identically to all N (same ``next_attempt_at`` → re-claimed as the identical prefix, or
         all dead-letter together). Returns a :class:`FailOutcome` naming the first member still
-        present, with the shared ``next_attempt_at`` or the count written DEAD.
-        On the retry branch a terminal member (neither INFLIGHT nor PENDING) is skipped and keeps its
-        own state (ADR 0157 Amendment A, widened 2026-09-29); the shared retry time still comes back
-        when every member was skipped."""
+        open (the first present when every member is resolved), with the shared ``next_attempt_at``
+        or the count written DEAD. On either branch a member already DONE, DEAD or CANCELLED is
+        skipped and keeps its own state (ADR 0157 Amendments A, widened 2026-09-29, and D); the
+        shared retry time still comes back when every member was skipped."""
         error = safe_text(error)  # PHI chokepoint (#120)
         now = time.time() if now is None else now
         async with self._fence_scope(), self._acquire() as conn, self._cursor(conn) as cur:
             try:
-                present: list[tuple[str, Any, Any, Any]] = []
+                present: list[tuple[str, Any, Any, Any, Any]] = []
                 for outbox_id in outbox_ids:
+                    # UPDLOCK, one keyed read at a time in the caller's order, the order
+                    # mark_batch_done's UPDATEs lock the same rows in: the DEAD branch's skip below
+                    # reads the row this transaction then writes (ADR 0157 Amendment D).
                     await cur.execute(
-                        "SELECT message_id, destination_name, attempts FROM queue WHERE id=?",
+                        "SELECT message_id, destination_name, attempts, status"
+                        " FROM queue WITH (UPDLOCK, ROWLOCK) WHERE id=?",
                         (outbox_id,),
                     )
                     row = await cur.fetchone()
                     if row is not None:
-                        present.append((outbox_id, row[0], row[1], row[2]))
+                        present.append((outbox_id, row[0], row[1], row[2], row[3]))
                 if not present:
                     await self._commit(conn)
                     return FailOutcome()
-                head_attempts = present[0][3]
+                # A resolved member has left the batch, so its attempts decide nothing (BACKLOG
+                # #5724).
+                head_id, _mid, _dest, head_attempts, _status = _batch_head(present, lambda m: m[4])
                 if retry.max_attempts is not None and head_attempts >= retry.max_attempts:
                     status, next_at, event = OutboxStatus.DEAD.value, now, "dead"
                 else:
@@ -13211,7 +13198,11 @@ class SqlServerStore(ServerCipherWalk):
                 )
                 finalize: dict[str, None] = {}
                 changed = 0
-                for outbox_id, message_id, destination_name, attempts in present:
+                for outbox_id, message_id, destination_name, attempts, row_status in present:
+                    # ADR 0157 Amendment D (BACKLOG #5724): the DEAD branch skips a resolved member,
+                    # read under its lock above, and its UPDATE carries no status term (C3).
+                    if not retrying and row_status in _RESOLVED_STATUSES:
+                        continue
                     params = (
                         status,
                         next_at,
@@ -13250,7 +13241,7 @@ class SqlServerStore(ServerCipherWalk):
                 return FailOutcome(
                     retry_at=next_at if retrying else None,
                     dead=0 if retrying else changed,
-                    head_id=present[0][0],
+                    head_id=head_id,
                     attempts=head_attempts,
                     dead_messages=tuple(finalize),  # filled on the DEAD branch only
                 )
@@ -13264,7 +13255,8 @@ class SqlServerStore(ServerCipherWalk):
         self, outbox_ids: Sequence[str], error: str, now: float | None = None
     ) -> None:
         """Force N outbound rows terminal (``DEAD``) in one transaction — the batch counterpart of
-        :meth:`dead_letter_now` (ADR 0082 decision #1: a permanent envelope reject dead-letters all N)."""
+        :meth:`dead_letter_now` (ADR 0082 decision #1: a permanent envelope reject dead-letters all N).
+        A member already DONE, DEAD or CANCELLED keeps its state (ADR 0157 Amendment D)."""
         error = safe_text(error)  # PHI chokepoint (#120)
         now = time.time() if now is None else now
         # ADR 0157 C1: TERMINAL, once for the loop.
@@ -13274,12 +13266,14 @@ class SqlServerStore(ServerCipherWalk):
             try:
                 finalize: dict[str, None] = {}
                 for outbox_id in all_ids:
+                    # BACKLOG #5724: locked in the caller's order, as mark_batch_failed reads them.
                     await cur.execute(
-                        "SELECT message_id, destination_name FROM queue WHERE id=?",
+                        "SELECT message_id, destination_name, status"
+                        " FROM queue WITH (UPDLOCK, ROWLOCK) WHERE id=?",
                         (outbox_id,),
                     )
                     row = await cur.fetchone()
-                    if row is None:
+                    if row is None or row[2] in _RESOLVED_STATUSES:
                         continue
                     message_id, destination_name = row[0], row[1]
                     await self._exec_terminal(
@@ -13727,11 +13721,16 @@ class SqlServerStore(ServerCipherWalk):
         output, guard, guard_params = self._resolve_guard()
         async with self._fence_scope(), self._acquire() as conn, self._cursor(conn) as cur:
             try:
+                # ADR 0157 Amendment D (BACKLOG #5724), as mark_failed: UPDLOCK (a plain read takes no
+                # lock under RCSI), and a row already DONE, DEAD or CANCELLED is left as it is. Kept
+                # out of the UPDATE, so an empty OUTPUT rowset there is still the epoch fence alone.
                 await cur.execute(
-                    "SELECT message_id, destination_name FROM queue WHERE id=?", (outbox_id,)
+                    "SELECT message_id, destination_name, status"
+                    " FROM queue WITH (UPDLOCK, ROWLOCK) WHERE id=?",
+                    (outbox_id,),
                 )
                 row = await cur.fetchone()
-                if row is None:
+                if row is None or row[2] in _RESOLVED_STATUSES:
                     await self._commit(conn)
                     return
                 message_id, destination_name = row[0], row[1]
@@ -13871,65 +13870,30 @@ class SqlServerStore(ServerCipherWalk):
     ) -> int:
         """Dead-letter non-terminal outbound queue rows whose destination_name is no longer in the
         registry (a removed/renamed outbound) — they have no delivery worker and would strand forever
-        (H-5). The per-message finalize applocks are pre-acquired in sorted id order so two concurrent
-        multi-message finalizers can't deadlock."""
+        (H-5). The lock order is :meth:`_dead_letter_orphans`'s."""
         now = time.time() if now is None else now
         async with self._acquire() as conn, self._cursor(conn) as cur:
             try:
                 await cur.execute(
-                    "SELECT id, message_id, destination_name FROM queue"
+                    "SELECT id, message_id, destination_name, seq FROM queue"
                     " WHERE stage=? AND status IN (?, ?)",
                     (Stage.OUTBOUND.value, OutboxStatus.PENDING.value, OutboxStatus.INFLIGHT.value),
                 )
-                rows = await cur.fetchall()  # positional: (id, message_id, destination_name)
+                rows = await cur.fetchall()  # positional: (id, message_id, destination_name, seq)
                 orphans = [r for r in rows if r[2] not in valid_names]
                 if not orphans:
                     await self._commit_read(conn)  # read-only release (M-6), uncounted (A1)
                     return 0
                 error = "destination removed from outbound registry"
-                # Sealed and built first: the finalize applocks are then never held on the pool.
-                prepared = await self._prepare_orphan_dead_letters(
-                    orphans, error, now, by_destination=True
+                dead = await self._dead_letter_orphans(
+                    cur, orphans, error, now, by_destination=True
                 )
-                await self._lock_finalize_batch(cur, {r[1] for r in orphans})
-                dead: list[Any] = []
-                for row, last_error, built in prepared:
-                    # The SELECT took no lock, so a row may have left its statuses since (cancelled,
-                    # purged, completed); sealing first, on the pool, only widens that window. The
-                    # status term leaves such a row as it is, and the OUTPUT rowset says so: never
-                    # cursor.rowcount, for the reason _exec_terminal gives.
-                    await cur.execute(
-                        "UPDATE queue SET status=?, next_attempt_at=?, last_error=?, updated_at=?,"
-                        " owner=NULL, lease_expires_at=NULL" + _RESOLVE_OUTPUT + " WHERE id=?"
-                        " AND status IN (?, ?)",
-                        (
-                            OutboxStatus.DEAD.value,
-                            now,
-                            last_error,  # H4
-                            now,
-                            row[0],
-                            OutboxStatus.PENDING.value,
-                            OutboxStatus.INFLIGHT.value,
-                        ),
-                    )
-                    if not await cur.fetchall():
-                        continue
-                    dead.append(row)
-                    if built is not None:
-                        await cur.execute(*built)
-                    await self._maybe_finalize(cur, row[1], now)
                 # Every orphan may have moved, leaving nothing written: then a read-only release (A1).
                 await (self._commit if dead else self._commit_read)(conn)
             except Exception:
                 await conn.rollback()
                 raise
-        if dead:
-            log.warning(
-                "dead-lettered %d orphaned outbound row(s) at startup for missing destination(s): %s",
-                len(dead),
-                ", ".join(sorted({str(r[2]) for r in dead})),  # destination_name is nullable
-            )
-        return len(dead)
+        return _log_dead_orphans(dead, 2, "outbound", "destination")
 
     async def replay(
         self,

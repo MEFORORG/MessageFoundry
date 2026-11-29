@@ -404,6 +404,21 @@ def _warn_unsealable_orphans(skipped: list[Any], lane: str, what: str, missing: 
     )
 
 
+def _log_dead_orphans(killed: Sequence[Any], lane: str | int, what: str, missing: str) -> int:
+    """WARN about the rows a committed startup sweep dead-lettered, and return their count. Shared
+    by all three backends; ``lane`` indexes each row (a column name, or a tuple position on SQL
+    Server). Lane names are joined with ``str()``, so a NULL one cannot raise after the commit."""
+    if killed:
+        log.warning(
+            "dead-lettered %d orphaned %s row(s) at startup for missing %s(s): %s",
+            len(killed),
+            what,
+            missing,
+            ", ".join(sorted({str(r[lane]) for r in killed})),
+        )
+    return len(killed)
+
+
 @asynccontextmanager
 async def _writer_guard(db: aiosqlite.Connection, lock: asyncio.Lock) -> AsyncIterator[None]:
     """Hold ``lock`` over a SHORT writer and never let the block leave a transaction open.
@@ -1424,12 +1439,13 @@ class FailOutcome:
     prove a row is PENDING. It is ``None`` on every other path.
 
     ``dead`` is how many rows this call's DEAD write covered: on SQLite, the rows it wrote under the
-    single writer; on Postgres and SQL Server, the rows the transaction read present before an
+    single writer; on Postgres and SQL Server, the rows the transaction read still open before an
     unfenced write, whose row count those backends do not read. It is 0 on the retry branch, for a
-    vanished row or an empty batch, and for a final write the H1 epoch fence rolled back.
+    vanished or resolved row or an empty batch, and for a final write the H1 epoch fence rolled back.
 
     ``head_id`` and ``attempts`` name the row the store decided from, with the attempts it read
-    there: the one row, or a batch's first member still present. Both are ``None`` when no row was
+    there: the one row, or a batch's first member still open, or its first present when every
+    member is resolved (ADR 0157 Amendment D). Both are ``None`` when no row was
     present, and on Postgres and SQL Server also when the H1 fence rolled back a DEAD write on a row
     that was present. They can differ from what the claim returned: a lease sweep can re-pend a row under a
     slow send, and a second claim then spends another attempt.
@@ -1452,6 +1468,12 @@ _RESOLVED_STATUSES: Final = (
     OutboxStatus.DEAD.value,
     OutboxStatus.CANCELLED.value,
 )
+
+
+def _batch_head[M](members: Sequence[M], status: Callable[[M], object]) -> M:
+    """The member a failed batch decides from: the first still open, or the first when every member
+    is resolved (ADR 0157 Amendment D, BACKLOG #5724). ``members`` must not be empty."""
+    return next((m for m in members if status(m) not in _RESOLVED_STATUSES), members[0])
 
 
 @dataclass(frozen=True, slots=True)
@@ -16681,7 +16703,10 @@ class MessageStore:
 
         async def _body() -> None:
             row = await self._row(outbox_id)
-            if row is None:
+            # ADR 0157 Amendment D (BACKLOG #5724), as mark_failed's DEAD branch: a row already DONE,
+            # DEAD or CANCELLED is left as it is, so a late failure cannot turn a delivered row DEAD
+            # and its message ERROR. Read under the writer lock.
+            if row is None or row["status"] in _RESOLVED_STATUSES:
                 raise _AbortMember(None)
             await self._db.execute(
                 "UPDATE queue SET status=?, next_attempt_at=?, last_error=?, updated_at=? WHERE id=?",
@@ -16705,7 +16730,7 @@ class MessageStore:
                     await _body()
                     await self._commit()
             except _AbortMember:
-                pass  # vanished row: _writer_txn rolled it back under the lock
+                pass  # vanished or resolved row: _writer_txn rolled it back under the lock
             return
         await self._run_grouped(_body)
 
@@ -17934,9 +17959,10 @@ class MessageStore:
         preserved), or all dead-letter together — never a split batch that fractures the prefix. Returns
         a :class:`FailOutcome`: the shared ``next_attempt_at`` as ``retry_at`` when rescheduled (the
         runner arms the lane retry wake on it), and the members it dead-lettered as ``dead``, decided
-        from the first member still present (``head_id``). A vanished member is skipped, and on the retry
-        branch so is a member that is neither INFLIGHT nor PENDING (ADR 0157 Amendment A, widened
-        2026-09-29), which is a terminal member; it keeps its own state."""
+        from the first member still open, or the first present when every member is resolved
+        (``head_id``). A vanished member is skipped, and on either branch so is a member already DONE,
+        DEAD or CANCELLED, which keeps its own state (ADR 0157 Amendments A, widened 2026-09-29, and
+        D)."""
         error = safe_text(error)  # PHI chokepoint (#120)
         now = time.time() if now is None else now
         outcome = FailOutcome()
@@ -17947,8 +17973,11 @@ class MessageStore:
             present = [(oid, r) for oid, r in rows if r is not None]
             if not present:
                 raise _AbortMember(None)  # every member vanished — nothing to do
-            # ONE disposition for the whole batch, from the HEAD member's (post-claim) attempts.
-            head_attempts = present[0][1]["attempts"]
+            # ONE disposition for the whole batch, from the HEAD member's (post-claim) attempts. The
+            # head is the first member still open: a resolved member has left the batch, so its
+            # attempts decide nothing (ADR 0157 Amendment D, BACKLOG #5724).
+            head_id, head_row = _batch_head(present, lambda m: m[1]["status"])
+            head_attempts = head_row["attempts"]
             if retry.max_attempts is not None and head_attempts >= retry.max_attempts:
                 status, next_at, event = OutboxStatus.DEAD.value, now, "dead"
             else:
@@ -17962,6 +17991,10 @@ class MessageStore:
             changed = 0
             finalize: dict[str, None] = {}
             for outbox_id, row in present:
+                # ADR 0157 Amendment D (BACKLOG #5724): the DEAD branch skips a resolved member, as
+                # mark_failed's does. Read under the writer lock.
+                if not retrying and row["status"] in _RESOLVED_STATUSES:
+                    continue
                 cur = await self._db.execute(
                     "UPDATE queue SET status=?, next_attempt_at=?, last_error=?, updated_at=?"
                     " WHERE id=?" + (" AND status IN (?, ?)" if retrying else ""),
@@ -17993,7 +18026,7 @@ class MessageStore:
             outcome = FailOutcome(
                 retry_at=next_at if retrying else None,
                 dead=0 if retrying else changed,
-                head_id=present[0][0],
+                head_id=head_id,
                 attempts=head_attempts,
                 dead_messages=tuple(finalize),  # filled on the DEAD branch only, in handed order
             )
@@ -18012,7 +18045,8 @@ class MessageStore:
         :meth:`dead_letter_now` (ADR 0082 ratified decision #1). A **permanent** partner reject (``AR``)
         of the envelope can never succeed as-is, so all N dead-letter together (atomic, no retry
         consumed), preserving the atomic-batch guarantee; the operator replays the dead-lettered batch.
-        The finalizer runs once per distinct ``message_id``; a vanished member is skipped."""
+        The finalizer runs once per distinct ``message_id``; a vanished member is skipped, and so is a
+        member already DONE, DEAD or CANCELLED, which keeps its state (ADR 0157 Amendment D)."""
         error = safe_text(error)  # PHI chokepoint (#120)
         now = time.time() if now is None else now
 
@@ -18020,7 +18054,8 @@ class MessageStore:
             finalize: dict[str, None] = {}
             for outbox_id in outbox_ids:
                 row = await self._row(outbox_id)
-                if row is None:
+                # ADR 0157 Amendment D (BACKLOG #5724): read under the writer lock.
+                if row is None or row["status"] in _RESOLVED_STATUSES:
                     continue
                 await self._db.execute(
                     "UPDATE queue SET status=?, next_attempt_at=?, last_error=?, updated_at=?"
@@ -18228,15 +18263,7 @@ class MessageStore:
         if killed:  # a sweep that only skipped wrote nothing to commit
             await self._commit()
         _warn_unsealable_orphans(skipped, lane, what, missing)
-        if killed:
-            log.warning(
-                "dead-lettered %d orphaned %s row(s) at startup for missing %s(s): %s",
-                len(killed),
-                what,
-                missing,
-                ", ".join(sorted({str(r[lane]) for r in killed})),
-            )
-        return len(killed)
+        return _log_dead_orphans(killed, lane, what, missing)
 
     async def dead_letter_missing_destinations(
         self, valid_names: set[str], now: float | None = None
