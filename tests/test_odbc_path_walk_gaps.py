@@ -1405,6 +1405,17 @@ def test_hold_d_a_build_whose_loop_stopped_unclosed_logs_that_it_was_not_closed(
         loop.close()
 
 
+class _ThreadingWith:
+    """``threading`` as wiring_runner sees it, with only ``Thread`` replaced, so a patched thread
+    start reaches wiring_runner alone and no other thread a test starts meets it."""
+
+    def __init__(self, thread: type[threading.Thread]) -> None:
+        self.Thread = thread
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(threading, name)
+
+
 @pytest.mark.parametrize("fault", [RuntimeError("can't start new thread"), MemoryError()])
 def test_a_fallback_thread_that_cannot_start_is_answered_not_raised(fault: Exception) -> None:
     """A fallback thread that cannot be created, for lack of a thread or of memory, is answered
@@ -1422,9 +1433,9 @@ def test_a_fallback_thread_that_cannot_start_is_answered_not_raised(fault: Excep
             raise fault
 
     late: list[bool] = []
-    # Patched only for this one synchronous call, so no other thread start meets it.
+    # Patched in wiring_runner alone, so no other thread start meets it.
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(threading, "Thread", Failing)
+        patch.setattr(wiring_runner, "threading", _ThreadingWith(Failing))
         answer = wiring_runner._start_build_thread(lambda: late.append(True))
     assert answer is fault
     assert late == []
@@ -1581,15 +1592,6 @@ async def test_a_fallback_thread_whose_start_raised_after_it_began_builds_once(
             entered.wait(5)  # the thread has taken the build
             raise MemoryError
 
-    class Threading:
-        """``threading`` as wiring_runner sees it, with only the thread start changed, so no
-        other thread this test starts meets the fault."""
-
-        Thread = StartsThenRaises
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(threading, name)
-
     def refuse(_executor: object, _fn: object, *_args: object) -> Any:
         if fault == "refused":
             raise RuntimeError("cannot schedule new futures after shutdown")
@@ -1604,7 +1606,7 @@ async def test_a_fallback_thread_whose_start_raised_after_it_began_builds_once(
     with caplog.at_level(logging.WARNING):
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(loop, "run_in_executor", refuse)
-            patch.setattr(wiring_runner, "threading", Threading())
+            patch.setattr(wiring_runner, "threading", _ThreadingWith(StartsThenRaises))
             task = asyncio.create_task(wiring_runner._build_off_loop(None, build))
             for _ in range(10):  # the submit, and on a cancelled queue its settle callback
                 if started:
@@ -1624,28 +1626,35 @@ async def test_a_fallback_thread_whose_start_raised_after_it_began_builds_once(
             await asyncio.sleep(0.01)
     assert builds == [started[0].ident]  # one build, on the fallback thread
     assert handed == ([built] if cancel else [])
+    assert any(
+        "so it runs on its own thread, which began although its start raised (MemoryError)"
+        in r.getMessage()
+        for r in caplog.records
+    ), [r.getMessage() for r in caplog.records]
     assert not [r for r in caplog.records if r.levelno >= logging.ERROR], caplog.records
 
 
-def test_a_fallback_build_that_finishes_after_its_loop_closed_is_logged(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("cancel", [False, True])
+def test_a_fallback_build_that_finishes_after_its_loop_closed_is_logged_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, cancel: bool
 ) -> None:
-    """A fallback build whose caller is not cancelled, and whose loop closes while the build
-    runs, can never reach that caller, and nothing closes what it built, so it is logged at
-    WARNING, as an abandoned build is when its loop is not running (BACKLOG #5747). Red: the
-    connector was dropped with no WARNING. The control is that the build began, on its thread."""
+    """A fallback build whose loop closes while it runs can never reach its caller, and nothing
+    closes what it built, so it is logged at WARNING once: as undelivered for a caller that was
+    not cancelled, and as an abandoned build that may not be closed for one cancelled first,
+    with no second WARNING from the fallback thread (BACKLOG #5747). Red: a caller that was not
+    cancelled had its connector dropped with no WARNING. The control is that the build began,
+    on its thread."""
     from unittest import mock
 
     from messagefoundry.pipeline import wiring_runner
     from messagefoundry.transports.base import DestinationConnector
 
-    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    entered, release = threading.Event(), threading.Event()
     built = mock.MagicMock(spec=DestinationConnector)
 
     def build() -> object:
         entered.set()
         release.wait(5)
-        finished.set()
         return built
 
     def refuse(_executor: object, _fn: object, *_args: object) -> Any:
@@ -1657,26 +1666,74 @@ def test_a_fallback_build_that_finishes_after_its_loop_closed_is_logged(
         task = loop.create_task(wiring_runner._build_off_loop(None, build))
         loop.run_until_complete(asyncio.sleep(0))  # the task's refused submit
         assert entered.wait(5)  # the control: the build began, off the loop
+        threads = [t for t in threading.enumerate() if t.name == "connector-build-fallback"]
+        if cancel:
+            task.cancel()
+            loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
+            assert task.cancelled()
     finally:
         loop.close()
-    expected = (
-        "a MagicMock built on its own thread may not reach its caller or be closed: its loop is "
-        "not running"
-    )
-
-    def logged() -> bool:
-        return any(
-            r.levelno == logging.WARNING and r.getMessage() == expected for r in caplog.records
-        )
-
     with caplog.at_level(logging.WARNING, logger=wiring_runner.log.name):
         release.set()
-        assert finished.wait(5)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and not logged():
-            time.sleep(0.01)
-    assert logged(), [r.getMessage() for r in caplog.records]
+        for thread in threads:
+            thread.join(5)
+    assert len(threads) == 1
+    messages = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == wiring_runner.log.name
+        and r.levelno == logging.WARNING
+        and "MagicMock" in r.getMessage()
+    ]
+    expected = (
+        "a MagicMock built for a cancelled caller may not be closed: its loop is not running"
+        if cancel
+        else "a MagicMock built on its own thread may not reach its caller or be closed: its "
+        "loop is not running"
+    )
+    assert messages == [expected], messages
     del task  # held until here, so the pending task is not collected while the build runs
+
+
+async def test_a_fallback_thread_start_that_raises_a_base_exception_still_builds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A thread start that raises a BaseException that is not an Exception, before its thread
+    began, leaves the build to the loop all the same, so the caller of a build the executor
+    cancelled while queued is answered rather than left waiting (BACKLOG #5747). Red: the start
+    ran outside the finally that builds it, so the caller waited until its timeout. The fault
+    itself goes to the loop's exception handler, which is the control."""
+    from messagefoundry.pipeline import wiring_runner
+
+    loop = asyncio.get_running_loop()
+    built = object()
+    handled: list[BaseException | None] = []
+
+    class Interrupted(BaseException):
+        pass
+
+    class Raises(threading.Thread):
+        def start(self) -> None:
+            raise Interrupted
+
+    def cancelled(_executor: object, _fn: object, *_args: object) -> Any:
+        queued: asyncio.Future[None] = loop.create_future()
+        queued.cancel()
+        return queued
+
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: handled.append(ctx.get("exception")))
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(loop, "run_in_executor", cancelled)
+            patch.setattr(wiring_runner, "threading", _ThreadingWith(Raises))
+            result = await asyncio.wait_for(
+                wiring_runner._build_off_loop(None, lambda: built), timeout=5
+            )
+    finally:
+        loop.set_exception_handler(previous)
+    assert result is built
+    assert [type(exc) for exc in handled] == [Interrupted]
 
 
 def test_hold_e_an_abandoned_build_that_has_not_started_never_runs() -> None:
