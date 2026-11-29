@@ -9342,53 +9342,57 @@ class SqlServerStore(ServerCipherWalk):
     ) -> tuple[str, bool]:
         require_preset_criteria(criteria)  # BACKLOG #5523: a read refuses a blank cell
         now = time.time() if now is None else now
-        async with self._acquire() as conn, self._cursor(conn) as cur:
+        async with self._acquire() as conn:
             try:
-                find = "SELECT id FROM search_presets WHERE owner_user_id=? AND name=?"
-                await cur.execute(find, (owner_user_id, name))
-                row = await cur.fetchone()
-                effective_id = str(row[0]) if row is not None else preset_id
-                # Bound to the row id and its owner (BACKLOG #2593). Sealed before the account
-                # lock below, which then never waits on the Transit pool.
-                enc = await self._aenc(
-                    criteria,
-                    aad=preset_criteria_aad(preset_id=effective_id, owner_user_id=owner_user_id),
-                )
-                # BACKLOG #5671: the owner's account row, shared, as the sign-in address writes
-                # take it (_share_account_row), so a delete_user that takes it later under XLOCK
-                # waits for this write and then deletes the preset. A write that waited behind a
-                # delete finds no row and still inserts: an owner with no row is not refused here.
-                await self._share_account_row(cur, owner_user_id)
-                await cur.execute(find, (owner_user_id, name))
-                again = await cur.fetchone()
-                if (again is None) != (row is None) or (
-                    again is not None and row is not None and again[0] != row[0]
-                ):  # another upsert of this name committed meanwhile
-                    row = again
+                async with self._cursor(conn) as cur:
+                    find = "SELECT id FROM search_presets WHERE owner_user_id=? AND name=?"
+                    await cur.execute(find, (owner_user_id, name))
+                    row = await cur.fetchone()
                     effective_id = str(row[0]) if row is not None else preset_id
+                    # Bound to the row id and its owner (BACKLOG #2593). Sealed before the account
+                    # lock below, which then waits on the Transit pool only when the id moved.
                     enc = await self._aenc(
                         criteria,
                         aad=preset_criteria_aad(
                             preset_id=effective_id, owner_user_id=owner_user_id
                         ),
                     )
-                if row is not None:
-                    await cur.execute(
-                        "UPDATE search_presets SET criteria=?, updated_at=? WHERE id=?",
-                        (enc, now, effective_id),
-                    )
-                    replaced = True
-                else:
-                    await cur.execute(
-                        "INSERT INTO search_presets"
-                        " (id, owner_user_id, name, criteria, created_at, updated_at) VALUES (?,?,?,?,?,?)",
-                        (effective_id, owner_user_id, name, enc, now, now),
-                    )
-                    replaced = False
-                await self._commit(conn)
-                return effective_id, replaced
+                    # BACKLOG #5671: the owner's account row, shared, as the sign-in address writes
+                    # take it (_share_account_row), so a delete_user that takes it later under XLOCK
+                    # waits for this write and then deletes the preset. A write that waited behind a
+                    # delete finds no row and still inserts: an owner with no row is not refused here.
+                    await self._share_account_row(cur, owner_user_id)
+                    await cur.execute(find, (owner_user_id, name))
+                    again = await cur.fetchone()
+                    # Another upsert or delete of this name committed meanwhile.
+                    if (again[0] if again else None) != (row[0] if row else None):
+                        row = again
+                        effective_id = str(row[0]) if row is not None else preset_id
+                        enc = await self._aenc(
+                            criteria,
+                            aad=preset_criteria_aad(
+                                preset_id=effective_id, owner_user_id=owner_user_id
+                            ),
+                        )
+                    if row is not None:
+                        await cur.execute(
+                            "UPDATE search_presets SET criteria=?, updated_at=? WHERE id=?",
+                            (enc, now, effective_id),
+                        )
+                        replaced = True
+                    else:
+                        await cur.execute(
+                            "INSERT INTO search_presets"
+                            " (id, owner_user_id, name, criteria, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+                            (effective_id, owner_user_id, name, enc, now, now),
+                        )
+                        replaced = False
+                    await self._commit(conn)
+                    return effective_id, replaced
             except Exception:
-                await conn.rollback()
+                # BACKLOG #1940: the transaction may hold the account row's HOLDLOCK (#5671); after
+                # the cursor closes, so a detached close cannot race it.
+                await self._rollback_or_discard(conn)
                 raise
 
     async def list_search_presets(self, owner_user_id: str) -> list[dict[str, Any]]:
@@ -17099,7 +17103,8 @@ class SqlServerStore(ServerCipherWalk):
     @staticmethod
     async def _share_account_row(cur: Any, user_id: str) -> None:
         """Hold the account row under a shared lock to the commit, before a sign-in address row is
-        written (BACKLOG #2733). The address key's check reads the account row, and a user delete
+        written (BACKLOG #2733), and before a preset upsert writes (BACKLOG #5671), which has no key
+        and takes it so a user delete that takes the row later waits for it and then deletes it. The address key's check reads the account row, and a user delete
         holds it under XLOCK (:meth:`_delete_user_rows`) before it deletes the address rows. A write
         that took its address row first could then wait on the delete's account row while the
         delete waits on that address row: a deadlock. Shared, as ``create_session``'s unguarded read
@@ -17139,12 +17144,15 @@ class SqlServerStore(ServerCipherWalk):
                 raise
 
     async def delete_user(self, user_id: str) -> None:
-        async with self._acquire() as conn, self._cursor(conn) as cur:
+        async with self._acquire() as conn:
             try:
-                await self._delete_user_rows(cur, user_id)
-                await self._commit(conn)
+                async with self._cursor(conn) as cur:
+                    await self._delete_user_rows(cur, user_id)
+                    await self._commit(conn)
             except Exception:
-                await conn.rollback()
+                # BACKLOG #1940: the transaction may hold the account XLOCK and the uploader's
+                # quota applock (#5671); after the cursor closes, as remove_unless_last_admin.
+                await self._rollback_or_discard(conn)
                 raise
 
     async def remove_unless_last_admin(

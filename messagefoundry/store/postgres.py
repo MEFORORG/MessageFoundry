@@ -7403,7 +7403,7 @@ class PostgresStore(ServerCipherWalk):
             existing = await conn.fetchval(find, owner_user_id, name)
             effective_id = str(existing) if existing is not None else preset_id
             # Bound to the row id and its owner (BACKLOG #2593). Sealed before the account lock
-            # below, which then never waits on the cipher.
+            # below, which then waits on the cipher only when the id moved.
             enc = await self._aenc(
                 criteria,
                 aad=preset_criteria_aad(preset_id=effective_id, owner_user_id=owner_user_id),
@@ -11750,7 +11750,8 @@ class PostgresStore(ServerCipherWalk):
         least the connection flag, the approval repeat and the transit attestation withdraw, take
         neither after it (BACKLOG #2221)."""
         now = time.time() if now is None else now
-        async with self._timed_acquire() as conn, conn.transaction():
+        # Pinned, as delete_user is: _delete_user_rows waits on the reserve's lock (BACKLOG #5671).
+        async with self._timed_acquire() as conn, conn.transaction(isolation="read_committed"):
             if change.takes_role(admin_role_id, role_ids):
                 # Only a change that can empty the set queues on the lock.
                 await self._advisory_lock(conn, _LOCK_CLASS_ADMIN_GUARD, _ADMIN_GUARD_LOCK)
