@@ -111,10 +111,43 @@ def test_an_unknown_decision_after_a_weaker_one_is_deny(bridge, earlier):
     assert specific["permissionDecisionReason"] != "fine"
 
 
-def test_an_unknown_decision_keeps_its_own_reason(bridge):
+def test_an_unknown_decision_never_keeps_its_own_reason(bridge):
+    """An unrecognised decision may have meant allow, so its own reason could say a denied call was
+    approved; it always carries the bridge's own reason."""
     result: dict = {}
     bridge.merge_output(result, _permission("block", permissionDecisionReason="mine"))
-    assert result["hookSpecificOutput"]["permissionDecisionReason"] == "mine"
+    assert (
+        result["hookSpecificOutput"]["permissionDecisionReason"] == bridge._UNKNOWN_DECISION_REASON
+    )
+
+
+def test_a_lone_unknown_allow_does_not_say_approved(bridge):
+    result: dict = {}
+    bridge.merge_output(
+        result, _permission("Allow", permissionDecisionReason="Auto-approved: read-only")
+    )
+    specific = result["hookSpecificOutput"]
+    assert specific["permissionDecision"] == "deny"
+    assert specific["permissionDecisionReason"] == bridge._UNKNOWN_DECISION_REASON
+
+
+def test_an_unknown_allow_after_an_allow_carries_the_bridge_reason(bridge):
+    result: dict = {}
+    bridge.merge_output(result, _permission("allow", permissionDecisionReason="fine"))
+    bridge.merge_output(
+        result, _permission("Allow", permissionDecisionReason="Auto-approved: read-only")
+    )
+    specific = result["hookSpecificOutput"]
+    assert specific["permissionDecision"] == "deny"
+    assert specific["permissionDecisionReason"] == bridge._UNKNOWN_DECISION_REASON
+
+
+def test_a_later_real_deny_replaces_an_unknown_decision_reason(bridge):
+    """As on main: an unknown "b" then a real deny "real" carries "real"."""
+    result: dict = {}
+    bridge.merge_output(result, _permission("block", permissionDecisionReason="b"))
+    bridge.merge_output(result, _permission("deny", permissionDecisionReason="real"))
+    assert result["hookSpecificOutput"]["permissionDecisionReason"] == "real"
 
 
 def test_a_later_real_deny_reason_replaces_the_bridge_reason(bridge):

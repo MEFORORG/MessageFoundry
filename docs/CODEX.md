@@ -37,10 +37,11 @@ decision is deny keeps only `hookEventName`, set to `PreToolUse`,
 it. Its `permissionDecisionReason` is always non-blank text. On every event a
 null or blank reason is no reason, and so is a non-text one except on
 PreToolUse, where it is a malformed output. No reason never replaces one,
-and a decision that outranks an earlier one carries its own reason, never the
-earlier one's: an unrecognised one with none carries a fixed reason, and a
-recognised one with none carries none. On a tie a later deny's reason
-replaces an earlier deny's only when that one had none or the bridge's own. A final PreToolUse deny left with no
+and a recognised decision that outranks an earlier one carries its own reason or
+none, never the earlier one's. An unrecognised one always carries a fixed
+reason, never its own, since it may have meant allow. On a tie a later
+recognised deny's reason replaces an earlier deny's only when that one had none
+or the bridge's own. A final PreToolUse deny left with no
 reason gets a fixed one. Codex's hook documentation accepts `updatedInput` only with allow, and
 reports `continue`, `stopReason` and `suppressOutput` on PreToolUse as a failed
 run that lets the tool run, so a losing hook's field does not undo the deny.

@@ -364,9 +364,12 @@ def merge_output(result: dict, update: dict) -> None:
         # An unrecognised or malformed decision is emitted as deny, ranked as one, so it fails closed:
         # Codex does not support ask for PreToolUse. An explicit null ranks as absent, as no decision.
         # A reason is carried only if it is usable, a non-blank str, on every event, so a null, blank
-        # or non-text one is no reason and never replaces one. A decision that ranks up carries its
-        # own reason or none, never the weaker decision's. On a tie the earlier one is kept, and so is
-        # its reason unless it had none or had the bridge's own and the later deny has a real one.
+        # or non-text one is no reason and never replaces one. A recognised decision that ranks up
+        # carries its own reason or none, never the weaker decision's. An unrecognised one always
+        # carries the bridge's own reason, never its own text: it may have meant allow, so its reason
+        # could tell the model a denied call was approved. On a tie the earlier one is kept, and so
+        # is its reason unless it had none or had the bridge's own and a later recognised deny has a
+        # real one.
         decision = source.get("permissionDecision")
         reason = source.get("permissionDecisionReason")
         if _rank(decision, _PERMISSION_RANKS, unknown=3) > _rank(
@@ -374,11 +377,11 @@ def merge_output(result: dict, update: dict) -> None:
         ):
             known = isinstance(decision, str) and decision in _PERMISSION_RANKS
             target["permissionDecision"] = decision if known else "deny"
-            if _usable_reason(reason):
-                target["permissionDecisionReason"] = reason
-            elif not known:
-                # Never the raw value.
+            if not known:
+                # Never the raw value, and never its own reason.
                 target["permissionDecisionReason"] = _UNKNOWN_DECISION_REASON
+            elif _usable_reason(reason):
+                target["permissionDecisionReason"] = reason
             else:
                 # Never the weaker decision's reason; a final deny then gets the fixed one.
                 target.pop("permissionDecisionReason", None)
@@ -593,10 +596,13 @@ def dispatch(root: Path, payload: dict, phase: _Phase | None = None) -> dict:
     deadline: float | None = None
     # Claude Code treats any SessionStart hook failure as non-blocking, so each SessionStart step below
     # that can fault on a malformed setting or output reports it and keeps every other hook's context.
-    # Elsewhere a fault propagates. Only an absent key means no hooks: a present value that is
-    # falsy or wrongly typed is malformed and raises. Raising alone does not stop the tool, since
-    # Codex reads the bridge's non-zero exit as non-blocking; on PreToolUse, hook_output turns the
-    # raise into a deny, and that is what keeps a null PreToolUse list from skipping every guard.
+    # Elsewhere a fault propagates. No hooks run when `hooks` is absent or an object without this
+    # event's key, including `{}`, or when the event's value is an empty list. Outside SessionStart,
+    # `hooks` present but not an object (null, false, 0, a list or a string included) raises, and so
+    # does an event value present but not a list (null, false, 0, `{}` or a string included).
+    # Raising alone does not stop the tool, since Codex reads the bridge's non-zero exit as
+    # non-blocking; on PreToolUse, hook_output turns the raise into a deny, and that is what keeps a
+    # null PreToolUse list from skipping every guard.
     hooks_config = config.get("hooks", {})
     hooks_fault = None
     if not isinstance(hooks_config, dict):
