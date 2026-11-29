@@ -109,7 +109,12 @@ def _pg_store(conn: _PgConn) -> tuple[PostgresStore, list[str]]:
     async def finalize(_c: Any, mid: str, _now: float) -> None:
         order.append(f"finalize:{mid}")
 
+    async def pre_read(sql: str, *args: Any) -> list[dict[str, Any]]:
+        conn.calls.append((sql, args))
+        return [{"id": oid, "status": conn.status[oid]} for oid in args[0] if oid in conn.status]
+
     store._timed_acquire = acquire  # type: ignore[method-assign]
+    store._fetchall = pre_read  # type: ignore[method-assign]
     store._event = event  # type: ignore[method-assign,assignment]
     store._lock_finalize_batch = lock_finalize  # type: ignore[method-assign,assignment]
     store._maybe_finalize_message = finalize  # type: ignore[method-assign,assignment]
@@ -153,7 +158,7 @@ async def test_postgres_batch_locks_in_the_callers_order_and_declines() -> None:
 
         outcome = await getattr(store, write)(["c", "a", "b", "gone"], *args, now=1.0)
 
-        reads = [(s, a) for s, a in conn.calls if s.startswith("SELECT")]
+        reads = [(s, a) for s, a in conn.calls if s.startswith("SELECT *")]  # the locked reads
         assert [a[0] for _s, a in reads] == ["c", "a", "b", "gone"], write
         assert all(s.endswith("FOR UPDATE") for s, _a in reads), write
         assert [a[4] for _s, a in _pg_updates(conn)] == ["c", "b"], write
@@ -320,6 +325,12 @@ def _mssql(cur: _RowCursor, *, epoch: int | None = None) -> tuple[SqlServerStore
     store._lock_finalize_batch = lock_finalize  # type: ignore[method-assign,assignment]
     store._maybe_finalize = finalize  # type: ignore[method-assign,assignment]
     store._commit_read = commit_read  # type: ignore[method-assign,assignment]
+
+    async def pre_read(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        cur.calls.append((sql, tuple(params)))
+        return [{"id": oid, "status": cur.status[oid]} for oid in params if oid in cur.status]
+
+    store._fetchall = pre_read  # type: ignore[method-assign]
     return store, conn, released
 
 
@@ -358,7 +369,7 @@ async def test_sqlserver_batch_locks_in_the_callers_order_and_declines() -> None
 
         outcome = await getattr(store, write)(["c", "a", "b", "gone"], *args, now=1.0)
 
-        reads = [(s, p) for s, p in cur.calls if s.startswith("SELECT")]
+        reads = [(s, p) for s, p in cur.calls if "UPDLOCK" in s]  # the locked reads
         assert [p[0] for _s, p in reads] == ["c", "a", "b", "gone"], write
         assert all("WITH (UPDLOCK, ROWLOCK)" in s for s, _p in reads), write
         assert [p[4] for _s, p in _updates(cur)] == ["c", "b"], write
@@ -463,8 +474,11 @@ def _recording_seal(calls: list[tuple[str, tuple[Any, ...]]]) -> Any:
 
 
 def _seals_around_first_lock(calls: list[tuple[str, tuple[Any, ...]]]) -> tuple[int, int]:
-    """``(seals before the first SELECT, seals after it)``."""
-    first_lock = next(i for i, (s, _a) in enumerate(calls) if s.startswith("SELECT"))
+    """``(seals before the first locked read, seals after it)``. The unlocked pre-read that picks
+    the open members is not a lock."""
+    first_lock = next(
+        i for i, (s, _a) in enumerate(calls) if s.endswith("FOR UPDATE") or "UPDLOCK" in s
+    )
     before = sum(1 for s, _a in calls[:first_lock] if s == "SEAL")
     after = sum(1 for s, _a in calls[first_lock:] if s == "SEAL")
     return before, after
@@ -482,7 +496,8 @@ async def test_postgres_batch_seals_every_reason_before_the_first_row_lock() -> 
 
         await getattr(store, write)(["c", "a", "b", "c"], *args, now=1.0)
 
-        assert _seals_around_first_lock(conn.calls) == (3, 0), write  # "c" twice, sealed once
+        # c and b are open, c is named twice and sealed once, and the done a spends no seal.
+        assert _seals_around_first_lock(conn.calls) == (2, 0), write
         assert {a[2] for _s, a in _pg_updates(conn)} == {"late"}, write
 
 
@@ -493,7 +508,44 @@ async def test_sqlserver_batch_seals_every_reason_before_the_first_row_lock() ->
         store._aenc = _recording_seal(cur.calls)  # type: ignore[method-assign]
         args: tuple[Any, ...] = ("late", _AT_CAP) if write == "mark_batch_failed" else ("late",)
 
-        await getattr(store, write)(["c", "a", "b"], *args, now=1.0)
+        await getattr(store, write)(["c", "a", "b", "b"], *args, now=1.0)
 
-        assert _seals_around_first_lock(cur.calls) == (3, 0), write
-        assert [p[2] for _s, p in _updates(cur)] == ["late", "late"], write
+        assert _seals_around_first_lock(cur.calls) == (2, 0), write  # b twice, sealed once
+        assert {p[2] for _s, p in _updates(cur)} == {"late"}, write
+
+
+async def test_a_batch_with_no_open_member_makes_no_key_service_call() -> None:
+    """Every member resolved or gone: no seal, so a key service that is down does not turn a no-op
+    into a raise, and no AES-GCM invocation is spent on ciphertext nobody writes."""
+
+    async def refuse(_value: str | None, *, aad: bytes) -> str | None:
+        raise AssertionError("sealed a reason no member needed")
+
+    for write in ("dead_letter_batch", "mark_batch_failed"):
+        args: tuple[Any, ...] = ("late", _AT_CAP) if write == "mark_batch_failed" else ("late",)
+        conn = _PgConn({"a": "done", "b": "cancelled"})
+        store, _order = _pg_store(conn)
+        store._aenc = refuse  # type: ignore[method-assign,assignment]
+        await getattr(store, write)(["a", "b", "gone"], *args, now=1.0)
+        cur = _RowCursor({"a": "done", "b": "dead"})
+        mssql, _conn, _released = _mssql(cur)
+        mssql._aenc = refuse  # type: ignore[method-assign,assignment]
+        await getattr(mssql, write)(["a", "b", "gone"], *args, now=1.0)
+
+
+async def test_a_member_that_reopened_after_the_pre_read_is_still_sealed() -> None:
+    """The pre-read saw the member resolved; under its lock it is open again (a replay between),
+    so its reason is sealed then, and the write still carries one."""
+    for write in ("dead_letter_batch", "mark_batch_failed"):
+        args: tuple[Any, ...] = ("late", _AT_CAP) if write == "mark_batch_failed" else ("late",)
+        conn = _PgConn({"a": "pending"})
+        store, _order = _pg_store(conn)
+
+        async def stale_pre_read(sql: str, *a: Any) -> list[dict[str, Any]]:
+            return [{"id": "a", "status": "done"}]
+
+        store._fetchall = stale_pre_read  # type: ignore[method-assign]
+        store._aenc = _recording_seal(conn.calls)  # type: ignore[method-assign]
+        await getattr(store, write)(["a"], *args, now=1.0)
+        assert _seals_around_first_lock(conn.calls) == (0, 1), write
+        assert [a[2] for _s, a in _pg_updates(conn)] == ["late"], write

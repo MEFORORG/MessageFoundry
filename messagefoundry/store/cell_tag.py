@@ -1028,13 +1028,14 @@ async def dead_letter_on_cell_tag(store: CellTagSink, row_id: str, err: CellTagE
         await report_cell_tag_failure(store, err)
         raise
     if not wrote:
-        # The row id and the cell's coordinates only, never the cell's content.
+        # The cell's coordinates and its short row reference only, as the module's other lines
+        # name a row, never the cell's content.
         _log.warning(
-            "queue row %s met a tag failure on its %s.%s cell and was not written by this call: it"
-            " was already settled or gone, or the epoch fence rolled the write back",
-            row_id,
+            "the queue row whose %s.%s cell (row %s) failed its tag was not written by this call:"
+            " it was already settled or gone, or the epoch fence rolled the write back",
             err.table,
             err.column,
+            err.row_ref,
         )
     await report_cell_tag_failure(store, err)
     return wrote

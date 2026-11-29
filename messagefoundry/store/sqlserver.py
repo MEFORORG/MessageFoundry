@@ -11301,13 +11301,17 @@ class SqlServerStore(ServerCipherWalk):
                     (*cutoff_params, OutboxStatus.PENDING.value, OutboxStatus.INFLIGHT.value),
                 )
                 # Counted from OUTPUT, which a session-wide SET NOCOUNT ON cannot hide, never from
-                # cursor.rowcount, which can then read -1 (BACKLOG #5739 item 1, as #2283).
+                # cursor.rowcount, which can then read -1 (BACKLOG #5739 item 1, as #2283). Into a
+                # temp table counted on the server, so the ids never cross the wire.
+                await cur.execute("CREATE TABLE #purged (id NVARCHAR(64) PRIMARY KEY)")
                 await cur.execute(
                     "UPDATE messages SET metadata=NULL, raw='', summary=NULL, error=NULL"
-                    " OUTPUT inserted.id WHERE (raw <> '' OR metadata IS NOT NULL)"
+                    " OUTPUT inserted.id INTO #purged WHERE (raw <> '' OR metadata IS NOT NULL)"
                     " AND id IN (SELECT id FROM #eligible)"
                 )
-                purged = len(await cur.fetchall())
+                await cur.execute("SELECT COUNT(*) FROM #purged")
+                counted = await cur.fetchone()
+                purged = int(counted[0]) if counted is not None else 0
                 await cur.execute(
                     "UPDATE queue SET payload='', last_error=NULL"
                     " WHERE stage=? AND status IN (?, ?)"
@@ -11331,8 +11335,8 @@ class SqlServerStore(ServerCipherWalk):
                 # whose outbound rows are all DEAD keeps its attachment (DEAD payloads stay replayable,
                 # deferred to purge_dead_letters). Idempotent — a re-run finds the join rows gone and
                 # decrefs nothing (no underflow, no premature GC of an attachment a SIBLING still holds).
-                # BACKLOG #5739: only from the #eligible messages this pass blanked, never from a set
-                # read again here. Under RCSI that fresh read could take in a message whose delivery
+                # BACKLOG #5739: only from the messages #eligible holds, a message an earlier pass
+                # blanked included, never from a set read again here. Under RCSI that fresh read could take in a message whose delivery
                 # completed after the #eligible INSERT, and collect its attachment while its body and
                 # its done payloads, which a resend would hydrate the handle from, were kept. The
                 # live-holder test still runs on this statement's snapshot, so a replay committed
@@ -11359,6 +11363,7 @@ class SqlServerStore(ServerCipherWalk):
                     " AND message_id IN (SELECT id FROM #eligible)"
                 )
                 await cur.execute("DROP TABLE #eligible")
+                await cur.execute("DROP TABLE #purged")
                 await self._commit(conn)
             except Exception:
                 await conn.rollback()
@@ -11925,7 +11930,7 @@ class SqlServerStore(ServerCipherWalk):
                     {}
                     if wrote
                     else {
-                        "outcome": "was not dead-lettered: it was already settled, or the epoch fence rolled the write back"
+                        "outcome": "was not dead-lettered: it was already settled or gone, or the epoch fence rolled the write back"
                     }
                 ),
             )
@@ -13152,12 +13157,31 @@ class SqlServerStore(ServerCipherWalk):
         return FailOutcome()
 
     async def _seal_reasons(self, outbox_ids: Sequence[str], error: str) -> dict[str, Any]:
-        """Seal one ``last_error`` per distinct id, each to its own row id, outside any transaction:
-        the batch dead-letters call this before they take a row lock (BACKLOG #5724)."""
+        """Seal one ``last_error`` per distinct id still open, each to its own row id, outside any
+        transaction: the batch dead-letters call this before they take a row lock (BACKLOG #5724).
+        An unlocked read picks the open rows, so a member already gone or resolved spends no seal
+        (an AES-GCM invocation) and a batch with none open makes no key-service call. A member that
+        reopens after this read is sealed under its lock by :meth:`_reason_for`."""
+        ids = list(dict.fromkeys(outbox_ids))
+        marks = ", ".join("?" for _ in ids)
+        rows = (
+            await self._fetchall(f"SELECT id, status FROM queue WHERE id IN ({marks})", tuple(ids))
+            if ids
+            else []
+        )
+        open_ids = {str(r["id"]) for r in rows if r["status"] not in _RESOLVED_STATUSES}
         return {
             oid: await self._aenc(error, aad=cell_aad("queue", "last_error", oid))
-            for oid in dict.fromkeys(outbox_ids)
+            for oid in ids
+            if oid in open_ids
         }
+
+    async def _reason_for(self, sealed: dict[str, Any], outbox_id: str, error: str) -> Any:
+        """``outbox_id``'s reason from :meth:`_seal_reasons`, or sealed now, under the row lock, for
+        a member that was resolved at that read and has reopened since: rare, and correct."""
+        if outbox_id in sealed:
+            return sealed[outbox_id]
+        return await self._aenc(error, aad=cell_aad("queue", "last_error", outbox_id))
 
     async def mark_batch_failed(
         self,
@@ -13176,9 +13200,10 @@ class SqlServerStore(ServerCipherWalk):
         shared retry time still comes back when every member was skipped."""
         error = safe_text(error)  # PHI chokepoint (#120)
         now = time.time() if now is None else now
-        # Each member's reason sealed before the first row lock is taken, so a slow key service
-        # never runs while the batch's rows are locked (BACKLOG #5724, as #3929); a member gone or
-        # skipped below wastes its seal. Each event's detail is still sealed under the locks.
+        # Each open member's reason sealed before the first row lock is taken, so no reason seal
+        # runs while the batch's rows are locked (BACKLOG #5724, as #3929). Each event's detail is
+        # still sealed under the locks, in _event, so a slow key service still delays them there.
+        outbox_ids = tuple(outbox_ids)  # read twice now, so a one-shot iterable is kept
         sealed = await self._seal_reasons(outbox_ids, error)
         async with self._fence_scope(), self._acquire() as conn, self._cursor(conn) as cur:
             try:
@@ -13240,7 +13265,7 @@ class SqlServerStore(ServerCipherWalk):
                     params = (
                         status,
                         next_at,
-                        sealed[outbox_id],
+                        await self._reason_for(sealed, outbox_id, error),
                         now,
                         outbox_id,
                         *guard_params,
@@ -13298,7 +13323,7 @@ class SqlServerStore(ServerCipherWalk):
         # ADR 0157 C1: TERMINAL, once for the loop.
         output, guard, guard_params = self._resolve_guard()
         all_ids = tuple(outbox_ids)  # a rejection re-pends ALL N, as in mark_batch_done
-        # As mark_batch_failed: every reason sealed before the first row lock (BACKLOG #5724).
+        # As mark_batch_failed: every open reason sealed before the first row lock (BACKLOG #5724).
         sealed = await self._seal_reasons(all_ids, error)
         async with self._fence_scope(), self._acquire() as conn, self._cursor(conn) as cur:
             try:
@@ -13326,7 +13351,7 @@ class SqlServerStore(ServerCipherWalk):
                         (
                             OutboxStatus.DEAD.value,
                             now,
-                            sealed[outbox_id],
+                            await self._reason_for(sealed, outbox_id, error),
                             now,
                             outbox_id,
                             *guard_params,

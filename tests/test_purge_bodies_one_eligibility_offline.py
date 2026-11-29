@@ -113,7 +113,8 @@ async def test_postgres_per_connection_cutoffs_bind_once() -> None:
 
 class _MsCursor:
     """Records each statement. ``rowcount`` is -1, as under a session-wide ``SET NOCOUNT ON``, so
-    only the OUTPUT rowset can count the purge."""
+    only the OUTPUT rows, counted into ``#purged``, can count the purge. The count read answers 3
+    only when the UPDATE before it wrote its OUTPUT into ``#purged``."""
 
     rowcount = -1
 
@@ -125,9 +126,14 @@ class _MsCursor:
         self.calls.append((sql, tuple(params)))
         self._last = sql
 
+    async def fetchone(self) -> Any:
+        if self._last == "SELECT COUNT(*) FROM #purged" and any(
+            "OUTPUT inserted.id INTO #purged" in s for s, _p in self.calls
+        ):
+            return (3,)
+        return None
+
     async def fetchall(self) -> list[Any]:
-        if self._last.startswith("UPDATE messages") and "OUTPUT inserted.id" in self._last:
-            return [("m-1",), ("m-2",), ("m-3",)]
         if self._last.startswith("DELETE FROM message_attachment"):
             return [("att-1",)]
         return []
@@ -157,3 +163,7 @@ async def test_sqlserver_releases_only_from_the_eligible_table_and_counts_from_o
     assert "message_id IN (SELECT e.id FROM #eligible e WHERE NOT EXISTS" in release[0]
     assert release[1] == ("pending", "inflight", "dead")
     assert decrefs == [("att-1", 1)]
+    assert [s for s, _p in cur.calls if s.startswith("DROP TABLE")] == [
+        "DROP TABLE #eligible",
+        "DROP TABLE #purged",
+    ]

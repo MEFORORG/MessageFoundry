@@ -16226,7 +16226,7 @@ class MessageStore:
                     {}
                     if wrote
                     else {
-                        "outcome": "was not dead-lettered: it was already settled, or the epoch fence rolled the write back"
+                        "outcome": "was not dead-lettered: it was already settled or gone, or the epoch fence rolled the write back"
                     }
                 ),
             )

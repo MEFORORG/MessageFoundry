@@ -349,6 +349,13 @@ def _store(cur: _Cursor, conn: _Conn, *, epoch: int | None) -> tuple[SqlServerSt
     store._record_delivered_key = noop  # type: ignore[method-assign]
     store._event = noop  # type: ignore[method-assign]
     store._maybe_finalize = noop  # type: ignore[method-assign]
+
+    async def no_rows(*_a: Any, **_k: Any) -> list[Any]:
+        # The batch dead-letters' unlocked pre-read (BACKLOG #5724) finds nothing open here, so
+        # each member's reason is sealed under its lock instead, as before that read existed.
+        return []
+
+    store._fetchall = no_rows  # type: ignore[method-assign]
     return store, released
 
 

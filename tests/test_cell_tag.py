@@ -426,12 +426,13 @@ async def test_a_dead_letter_the_store_did_not_write_is_audited_and_said(
     err = CellTagError("messages", "raw", "dl-settled", "A")
     assert await dead_letter_on_cell_tag(sink, "dl-3", err) is False
     assert sink.audits == [MESSAGE_TAG_FAILED_ACTION]
-    (line,) = [r.getMessage() for r in caplog.records if "dl-3" in r.getMessage()]
-    assert "was not written by this call" in line and "dead-lettered" not in line
+    (line,) = [r.getMessage() for r in caplog.records if "was not written" in r.getMessage()]
+    assert "messages.raw cell (row dl-settled)" in line and "dead-lettered" not in line
+    assert "dl-3" not in line  # the module names a row by its short reference alone
     caplog.clear()
     ok = _DeadLetterSink()
     assert await dead_letter_on_cell_tag(ok, "dl-4", CellTagError("messages", "raw", "w", "A"))
-    assert not any("dl-4" in r.getMessage() for r in caplog.records)
+    assert not any("was not written" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.usefixtures("fresh_audit_memo")

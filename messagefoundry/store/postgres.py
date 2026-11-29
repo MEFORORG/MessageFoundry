@@ -6195,7 +6195,7 @@ class PostgresStore(ServerCipherWalk):
                     {}
                     if wrote
                     else {
-                        "outcome": "was not dead-lettered: it was already settled, or the epoch fence rolled the write back"
+                        "outcome": "was not dead-lettered: it was already settled or gone, or the epoch fence rolled the write back"
                     }
                 ),
             )
@@ -8047,12 +8047,26 @@ class PostgresStore(ServerCipherWalk):
             return FailOutcome()
 
     async def _seal_reasons(self, outbox_ids: Sequence[str], error: str) -> dict[str, Any]:
-        """Seal one ``last_error`` per distinct id, each to its own row id, outside any transaction:
-        the batch dead-letters call this before they take a row lock (BACKLOG #5724)."""
+        """Seal one ``last_error`` per distinct id still open, each to its own row id, outside any
+        transaction: the batch dead-letters call this before they take a row lock (BACKLOG #5724).
+        An unlocked read picks the open rows, so a member already gone or resolved spends no seal
+        (an AES-GCM invocation) and a batch with none open makes no key-service call. A member that
+        reopens after this read is sealed under its lock by :meth:`_reason_for`."""
+        ids = list(dict.fromkeys(outbox_ids))
+        rows = await self._fetchall("SELECT id, status FROM queue WHERE id = ANY($1::text[])", ids)
+        open_ids = {str(r["id"]) for r in rows if r["status"] not in _RESOLVED_STATUSES}
         return {
             oid: await self._aenc(error, aad=cell_aad("queue", "last_error", oid))
-            for oid in dict.fromkeys(outbox_ids)
+            for oid in ids
+            if oid in open_ids
         }
+
+    async def _reason_for(self, sealed: dict[str, Any], outbox_id: str, error: str) -> Any:
+        """``outbox_id``'s reason from :meth:`_seal_reasons`, or sealed now, under the row lock, for
+        a member that was resolved at that read and has reopened since: rare, and correct."""
+        if outbox_id in sealed:
+            return sealed[outbox_id]
+        return await self._aenc(error, aad=cell_aad("queue", "last_error", outbox_id))
 
     async def mark_batch_failed(
         self,
@@ -8071,9 +8085,10 @@ class PostgresStore(ServerCipherWalk):
         shared retry time still comes back when every member was skipped."""
         error = safe_text(error)  # PHI chokepoint (#120)
         now = time.time() if now is None else now
-        # Each member's reason sealed before the first row lock is taken, so a slow key service
-        # never runs while the batch's rows are locked (BACKLOG #5724, as #3929); a member gone or
-        # skipped below wastes its seal. Each event's detail is still sealed under the locks.
+        # Each open member's reason sealed before the first row lock is taken, so no reason seal
+        # runs while the batch's rows are locked (BACKLOG #5724, as #3929). Each event's detail is
+        # still sealed under the locks, in _event, so a slow key service still delays them there.
+        outbox_ids = tuple(outbox_ids)  # read twice now, so a one-shot iterable is kept
         sealed = await self._seal_reasons(outbox_ids, error)
         try:
             async with (
@@ -8131,7 +8146,7 @@ class PostgresStore(ServerCipherWalk):
                     args = (
                         status,
                         next_at,
-                        sealed[outbox_id],
+                        await self._reason_for(sealed, outbox_id, error),
                         now,
                         outbox_id,
                         *guard_args,
@@ -8184,7 +8199,8 @@ class PostgresStore(ServerCipherWalk):
         guard, guard_args = self._resolve_guard(
             6
         )  # ADR 0157 C1 — TERMINAL, once for the whole loop
-        # As mark_batch_failed: every reason sealed before the first row lock (BACKLOG #5724).
+        # As mark_batch_failed: every open reason sealed before the first row lock (BACKLOG #5724).
+        outbox_ids = tuple(outbox_ids)  # read twice now, so a one-shot iterable is kept
         sealed = await self._seal_reasons(outbox_ids, error)
         try:
             async with (
@@ -8208,7 +8224,7 @@ class PostgresStore(ServerCipherWalk):
                         " owner=NULL, lease_expires_at=NULL WHERE id=$5" + guard,
                         OutboxStatus.DEAD.value,
                         now,
-                        sealed[outbox_id],
+                        await self._reason_for(sealed, outbox_id, error),
                         now,
                         outbox_id,
                         *guard_args,
@@ -12876,8 +12892,10 @@ class PostgresStore(ServerCipherWalk):
                 # delivery or replay committed between two of them could blank a message's outbound
                 # payloads, replies and event details while the body blank, which alone is counted,
                 # had read it as still in flight. A data-modifying CTE runs to completion although
-                # the outer SELECT never reads it, and each touches rows no other one does: the
-                # outbound and RESPONSE queue blanks differ in stage. A dead RESPONSE work-row's
+                # the outer SELECT never reads it, so only the counted one returns rows, and each
+                # touches rows no other one does: the outbound and RESPONSE queue blanks differ in
+                # stage. One statement also means one command_timeout covers every blank, where each
+                # used to have its own. A dead RESPONSE work-row's
                 # reference goes with the reply it names, so `_REPLAYABLE_BODY` refuses the row
                 # (BACKLOG #1560; the SQLite twin says why). Captured replies (ADR 0013) are PHI on
                 # the same window as the body; nulled in place (row kept, FK to messages(id) never
@@ -12890,16 +12908,15 @@ class PostgresStore(ServerCipherWalk):
                     f" outbound AS (UPDATE queue SET payload='', last_error=NULL"
                     f" WHERE stage=${nxt} AND status = ANY(${nxt + 1}::text[])"
                     f" AND (payload <> '' OR last_error IS NOT NULL)"
-                    f" AND message_id IN (SELECT id FROM elig) RETURNING id),"
+                    f" AND message_id IN (SELECT id FROM elig)),"
                     f" tokens AS (UPDATE queue SET payload=''"
                     f" WHERE stage=${nxt + 2} AND status=${nxt + 3} AND payload <> ''"
-                    f" AND message_id IN (SELECT id FROM elig) RETURNING id),"
+                    f" AND message_id IN (SELECT id FROM elig)),"
                     f" replies AS (UPDATE response SET body=NULL, detail=NULL, resp_headers=NULL"
                     f" WHERE (body IS NOT NULL OR detail IS NOT NULL OR resp_headers IS NOT NULL)"
-                    f" AND message_id IN (SELECT id FROM elig) RETURNING message_id),"
+                    f" AND message_id IN (SELECT id FROM elig)),"
                     f" details AS (UPDATE message_events SET detail=NULL"
-                    f" WHERE detail IS NOT NULL AND message_id IN (SELECT id FROM elig)"
-                    f" RETURNING message_id)"
+                    f" WHERE detail IS NOT NULL AND message_id IN (SELECT id FROM elig))"
                     f" SELECT (SELECT COUNT(*) FROM bodies) AS purged,"
                     f" ARRAY(SELECT e.id FROM elig e WHERE EXISTS (SELECT 1 FROM message_attachment"
                     f" ma WHERE ma.message_id = e.id) ORDER BY e.id) AS holders",
@@ -12914,14 +12931,16 @@ class PostgresStore(ServerCipherWalk):
                 # #149 Phase 4 (mirrors SQLite Phase 3a): release the streaming attachment each eligible
                 # message holds, but ONLY once it has NO queue row that could still be delivered or
                 # replayed (the negated live-holder predicate). Restricted to the messages the
-                # statement above blanked (BACKLOG #5739), so a message that became eligible after it
-                # keeps its attachment until the pass that blanks it, and re-checked here, on this
-                # statement's snapshot, so a replay committed since keeps it too. The done/cancelled
-                # payloads and the RESPONSE tokens were just blanked, and their row locks are held to
-                # the commit, so a resend of those rows waits and then finds nothing replayable. A
-                # message whose outbound rows are all DEAD keeps its attachment (DEAD payloads stay
-                # replayable, deferred to purge_dead_letters). Idempotent: a re-run finds the join
-                # rows gone and decrefs nothing.
+                # statement above read as eligible and that still hold one, a message an earlier pass
+                # blanked included (BACKLOG #5739), so a message that became eligible after it keeps
+                # its attachment until the pass that blanks it. Re-checked here, on this statement's
+                # snapshot, so a replay committed since keeps it too. The done/cancelled payloads and
+                # the RESPONSE tokens were just blanked, and their row locks are held to the commit,
+                # so store.replay, whose UPDATE needs those locks, waits and then finds nothing
+                # replayable. resend_to reads its source row without a lock, so a resend racing this
+                # release is not covered here. A message whose outbound rows are all DEAD keeps its
+                # attachment (DEAD payloads stay replayable, deferred to purge_dead_letters).
+                # Idempotent: a re-run finds the join rows gone and decrefs nothing.
                 if holders:
                     still = self._attachment_still_referenced_sql(
                         "message_attachment.message_id", 2, 3
