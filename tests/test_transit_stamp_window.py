@@ -35,6 +35,7 @@ from _extras_probe import OPTIONAL_EXTRAS, extra_is_installed
 from _totp_clock import pin_totp_clock
 from cryptography.hazmat.primitives.asymmetric import rsa
 
+from messagefoundry.auth import service as auth_service
 from messagefoundry.auth import totp
 from messagefoundry.auth.service import STEP_UP_ACTION_SESSION_TERMINATE, AuthService
 from messagefoundry.auth.tokens import hash_token
@@ -71,6 +72,12 @@ def _no_failure_pad(monkeypatch: pytest.MonkeyPatch) -> None:
         return None
 
     monkeypatch.setattr("messagefoundry.auth.service._sleep_until", _no_sleep)
+
+
+def _window_armed() -> bool:
+    """Whether a stamp window is armed and the rotation has not begun, read at a fault site."""
+    window = auth_service._STAMP_WINDOW.get()
+    return window is not None and window.stamped is not None and not window.closed
 
 
 def _raising(exc: Exception) -> Any:
@@ -402,14 +409,20 @@ async def _revoked_unanswered(store: MessageStore, service: AuthService, token: 
 
 @pytest.mark.parametrize(
     "exc",
-    [CipherError("synthetic: not the audit row"), asyncio.CancelledError()],
-    ids=["cipher_error_elsewhere", "cancelled"],
+    [
+        RowSealUnverifiableError("session", ""),
+        CipherError("synthetic: not the audit row"),
+        KeyError("synthetic code defect"),
+        asyncio.CancelledError(),
+    ],
+    ids=["unverifiable", "cipher_error_elsewhere", "code_defect", "cancelled"],
 )
 async def test_any_other_exception_after_the_stamp_revokes_then_reraises(
     monkeypatch: pytest.MonkeyPatch, exc: BaseException
 ) -> None:
     """The second stamp raises after the first armed the window, before the rotation. The window
-    revokes the stamped OLD hash, re-raises, and writes no refused-rotation row."""
+    revokes the stamped OLD hash, re-raises, and writes no refused-rotation row. ``_sealed_stamp``
+    answers a Forged row at a stamp itself, but not an Unverifiable one, so the window takes it."""
     store, service = await _service()
     try:
         token, secret, t1 = await _pre_mfa(service, monkeypatch)
@@ -550,35 +563,64 @@ async def test_a_real_cancel_after_the_rotation_still_lands_the_revoke(
         await store.close()
 
 
+#: Where a fault is injected, and whether the stamp window is armed there: the second stamp is
+#: inside the window, and the counter clear runs after the rotation (BACKLOG #5782).
+_WINDOW_SITES = pytest.mark.parametrize(
+    ("site", "in_window"),
+    [("mark_session_reauthed", True), ("record_login_success", False)],
+    ids=["second_stamp", "after_the_rotation"],
+)
+
+
+@_WINDOW_SITES
 @pytest.mark.parametrize(
-    "exc",
-    [asyncio.CancelledError(), TransitSealUnavailableError()],
+    "exc_type",
+    [asyncio.CancelledError, TransitSealUnavailableError],
     ids=["cancelled", "answered_outage"],
 )
 async def test_a_failed_window_revoke_never_replaces_the_windows_own_exception(
-    monkeypatch: pytest.MonkeyPatch, exc: BaseException
+    monkeypatch: pytest.MonkeyPatch, exc_type: type[BaseException], site: str, in_window: bool
 ) -> None:
-    """The revoke itself fails with an error ``_revoke_unrotated`` does not take (a closed
-    aiosqlite connection's ``ValueError``): a cancel is still re-raised as a cancel, and an
-    answered Outage still answers ``session_lost``, rather than either turning into that error."""
+    """At the second stamp, inside the window, before the rotation, the window's revoke of the
+    stamped OLD hash fails with an error ``_revoke_unrotated`` does not take: a closed aiosqlite
+    connection's ``ValueError``. A cancel is still re-raised as a cancel. An answered Outage still
+    answers ``session_lost``, and its row says the revoke did not land. Neither turns into that
+    error. The counter clear after the rotation is held to the same, for its revoke of the rotated
+    session, which it tries twice."""
     store, service = await _service()
     try:
         token, secret, t1 = await _pre_mfa(service, monkeypatch)
+        rotated = _capture_rotations(monkeypatch, service)
+        armed: list[bool] = []
+        attempts: list[object] = []
 
         async def raising(*_args: object, **_kwargs: object) -> None:
-            raise exc
+            armed.append(_window_armed())
+            raise exc_type()
 
-        async def closed(*_args: object, **_kwargs: object) -> None:
+        async def closed(token_hash: object, *_args: object, **_kwargs: object) -> None:
+            attempts.append(token_hash)
             raise ValueError("synthetic: no active connection")
 
-        monkeypatch.setattr(store, "record_login_success", raising)
+        monkeypatch.setattr(store, site, raising)
         monkeypatch.setattr(store, "revoke_session", closed)
-        if isinstance(exc, asyncio.CancelledError):
+        if exc_type is asyncio.CancelledError:
             with pytest.raises(asyncio.CancelledError):
                 await service.verify_mfa(token, totp.totp(secret, now=t1))
+            expected_rows: list[dict[str, object]] = []
         else:
             elevation = await service.verify_mfa(token, totp.totp(secret, now=t1))
             assert elevation.session_lost
+            expected_rows = [
+                {"ceremony": "mfa_verify", "reason": "transit_unavailable", "revokes_landed": False}
+                | ({} if in_window else {"after_rotation": True})
+            ]
+        assert armed == [in_window]
+        assert len(rotated) == (0 if in_window else 1)
+        revoked = token if in_window else rotated[0]
+        assert attempts == [hash_token(revoked)] * (1 if in_window else 2)
+        rows = await store.list_audit(action="auth.session_rotation_failed")
+        assert [json.loads(str(r["detail"])) for r in rows] == expected_rows
     finally:
         await store.close()
 
@@ -1115,30 +1157,43 @@ async def test_a_refused_revoke_of_the_rotated_session_is_tried_again_and_record
 # --- CLAUDE.md section 9: the window's revoke logs no message text or traceback at WARNING --------
 
 
+@_WINDOW_SITES
 async def test_the_window_revoke_logs_the_class_and_ref_only(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, site: str, in_window: bool
 ) -> None:
-    """A defect whose message names a row value is revoked by the window; at WARNING the log names
-    the class and the session's 12-character ref, with no message and no traceback."""
+    """A defect whose message names a row value is raised at the second stamp, inside the window.
+    The window revokes the stamped OLD session. At WARNING the log names the class and that
+    session's 12-character ref, with no message, no full hash and no traceback. The counter clear
+    after the rotation logs its revoke of the rotated session the same way, under the rotated
+    session's ref."""
     import logging
 
     store, service = await _service()
     try:
         token, secret, t1 = await _pre_mfa(service, monkeypatch)
         rotated = _capture_rotations(monkeypatch, service)
-        monkeypatch.setattr(
-            store, "record_login_success", _raising(KeyError("synthetic-row-value-7f3a"))
-        )
+        armed: list[bool] = []
+
+        async def raising(*_args: object, **_kwargs: object) -> None:
+            armed.append(_window_armed())
+            raise KeyError("synthetic-row-value-7f3a")
+
+        monkeypatch.setattr(store, site, raising)
         caplog.set_level(logging.DEBUG, logger="messagefoundry.auth.service")
         with pytest.raises(KeyError):
             await service.verify_mfa(token, totp.totp(secret, now=t1))
+        assert armed == [in_window]
+        assert len(rotated) == (0 if in_window else 1)
+        revoked = token if in_window else rotated[0]
         warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
         window = [r for r in warnings if "ceremony did not complete" in r.getMessage()]
         assert len(window) == 1
         assert "KeyError" in window[0].getMessage()
-        assert hash_token(rotated[0])[:12] in window[0].getMessage()
+        assert hash_token(revoked)[:12] in window[0].getMessage()
         for record in warnings:
             assert "synthetic-row-value-7f3a" not in record.getMessage()
+            assert hash_token(revoked) not in record.getMessage()
+            assert hash_token(token) not in record.getMessage()
             assert record.exc_info is None
         assert any(r.levelno == logging.DEBUG and r.exc_info is not None for r in caplog.records)
     finally:
