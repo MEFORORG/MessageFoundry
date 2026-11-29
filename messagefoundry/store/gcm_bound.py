@@ -96,6 +96,7 @@ __all__ = [
     "reserve_invocations_ahead",
     "OffLoopBurst",
     "await_off_loop_bursts",
+    "register_covered_burst",
     "reserve_off_loop_burst",
 ]
 
@@ -176,9 +177,17 @@ def _pass_lock(bound: AesGcmCipher) -> asyncio.Lock:
 #: registered on its own loop and looks again holding that lock. Each entry is a future the burst's
 #: WORKER resolves as it ends, never the asyncio future that awaits it: cancelling that one does not
 #: stop a running thread. A burst on another loop is not waited for, the same residual the pass
-#: locks carry. Weak on the cipher, as the pass locks are; each future leaves its set when it
+#: locks carry. Weak on the cipher, as the pass locks are; each future leaves its map when it
 #: resolves, or when its loop closed before the worker could resolve it.
-_BURSTS: weakref.WeakKeyDictionary[AesGcmCipher, set[asyncio.Future[None]]] = (
+#:
+#: Each entry maps to the burst's EARMARK, the encrypts it may spend. The reserve is shared, so a
+#: burst that only checked it against its own count could overlap another and the two together
+#: spend past it. Every reservation and refill pass therefore sizes the reserve to cover the sum
+#: of the earmarks of every burst still registered, on any loop, as well as its own need, and a
+#: burst registers only once that holds, under the pass lock. An earmark stays whole until its
+#: burst ends, though the burst spends part of it as it runs: that over-reserves, which only
+#: over-counts, and a clean settlement refunds it.
+_BURSTS: weakref.WeakKeyDictionary[AesGcmCipher, dict[asyncio.Future[None], int]] = (
     weakref.WeakKeyDictionary()
 )
 _BURSTS_GUARD = threading.Lock()
@@ -193,8 +202,12 @@ class OffLoopBurst[T]:
     future ends before any worker started :meth:`run`, as cancelling a queued call does; :meth:`run`
     then raises instead of encrypting, if a worker reaches it after all."""
 
-    def __init__(self, call: Callable[[], T], bound: AesGcmCipher | None = None) -> None:
-        self._call = call
+    def __init__(
+        self, call: Callable[[], T], bound: AesGcmCipher | None = None, earmark: int = 0
+    ) -> None:
+        # Dropped as the call ends or is abandoned: it may hold a caller's plaintext, which must
+        # not outlive the call just because this object does.
+        self._call: Callable[[], T] | None = call
         self._bound = bound
         self._state = threading.Lock()
         self._started = False
@@ -209,8 +222,8 @@ class OffLoopBurst[T]:
         with _BURSTS_GUARD:
             running = _BURSTS.get(bound)
             if running is None:
-                running = _BURSTS[bound] = set()
-            running.add(finished)
+                running = _BURSTS[bound] = {}
+            running[finished] = max(earmark, 0)
         finished.add_done_callback(self._forget)
 
     def _forget(self, done: asyncio.Future[None]) -> None:
@@ -219,7 +232,7 @@ class OffLoopBurst[T]:
         with _BURSTS_GUARD:
             left = _BURSTS.get(self._bound)
             if left is not None:
-                left.discard(done)
+                left.pop(done, None)
 
     def _finish(self) -> None:
         if self._finished is not None and not self._finished.done():
@@ -229,10 +242,14 @@ class OffLoopBurst[T]:
         with self._state:
             if self._abandoned:
                 raise RuntimeError("an off-loop encrypt burst ran after its caller abandoned it")
+            call, self._call = self._call, None
+            if call is None:
+                raise RuntimeError("an off-loop encrypt burst ran twice")
             self._started = True
         try:
-            return self._call()
+            return call()
         finally:
+            del call
             if self._finished is not None:
                 try:
                     self._loop.call_soon_threadsafe(self._finish)
@@ -247,28 +264,62 @@ class OffLoopBurst[T]:
             if self._started:
                 return  # the worker's own finally releases it
             self._abandoned = True
+            self._call = None
         self._finish()
 
 
 async def reserve_off_loop_burst[T](
-    cipher: Cipher | None, add: AddInvocations | None, count: int, call: Callable[[], T]
+    cipher: Cipher | None, add: AddInvocations, count: int, call: Callable[[], T]
 ) -> OffLoopBurst[T]:
     """Reserve ``count`` encrypts ahead, as :func:`reserve_invocations_ahead` does, and register
-    ``call`` as an off-loop burst, in ONE hold of the cipher's pass lock (BACKLOG #5688).
+    ``call`` as an off-loop burst earmarked ``count``, in ONE hold of the cipher's pass lock
+    (BACKLOG #5688).
 
     One hold, so no settlement can run between the reservation and the registration and refund
     what the burst is about to spend: a settlement holding the lock finishes first, and one waiting
-    on it sees the burst. ``add`` ``None`` registers without reserving, for a caller that found the
-    reserve already covers the burst and cannot charge with the lock order it holds (SQLite takes
-    its writer lock before the pass lock, and only to charge). For a cipher this store does not
-    bound it takes no lock and tracks nothing."""
+    on it sees the burst. The reservation covers this burst and the earmarks of the bursts already
+    registered (the ``_BURSTS`` comment). For a cipher this store does not bound it takes no lock
+    and tracks nothing."""
     bound = bounded_cipher(cipher)
     if bound is None:
         return OffLoopBurst(call)
     async with _pass_lock(bound):
-        if add is not None and count > 0:
+        if count > 0:
             await _reserve_locked(bound, add, count)
-        return OffLoopBurst(call, bound)
+        return OffLoopBurst(call, bound, count)
+
+
+async def register_covered_burst[T](
+    cipher: Cipher | None, count: int, call: Callable[[], T]
+) -> OffLoopBurst[T] | None:
+    """Register ``call`` as an off-loop burst earmarked ``count`` if the reserve already covers it,
+    checked under the cipher's pass lock; else register nothing and return ``None``.
+
+    For a caller that cannot charge in the lock order it holds: SQLite takes its writer lock before
+    the pass lock, and only to charge. On ``None`` it charges through
+    :func:`reserve_off_loop_burst` under its writer lock, which checks again under the pass lock.
+    The check here holds the pass lock too, so it sees any settlement refund that ran before it.
+    ``None`` also for a bound that is not on yet or has not read its row, since only a pass that
+    charges can hydrate it. For a cipher this store does not bound it takes no lock and tracks
+    nothing."""
+    bound = bounded_cipher(cipher)
+    if bound is None:
+        return OffLoopBurst(call)
+    async with _pass_lock(bound):
+        if count > 0 and (
+            not bound.invocation_bound_enabled
+            or not bound.invocation_bound_hydrated
+            or bound.invocation_reserve_shortfall(ahead=count + _earmarked(bound))
+        ):
+            return None
+        return OffLoopBurst(call, bound, count)
+
+
+def _earmarked(bound: AesGcmCipher) -> int:
+    """The sum of the earmarks of the bursts registered for ``bound`` and still running, on any
+    loop (the ``_BURSTS`` comment)."""
+    with _BURSTS_GUARD:
+        return sum(n for w, n in _BURSTS.get(bound, {}).items() if not w.done())
 
 
 def _running_bursts(bound: AesGcmCipher) -> list[asyncio.Future[None]]:
@@ -299,8 +350,12 @@ async def await_off_loop_bursts(cipher: Cipher | None) -> None:
 
 
 def _pass_need(bound: AesGcmCipher, *, settle: bool) -> int:
-    """What a checkpoint pass would charge: the exact settlement, or the reserve's shortfall."""
-    return bound.invocation_settlement() if settle else bound.invocation_reserve_shortfall()
+    """What a checkpoint pass would charge: the exact settlement, or the reserve's shortfall over
+    the running bursts' earmarks (the ``_BURSTS`` comment). A settlement runs only once no burst
+    is registered on its loop, so it takes no earmark."""
+    if settle:
+        return bound.invocation_settlement()
+    return bound.invocation_reserve_shortfall(ahead=_earmarked(bound))
 
 
 def idle_checkpoint_total(cipher: Cipher | None, *, settle: bool = False) -> int | None:
@@ -509,7 +564,7 @@ async def _reserve_locked(bound: AesGcmCipher, add: AddInvocations, count: int) 
     """:func:`reserve_invocations_ahead`'s reservation, with the cipher's pass lock held."""
     if not bound.invocation_bound_enabled:
         bound.enable_invocation_bound()
-    need = bound.invocation_reserve_shortfall(ahead=count)
+    need = bound.invocation_reserve_shortfall(ahead=count + _earmarked(bound))
     if need:
         await _account(bound, add, need, "reserving ahead of an at-rest seal")
 

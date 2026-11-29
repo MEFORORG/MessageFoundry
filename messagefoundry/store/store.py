@@ -177,6 +177,7 @@ from messagefoundry.store.gcm_bound import (
     checkpoint_invocations,
     counts_under_dek,
     idle_checkpoint_total,
+    register_covered_burst,
     reserve_invocations_ahead,
     reserve_off_loop_burst,
 )
@@ -21032,21 +21033,18 @@ class MessageStore:
         (:func:`~messagefoundry.store.gcm_bound.reserve_off_loop_burst`), in the store's lock
         order: the writer lock, then the pass lock (the LOCK ORDER comment above
         :meth:`add_cipher_invocations`). A reservation on SQLite commits the one writer connection,
-        so it runs in a writer transaction of its own, before the burst's own write. When the
-        reserve already covers the burst it takes the pass lock alone and registers without
-        charging, so the burst still never starts inside a settlement. The reserve is shared, not
-        earmarked, so a burst that overlaps this one can still spend past it."""
-        bound = bounded_cipher(self._cipher)
-        if (
-            bound is not None
-            and count > 0
-            and (not bound.invocation_bound_enabled or bound.invocation_reserve_shortfall(count))
-        ):
-            async with _writer_guard(self._db, self._lock):
-                return await reserve_off_loop_burst(
-                    self._cipher, self._add_cipher_invocations_unwinding, count, call
-                )
-        return await reserve_off_loop_burst(self._cipher, None, count, call)
+        so it runs in a writer transaction of its own, before the burst's own write. First it
+        takes the pass lock alone, and registers without charging if the reserve covers this burst
+        and every running burst's earmark, checked holding that lock; else it lets go and charges
+        under the writer lock, which checks again under the pass lock. A settlement refund that
+        lands between the two holds is seen by the second."""
+        burst = await register_covered_burst(self._cipher, count, call)
+        if burst is not None:
+            return burst
+        async with _writer_guard(self._db, self._lock):
+            return await reserve_off_loop_burst(
+                self._cipher, self._add_cipher_invocations_unwinding, count, call
+            )
 
     async def reserve_upload_quota(
         self,
