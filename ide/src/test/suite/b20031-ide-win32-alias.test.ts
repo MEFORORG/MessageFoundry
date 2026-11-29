@@ -72,7 +72,8 @@ suite("b20031: a Win32 alias of the workspace folder is checked by link (BACKLOG
   });
 
   test("a device prefix that leads elsewhere, a '..' included, is the operator's own and not checked", () => {
-    assert.strictEqual(escapesByLink(ws, `\\\\.\\${path.join(tmp, "outside", "..", "elsewhere")}`), false);
+    // Spelled in a template literal, since path.join would collapse the '..' before the check.
+    assert.strictEqual(escapesByLink(ws, `\\\\.\\${tmp}\\outside\\..\\elsewhere`), false);
     assert.strictEqual(escapesByLink(ws, `\\\\.\\${path.join(tmp, "outside.")}`), false);
   });
 
@@ -102,6 +103,49 @@ suite("b20031: a Win32 alias of the workspace folder is checked by link (BACKLOG
       assert.strictEqual(escapesByLink(ws, `\\\\${server}\\${letter}$\\${rest}\\plain`), true, server);
     }
     assert.strictEqual(escapesByLink(ws, `\\\\?\\UNC\\localhost\\${letter}$\\${rest}\\out`), true);
+  });
+
+  test("a dotted server or share name is read without its dots, under a device UNC prefix or not", () => {
+    // Round 3 bypass 1: Win32 normalization drops a trailing dot from a UNC server and share name
+    // under `\\.\UNC\`, so `C$.` opens the `C$` share, which is the folder's drive.
+    const rest = ws.slice(3);
+    const letter = ws[0];
+    for (const [server, share] of [
+      ["localhost", `${letter}$.`],
+      ["localhost.", `${letter}$`],
+      ["localhost. ", `${letter}$. `],
+    ]) {
+      for (const prefix of ["\\\\.\\UNC\\", "//./UNC/"]) {
+        const value = `${prefix}${server}\\${share}\\${rest}\\out`;
+        assert.strictEqual(escapesByLink(ws, value), true, value);
+      }
+      const plain = `\\\\${server}\\${share}\\${rest}\\out`;
+      assert.strictEqual(escapesByLink(ws, plain), true, plain);
+    }
+  });
+
+  test("a dotted server or share name of a UNC workspace folder is refused", () => {
+    const uncWs = "\\\\srv\\share\\ws";
+    for (const value of [
+      "\\\\.\\UNC\\srv\\share.\\ws\\out",
+      "\\\\.\\UNC\\srv.\\share\\ws\\out",
+      "\\\\srv\\share.\\ws\\out",
+    ]) {
+      assert.strictEqual(escapesByLink(uncWs, value), true, value);
+    }
+  });
+
+  test("a workspace folder opened through an X$ share is matched by an alias of it", () => {
+    // Round 3 bypass 2: the X$ share was read as its drive on the value only, so with the folder
+    // itself spelled through the share, a trailing-dot alias of it was placed outside and passed.
+    const rest = ws.slice(3);
+    const letter = ws[0];
+    const shareWs = `\\\\localhost\\${letter}$\\${rest}`;
+    for (const value of [`${shareWs}.\\out`, `${shareWs}::$INDEX_ALLOCATION\\out`, `\\\\.\\${ws}\\out`, `${tmp}\\ws.\\out`]) {
+      assert.strictEqual(escapesByLink(shareWs, value), true, value);
+    }
+    // Control: a sibling folder elsewhere is still the operator's own.
+    assert.strictEqual(escapesByLink(shareWs, `${tmp}\\other.\\out`), false);
   });
 
   test("a \\\\?\\ path that climbs with '..' is refused", () => {

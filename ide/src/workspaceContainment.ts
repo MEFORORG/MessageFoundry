@@ -212,11 +212,11 @@ export type PathSettingKey = "configDir" | "serviceConfig" | "messageSetsDir";
  * folder, and if so it is checked (escapesUnderCaseVariant, BACKLOG #5832). On a Windows host, so is
  * a value spelled outside only as a Win32 alias that may reach the folder, for the alias classes
  * win32Alias names (#8339 item 1). A `\\?\` or `\??\` path spelled inside the folder after its
- * prefix is checked as that path. Any other value that Win32 path normalization may map into the
- * folder, at least through a device prefix, a name ending in a dot or a space, an NTFS stream
- * suffix or an `X$` share, is refused, never normalised and accepted, as securityEditorModel.ts
- * securityConfigTarget refuses it. A device path naming no drive or share is refused. The alias
- * classes win32Alias leaves unmapped are not checked.
+ * prefix is checked as that path. Any other value is refused when win32Alias's over-reading of it
+ * lands inside the folder, the folder taken both as spelled and over-read the same way; the
+ * over-reading is spelling only, and win32Alias says what it drops and maps. A device path naming no
+ * drive or share is refused. A Win32 alias the over-reading does not reach, at least one of the
+ * classes win32Alias names as unmapped, is not checked.
  *
  * For a value spelled inside the folder, at least these spellings are refused outright, before any
  * I/O; for a variant value the real-path and file-id reads that place it as the workspace come
@@ -283,20 +283,20 @@ function climbs(value: string, win32: boolean): boolean {
  * folder gives that path, kept as written, for the caller's checks, a `..` in it included. Every
  * other value is read the way Win32 path normalization, or a caller's abspath, may read it, and
  * which entry that reaches is not modelled; if this over-reading lands inside the folder, or
- * differs from it only by a case outside A-Z, it gives null. The over-reading: a device prefix,
- * `\\.\`, `//?/` and `\\?\` included, roots the path, so a `..` may climb past the drive or share;
- * every name loses an NTFS stream suffix from its first colon, as `ws::$INDEX_ALLOCATION`, and then
- * every trailing dot and space, though Win32 is measured to drop only one dot from a folder name and
- * to keep its spaces; and a share named as a drive letter and `$`, on any server, is read as that
- * drive. A device path naming anything but a drive or share, such as `\\?\Volume{...}`, gives null,
+ * differs from it only by a case outside A-Z, it gives null, the folder being taken both as spelled
+ * and over-read the same way ({@link win32OverRead}). The over-reading: a device prefix, `\\.\`,
+ * `//?/` and `\\?\` included, roots the path, so a `..` may climb past the drive or share; every
+ * name, a UNC server and share name included, loses an NTFS stream suffix from its first colon, as
+ * `ws::$INDEX_ALLOCATION`, and then every trailing dot and space, though Win32 is measured to drop
+ * only one dot from a folder name and to keep its spaces; and a share named as a drive letter and
+ * `$`, on any server, such as `C$.` once its dot is dropped, is read as that drive. A device path naming anything but a drive or share, such as `\\?\Volume{...}`, gives null,
  * since where it leads cannot be told by spelling. Spelling only, with no I/O; it reads the host's
  * path module, so the caller runs it on a Windows host only. Open limits: at least an 8.3 short
  * name, a subst or mapped drive, and a server alias of a share other than `X$` are not mapped.
  */
 function win32Alias(ws: string, value: string): string | null | undefined {
   const device = /^(\\\\\?\\|\\\?\?\\)|^[\\/][\\/][?.][\\/]/.exec(value);
-  let root: string;
-  let names: string[];
+  let normalized: string;
   let resolved: string | undefined;
   if (device !== null) {
     const tail = value.slice(device[0].length);
@@ -321,28 +321,49 @@ function win32Alias(ws: string, value: string): string | null | undefined {
     }
     const head = dropTrailingSpacesOrDots(kept[0] ?? "", true);
     if (/^[A-Za-z]:$/.test(head)) {
-      root = `${head}\\`;
-      names = kept.slice(1);
+      normalized = win32OverRead(`${head}\\`, kept.slice(1));
     } else if (/^UNC$/i.test(head) && kept.length >= 3) {
-      root = `\\\\${kept[1]}\\${kept[2]}\\`;
-      names = kept.slice(3);
+      normalized = win32OverRead(`\\\\${kept[1]}\\${kept[2]}\\`, kept.slice(3));
     } else {
       return null;
     }
   } else {
     resolved = path.win32.resolve(ws, value);
-    root = path.win32.parse(resolved).root;
-    names = resolved.slice(root.length).split("\\");
+    normalized = win32OverReadResolved(resolved);
   }
-  const share = /^\\\\[^\\]+\\([A-Za-z])\$\\$/.exec(root);
-  const normalized = (share === null ? root : `${share[1]}:\\`) + names.map(withoutWin32Ending).join("\\");
+  // The folder is compared both as spelled and over-read the same way, so a folder opened through
+  // an `X$` share or with a dotted server or share name meets the value's over-read on equal terms.
+  const folder = path.win32.resolve(ws);
+  const folders = [folder, win32OverReadResolved(folder)];
+  if (folders.some((f) => committedRelativePath(f, normalized) !== undefined)) {
+    return null;
+  }
+  // A value Win32 reads as spelled and that differs from the folder only by a case outside A-Z is
+  // left to the caller's file-system probe (escapesUnderCaseVariant).
   if (normalized === resolved) {
     return undefined;
   }
-  const inside =
-    committedRelativePath(ws, normalized) !== undefined ||
-    nonAsciiCaseVariant(path.resolve(ws), normalized, true) !== undefined;
-  return inside ? null : undefined;
+  return folders.some((f) => nonAsciiCaseVariant(f, normalized, true) !== undefined) ? null : undefined;
+}
+
+/** `root` and `names`, a Win32 path split at its root, read as {@link win32Alias} over-reads it: a
+ *  UNC root's server and share names and every name lose an NTFS stream suffix and their trailing
+ *  dots and spaces, and a share named as a drive letter and `$`, on any server, is read as that
+ *  drive. Spelling only, with no I/O. */
+function win32OverRead(root: string, names: string[]): string {
+  let head = root;
+  const unc = /^\\\\([^\\]+)\\([^\\]+)\\$/.exec(root);
+  if (unc !== null) {
+    const share = withoutWin32Ending(unc[2]);
+    head = /^[A-Za-z]\$$/.test(share) ? `${share[0]}:\\` : `\\\\${withoutWin32Ending(unc[1])}\\${share}\\`;
+  }
+  return head + names.map(withoutWin32Ending).join("\\");
+}
+
+/** {@link win32OverRead} of `resolved`, an absolute Win32 path from `path.win32.resolve`. */
+function win32OverReadResolved(resolved: string): string {
+  const root = path.win32.parse(resolved).root;
+  return win32OverRead(root, resolved.slice(root.length).split("\\"));
 }
 
 /** `name` without an NTFS stream suffix from its first colon, then without its trailing dots and
