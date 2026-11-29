@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -401,24 +401,40 @@ def test_an_unread_vault_marks_the_digest_incomplete(sb: Sandbox) -> None:
     assert "INCOMPLETE" in out and "Kill switch: **ON**" in out
 
 
+def _rec_at(when: datetime, kind: str = "decision", **fields: Any) -> dict[str, Any]:
+    """A record whose id carries ``when``, as decision.ps1 would mint it at that instant."""
+    r = rec(kind, day=when.date().isoformat(), **fields)
+    r["id"] = f"d{when:%Y%m%dT%H%M%S}{when.microsecond // 1000:03d}-{_SEQ[0] % 0xFFFFFF:06x}"
+    r["ts"] = f"{when:%Y-%m-%dT%H:%M:%S}.{when.microsecond // 1000:03d}Z"
+    return r
+
+
 @pytest.mark.timeout(GUARDED_TIMEOUT_S)
-def test_end_to_end_reversals_logged_under_an_alias_are_charged_to_its_seat(sb: Sandbox) -> None:
+def test_end_to_end_reversals_of_decisions_logged_under_an_alias_are_charged_to_its_seat(
+    sb: Sandbox,
+) -> None:
     """BACKLOG #5597 step 1: decisions LOGGED through decision.ps1 under `mgr`, then reversed, are
     charged to the manager's budget and rate in the digest, as the gate reads them, while `mgr`
     keeps its own row. The builder's reversed decision is the control: a digest pooling every seat
     would charge it to manager too. Only the alias's decisions are logged through the script
-    (reviewed, so no gate runs); the rest are seeded, to keep the launches few."""
+    (reviewed, so no gate runs); the rest are seeded, to keep the launches few. Each seeded
+    reversal is dated after its decision and not in the future, whatever the time of day."""
     day = utc_day_with_room()
     dids: list[str] = []
     for item in ("1", "2"):
         args = ("-Log", "-Item", item, "-Class", "B", "-Seat", "mgr", "-Recommendation", "go")
         logged = sb.run(DECISION, *args, "-Reviewed", "yes", "-ReviewedBy", "a reviewer")
         assert logged.returncode == 0, logged.stderr
-        dids.append(logged.stdout.split()[1])
-    own = rec(day=day, seat="manager", item="3")
-    other = rec(day=day, seat="builder", item="4")
+        word, did = logged.stdout.split()[:2]
+        assert word == "LOGGED", logged.stdout
+        assert id_day(did) == day, "the id is not dated on the UTC day it was logged"
+        dids.append(did)
+    # After both logged decisions, so a reversal never predates the decision it reverses.
+    now = datetime.now(UTC)
+    own = _rec_at(now - timedelta(seconds=2), seat="manager", item="3")
+    other = _rec_at(now - timedelta(seconds=2), seat="builder", item="4")
     reversed_ = [
-        rec("outcome", day=day, seat="lander", ref=ref, outcome="reversed")
+        _rec_at(now, "outcome", seat="lander", ref=ref, outcome="reversed")
         for ref in (*dids, other["id"])
     ]
     seed_vault(sb, [own, other, *reversed_])
