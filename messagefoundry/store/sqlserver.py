@@ -11896,9 +11896,10 @@ class SqlServerStore(ServerCipherWalk):
         items = []
         unsettled: Exception | None = None
         open_error: Exception | None = None
+        failed: Exception | None = None
         for row in rows:
             d = dict(zip(columns, row))  # noqa: B905
-            open_error = None
+            open_error = failed = None
             try:
                 try:
                     payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
@@ -11919,9 +11920,12 @@ class SqlServerStore(ServerCipherWalk):
                         stage=stage,
                     )
                 )
-            except Exception as failed:  # noqa: BLE001 -- settled per row, raised below if nothing opened
+            except Exception as caught:  # noqa: BLE001 -- settled per row, raised below if nothing opened
+                failed = caught
+            if failed is not None:
                 # BACKLOG #5723: one row's failed handling must not throw away the rows already
-                # opened, nor leave the rest of the batch inflight. The SQLite twin is the same.
+                # opened, nor leave the rest of the batch inflight. The SQLite twin is the same,
+                # settled outside the handler too.
                 await settle_unsettled_claim(
                     self,
                     self._cipher,
@@ -11938,8 +11942,8 @@ class SqlServerStore(ServerCipherWalk):
             return items
         finally:
             # A held error's traceback reaches this frame, whose locals hold the opened bodies, so
-            # drop both references on every exit rather than leave the cycle to the GC.
-            unsettled = open_error = None
+            # drop the references on every exit rather than leave the cycle to the GC.
+            unsettled = open_error = failed = None
 
     def _open_claimed(self, d: dict[str, Any], stage: str) -> str:
         """A claimed row's body, opened under its routing tag (BACKLOG #2593).

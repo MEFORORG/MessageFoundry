@@ -155,9 +155,10 @@ async def test_sqlite_a_tag_failure_whose_alert_raises_writes_one_audit_row(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """On real SQLite, the claim's dead-letter commits and its tag-failure report's alert step
-    raises an expected delivery failure, after the audit row. The report swallows it, as its
-    docstring says: exactly one audit row, exactly one ERROR line naming the row id and the alert
-    error's type and none of its text, the row DEAD, and the claim returns the healthy row."""
+    raises, after the audit row. That report lets it propagate, as on origin/main, and
+    claim_ready settles the row alone: exactly one audit row, exactly one ERROR line naming the row
+    id and the alert error's type and none of its text, the row DEAD, and the claim returns the
+    healthy row."""
     store = await MessageStore.open(
         tmp_path / "report.db", cipher=make_cipher(generate_key(), write_v2=True)
     )
@@ -205,27 +206,254 @@ async def test_sqlite_a_tag_failure_whose_alert_raises_writes_one_audit_row(
         await store.close()
 
 
-@pytest.mark.parametrize(
-    "error",
-    [KeyError("k"), *(kind("SYNTH") for kind in queue_tag.PROGRAMMING_ERRORS)],
-    ids=lambda e: type(e).__name__,
-)
-async def test_an_engine_error_in_the_alert_step_propagates(
+_ALERT_ERRORS = [
+    OSError("SYNTH"),
+    RuntimeError("SYNTH"),
+    KeyError("SYNTH"),
+    *(kind("SYNTH") for kind in queue_tag.PROGRAMMING_ERRORS),
+]
+
+
+@pytest.mark.parametrize("error", _ALERT_ERRORS, ids=lambda e: type(e).__name__)
+async def test_the_report_lets_every_alert_error_propagate_by_default(
     error: Exception, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Owner ruling 2026-11-29: the report catches only expected alert-delivery failures. An
-    error in the engine's own code in the alert step propagates, after its audit row."""
+    """Owner ruling 2026-11-29, read narrowly: only the claim_ready settle path contains an alert
+    error. Every other caller gets origin/main's report, which has no try around the alert step,
+    so any error there propagates, after the audit row was attempted."""
 
     def _broken_alert(*_a: Any, **_kw: Any) -> None:
         raise error
 
     monkeypatch.setattr(queue_tag, "alert_queue_tag_failure", _broken_alert)
     sink = _Sink()
-    with pytest.raises(type(error)):
+    with pytest.raises(type(error)) as raised:
         await queue_tag.report_queue_tag_failure(
             sink, make_cipher(generate_key(), write_v2=True), _ROW, error=QueueTagError("t")
         )
+    assert raised.value is error
     assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
+
+
+def test_only_the_settle_path_contains_the_alert() -> None:
+    """Every call of the report in the store, on every backend, passes no ``contain_alert``,
+    except the one in ``settle_unsettled_claim``, so those callers behave as on origin/main."""
+    import ast
+
+    root = pathlib.Path(queue_tag.__file__).parent
+    containing: list[str] = []
+    calls = 0
+    for path in sorted(root.glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for func in ast.walk(tree):
+            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for node in ast.walk(func):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "report_queue_tag_failure"
+                ):
+                    calls += 1
+                    if any(k.arg in {"contain_alert", None} for k in node.keywords):
+                        containing.append(f"{path.name}::{func.name}")
+    assert calls >= 9, calls  # positive control: the claim, handoff and reply-read callers
+    assert containing == ["queue_tag.py::settle_unsettled_claim"], containing
+
+
+async def _tag_failed_store(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> tuple[MessageStore, str]:
+    """A SQLite store whose one outbound row fails its tag on open, and whose alert step raises
+    ``error``. Returns the store and the row's destination."""
+    store = await MessageStore.open(
+        tmp_path / "caller.db", cipher=make_cipher(generate_key(), write_v2=True)
+    )
+    dest = "OB_CALLER_5723"
+    await store.enqueue_message(channel_id="IB", raw="MSH|b", deliveries=[(dest, "B")], now=1.0)
+
+    async def _open(_row: Any) -> Any:
+        raise QueueTagError("t")
+
+    def _broken_alert(*_a: Any, **_kw: Any) -> None:
+        raise error
+
+    monkeypatch.setattr(store, "_outbox_item_from_row", _open)
+    monkeypatch.setattr(queue_tag, "alert_queue_tag_failure", _broken_alert)
+    return store, dest
+
+
+@pytest.mark.parametrize("error", _ALERT_ERRORS, ids=lambda e: type(e).__name__)
+async def test_sqlite_dead_letter_unopenable_lets_an_alert_error_propagate(
+    error: Exception, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, dest = await _tag_failed_store(tmp_path, monkeypatch, error)
+    try:
+        async with store._read() as db:
+            cur = await db.execute("SELECT * FROM queue WHERE destination_name=?", (dest,))
+            row = await cur.fetchone()
+        assert row is not None
+        with pytest.raises(type(error)) as raised:
+            await store._dead_letter_unopenable(row, QueueTagError("t"))
+        assert raised.value is error
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("error", _ALERT_ERRORS, ids=lambda e: type(e).__name__)
+async def test_sqlite_claim_next_fifo_batch_lets_an_alert_error_propagate(
+    error: Exception, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, dest = await _tag_failed_store(tmp_path, monkeypatch, error)
+    try:
+        with pytest.raises(type(error)) as raised:
+            await store.claim_next_fifo_batch(dest, stage="outbound", limit=10)
+        assert raised.value is error
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("error", _ALERT_ERRORS, ids=lambda e: type(e).__name__)
+async def test_sqlite_response_body_read_lets_an_alert_error_propagate(
+    error: Exception, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import messagefoundry.store.store as store_module
+    from messagefoundry.store import Stage
+
+    store, dest = await _tag_failed_store(tmp_path, monkeypatch, error)
+    try:
+        async with store._read() as db:
+            cur = await db.execute("SELECT id FROM queue WHERE destination_name=?", (dest,))
+            found = await cur.fetchone()
+        assert found is not None
+        row_id = found["id"]
+        await store._db.execute(
+            "UPDATE queue SET stage=? WHERE id=?", (Stage.RESPONSE.value, row_id)
+        )
+        await store._db.commit()
+
+        def _refuse(*_a: Any, **_kw: Any) -> Any:
+            raise QueueTagError("t")
+
+        monkeypatch.setattr(store_module, "open_queue_cell", _refuse)
+        with pytest.raises(type(error)) as raised:
+            await store.response_body_for_work_row(row_id)
+        assert raised.value is error
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize(
+    "error", [OSError("SYNTH"), RuntimeError("SYNTH")], ids=lambda e: type(e).__name__
+)
+async def test_the_contained_report_logs_and_swallows_another_alert_error(
+    error: Exception, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def _broken_alert(*_a: Any, **_kw: Any) -> None:
+        raise error
+
+    monkeypatch.setattr(queue_tag, "alert_queue_tag_failure", _broken_alert)
+    caplog.set_level(logging.ERROR)
+    sink = _Sink()
+    await queue_tag.report_queue_tag_failure(
+        sink,
+        make_cipher(generate_key(), write_v2=True),
+        _ROW,
+        error=QueueTagError("t"),
+        contain_alert=True,
+    )
+    assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1 and type(error).__name__ in errors[0].getMessage()
+    assert "SYNTH" not in errors[0].getMessage() and errors[0].exc_info is None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [KeyError("SYNTH"), *(kind("SYNTH") for kind in queue_tag.PROGRAMMING_ERRORS)],
+    ids=lambda e: type(e).__name__,
+)
+async def test_the_contained_report_raises_a_programming_error_with_no_text_or_chain(
+    error: Exception, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owner ruling 2026-11-29: an error of a PROGRAMMING_ERRORS type in the alert step is raised
+    again on the settle path, as a new instance with no text and nothing on its chain."""
+
+    def _broken_alert(*_a: Any, **_kw: Any) -> None:
+        raise error
+
+    monkeypatch.setattr(queue_tag, "alert_queue_tag_failure", _broken_alert)
+    sink = _Sink()
+    with pytest.raises(type(error)) as raised:
+        await queue_tag.report_queue_tag_failure(
+            sink,
+            make_cipher(generate_key(), write_v2=True),
+            _ROW,
+            error=QueueTagError("t"),
+            contain_alert=True,
+        )
+    assert raised.value is not error and raised.value.args == ()
+    assert raised.value.__context__ is None and raised.value.__cause__ is None
+    assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
+
+
+async def test_sqlite_claim_ready_settles_outside_its_handler_and_contains_the_alert(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """claim_ready keeps the ruling's behaviour: a poison row whose fallback report's alert step
+    raises a KeyError is named on an ERROR line and the claim returns the healthy row. The settle
+    runs with no exception being handled, so nothing it raises carries the claim's error."""
+    import sys
+
+    import messagefoundry.store.store as store_module
+
+    store = await MessageStore.open(
+        tmp_path / "settle.db", cipher=make_cipher(generate_key(), write_v2=True)
+    )
+    try:
+        dest = "OB_SETTLE_5723"
+        healthy = await store.enqueue_message(
+            channel_id="IB", raw="MSH|h", deliveries=[(dest, "H")], now=1.0
+        )
+        bad = await store.enqueue_message(
+            channel_id="IB", raw="MSH|b", deliveries=[(dest, "B")], now=2.0
+        )
+        opener = store._outbox_item_from_row
+
+        async def _open(row: Any) -> Any:
+            if row["message_id"] == bad:
+                raise QueueTagError("t")
+            return await opener(row)
+
+        async def _dead_letter_unopenable(*_a: Any) -> None:
+            raise TypeError("SYNTH-DRIVER-TEXT")
+
+        def _broken_alert(*_a: Any, **_kw: Any) -> None:
+            raise KeyError("SYNTH-ALERT-TEXT")
+
+        handling: list[BaseException | None] = []
+        settle = queue_tag.settle_unsettled_claim
+
+        async def _spy(*a: Any, **kw: Any) -> None:
+            handling.append(sys.exception())
+            await settle(*a, **kw)
+
+        monkeypatch.setattr(store, "_outbox_item_from_row", _open)
+        monkeypatch.setattr(store, "_dead_letter_unopenable", _dead_letter_unopenable)
+        monkeypatch.setattr(queue_tag, "alert_queue_tag_failure", _broken_alert)
+        monkeypatch.setattr(store_module, "settle_unsettled_claim", _spy)
+        caplog.set_level(logging.ERROR)
+
+        items = await store.claim_ready(10, now=10.0, destination_name=dest)
+        assert [i.message_id for i in items] == [healthy]
+        assert handling == [None]
+        rows = list(await store.outbox_for(bad))
+        assert [str(r["status"]) for r in rows] == [OutboxStatus.DEAD.value]
+        messages = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+        assert any("could not report the tag failure" in m and "KeyError" in m for m in messages)
+        assert not any("SYNTH" in m for m in messages), messages
+    finally:
+        await store.close()
 
 
 @pytest.mark.parametrize(

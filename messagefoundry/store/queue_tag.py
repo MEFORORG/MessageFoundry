@@ -273,8 +273,8 @@ async def settle_unsettled_claim(
     ``open_error`` is what the row's open raised, or ``None`` when the open itself raised
     ``error``. The row is a **poison row** only when both say so: the open was refused for the
     row's own cell (a :class:`CipherError` that is not a no-verdict fault,
-    :func:`is_transient_open_failure`), and its dead-letter path then hit an error in the engine's
-    own code (:data:`PROGRAMMING_ERRORS`). Retrying it can only fail the same way, and re-pending
+    :func:`is_transient_open_failure`), and its dead-letter path then raised an error of a type in
+    :data:`PROGRAMMING_ERRORS`. Retrying it can only fail the same way, and re-pending
     it would put it first in every later claim, so ``dead_letter`` writes it DEAD through a second
     entry point, the backend's ``mark_failed`` with :func:`no_retry`. That rescues a fault in the
     dead-letter call itself. It is not an independent path: ``mark_failed``'s DEAD branch shares at
@@ -284,21 +284,25 @@ async def settle_unsettled_claim(
     was dead-lettered, so a failing fallback does not drop the integrity signal. A row that
     ``mark_failed`` declines is left as it is and is not reported here. At least two cases
     decline. One is a row already resolved, its dead-letter committed before the error. The
-    claim's own report runs after that commit and swallows an audit failure or an expected alert
-    failure, so it has reported the row unless it raised before writing anything, for example on a
-    row whose ``id`` or ``stage`` it could not read; that tag failure is then left with no audit row
-    or alert. An engine error in its alert step (:data:`PROGRAMMING_ERRORS`) propagates after the
-    audit row (owner ruling 2026-11-29) and reaches this function as ``error``, so the row is
-    named on an ERROR line here and is not reported again. The
-    other, on a server store, is a DEAD write its epoch fence refused, which leaves the row to the
-    new leader and its tag failure unreported here. If this report raises, an ERROR line names the
-    row id and the error's type.
+    claim's own report runs after that commit and swallows an audit write failure, so it has
+    attempted the audit row unless it raised before that, for example on a row whose ``id`` or
+    ``stage`` it could not read; that tag failure is then left with no audit row or alert. Any error
+    its alert step raises propagates, as from every caller but this function, and reaches this
+    function as ``error``; that row is then left with no alert, and with an audit row only if that
+    write succeeded. The other, on a server store, is a DEAD write its epoch fence refused, which
+    leaves the row to the new leader and its tag failure unreported here. A row whose ``mark_failed``
+    raises is reported here whether or not the claim's own report wrote an audit row for it first,
+    so it can have two. This report sets ``contain_alert`` (owner ruling 2026-11-29), so an alert
+    error of a :data:`PROGRAMMING_ERRORS` type reaches the handler below as a new instance with no
+    text, and any other alert error is logged there by its type and swallowed. If this report
+    raises, an ERROR line names the row id and the error's type.
 
     Every other case is left as the claim's writes left it, and is not dead-lettered here. At least
-    these are: an engine error in the open itself on PostgreSQL and SQL Server (it would hit every
-    row, so dead-lettering would drain the lane; the SQLite claim still hands an open error of any
-    type to its unopenable-row path, as before), any error after a no-verdict fault (BACKLOG #5735:
-    it says nothing about the row), and any error that is not an engine error. A row still
+    these are: an error in the open itself on PostgreSQL and SQL Server that is not a
+    :class:`CipherError` (it would hit every row, so dead-lettering would drain the lane; the SQLite claim
+    still hands an open error of any type to its unopenable-row path, as before), any error after a
+    no-verdict fault (BACKLOG #5735: it says nothing about the row), and any error of a type not in
+    :data:`PROGRAMMING_ERRORS`. A row still
     ``inflight`` is re-pended by ``reset_stale_inflight`` at the next start, and on PostgreSQL by
     the claim's lease expiry too; a claim that raised left every row of its batch so before.
 
@@ -322,7 +326,7 @@ async def settle_unsettled_claim(
         )
         return
     _log.error(
-        "claimed queue row %s does not open and its handling hit an engine error (%s at %s);"
+        "claimed queue row %s does not open and its handling raised a PROGRAMMING_ERRORS error (%s at %s);"
         " settling it through mark_failed (a no-op if it is already resolved), and the claim goes"
         " on with its other rows",
         row_id,
@@ -346,7 +350,7 @@ async def settle_unsettled_claim(
     if isinstance(open_error, QueueTagError) and report_outcome is not None:
         try:
             await report_queue_tag_failure(
-                store, cipher, row, error=open_error, outcome=report_outcome
+                store, cipher, row, error=open_error, outcome=report_outcome, contain_alert=True
             )
         except Exception as failed:  # noqa: BLE001 -- the claim must still return; the report is logged
             _log.error(
@@ -828,6 +832,7 @@ async def report_queue_tag_failure(
     *,
     error: QueueTagError,
     outcome: str = "was dead-lettered",
+    contain_alert: bool = False,
 ) -> None:
     """Record that ``row`` was refused with ``error``: a WARNING, a :data:`QUEUE_TAG_FAILED_ACTION`
     audit row and an ``integrity_drift`` alert through the cipher's tag-failure hook (BACKLOG #2593).
@@ -836,13 +841,14 @@ async def report_queue_tag_failure(
     ``ERROR``. A caller whose dead-letter write failed reports the tag failure all the same, with
     ``outcome`` saying so (BACKLOG #5735). The audit row and the alert name the row by a short id
     prefix and its stage, never a row value. An audit write failure is logged at ERROR by its type,
-    with no exception text, and swallowed. A failure of the alert step is logged at ERROR by its type
-    and swallowed too, except an error in the engine's own code (:data:`PROGRAMMING_ERRORS`, a
-    ``KeyError``, ``TypeError`` or ``AttributeError`` among them), which propagates (owner ruling
-    2026-11-29); the cipher's hook failures are swallowed at a lower level (see
-    ``Cipher.report_tag_failure``). Reporting must never undo the dead-letter, and an audit row
-    already written stays, also when the alert step's engine error propagates (BACKLOG #5723). The audit detail's ``cause`` is
-    ``error.cause``, whose values :data:`QUEUE_TAG_CAUSES` defines (BACKLOG #5884)."""
+    with no exception text, and swallowed, and the alert step runs after it either way. The audit
+    detail's ``cause`` is ``error.cause``, whose values :data:`QUEUE_TAG_CAUSES` defines (BACKLOG
+    #5884).
+
+    An error the alert step raises propagates, unless ``contain_alert`` is set. Only
+    :func:`settle_unsettled_claim` sets it (owner ruling 2026-11-29, BACKLOG #5723). Then an error
+    of a type in :data:`PROGRAMMING_ERRORS` is raised again as a new instance of its type with no
+    text, and any other is logged at ERROR by its type, with no exception text, and swallowed."""
     row_id = str(row["id"])
     ref = row_id[:_ROW_REF_LEN]
     stage = row["stage"]  # outside the try, so a missing column is not logged as the audit's
@@ -868,13 +874,15 @@ async def report_queue_tag_failure(
             type(exc).__name__,
             _error_code(exc),
         )
+    if not contain_alert:
+        alert_queue_tag_failure(cipher, row, error=error, outcome=outcome)
+        return
+    engine_fault: Exception | None = None
     try:
         alert_queue_tag_failure(cipher, row, error=error, outcome=outcome)
-    except PROGRAMMING_ERRORS:
-        # An engine bug in the alert step stays loud, as everywhere else the store sees one
-        # (owner ruling 2026-11-29, BACKLOG #5723). The audit row already written stays.
-        raise
-    except Exception as exc:  # noqa: BLE001 -- the dead-letter and its audit row stand regardless
+    except PROGRAMMING_ERRORS as exc:
+        engine_fault = _textless(exc)
+    except Exception as exc:  # noqa: BLE001 -- contain_alert: the claim must still return its rows
         # The type only, never the text or exc_info, for the reason the audit failure above gives.
         _log.error(
             "the %s alert for queue row %s could not be raised (%s)",
@@ -882,6 +890,24 @@ async def report_queue_tag_failure(
             row_id,
             type(exc).__name__,
         )
+    if engine_fault is not None:
+        # Raised outside the handler, and as a new instance, so it carries neither the alert
+        # error's text nor that error on its chain. settle_unsettled_claim's callers call it
+        # outside their own handler, so no claim error lands on its __context__ either.
+        raise engine_fault
+
+
+def _textless(error: Exception) -> Exception:
+    """A new instance of ``error``'s type with no arguments or, when that type needs some, of the
+    first :data:`PROGRAMMING_ERRORS` type it is an instance of, so a re-raise names the type and
+    carries none of the original's text."""
+    for kind in (type(error), *PROGRAMMING_ERRORS):
+        if isinstance(error, kind):
+            try:
+                return kind()
+            except TypeError:  # a type whose constructor needs arguments: try the next one
+                pass
+    return TypeError()
 
 
 def alert_queue_tag_failure(

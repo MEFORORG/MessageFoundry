@@ -5589,8 +5589,9 @@ class PostgresStore(ServerCipherWalk):
         items: list[OutboxItem] = []
         unsettled: Exception | None = None
         open_error: Exception | None = None
+        failed: Exception | None = None
         for row in rows:
-            open_error = None
+            open_error = failed = None
             try:
                 try:
                     items.append(await cipher_call(self._cipher, self._outbox_item, row))
@@ -5598,9 +5599,12 @@ class PostgresStore(ServerCipherWalk):
                     open_error = exc
                     if await self._dead_letter_unopenable(row, exc) is not None:
                         await self._set_aside_claimed([row], now)
-            except Exception as failed:  # noqa: BLE001 -- settled per row, raised below if nothing opened
+            except Exception as caught:  # noqa: BLE001 -- settled per row, raised below if nothing opened
+                failed = caught
+            if failed is not None:
                 # BACKLOG #5723: one row's failed handling must not throw away the rows already
-                # opened, nor leave the rest of the batch inflight. The SQLite twin is the same.
+                # opened, nor leave the rest of the batch inflight. The SQLite twin is the same,
+                # settled outside the handler too.
                 await settle_unsettled_claim(
                     self,
                     self._cipher,
@@ -5617,8 +5621,8 @@ class PostgresStore(ServerCipherWalk):
             return items
         finally:
             # A held error's traceback reaches this frame, whose locals hold the opened bodies, so
-            # drop both references on every exit rather than leave the cycle to the GC.
-            unsettled = open_error = None
+            # drop the references on every exit rather than leave the cycle to the GC.
+            unsettled = open_error = failed = None
 
     def set_leader_epoch(self, epoch: int | None, *, lease_key: str | None = None) -> None:
         # H1: the engine pushes the held leader epoch + lease key here on promotion (read from the

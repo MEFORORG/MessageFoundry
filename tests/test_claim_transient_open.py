@@ -271,7 +271,8 @@ async def test_a_programming_error_in_claim_ready_s_dead_letter_write_is_settled
         assert _rows(db) == [("dead", 1), ("inflight", 1)]
         assert _audited(db) == 1  # the tag failure is still audited, as a dead-letter would
         assert any(
-            "engine error (TypeError at " in r.getMessage() and r.levelno == logging.ERROR
+            "PROGRAMMING_ERRORS error (TypeError at " in r.getMessage()
+            and r.levelno == logging.ERROR
             for r in caplog.records
         )
 

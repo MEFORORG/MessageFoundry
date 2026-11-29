@@ -16116,8 +16116,9 @@ class MessageStore:
         items: list[OutboxItem] = []
         unsettled: Exception | None = None
         open_error: Exception | None = None
+        failed: Exception | None = None
         for row in rows:
-            open_error = None
+            open_error = failed = None
             try:
                 try:
                     items.append(await self._outbox_item_from_row(row))
@@ -16128,9 +16129,13 @@ class MessageStore:
                     # group).
                     if await self._dead_letter_unopenable(row, exc) is not None:
                         await self._set_aside_claimed([row], now)
-            except Exception as failed:  # noqa: BLE001 -- settled per row, raised below if nothing opened
+            except Exception as caught:  # noqa: BLE001 -- settled per row, raised below if nothing opened
+                failed = caught
+            if failed is not None:
                 # BACKLOG #5723: one row's failed handling must not throw away the rows already
                 # opened, nor leave the rest of the batch inflight. Standalone too (Hazard A).
+                # Settled outside the handler, so an error the settling raises does not carry
+                # this one on its __context__.
                 await settle_unsettled_claim(
                     self,
                     self._cipher,
@@ -16149,8 +16154,8 @@ class MessageStore:
             return items
         finally:
             # A held error's traceback reaches this frame, whose locals hold the opened bodies, so
-            # drop both references on every exit rather than leave the cycle to the GC.
-            unsettled = open_error = None
+            # drop the references on every exit rather than leave the cycle to the GC.
+            unsettled = open_error = failed = None
 
     async def _outbox_item_from_row(self, row: aiosqlite.Row) -> OutboxItem:
         """Build an :class:`OutboxItem` from a claimed queue row, dereferencing a shared body if any.
