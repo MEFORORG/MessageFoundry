@@ -1879,10 +1879,10 @@ async def test_a_directory_unlistable_only_at_the_trust_walk_is_audited_unreadab
     from messagefoundry.config import wiring
 
     cfg = (tmp_path / "cfg").resolve()
-    walked = wiring.config_source_trust_paths
+    walked = wiring._config_source_trust_lists
     lost = False
 
-    def _walk(directory: Path, **kwargs: Any) -> list[Path]:
+    def _walk(directory: Path, **kwargs: Any) -> tuple[list[Path], list[Path]]:
         nonlocal lost
         lost = True  # the share drops as the walk starts, after the load's own check listed it
         return walked(directory, **kwargs)
@@ -1896,7 +1896,7 @@ async def test_a_directory_unlistable_only_at_the_trust_walk_is_audited_unreadab
             Engine, "_reload_snapshot_blocking", staticmethod(lambda path, value_file=None: None)
         )
         _lose_after_one_listing(monkeypatch, cfg, lambda _listing: lost, answers_is_dir=True)
-        monkeypatch.setattr(wiring, "config_source_trust_paths", _walk)
+        monkeypatch.setattr(wiring, "_config_source_trust_lists", _walk)
         r = await c.post("/config/reload", json={}, headers=op)
         monkeypatch.undo()
     assert lost, "the trust walk never ran, so this measured the first check"
@@ -1913,9 +1913,9 @@ async def test_a_directory_moved_away_during_the_trust_walk_listing_is_not_found
     from messagefoundry.config import wiring
 
     cfg = tmp_path / "cfg"
-    walked = wiring.config_source_trust_paths
+    walked = wiring._config_source_trust_lists
 
-    def _moved_then_walked(directory: Path, **kwargs: Any) -> list[Path]:
+    def _moved_then_walked(directory: Path, **kwargs: Any) -> tuple[list[Path], list[Path]]:
         if cfg.exists():
             cfg.rename(tmp_path / "moved")
         return walked(directory, **kwargs)
@@ -1924,7 +1924,7 @@ async def test_a_directory_moved_away_during_the_trust_walk_listing_is_not_found
     await _add(service, "op", Role.ADMINISTRATOR)
     async with _client(engine, service, NOT_GATED, raise_app_exceptions=False) as c:
         op = await _token(c, "op")
-        monkeypatch.setattr(wiring, "config_source_trust_paths", _moved_then_walked)
+        monkeypatch.setattr(wiring, "_config_source_trust_lists", _moved_then_walked)
         r = await c.post("/config/reload", json={}, headers=op)
         monkeypatch.undo()
     assert (tmp_path / "moved").is_dir(), "the directory was never moved, so nothing was measured"

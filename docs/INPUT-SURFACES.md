@@ -358,7 +358,8 @@ It does hold them to a structure when it loads them. The rules live in
   entries in it, `connections.toml`, and the `codesets` folder and the code-set tables the loader
   reads from it, and, for each of those that is a link, what it resolves to and, for a file, that
   file's folder, what the link walk names, and the folders above each of those other than the
-  folders above the configuration directory, any of which can lie outside the directory;
+  folders above the configuration directory as given, any of which can lie outside the directory.
+  The folders above are judged by the trust anchor check's rule for a folder in a chain;
   [SERVICE.md](SERVICE.md), in its POSIX loader bullet, says what that leaves unchecked (vault
   BACKLOG #2596). Any other path is not on it. A dev and test escape
   turns at least those refusals into a warning. It does not cover the check's refusal of a link on that

@@ -665,7 +665,7 @@ SITES: dict[str, Site] = {
         "joined name and reads its link target; no file's contents are read or written through "
         "any of the three (vault BACKLOG #2596, #6654).",
     ),
-    "messagefoundry/config/wiring.py::config_source_trust_paths": Site(
+    "messagefoundry/config/wiring.py::_config_source_trust_lists": Site(
         3,
         REVIEWED,
         "Fixed names under the operator's config directory, built only to list, stat or read the "

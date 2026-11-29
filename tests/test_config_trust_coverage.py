@@ -531,7 +531,7 @@ def test_windows_refuses_a_module_whose_target_sits_under_a_writable_folder(
     monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
     cfg, top, _target = _link_module_under(tmp_path)
     fake_windows_readers(lambda path: path == top)
-    with pytest.raises(WiringError, match="writable-by-others path") as excinfo:
+    with pytest.raises(WiringError, match="folder above a link") as excinfo:
         load_config(cfg)
     assert str(top) in str(excinfo.value)
 
@@ -554,7 +554,7 @@ def test_windows_refuses_a_module_whose_link_in_between_sits_under_a_writable_fo
     writable = top.resolve()
     assert writable not in target.resolve().parents, "control: top is above mid alone"
     fake_windows_readers(lambda path: path == writable)
-    with pytest.raises(WiringError, match="writable-by-others path") as excinfo:
+    with pytest.raises(WiringError, match="folder above a link") as excinfo:
         load_config(cfg)
     assert str(writable) in str(excinfo.value)
 
@@ -573,7 +573,7 @@ def test_windows_refuses_a_linked_config_directory_under_a_writable_folder(
         pytest.skip(f"cannot create a symlink here: {exc}")
     writable = real.resolve().parent
     fake_windows_readers(lambda path: path == writable)
-    with pytest.raises(WiringError, match="writable-by-others path") as excinfo:
+    with pytest.raises(WiringError, match="folder above a link") as excinfo:
         load_config(link)
     assert str(writable) in str(excinfo.value)
 
@@ -624,12 +624,179 @@ def test_posix_refuses_a_module_whose_target_sits_under_a_group_writable_folder(
 def test_posix_refuses_a_module_whose_target_sits_under_a_sticky_folder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The config directory's own rule, which allows no sticky folder, judges a folder above: the
-    stricter of the two rules there are (see _with_link_targets)."""
+    """A folder above is judged by the trust-anchor walk's rule, which passes a sticky folder: only
+    an entry's owner can rename it there, and the folder below is vetted for its own owner. A
+    folder above that others can write with no sticky bit still refuses (the test above)."""
     monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
     cfg, top, _target = _link_module_under(tmp_path)
     top.chmod(0o1777)
-    with pytest.raises(WiringError, match="group/world-writable path") as excinfo:
+    assert "o" in load_config(cfg).outbound
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX stat")
+def test_posix_refuses_a_folder_above_it_cannot_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+    cfg, top, _target = _link_module_under(tmp_path)
+    real_stat = Path.stat
+
+    def stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self == top:
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return real_stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    with pytest.raises(WiringError, match="could not be read") as excinfo:
+        load_config(cfg)
+    assert str(top) in str(excinfo.value)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX stat")
+def test_posix_refuses_a_trust_list_path_it_cannot_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A trust-list path the policy cannot stat, for any reason but nothing being there, refuses:
+    the POSIX arm skipped it, so nothing judged it (vault BACKLOG #2596 step 4)."""
+    monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+    _write_tree(tmp_path)
+    table = tmp_path / "codesets" / "a.csv"
+    real_stat = Path.stat
+
+    def stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self == table and follow_symlinks:
+            raise PermissionError(errno.EACCES, "Permission denied", str(self))
+        return real_stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    with pytest.raises(WiringError, match="could not be read") as excinfo:
+        load_config(tmp_path)
+    assert str(table) in str(excinfo.value)
+
+
+# --- the rule for a folder above, on Windows: the trust-anchor walk's (WIN_DIR_MASK) ------------
+
+_ADMINS, _SYSTEM, _USERS, _AUTH_USERS = "S-1-5-32-544", "S-1-5-18", "S-1-5-32-545", "S-1-5-11"
+_TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+_OI_CI, _OI_CI_IO = 0x03, 0x0B  # object + container inherit; the same, inherit-only
+_FULL, _RX, _MODIFY = 0x1F01FF, 0x1200A9, 0x1301BF
+
+#: A volume root as Windows ships it (the shape icacls prints for C:\): Authenticated Users may
+#: add a folder there, and hold Modify only as an inherit-only template.
+_STOCK_VOLUME_ROOT = (
+    _TRUSTED_INSTALLER,
+    (
+        (0x00, _OI_CI, _FULL, _ADMINS),
+        (0x00, _OI_CI, _FULL, _SYSTEM),
+        (0x00, _OI_CI, _RX, _USERS),
+        (0x00, _OI_CI_IO, _MODIFY, _AUTH_USERS),
+        (0x00, 0x00, 0x00000004, _AUTH_USERS),
+    ),
+)
+
+#: C:\ProgramData as Windows ships it: Users may add files and folders, CREATOR OWNER holds full
+#: control as an inherit-only template.
+_STOCK_PROGRAMDATA = (
+    _SYSTEM,
+    (
+        (0x00, _OI_CI, _FULL, _SYSTEM),
+        (0x00, _OI_CI, _FULL, _ADMINS),
+        (0x00, _OI_CI_IO, _FULL, "S-1-3-0"),
+        (0x00, _OI_CI, _RX, _USERS),
+        (0x00, 0x02, 0x00000006, _USERS),
+    ),
+)
+
+
+def _read_folders_above_as(
+    monkeypatch: pytest.MonkeyPatch, folder: Path, security: object
+) -> list[Path]:
+    """After ``fake_windows_readers``: read ``folder``, as a folder above, through the anchor
+    walk's reader shape, answering ``security``; every other folder above reads clean."""
+    import dataclasses
+
+    from messagefoundry.auth.anchor_path import WinSecurity
+
+    probes = wiring._win32_config_source_probes()
+    seen: list[Path] = []
+
+    def read_folder_above(path: Path) -> WinSecurity:
+        seen.append(path)
+        if path == folder:
+            assert isinstance(security, WinSecurity)
+            return security
+        return WinSecurity(owner=probes.self_sid, aces=((0x00, 0, _FULL, _ADMINS),))
+
+    replaced = dataclasses.replace(probes, read_folder_above=read_folder_above)
+    monkeypatch.setattr(wiring, "_win32_config_source_probes", lambda: replaced)
+    return seen
+
+
+@pytest.mark.parametrize("shape", [_STOCK_VOLUME_ROOT, _STOCK_PROGRAMDATA], ids=["root", "pd"])
+def test_windows_loads_with_a_stock_shaped_folder_above(
+    shape: tuple[str, tuple[tuple[int, int, int, str], ...]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_windows_readers: FakeReaders,
+) -> None:
+    """A right only to add a name cannot replace an existing one, and an inherit-only entry grants
+    nothing on the folder itself, so a stock-shaped folder above passes. The config directory's own
+    rule would have refused both (the control below)."""
+    from messagefoundry.auth.anchor_path import WinSecurity
+
+    monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+    cfg, top, _target = _link_module_under(tmp_path)
+    fake_windows_readers(lambda _path: False)
+    owner, aces = shape
+    seen = _read_folders_above_as(monkeypatch, top, WinSecurity(owner=owner, aces=aces))
+    assert "o" in load_config(cfg).outbound
+    assert top in seen
+    # Control: the config-source rule refuses the same entries.
+    flat = tuple((kind, mask, sid) for kind, _flags, mask, sid in aces)
+    assert wiring._evaluate_config_dacl(owner, flat, "S-1-5-21-1-2-3-1001", lambda _s: False)
+
+
+@pytest.mark.parametrize(
+    ("entry", "why"),
+    [
+        ((0x00, 0x00, 0x00000040, _AUTH_USERS), "delete or rename entries"),
+        ((0x00, 0x00, 0x00040000, _USERS), "change its permissions"),
+        ((0x00, _OI_CI, _MODIFY, _AUTH_USERS), "rename or delete it"),
+    ],
+    ids=["delete-child", "write-dac", "modify"],
+)
+def test_windows_refuses_a_folder_above_a_broad_group_can_rename_in(
+    entry: tuple[int, int, int, str],
+    why: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_windows_readers: FakeReaders,
+) -> None:
+    from messagefoundry.auth.anchor_path import WinSecurity
+
+    monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+    cfg, top, _target = _link_module_under(tmp_path)
+    fake_windows_readers(lambda _path: False)
+    aces = (*_STOCK_VOLUME_ROOT[1], entry)
+    _read_folders_above_as(monkeypatch, top, WinSecurity(owner=_SYSTEM, aces=aces))
+    with pytest.raises(WiringError, match="folder above a link") as excinfo:
+        load_config(cfg)
+    assert str(top) in str(excinfo.value) and why in str(excinfo.value)
+
+
+def test_windows_refuses_a_folder_above_it_cannot_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_windows_readers: FakeReaders
+) -> None:
+    """Pinned: a folder above whose owner and access list the engine cannot read refuses, as an
+    unreadable trust-list path does. Nothing showed it safe."""
+    from messagefoundry.auth.anchor_path import WinSecurity
+
+    monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+    cfg, top, _target = _link_module_under(tmp_path)
+    fake_windows_readers(lambda _path: False)
+    unread = WinSecurity(owner=None, aces=(), error="Access is denied")
+    _read_folders_above_as(monkeypatch, top, unread)
+    with pytest.raises(WiringError, match="could not be read") as excinfo:
         load_config(cfg)
     assert str(top) in str(excinfo.value)
 

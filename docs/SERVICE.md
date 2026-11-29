@@ -1151,15 +1151,21 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
     (vault BACKLOG #2596 step 4). A path on the list that is itself a name-surrogate reparse
     point other than a symbolic link or a junction is walked as a link is, and refused; any other
     reparse point, such as a cloud-files placeholder, is read as a plain file. Where a path on the list is a link, the loader also checks
-    the directories above each path it checked for that link, up to the root: above the link's
+    the directories above each path it checked for that link: above the link's
     target, above the folder holding the target, and above each folder and link the walk named.
     It does not add the directories above the config directory itself, as it does not with no
     link, for the reasons the next bullet gives, except, for a config directory that is a link,
     the directories above the real one it leads to; a folder holding a link the walk names is
-    still checked wherever it lies. Each is judged by the same rule as the config
-    directory, so a directory above that others may write refuses the load, a sticky one such as
-    `/tmp` included, and on Windows one that lets a broad group add a file or a folder; the
-    dev/test escape downgrades that refusal as it does the rule's others. So the layout also
+    still checked wherever it lies, by the config directory's own rule. The directories above are
+    judged by the trust anchor check's rule for a folder in a chain instead: each must be owned by
+    root or the engine's own account (on Windows, by the engine, an administrator, SYSTEM or
+    TrustedInstaller), and no other account may delete or rename an entry in it, rename it, or
+    change its permissions or owner. A right only to add a name passes, as a sticky `/tmp` does,
+    and on Windows an inherit-only entry grants nothing on the folder itself, so a volume root or
+    `C:\ProgramData` as Windows ships them passes. One whose owner and permissions, or `stat`,
+    cannot be read refuses the load. The dev/test escape downgrades these refusals as it does the
+    rule's others. On POSIX a path on the list that cannot be stat'ed, for any reason but nothing
+    being there, refuses the load too (vault BACKLOG #2596 step 4). So the layout also
     depends on at least these, which it does not check: every directory above the config
     directory is writable only by root, and the file system reports real owners and modes (a
     network mount may synthesize them).
@@ -1184,17 +1190,17 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
       [SECURITY.md](SECURITY.md#dual-control-approval-for-high-value-actions-wp-l3-04-asvs-235)
       states. The config load's trust list takes that link walk too, for each member that is a
       link, and with it the directories above that link's paths, as the bullet above says. They
-      are judged by the config directory's own rule, not by the anchor walk's, which allows a
-      sticky directory; the anchor walk's file system type check is not taken for them either.
+      are judged by the anchor walk's rule for a folder in a chain, but the anchor walk's file
+      system type check is not taken for them.
     - **The exposure that leaves is a known limit, not a safe layout.** An account that can
       write any directory above the config directory can rename that directory and put a link or another
       directory in its place. A substitute put there after the check runs unchecked, and one put
       there before it passes when it is a link to any directory owned by root or by the engine's
       own account that is not group- or world-writable, such as the engine's data directory.
       Nothing here detects either. The check refuses a layout where an account can write the
-      directory a link points into, a directory above it, a folder holding a link in between, or
-      one above that, other than a directory above the config directory. An account that gains
-      such a right after the check can replace what the check passed. Before you deploy, run `namei -l <config dir>` to list
+      directory a link points into or a folder holding a link in between, or can rename an entry in
+      a directory above one of them, other than a directory above the config directory. An
+      account that gains such a right after the check can replace what the check passed. Before you deploy, run `namei -l <config dir>` to list
       every directory on the path. It does not look inside the directory, so also run `ls -lR` on
       the config directory, which lists at least its `codesets` and `environments` folders, and
       run `namei -l` on every file there that is a link. Each directory those commands list must be owned by root, or by the engine's own
