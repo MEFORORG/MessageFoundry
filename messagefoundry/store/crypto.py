@@ -113,7 +113,7 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, Self, runtime_checkable
 
@@ -331,11 +331,9 @@ _GCM_RESERVE_REFILL_AT = _GCM_RESERVE_BLOCK // 2
 # additively: a change to the bound value is meant to take a new tag (a future mfenc-aad/v2) and a
 # migration, so it is deliberate. NOT related to the mfenc marker version. BACKLOG #5962 is the
 # recorded exception: it changed at least v1's spelling of an integral float ("1000.0" became "1000")
-# and of a mixin-Enum member ("E.A" became its value) under the same tag, with no migration. A cell
-# sealed under the old spelling of an integral float, such as a connection_event reason written with
-# now=1000.0, still opens on the AES-GCM cipher: see LegacySpelledAAD. One sealed under an Enum
-# member's old spelling does not, since a read rebuilds the key from the column, which hands back
-# the member's value.
+# and of a mixin-Enum member ("E.A" became its value) under the same tag, with no migration, because
+# nothing is deployed. A cell sealed under the old spelling of either, such as a connection_event
+# reason written with now=1000.0, would no longer open.
 _AAD_SCHEME = b"mfenc-aad/v1"
 
 
@@ -360,57 +358,16 @@ def cell_aad(table: str, column: str, *pk: object) -> bytes:
     :class:`CipherError` naming the table and column, so a read path contains it like any cell that
     does not open. A ``None`` or ``bool`` component never makes the build raise, because a store
     builds the AAD for a row's cells before it knows whether any is sealed: a NULL cell, a keyless
-    store, or a v1 cell sealed with no AAD binds nothing, and reads as it did before BACKLOG #5962.
-
-    When a bound key holds an integral float, which the code before BACKLOG #5962 spelled by
-    ``str()`` (``1000.0``), the value returned is a :class:`LegacySpelledAAD` carrying that old
-    spelling too."""
+    store, or a v1 cell sealed with no AAD binds nothing, and reads as it did before BACKLOG #5962."""
     components: list[bytes] = []
     refusal: str | None = None
     for p in pk:
         if refusal is None and (p is None or isinstance(p, bool)):
             refusal = f"{table}.{column}: cell_aad key component must not be {p!r}"
         components.append(_aad_component(p))
-    head = (_AAD_SCHEME, table.encode("utf-8"), column.encode("utf-8"))
-    aad = _frame((*head, *components))
-    if refusal is not None:
-        return UnboundAAD(aad, refusal)
-    # Only an integral float's spelling changed for a key a read can rebuild.
-    old = [
-        float.__repr__(p).encode("ascii") if isinstance(p, float) and float.is_integer(p) else c
-        for p, c in zip(pk, components, strict=True)
-    ]
-    return aad if old == components else LegacySpelledAAD(aad, _frame((*head, *old)))
-
-
-def _frame(fields: Iterable[bytes]) -> bytes:
-    # Each field length-prefixed, 4 bytes big-endian, so no two field tuples collide.
-    return b"".join(len(f).to_bytes(4, "big") + f for f in fields)
-
-
-class LegacySpelledAAD(bytes):
-    """A :func:`cell_aad` whose key holds an integral float, which the code before BACKLOG #5962
-    spelled ``1000.0`` and the current code spells ``1000``.
-
-    Its bytes are the current spelling, which every seal binds. ``legacy`` is the same key with each
-    integral float spelled the old way, under which :meth:`AesGcmCipher.decrypt` walks every
-    configured key again, only when none opens the cell under the current spelling. A rotation to a new key re-seals such
-    a cell under the current spelling; a store whose key never changes keeps it, and nothing counts
-    the cells that open only this way. The fallback widens what such a cell accepts: a ciphertext
-    sealed under the current spelling of a row whose key holds the string ``"1000.0"`` in that
-    position also opens here. The Transit cipher does not read ``legacy``. Concatenating, slicing or
-    copying one through ``bytes()`` gives a plain ``bytes`` that carries no ``legacy``."""
-
-    legacy: bytes
-
-    def __new__(cls, aad: bytes, legacy: bytes) -> Self:
-        spelled = super().__new__(cls, aad)
-        spelled.legacy = legacy
-        return spelled
-
-    def __reduce__(self) -> tuple[type[Self], tuple[bytes, bytes]]:
-        # bytes' own reduce passes one argument, which __new__ refuses, so copy and pickle failed.
-        return type(self), (bytes(self), self.legacy)
+    fields = (_AAD_SCHEME, table.encode("utf-8"), column.encode("utf-8"), *components)
+    aad = b"".join(len(f).to_bytes(4, "big") + f for f in fields)
+    return aad if refusal is None else UnboundAAD(aad, refusal)
 
 
 class UnboundAAD(bytes):
@@ -2403,29 +2360,10 @@ class AesGcmCipher(_UnmarkedPolicy):
         for kid in ordered:
             yield self._keyring[kid] if salt is None else self._subkey(kid, salt)[0]
 
-    def _open_under(
-        self, key_id: str, salt: bytes | None, nonce: bytes, ct: bytes, aad: bytes | None
-    ) -> bytes | None:
-        """The plaintext the first configured key verifies under ``aad``, or ``None``. The walk
-        :meth:`decrypt` describes: it stops early only when the marker's named key opens it."""
-        from cryptography.exceptions import InvalidTag
-
-        named = key_id in self._keyring
-        decrypted: bytes | None = None
-        for index, aes in enumerate(self._candidates(key_id, salt)):
-            try:
-                opened = aes.decrypt(nonce, ct, aad)
-            except InvalidTag:
-                continue
-            if decrypted is None:
-                decrypted = opened  # the first key that verified wins, as before
-            if named and index == 0:
-                break  # the fast path: the marker named this key in plaintext
-        return decrypted
-
     def decrypt(
         self, stored: str, *, aad: bytes | None = None, allow_unmarked: bool = False
     ) -> str:
+        from cryptography.exceptions import InvalidTag
 
         if not stored.startswith(MARKER_PREFIX):
             # A purged '' passes; any other unmarked value is refused unless policy allows it
@@ -2471,18 +2409,23 @@ class AesGcmCipher(_UnmarkedPolicy):
         # THE COST, ON FALLBACK ROWS ONLY: one tag check per keyring key on every read. For a v4 row
         # it is also one sub-key derivation per keyring key, and each takes a slot in the bounded
         # sub-key cache, so fallback reads across many salts evict sooner. A row whose named key opens
-        # it pays nothing extra. A cell whose AAD is a LegacySpelledAAD and that fails under the
-        # current spelling pays the whole walk twice, once per spelling (BACKLOG #5962), and the time
-        # a cell takes to open shows whether it opened only under the old spelling. The earlier
-        # reasons for leaving the short-circuit (the input comes from the store, not a request; the per-key cost is a constant-time GMAC check) still
+        # it pays nothing extra. The earlier reasons for leaving the short-circuit (the input comes
+        # from the store, not a request; the per-key cost is a constant-time GMAC check) still
         # describe the impact. They never answered the absolute verb, and the decision above does.
         #
         # NOT a licence to reuse any of this reasoning for the recovery-code walk: #1167 names that as
         # the one move that would NOT be an honest pass.
-        decrypted = self._open_under(key_id, salt, nonce, ct, gcm_aad)
-        if decrypted is None and isinstance(gcm_aad, LegacySpelledAAD):
-            # A cell sealed before BACKLOG #5962: every configured key again, under the old spelling.
-            decrypted = self._open_under(key_id, salt, nonce, ct, gcm_aad.legacy)
+        named = key_id in self._keyring
+        decrypted: bytes | None = None
+        for index, aes in enumerate(self._candidates(key_id, salt)):
+            try:
+                opened = aes.decrypt(nonce, ct, gcm_aad)
+            except InvalidTag:
+                continue
+            if decrypted is None:
+                decrypted = opened  # the first key that verified wins, as before
+            if named and index == 0:
+                break  # the fast path: the marker named this key in plaintext
         if decrypted is not None:
             # Copy the plaintext into an owned, lockable buffer so its mutable lifetime is bounded and it
             # is wiped after decoding. RESIDUAL (documented): `cryptography.decrypt` returns an IMMUTABLE
