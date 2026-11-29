@@ -137,6 +137,57 @@ MUST_HIT = [
         id="bash-ansi-c-escaped-quote",
     ),
     pytest.param("git push \\--force origin b", "git push --force", id="bash-escaped-flag"),
+    # BACKLOG #5587, #8240 item 62: only a `$` that bash reads as one opens $'...'. Each command
+    # opens with an escaped double quote, so the literal reading runs a span to the end and only
+    # the bash reading can see the act.
+    pytest.param(
+        "echo \"a\\\"b\" \\$'x\\' ; git push --force origin b ; echo 'z'",
+        "git push --force",
+        id="bash-escaped-dollar-opens-no-ansi-c",
+    ),
+    pytest.param(
+        "echo \"a\\\"b\" $$'x\\' ; git reset --hard ; echo 'z'",
+        "git reset --hard",
+        id="bash-pid-dollar-opens-no-ansi-c",
+    ),
+    pytest.param(
+        "echo \"a\\\"b\" $\\\n'x\\' y\\' z' ; git push --force origin b",
+        "git push --force",
+        id="bash-joined-dollar-opens-ansi-c",
+    ),
+    pytest.param(
+        "echo \"a\\\"b\" $\\\r\n'x\\' y\\' z' ; git push --force origin b",
+        "git push --force",
+        id="bash-crlf-joined-dollar-opens-ansi-c",
+    ),
+    pytest.param(
+        "echo \"a\\\"b\" $$$\\\n'x\\' y\\' z' ; git push --force origin b",
+        "git push --force",
+        id="bash-third-dollar-opens-ansi-c",
+    ),
+    # The older rule, any `$` before the quote opens $'...', is still read, so an act only it sees
+    # stays recorded (bash itself rejects these lines for their unclosed quotes). One per shape
+    # where the two rules differ.
+    pytest.param(
+        "echo \"a\\\"b\" \\$'x\\' y' ; git push --force origin b",
+        "git push --force",
+        id="bash-older-dollar-rule-escaped-dollar",
+    ),
+    pytest.param(
+        "echo \"a\\\"b\" $$'x\\' y' ; git push --force origin b",
+        "git push --force",
+        id="bash-older-dollar-rule-pid-dollar",
+    ),
+    pytest.param(
+        "echo \"a\\\"b\" $\\\n'x\\' ; git push --force origin b ; echo '",
+        "git push --force",
+        id="bash-older-dollar-rule-joined-dollar",
+    ),
+    pytest.param(
+        "echo \"a\\\"b\" $\\\n$'x\\' y' ; git push --force origin b",
+        "git push --force",
+        id="bash-older-dollar-rule-joined-pair",
+    ),
 ]
 
 MUST_PASS = [
