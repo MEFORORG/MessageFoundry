@@ -8,10 +8,11 @@ path-pairing): scan the annotated fixtures and assert that every rule fires EXAC
 ``# ruleid:`` annotations name and nowhere else, so an ``# ok`` case (at least ``log.debug`` /
 ``msg.control_id`` / parameterized ``db_lookup``) that fires fails it, and that the per-rule totals
 match the pinned counts. A hit is anchored by (rule id, file name, line), so a miss offset by an
-extra hit elsewhere fails it. It fails closed on the run itself too: a non-empty semgrep ``errors``
-array, a payload with no ``errors`` or ``results`` list, and a non-zero semgrep exit code each fail
-it, since none of those is a run that analysed what the annotations describe. Requires ``semgrep`` on
-PATH; run in the security.yml semgrep job.
+extra hit elsewhere fails it. It fails closed on the run itself too, at least on a non-zero semgrep
+exit code, stdout that is not a JSON object, a non-empty ``errors`` array, a payload with no
+``errors`` or ``results`` list, and a result it cannot read, since none of those is a run that
+analysed what the annotations describe. Requires ``semgrep`` on PATH; run in the security.yml semgrep
+job.
 """
 
 from __future__ import annotations
@@ -63,9 +64,12 @@ def main() -> int:
     except json.JSONDecodeError:
         payload = None
     failure = check(payload, read_fixture())
-    if failure is None and proc.returncode != 0:
-        # BACKLOG #5463: parseable JSON from an error exit is not a clean run.
-        failure = "semgrep exited non-zero, so its results prove nothing"
+    if proc.returncode != 0:
+        # BACKLOG #5463: parseable JSON from an error exit is not a clean run. Named first, so a
+        # partial run's missing hits are not read as a rule regression.
+        failure = "semgrep exited non-zero, so its results prove nothing" + (
+            f"; the payload also fails: {failure}" if failure is not None else ""
+        )
     if failure is not None:
         failure += f" (rc={proc.returncode}):\n{proc.stderr[:2000]}"
         print(failure, file=sys.stderr)
@@ -75,9 +79,8 @@ def main() -> int:
     return 0
 
 
-def check(payload: object, fixture: str, fixture_name: str = _FIXTURE.name) -> str | None:
-    """Why semgrep's ``--json`` ``payload`` over ``fixture`` (scanned as ``fixture_name``) fails this
-    gate, or ``None``.
+def check(payload: object, fixture: str) -> str | None:
+    """Why semgrep's ``--json`` ``payload`` over ``fixture`` fails this gate, or ``None``.
 
     A non-empty ``errors`` array fails it even though JSON parsed (BACKLOG #5463): semgrep reports a
     rule it could not load, or a file it could not parse, there and still exits with results, so a
@@ -99,7 +102,7 @@ def check(payload: object, fixture: str, fixture_name: str = _FIXTURE.name) -> s
     # Every finding must sit in the fixture, on the line its `# ruleid:` annotation names, checked
     # first so a failure names the file and line. Equal counts alone could hide a miss offset by an
     # over-match elsewhere. The file is read by name: the scan's temp directory holds only the copy.
-    want = {(rule, fixture_name, line) for rule, line in annotated_findings(fixture)[0]}
+    want = {(rule, _FIXTURE.name, line) for rule, line in annotated_findings(fixture)[0]}
     try:
         hit = {_hit(r) for r in results}
     except (KeyError, TypeError, ValueError) as exc:

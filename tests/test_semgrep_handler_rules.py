@@ -47,9 +47,9 @@ import collections
 import functools
 import importlib.util
 import json
-import types
+import subprocess
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -303,11 +303,10 @@ def test_gate_fails_on_an_offsetting_miss_and_extra_hit() -> None:
     # name both the miss and the extra hit. A regression pin: the (rule, line) gate already did this.
     gate = _load_gate()
     text, payload = _canned(gate)
-    want, _ok = gate.annotated_findings(text)
-    taken = {line for _rule, line in want}
+    taken = {r["start"]["line"] for r in payload["results"]}
     spare = next(n for n in range(1, len(text.split("\n")) + 1) if n not in taken)
     moved = payload["results"][0]
-    rule, line = moved["check_id"].split(".")[-1], moved["start"]["line"]
+    rule, line = gate._rule(moved), moved["start"]["line"]
     moved["start"]["line"] = spare
     failure = gate.check(payload, text)
     assert failure is not None
@@ -325,7 +324,10 @@ def test_gate_reads_the_file_name_from_either_separator() -> None:
     assert gate.check(payload, text) is None
 
 
-@pytest.mark.parametrize("line", [pytest.param(12.0, id="float"), pytest.param("12", id="str")])
+@pytest.mark.parametrize(
+    "line",
+    [pytest.param(12.0, id="float"), pytest.param("12", id="str"), pytest.param(True, id="bool")],
+)
 def test_gate_refuses_a_line_that_is_not_an_int(line: object) -> None:
     gate = _load_gate()
     text, payload = _canned(gate)
@@ -346,11 +348,16 @@ def test_gate_fails_on_a_finding_in_another_file() -> None:
 
 @pytest.mark.parametrize(
     "errors",
-    [pytest.param(None, id="missing"), pytest.param({}, id="object"), pytest.param("", id="str")],
+    [
+        pytest.param(None, id="missing"),
+        pytest.param({}, id="object"),
+        pytest.param("", id="str"),
+        pytest.param({"message": "x"}, id="truthy-object"),
+    ],
 )
 def test_gate_fails_closed_without_an_errors_array(errors: object) -> None:
     # BACKLOG #5463: `errors` absent, or not a list, is a payload this gate cannot read as clean; a
-    # falsy stand-in must not pass as "no errors".
+    # falsy stand-in must not pass as "no errors", and a truthy one is malformed, not "reported".
     gate = _load_gate()
     text, payload = _canned(gate)
     if errors is None:
@@ -358,14 +365,7 @@ def test_gate_fails_closed_without_an_errors_array(errors: object) -> None:
     else:
         payload["errors"] = errors
     failure = gate.check(payload, text)
-    assert failure is not None and "errors" in failure
-
-
-class _Proc:
-    def __init__(self, stdout: str, returncode: int) -> None:
-        self.stdout = stdout
-        self.stderr = ""
-        self.returncode = returncode
+    assert failure is not None and "no JSON errors list" in failure
 
 
 def _run_main(
@@ -374,12 +374,12 @@ def _run_main(
     gate = _load_gate()
     calls: list[list[str]] = []
 
-    def fake_run(argv: list[str], **_kwargs: object) -> _Proc:
+    def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append(list(argv))
-        return _Proc(json.dumps(payload), returncode)
+        return subprocess.CompletedProcess(argv, returncode, stdout=json.dumps(payload), stderr="")
 
     # Patch the gate's own reference only; the stdlib module stays real for every other caller.
-    monkeypatch.setattr(gate, "subprocess", types.SimpleNamespace(run=fake_run))
+    monkeypatch.setattr(gate, "subprocess", SimpleNamespace(run=fake_run))
     return gate.main(), calls
 
 
@@ -404,17 +404,35 @@ def test_main_fails_on_an_error_exit_beside_a_clean_payload(
     assert "exited non-zero" in err and f"(rc={returncode})" in err
 
 
-def test_main_fails_when_semgrep_reports_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The errors gate end to end, through main() rather than check(), so the reading holds against a
-    # gate that predates check() too.
+def test_main_fails_when_semgrep_reports_errors(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The errors gate end to end, through main() rather than check(), so its rc reads the same
+    # against a gate that predates check(): `_canned` needs only the fixture and annotation helpers.
     _text, payload = _canned(_load_gate())
     payload["errors"] = [{"level": "error", "type": "Rule parse error", "message": "bad rule"}]
     rc, _calls = _run_main(monkeypatch, payload, 0)
     assert rc == 1
+    assert "reported errors" in capsys.readouterr().err
 
 
-def test_main_fails_on_a_payload_without_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_main_fails_on_a_payload_without_errors(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     _text, payload = _canned(_load_gate())
     del payload["errors"]
     rc, _calls = _run_main(monkeypatch, payload, 0)
     assert rc == 1
+    assert "no JSON errors list" in capsys.readouterr().err
+
+
+def test_main_names_the_error_exit_before_a_payload_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A partial run with an error exit is reported as the exit, not as a rule regression.
+    _text, payload = _canned(_load_gate())
+    payload["results"] = payload["results"][1:]
+    rc, _calls = _run_main(monkeypatch, payload, 2)
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert err.startswith("semgrep exited non-zero") and "REGRESSED" in err
