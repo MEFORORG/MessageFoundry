@@ -413,7 +413,7 @@ _EVN2_CASES = {
 def test_anonymize_records_a_date_field_it_emptied(adapter: Callable[..., str], case: str) -> None:
     value, recorded = _EVN2_CASES[case]
     blanked: list[str] = []
-    out = adapter(_site_message("EVN|A01|" + value + "|x"), salt=_SALT, blanked=blanked)
+    out = adapter(_site_message("EVN|A01|" + value + "||x"), salt=_SALT, blanked=blanked)
     assert blanked == (["EVN-2"] if recorded else [])
     assert _NOT_A_DATE not in out
 
@@ -523,7 +523,7 @@ def test_a_six_digit_date_with_two_readings_is_emptied(
 ) -> None:
     value, expected = _SIX_DIGIT_CASES[case]
     blanked: list[str] = []
-    out = adapter(_site_message("EVN|A01|" + value + "|x"), salt=_SALT, blanked=blanked)
+    out = adapter(_site_message("EVN|A01|" + value + "||x"), salt=_SALT, blanked=blanked)
     assert _field_of(out, "EVN-2") == expected
     assert blanked == ([] if expected else ["EVN-2"])
 

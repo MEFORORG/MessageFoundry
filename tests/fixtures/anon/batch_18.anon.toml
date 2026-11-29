@@ -48,11 +48,10 @@
 "ORC-10" = "provider"
 "ORC-11" = "provider"
 
-# The insured's group number, group name and group employer id. The defaults map the company's
-# contact, address and phone, not the group's own values.
+# The insured's group number. The defaults map the group name (IN1-9) and the group employer id
+# (IN1-10) since BACKLOG #5533's fourth pass, with the kinds this file gave them, but not the
+# group number, which names a plan group rather than a person.
 "IN1-8" = "id"
-"IN1-9" = "freetext"
-"IN1-10" = "id"
 
 # QRD is the HL7 2.1 query segment, rare in a live feed. Here QRD-4 is the query id, QRD-8 the
 # subject's name and QRD-11 an identifier-shaped qualifier.

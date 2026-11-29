@@ -165,10 +165,14 @@ class FieldRule:
 # marital status and sex, and PV1-2/4/10 patient class, admission type and hospital service.
 # A second pass mapped twenty more fields of the same class: GT1-4/19/21/24/29/42/45/46/51/56,
 # NK1-12/26/38, MRG-2/5/6 and PV1-5/37/50/52. A third pass mapped the dates PID-33, NK1-8/9,
-# GT1-13/14/31/32 and PV1-25/30/35, and the job titles NK1-10 and GT1-49. At least the job code
-# fields NK1-11 and GT1-50, whose third component is free text, still have no rule. The coverage
-# report names a field with no rule; leak.ALWAYS_DECIDED lists those require_full_coverage can
-# let pass.
+# GT1-13/14/31/32 and PV1-25/30/35, and the job titles NK1-10 and GT1-49. A fourth pass mapped
+# the job codes NK1-11 and GT1-50, whose third component is free text, and the person fields of
+# EVN, PD1, IN1 and IN2: EVN-3/5, PD1-10/13/14/17/18, IN1-9/10/12/13/24/26/28/29/30/51/52 and
+# IN2-1/6/7/8/9/10/12/13/17/22/26/40/44/45/46/47/49/50/52/53/55/56/58/61/63/64/69/70. At least
+# these stay unmapped on purpose, because each names a plan, a payer or a facility rather than a
+# person: IN1-3/4 and IN2-25 (the company and payer), IN1-8 (the group number), PD1-3 (the
+# primary facility), and the HD facilities PID-34 and EVN-7. The coverage report names a field
+# with no rule; leak.ALWAYS_DECIDED lists those require_full_coverage can let pass.
 DEFAULT_RULES: tuple[FieldRule, ...] = (
     # PID — patient identity
     FieldRule("PID-2", SurrogateKind.MRN),  # patient id (external), a CX like PID-3
@@ -208,6 +212,7 @@ DEFAULT_RULES: tuple[FieldRule, ...] = (
     FieldRule("NK1-8", SurrogateKind.DATE),  # contact start date
     FieldRule("NK1-9", SurrogateKind.DATE),  # contact end date
     FieldRule("NK1-10", SurrogateKind.FREETEXT),  # next of kin's job title
+    FieldRule("NK1-11", SurrogateKind.FREETEXT),  # next of kin's job code, a JCC with free text
     FieldRule("NK1-12", SurrogateKind.ID),  # next of kin's employee number, a CX
     # NK1-13 is an XON. The name kind would write a person's name into it, and XON.3 is numeric,
     # so the output would fail strict validation; the blunt redact keeps it valid.
@@ -244,6 +249,7 @@ DEFAULT_RULES: tuple[FieldRule, ...] = (
     FieldRule("GT1-45", SurrogateKind.NAME),  # guarantor's contact person's name
     FieldRule("GT1-46", SurrogateKind.PHONE),  # guarantor's contact person's telephone
     FieldRule("GT1-49", SurrogateKind.FREETEXT),  # guarantor's job title
+    FieldRule("GT1-50", SurrogateKind.FREETEXT),  # guarantor's job code, a JCC like NK1-11
     FieldRule("GT1-51", SurrogateKind.FREETEXT),  # guarantor's employer organization, an XON
     FieldRule("GT1-56", SurrogateKind.FREETEXT),  # guarantor's birth place, like PID-23
     # IN1/IN2 — insurance (plan/company codes IN1-2/3/4 are KEPT by omission). The company's
@@ -251,17 +257,58 @@ DEFAULT_RULES: tuple[FieldRule, ...] = (
     FieldRule("IN1-5", SurrogateKind.ADDRESS),  # insurance company address
     FieldRule("IN1-6", SurrogateKind.NAME),  # insurance company contact person
     FieldRule("IN1-7", SurrogateKind.PHONE),  # insurance company phone
+    FieldRule("IN1-9", SurrogateKind.FREETEXT),  # group name, an XON like GT1-51
+    FieldRule("IN1-10", SurrogateKind.ID),  # insured's group employer id, a CX
     FieldRule("IN1-11", SurrogateKind.NAME),  # insured's group employer name
+    FieldRule("IN1-12", SurrogateKind.DATE),  # plan effective date
+    FieldRule("IN1-13", SurrogateKind.DATE),  # plan expiration date
     FieldRule("IN1-16", SurrogateKind.NAME),
     FieldRule("IN1-18", SurrogateKind.DOB),  # insured's date of birth
     FieldRule("IN1-19", SurrogateKind.ADDRESS),
+    FieldRule("IN1-24", SurrogateKind.DATE),  # notice of admission date
+    FieldRule("IN1-26", SurrogateKind.DATE),  # report of eligibility date
+    FieldRule("IN1-28", SurrogateKind.ID),  # pre-admit certification number
+    FieldRule("IN1-29", SurrogateKind.DATE),  # verification date/time
+    FieldRule("IN1-30", SurrogateKind.PROVIDER),  # verified by, an XCN
     FieldRule("IN1-36", SurrogateKind.ID),
     FieldRule("IN1-44", SurrogateKind.ADDRESS),  # insured's employer address
     FieldRule("IN1-49", SurrogateKind.ID),
+    FieldRule("IN1-51", SurrogateKind.DATE),  # signature code date
+    FieldRule("IN1-52", SurrogateKind.FREETEXT),  # insured's birth place, like PID-23
+    FieldRule("IN2-1", SurrogateKind.ID),  # insured's employee id, a CX
     FieldRule("IN2-2", SurrogateKind.SSN),
     FieldRule("IN2-3", SurrogateKind.FREETEXT),
-    # EVN — event dates (the recorded and the occurred time)
+    FieldRule("IN2-6", SurrogateKind.ID),  # Medicare health insurance card number
+    FieldRule("IN2-7", SurrogateKind.NAME),  # Medicaid case name
+    FieldRule("IN2-8", SurrogateKind.ID),  # Medicaid case number
+    FieldRule("IN2-9", SurrogateKind.NAME),  # military sponsor name
+    FieldRule("IN2-10", SurrogateKind.ID),  # military id number
+    FieldRule("IN2-12", SurrogateKind.FREETEXT),  # military organization
+    FieldRule("IN2-13", SurrogateKind.FREETEXT),  # military station
+    FieldRule("IN2-17", SurrogateKind.DATE),  # military retire date
+    FieldRule("IN2-22", SurrogateKind.NAME),  # special coverage approval name
+    FieldRule("IN2-26", SurrogateKind.ID),  # payor subscriber id, a CX
+    FieldRule("IN2-40", SurrogateKind.NAME),  # mother's maiden name
+    FieldRule("IN2-44", SurrogateKind.DATE),  # insured's employment start date
+    FieldRule("IN2-45", SurrogateKind.DATE),  # employment stop date
+    FieldRule("IN2-46", SurrogateKind.FREETEXT),  # job title, like GT1-49
+    FieldRule("IN2-47", SurrogateKind.FREETEXT),  # job code, a JCC like NK1-11
+    FieldRule("IN2-49", SurrogateKind.NAME),  # employer contact person name
+    FieldRule("IN2-50", SurrogateKind.PHONE),  # employer contact person phone
+    FieldRule("IN2-52", SurrogateKind.NAME),  # insured's contact person's name
+    FieldRule("IN2-53", SurrogateKind.PHONE),  # insured's contact person's phone
+    FieldRule("IN2-55", SurrogateKind.DATE),  # relationship to the patient, start date
+    FieldRule("IN2-56", SurrogateKind.DATE),  # relationship to the patient, stop date
+    FieldRule("IN2-58", SurrogateKind.PHONE),  # insurance company contact phone, like IN1-7
+    FieldRule("IN2-61", SurrogateKind.ID),  # patient member number, a CX
+    FieldRule("IN2-63", SurrogateKind.PHONE),  # insured's home phone
+    FieldRule("IN2-64", SurrogateKind.PHONE),  # insured's employer phone
+    FieldRule("IN2-69", SurrogateKind.FREETEXT),  # insured organization name, an XON
+    FieldRule("IN2-70", SurrogateKind.FREETEXT),  # insured employer organization, an XON
+    # EVN — event dates (the recorded, planned and occurred time) and the operator
     FieldRule("EVN-2", SurrogateKind.DATE),
+    FieldRule("EVN-3", SurrogateKind.DATE),  # planned event date/time
+    FieldRule("EVN-5", SurrogateKind.PROVIDER),  # operator id, an XCN
     FieldRule("EVN-6", SurrogateKind.DATE),
     # PV1/PD1 — visit + providers
     FieldRule("PV1-3", SurrogateKind.FREETEXT),  # assigned location, see PID-12
@@ -285,6 +332,11 @@ DEFAULT_RULES: tuple[FieldRule, ...] = (
     FieldRule("PV1-50", SurrogateKind.ID),  # alternate visit id, a CX
     FieldRule("PV1-52", SurrogateKind.PROVIDER),  # other healthcare provider, an XCN
     FieldRule("PD1-4", SurrogateKind.PROVIDER),
+    FieldRule("PD1-10", SurrogateKind.MRN),  # duplicate patient, a CX patient id like PID-3
+    FieldRule("PD1-13", SurrogateKind.DATE),  # protection indicator effective date
+    FieldRule("PD1-14", SurrogateKind.FREETEXT),  # place of worship, an XON
+    FieldRule("PD1-17", SurrogateKind.DATE),  # immunization registry status effective date
+    FieldRule("PD1-18", SurrogateKind.DATE),  # publicity code effective date
     # ORC/OBR/OBX — orders, results, observations
     FieldRule("ORC-9", SurrogateKind.DATE),  # transaction date/time
     FieldRule("ORC-12", SurrogateKind.PROVIDER),

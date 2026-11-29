@@ -161,6 +161,16 @@
   pass. `MRN` would key it like `PID-2` and keep its CX.3 to CX.6, CX.9 and CX.10 as captured, as
   every `MRN` field does, where `NAME` rewrites the whole repetition; BACKLOG #5533 leaves that
   choice open.
+- **AMENDED 2026-11-29 (BACKLOG #5533): a fourth pass.** The default map adds the job codes
+  `NK1-11`, `GT1-50` and `IN2-47`, the job title `IN2-46`, the organization names `PD1-14`,
+  `IN1-9`, `IN2-69` and `IN2-70`, the military unit and station `IN2-12` and `IN2-13` and the
+  birth place `IN1-52` as `FREETEXT`; `PD1-10`, a duplicate patient id, as `MRN` like `PID-3`;
+  the ids `IN1-10`, `IN1-28`, `IN2-1`, `IN2-6`, `IN2-8`, `IN2-10`, `IN2-26` and `IN2-61` as `ID`;
+  the names `IN2-7`, `IN2-9`, `IN2-22`, `IN2-40`, `IN2-49` and `IN2-52` as `NAME`; the phones
+  `IN2-50`, `IN2-53`, `IN2-58`, `IN2-63` and `IN2-64` as `PHONE`; the operator `EVN-5` and the
+  verifier `IN1-30` as `PROVIDER`; and fifteen dates of `EVN`, `PD1`, `IN1` and `IN2` as `DATE`.
+  `rules.py` lists the fields of those segments left unmapped on purpose. **This adds to the §3
+  field list; §3 named none of these fields.**
 - **Decision in one line:** ship a **pure-stdlib, dependency-free `anon` package** that turns real,
   messy HL7 v2 into structurally-faithful **PHI-free** datasets via a **two-layer rule model — a
   declarative field-*selection* map (data) over a code registry of pure surrogate *functions* (logic)** —

@@ -69,7 +69,7 @@ class _Corpus(NamedTuple):
 
 
 _CORPORA = {
-    "batch_18_messages.txt": _Corpus(_FIXTURES / "batch_18.anon.toml", 19, 100),
+    "batch_18_messages.txt": _Corpus(_FIXTURES / "batch_18.anon.toml", 17, 100),
     "oml_o21.hl7": _Corpus(_FIXTURES / "oml_o21.anon.toml", 7, 100),
     "adt_a03.txt": _Corpus(_FIXTURES / "adt_a03.anon.toml", 3, 17),
 }
