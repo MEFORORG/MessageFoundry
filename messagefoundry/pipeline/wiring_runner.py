@@ -11953,8 +11953,8 @@ class RegistryRunner:
             # The KeyError can be a race with the links read, which a retry may clear. It can also
             # be a permanently lost chunk (read_attachment finds a seq missing, or a byte total that
             # differs from the header's), which no retry clears but which takes this same retryable
-            # path: the row re-pends with backoff until the retry policy dead-letters it, and on a
-            # FIFO lane it holds the lane for that whole retry budget.
+            # path: the row re-pends with backoff until the retry policy dead-letters it, which
+            # with max_attempts=None it never does, and on a FIFO lane it holds the lane meanwhile.
             # The buildup/stall alerts make a stuck lane loud.
             raise DeliveryError(f"document re-attach failed: {safe_exc(exc)}") from exc
         except UnreattachableDocumentError as exc:

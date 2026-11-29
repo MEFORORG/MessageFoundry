@@ -153,6 +153,7 @@ from messagefoundry.store.crypto import (
     allows_unmarked,
     audit_key_id,
     cell_aad,
+    cipher_blocks_on_io,
     cipher_info,
     cipher_meta_key,
     decrypt_json_cell,
@@ -1380,14 +1381,16 @@ async def read_attachment_pages(
     """Yield attachment ``ref``'s chunks as plaintext, a page at a time, for every backend's
     ``read_attachment`` (BACKLOG #5728). ``fetch_page(seq)`` returns up to
     :data:`ATTACHMENT_READ_PAGE` ``(seq, ciphertext)`` rows from ``seq`` on, in ``seq`` order, and
-    holds no connection once it returns. Each page decrypts on a worker thread, outside any read,
-    so neither the event loop nor a pooled connection waits on it.
+    holds no connection once it returns. Each page decrypts off the event loop and outside any
+    read, so neither the loop nor a pooled connection waits on it: on a Transit pool when the
+    cipher makes a network round trip per call, as :func:`cipher_bulk_call` routes it, otherwise on
+    a worker thread.
 
     Each page is its own read, so a garbage collection can land between two of them, or between
     the header read that gave ``total_bytes`` and the first. Raises :class:`KeyError` on a missing
-    ``seq``, and, after the last chunk, when the chunks' UTF-8 byte count differs from
-    ``total_bytes``. That is a gap check and a byte count only: damage that keeps the length is not
-    detected here. A consumer must not act on the content before iteration ends."""
+    ``seq``, as soon as the chunks pass ``total_bytes``, and, after the last chunk, when their UTF-8
+    byte count falls short of it. That is a gap check and a byte count only: damage that keeps the
+    length is not detected here. A consumer must not act on the content before iteration ends."""
 
     def _open(page: Sequence[tuple[int, str]]) -> list[str]:
         # Bound to (attachment_id, seq): a chunk relocated to another attachment/seq fails closed.
@@ -1404,12 +1407,25 @@ async def read_attachment_pages(
             if seq != expected + offset:
                 raise KeyError(f"attachment {ref!r} incomplete: chunk {expected + offset} missing")
         if page:
-            for plain in await asyncio.to_thread(_open, page):
+            # A Transit call off the bounded Transit pools would hold a default-executor thread
+            # for its round trip, with no drain at stop (BACKLOG #3929).
+            if cipher_blocks_on_io(cipher):
+                plains = await cipher_bulk_call(cipher, _open, page)
+            else:
+                plains = await asyncio.to_thread(_open, page)
+            for plain in plains:
                 # isascii is O(1) and the detach path's base64 is ASCII, so this rarely copies.
                 seen += len(plain) if plain.isascii() else len(plain.encode("utf-8"))
+                if seen > total_bytes:
+                    # Refused here, so rows past the header's length are not all read and held.
+                    raise KeyError(
+                        f"attachment {ref!r} damaged: its chunks pass its {total_bytes} bytes"
+                    )
                 yield plain
             expected += len(page)
-        if len(page) < ATTACHMENT_READ_PAGE:
+        # A short page is the last; a full one that reaches the header's length needs no
+        # further, empty, read.
+        if len(page) < ATTACHMENT_READ_PAGE or seen == total_bytes:
             break
     if seen != total_bytes:
         raise KeyError(f"attachment {ref!r} incomplete: {seen} of {total_bytes} bytes")

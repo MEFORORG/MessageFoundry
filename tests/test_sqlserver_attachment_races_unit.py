@@ -7,9 +7,10 @@
   a plain read sees the committed rows and takes no lock, while a DELETE removes a row once, so the
   second deleter of the same row gets nothing back.
 * #5696: the startup sweep reads what it deleted from OUTPUT, which a session-wide
-  ``SET NOCOUNT ON`` cannot hide, and probes the header with a locking read. The race itself needs
-  a live server and no test here or on a live leg reproduces it; the sweep tests in
-  ``tests/test_sqlserver_store.py`` run only on the gated SQL Server legs and cover the counts.
+  ``SET NOCOUNT ON`` cannot hide, and probes each group's header with a locking read. The fake
+  models the two reads RCSI gives; no test here or on a live leg runs the race on a server. The
+  sweep tests in ``tests/test_sqlserver_store.py`` run only on the gated SQL Server legs and cover
+  the counts.
 """
 
 from __future__ import annotations
@@ -122,29 +123,45 @@ async def test_a_lone_release_still_collects_its_last_reference() -> None:
 
 class _SweepCursor:
     """Reports ``rowcount == -1`` always, as a session-wide ``SET NOCOUNT ON`` does. A store
-    holds the refcount-0 headers ``zero`` (two chunks each) and the header-less chunk groups
-    ``orphans`` (one chunk each); each statement is answered by what it would read or delete."""
+    holds the refcount-0 headers ``zero``, the header-less chunk groups ``orphans``, and
+    ``racing``: a put that commits its header and chunks while the sweep runs. Under RCSI a plain
+    read cannot see that header, while a DELETE's scan and a locking read see the chunks and the
+    header. Each statement is answered by what it would read or delete."""
 
     rowcount = -1
 
-    def __init__(self, zero: list[str], orphans: list[str]) -> None:
-        self._zero = zero
-        self._orphans = orphans
+    def __init__(self, zero: list[str], orphans: list[str], racing: tuple[str, ...] = ()) -> None:
+        self.headers = set(zero)
+        self._zero = set(zero)
+        self._racing = set(racing)
+        self.chunks = dict.fromkeys([*zero, *orphans, *racing], 2)
         self._current: list[tuple[Any, ...]] = []
         self.executed: list[str] = []
+
+    def _plain_headerless(self) -> list[str]:
+        return sorted(r for r in self.chunks if r not in self.headers)
 
     async def execute(self, sql: str, *params: Any) -> None:
         self.executed.append(sql)
         self._current = []
         if sql.startswith("SELECT COUNT(DISTINCT attachment_id)"):
-            self._current = [(len(self._orphans),)]
+            self._current = [(len(self._plain_headerless()),)]
+        elif sql.startswith("SELECT DISTINCT attachment_id FROM attachment_chunk"):
+            self._current = [(ref,) for ref in self._plain_headerless()]
         elif sql.startswith("DELETE FROM attachment "):
+            gone, self.headers = self.headers & self._zero, self.headers - self._zero
             if "OUTPUT deleted.id" in sql:
-                self._current = [(ref,) for ref in self._zero]
+                self._current = [(ref,) for ref in sorted(gone)]
         elif sql.startswith("DELETE FROM attachment_chunk"):
+            if "WITH (HOLDLOCK)" in sql:
+                ((ref, _),) = params
+                locked = self.headers | self._racing
+                targets = [] if ref in locked else [ref]
+            else:
+                targets = self._plain_headerless()
+            deleted = [(ref,) for ref in targets for _ in range(self.chunks.pop(ref, 0))]
             if "OUTPUT deleted.attachment_id" in sql:
-                self._current = [(ref,) for ref in self._zero for _ in range(2)]
-                self._current += [(ref,) for ref in self._orphans]
+                self._current = deleted
         else:
             raise AssertionError(f"unexpected statement: {sql}")
 
@@ -199,14 +216,29 @@ async def test_the_sweep_reports_nothing_when_nothing_went() -> None:
     assert commits == [1]
 
 
-async def test_the_sweep_probes_the_header_with_a_locking_read() -> None:
+async def test_the_sweep_keeps_the_chunks_of_a_put_committing_under_it() -> None:
     """Red before BACKLOG #5696: under RCSI the header probe read a statement snapshot while the
     DELETE's scan read the latest committed chunks, so a put committing during the statement lost
-    its chunks under a surviving header. The race needs a live server and is not reproducible on
-    demand, so the probe's lock hint and the header-first order are pinned here."""
-    cur = _SweepCursor(zero=[], orphans=[])
+    its chunks under a surviving header. The fake models those two reads; on a live server the
+    race is not reproducible on demand."""
+    zero, orphan, racing = "b" * 64, "c" * 64, "d" * 64
+    cur = _SweepCursor(zero=[zero], orphans=[orphan], racing=(racing,))
+    store, _ = _sweeper(cur)
+    assert await store.sweep_orphan_attachments() == 2
+    assert cur.chunks == {racing: 2}
+
+
+async def test_the_sweep_probes_one_header_at_a_time_with_a_locking_read() -> None:
+    """Each header-less group is deleted under a locking probe of its own header key, so the
+    sweep does not lock every header in the table."""
+    zero, orphan = "b" * 64, "c" * 64
+    cur = _SweepCursor(zero=[zero], orphans=[orphan])
     store, _ = _sweeper(cur)
     await store.sweep_orphan_attachments(older_than=1.0)
     deletes = [sql for sql in cur.executed if sql.startswith("DELETE")]
-    assert [sql.split(" ")[2] for sql in deletes] == ["attachment", "attachment_chunk"]
-    assert "FROM attachment a WITH (HOLDLOCK)" in deletes[1]
+    assert [sql.split(" ")[2] for sql in deletes] == [
+        "attachment",
+        "attachment_chunk",
+        "attachment_chunk",
+    ]
+    assert all("FROM attachment WITH (HOLDLOCK) WHERE id=?)" in sql for sql in deletes[1:])

@@ -13868,27 +13868,38 @@ class SqlServerStore(ServerCipherWalk):
                     f"DELETE FROM attachment OUTPUT deleted.id WHERE refcount<=0{aged}", *aged_args
                 )
                 headers = {str(r[0]) for r in await cur.fetchall()}
-                # Reclaim every header-less chunk: those of the headers just deleted, and any left by an
-                # incomplete write. HOLDLOCK makes the header probe a locking read. Under RCSI a plain
-                # subquery reads a statement snapshot, while the DELETE's own scan of attachment_chunk
-                # reads the latest committed rows, so a put that committed its header and chunks during
-                # this statement had its chunks deleted under a header the snapshot could not see: a
-                # stored document that reads back empty (BACKLOG #5696). The probe now waits on a put's
-                # uncommitted header, and its range lock holds off a header insert until this commits.
-                # A sibling ingress that holds one header's lock and increfs a header deleted above
-                # can deadlock with this probe; SQL Server then rolls one of the two back, and either
+                # Reclaim every header-less chunk group: those of the headers just deleted, and any
+                # left by an incomplete write. A plain read names the candidates; it sees this
+                # transaction's own deletes. Each is then deleted with a locking probe of its own
+                # header. Under RCSI a plain subquery reads a statement snapshot, while a DELETE's
+                # scan of attachment_chunk reads the latest committed rows, so one statement over
+                # every group deleted the chunks of a put that committed during it, under a header
+                # the snapshot could not see: a stored document that reads back empty (BACKLOG
+                # #5696). HOLDLOCK on one key waits on a put's uncommitted header and holds off its
+                # insert until this commits, and locks the range around that key only. A sibling
+                # ingress that holds a header's lock and increfs a header deleted above can still
+                # deadlock with a probe; SQL Server then rolls one of the two back, and either
                 # failure is raised to its caller.
                 await cur.execute(
-                    "DELETE FROM attachment_chunk OUTPUT deleted.attachment_id WHERE NOT EXISTS"
-                    " (SELECT 1 FROM attachment a WITH (HOLDLOCK)"
-                    " WHERE a.id = attachment_chunk.attachment_id)"
+                    "SELECT DISTINCT attachment_id FROM attachment_chunk"
+                    " WHERE attachment_id NOT IN (SELECT id FROM attachment)"
                 )
-                groups = {str(r[0]) for r in await cur.fetchall()}
+                candidates = sorted(str(r[0]) for r in await cur.fetchall())
+                groups: set[str] = set()
+                for ref in candidates:
+                    await cur.execute(
+                        "DELETE FROM attachment_chunk OUTPUT deleted.attachment_id"
+                        " WHERE attachment_id=? AND NOT EXISTS"
+                        " (SELECT 1 FROM attachment WITH (HOLDLOCK) WHERE id=?)",
+                        (ref, ref),
+                    )
+                    if await cur.fetchall():
+                        groups.add(ref)
                 await self._commit(conn)
             except Exception:
                 await conn.rollback()
                 raise
-        # A header-less group not among the headers deleted above is an incomplete write.
+        # A group reclaimed that is not among the headers deleted above is an incomplete write.
         incomplete = len(groups - headers)
         reclaimed = len(headers) + incomplete
         if reclaimed:

@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 
+from messagefoundry.store import row_seal
 from messagefoundry.store.crypto import generate_key, make_cipher
 from messagefoundry.store.postgres import PostgresStore
 from messagefoundry.store.sqlserver import SqlServerStore
@@ -257,3 +258,43 @@ async def test_a_server_read_decrypts_off_the_event_loop(make: Any) -> None:
     store._cipher = _Recording()
     assert await _read(store, REF) == CHUNKS
     assert seen and loop_thread not in seen
+
+
+@pytest.mark.parametrize("make", _SERVERS)
+async def test_a_read_that_reaches_the_length_on_a_full_page_stops(make: Any) -> None:
+    """A document that fills its last page whole takes no further, empty, page read."""
+    chunks = CHUNKS[: 2 * ATTACHMENT_READ_PAGE]
+    db = _Chunks(chunks)
+    assert await _read(make(db), REF) == chunks
+    assert db.pages == 2
+
+
+@pytest.mark.parametrize("make", _SERVERS)
+async def test_rows_past_the_header_length_are_refused_at_once(make: Any) -> None:
+    """Chunks that pass the header's ``total_bytes`` raise at the chunk that passes it, so the
+    rows past it are not all read and held first."""
+    db = _Chunks(CHUNKS)
+    db.total = len(CHUNKS[0])
+    with pytest.raises(KeyError, match="damaged"):
+        await _read(make(db), REF)
+    assert db.pages == 1
+
+
+@pytest.mark.parametrize("make", _SERVERS)
+async def test_a_transit_read_decrypts_on_a_transit_pool(make: Any) -> None:
+    """A cipher that makes a network round trip per call decrypts on a Transit pool thread, not
+    on asyncio's default executor, which has no drain at stop (BACKLOG #3929)."""
+    names: list[str] = []
+    store = make(_Chunks(CHUNKS))
+    inner = store._cipher
+
+    class _Network:
+        blocks_on_io = True
+
+        def decrypt(self, stored: str, *, aad: bytes | None = None) -> str:
+            names.append(threading.current_thread().name)
+            return str(inner.decrypt(stored, aad=aad))
+
+    store._cipher = _Network()
+    assert await _read(store, REF) == CHUNKS
+    assert names and all(n.startswith(f"{row_seal.TRANSIT_BULK_THREAD_PREFIX}_") for n in names)
