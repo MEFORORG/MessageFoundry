@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import errno
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -426,6 +427,93 @@ def test_an_unresolvable_range_says_so_in_the_report(
     # failure. Only the narrowing is unavailable, and it must say so rather than print a zero.
     assert code == EXIT_OK, out
     assert "GIT WOULD NOT ANSWER" in out, out
+
+
+def _git_in(root: Path, *args: str) -> None:
+    # A fixed identity and no user config, so the fixture commits on any runner.
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@invalid",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
+def _repo_with_a_rename(root: Path) -> None:
+    """``engine_module.py`` committed at tag ``base``, then renamed to ``moved_module.py``."""
+    _git_in(root, "init", "-q")
+    _git_in(root, "add", "engine_module.py")
+    _git_in(root, "commit", "-q", "-m", "base")
+    _git_in(root, "tag", "base")
+    _git_in(root, "mv", "engine_module.py", "moved_module.py")
+    _git_in(root, "commit", "-q", "-m", "rename")
+
+
+def test_a_renamed_file_attributes_its_old_path_to_the_range(tree: tuple[Path, Path]) -> None:
+    """RED when: rename detection is on. A rename then lists only its NEW path, so an anchor still
+    citing the old path -- the anchor this range broke -- is never attributed to the range."""
+    root, _ = tree
+    _repo_with_a_rename(root)
+    changed = changed_paths(root, "base")
+    assert changed is not None
+    assert "engine_module.py" in changed, changed
+    assert "moved_module.py" in changed, changed
+
+
+#: Every line a run may print, as a full-line pattern, one per kind the disclosure rule in
+#: ``anchor_report.py`` allows. A line matching none of them is a new output kind, and the rule's
+#: list has to be re-read before this set grows.
+_PATH = r"\S.*"
+_ALLOWED_LINES = (
+    r"# asvs-anchor-report scorecard=sha256:[0-9a-f]{16} engine=(?:[0-9a-f]{12}|unresolved)",
+    r"ASVS anchor report -- does each citation still reach the code it names\?",
+    rf"  scorecard          : {_PATH}",
+    rf"  engine root        : {_PATH}",
+    r"  anchors examined   : \d+",
+    r"  resolving          : \d+",
+    r"  NOT RESOLVING      : \d+",
+    r"    file missing     : \d+ \(the cited file is not in this tree\)",
+    r"    token gone       : \d+ \(file is here, the quoted text is not\)",
+    r"    ambiguous        : \d+ \(occurs more than once, so it locates nothing\)",
+    r"  changed since      : \S+ \(\d+ path\(s\) in the range\)",
+    r"  changed since      : \S+ -- GIT WOULD NOT ANSWER, so the narrowing below is absent rather "
+    r"than empty",
+    r"  NOT RESOLVING in a file THIS range touched : \d+ of \d+ affected file\(s\)",
+    r"",
+    r"files carrying at least one anchor that no longer resolves \(\d+\):",
+    r"  +\d+  \S+",
+    r"REPORTED, NOT REPAIRED\. A vanished token has four causes .*",
+    r"NOTE: git could not resolve \S+\.\.\.HEAD in .+, so the changed-file narrowing is UNKNOWN "
+    r"rather than empty\.",
+)
+
+
+@pytest.mark.parametrize("since", ["base", "no-such-ref"])
+def test_every_output_line_is_a_kind_the_disclosure_rule_allows(
+    tree: tuple[Path, Path], capsys: pytest.CaptureFixture[str], since: str
+) -> None:
+    """RED when: a run prints a line of a kind the disclosure rule does not list. Both the
+    narrowed report and the unresolvable range, with a finding, so every summary row appears."""
+    root, record = tree
+    _repo_with_a_rename(root)
+    code, out = _run(
+        ["--scorecard", str(record), "--root", str(root), "--changed-since", since], capsys
+    )
+    assert code == EXIT_OK, out
+    assert "files carrying at least one anchor" in out, out  # the per-file rows were printed
+    allowed = [re.compile(p) for p in _ALLOWED_LINES]
+    stray = [line for line in out.splitlines() if not any(p.fullmatch(line) for p in allowed)]
+    assert not stray, f"output kinds the disclosure rule does not list: {stray}"
 
 
 def _assert_instrument_refusal(code: int, out: str, exc_name: str) -> None:

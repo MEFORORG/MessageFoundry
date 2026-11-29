@@ -123,9 +123,18 @@ class AnchorOutcome:
 #: THE DISCLOSURE RULE, stated once where the type is defined. The ASVS VOCABULARY is public: anchor,
 #: scorecard, verifier, stale. The CONTENT is not. A path-to-requirement map enumerates what is
 #: covered over a closed domain, so publishing it hands out the gaps by subtraction. This module
-#: therefore never reports a requirement identifier, a verdict, or a coverage figure -- and there is
-#: deliberately no flag to opt back in, because the safe place to read per-row detail is the
-#: verifier, run where the record lives.
+#: therefore prints only: its own fixed text; counts; file paths (the ``--scorecard`` and ``--root``
+#: arguments as given, and each cited path that no longer resolves); the scorecard's sha256 content
+#: digest, cut to 16 hex digits; the engine's HEAD commit SHA, cut to 12, or the word "unresolved";
+#: the ``--changed-since`` argument as given; exception class names; code locations as
+#: ``file:function:line``, with a count of frames dropped; and argparse's own usage, help and error
+#: text, which can echo a command-line argument. Never a requirement identifier, a verdict, a
+#: coverage figure or an exception message. There is deliberately no flag to opt back in, because
+#: the safe place to read per-row detail is the verifier, run where the record lives. An exception
+#: that is not an ``Exception``, such as ``KeyboardInterrupt``, escapes the guard in :func:`main`,
+#: and the interpreter prints its traceback, outside this list.
+#: ``test_every_output_line_is_a_kind_the_disclosure_rule_allows`` pins the report's lines and the
+#: git NOTE line; it does not pin the refusal lines or argparse's text.
 #:
 #: THE RULE COVERS ERROR PATHS, which is where output stops being reviewed and where this module has
 #: already lost it once. See :func:`_refuse_unreadable`.
@@ -205,8 +214,11 @@ def changed_paths(root: Path, since: str) -> set[str] | None:
     resolved and touched nothing; None means the question was never answered. Reporting "no anchors
     in the changed files" off a failed ``git diff`` is the same clean-looking zero this whole module
     exists to refuse, and it is the cheaper mistake to make because the output looks identical.
+
+    ``--no-renames`` because a rename lists only its NEW path, and an anchor that still cites the
+    old one is exactly the anchor this range broke.
     """
-    proc = _git(root, "diff", "--name-only", f"{since}...HEAD")
+    proc = _git(root, "diff", "--no-renames", "--name-only", f"{since}...HEAD")
     if proc.returncode != 0:
         return None
     return {line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip()}
