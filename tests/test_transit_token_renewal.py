@@ -25,6 +25,7 @@ import time
 from typing import Any
 
 import pytest
+import requests
 from hvac.exceptions import Forbidden  # type: ignore[import-untyped]
 
 from messagefoundry.config.settings import ServiceSettings, StoreSettings
@@ -580,6 +581,149 @@ def test_a_wait_past_the_platform_timeout_limit_does_not_end_the_thread(
         renewal.stop()
         thread.join(timeout=5)
     assert not thread.is_alive() and len(steps) == 1
+
+
+# --- round 3 findings 1 to 5 ----------------------------------------------------------------------
+
+
+def test_a_lookup_reply_that_leaves_out_renewable_is_renewed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Red before round 4: a lookup reply with no ``renewable`` read as not renewable, so the token
+    was never renewed and lapsed. It is now read as the renew path reads its own reply."""
+    _, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=True)
+    monkeypatch.setattr(token, "lookup_self", lambda: {"data": {"ttl": 100}})
+    assert renewal.step() == 50
+    assert not renewal._lookup_due
+    token.clock.now += 50
+    assert renewal.step() == 50
+    assert token.renewals == 1
+
+
+def _lookup_forbidden(token: _Token) -> dict[str, int]:
+    """Make ``token`` lack the lookup-self capability: every lookup draws Vault's 403."""
+    calls = {"n": 0}
+
+    def refused() -> dict[str, Any]:
+        calls["n"] += 1
+        raise _Forbidden(f"permission denied {_REPLY_CANARY}")
+
+    token.lookup_self = refused  # type: ignore[method-assign]
+    return calls
+
+
+def test_a_token_without_lookup_self_is_renewed_with_renew_self_and_reported_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Red before round 4: a token with renew-self but not lookup-self was never renewed and drew
+    a 403 at every retry. It is now renewed, with one ERROR naming the capability."""
+    caplog.set_level(logging.WARNING, logger=crypto_transit.log.name)
+    cipher, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=True)
+    lookups = _lookup_forbidden(token)
+    assert renewal.step() == 50  # the 403, then the renewal at once
+    for _ in range(4):
+        token.clock.now += 50
+        assert renewal.step() == 50
+    assert lookups["n"] == 1, "a token without lookup-self was looked up again"
+    assert token.renewals == 5
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1 and "read on auth/token/lookup-self" in errors[0]
+    _assert_no_secret_logged(caplog)
+    assert cipher.decrypt(cipher.encrypt("value")) == "value"
+    # With no lookup, the renewal refused past the expiry is what reads the token as lapsed.
+    monkeypatch.setattr(token, "renew_self", lambda: (_ for _ in ()).throw(_Forbidden("no")))
+    token.clock.now += 200
+    renewal.step()
+    assert renewal.expired and lookups["n"] == 1
+
+
+def test_a_token_without_lookup_self_or_renew_self_stops_with_one_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, logger=crypto_transit.log.name)
+    _, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=True)
+    lookups = _lookup_forbidden(token)
+    monkeypatch.setattr(token, "renew_self", lambda: (_ for _ in ()).throw(_Forbidden("no")))
+    assert renewal.step() is None  # the thread ends rather than draw a 403 at every retry
+    assert lookups["n"] == 1
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert "auth/token/lookup-self" in errors[0] and "auth/token/renew-self" in errors[0]
+    _assert_no_secret_logged(caplog)
+
+
+def test_a_lookup_refused_then_an_outage_on_the_renewal_is_tried_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, renewal, token, _ = _cipher(monkeypatch, ttl=100, renewable=True)
+    _lookup_forbidden(token)
+    down = requests.exceptions.ConnectionError()
+    monkeypatch.setattr(token, "renew_self", lambda: (_ for _ in ()).throw(down))
+    assert renewal.step() == crypto_transit._RENEW_RETRY_S
+    assert not renewal._renew_only and not renewal.expired
+
+
+def test_a_backward_step_of_the_wall_clock_does_not_delay_the_renewal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Red before round 4: the schedule ran on ``time.time``, so a wall clock stepped back by an
+    hour put the renewal an hour past Vault's expiry. It now runs on a monotonic clock."""
+    vault_clock = _Clock()
+    token = _Token(vault_clock, ttl=100, renewable=True)
+    transit = _ExpiringTransit(token)
+    wall = {"now": 1_000_000.0}
+    monkeypatch.setattr(time, "time", lambda: wall["now"])
+    renewal = crypto_transit._TokenRenewal(lambda: _Client(transit))
+    assert renewal.step() == 50
+    wall["now"] -= 3600  # the host's clock is stepped back an hour
+    assert renewal._expires_at is not None
+    assert renewal._expires_at - renewal._clock() <= 100, "the renewal moved past the expiry"
+
+
+def test_a_renewal_thread_that_cannot_start_keeps_its_own_text_through_the_store_build(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Red before round 4: ``build_store_cipher`` replaced the refusal with its fixed text for a
+    Transit build failure, which sends an operator to the Vault address, token and key."""
+    from messagefoundry.store.base import build_store_cipher
+
+    monkeypatch.setattr(crypto_transit, "_RENEW_IN_BACKGROUND", True)
+
+    def refuse(self: object, owner: object) -> None:
+        raise RuntimeError("can't create new thread")
+
+    monkeypatch.setattr(crypto_transit._TokenRenewal, "start", refuse)
+    _use_fake(monkeypatch)
+    with pytest.raises(KeyProviderError) as refusal:
+        build_store_cipher(StoreSettings(cipher_provider="vault_transit"))
+    assert "could not start the store Vault token renewal thread" in str(refusal.value)
+    assert "MEFOR_STORE_VAULT_ADDR" not in str(refusal.value)
+
+
+def test_a_failed_error_log_does_not_silence_the_next_try(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Red before round 4: the rate limit took its slot before the log call, so an ERROR whose
+    log call raised silenced that failure for the whole interval."""
+    caplog.set_level(logging.WARNING, logger=crypto_transit.log.name)
+    _, renewal, token, _ = _cipher(monkeypatch, ttl=10_000, renewable=True)
+    renewal.step()
+    real = crypto_transit.log.error
+    calls = {"n": 0}
+
+    def flaky(*args: Any, **kwargs: Any) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("handler down")
+        real(*args, **kwargs)
+
+    monkeypatch.setattr(crypto_transit.log, "error", flaky)
+    monkeypatch.setattr(token, "renew_self", lambda: (_ for _ in ()).throw(ConnectionError()))
+    token.clock.now += 5_000
+    renewal.step()  # its ERROR fails to log
+    renewal.step()  # the same failure, within the interval: logged now
+    errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1 and "renewal failed (ConnectionError)" in errors[0]
 
 
 # --- the privilege check ---------------------------------------------------------------------------

@@ -52,6 +52,7 @@ import base64
 import contextlib
 import logging
 import queue
+import sys
 import threading
 import time
 import weakref
@@ -735,14 +736,27 @@ def _int_field(mapping: object, key: str) -> int | None:
 
 
 def _renewable(mapping: object) -> bool:
-    """Whether a Vault token reply says ``renewable: true``; anything else reads as not renewable."""
-    return isinstance(mapping, Mapping) and mapping.get("renewable") is True
+    """Whether a Vault token reply leaves the token renewable: only ``renewable: false`` says it is
+    not. A reply that leaves the flag out, as a trimmed body could, is read as renewable, so the
+    renewal is attempted, as the renew path reads its own reply; a token Vault will not renew then
+    fails that renewal, which is logged at ERROR, rather than lapsing unrenewed."""
+    return not (isinstance(mapping, Mapping) and mapping.get("renewable") is False)
 
 
-def _log_error(build: _WarningParts) -> None:
+def _monotonic_clock() -> Callable[[], float]:
+    """The clock the renewal is scheduled on: a monotonic clock, so a step of the wall clock,
+    backward or forward, cannot move a renewal past the token's expiry. Where the platform has one
+    (Linux), the monotonic clock that also counts the time the host or VM was suspended, since
+    Vault counts a token's TTL through a suspension; elsewhere ``time.monotonic``."""
+    if sys.platform == "linux":
+        return lambda: time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic
+
+
+def _log_error(build: _WarningParts) -> bool:
     """``log.error(*build())`` under :func:`_warn_quietly`'s guard, so a failing log handler
-    cannot end the renewal thread."""
-    _warn_quietly(build, stacklevel=3, error=True)
+    cannot end the renewal thread; whether the log call returned without raising."""
+    return _warn_quietly(build, stacklevel=3, error=True)
 
 
 class _TokenRenewal:
@@ -773,16 +787,18 @@ class _TokenRenewal:
     its 403, the token is read as lapsed, that is logged at ERROR, and :meth:`check` then refuses
     every Transit call with :class:`StoreVaultTokenExpired`. Any other lookup failure, an outage
     among them, is logged and retried and refuses nothing. Lookups go on at the retry interval, and
-    one that answers with a TTL again lifts the refusal. The thread stops when the cipher is
+    one that answers with a TTL again lifts the refusal. A lookup refused with its 403 while the
+    token is not read as lapsed is a token without the lookup-self capability:
+    :meth:`_lookup_refused` renews it instead, or stops, logging it once at ERROR either way. The
+    schedule runs on a monotonic clock (:func:`_monotonic_clock`). The thread stops when the cipher is
     collected, or on :meth:`stop`; no store close stops it, because stores can share a cipher."""
 
     def __init__(
         self, client_factory: Callable[[], Any], *, clock: Callable[[], float] | None = None
     ) -> None:
         self._client_factory = client_factory
-        # Wall-clock time, because Vault counts a token's TTL on its own clock: a monotonic clock
-        # does not advance while a host or VM is suspended.
-        self._clock = time.time if clock is None else clock
+        # Monotonic, so a wall-clock step cannot delay a renewal past the expiry (_monotonic_clock).
+        self._clock = _monotonic_clock() if clock is None else clock
         self._stop = threading.Event()
         #: When the token lapses unless renewed, as last read, on ``clock``; ``None`` until read.
         self._expires_at: float | None = None
@@ -790,6 +806,8 @@ class _TokenRenewal:
         self._lookup_due = True
         #: The lease the last renewal granted, so a shorter one (the max TTL near) is reported.
         self._last_lease: int | None = None
+        #: The token lacks ``auth/token/lookup-self`` but renews, so every step renews instead.
+        self._renew_only = False
         #: Set by the renewal thread once Vault refused a lookup past the expiry; read by
         #: :meth:`check`.
         self.expired = False
@@ -798,13 +816,14 @@ class _TokenRenewal:
 
     def _error(self, key: tuple[str, str], build: _WarningParts) -> None:
         """Log ``build`` at ERROR unless ``key`` was logged in the last
-        :data:`_RENEW_ERROR_INTERVAL_S`. Only one thread steps a renewal, so no lock is taken."""
+        :data:`_RENEW_ERROR_INTERVAL_S`. The slot is taken only once the log call returned, so a
+        failed log silences no later try. Only one thread steps a renewal, so no lock is taken."""
         now = time.monotonic()
         last = self._errors_at.get(key)
         if last is not None and now - last < _RENEW_ERROR_INTERVAL_S:
             return
-        self._errors_at[key] = now
-        _log_error(build)
+        if _log_error(build):
+            self._errors_at[key] = now
 
     def _step_fault(self, name: str) -> None:
         """Log, by class name alone, a fault a step raised past its own handlers."""
@@ -866,7 +885,7 @@ class _TokenRenewal:
         try:
             now = self._clock()
             lapsed = self._expires_at is not None and now >= self._expires_at
-            if self._lookup_due or lapsed:
+            if not self._renew_only and (self._lookup_due or lapsed):
                 return self._lookup(client, now)
             return self._renew(client, now)
         finally:
@@ -884,8 +903,13 @@ class _TokenRenewal:
             response: Any = client.auth.token.lookup_self()
         except Exception as exc:  # noqa: BLE001 -- logged by class; tried again
             kind = type(exc)
-            if self._expires_at is not None and now >= self._expires_at and is_vault_forbidden(exc):
+            past = self._expires_at is not None and now >= self._expires_at
+            if past and is_vault_forbidden(exc):
                 self._lapsed(kind)
+            elif is_vault_forbidden(exc):
+                # A 403 before the expiry, or before any is known, is a token without the
+                # lookup-self capability, not a lapsed one: renew instead of looking up again.
+                return self._lookup_refused(client, now)
             else:
                 self._error(
                     ("lookup", kind.__name__),
@@ -924,11 +948,57 @@ class _TokenRenewal:
             return None  # no TTL: the token does not expire, so nothing is left to do
         return self._schedule(now, ttl, _renewable(data))
 
+    def _lookup_refused(self, client: Any, now: float) -> float | None:
+        """A lookup Vault refused with its 403 while the token is not read as lapsed: the token
+        lacks ``auth/token/lookup-self``. A renewal is tried at once. When it renews, the token is
+        renewed from then on without lookups, and that is logged at ERROR once. When it fails for
+        a reason other than an outage, the renewal stops, logged at ERROR once with the capability
+        and the remedy, rather than draw a 403 at every retry. An outage is logged and retried."""
+        try:
+            renewed: Any = client.auth.token.renew_self()
+        except Exception as exc:  # noqa: BLE001 -- logged by class
+            kind = type(exc)
+            if is_vault_unavailable(exc):
+                self._error(
+                    ("lookup refused", kind.__name__),
+                    lambda: (
+                        "store Vault token: lookup-self was refused and renew-self could not "
+                        "reach Vault (%s); tried again",
+                        kind.__name__,
+                    ),
+                )
+                self._lookup_due = True
+                return self._retry_wait(now)
+            _log_error(
+                lambda: (
+                    "store Vault token: lookup-self was refused (Forbidden) and renew-self failed "
+                    "(%s), so the token is not renewed and lapses at its TTL; grant the token's "
+                    "policy read on auth/token/lookup-self, and update on auth/token/renew-self "
+                    "for a renewable token, then open the store again",
+                    kind.__name__,
+                )
+            )
+            return None
+        self._renew_only = True
+        _log_error(
+            lambda: (
+                "store Vault token: lookup-self was refused (Forbidden), so the token is renewed "
+                "with renew-self without lookups, and a lapse is read only from a refused "
+                "renewal; grant the token's policy read on auth/token/lookup-self",
+            )
+        )
+        return self._renewed(renewed, now)
+
     def _renew(self, client: Any, now: float) -> float | None:
         try:
             response: Any = client.auth.token.renew_self()
         except Exception as exc:  # noqa: BLE001 -- logged by class; tried again
             kind = type(exc)
+            lapsed = self._expires_at is not None and now >= self._expires_at
+            if self._renew_only and lapsed and is_vault_forbidden(exc):
+                # No lookup confirms a lapse for this token, so the refused renewal does.
+                self._lapsed(kind)
+                return self._retry_wait(now)
             left = 0 if self._expires_at is None else int(self._expires_at - now)
             self._error(
                 ("renew", kind.__name__),
@@ -940,6 +1010,15 @@ class _TokenRenewal:
                 ),
             )
             return self._retry_wait(now)
+        return self._renewed(response, now)
+
+    def _renewed(self, response: Any, now: float) -> float | None:
+        """Read a renew-self reply: the wait before the next step."""
+        if self.expired:  # only a renew-only token is read as lapsed on a renewal; lift it
+            self.expired = False
+            _warn_quietly(
+                lambda: ("store Vault token answers renew-self again; Transit calls resume",)
+            )
         auth = response.get("auth") if isinstance(response, Mapping) else None
         lease = _int_field(auth, "lease_duration")
         if lease is None or lease <= 0:
@@ -2058,10 +2137,15 @@ def build_transit_cipher(
         try:
             renewal.start(cipher)  # its first lookup runs on that thread, not here
         except RuntimeError as exc:  # no thread could be made: fail closed, as a build failure
-            raise KeyProviderError(
+            # Recorded as the engine's own, so build_store_cipher raises it with this text rather
+            # than its fixed text for a Transit build failure, which names the Vault settings.
+            from messagefoundry.store.base import _recorded  # noqa: PLC0415 -- base imports this
+
+            text = (
                 f"[store].cipher_provider={PROVIDER_NAME!r} could not start the store Vault token "
                 f"renewal thread: {type(exc).__name__}."
-            ) from exc
+            )
+            raise _recorded(KeyProviderError(text), text) from exc
     return cipher
 
 
