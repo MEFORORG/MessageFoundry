@@ -1462,7 +1462,8 @@ try {
     #
     # There is deliberately no age threshold. Age measures how long the work has run, not whether
     # anyone is still doing it -- the error claim.ps1 records having fixed.
-    foreach ($cf in @(Get-ChildItem -LiteralPath $claimingDir -Filter *.json -EA SilentlyContinue)) {
+    # A wake skips it: it reports no stranded counters, and the next ordinary drain runs it.
+    foreach ($cf in @(if (-not $Wake) { Get-ChildItem -LiteralPath $claimingDir -Filter *.json -EA SilentlyContinue })) {
         $cp = Split-MailFileName -Name $cf.Name
         if (-not $cp) {
             # A file in claiming/ whose name we did not mint is not ours to move, and building a path
@@ -2190,10 +2191,7 @@ try {
 }
 catch {
     # Fail open. A broken mailbox must never be able to break a turn. A wake already written still
-    # exits 2, so the watcher delivers what went out.
-    if ($script:WakeEmitted) { exit 2 }
-    exit 0
+    # exits 2 below, so the watcher delivers what went out.
 }
 # Exit 2 says a wake was written; the watcher forwards it, and that pair is the rewake.
-if ($script:WakeEmitted) { exit 2 }
-exit 0
+exit $(if ($script:WakeEmitted) { 2 } else { 0 })

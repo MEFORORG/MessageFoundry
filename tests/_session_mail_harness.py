@@ -370,9 +370,9 @@ def receipts(repo: Path) -> list[str]:
     return sorted(p.name for p in d.glob("*.json")) if d.is_dir() else []
 
 
-def box_files(repo: Path, key: str, sub: str) -> list[str]:
+def box_files(repo: Path, key: str, sub: str, pattern: str = "*.json") -> list[str]:
     d = mail_root(repo) / "box" / key / sub
-    return sorted(p.name for p in d.glob("*.json")) if d.is_dir() else []
+    return sorted(p.name for p in d.glob(pattern)) if d.is_dir() else []
 
 
 def tree(root: Path) -> set[str]:
