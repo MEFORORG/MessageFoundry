@@ -7,8 +7,11 @@ Deterministic + cross-platform (used instead of ``semgrep --test``, which crashe
 path-pairing): scan the annotated fixtures and assert that every rule fires EXACTLY on the lines its
 ``# ruleid:`` annotations name and nowhere else, so an ``# ok`` case (at least ``log.debug`` /
 ``msg.control_id`` / parameterized ``db_lookup``) that fires fails it, and that the per-rule totals
-match the pinned counts. A non-empty semgrep ``errors`` array fails it too, since a rule semgrep could
-not load still yields parseable JSON. Requires ``semgrep`` on PATH; run in the security.yml semgrep
+match the pinned counts. A hit is anchored by (rule id, file name, line), so a miss offset by an
+extra hit elsewhere fails it. It fails closed on the run itself too, at least on a non-zero semgrep
+exit code, stdout that is not a JSON object, a non-empty ``errors`` array, a payload with no
+``errors`` or ``results`` list, and a result it cannot read, since none of those is a run that
+analysed what the annotations describe. Requires ``semgrep`` on PATH; run in the security.yml semgrep
 job.
 """
 
@@ -21,7 +24,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -48,6 +51,8 @@ def main() -> int:
         shutil.copy(_FIXTURE, Path(tmp) / _FIXTURE.name)
         # nosec B603 B607 - fixed argv, no shell. The `noqa` covers ruff's copy of these rules; bandit
         # does not read noqa, so both annotations are needed now that CI scans scripts/ too.
+        # No `--error` in this argv, so semgrep exits 0 with findings present, and any other exit
+        # code is an error exit. Exit 1 means findings only under `--error`, which is not passed.
         proc = subprocess.run(  # noqa: S603 — fixed args, no shell  # nosec B603 B607
             ["semgrep", "--config", str(_RULES), "--json", "--metrics", "off", tmp],  # noqa: S607
             capture_output=True,
@@ -59,6 +64,12 @@ def main() -> int:
     except json.JSONDecodeError:
         payload = None
     failure = check(payload, read_fixture())
+    if proc.returncode != 0:
+        # BACKLOG #5463: parseable JSON from an error exit is not a clean run. Named first, so a
+        # partial run's missing hits are not read as a rule regression.
+        failure = "semgrep exited non-zero, so its results prove nothing" + (
+            f"; the payload also fails: {failure}" if failure is not None else ""
+        )
     if failure is not None:
         failure += f" (rc={proc.returncode}):\n{proc.stderr[:2000]}"
         print(failure, file=sys.stderr)
@@ -79,16 +90,21 @@ def check(payload: object, fixture: str) -> str | None:
     if not isinstance(payload, dict):
         return "semgrep produced no JSON object"
     errors = payload.get("errors")
+    if not isinstance(errors, list):
+        # A missing or non-list `errors` is a payload this gate cannot read as error-free, and a
+        # falsy stand-in such as `{}` must not read as "no errors" (BACKLOG #5463).
+        return f"semgrep produced no JSON errors list: {json.dumps(errors)[:200]}"
     if errors:
         return f"semgrep reported errors, so its results prove nothing: {json.dumps(errors)[:2000]}"
     results = payload.get("results")
     if not isinstance(results, list):
         return "semgrep produced no JSON results"
-    # Every finding must sit on the line its `# ruleid:` annotation names, checked first so a failure
-    # names the line. Equal counts alone could hide a miss offset by an over-match elsewhere.
-    want, _ok = annotated_findings(fixture)
+    # Every finding must sit in the fixture, on the line its `# ruleid:` annotation names, checked
+    # first so a failure names the file and line. Equal counts alone could hide a miss offset by an
+    # over-match elsewhere. The file is read by name: the scan's temp directory holds only the copy.
+    want = {(rule, _FIXTURE.name, line) for rule, line in annotated_findings(fixture)[0]}
     try:
-        hit = {(_rule(r), int(r["start"]["line"])) for r in results}
+        hit = {_hit(r) for r in results}
     except (KeyError, TypeError, ValueError) as exc:
         return f"semgrep produced a result this gate cannot read: {exc!r}"
     if hit != want:
@@ -105,6 +121,16 @@ def check(payload: object, fixture: str) -> str | None:
 def _rule(result: dict[str, Any]) -> str:
     """A finding's rule id without the path prefix semgrep puts on ``check_id``."""
     return str(result["check_id"]).split(".")[-1]
+
+
+def _hit(result: dict[str, Any]) -> tuple[str, str, int]:
+    """A finding's (rule id, file name, line). PureWindowsPath splits on both separators, so the name
+    reads the same whatever separator semgrep prints. A line that is not an int (a float, a bool, a
+    numeric string) is a result this gate cannot read, not one to coerce onto an annotated line."""
+    line = result["start"]["line"]
+    if type(line) is not int:
+        raise ValueError(f"line {line!r} is not an int")
+    return _rule(result), PureWindowsPath(str(result["path"])).name, line
 
 
 def read_fixture() -> str:
