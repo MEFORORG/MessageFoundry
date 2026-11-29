@@ -26,8 +26,9 @@ from messagefoundry.transports.smart import (
 
 _TOKEN_URL = "https://auth.example.com/token"
 
-#: Each would build a provider whose every token request then failed; positive_seconds and
-#: float_setting in messagefoundry/transports/base.py say why.
+#: Each would build a provider whose every token request then failed: urllib reads a zero timeout
+#: as a non-blocking socket and refuses a negative one, and socket.settimeout raises on nan
+#: (ValueError) and on an infinity (OverflowError).
 _BAD = [
     pytest.param(0, id="zero"),
     pytest.param(-1.5, id="negative"),
@@ -85,7 +86,8 @@ def test_a_token_hop_built_directly_refuses_a_bad_timeout(
     match = rf"^{label} token endpoint timeout_seconds .*\(value withheld"
     with pytest.raises(error, match=match) as ei:
         build(ec_pem, bad)
-    # Withheld, and raised outside the except block, so no chained exception carries it either.
+    # The value's repr is absent, and the refusal is raised outside the except block, so no
+    # chained exception carries it either.
     assert not re.search(rf"(?<![\w-]){re.escape(repr(bad))}(?!\w)", str(ei.value))
     assert ei.value.__cause__ is None and ei.value.__context__ is None
 
@@ -117,8 +119,10 @@ def test_the_smart_settings_reader_refuses_an_infinite_timeout(bad: Any) -> None
     # negatives on this reader are pinned in tests/test_cap_setting_spellings.py. The reader checks
     # the timeout before it loads the key, so no real key is needed here.
     settings = {**_SMART_SETTINGS, "smart_private_key": "unused", "smart_timeout_seconds": bad}
-    with pytest.raises(ValueError, match=r"^SMART smart_timeout_seconds .*\(value withheld"):
+    with pytest.raises(ValueError, match=r"^SMART smart_timeout_seconds .*\(value withheld") as ei:
         token_provider_from_settings(settings)
+    assert not re.search(rf"(?<![\w-]){re.escape(str(bad))}(?!\w)", str(ei.value))
+    assert ei.value.__cause__ is None and ei.value.__context__ is None
 
 
 def test_control_the_smart_settings_reader_builds_a_positive_timeout(ec_pem: str) -> None:
