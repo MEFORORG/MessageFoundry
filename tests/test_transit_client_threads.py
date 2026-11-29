@@ -703,3 +703,94 @@ def test_a_vault_that_never_answers_ends_in_the_timeout_as_an_outage() -> None:
         assert time.monotonic() - began < 10
     finally:
         listener.close()
+
+
+class _PooledConn:
+    """A stand-in for a urllib3 connection that records whether it was closed."""
+
+    def __init__(self) -> None:
+        self.closed = 0
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+class _RaisingConn(_PooledConn):
+    def close(self) -> None:
+        super().close()
+        raise OSError("synthetic: the socket would not close")
+
+
+@_vault_extra
+@pytest.mark.usefixtures("_no_proxy")
+def test_close_closes_the_idle_connections_of_another_threads_client() -> None:
+    """BACKLOG #5963, #8288 item 1. A store close, on one thread, closes the connections idle in
+    another thread's pools, and leaves alone a connection that thread has checked out, that
+    thread's session and its pools. Red on the previous head: the idle connections stay open until
+    the worker's next Transit request or its exit."""
+    from messagefoundry.store import keyprovider_vault
+
+    url = "https://vault.example.test:8200"
+
+    def build() -> Any:
+        return keyprovider_vault._build_client(url, _TOKEN, revocation_attested=True)
+
+    cipher = TransitCipher(build(), _KEY_NAME, client_factory=build)
+    held: list[Any] = []
+    idle, raising, busy = _PooledConn(), _RaisingConn(), _PooledConn()
+
+    def park() -> None:
+        client = cipher._client
+        pool = client.adapter.session.get_adapter(url).poolmanager.connection_from_url(url)
+        size = pool.pool.qsize()
+        slots = [pool.pool.get(block=False) for _ in range(2)]
+        assert slots == [None, None]  # empty slots, as urllib3 fills a new pool
+        for conn in (idle, raising):
+            pool.pool.put(conn, block=False)
+        held.extend([client, pool, size])
+        ready.set()
+        assert go.wait(timeout=10)  # alive across the close, so its client is still held
+
+    ready, go = threading.Event(), threading.Event()
+    worker = threading.Thread(target=park)
+    worker.start()
+    try:
+        assert ready.wait(timeout=10)
+        client, pool, size = held
+        cipher.close_connections()
+        assert idle.closed == 1 and raising.closed == 1  # a raising close does not stop the rest
+        assert busy.closed == 0  # never in the queue: checked out by a request
+        assert pool.pool is not None and pool.pool.qsize() == size  # kept, at its size
+        assert all(slot is None for slot in list(pool.pool.queue))
+        assert client.adapter.session.adapters  # the worker's session is not closed
+    finally:
+        go.set()
+        worker.join(timeout=10)
+    assert not worker.is_alive()
+
+
+def test_close_drains_only_the_other_threads_clients(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The closing thread's own client is closed whole, once, and only another thread's client
+    has its idle connections drained."""
+    cipher, built = _cipher()
+    drained: list[object] = []
+    monkeypatch.setattr(crypto_transit, "_close_idle_connections", drained.append)
+    ready, go = threading.Event(), threading.Event()
+
+    def work() -> None:
+        cipher.encrypt("synthetic")
+        ready.set()
+        assert go.wait(timeout=10)  # alive across the close, so its client is still held
+
+    cipher.encrypt("synthetic")
+    worker = threading.Thread(target=work)
+    worker.start()
+    try:
+        assert ready.wait(timeout=10)
+        cipher.close_connections()
+        assert [client.adapter.closed for client in built] == [1, 0]
+        assert drained == [built[1]]
+    finally:
+        go.set()
+        worker.join(timeout=10)
+    assert not worker.is_alive()
