@@ -525,7 +525,7 @@ async def test_sqlite_lane_discovery_is_one_statement(tmp_path: Path) -> None:
         try:
             listed = await store.list_fifo_lanes(Stage.INGRESS.value, limit=3, after="IB_A")
         finally:
-            await store._db.set_trace_callback(None)
+            await store._db.set_trace_callback(None)  # type: ignore[arg-type]  # sqlite3 takes None
         assert [s for s in seen if s.lstrip().upper().startswith("SELECT")] == seen, seen
         assert len(seen) == 1, seen
         assert listed == [("IB_B", 201.0), ("IB_C", 202.0), ("IB_D", 203.0)], listed

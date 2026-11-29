@@ -688,34 +688,29 @@ def unopenable_log_text(exc: BaseException) -> str:
 
 
 def log_unopenable(
-    logger: logging.Logger,
-    row_id: object,
-    exc: BaseException,
-    *,
-    wrote: bool | None,
-    failed: BaseException | None = None,
+    logger: logging.Logger, row_id: object, exc: BaseException, *, wrote: bool
 ) -> None:
     """The WARNING for a claimed row whose payload could not be opened, written after the
-    dead-letter write and from what it returned (lane B review F2, BACKLOG #5724): ``wrote`` is
-    that write's outcome, or ``None`` when it raised ``failed``. Every form names the row and the
-    fault, as :func:`unopenable_log_text` allows; only a row this call wrote says
-    ``dead-lettered``."""
-    fault = unopenable_log_text(exc)
-    if wrote is None:
-        logger.warning(
-            "undecryptable queue row %s (%s) %s (%s)",
-            row_id,
-            fault,
-            UNOPENABLE_WRITE_FAILED_OUTCOME,
-            type(failed).__name__,
-        )
-    else:
-        logger.warning(
-            "undecryptable queue row %s (%s) %s",
-            row_id,
-            fault,
-            "was dead-lettered" if wrote else UNOPENABLE_NOT_WRITTEN_OUTCOME,
-        )
+    dead-letter write and from what it returned (lane B review F2, BACKLOG #5724). It names the row
+    and the fault as :func:`unopenable_log_text` allows, never the error itself: a record keeps its
+    args, and the error's traceback holds the claim frame's locals, which can include other rows'
+    opened bodies (BACKLOG #5884). Only a row this call wrote says ``dead-lettered``."""
+    outcome = "was dead-lettered" if wrote else UNOPENABLE_NOT_WRITTEN_OUTCOME
+    logger.warning("undecryptable queue row %s (%s) %s", row_id, unopenable_log_text(exc), outcome)
+
+
+def log_unopenable_write_failed(
+    logger: logging.Logger, row_id: object, exc: BaseException, failed: BaseException
+) -> None:
+    """The WARNING when the dead-letter write for an unopenable row raised ``failed``: the row, the
+    fault and the write error's class, under :func:`log_unopenable`'s rules."""
+    logger.warning(
+        "undecryptable queue row %s (%s) %s (%s)",
+        row_id,
+        unopenable_log_text(exc),
+        UNOPENABLE_WRITE_FAILED_OUTCOME,
+        type(failed).__name__,
+    )
 
 
 class _AuditSink(Protocol):

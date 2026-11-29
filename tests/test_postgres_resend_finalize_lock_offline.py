@@ -19,6 +19,7 @@ from messagefoundry.config.settings import StoreSettings
 from messagefoundry.store import postgres as pg
 from messagefoundry.store.postgres import PostgresStore
 from messagefoundry.store.queue_tag import QUEUE_TAG_COLUMNS
+from tests._store_audit import no_operator_audit
 
 
 class _Conn:
@@ -44,8 +45,8 @@ class _Conn:
         return "UPDATE 1"
 
 
-def _store(log: list[str]) -> PostgresStore:
-    store = PostgresStore.__new__(PostgresStore)
+def _store(log: list[str]) -> Any:
+    store: Any = PostgresStore.__new__(PostgresStore)
     store._settings = StoreSettings()
     conn = _Conn(log)
 
@@ -66,19 +67,19 @@ def _store(log: list[str]) -> PostgresStore:
     async def nothing(*_a: Any, **_kw: Any) -> None:
         return None
 
-    store._timed_acquire = acquire  # type: ignore[method-assign,assignment]
-    store._advisory_lock = advisory  # type: ignore[method-assign]
-    store._open_queue_body = open_body  # type: ignore[method-assign,assignment]
-    store._insert_outbound_row = insert_outbound  # type: ignore[method-assign,assignment]
-    store._event = nothing  # type: ignore[method-assign,assignment]
-    store._append_operator_audit = nothing  # type: ignore[method-assign,assignment]
+    store._timed_acquire = acquire
+    store._advisory_lock = advisory
+    store._open_queue_body = open_body
+    store._insert_outbound_row = insert_outbound
+    store._event = nothing
+    store._append_operator_audit = nothing
     return store
 
 
 async def test_the_stored_body_resend_writes_status_under_the_finalize_lock() -> None:
     log: list[str] = []
     outcome = await _store(log).resend_to(
-        message_id="m-1", to="OB_B", idempotency_key="k-1", audit=lambda _o: None
+        message_id="m-1", to="OB_B", idempotency_key="k-1", audit=no_operator_audit
     )
     assert outcome.status == "resent", outcome
     finalize = f"lock {pg._LOCK_CLASS_FINALIZE} {pg._FINALIZE_LOCK_PREFIX}m-1"

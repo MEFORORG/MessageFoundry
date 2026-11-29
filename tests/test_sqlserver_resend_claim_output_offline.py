@@ -17,11 +17,9 @@ import pytest
 
 from messagefoundry.store import sqlserver as sqlserver_module
 from messagefoundry.store.base import ResendKeyConflict
+from messagefoundry.store.store import REINGRESS_TARGET_PREFIX
+from tests._store_audit import no_operator_audit
 from tests.test_sqlserver_store_batch609_unit import _NocountCursor, _store
-
-
-def _no_audit(_outcome: Any) -> None:
-    return None
 
 
 async def _nothing(*_a: Any, **_kw: Any) -> None:
@@ -29,6 +27,7 @@ async def _nothing(*_a: Any, **_kw: Any) -> None:
 
 
 def _resend_store(cur: _NocountCursor) -> Any:
+    store: Any
     store, _commits = _store(cur)
     store._append_operator_audit = _nothing  # the audit row is not what these tests read
     store._rollback_or_discard = _nothing
@@ -43,7 +42,7 @@ async def test_a_repeated_resend_key_answers_duplicate_under_nocount() -> None:
     # Rowsets: the applock's return code, the claim's empty OUTPUT, the key's existing row.
     cur = _NocountCursor([[(0,)], [], [("m-1", "OB_B", "OB_A", "ob-1")]])
     outcome = await _resend_store(cur).resend_to(
-        message_id="m-1", to="OB_B", idempotency_key="k-1", from_="OB_A", audit=_no_audit
+        message_id="m-1", to="OB_B", idempotency_key="k-1", from_="OB_A", audit=no_operator_audit
     )
     assert outcome.status == "duplicate" and outcome.outbox_id == "ob-1", outcome
     assert len(_claims(cur)) == 1, cur.executed
@@ -55,19 +54,19 @@ async def test_a_resend_key_reused_for_another_message_conflicts_under_nocount()
     cur = _NocountCursor([[(0,)], [], [("m-other", "OB_B", "", "ob-1")]])
     with pytest.raises(ResendKeyConflict):
         await _resend_store(cur).resend_to(
-            message_id="m-1", to="OB_B", idempotency_key="k-1", audit=_no_audit
+            message_id="m-1", to="OB_B", idempotency_key="k-1", audit=no_operator_audit
         )
     assert not any("INSERT INTO queue" in s for s in cur.executed), "nothing was resent"
 
 
 async def test_a_repeated_reingress_key_answers_duplicate_under_nocount() -> None:
     # Rowsets: the origin read, the applock, the claim's empty OUTPUT, the key's existing row.
-    target = f"{sqlserver_module.REINGRESS_TARGET_PREFIX}IB_A"
+    target = f"{REINGRESS_TARGET_PREFIX}IB_A"
     cur = _NocountCursor(
         [[("IB_A", "mllp", "ADT^A01", None)], [(0,)], [], [("m-1", target, "child-1")]]
     )
     outcome = await _resend_store(cur).reingress(
-        origin_message_id="m-1", raw="MSH|^~\\&|", idempotency_key="k-2", audit=_no_audit
+        origin_message_id="m-1", raw="MSH|^~\\&|", idempotency_key="k-2", audit=no_operator_audit
     )
     assert outcome.status == "duplicate" and outcome.new_message_id == "child-1", outcome
     assert len(_claims(cur)) == 1, cur.executed
@@ -80,7 +79,10 @@ async def test_a_reingress_key_reused_for_another_origin_conflicts_under_nocount
     )
     with pytest.raises(ResendKeyConflict):
         await _resend_store(cur).reingress(
-            origin_message_id="m-1", raw="MSH|^~\\&|", idempotency_key="k-2", audit=_no_audit
+            origin_message_id="m-1",
+            raw="MSH|^~\\&|",
+            idempotency_key="k-2",
+            audit=no_operator_audit,
         )
     assert not any("INSERT INTO messages" in s for s in cur.executed), "no child was minted"
 

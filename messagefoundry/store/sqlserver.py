@@ -198,6 +198,7 @@ from messagefoundry.store.queue_tag import (
     alert_queue_tag_failure,
     is_transient_open_failure,
     log_unopenable,
+    log_unopenable_write_failed,
     no_verdict_fault,
     open_queue_cell,
     queue_open_fault,
@@ -1128,12 +1129,9 @@ _SQL_INSERT_MESSAGE_ATTACHMENT: Final[str] = (
 _SQL_INCREF_ATTACHMENT: Final[str] = (
     "UPDATE attachment SET refcount = refcount + ? OUTPUT inserted.id WHERE id=?"
 )
-# The idempotency claim resend_to and reingress take under their per-key applock: it makes the
-# key's resend_log row only when none exists. It reports through OUTPUT, which a session-wide
-# SET NOCOUNT ON cannot hide: there cursor.rowcount reads -1 for the zero-row insert, which the
-# old `if not cur.rowcount` gate read as a claim, so a repeat minted again instead of answering
-# duplicate or a key conflict (BACKLOG #5676, #5691). Params: key, message id, target, from, now,
-# key; read it with _claim_resend_key.
+# The idempotency claim resend_to and reingress take under their per-key applock; read it with
+# _claim_resend_key, which says why it reports through OUTPUT. Params: key, message id, target,
+# from, now, key.
 _SQL_CLAIM_RESEND_KEY: Final[str] = (
     "INSERT INTO resend_log (resend_key, message_id, to_destination, from_destination, outbox_id,"
     " created_at) OUTPUT inserted.resend_key"
@@ -1145,8 +1143,11 @@ async def _claim_resend_key(
     cur: Any, key: str, message_id: str, target: str, from_: str, now: float
 ) -> bool:
     """Whether this call made ``key``'s ``resend_log`` row, read from the claim's ``OUTPUT``
-    rowset, never ``cursor.rowcount`` (:data:`_SQL_CLAIM_RESEND_KEY`). The caller holds the key's
-    applock, so no other writer of the key runs between the check and the insert."""
+    rowset (:data:`_SQL_CLAIM_RESEND_KEY`), never ``cursor.rowcount``: under a session-wide
+    ``SET NOCOUNT ON`` that reads -1 for the zero-row insert, which a ``not rowcount`` gate took
+    for a claim, so a repeat minted again instead of answering duplicate or a key conflict
+    (BACKLOG #5676, #5691). The caller holds the key's applock, so no other writer of the key runs
+    between the check and the insert."""
     await cur.execute(_SQL_CLAIM_RESEND_KEY, (key, message_id, target, from_, now, key))
     return bool(await cur.fetchall())
 
@@ -11927,10 +11928,7 @@ class SqlServerStore(ServerCipherWalk):
         except PROGRAMMING_ERRORS:
             raise
         except Exception as failed:  # noqa: BLE001 -- a store fault, which the caller contains
-            # A string, never the error: a record keeps its args, and the error's traceback
-            # holds the claim frame's locals, which can include other rows' opened bodies
-            # (BACKLOG #5884).
-            log_unopenable(log, d["id"], exc, wrote=None, failed=failed)
+            log_unopenable_write_failed(log, d["id"], exc, failed)
             if isinstance(exc, QueueTagError):
                 await report_queue_tag_failure(
                     self, self._cipher, row, error=exc, outcome=UNOPENABLE_WRITE_FAILED_OUTCOME

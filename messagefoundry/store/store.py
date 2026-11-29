@@ -198,6 +198,7 @@ from messagefoundry.store.queue_tag import (
     alert_queue_tag_failure,
     is_transient_open_failure,
     log_unopenable,
+    log_unopenable_write_failed,
     no_verdict_fault,
     open_queue_cell,
     queue_open_fault,
@@ -16200,10 +16201,7 @@ class MessageStore:
         except PROGRAMMING_ERRORS:
             raise
         except Exception as failed:  # noqa: BLE001 -- a store fault, which the caller contains
-            # A string, never the error: a record keeps its args, and the error's traceback
-            # holds the claim frame's locals, which can include other rows' opened bodies
-            # (BACKLOG #5884).
-            log_unopenable(log, row["id"], exc, wrote=None, failed=failed)
+            log_unopenable_write_failed(log, row["id"], exc, failed)
             if isinstance(exc, QueueTagError):
                 await report_queue_tag_failure(
                     self, self._cipher, row, error=exc, outcome=UNOPENABLE_WRITE_FAILED_OUTCOME
@@ -16634,7 +16632,7 @@ class MessageStore:
                 (stage, OutboxStatus.PENDING.value, *params, limit),
             )
             rows = await cur.fetchall()
-        return [(r["lane"], r["head"]) for r in rows if r["head"] is not None]
+        return [(r["lane"], r["head"]) for r in rows]
 
     async def release_claimed(self, ids: Sequence[str], now: float | None = None) -> None:
         """Return never-dispatched INFLIGHT rows to ``pending``, undoing exactly the claim's
