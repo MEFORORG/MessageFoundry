@@ -163,11 +163,18 @@ def _make_repo(root: Path) -> Worktree:
     )
 
 
-# Sets the console code page, checks that it took, then runs the hook in the same process.
+# Sets the console code page, checks that it took, then runs the hook in the same process. `Stop`
+# makes a hook that is missing or will not parse exit non-zero here, as it does when run directly.
 _NO_SUCH_PAGE = 90
 _ON_PAGE = f"""param([string]$Hook, [int]$Page)
-try {{ [Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding($Page) }} catch {{ exit {_NO_SUCH_PAGE} }}
-if ([Console]::OutputEncoding.CodePage -ne $Page) {{ exit {_NO_SUCH_PAGE} }}
+$ErrorActionPreference = 'Stop'
+try {{
+    [Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding($Page)
+    if ([Console]::OutputEncoding.CodePage -ne $Page) {{ throw 'the page did not take' }}
+}} catch {{
+    [Console]::Error.WriteLine("cannot set console code page ${{Page}}: $_")
+    exit {_NO_SUCH_PAGE}
+}}
 & $Hook
 exit $LASTEXITCODE
 """
@@ -203,11 +210,12 @@ def run_hook(
         timeout=180,
         creationflags=flags,
     )
-    if page is not None and proc.returncode == _NO_SUCH_PAGE and os.name != "nt":
-        pytest.skip(f"pwsh cannot set console code page {page} on this platform")
+    stderr = proc.stderr.decode("utf-8", "replace")
+    if page is not None and proc.returncode == _NO_SUCH_PAGE:
+        assert os.name != "nt", f"the hook never started: {stderr}"
+        pytest.skip(f"the hook never started: {stderr}")
     # Never failing the turn is a hard property of this hook, asserted on every call rather than
     # once, so no arm below can pass while the script is crashing on that input.
-    stderr = proc.stderr.decode("utf-8", "replace")
     assert proc.returncode == 0, f"hook exited {proc.returncode}: {stderr}"
     # STRICT UTF-8, because the harness reads the restore as UTF-8. A console code page write turns a
     # non-ASCII goal into bytes that are not UTF-8 at all (BACKLOG #5865), and this decode is what
@@ -1324,7 +1332,8 @@ def test_a_branch_decoded_for_display_cannot_forge_a_line(
     assert f"{before}{_FORGED}{after}" in out, f"the branch text is not inline: {out!r}"
 
 
-# Two kinds of damage, told apart by whether the record's `host` is text. Neither is ever restored.
+# Two kinds of damage: a `host` that is present but not text, and the rest, which includes a record
+# with no `host`. Neither is ever restored.
 _HOST_NOT_TEXT: dict[str, object] = {"seat": "lander", "host": 5}
 _NO_SEAT_KEY: dict[str, object] = {}
 
@@ -1363,10 +1372,10 @@ def _damage_block(out: str, declared: bool) -> list[str]:
 def test_neither_kind_of_damage_hides_the_other(
     repo: Worktree, newest: str, declared: bool
 ) -> None:
-    """With `host-not-text` newest, origin/main prints the older record's goal, branch and file.
+    """With `host-not-text` newest, the hook at 5157f382002 printed the older record's facts.
 
-    origin/main treats a host that is not text as another PC's, so it never prints the other one.
-    The assertions on the older record come first, and in that order they pass on origin/main.
+    It took a host that is not text for another PC's, so it never printed the newer record. The
+    assertions on the older record come first, and with `host-not-text` newest they pass there.
     """
     hosted = ("hosted.json", {**_HOST_NOT_TEXT, "goal": "hosted goal", "branch": "hosted-branch"})
     seatless = ("seatless.json", {**_NO_SEAT_KEY, "goal": "other goal", "branch": "other-branch"})
@@ -1400,7 +1409,7 @@ def test_neither_kind_of_damage_hides_the_other(
 def test_both_kinds_of_damage_are_named_when_neither_holds_a_goal(
     repo: Worktree, declared: bool
 ) -> None:
-    """With no declaration, origin/main names the older file here. It names neither beside one."""
+    """The hook at 5157f382002 named the older file with no declaration, and neither beside one."""
     _plant_damage(repo, [("hosted.json", _HOST_NOT_TEXT), ("seatless.json", _NO_SEAT_KEY)])
     if declared:
         _declaration(repo, goal="an older good goal")

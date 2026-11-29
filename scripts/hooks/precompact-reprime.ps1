@@ -197,6 +197,7 @@ function ConvertFrom-ConsoleDecoded {
     # gives git's bytes back, read here as UTF-8, so a git-derived string written by Write-Restore is
     # byte for byte what the old console write emitted. Only for display: every comparison against a
     # record keeps the console decoding, because seat.ps1 stored its fields that way (BACKLOG #5865).
+    # A RECORDED branch is then folded to one line, because what comes back can hold a line break.
     param([string]$Text)
     if (-not $Text) { return $Text }
     try {
@@ -415,9 +416,9 @@ try {
     $declared = $null
     $declaredGoal = ''
     # Records for this tree that were rejected as damaged, so that "none usable" is not reported as
-    # "never declared". The newest goal of each kind is still shown, labelled as unverified. The kinds
-    # are a host that can be read and one that is not text. They are kept apart so that neither can
-    # hide the other's newest file or goal.
+    # "never declared". The newest goal of each kind is still shown, labelled as unverified. One kind
+    # has a host that is present but not text, and the other is the rest, a missing host included.
+    # They are kept apart so that neither can hide the other's newest file or goal.
     $damagedCount = 0
     $damagedHostRead = @{ File = ''; Goal = ''; GoalFile = ''; Branch = '' }
     $damagedHostUnread = @{ File = ''; Goal = ''; GoalFile = ''; Branch = '' }
