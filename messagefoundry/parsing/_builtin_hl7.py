@@ -610,8 +610,10 @@ def field_values(
     does. A repetition character the governing header did not declare, or one shared with another
     separator, does not reliably mark a repetition, so only the first is read; later occurrences
     still are. The governing header is the nearest header at or above the occurrence, so a later
-    header declaring only its component separator leaves the lines after it unsplit. A split leaving an odd count of escape characters in any piece may have cut
-    an escape sequence, so only the first is read there too. That also catches a stray escape:
+    header declaring only its component separator leaves the lines after it unsplit; there a later
+    whole field holding a repetition character is not read as only separators. A split leaving an
+    odd count of escape characters in any piece may have cut an escape sequence, so only the first
+    is read there too. That also catches a stray escape:
     ``AAA~BBB~C:\\DIR`` holds three real repetitions and the walk reads only ``AAA``. The parse
     splits every line on the first header's separators, so the walk stops at a later header declaring
     others; when the first occurrence lies past such a header, only its first value is read. A
@@ -627,18 +629,26 @@ def field_values(
 
     ``limit``, when given, caps the repetitions read, an empty one included, and the walk stops
     there; at least one is always read, so the first value is still what ``Peek.field`` reads. A
-    field is split no further than the cap, and when the unsplit rest holds an escape character
-    the escape rule above cannot judge it, so that field reads only its first repetition.
+    component read splits a field no further than the cap, and a field whose repetitions are not
+    walked is cut at its first repetition character before ``extract_field`` reads it. When the
+    unsplit rest holds an escape character the escape rule above cannot judge it, so that field
+    reads only its first repetition. A whole-field read still hands ``extract_field`` the whole
+    text. A ``limit`` below 1 raises ``ValueError`` here, before the walk starts.
     """
     if limit is not None and limit < 1:
         raise ValueError(f"limit must be at least 1, got {limit}")
+    return _walk_field_values(msg, seg_id, fld, comp, sub, sys.maxsize if limit is None else limit)
+
+
+def _walk_field_values(
+    msg: ParsedMessage, seg_id: str, fld: int, comp: int | None, sub: int | None, remaining: int
+) -> Iterator[str]:
+    """The generator behind :func:`field_values`, which validated ``remaining`` (its limit)."""
     seps = msg["seps"]
     _field_sep, comp_sep, rep_sep, sub_sep, esc = seps
     rep_collides = rep_sep in (comp_sep, sub_sep, esc)
     delimiter = is_delimiter_field(seg_id, fld)
-    structural = comp_sep + rep_sep + sub_sep
     unmarked_rep = True  # set from the first header, which segments[0] always is
-    remaining = sys.maxsize if limit is None else limit
     seen = crossed = False
     for index, seg in enumerate(msg["segments"]):
         if seg["id"] in HEADER_IDS:
@@ -663,16 +673,25 @@ def field_values(
                 return
             continue
         text = _field_text(fields[fld])
+        # Under a header that did not declare it, the repetition character is data, not structure.
+        structural = comp_sep + sub_sep if unmarked_rep else comp_sep + rep_sep + sub_sep
         if later and comp is None and not delimiter and not text.strip(structural):
             continue
         parts = [text]
-        if comp is not None and not (unmarked_rep or crossed or delimiter):
-            # Split no further than the budget reads; a last piece past it holds the unread rest.
-            split = text.split(rep_sep, remaining)
-            rest = split.pop() if len(split) > remaining else ""
-            # The rest's own pieces are not counted, so an escape in it is judged as unknown.
-            if esc not in text or not (esc in rest or any(part.count(esc) % 2 for part in split)):
-                parts = split
+        if comp is not None and not delimiter:
+            if unmarked_rep or crossed:
+                # extract_field reads only the first repetition of what it is given, so cut there:
+                # the value is the same and the rest of a huge field is never split.
+                parts = [text.split(rep_sep, 1)[0]]
+            else:
+                # Split no further than the budget reads; a last piece past it is the unread rest.
+                split = text.split(rep_sep, remaining)
+                rest = split.pop() if len(split) > remaining else ""
+                # The rest's own pieces are not counted, so an escape in it is judged as unknown.
+                if esc in rest or any(part.count(esc) % 2 for part in split):
+                    parts = [split[0]]
+                else:
+                    parts = split
         held: list[str | FieldEntry] = list(fields)
         view: ParsedMessage = {
             "_lazy": {},

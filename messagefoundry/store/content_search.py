@@ -32,10 +32,11 @@ DEFAULT_SCAN_LIMIT = 2_000
 MAX_SCAN_LIMIT = 10_000
 
 #: How many segment occurrences and field repetitions a field-path match reads in one row before it
-#: stops (BACKLOG #5883). Each row costs at most this many value reads, as well as the parse, so
-#: a body packed with repetitions cannot turn a bounded scan into an unbounded one. It covers
-#: one value per segment of a message at ``Peek``'s default segment cap. A match past it is not
-#: seen, so such a row can still under-report; the first value is always read.
+#: stops (BACKLOG #5883). A row's walk makes at most this many value reads, each over at most one
+#: repetition's text, besides the parse and a split of each field it reaches, so the count of
+#: repetitions in a body does not multiply the per-row work past it. It covers one value per
+#: segment of a message at ``Peek``'s default segment cap. A match past it is not seen, so such a
+#: row can still under-report; the first value is always read.
 MAX_FIELD_VALUES_PER_ROW = 10_000
 
 
@@ -242,6 +243,16 @@ def row_matches(spec: SearchSpec, *, raw: str | None, summary: str | None) -> bo
     except HL7PeekError:
         return False  # unparseable body can't satisfy a field-path predicate
     wanted = None if spec.field_value is None else spec.field_value.casefold()
+    body = message["raw"]
+    # With no escape character to unescape, every value is a slice of the parsed body, and casefold
+    # maps character by character, so a needle absent from the body matches no value.
+    if (
+        wanted is not None
+        and body is not None
+        and message["seps"][4] not in body
+        and wanted not in body.casefold()
+    ):
+        return False
     # No wanted value is a presence test: any non-empty value satisfies it.
     return any(
         wanted is None or wanted in value.casefold()

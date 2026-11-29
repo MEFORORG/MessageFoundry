@@ -87,9 +87,9 @@ decrypt**, over a **bounded** candidate set:
    *Amended (BACKLOG #5883):* `Peek.parse` still gates the body, but the field-path match now reads
    `_builtin_hl7.field_values`, which applies `Peek.field`'s semantics to **every occurrence of the
    segment and every repetition of the field**, so a value past the first can match.
-   Shapes the parse could misread (colliding separators, a repetition character the governing
-   header did not declare, a split leaving an escape open, a later header declaring others) are not
-   widened; that function's docstring gives the rule. A stray escape limits that one field to its
+   Shapes the parse could misread are not widened, at least a repetition character shared with
+   another separator or not declared by the governing header, a split leaving an escape open, and a
+   later header declaring other separators; that function's docstring gives the rule. A stray escape limits that one field to its
    first repetition, a malformed header-like line ends the walk, and one row reads at most
    `content_search.MAX_FIELD_VALUES_PER_ROW` values, the first always among them, so a search can
    still under-report.

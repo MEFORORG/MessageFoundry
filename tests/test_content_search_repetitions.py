@@ -486,3 +486,65 @@ def test_the_row_cost_is_bounded_by_the_cap() -> None:
         return _walk_cost(raw, "PID-3.2", MAX_FIELD_VALUES_PER_ROW)
 
     assert cost(4 * MAX_FIELD_VALUES_PER_ROW) / cost(2 * MAX_FIELD_VALUES_PER_ROW) < 1.2
+
+
+# --- Review round 1 -----------------------------------------------------------------------------
+
+
+def test_a_later_repetition_character_under_an_undeclaring_header_is_present() -> None:
+    """Under ``MSH|^|`` a ``~`` is data, so a later field holding one is present, as a first one is."""
+    raw = "MSH|^|S|F\rOBX|1|ST|A||\rOBX|2|ST|B||~\r"
+    assert _matches(raw, "OBX-5") is True
+    assert Peek.parse("MSH|^|S|F\rOBX|1|ST|A||~\r").field("OBX-5") == "~"
+
+
+@pytest.mark.parametrize(
+    "header", ["MSH|^|S|F", "MSH|^~\\&|S|F"], ids=["undeclared-rep", "declared-rep"]
+)
+def test_an_unwalked_field_costs_one_repetition_not_the_whole_field(header: str) -> None:
+    """A field whose repetitions are not walked is cut before extract_field splits it, so its
+    cost does not grow with the repetitions it holds. The declared header with a stray escape takes
+    the escape rule's path to the same cut."""
+    stray = "" if header == "MSH|^|S|F" else "C:\\X"
+
+    def cost(reps: int) -> int:
+        later = "\r".join(f"PID|1||{stray}" + "~A^B" * reps for _ in range(5))
+        return _walk_cost(f"{header}\rPID|1||X\r{later}\r", "PID-3.1", 10_000)
+
+    assert cost(4_000) / cost(2_000) < 1.3
+
+
+@pytest.mark.parametrize(
+    ("raw", "path"),
+    [
+        ("MSH|^|S|F\rPID|1||A^B~C^D\r", "PID-3.2"),
+        ("MSH|^~\\&|S|F\rPID|1||A^B~C:\\D\r", "PID-3.1"),
+        ("MSH|^~\\&|S|F\rPID|1||A\rMSH#^~\\&#S\rPID#1##B^C~D\r", "PID-3.1"),
+    ],
+)
+def test_the_cut_first_repetition_reads_as_peek_field(raw: str, path: str) -> None:
+    assert _values(raw, path)[:1] == [Peek.parse(raw).field(path)]
+
+
+def test_a_limit_below_one_is_refused_before_iteration() -> None:
+    message = Peek.parse(_body("PID|1||A")).message
+    with pytest.raises(ValueError, match="limit"):
+        _builtin_hl7.field_values(message, "PID", 3, 1, None, limit=0)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("BBB", True), ("bbb", True), ("ZZZ", False), ("ss", True)],
+)
+def test_the_body_pre_test_agrees_with_the_walk(value: str, expected: bool) -> None:
+    """With no escape character in the body the needle is first tested against the body; the
+    case-insensitive answer must match the walk's. ``ss`` matches the casefold of ``\u00df``."""
+    raw = _body("PID|1||AAA~BBB", "PID|1||Stra\u00dfe")
+    assert _matches(raw, "PID-3.1", value) is expected
+    assert any(value.casefold() in v.casefold() for v in _values(raw, "PID-3.1")) is expected
+
+
+def test_the_body_pre_test_is_skipped_when_an_escape_could_unescape() -> None:
+    """``\\F\\`` unescapes to ``|``, which the body does not hold as text inside the value."""
+    raw = _body("OBX|1|ST|A||x\\F\\y")
+    assert _matches(raw, "OBX-5.1", "x|y") is True
