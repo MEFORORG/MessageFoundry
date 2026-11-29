@@ -2446,8 +2446,8 @@ def proxy_auth_handler_from_settings(
     ``builds_token_hop`` is set by at least the REST and FHIR outbounds, and by
     ``fhir.FhirLookupExecutor`` where it builds a SMART bearer. For them a Digest credential also
     meets ``http_auth.refuse_a_digest_proxy_on_the_token_hop`` here, before the guard below. A
-    caller that leaves it unset, such as the SOAP outbound, although it builds its bearer the same
-    way, keeps for its token hop, if any, the later refusal in
+    caller that leaves it unset, such as the SOAP outbound, although it builds its bearer the way
+    the REST and FHIR outbounds do, keeps for its token hop, if any, the later refusal in
     ``smart._TokenEndpointProvider._open_token_hop``, after the guard."""
     user = s.get("proxy_user")
     password = s.get("proxy_password")
