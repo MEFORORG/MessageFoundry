@@ -36,8 +36,8 @@ fencing yet — but per-message finalize, the audit chain, and schema init are s
   ``handoff``/``route_handoff`` are pipeline-ordered to never overlap a finalize for the same id (the
   router produces the routed rows a later transform consumes+finalizes), so they don't take it —
   narrower than SQLite's global single-writer lock, but safe by ordering. At least the operator
-  writers ``replay``, ``replay_dead`` and ``resend_to`` can overlap one, so they take it before their status
-  write (BACKLOG #5730, #5731, #5691).
+  writers ``replay``, ``replay_dead`` and ``resend_to`` can overlap one, so they take it before
+  their status write (BACKLOG #5730, #5731, #5691).
 * **M-6** — every multi-statement write runs inside ``async with conn.transaction():`` (asyncpg
   auto-rolls-back on exception), so a failed statement can't strand a half-open txn on a pooled
   connection.
@@ -8981,8 +8981,8 @@ class PostgresStore(ServerCipherWalk):
         the write, and no finalizer that read the queue before this commit can write a terminal
         status over the one written here. The order is the one the other writers take: rows, then
         the finalize lock, then the message row. A ``pending`` row is locked too: left unlocked,
-        the UPDATE would lock it while holding the finalize lock, and a cancel or completion holding that row and waiting on the finalize
-        lock would deadlock it. The cost is that a ``SKIP LOCKED`` claim passes over a locked
+        the UPDATE would lock it while holding the finalize lock, and a cancel or completion
+        holding that row and waiting on the finalize lock would deadlock it. The cost is that a ``SKIP LOCKED`` claim passes over a locked
         pending head for the whole transaction. A row inserted after the locking read is not locked
         by it. The transaction is pinned to READ COMMITTED, as the finalizer's is, because its
         statements wait on those locks and each must then read what committed meanwhile (BACKLOG
