@@ -162,11 +162,14 @@ def _direct_workflow_file(path: str) -> str | None:
 
 def _workflow_states(
     repo: str | None, states_json: Path | None, required: Collection[str]
-) -> dict[str, str]:
-    """``{filename: state}`` of the direct workflow files.
+) -> tuple[dict[str, str], list[RuntimeError]]:
+    """``{filename: state}`` of the direct workflow files, and one refusal per path refused.
 
-    Raises ``RuntimeError`` at least on a path that ``_direct_workflow_file`` refuses, even one
-    directly in ``.github/workflows``.
+    A path that ``_direct_workflow_file`` refuses, even one directly in ``.github/workflows``, is
+    RETURNED as a refusal rather than raised, so one stray workflow cannot stop the sweep and hide a
+    real finding on the required files (BACKLOG #5869); the caller still exits 2 on any refusal.
+    Raises ``RuntimeError`` at least on an unreadable payload, a malformed entry, or a conflicting
+    repeat on a required file.
 
     Keyed on the FILENAME rather than the display name: the display name is what ``workflow_run``
     matches on, but a required context resolves to a FILE, and two workflows may legitimately share a
@@ -182,11 +185,25 @@ def _workflow_states(
         payload = gh_api(["--paginate", "--slurp", route])
     # A repeat that disagrees on a required file is refused.
     states: dict[str, str] = {}
+    refused: list[RuntimeError] = []
     for path, state in map(_workflow_state, _workflow_entries(payload)):
-        name = _direct_workflow_file(path)
+        try:
+            name = _direct_workflow_file(path)
+        except RuntimeError as exc:
+            # A refused path contributes no state, so it cannot stand in for a required file: a
+            # mangled spelling of one leaves that file absent here, which the sweep reports.
+            refused.append(exc)
+            continue
         if name is not None and states.setdefault(name, state) != state and name in required:
             raise RuntimeError(f"workflow {name} is listed with conflicting states")
-    return states
+    return states, refused
+
+
+def _print_unread(exc: Exception) -> None:
+    """The one wording for a workflow state that could not be read, aborted or refused."""
+    print(
+        f"::error::could not read workflow state ({exc!r}). Treating as a FAILURE.", file=sys.stderr
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -223,16 +240,17 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         required = {where[0] for where in resolved.values() if where is not None}
-        states = _workflow_states(args.repo, args.states_json, required)
+        states, refused = _workflow_states(args.repo, args.states_json, required)
     except (RuntimeError, ValueError, subprocess.SubprocessError, OSError) as exc:
         # FAIL CLOSED. "We could not read workflow state" must never read as "every workflow is fine" —
         # that is the same blindness this script exists to catch, one level up. ValueError covers both
         # JSONDecodeError and UnicodeDecodeError; RuntimeError covers RecursionError from deep JSON.
-        print(
-            f"::error::could not read workflow state ({exc!r}). Treating as a FAILURE.",
-            file=sys.stderr,
-        )
+        _print_unread(exc)
         return 2
+    # Still exit 2 on a refused path, but only after the sweep, so a refusal cannot hide a finding.
+    floor = 2 if refused else 0
+    for refusal in refused:
+        _print_unread(refusal)
     if not states:
         print(
             "::error::the API returned ZERO workflows in .github/workflows — refusing to report "
@@ -269,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"::error::required context resolves to no runnable workflow: {item}",
                 file=sys.stderr,
             )
-        return 1
+        return max(1, floor)
 
     if unreachable:
         # THE VAULT SHAPE, called out by name. When EVERY required context is unreachable, no pull
@@ -291,8 +309,10 @@ def main(argv: list[str] | None = None) -> int:
             "protection AND .github/required-contexts.txt — deliberately, in a reviewed diff.",
             file=sys.stderr,
         )
-        return 1
+        return max(1, floor)
 
+    if floor:
+        return floor
     print(f"required-workflow-state: all {checked} required contexts belong to active workflows.")
     return 0
 

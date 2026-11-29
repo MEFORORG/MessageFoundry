@@ -426,6 +426,76 @@ def test_a_path_off_the_allowlist_exits_2(monkeypatch: pytest.MonkeyPatch, templ
     assert main(["--repo", "owner/name"]) == 2
 
 
+#: Each spelling the allowlist refuses although nothing about it is a required file: an unrelated
+#: workflow a branch could add, such as one whose name holds a space or an ampersand.
+_STRAY = [
+    pytest.param(".github/workflows/Build & Test.yml", id="ampersand-and-spaces"),
+    pytest.param(".github/workflows/build test.yml", id="space"),
+    pytest.param(".github/workflows/.hidden.yml", id="leading-dot"),
+]
+
+
+@pytest.mark.parametrize("stray", _STRAY)
+def test_a_stray_path_still_reports_a_disabled_required_workflow(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stray: str
+) -> None:
+    """An off-allowlist file must not hide a real finding: BACKLOG #5869.
+
+    Aborting at the refusal printed only the refusal, so a disabled required workflow beside a
+    stray branch workflow went unreported for as long as the stray file stayed. The refusal still
+    exits 2, the worse of the two outcomes, and still names the path.
+    """
+    entries = _active_entries()
+    name = Path(str(entries[0]["path"])).name
+    entries[0] = {**entries[0], "state": "disabled_manually"}
+    odd = {"path": stray, "state": "active"}
+    _stub_gh(monkeypatch, json.dumps([{"workflows": [odd, *entries]}]))
+    assert main(["--repo", "owner/name"]) == 2
+    err = capsys.readouterr().err
+    assert f"{name}  [state='disabled_manually']" in err, err
+    assert f"workflow path {stray!r} is not canonical" in err, err
+
+
+@pytest.mark.parametrize("stray", _STRAY)
+def test_a_stray_path_still_reports_an_absent_required_workflow(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stray: str
+) -> None:
+    """The same for the other finding kind: a required workflow the server does not list."""
+    entries = _active_entries()
+    name = Path(str(entries[0]["path"])).name
+    odd = {"path": stray, "state": "active"}
+    _stub_gh(monkeypatch, json.dumps([{"workflows": [odd, *entries[1:]]}]))
+    assert main(["--repo", "owner/name"]) == 2
+    err = capsys.readouterr().err
+    assert f"workflow {name} not present on the server" in err, err
+    assert f"workflow path {stray!r} is not canonical" in err, err
+
+
+def test_every_stray_path_is_named(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Two refused paths are both named, so renaming one does not reveal a second on the next run."""
+    strays = [".github/workflows/a b.yml", ".github/workflows/c d.yml"]
+    odd = [{"path": stray, "state": "active"} for stray in strays]
+    _stub_gh(monkeypatch, json.dumps([{"workflows": [*odd, *_active_entries()]}]))
+    assert main(["--repo", "owner/name"]) == 2
+    err = capsys.readouterr().err
+    for stray in strays:
+        assert f"workflow path {stray!r} is not canonical" in err, err
+
+
+def test_a_stray_path_with_no_finding_prints_no_success_line(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Control: with every required workflow active, the refusal alone still exits 2, unpraised."""
+    odd = {"path": ".github/workflows/a b.yml", "state": "active"}
+    _stub_gh(monkeypatch, json.dumps([{"workflows": [odd, *_active_entries()]}]))
+    assert main(["--repo", "owner/name"]) == 2
+    out, err = capsys.readouterr()
+    assert "belong to active workflows" not in out, out
+    assert "could not read workflow state" in err, err
+
+
 _UNRELATED_CONFLICT = [
     {"path": ".github/workflows/not-required.yml", "state": "active"},
     {"path": ".github/workflows/not-required.yml", "state": "disabled_manually"},
