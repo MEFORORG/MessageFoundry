@@ -25,9 +25,6 @@ from pathlib import Path
 
 import pytest
 
-# INVOCATION_BOUND_NOTE is read as an attribute at test time, not imported here, so this module still
-# collects against the code before the fix and its race tests can be run red there (BACKLOG #5608).
-from messagefoundry.store import gcm_bound
 from messagefoundry.store.crypto import (
     _GCM_MAX_INVOCATIONS,
     _GCM_RESERVE_BLOCK,
@@ -193,6 +190,8 @@ def _locked() -> sqlite3.OperationalError:
 async def test_a_locked_store_on_a_strict_pass_raises_the_store_error_not_a_key_refusal() -> None:
     """A busy database is not a key refusal. The store open's strict pass still fails closed, but as
     the store's own error, so an operator is sent to the lock rather than to the key."""
+    from messagefoundry.store.gcm_bound import INVOCATION_BOUND_NOTE
+
     cipher = _cipher()
     await checkpoint_invocations(cipher, _Row().add)
     error = _locked()
@@ -205,13 +204,15 @@ async def test_a_locked_store_on_a_strict_pass_raises_the_store_error_not_a_key_
     assert caught.value is error
     # The note names the pass, and claims no refusal: this cipher was hydrated before, so it is
     # still able to encrypt, and a note saying otherwise would send an operator the wrong way.
-    assert caught.value.__notes__ == [gcm_bound.INVOCATION_BOUND_NOTE]
-    assert "nothing is encrypted" not in gcm_bound.INVOCATION_BOUND_NOTE
+    assert caught.value.__notes__ == [INVOCATION_BOUND_NOTE]
+    assert "nothing is encrypted" not in INVOCATION_BOUND_NOTE
     cipher.encrypt("x")
 
 
 async def test_a_reraised_store_error_is_noted_once_however_often_the_pass_retries() -> None:
     """An add may raise one stored exception on every failed pass; its notes must not pile up."""
+    from messagefoundry.store.gcm_bound import INVOCATION_BOUND_NOTE
+
     cipher = _cipher()
     error = _locked()
 
@@ -223,7 +224,7 @@ async def test_a_reraised_store_error_is_noted_once_however_often_the_pass_retri
             await checkpoint_invocations(cipher, _busy)
     with pytest.raises(sqlite3.OperationalError):  # another pass, the same note
         await reserve_invocations_ahead(cipher, _busy, 5)
-    assert error.__notes__ == [gcm_bound.INVOCATION_BOUND_NOTE]
+    assert error.__notes__ == [INVOCATION_BOUND_NOTE]
 
 
 async def test_a_locked_store_on_a_first_hydration_raises_the_store_error_and_fails_closed() -> (
