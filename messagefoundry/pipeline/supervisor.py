@@ -1046,7 +1046,7 @@ async def supervise(
     try:
         try:
             if install_signal_handlers:
-                route.sigint_unhandled = not _install_shutdown_handlers(route.fire, restore)
+                _install_shutdown_handlers(route.fire, restore)
             return await _run_supervisor(supervisor, specs, install_signal_handlers, route=route)
         finally:
             await _stop_crl_reload(crl_reload, install_signal_handlers, route=route)
@@ -1197,9 +1197,10 @@ async def _run_supervisor(
     A cancellation of the task running this, such as a ``wait_for`` timeout, is the caller's: once
     the supervisor's drain ends, it is raised, not turned into a code. A failed drain outranks it
     and returns 3, as :meth:`Supervisor.run` ranks the two. Returning 3 withdraws no cancel
-    request, so a timeout or TaskGroup around this still reads each one pending. Where the
-    handlers were asked for and SIGINT got none, a cancellation is read as a shutdown and returns
-    a code: ``asyncio.run``'s own SIGINT handler cancels this task on a Ctrl-C there.
+    request, so a timeout or TaskGroup around this still reads each one pending. While SIGINT's
+    handler is ``asyncio.run``'s own, at least with ``install_signal_handlers`` False on the main
+    thread, a cancellation is read as a shutdown and returns a code: that handler turns a Ctrl-C
+    into a cancellation of the main task, which no other sign tells apart from the caller's.
 
     ``route`` is the one :func:`supervise` installed for both phases; without it, this installs its
     own handlers when ``install_signal_handlers``."""
@@ -1272,19 +1273,18 @@ async def _run_supervisor(
         if (
             current.cancelling() > baseline
             and supervisor.drain_failure is None
-            and not phase.sigint_unhandled
+            and not _sigint_is_asyncio_runs()
         ):
             # The caller's own cancellation, not a shutdown this returns a code for. It is raised
-            # once the closing lines below are logged. Where SIGINT got no handler of ours, a
-            # Ctrl-C arrives as this cancellation, from asyncio.run's handler, and is a shutdown.
+            # once the closing lines below are logged. While SIGINT's handler is asyncio.run's
+            # own, a Ctrl-C arrives as a cancellation like this one, so it is read as a shutdown.
             caller_cancel = exc
         else:
             logger.info("supervise: shutting down")
     except ShardDrainError:
         pass
     except KeyboardInterrupt:
-        # At least a watcher's KeyboardInterrupt, or a Ctrl-C when the stop handlers were not
-        # installed (``install_signal_handlers`` False).
+        # At least a watcher's KeyboardInterrupt.
         if runner is None:
             raise
         runner.cancel()
@@ -1333,8 +1333,6 @@ class _ShutdownRoute:
     def __init__(self) -> None:
         self._target: Callable[[], bool] | None = None
         self._held = 0
-        #: True when the handlers were asked for and SIGINT got none (BACKLOG #5894).
-        self.sigint_unhandled = False
 
     def fire(self) -> None:
         if self._target is None:
@@ -1384,12 +1382,12 @@ def _install_own_handlers(
     ``install_signal_handlers`` asks for them. Called inside the caller's try, so an install that
     raises still has the undos already in ``restore`` run."""
     if route is None and install_signal_handlers:
-        phase.sigint_unhandled = not _install_shutdown_handlers(phase.fire, restore)
+        _install_shutdown_handlers(phase.fire, restore)
 
 
 def _install_shutdown_handlers(
     callback: Callable[[], None], undo: list[Callable[[], None]]
-) -> bool:
+) -> None:
     """Make every shutdown signal call ``callback`` on the loop, and append to ``undo`` what to
     run once the phase it serves ends (:func:`_undo_all`). Each undo is appended as soon as its
     handler is in, so one that raises leaves the caller the undos already made.
@@ -1399,9 +1397,8 @@ def _install_shutdown_handlers(
     a plain ``signal.signal`` handler replaces the process's own, ``asyncio.run``'s SIGINT handler
     included, and hands ``callback`` to the loop thread-safely; its undo puts the previous handler
     back. A signal that cannot be given a handler, at least off the main thread, is logged at
-    WARNING and keeps whatever handler the process already has. Returns whether SIGINT got one."""
+    WARNING and keeps whatever handler the process already has."""
     loop = asyncio.get_running_loop()
-    sigint = False
 
     def on_os_signal(signum: int, frame: object) -> None:
         loop.call_soon_threadsafe(callback)
@@ -1409,7 +1406,6 @@ def _install_shutdown_handlers(
     for sig in _shutdown_signals():
         try:
             loop.add_signal_handler(sig, callback)
-            sigint = sigint or sig == signal.SIGINT
             continue
         except NotImplementedError:
             pass
@@ -1422,8 +1418,15 @@ def _install_shutdown_handlers(
             logger.warning("supervise: no shutdown handler for %s: %s", sig.name, exc)
             continue
         undo.append(functools.partial(_restore_signal, sig, on_os_signal, previous))
-        sigint = sigint or sig == signal.SIGINT
-    return sigint
+
+
+def _sigint_is_asyncio_runs() -> bool:
+    """Whether SIGINT's handler is ``asyncio.run``'s own (an :class:`asyncio.Runner`'s), which
+    turns a Ctrl-C into a cancellation of the main task."""
+    handler = signal.getsignal(signal.SIGINT)
+    return isinstance(handler, functools.partial) and isinstance(
+        getattr(handler.func, "__self__", None), asyncio.Runner
+    )
 
 
 def _undo_all(undos: Sequence[Callable[[], None]]) -> None:

@@ -25,6 +25,7 @@ from messagefoundry.pipeline.supervisor import (
     _restore_signal,
     _run_supervisor,
     _ShutdownRoute,
+    _sigint_is_asyncio_runs,
     _stop_crl_reload,
 )
 from tests.test_supervisor import _spec
@@ -913,7 +914,9 @@ async def test_a_signal_already_queued_when_the_crl_stop_begins_does_not_skip_it
 @pytest.mark.asyncio
 async def test_an_outside_cancel_is_raised_once_the_drain_ends_not_turned_into_exit_0() -> None:
     # Finding 2: a cancellation of the task running _run_supervisor, such as a wait_for timeout,
-    # is the caller's. It used to come back as exit 0, a clean shutdown.
+    # is the caller's. It used to come back as exit 0, a clean shutdown. The handlers are
+    # installed, as the CLI runs it: without them SIGINT keeps the test loop's asyncio.Runner
+    # handler, and a cancellation is read as its Ctrl-C.
     proc = _Proc(exit_on_terminate=True)
 
     async def spawn(spec: ShardSpec) -> _Proc:
@@ -921,11 +924,19 @@ async def test_an_outside_cancel_is_raised_once_the_drain_ends_not_turned_into_e
 
     specs = [_spec("default")]
     sup = Supervisor(specs, spawn=_spawner(spawn), terminate_grace=0.3)
-    task = asyncio.create_task(_run_supervisor(sup, specs, install_signal_handlers=False))
-    await asyncio.wait_for(proc.waiting.wait(), 5)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, 5)
+    loop = asyncio.get_running_loop()
+    previous = _save_signals()
+    task = asyncio.create_task(_run_supervisor(sup, specs, install_signal_handlers=True))
+    try:
+        await asyncio.wait_for(proc.waiting.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+    finally:
+        if sys.platform != "win32":
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.remove_signal_handler(sig)
+        _restore_signals(previous)
     # The drain still ran to its end before the cancellation was raised.
     assert proc.terminated.is_set()
     assert proc.returncode == -15
@@ -1225,23 +1236,14 @@ async def test_a_pending_outer_cancel_survives_exit_3_inside_a_task_group() -> N
 
 
 @pytest.mark.timeout(30)
-def test_a_ctrl_c_with_no_sigint_handler_still_ends_in_an_exit_code(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Where SIGINT cannot be given the supervisor's handler, asyncio.run's own handler turns a
+def test_a_ctrl_c_under_asyncio_runs_own_handler_still_ends_in_an_exit_code() -> None:
+    # With install_signal_handlers False, SIGINT keeps asyncio.run's own handler, which turns a
     # Ctrl-C into a cancellation of the main task. That is a shutdown, and ends in a code, as on
     # origin/main. At 0fe90ce9b04 it was raised, and asyncio.run raised KeyboardInterrupt.
-    real_signal = signal.signal
-
-    def refuse_ours(sig: int, handler: object) -> object:
-        if getattr(handler, "__qualname__", "").startswith("_install_shutdown_handlers"):
-            raise ValueError("refused, as off the main thread")
-        return real_signal(sig, handler)  # type: ignore[arg-type]
-
     previous = _save_signals()
-    monkeypatch.setattr(signal, "signal", refuse_ours)
     proc = _Proc(exit_on_terminate=True)
     specs = [_spec("default")]
+    owner: list[bool] = []
 
     async def main() -> int:
         async def spawn(spec: ShardSpec) -> _Proc:
@@ -1251,23 +1253,59 @@ def test_a_ctrl_c_with_no_sigint_handler_still_ends_in_an_exit_code(
 
         async def operator() -> None:
             await proc.waiting.wait()
+            owner.append(_sigint_is_asyncio_runs())
             signal.raise_signal(signal.SIGINT)
 
         ctrl_c = asyncio.create_task(operator())
         try:
-            return await _run_supervisor(sup, specs, install_signal_handlers=True)
+            return await _run_supervisor(sup, specs, install_signal_handlers=False)
         finally:
             ctrl_c.cancel()
 
+    signal.signal(signal.SIGINT, signal.default_int_handler)  # as a fresh interpreter has it
     try:
-        outcome: int | BaseException = asyncio.run(main(), loop_factory=_windows_like_loop)
+        outcome: int | BaseException = asyncio.run(main())
     except BaseException as exc:  # noqa: BLE001 - the escape is the defect under test
         outcome = exc
     finally:
-        monkeypatch.undo()
         _restore_signals(previous)
+    # CONTROL: the Ctrl-C went to asyncio.run's handler, not to one of the supervisor's.
+    assert owner == [True]
     assert outcome == 0
     assert proc.terminated.is_set()
+
+
+@pytest.mark.timeout(30)
+def test_an_outside_cancel_off_the_main_thread_is_still_raised() -> None:
+    # Off the main thread no handler can be installed, asyncio.run's included, so a cancellation
+    # there is never a Ctrl-C: a wait_for timeout still comes back as TimeoutError, not exit 0.
+    import threading
+
+    proc = _Proc(exit_on_terminate=True)
+    specs = [_spec("default")]
+    outcome: list[object] = []
+
+    async def main() -> int:
+        async def spawn(spec: ShardSpec) -> _Proc:
+            return proc
+
+        sup = Supervisor(specs, spawn=_spawner(spawn), terminate_grace=0.3)
+        return await asyncio.wait_for(
+            _run_supervisor(sup, specs, install_signal_handlers=True), 0.5
+        )
+
+    def worker() -> None:
+        try:
+            outcome.append(asyncio.run(main()))
+        except BaseException as exc:  # noqa: BLE001 - the outcome is what is under test
+            outcome.append(exc)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join(20)
+    assert proc.terminated.is_set()
+    [result] = outcome
+    assert isinstance(result, TimeoutError)
 
 
 @pytest.mark.timeout(30)
