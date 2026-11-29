@@ -416,8 +416,10 @@ class _TokenEndpointProvider(abc.ABC):
         # BACKLOG #5959: both checked here too, so a provider built directly, not through a settings
         # reader, is held to the same rules; nonnegative_seconds and request_timeout_seconds say
         # why. The max(0.0, skew) this replaces also let an infinity through, which built a hop that
-        # cached no token and posted for one on every request, and turned a NaN into zero. Raised as the provider's own error, as its other configuration refusals are, outside
-        # the except block so it carries no context (both withhold the value either way).
+        # cached no token and posted for one on every request, and turned a NaN into zero. A finite
+        # skew at or above the token's lifetime still caches nothing; that is not refused here.
+        # Raised as the provider's own error, as its other configuration refusals are, outside the
+        # except block so it carries no context (both withhold the value either way).
         hop = f"{self._LABEL} token endpoint"
         refusal: str | None = None
         try:

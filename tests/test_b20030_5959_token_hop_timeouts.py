@@ -152,9 +152,9 @@ def test_control_the_smart_settings_reader_builds_a_positive_timeout(
     ],
 )
 def test_the_fhir_lookup_preflight_refuses_a_bad_smart_timing(key: str, bad: float) -> None:
-    """BACKLOG #5959: the FhirLookup executor runs ``refuse_unusable_smart_settings`` for every
-    lookup before any lookup reaches a hop gate, so a bad timing on one lookup is refused before
-    another records a crossing."""
+    """BACKLOG #5959: ``refuse_unusable_smart_settings``, which the FhirLookup executor's preflight
+    runs, refuses a bad SMART timing. This pins the function only, not where the executor calls
+    it."""
     from messagefoundry.transports.smart import refuse_unusable_smart_settings
 
     settings = {**_SMART_SETTINGS, "smart_private_key": "unused", key: bad}

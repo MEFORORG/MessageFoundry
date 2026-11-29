@@ -298,7 +298,7 @@ def positive_seconds(value: Any, *, knob: str, transport: str) -> float:
 #: Windows converts a socket timeout to a C ``int`` of milliseconds, so ``settimeout`` takes
 #: 2147483.647 and raises ``OverflowError`` on 2147483.648; a whole number of seconds keeps the
 #: bound readable. It is about 24.8 days, far past any request a peer would answer.
-MAX_REQUEST_TIMEOUT_SECONDS = 2_147_483.0
+MAX_REQUEST_TIMEOUT_SECONDS: Final = float((2**31 - 1) // 1000)
 
 
 def request_timeout_seconds(value: Any, *, knob: str, transport: str) -> float:

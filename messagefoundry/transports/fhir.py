@@ -2242,8 +2242,9 @@ class FhirLookupExecutor:
     ) -> _LookupPlan:
         """What this lookup's checks run before any lookup is built settle, once it passes them
         (BACKLOG #8299 items 2, 3 and 9): its base url, scheme and static headers, screened and
-        bounded, its timeout, its hop declarations, the SMART settings refusals of BACKLOG #5800,
-        and its read hop's trust anchor, with the #5511 chain-check refusal of an http url. At
+        bounded, its timeout, its hop declarations, the SMART settings refusals of BACKLOG #5800
+        and the ``smart_timeout_seconds`` and ``smart_expiry_skew_seconds`` refusals of BACKLOG
+        #5959, and its read hop's trust anchor, with the #5511 chain-check refusal of an http url. At
         least the SMART refusals and a non-bool ``verify_tls`` name the setting and not the lookup.
         The build loop runs at least the cleartext-credential check, the #5511 refusal of an https
         url on the OS roots, and the rest of the SMART provider's checks later, so a refusal from
