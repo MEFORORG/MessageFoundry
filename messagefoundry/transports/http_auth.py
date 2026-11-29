@@ -340,8 +340,10 @@ def refuse_a_digest_proxy_on_the_token_hop(s: Mapping[str, Any], *, connection: 
     web proxy set up for Digest (vault BACKLOG #2989 items 11, 20 and 21).
 
     :func:`~messagefoundry.transports.rest.proxy_auth_handler_from_settings` calls it for a Digest
-    proxy credential, before it judges that credential's hop, only for the REST and FHIR outbounds
-    (its ``builds_token_hop``), after that function's own Digest refusal for an ``https`` ``url``.
+    proxy credential, before it judges that credential's hop, only for a caller that sets its
+    ``builds_token_hop``: at least the REST and FHIR outbounds, and ``fhir.FhirLookupExecutor``
+    where it builds a SMART bearer. It runs after that function's own Digest refusal for an
+    ``https`` ``url``.
     So this refusal can fire only where the outbound's own ``url`` is not ``https`` and its token
     URL names a host. A token URL that names no host passes here and is refused by the build.
     One that names a host is checked first by the provider constructor's own ``_check_token_url``, so a URL that check refuses is refused for itself.
