@@ -23,13 +23,31 @@
 # delimiter they never end, one bash ends only by joining (`E\` then `OF`) or one they capture only
 # in part (`<<END-X`); and in a heredoc they open
 # inside the body of a second opener on a line (`cat <<A <<B`), which Hide-HeredocBodies does not
-# read. Get-BashHeredocView judges the lines bash runs in each of these, as bash 5.3.15 reads them
-# (measured 2026-11-29 in Git Bash). It still misses at least these. Every line from one holding a
+# read. Get-BashHeredocView judges the lines bash runs in some commands of each shape, not all; the
+# tests pin which. It still misses at least these. Every line after one holding a
 # `<<` after an unclosed `((` or `[`, which may be a shift, as in
 # `(( y = x << n )); cat <<'EOF'\n EOF\ncat <<B\nEOF\nfind /proc\nB`. A walk after a spaced `<<` in
 # a comment, in a command with no quote, which the views and that view read as an opener
-# (`echo x # <<A\nfind /proc`). And a walk after a heredoc in a command substitution whose body
-# bash ends at the closing paren (`x=$(cat <<EOF\nhi\nEOF)\nfind /proc`).
+# (`echo x # <<A\nfind /proc`). A walk after a heredoc in a command substitution whose body
+# bash ends at the closing paren (`x=$(cat <<EOF\nhi\nEOF)\nfind /proc`). A walk after a heredoc
+# whose opener is on a line the views wrongly blank as body, so that view does not read it, where
+# the views misread that heredoc too, as in
+# `echo 'q'; cat <<END-X\nx\nEND-X\ncat <<END-Y\ny\nEND-Y\nfind /proc` and
+# `cat <<'EOF'\n EOF\ncat <<C\nEOF\ncat <<'B'\n B\ncat <<D\nB\nfind /proc\nD\nC`. And a walk after a
+# `$'...'` delimiter holding an escape, which no reading expands, as in
+# `cat <<$'E\x4fF'\ncat <<B\nEOF\nfind /proc\nB`.
+#
+# FALSE DENIES FROM Get-BashHeredocView, on text bash only reads as data. This view adds false
+# denies, at least: the body of a glued or second opener on a line the bash mask hid, in a command
+# holding a quote (`echo 'q'; cat <<END-X\nx\nEND-X\ncat<<'Y'\nfind /proc is data\nY`); the body of
+# a glued heredoc after one whose body holds an apostrophe
+# (`cat<<'A'\nit's\nA\ncat<<'B'\nfind /proc is data\nB`); a comment split at `;` on a line this view
+# exposes (`cat <<END-X\nx\nEND-X\necho hi # see ; find /proc`); and quoted text with an escaped
+# quote in or beside it, after a heredoc whose body holds an odd quote, as in
+# `git commit -F - <<'EOF'\nDon't do that.\nEOF\n` then `echo "a \" ; find /proc \" b"`, or then
+# `gh pr comment 1 --body 'It'\''s denied; find /proc stays blocked'`. Each deny ends with the
+# remedy, which Deny adds: put the text in a file with the Write tool and pass the file
+# (`git commit -F <file>`, `gh pr comment --body-file <file>`), or remove the comment.
 #
 # ROOTS ARE COMPARED AS PATHS, OPTIONS AS GRAMMAR. Every bypass measured on 2026-09-20 came from
 # comparing a spelling instead of what it names: `/.`, `//`-variants, `/pro'c'`, `/pro\c`,
@@ -42,6 +60,10 @@ $ErrorActionPreference = 'Stop'
 
 function Deny {
     param([string]$Reason)
+    # The text each caller passes assumes a real walk. This gives the remedy for a false deny.
+    $Reason += ' If bash would only read this as data (a heredoc body, quoted text or a comment), ' +
+               'this deny is false: put the text in a file with the Write tool and pass the file ' +
+               '(`git commit -F <file>`, `gh pr comment --body-file <file>`), or remove the comment.'
     $payload = [pscustomobject]@{
         hookSpecificOutput = [pscustomobject]@{
             hookEventName            = 'PreToolUse'
@@ -116,14 +138,15 @@ function Hide-HeredocBodies([string]$Text, [string]$Masked) {
 # opens no heredoc the views open in that body. Both readings also read at least some openers the
 # views miss, such as the second on a line, as bash does, and so open no heredoc the views open
 # inside that opener's body. Each of
-# these leaves a gap in this pass, where Get-BashHeredocView, below, judges the lines bash runs; the
-# header names what that view still misses. The second reading can open a
+# these leaves a gap in this pass, where Get-BashHeredocView, below, judges some of the lines bash
+# runs; the header names at least some of what it misses. The second reading can open a
 # heredoc bash never opens, and read lines bash runs as commands as its body, so it adds false
 # denies main did not have, such as
 # `cat <<EOF\nx\\\nEOF\ncat <<B\nEOF\necho '$(find /proc)'\nB`. Neither reading ends a body at a
 # delimiter bash finds only by joining (`E\` then `OF`), so both read the lines after it as body,
-# which can add a false deny and hides any opener on them; Get-BashHeredocView ends the body there
-# and judges the lines after it as commands.
+# which can add a false deny and hides any opener on them; where Get-BashHeredocView reads the
+# opener, it ends the body there and can judge the lines after it as commands, with the misses the
+# header names, at least.
 # A quoted delimiter's body joins no line. A delimiter with any quote or backslash in it is quoted:
 # its body takes no substitution and adds nothing, nor does a `$(` or backtick after a backslash. A
 # backslash-newline in a body is removed first, as bash removes it.
@@ -245,7 +268,9 @@ function Read-HeredocBodies([string]$Text, [string]$Masked, $Into, $Seen, $Spent
 }
 
 # The openers on one line, for Read-HeredocBodies -Spans: each queued with its delimiter as bash
-# reads the word, and recorded with that word. A `<<` after an unescaped backslash is no opener.
+# reads the word, except at least that escapes in `$'...'` are not expanded, so lines bash runs
+# after such a delimiter can be missed; each is recorded with that word. A `<<` after an unescaped
+# backslash is no opener.
 # The last `((`, `))`, `[` and `]` before each `<<` are found in one forward pass, so a line with
 # many openers stays linear; at a `<<` after an unclosed one it sets $Spans.Cut to $NextOff.
 function Read-SpansOpeners([string]$Masked, [string]$Raw, [int]$Off, [int]$NextOff, $Queue, $Spans) {
@@ -270,8 +295,10 @@ function Read-SpansOpeners([string]$Masked, [string]$Raw, [int]$Off, [int]$NextO
     }
 }
 
-# A delimiter word with its quoting removed, as bash removes it: `'...'` and `$'...'` whole, `"..."`
-# and `$"..."` with `\` before `\ " $` and a backtick dropped, and an unquoted `\x` read as `x`.
+# A delimiter word with its quoting removed, as bash removes it, except at least that escapes in
+# `$'...'` are not expanded, so lines bash runs after such a delimiter can be missed: `'...'` and
+# `$'...'` whole, `"..."` and `$"..."` with `\` before `\ " $` and a backtick dropped, and an
+# unquoted `\x` read as `x`.
 function ConvertFrom-HeredocWord([string]$Word) {
     return [regex]::Replace($Word, '\$?''([^'']*)''|\$?"((?:[^"\\]|\\.)*)"|\\(.)', {
         param($m)
@@ -285,11 +312,11 @@ function ConvertFrom-HeredocWord([string]$Word) {
 # or Hide-QuotedSpans reads them, so a line those readings put in a body but bash runs as a command
 # was never judged, however its walk was written; the header names the shapes. This returns the
 # text with the bodies blanked where the -Spans reading of Read-HeredocBodies puts them, as bash
-# 5.3.15 does for those shapes, and with each opener and delimiter line it reads blanked too, so
-# nothing in a heredoc is read again. Equal length, newlines kept outside a cut. After a line where
-# that reading meets a `<<` after an unclosed `((` or `[`, the rest of the text is blanked, since a
-# body it would then leave visible may be data; that line and the lines before it are still
-# judged. It returns $null when that reading reads no opener. The reading finds openers on the bash
+# 5.3.15 does for the pinned deny commands, and with each opener and delimiter line it reads blanked
+# too, so nothing in a heredoc is read again. Equal length, newlines kept outside a cut. After a
+# line where that reading meets a `<<` after an unclosed `((` or `[`, the rest of the text is
+# blanked, since a body it would then leave visible may be data; that line and the lines before it
+# are still judged. It returns $null when that reading reads no opener. The reading finds openers on the bash
 # mask, which in a command holding a quote has already blanked the bodies the views read, so it
 # misses at least an opener on a line the views wrongly put in a body. The caller then blanks the
 # body of the first spaced opener on such a line, as the other views do; a glued or second opener's
