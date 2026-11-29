@@ -2393,6 +2393,25 @@ async def _log_orphans_deleted(cur: Any) -> None:
         )
 
 
+def _append_channel_scope_exact(
+    clauses: list[str],
+    params: list[object],
+    column: str,
+    allowed_channels: Sequence[str] | None,
+) -> None:
+    """:func:`_append_channel_scope` for a channel column on the database default collation
+    (BACKLOG #5659). That compares case-insensitively on a default install, so a scope naming
+    ``IB_A`` would also match a channel ``ib_a`` and return its rows. The scope's ``IN`` list is
+    kept, so a seek on the column still serves it, and the same list is matched again under
+    ``Latin1_General_100_BIN2``, which only an exact name passes, as on SQLite and Postgres.
+    ``column`` is a code-controlled literal; the names are bound twice, never formatted."""
+    _append_channel_scope(clauses, params, column, allowed_channels)
+    if allowed_channels:
+        placeholders = ",".join("?" * len(allowed_channels))  # count-bound, not user text
+        clauses.append(f"{column} COLLATE Latin1_General_100_BIN2 IN ({placeholders})")
+        params.extend(allowed_channels)
+
+
 _AccountRowHints = Literal["UPDLOCK, ROWLOCK", "HOLDLOCK, ROWLOCK", "XLOCK, ROWLOCK"]
 
 
@@ -2566,8 +2585,10 @@ _SCHEMA: list[str] = [
     # reference a not-yet-added column. Separate batch (the ALTER must commit first on SQL Server).
     """IF INDEXPROPERTY(OBJECT_ID('queue'),'ix_queue_body_ref','IndexID') IS NULL
         CREATE INDEX ix_queue_body_ref ON queue(body_ref)""",
+    # BACKLOG #5659: BIGINT, as connection_event's and alert_instance's ids here and the Postgres
+    # BIGSERIAL are. A message writes several event rows, so a 32-bit id could run out.
     """IF OBJECT_ID('message_events','U') IS NULL CREATE TABLE message_events (
-        id INT IDENTITY(1,1) PRIMARY KEY, message_id NVARCHAR(64) NOT NULL, ts FLOAT NOT NULL,
+        id BIGINT IDENTITY(1,1) PRIMARY KEY, message_id NVARCHAR(64) NOT NULL, ts FLOAT NOT NULL,
         event NVARCHAR(64) NOT NULL, destination NVARCHAR(256) NULL, detail NVARCHAR(MAX) NULL)""",
     """IF INDEXPROPERTY(OBJECT_ID('message_events'),'ix_events_message','IndexID') IS NULL
         CREATE INDEX ix_events_message ON message_events(message_id, ts)""",
@@ -2668,10 +2689,15 @@ _SCHEMA: list[str] = [
     # drop or disable it, so every reader of `seq` still treats the value as untrusted. `id` stays the
     # clustered key: the audit listings read newest-first by `id`, and the append's head read is one
     # seek on the UNIQUE index. The chain walk reads in `seq` order through that index.
+    # BACKLOG #5659: `id` is BIGINT like `seq`, which it runs ahead of. actor, action and
+    # channel_id are BIN2, so an audit filter on one compares case- and accent-exactly, as SQLite
+    # and Postgres do; under a case-insensitive default two actors or channels differing only in
+    # case were one value to every audit query.
     """IF OBJECT_ID('audit_log','U') IS NULL CREATE TABLE audit_log (
-        id INT IDENTITY(1,1) PRIMARY KEY, seq BIGINT NOT NULL UNIQUE CHECK (seq >= 1),
-        ts FLOAT NOT NULL, actor NVARCHAR(256) NULL,
-        action NVARCHAR(128) NOT NULL, channel_id NVARCHAR(256) NULL, detail NVARCHAR(MAX) NULL,
+        id BIGINT IDENTITY(1,1) PRIMARY KEY, seq BIGINT NOT NULL UNIQUE CHECK (seq >= 1),
+        ts FLOAT NOT NULL, actor NVARCHAR(256) COLLATE Latin1_General_100_BIN2 NULL,
+        action NVARCHAR(128) COLLATE Latin1_General_100_BIN2 NOT NULL,
+        channel_id NVARCHAR(256) COLLATE Latin1_General_100_BIN2 NULL, detail NVARCHAR(MAX) NULL,
         client NVARCHAR(256) NULL, row_hash NVARCHAR(64) NOT NULL)""",
     # `client` (ADR 0150) is NVARCHAR(256), mirroring sessions.client, so the two attribution columns
     # share one width.
@@ -2681,12 +2707,12 @@ _SCHEMA: list[str] = [
     """IF INDEXPROPERTY(OBJECT_ID('audit_log'),'ix_audit_action','IndexID') IS NULL
         CREATE INDEX ix_audit_action ON audit_log(action, id)""",
     # The lock notice's throttle read, one account's rows of one action (vault BACKLOG #3120). The
-    # key is at most 772 bytes (actor 512, action 256, id 4), inside the 1700-byte nonclustered limit.
+    # key is at most 776 bytes (actor 512, action 256, id 8), inside the 1700-byte nonclustered limit.
     """IF INDEXPROPERTY(OBJECT_ID('audit_log'),'ix_audit_actor','IndexID') IS NULL
         CREATE INDEX ix_audit_actor ON audit_log(actor, action, id)""",
     # One account's rows of any action, newest first: GET /audit?actor=, its export pages and
     # /me/security-events (vault BACKLOG #3120). The SQLite `_SCHEMA` says why ix_audit_actor alone
-    # is not enough there. The key is at most 516 bytes (actor 512, id 4).
+    # is not enough there. The key is at most 520 bytes (actor 512, id 8).
     """IF INDEXPROPERTY(OBJECT_ID('audit_log'),'ix_audit_actor_id','IndexID') IS NULL
         CREATE INDEX ix_audit_actor_id ON audit_log(actor, id)""",
     # No table beside audit_log says where its keying starts: the process that holds the key decides,
@@ -7492,7 +7518,7 @@ class SqlServerStore(ServerCipherWalk):
         if received_to is not None:
             clauses.append("received_at < ?")
             params.append(received_to)
-        _append_channel_scope(clauses, params, "channel_id", allowed_channels)
+        _append_channel_scope_exact(clauses, params, "channel_id", allowed_channels)
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         return where, tuple(params)
 
@@ -14946,7 +14972,7 @@ class SqlServerStore(ServerCipherWalk):
         if destination_name is not None:
             clauses.append("o.destination_name=?")
             params.append(destination_name)
-        _append_channel_scope(clauses, params, "o.channel_id", allowed_channels)
+        _append_channel_scope_exact(clauses, params, "o.channel_id", allowed_channels)
         return f" WHERE {' AND '.join(clauses)}", tuple(params)
 
     async def outbox_for(self, message_id: str) -> list[dict[str, Any]]:
