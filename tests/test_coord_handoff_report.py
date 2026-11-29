@@ -32,11 +32,14 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
+from tests._dead_pid import never_live_pid
 from tests._no_prompt import run_holding_stdin_open
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -275,8 +278,9 @@ def put_box(sandbox: Path, box: str, age_hours: float = 0.0) -> Path:
 class TestPerBoxDirectoriesAreHeld:
     """BACKLOG #5598. A per-box directory is one entry, ``handoffs/<box>/``, but a seat points at the
     document INSIDE it, so a pointer keyed by its leaf (``HANDOFF.md``) never named the entry. And
-    the live-box hold read the box's activity with no worktree, so the transcript signal, the one
-    that survives disabled hooks, was never read. Each refusal is paired with the case that moves.
+    the live-box hold read the box's activity with no worktree and no session, so the transcript
+    signal, the one that survives disabled hooks, was never read, and the fence on the box's session
+    never ran. Each refusal is paired with the case that moves.
     """
 
     def test_a_pointer_into_a_box_directory_holds_the_box(self, sandbox: Path) -> None:
@@ -320,7 +324,8 @@ class TestPerBoxDirectoriesAreHeld:
     def _live_box(
         self, sandbox: Path, transcript_age_hours: float, session_id: str | None = None
     ) -> Path:
-        """A box whose seat record names its worktree, with no heartbeat and a transcript."""
+        """A box whose seat record names its worktree, and ``session_id`` when given, with no
+        heartbeat and a transcript aged by ``transcript_age_hours``. Returns the config root."""
         wt = sandbox / "wt-of-box"
         d = sandbox / "coord" / "seats" / "box-aaaa"
         d.mkdir(parents=True)
@@ -348,35 +353,74 @@ class TestPerBoxDirectoriesAreHeld:
 
     _BOX_SESSION = "5598aaaa-1111-2222-3333-444444444444"
 
-    def _register(self, root: Path, session_id: str) -> None:
-        """A registry record the fence reads LIVE: this test process's pid, registered now."""
+    @pytest.fixture
+    def sleeper(self) -> Iterator[subprocess.Popen[bytes]]:
+        """A process started just now, so a record registered now reads LIVE under any start skew
+        the fence allows (tests/test_seat_worktree_lock.py live_record). Killed after the test."""
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(240)"])
+        try:
+            yield proc
+        finally:
+            proc.kill()
+            proc.wait(timeout=30)
+
+    def _register(self, root: Path, session_id: str, pid: int) -> None:
+        """A registry record for ``session_id`` with ``pid``, registered now."""
         sessions = root / "sessions"
         sessions.mkdir(parents=True)
-        (sessions / f"{os.getpid()}.json").write_text(
-            json.dumps(
-                {"pid": os.getpid(), "sessionId": session_id, "startedAt": int(time.time() * 1000)}
-            ),
+        (sessions / "1.json").write_text(
+            json.dumps({"pid": pid, "sessionId": session_id, "startedAt": int(time.time() * 1000)}),
             encoding="utf-8",
         )
 
-    def test_a_stale_document_in_a_box_whose_session_is_live_is_held(self, sandbox: Path) -> None:
+    def test_a_stale_document_in_a_box_whose_session_is_live_is_held(
+        self, sandbox: Path, sleeper: subprocess.Popen[bytes]
+    ) -> None:
         """The session half of the hold: the transcript is as old as the document, so only the
         fence on the session the box's seat record names can hold it. Read with no session, the
         fence never ran, and the stale document retired (BACKLOG #5598)."""
         put_box(sandbox, "box-aaaa", age_hours=72)
         root = self._live_box(sandbox, transcript_age_hours=72, session_id=self._BOX_SESSION)
-        self._register(root, self._BOX_SESSION)
+        self._register(root, self._BOX_SESSION, sleeper.pid)
         proc = run(sandbox, "-Retire", "box-aaaa", config_root=root)
         assert proc.returncode == 1, proc.stdout + proc.stderr
         assert "STALE-IN-A-LIVE-BOX" in proc.stdout
         assert (sandbox / "coord" / "handoffs" / "box-aaaa" / "HANDOFF.md").is_file()
 
-    def test_and_it_moves_when_the_live_session_is_another_box(self, sandbox: Path) -> None:
+    @pytest.mark.parametrize("body", ("null", "{}", '{"sessionId": "   "}', '{"sessionId": false}'))
+    def test_a_newer_seat_file_naming_no_session_does_not_empty_the_box_session(
+        self, sandbox: Path, sleeper: subprocess.Popen[bytes], body: str
+    ) -> None:
+        """A newer seat file in the box that names no session does not empty the session an older
+        record named, so the fence still runs on the live session and holds the box."""
+        put_box(sandbox, "box-aaaa", age_hours=72)
+        root = self._live_box(sandbox, transcript_age_hours=72, session_id=self._BOX_SESSION)
+        self._register(root, self._BOX_SESSION, sleeper.pid)
+        self._plant_newer(sandbox, body)
+        proc = run(sandbox, "-Retire", "box-aaaa", config_root=root)
+        assert proc.returncode == 1, proc.stdout + proc.stderr
+        assert "STALE-IN-A-LIVE-BOX" in proc.stdout
+        assert (sandbox / "coord" / "handoffs" / "box-aaaa" / "HANDOFF.md").is_file()
+
+    def test_and_it_moves_when_the_box_session_is_dead(self, sandbox: Path) -> None:
+        """PAIR: the same session id, registered under a pid no process holds, reads DEAD. A
+        matching record that is not LIVE does not hold the box."""
+        put_box(sandbox, "box-aaaa", age_hours=72)
+        root = self._live_box(sandbox, transcript_age_hours=72, session_id=self._BOX_SESSION)
+        self._register(root, self._BOX_SESSION, never_live_pid())
+        proc = run(sandbox, "-Retire", "box-aaaa", config_root=root)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert "STALE-IN-A-LIVE-BOX" not in proc.stdout
+        assert not (sandbox / "coord" / "handoffs" / "box-aaaa").exists()
+
+    def test_and_it_moves_when_the_live_session_is_another_session(
+        self, sandbox: Path, sleeper: subprocess.Popen[bytes]
+    ) -> None:
         """PAIR: the same live registry record, but the box's seat record names another session,
         so the fence reads no record for it and nothing holds the box."""
         put_box(sandbox, "box-aaaa", age_hours=72)
         root = self._live_box(sandbox, transcript_age_hours=72, session_id=self._BOX_SESSION)
-        self._register(root, "5598bbbb-1111-2222-3333-444444444444")
+        self._register(root, "5598bbbb-1111-2222-3333-444444444444", sleeper.pid)
         proc = run(sandbox, "-Retire", "box-aaaa", config_root=root)
         assert proc.returncode == 0, proc.stdout + proc.stderr
         assert "STALE-IN-A-LIVE-BOX" not in proc.stdout
