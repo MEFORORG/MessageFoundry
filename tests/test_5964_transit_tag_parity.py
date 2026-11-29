@@ -17,6 +17,7 @@ Synthetic data only: the key name and message bodies are made up.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +74,17 @@ async def _queue_row(store: MessageStore, row_id: str) -> tuple[str, str]:
     return str(row[0]), str(row[1])
 
 
+async def _tag_audits(store: MessageStore, row_id: str) -> list[dict[str, Any]]:
+    """The queue tag-failure audit rows naming ``row_id``, their detail parsed."""
+    async with store._lock:
+        cur = await store._db.execute(
+            "SELECT detail FROM audit_log WHERE action=? AND detail LIKE ?",
+            (QUEUE_TAG_FAILED_ACTION, f"%{row_id[:12]}%"),
+        )
+        rows = await cur.fetchall()
+    return [json.loads(row[0]) for row in rows]
+
+
 async def _set_payload(store: MessageStore, row_id: str, payload: str) -> None:
     async with store._lock:
         await store._db.execute("UPDATE queue SET payload=? WHERE id=?", (payload, row_id))
@@ -100,22 +112,21 @@ async def test_a_moved_queue_cell_is_dead_lettered_and_an_outage_is_retried(
         assert await store.claim_next_fifo("OB_TP_B") is None
         assert (await _queue_row(store, r1))[0] == OutboxStatus.DEAD.value
         assert (await _queue_row(store, r2))[0] == OutboxStatus.DEAD.value
+        # Dead-lettered as Vault's tag refusal, not as an unknown refusal; also the positive
+        # control for the audit query the outage check below reads.
+        for row_id in (r1, r2):
+            assert [audit["cause"] for audit in await _tag_audits(store, row_id)] == ["tag"]
 
         # An outage on an untouched row: never dead-lettered as a tag failure.
         _, r3 = await _outbound(store, "OB_TP_C", "SYNTH-BODY-C")
         transit.down = True
         assert await store.claim_next_fifo("OB_TP_C") is None
         assert (await _queue_row(store, r3))[0] == OutboxStatus.PENDING.value  # set aside
+        assert await _tag_audits(store, r3) == []  # no tag failure recorded for an outage
         async with store._lock:
-            cur = await store._db.execute(
-                "SELECT COUNT(*) FROM audit_log WHERE action=? AND detail LIKE ?",
-                (QUEUE_TAG_FAILED_ACTION, f"%{r3[:12]}%"),
-            )
-            audited = await cur.fetchone()
             # Vault back, and the set-aside backoff run out: the same row is claimed and delivers.
             await store._db.execute("UPDATE queue SET next_attempt_at=0 WHERE id=?", (r3,))
             await store._db.commit()
-        assert audited is not None and audited[0] == 0  # no tag failure recorded for an outage
         transit.down = False
         item = await store.claim_next_fifo("OB_TP_C")
         assert item is not None and item.id == r3 and item.payload == "SYNTH-BODY-C"
