@@ -305,10 +305,9 @@ async def settle_unsettled_claim(
     re-pend it. When ``reported`` is set, the claim's handling returned a fault, so any tag-failure
     report it owed has run and none is made here. When ``error`` was raised inside that report, its
     audit row is not attempted again; only the alert is, and not for a declined row. That tag
-    failure has no audit row if the report raised before attempting it. Every other tag failure is
-    reported here in full. An error from ``mark_failed`` of a type outside
-    :data:`CLAIM_ROW_SETTLED_ERRORS` is re-raised after any report due here. This report sets
-    ``contain_alert`` (BACKLOG #5723),
+    failure has no audit row if the report raised before attempting it. An error from
+    ``mark_failed`` of a type outside :data:`CLAIM_ROW_SETTLED_ERRORS` is re-raised after any
+    report due here. This report sets ``contain_alert`` (BACKLOG #5723),
     so an alert error of a :data:`PROGRAMMING_ERRORS` type reaches the handler below as a new
     instance of a built-in type with no text, and the report itself logs any other alert error by
     its type and swallows it. If this report raises an error of a type in
