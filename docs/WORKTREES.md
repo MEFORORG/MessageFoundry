@@ -1097,8 +1097,16 @@ a whole seat at once, and a long-lived seat branch never clears.
 is in the vault (`CLAUDE.md` section 5). Without `-LedgerRepo` it reads this repository's stub,
 which holds no item, and refuses. With it, every banner is read from that checkout's `origin/main`, pinned to one SHA that the report prints beside the
 checkout's path, and a checkout with no `origin/main` refuses rather than read its local `main`. The
-claims, branches and citations stay this repository's. Fetch the vault checkout first: a banner it
-has not fetched reads as absent.
+claims, branches and citations stay this repository's.
+
+**Fetch the vault checkout first. A stale one errs both ways.** A banner it has not fetched reads as
+absent, which holds a claim that is safe to release. An item reopened since its last fetch still
+reads CLOSED there, which prints a release line for open work. So the run refuses when the pinned
+commit is older than `-LedgerMaxAgeHours` (24 by default); the refusal names the fetch, and a larger
+value is for a vault whose `origin/main` truly has not moved. It also refuses a `-LedgerRepo` that
+shares a root commit with this repository, because a clone of it from before 2026-09-13 carries a
+full ledger that nothing keeps current. That proves only that the checkout is not this repository.
+(BACKLOG #5480, items 5 and 10.)
 
 ### The criterion is the project's own, and it is not "is the work done"
 
@@ -1109,6 +1117,11 @@ question is not whether the work finished but whether something durable has repl
 
 > **SUPERSEDED** = the item exists in the backlog namespace on `origin/main` **and** its banner there
 > already protects it — a CLOSED status glyph, or a do-not-rebuild banner naming the landing.
+
+A do-not-rebuild banner counts only where no status line reads OPEN, because an open item's banner
+carries the same capitals as scope. A banner line opening with a symbol the tool does not know holds
+the item too. An item whose number stands more than once, in both ledger files or twice in one,
+supersedes only when every copy protects it (BACKLOG #5480, items 1 to 3).
 
 Nothing else is ever proposed for release. Not age, not quiet, not a note saying the work is done.
 The tool has **no `-Apply`** and will not grow one: `claim.ps1` owns the `.history` ledger and writes
