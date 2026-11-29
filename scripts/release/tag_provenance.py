@@ -494,9 +494,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     for problem in problems:
         print(f"::error::{problem}")
     if running and not settled:
+        # The same two kinds as the wait line: a context with no unfinished check is not running.
+        unfinished_now = {r.context for r in latest_reports(reports) if r.is_unfinished()}
+        checking = [c for c in running if c in unfinished_now]
+        in_run = [c for c in running if c not in unfinished_now]
         print(
-            f"::error::gave up after {args.wait_seconds}s waiting for {running}, still running. "
-            "Re-run the release once they finish."
+            f"::error::gave up after {args.wait_seconds}s waiting for {len(running)} required "
+            f"context(s): with a check not finished: {checking}; with no check unfinished, held "
+            f"for a workflow run still going: {in_run}. Re-run the release once they finish."
         )
     if problems:
         print(

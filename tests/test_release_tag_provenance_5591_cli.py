@@ -196,3 +196,55 @@ def test_the_wait_line_does_not_call_a_context_with_no_check_run_running(
     assert a_clause is not b_clause, line
     assert "running" not in b_clause, line
     assert "workflow run still going" in b_clause, line
+
+
+def test_the_give_up_line_does_not_call_a_context_with_no_check_run_still_running(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Lander hold on PR 3451, the give-up line: the wait times out while ``A`` has a check run in
+    progress in push run 8 and ``B`` has no check run there, only a finished green in merge-queue
+    run 7. The give-up line named both "still running", which is false of ``B``."""
+
+    def check(id_: int, name: str, suite: int, status: str, conclusion: str | None) -> Any:
+        return {**_check(id_, suite, status, conclusion), "name": name}
+
+    answers: dict[str, Any] = {
+        "compare": {"status": "behind"},
+        "branches": {"protection": {"required_status_checks": {"contexts": ["A", "B"]}}},
+        "rules": [[]],
+        "check-runs": [
+            {
+                "check_runs": [
+                    check(10, "B", 100, "completed", "success"),
+                    check(11, "A", 200, "in_progress", None),
+                ]
+            }
+        ],
+        "statuses": [[]],
+        "actions": [
+            {
+                "workflow_runs": [
+                    _workflow_run(7, 100, "merge_group", "completed"),
+                    _workflow_run(8, 200, "push", "in_progress"),
+                ]
+            }
+        ],
+    }
+
+    def fake(args: list[str]) -> Any:
+        path = next(a for a in args if a.startswith("repos/o/r/")).split("?", 1)[0].split("/")
+        return answers[path[-1] if path[3] == "commits" else path[3]]
+
+    monkeypatch.setattr(tp, "gh_api", fake)
+    contexts = tmp_path / "required-contexts.txt"
+    contexts.write_text("A\nB\n", encoding="utf-8")
+    argv = ["--repo", "o/r", "--sha", "abc", "--contexts-file", str(contexts)]
+    assert tp.main([*argv, "--wait-seconds", "0"]) == 1
+    out = capsys.readouterr().out
+    line = next(x for x in out.splitlines() if x.startswith("::error::gave up after"))
+    clauses = line.split(";")
+    a_clause = next(c for c in clauses if "'A'" in c)
+    b_clause = next(c for c in clauses if "'B'" in c)
+    assert a_clause is not b_clause, line
+    assert "running" not in b_clause, line
+    assert "workflow run still going" in b_clause, line
