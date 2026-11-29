@@ -17,8 +17,10 @@ from typing import Any
 
 import pytest
 
+import messagefoundry.store.queue_tag as queue_tag
+import messagefoundry.store.store as sqlite_store
 from messagefoundry.config.models import RetryPolicy
-from messagefoundry.store import MessageStore
+from messagefoundry.store import MessageStore, OutboxStatus
 from messagefoundry.store.crypto import (
     CipherError,
     CipherUnavailableError,
@@ -124,10 +126,79 @@ async def test_a_tag_failed_row_whose_fallback_fails_is_still_reported() -> None
     assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
 
 
-async def test_a_row_already_dead_is_not_reported_again() -> None:
+async def test_a_row_already_dead_is_still_reported() -> None:
+    """Review finding 4: a dead-letter that committed before the engine error means the claim's
+    own report is what raised, so the fallback reports the tag failure rather than dropping it."""
     sink = _Sink(dead=0)  # mark_failed declined a resolved row
     await _settle(sink, TypeError("bug"), QueueTagError("t"))
-    assert sink.audited == []
+    assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
+
+
+async def test_a_failing_fallback_report_is_an_error_line(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the fallback's report raises too, an ERROR line names the row and the error's type."""
+
+    async def _broken_report(*_a: Any, **_kw: Any) -> None:
+        raise KeyError("stage")
+
+    monkeypatch.setattr(queue_tag, "report_queue_tag_failure", _broken_report)
+    caplog.set_level(logging.ERROR)
+    await _settle(_Sink(dead=0), TypeError("bug"), QueueTagError("t"))
+    assert any(
+        "could not report the tag failure" in r.getMessage()
+        and "row-1" in r.getMessage()
+        and "KeyError" in r.getMessage()
+        and r.levelno == logging.ERROR
+        for r in caplog.records
+    )
+
+
+async def test_sqlite_a_tag_failure_whose_report_raises_after_the_dead_letter_is_audited(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review finding 4, on real SQLite: the dead-letter commits, then the claim's own tag-failure
+    report raises an engine error. The row stays DEAD, the healthy row comes back, and the tag
+    failure still leaves its audit row."""
+    store = await MessageStore.open(
+        tmp_path / "report.db", cipher=make_cipher(generate_key(), write_v2=True)
+    )
+    try:
+        dest = "OB_REPORT_5723"
+        healthy = await store.enqueue_message(
+            channel_id="IB", raw="MSH|h", deliveries=[(dest, "H")], now=1.0
+        )
+        bad = await store.enqueue_message(
+            channel_id="IB", raw="MSH|b", deliveries=[(dest, "B")], now=2.0
+        )
+        opener = store._outbox_item_from_row
+
+        async def _open(row: Any) -> Any:
+            if row["message_id"] == bad:
+                raise QueueTagError("t")
+            return await opener(row)
+
+        async def _broken_report(*_a: Any, **_kw: Any) -> None:
+            raise TypeError("report_queue_tag_failure() got an unexpected keyword argument")
+
+        audited: list[str] = []
+        record_audit = store.record_audit
+
+        async def _record_audit(action: str, **kw: Any) -> Any:
+            audited.append(action)
+            return await record_audit(action, **kw)
+
+        monkeypatch.setattr(store, "_outbox_item_from_row", _open)
+        monkeypatch.setattr(sqlite_store, "report_queue_tag_failure", _broken_report)
+        monkeypatch.setattr(store, "record_audit", _record_audit)
+
+        items = await store.claim_ready(10, now=10.0, destination_name=dest)
+        assert [i.message_id for i in items] == [healthy]
+        rows = list(await store.outbox_for(bad))
+        assert [str(r["status"]) for r in rows] == [OutboxStatus.DEAD.value]
+        assert audited == [QUEUE_TAG_FAILED_ACTION]
+    finally:
+        await store.close()
 
 
 @pytest.mark.parametrize(

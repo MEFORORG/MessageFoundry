@@ -16413,9 +16413,12 @@ class MessageStore:
 
         Decryption happens AFTER the commit, off the lock; a row refused for its own content is
         dead-lettered standalone and DROPPED from the returned list (a poison interior row never
-        stalls the lane and never reorders the surviving tail), mirroring :meth:`claim_ready`. A row
+        stalls the lane and never reorders the surviving tail), as :meth:`claim_ready` does. A row
         that could not be opened for a reason that is not the row (BACKLOG #5735) ends the list
         instead, and it and every later claimed row are set aside (:meth:`_set_aside_claimed`).
+        Unlike :meth:`claim_ready`, which contains such an error to its one row (BACKLOG #5723), an
+        error raised by that dead-letter or set-aside handling propagates out of this claim, and
+        the claimed rows it had not settled stay ``inflight`` until :meth:`reset_stale_inflight`.
         """
         now = time.time() if now is None else now
         # Lane column is a code-controlled literal (chosen by stage), never user input — same mapping as
@@ -16459,8 +16462,9 @@ class MessageStore:
             await self._commit()
         # Decrypt per row OUTSIDE the lock; a single undecryptable payload (corrupt blob / rotated key)
         # must not blow up the whole claim — dead-letter the bad row STANDALONE and deliver the rest
-        # (the surviving tail keeps its order — mirrors claim_ready / the single claim's H-1 handling).
-        # A row that is not refused for its own content stops the list and is set aside (#5735).
+        # (the surviving tail keeps its order, as claim_ready and the single claim's H-1 handling do).
+        # A row that is not refused for its own content stops the list and is set aside (#5735). An
+        # error in that handling propagates here, where claim_ready contains it to the row (#5723).
         items: list[OutboxItem] = []
         ordered = list(claimed_rows)
         for i, row in enumerate(ordered):

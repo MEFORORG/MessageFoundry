@@ -282,8 +282,12 @@ async def settle_unsettled_claim(
     row is then left as below. Its message is finalized once its other rows resolve. A row whose tag
     failed is then reported (:func:`report_queue_tag_failure`), with an outcome saying whether it
     was dead-lettered, so a failing fallback does not drop the integrity signal. A row already
-    settled, its dead-letter committed before the error, is left as it is: ``mark_failed``
-    declines a resolved row, and the report is not repeated.
+    resolved, its dead-letter committed before the error, is left as it is, since ``mark_failed``
+    declines a resolved or missing row, but its tag failure is still reported: the claim's own
+    report runs only after that commit, so an error that reached here means it did not finish.
+    That can write a second audit row when the report itself failed part way. If this report
+    raises too, an ERROR line names the row id and the error's type, so the failure is never
+    silent.
 
     Every other case is left as the claim's writes left it, and is not dead-lettered here. At least
     these are: an engine error in the open itself on PostgreSQL and SQL Server (it would hit every
@@ -305,17 +309,17 @@ async def settle_unsettled_claim(
     )
     if not poison:
         _log.error(
-            "claimed queue row %s could not be settled (%s at %s); it is left as the claim's"
-            " writes left it, not dead-lettered, and the rest of the claim is returned",
+            "claimed queue row %s could not be settled (%s at %s); it is not dead-lettered here"
+            " and is left as the claim's writes left it, and the rest of the claim is returned",
             row_id,
             name,
             _raised_at(error),
         )
         return
     _log.error(
-        "claimed queue row %s does not open and its dead-letter hit an engine error (%s at %s);"
-        " settling it through mark_failed (a no-op if it is already dead), and the rest of the"
-        " claim is returned",
+        "claimed queue row %s does not open and its handling hit an engine error (%s at %s);"
+        " settling it through mark_failed (a no-op if it is already resolved), and the rest of"
+        " the claim is returned",
         row_id,
         name,
         _raised_at(error),
@@ -331,17 +335,19 @@ async def settle_unsettled_claim(
             row_id,
             type(failed).__name__,
         )
-        report_outcome: str | None = "could not be dead-lettered"
+        report_outcome = "could not be dead-lettered"
     else:
-        report_outcome = "was dead-lettered" if outcome.dead else None
-    if isinstance(open_error, QueueTagError) and report_outcome is not None:
+        # mark_failed declined a row already resolved or gone. The error that reached here kept the
+        # claim's own report from finishing, so the tag failure is reported here (BACKLOG #5723).
+        report_outcome = "was dead-lettered" if outcome.dead else "was already resolved or removed"
+    if isinstance(open_error, QueueTagError):
         try:
             await report_queue_tag_failure(
                 store, cipher, row, error=open_error, outcome=report_outcome
             )
         except Exception as failed:  # noqa: BLE001 -- the claim must still return; the report is logged
             _log.error(
-                "could not report the tag failure of dead-lettered queue row %s (%s)",
+                "could not report the tag failure of claimed queue row %s (%s)",
                 row_id,
                 type(failed).__name__,
             )
