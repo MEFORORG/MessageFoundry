@@ -272,7 +272,7 @@ async def test_sqlserver_replay_lost_deadlock_is_retried_and_returns_the_rerun()
     assert calls.count("acquire") == 2
     first = calls[: calls.index("acquire", 1)]
     # The lost attempt rolled back, then put the priority back on its own connection.
-    assert first[-3:] == ["rollback", "SET DEADLOCK_PRIORITY NORMAL", "rollback"]
+    assert first[-2:] == ["rollback", "SET DEADLOCK_PRIORITY NORMAL"]
     assert "commit" not in first
     assert calls.count("commit") == 1
     assert ms._append_operator_audit.await_count == 1  # type: ignore[attr-defined]
@@ -286,7 +286,21 @@ async def test_sqlserver_replay_raises_once_its_deadlock_retries_run_out() -> No
         await ms.replay("m1", now=5.0, audit=no_operator_audit)
     assert calls.count("acquire") == attempts
     assert "commit" not in calls
-    assert calls[-2:] == ["SET DEADLOCK_PRIORITY NORMAL", "rollback"]
+    assert calls[-2:] == ["rollback", "SET DEADLOCK_PRIORITY NORMAL"]
+
+
+@pytest.mark.usefixtures("no_backoff")
+async def test_sqlserver_replay_raises_another_error_without_a_retry() -> None:
+    ms, calls = _sqlserver_retry_fake(deadlocks=0)
+
+    async def refused(_cur: Any, _ids: Any) -> None:
+        raise RuntimeError("08S01 communication link failure")
+
+    ms._lock_finalize_batch = refused  # type: ignore[method-assign,assignment]
+    with pytest.raises(RuntimeError, match="08S01"):
+        await ms.replay("m1", now=5.0, audit=no_operator_audit)
+    assert calls.count("acquire") == 1
+    assert calls[-2:] == ["rollback", "SET DEADLOCK_PRIORITY NORMAL"]
 
 
 def test_an_applock_deadlock_victim_reads_as_a_lost_deadlock() -> None:
