@@ -168,6 +168,19 @@ function Get-ListingFault {
     return "$($all.Count) listing error(s), first: $(ConvertTo-OneLine $what)"
 }
 
+function Test-ListableFolder {
+    # Test-Path THROWS under -EA Stop when the folder's parent denies listing (measured 2026-11-29),
+    # and that throw used to cost the whole block. Returns @{ Present; Fault }. A throw is a fault
+    # AND an attempt to list anyway: the listing records its own errors if the folder is absent.
+    param([string]$Path)
+    if (-not $Path) { return @{ Present = $false; Fault = '' } }
+    try {
+        return @{ Present = [bool](Test-Path -LiteralPath $Path); Fault = '' }
+    } catch {
+        return @{ Present = $true; Fault = "the folder could not be checked: $(ConvertTo-OneLine ([string]$_.Exception.Message))" }
+    }
+}
+
 function Test-RecordHostUnreadable {
     # True when the record's `host` is present but not text. coord-root.ps1 reads that as NOT
     # CHECKABLE HERE, which is not the same as another machine's: the record could be this one's.
@@ -176,9 +189,9 @@ function Test-RecordHostUnreadable {
 }
 
 function Write-Restore {
-    # UTF-8 bytes straight to stdout. [Console]::Out encodes in the console's OEM code page when
-    # redirected, which turned a non-ASCII goal into invalid UTF-8 and '?' on its way into context
-    # (measured 2026-11-29: 'caf' + e-acute came out as b'caf\x82').
+    # UTF-8 bytes straight to stdout, whatever the console's encoding. [Console]::Out encodes in the
+    # console's OEM code page unless the setter near the main try succeeded, and that page turned a
+    # non-ASCII goal into invalid UTF-8 and '?' (measured 2026-11-29: 'caf' + e-acute as b'caf\x82').
     param([string]$Text)
     $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($Text)
     $stdout = [Console]::OpenStandardOutput()
@@ -186,9 +199,24 @@ function Write-Restore {
     $stdout.Flush()
 }
 
+function Get-PassedOverLines {
+    # The seat records the restore read past without restoring, as lines. $Qualifier is 'NEWER ' beside
+    # a restored declaration, where the loop stopped at it, so every record counted here is newer.
+    param([int]$Unattributed, [int]$Goalless, [string]$GoallessFile, [string]$GoallessSeat, [string]$Qualifier)
+    if ($Unattributed -gt 0) {
+        "$Unattributed $($Qualifier)seat record(s) cannot be read or name no worktree, and any of them could be"
+        'this tree''s and hold a goal that supersedes what is shown here.'
+    }
+    if ($Goalless -gt 0) {
+        $bySeat = if ($GoallessSeat) { ", seat '$GoallessSeat'" } else { '' }
+        "$Goalless $($Qualifier)record(s) for this worktree carry no goal (newest: $GoallessFile$bySeat)."
+        'A later session or a later declaration may be here, so a goal shown may no longer be current.'
+    }
+}
+
 function Get-LedgerLines {
     # The held-number block, built in one place so the normal path and the catch print the same text.
-    param([string[]]$Held, [string[]]$Unreadable, [int]$Unattributed, [string]$AllocDir, [string]$ListFault = '')
+    param([string[]]$Held, [string[]]$Unreadable, [int]$Unattributed, [string]$AllocDir, [string[]]$Hostless, [string]$ListFault = '')
     if ($Held.Count -gt 0) {
         ''
         'LEDGER NUMBERS THIS WORKTREE HOLDS -- these burn permanently if the tree is removed'
@@ -200,6 +228,12 @@ function Get-LedgerLines {
         'UNREADABLE LEDGER RECORD -- names this worktree but its filename is no number, so it may'
         'be a held allocation. Read it before removing this tree:'
         foreach ($u in $Unreadable) { "    $u" }
+    }
+    if ($Hostless.Count -gt 0) {
+        ''
+        'LEDGER RECORD WITH NO READABLE HOST -- names this worktree, so it may be a number this tree'
+        'holds, but its host is not text and cannot be checked. Read it before removing this tree:'
+        foreach ($x in $Hostless) { "    $x" }
     }
     if ($Unattributed -gt 0) {
         ''
@@ -271,12 +305,6 @@ if ($hookCwd -and (Test-Path -LiteralPath $hookCwd -PathType Container)) {
     try { Set-Location -LiteralPath $hookCwd } catch { }
 }
 
-# GIT PRINTS UTF-8, and PowerShell decodes a native command's output in [Console]::OutputEncoding,
-# which is the OEM code page here. A non-ASCII worktree path then decoded to a different path, and
-# the restore read the coordination state of a directory that does not exist (BACKLOG #5865). The
-# restore itself is written by Write-Restore, which does not depend on this setting.
-try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch { }
-
 # Dot-sourced AFTER the guard, so a cold start never pays for it. config-roots.ps1 is a
 # definitions-only library with no load-time I/O, which is what makes that safe inside a hook.
 # DO NOT restate its rule here. The age line below was briefly a THIRD copy of ConvertTo-UtcDateTime,
@@ -298,12 +326,23 @@ $lines = @()
 $held = @()
 $unreadable = @()
 $unattributed = 0
+$hostless = @()
 $allocListFault = ''
 $ledgerScanned = $false
 $allocDir = ''
 $branchNow = ''
 $banner = "[precompact] Restoring what this compaction is about to drop.`n"
 $declareCmd = '    pwsh -NoProfile -File scripts\coord\seat.ps1 -Declare -Seat <role> -Goal "<one line>"'
+# GIT PRINTS UTF-8, and PowerShell decodes a native command's output in [Console]::OutputEncoding,
+# which is the OEM code page here. A non-ASCII worktree path then decoded to a different path, and
+# the restore read the coordination state of a directory that does not exist (BACKLOG #5865).
+# The setting is the CONSOLE's, which this process may share with a terminal, so the finally below
+# puts it back. Write-Restore does not rely on it, so a setter that fails costs only the git reads.
+$priorOutputEncoding = $null
+try {
+    $priorOutputEncoding = [Console]::OutputEncoding
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+} catch { }
 try {
     $common = (& git rev-parse --path-format=absolute --git-common-dir 2>$null)
     if ($LASTEXITCODE -ne 0 -or -not $common) { exit 0 }
@@ -361,24 +400,26 @@ try {
     $goallessCount = 0
     $goallessFile = ''
     $goallessSeat = ''
-    $seatListFault = ''
-    if ($seatsDir -and (Test-Path -LiteralPath $seatsDir)) {
+    $seatProbe = Test-ListableFolder $seatsDir
+    $seatListFault = $seatProbe.Fault
+    if ($seatProbe.Present) {
         $seatListErrors = @()
         $cands = Get-ChildItem -LiteralPath $seatsDir -Recurse -Filter '*.json' -File -EA SilentlyContinue -ErrorVariable seatListErrors |
                  Sort-Object LastWriteTimeUtc -Descending
-        $seatListFault = Get-ListingFault $seatListErrors
+        $seatListFault = @($seatListFault, (Get-ListingFault $seatListErrors)) -ne '' -join '; '
         foreach ($f in $cands) {
             # A record that does not parse or names no worktree could be this tree's, so it is counted.
             try { $j = Read-CoordText $f.FullName | ConvertFrom-Json -EA Stop } catch { $seatUnattributed++; continue }
             $wt = Get-RecordWorktree $j
             if (-not $wt) { $seatUnattributed++; continue }
             if (-not (Test-SameWorktree $wt $top)) { continue }
-            # A host that is not text cannot be checked here, so the record could be this PC's.
-            if ($haveResolver -and (Test-RecordHostUnreadable $j)) { $seatUnattributed++; continue }
+            # A host that is not text cannot be checked here, so the record could be this PC's. It is
+            # DAMAGE, named with its file and goal below, never a declaration and never skipped.
+            $hostUnreadable = $haveResolver -and (Test-RecordHostUnreadable $j)
             # Another PC can hold a worktree at the same path. Its record is that PC's seat, not this
             # one's. A record with no host predates the field and is this PC's.
             # Only codex-seats/ is read with no resolver loaded, and that registry is local by kind.
-            if ($haveResolver -and -not (Test-CoordRecordIsHere $j)) { continue }
+            if ($haveResolver -and -not $hostUnreadable -and -not (Test-CoordRecordIsHere $j)) { continue }
             # A Codex restart may not inherit the goal of a Claude session in this tree.
             if ($env:KORUS_AGENT -eq 'codex') {
                 if (-not $env:KORUS_SESSION_ID) { continue }
@@ -390,10 +431,10 @@ try {
             $hasSeat = [bool]$j.PSObject.Properties['seat']
             # seat.ps1 writes a goal as text, so a blank or non-string one is damage too.
             $goalText = Get-GoalText $j $f.FullName
-            if ($hasSeat -and $goalText) { $declared = $j; $declaredGoal = $goalText; break }
+            if (-not $hostUnreadable -and $hasSeat -and $goalText) { $declared = $j; $declaredGoal = $goalText; break }
             # A seat key with a null or absent goal is what seat.ps1 writes before any declaration.
             $goalField = $j.PSObject.Properties['goal']
-            if ($hasSeat -and (-not $goalField -or $null -eq $goalField.Value)) {
+            if (-not $hostUnreadable -and $hasSeat -and (-not $goalField -or $null -eq $goalField.Value)) {
                 $goallessCount++
                 if (-not $goallessFile) {
                     $goallessFile = ConvertTo-OneLine $f.FullName
@@ -465,33 +506,26 @@ try {
             if ($declaredDisplay) { $lines += "declared at $declaredDisplay$age" }
         }
         # Every damaged record seen here is NEWER than the declaration, so its goal may supersede it.
-        if ($damagedGoalLine) {
+        if ($damagedCount -gt 0) {
             $lines += "A NEWER record naming this worktree is DAMAGED and may supersede this: $damagedFile"
-            $lines += $damagedGoalLine
+            if ($damagedCount -gt 1) { $lines += "    ($damagedCount newer damaged records in all)" }
+            if ($damagedGoalLine) { $lines += $damagedGoalLine }
         }
-        # The loop stops at the declaration, so both counts below hold only records NEWER than it.
-        if ($seatUnattributed -gt 0) {
-            $lines += "$seatUnattributed NEWER seat record(s) cannot be read, name no worktree or name no readable host,"
-            $lines += 'and any of them could be this tree''s and supersede this declaration.'
-        }
-        if ($goallessCount -gt 0) {
-            $bySeat = if ($goallessSeat) { ", seat '$goallessSeat'" } else { '' }
-            $lines += "$goallessCount NEWER record(s) for this worktree carry no goal (newest: $goallessFile$bySeat)."
-            $lines += 'A later session or a later declaration may be here, so this goal may no longer be current.'
-        }
+        # The loop stops at the declaration, so the counts below hold only records NEWER than it.
+        $lines += @(Get-PassedOverLines $seatUnattributed $goallessCount $goallessFile $goallessSeat 'NEWER ')
     } elseif ($damagedCount -gt 0) {
         $lines += "SEAT: not restored. $damagedCount DAMAGED record(s) name this worktree, so a declaration may"
         $lines += "have been lost. This is not known to be the never-declared case. Newest: $damagedFile"
         if ($damagedGoalLine) { $lines += $damagedGoalLine }
+        $lines += @(Get-PassedOverLines $seatUnattributed $goallessCount $goallessFile $goallessSeat '')
         $lines += 'Check it, then declare again:'
         $lines += $declareCmd
     } elseif ($sharedError -and -not $seatsDir) {
         $lines += "SEAT: not restored. The shared seat registry did not answer ($sharedError)."
     } else {
         if ($seatUnattributed -gt 0) {
-            $lines += "SEAT: not declared by any readable record, but $seatUnattributed seat record(s) cannot be read, name"
-            $lines += "no worktree or name no readable host, and any of them could be this tree's. A goal may be lost."
-            $lines += 'Declare one:'
+            $lines += "SEAT: not declared by any readable record, but $seatUnattributed seat record(s) cannot be read or"
+            $lines += "name no worktree, and any of them could be this tree's. A goal may be lost. Declare one:"
         } elseif ($seatListFault) {
             # The fault itself is named below; here it only keeps the never-declared claim unsaid.
             $lines += "SEAT: not declared by any record that could be listed. Part of the seat registry could not be"
@@ -512,10 +546,12 @@ try {
     # worktree is removed, and after a compaction nobody in the session remembers holding one.
     $allocDir = if ($sharedRoot) { Join-Path $sharedRoot 'alloc' } else { '' }
     if ($sharedError) { $lines += ''; $lines += "LEDGER NUMBERS: not checked, the shared root did not answer." }
-    if ($allocDir -and (Test-Path -LiteralPath $allocDir)) {
+    $allocProbe = Test-ListableFolder $allocDir
+    $allocListFault = $allocProbe.Fault
+    if ($allocProbe.Present) {
         $allocListErrors = @()
         $allocFiles = @(Get-ChildItem -LiteralPath $allocDir -Recurse -Filter '*.json' -File -EA SilentlyContinue -ErrorVariable allocListErrors)
-        $allocListFault = Get-ListingFault $allocListErrors
+        $allocListFault = @($allocListFault, (Get-ListingFault $allocListErrors)) -ne '' -join '; '
         foreach ($f in $allocFiles) {
             # A record that does not parse or names no worktree could be this tree's. They are counted
             # rather than listed, because the registry is shared and this text costs context.
@@ -527,7 +563,11 @@ try {
             # could be this PC's held number. One naming another path is another tree on any machine.
             if (Test-RecordHostUnreadable $a) {
                 $hw = Get-RecordWorktree $a
-                if ([string]::IsNullOrWhiteSpace($hw) -or (Test-SameWorktree $hw $top)) { $unattributed++ }
+                if ([string]::IsNullOrWhiteSpace($hw)) {
+                    if (-not (Test-AllocTombstone $a)) { $unattributed++ }
+                } elseif (Test-SameWorktree $hw $top) {
+                    $hostless += "$(ConvertTo-OneLine $f.FullName) $(Get-RecordText $a 'title')"
+                }
                 continue
             }
             # Another machine's allocation names a path on that machine's disk, so the same path here
@@ -550,13 +590,14 @@ try {
             $held += "#$($f.BaseName) ($(ConvertTo-OneLine $f.Directory.Name)) $(Get-RecordText $a 'title')"
         }
     }
-    $lines += @(Get-LedgerLines $held $unreadable $unattributed $allocDir $allocListFault)
+    $lines += @(Get-LedgerLines $held $unreadable $unattributed $allocDir $hostless $allocListFault)
     # Set only once the block is in $lines: a renderer throw must still earn the catch's caveat.
     $ledgerScanned = $true
     # Emptied once printed, so the catch below cannot print them a second time.
     $held = @()
     $unreadable = @()
     $unattributed = 0
+    $hostless = @()
     $allocListFault = ''
 
     # ---- is the work safe ------------------------------------------------------------------
@@ -575,12 +616,12 @@ try {
         $why = [string]$_.Exception.Message
         try { $why = ConvertTo-OneLine $why } catch { $why = 'unreadable error' }
         try {
-            $lines += @(Get-LedgerLines $held $unreadable $unattributed $allocDir $allocListFault)
+            $lines += @(Get-LedgerLines $held $unreadable $unattributed $allocDir $hostless $allocListFault)
         } catch {
             # The renderer is what threw, so the gathered facts go out plain. They are already one line.
             $lines += ''
-            $lines += 'LEDGER RECORDS GATHERED BEFORE THE STOP -- held numbers, then unreadable files:'
-            foreach ($entry in @($held) + @($unreadable)) { $lines += "    $entry" }
+            $lines += 'LEDGER RECORDS GATHERED BEFORE THE STOP -- held numbers, unreadable files, then no readable host:'
+            foreach ($entry in @($held) + @($unreadable) + @($hostless)) { $lines += "    $entry" }
             if ($unattributed -gt 0) { $lines += "LEDGER RECORDS NOT ATTRIBUTED: $unattributed could be this tree's." }
             if ($allocListFault) { $lines += "LEDGER RECORDS NOT ALL LISTED: $allocListFault." }
         }
@@ -594,4 +635,7 @@ try {
         try { Write-Restore $text } catch { [Console]::Out.Write($text) }
     } catch { }
     exit 0
+} finally {
+    # Runs on every exit above too, so the terminal is never left at a code page it did not choose.
+    if ($null -ne $priorOutputEncoding) { try { [Console]::OutputEncoding = $priorOutputEncoding } catch { } }
 }

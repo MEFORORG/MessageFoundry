@@ -139,6 +139,11 @@ def repo(tmp_path: Path) -> Worktree:
     """
     root = tmp_path / "wt"
     root.mkdir()
+    return _make_repo(root)
+
+
+def _make_repo(root: Path) -> Worktree:
+    """Initialise `root` as a one-commit repository and resolve the two paths the hook derives."""
     _git(root, "init", "-b", _BRANCH)
     _git(
         root,
@@ -1058,19 +1063,42 @@ def test_a_newer_goalless_record_is_named_beside_the_declaration(
 
 
 @pytest.mark.parametrize("host", [5, True, {"name": "x"}], ids=["int", "bool", "object"])
-@pytest.mark.parametrize("names", ["this-tree", "no-tree"])
-def test_a_damaged_host_allocation_is_counted_not_dropped(
-    repo: Worktree, host: object, names: str
-) -> None:
+def test_a_damaged_host_allocation_of_this_tree_is_listed(repo: Worktree, host: object) -> None:
     """A host that is not text is not checkable here, which is not the same as another machine's."""
     _declaration(repo)
-    worktree = repo.top if names == "this-tree" else ""
     _plant_newest(
         repo.common / "mefor-coord" / "alloc" / "adr",
         "7100.json",
-        json.dumps({"title": "held", "worktree": worktree, "host": host}),
+        json.dumps({"title": "held", "worktree": repo.top, "host": host}),
     )
 
+    out = run_hook(repo, _COMPACT_RESTART)
+
+    assert "LEDGER RECORD WITH NO READABLE HOST" in out, out
+    assert "7100.json held" in out, f"the record and its number were not named: {out!r}"
+
+
+@pytest.mark.parametrize("host", [5, True, {"name": "x"}], ids=["int", "bool", "object"])
+def test_a_damaged_host_allocation_naming_no_tree_is_counted(repo: Worktree, host: object) -> None:
+    _declaration(repo)
+    _plant_newest(
+        repo.common / "mefor-coord" / "alloc" / "adr",
+        "7100.json",
+        json.dumps({"title": "held", "worktree": "", "host": host}),
+    )
+
+    assert _UNATTRIBUTED_ALLOC in run_hook(repo, _COMPACT_RESTART)
+
+
+def test_a_damaged_host_tombstone_is_still_a_tombstone(repo: Worktree) -> None:
+    """The exact retired-allocator record exists on purpose; its near miss must still count."""
+    _declaration(repo)
+    alloc = repo.common / "mefor-coord" / "alloc" / "adr"
+    tombstone = {"tombstone": True, "worktree": "", "branch": "", "host": 5}
+    _plant_newest(alloc, "1000000.json", json.dumps(tombstone))
+    assert _UNATTRIBUTED_ALLOC not in run_hook(repo, _COMPACT_RESTART)
+
+    _plant_newest(alloc, "1000000.json", json.dumps({**tombstone, "tombstone": "true"}))
     assert _UNATTRIBUTED_ALLOC in run_hook(repo, _COMPACT_RESTART)
 
 
@@ -1084,6 +1112,7 @@ def test_the_damaged_host_count_keeps_its_controls(
 ) -> None:
     """Another tree's path is another tree on any machine, and a readable other host is not here."""
     _declaration(repo)
+    _good_allocation(repo)
     worktree = repo.top + "-sibling" if record["worktree"] == "SIBLING" else repo.top
     _plant_newest(
         repo.common / "mefor-coord" / "alloc" / "adr",
@@ -1093,25 +1122,70 @@ def test_the_damaged_host_count_keeps_its_controls(
 
     out = run_hook(repo, _COMPACT_RESTART)
 
+    assert "#4242" in out, f"the scan did not run, so the absences below prove nothing: {out!r}"
     assert _UNATTRIBUTED_ALLOC not in out, out
-    assert "#7101" not in out, out
+    assert "NO READABLE HOST" not in out, out
+    assert "7101" not in out, out
 
 
-def test_a_damaged_host_seat_record_is_not_skipped(repo: Worktree) -> None:
-    """The same record shape among the seats: named beside the declaration, never passed over."""
+def test_a_damaged_host_seat_record_is_named_as_damage(repo: Worktree) -> None:
+    """Its goal and file are shown, never hidden in a count and never restored as the declaration."""
     seats = repo.common.joinpath(*_SEATS_BOX)
     body = json.dumps(
-        {"seat": "lander", "goal": "g", "branch": _BRANCH, "worktree": repo.top, "host": 5}
+        {
+            "seat": "lander",
+            "goal": "a hosted goal",
+            "branch": _BRANCH,
+            "worktree": repo.top,
+            "host": 5,
+        }
     )
     _plant_newest(seats, "hosted.json", body)
-    assert "Nothing on disk carries a goal" not in run_hook(repo, _COMPACT_RESTART)
+    alone = run_hook(repo, _COMPACT_RESTART)
+
+    assert "Nothing on disk carries a goal" not in alone, alone
+    assert "1 DAMAGED record(s)" in alone, alone
+    assert "hosted.json" in alone, alone
+    assert "UNVERIFIED" in alone and "a hosted goal" in alone, alone
+    assert not re.search(r"^GOAL: a hosted goal", alone, re.MULTILINE), alone
 
     _declaration(repo, goal="an older good goal")
     _plant_newest(seats, "hosted.json", body)
     out = run_hook(repo, _COMPACT_RESTART)
 
     assert "GOAL: an older good goal" in out, out
-    assert f"1 {_NEWER_UNATTRIBUTED_SEAT}" in out, out
+    assert "A NEWER record naming this worktree is DAMAGED" in out, out
+    assert "UNVERIFIED" in out and "a hosted goal" in out, out
+
+
+def test_a_newer_damaged_record_with_no_goal_is_named(repo: Worktree) -> None:
+    """origin/main named a newer damaged record beside a declaration only when it held a goal."""
+    _declaration(repo, goal="an older good goal")
+    _plant_newest(
+        repo.common.joinpath(*_SEATS_BOX), "damaged.json", json.dumps({"worktree": repo.top})
+    )
+
+    out = run_hook(repo, _COMPACT_RESTART)
+
+    assert "GOAL: an older good goal" in out, out
+    assert "A NEWER record naming this worktree is DAMAGED" in out, out
+    assert "damaged.json" in out, out
+
+
+def test_records_passed_over_are_named_when_only_damage_remains(repo: Worktree) -> None:
+    """The damaged arm used to drop the unreadable and goal-less counts the loop had gathered."""
+    seats = repo.common.joinpath(*_SEATS_BOX)
+    _plant_older(seats, "damaged.json", json.dumps({"worktree": repo.top}))
+    _plant_newest(seats, "torn.json", '{"seat":"lander","goal":"torn')
+    later = json.dumps({"seat": "lander", "goal": None, "worktree": repo.top})
+    _plant_newest(seats, "later.json", later)
+
+    out = run_hook(repo, _COMPACT_RESTART)
+
+    assert "1 DAMAGED record(s)" in out, out
+    assert "1 seat record(s) cannot be read" in out, out
+    assert "1 record(s) for this worktree carry no goal" in out, out
+    assert "later.json" in out, out
 
 
 def test_the_restore_reaches_stdout_as_utf8(repo: Worktree) -> None:
@@ -1126,48 +1200,33 @@ def test_a_non_ascii_worktree_path_is_restored(tmp_path: Path) -> None:
     """git prints the path in UTF-8, and decoding it in the code page named a different directory."""
     root = tmp_path / "café-wt"
     root.mkdir()
-    _git(root, "init", "-b", _BRANCH)
-    _git(
-        root,
-        "-c",
-        "user.email=fixture@example.invalid",
-        "-c",
-        "user.name=Fixture",
-        "commit",
-        "--allow-empty",
-        "-m",
-        "fixture",
-    )
-    wt = Worktree(
-        path=root,
-        top=_git(root, "rev-parse", "--path-format=absolute", "--show-toplevel"),
-        common=Path(_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")),
-    )
+    wt = _make_repo(root)
     assert "é" in wt.top, f"the fixture path lost its non-ASCII character: {wt.top!r}"
     _declaration(wt, goal="a goal in a non-ASCII tree")
 
     assert "GOAL: a goal in a non-ASCII tree" in run_hook(wt, _COMPACT_RESTART)
 
 
-class _Unlistable:
-    """Deny listing one directory to the current user, and undo it, or skip where that cannot be.
+class _Denied:
+    """Deny `rights` on one directory to the current user, and undo it, or skip where it cannot be.
 
     The denial is checked with os.listdir before any assertion relies on it, because an account
     that can list anything (root, or an administrator's override) would otherwise pass the arm
-    without ever reaching the error path.
+    without ever reaching the error path. POSIX has no separate rights, so it denies everything.
     """
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, rights: str = "(RD)") -> None:
         self.directory = directory
+        self.rights = rights
         self.user = ""
 
-    def __enter__(self) -> _Unlistable:
+    def __enter__(self) -> _Denied:
         if os.name == "nt":
             self.user = subprocess.run(
                 ["whoami"], capture_output=True, text=True, check=True, timeout=60
             ).stdout.strip()
             subprocess.run(
-                ["icacls", str(self.directory), "/deny", f"{self.user}:(RD)"],
+                ["icacls", str(self.directory), "/deny", f"{self.user}:{self.rights}"],
                 capture_output=True,
                 check=True,
                 timeout=60,
@@ -1200,9 +1259,11 @@ def test_an_unlistable_allocation_folder_is_named(repo: Worktree) -> None:
     locked = repo.common / "mefor-coord" / "alloc" / "locked"
     locked.mkdir(parents=True)
     (locked / "4243.json").write_text(json.dumps({"worktree": repo.top}), encoding="utf-8")
-    assert "#4243" in run_hook(repo, _COMPACT_RESTART)
+    listable = run_hook(repo, _COMPACT_RESTART)
+    assert "#4243" in listable, listable
+    assert "NOT ALL LISTED" not in listable, listable
 
-    with _Unlistable(locked):
+    with _Denied(locked):
         out = run_hook(repo, _COMPACT_RESTART)
 
     assert "#4242" in out, f"the readable folder's number was lost: {out!r}"
@@ -1214,8 +1275,9 @@ def test_an_unlistable_seat_folder_is_named(repo: Worktree) -> None:
     """A newer declaration may be in the folder that could not be read."""
     locked = repo.common / "mefor-coord" / "seats" / "locked"
     locked.mkdir(parents=True)
+    assert "NOT ALL LISTED" not in run_hook(repo, _COMPACT_RESTART)
 
-    with _Unlistable(locked):
+    with _Denied(locked):
         undeclared = run_hook(repo, _COMPACT_RESTART)
         _declaration(repo, goal="an older good goal")
         declared = run_hook(repo, _COMPACT_RESTART)
@@ -1225,3 +1287,19 @@ def test_an_unlistable_seat_folder_is_named(repo: Worktree) -> None:
     for out in (undeclared, declared):
         assert "SEAT RECORDS NOT ALL LISTED" in out, out
     assert "GOAL: an older good goal" in declared, declared
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the probe throw is a Windows access-control shape")
+def test_a_folder_probe_that_throws_does_not_cost_the_restore(repo: Worktree) -> None:
+    """Test-Path throws under -EA Stop when the registry above denies listing (measured 2026-11-29)."""
+    _declaration(repo, goal="the good goal")
+    _good_allocation(repo)
+    coord = repo.common / "mefor-coord"
+    seats = coord / "seats"
+
+    with _Denied(seats, "(RD,RA)"), _Denied(coord):
+        out = run_hook(repo, _COMPACT_RESTART)
+
+    assert "SEAT RECORDS NOT ALL LISTED" in out, out
+    assert "RESTORE INCOMPLETE" not in out, f"the probe's throw still ended the restore: {out!r}"
+    assert "#4242" in out or "LEDGER RECORDS NOT ALL LISTED" in out, out
