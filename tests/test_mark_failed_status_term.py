@@ -378,7 +378,7 @@ async def test_a_dead_sibling_leaves_a_dead_row_with_its_first_reason(
 ) -> None:
     """The first dead-letter's reason and its one event survive a late second one."""
     mid, (oid,) = await _claimed(store, "OB1")
-    await store.dead_letter_now(oid, "first reason", now=101.0)
+    assert await store.dead_letter_now(oid, "first reason", now=101.0) is True
 
     await write(store, oid)
 
@@ -389,7 +389,8 @@ async def test_a_dead_sibling_leaves_a_dead_row_with_its_first_reason(
 @_DEAD_SIBLINGS
 async def test_a_dead_sibling_still_lands_on_an_open_row(store: MessageStore, write: Any) -> None:
     """The positive control. C2 needs the write to land on a row a lease sweep re-pended, so both
-    open states are run."""
+    open states are run. The return values are pinned in the two tests around this one and in
+    ``test_a_batch_write_counts_only_the_open_members``."""
     for swept in (False, True):
         mid, (oid,) = await _claimed(store, "OB1")
         if swept:
@@ -450,8 +451,17 @@ async def test_a_batch_dead_letter_with_every_member_resolved_writes_nothing(
     await store.mark_done(b, now=101.0)
 
     failed = await store.mark_batch_failed([a, b], "late", _AT_CAP, now=102.0)
-    await store.dead_letter_batch([a, b], "late", now=103.0)
+    assert await store.dead_letter_batch([a, b], "late", now=103.0) == 0
+    assert await store.dead_letter_now(a, "late", now=104.0) is False
 
     assert (failed.dead, failed.dead_messages, failed.retry_at) == (0, (), None)
     assert {r["status"] for r in await store.outbox_for(mid)} == {OutboxStatus.DONE.value}
     assert await _message_status(store, mid) == MessageStatus.PROCESSED.value
+
+
+async def test_a_batch_write_counts_only_the_open_members(store: MessageStore) -> None:
+    """dead_letter_batch returns the rows it wrote, so a caller can say what it dead-lettered."""
+    _mid, (done, open_row) = await _claimed(store, "OB1", "OB2")
+    await store.mark_done(done, now=101.0)
+
+    assert await store.dead_letter_batch([done, open_row, "gone"], "late", now=102.0) == 1

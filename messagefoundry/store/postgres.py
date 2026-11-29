@@ -6168,7 +6168,7 @@ class PostgresStore(ServerCipherWalk):
             "dead-lettering undecryptable queue row %s: %s", row["id"], unopenable_log_text(exc)
         )
         try:
-            await self.dead_letter_now(row["id"], f"undecryptable payload: {exc}")
+            wrote = await self.dead_letter_now(row["id"], f"undecryptable payload: {exc}")
         except PROGRAMMING_ERRORS:
             raise
         except Exception as failed:  # noqa: BLE001 -- a store fault, which the caller contains
@@ -6183,7 +6183,21 @@ class PostgresStore(ServerCipherWalk):
                 )
             return queue_open_fault(failed)
         if isinstance(exc, QueueTagError):
-            await report_queue_tag_failure(self, self._cipher, row, error=exc)
+            # BACKLOG #5724: the tag verdict stands whoever settled the row, but the audit row and
+            # alert say what this call's write did.
+            await report_queue_tag_failure(
+                self,
+                self._cipher,
+                row,
+                error=exc,
+                **(
+                    {}
+                    if wrote
+                    else {
+                        "outcome": "was not dead-lettered: it was already settled, or the epoch fence rolled the write back"
+                    }
+                ),
+            )
         return None
 
     async def _set_aside_claimed(self, tail: Sequence[Any], now: float | None) -> None:
@@ -6277,6 +6291,9 @@ class PostgresStore(ServerCipherWalk):
         )  # PHI chokepoint (#120) — incl. the f"undecryptable payload: {exc}" callers
         now = time.time() if now is None else now
         guard, guard_args = self._resolve_guard(6)  # ADR 0157 C1 — TERMINAL
+        # Sealed before the row lock is taken, so no cipher round trip runs under it; a declined row
+        # wastes this seal.
+        sealed = await self._aenc(error, aad=cell_aad("queue", "last_error", outbox_id))
         try:
             async with (
                 self._timed_acquire() as conn,
@@ -6296,7 +6313,7 @@ class PostgresStore(ServerCipherWalk):
                     " owner=NULL, lease_expires_at=NULL WHERE id=$5" + guard,
                     OutboxStatus.DEAD.value,
                     now,
-                    await self._aenc(error, aad=cell_aad("queue", "last_error", outbox_id)),
+                    sealed,
                     now,
                     outbox_id,
                     *guard_args,
@@ -8754,7 +8771,7 @@ class PostgresStore(ServerCipherWalk):
         other writers take them: the row locks first, through the UPDATEs in ``seq`` order, the
         order a FIFO lane's batch reaches ``mark_batch_done`` in, then the finalize locks in
         canonical order, then each changed message's finalize once. Taking the finalize locks first
-        inverted that order against ``mark_done``, ``dead_letter_now`` and ``cancel_queued``, which
+        inverted that order against at least ``mark_done``, ``dead_letter_now`` and ``cancel_queued``, which
         lock a row before its message's finalize lock. A writer that locks several rows out of
         ``seq`` order, such as a batch on an unordered lane, can still deadlock against a sweep, and
         Postgres then aborts one of the two (SQLSTATE 40P01). One UPDATE per row, because each

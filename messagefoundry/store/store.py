@@ -418,6 +418,7 @@ def _log_dead_orphans(
             what,
             missing,
             ", ".join(sorted({str(r[lane]) for r in killed})),
+            stacklevel=2,  # the record names the sweep that called, not this helper
         )
     return len(killed)
 
@@ -16196,7 +16197,9 @@ class MessageStore:
             "dead-lettering undecryptable queue row %s: %s", row["id"], unopenable_log_text(exc)
         )
         try:
-            await self.dead_letter_now(row["id"], f"undecryptable payload: {exc}", _standalone=True)
+            wrote = await self.dead_letter_now(
+                row["id"], f"undecryptable payload: {exc}", _standalone=True
+            )
         except PROGRAMMING_ERRORS:
             raise
         except Exception as failed:  # noqa: BLE001 -- a store fault, which the caller contains
@@ -16211,7 +16214,21 @@ class MessageStore:
                 )
             return queue_open_fault(failed)
         if isinstance(exc, QueueTagError):
-            await report_queue_tag_failure(self, self._cipher, row, error=exc)
+            # BACKLOG #5724: the tag verdict stands whoever settled the row, but the audit row and
+            # alert say what this call's write did.
+            await report_queue_tag_failure(
+                self,
+                self._cipher,
+                row,
+                error=exc,
+                **(
+                    {}
+                    if wrote
+                    else {
+                        "outcome": "was not dead-lettered: it was already settled, or the epoch fence rolled the write back"
+                    }
+                ),
+            )
         return None
 
     async def _set_aside_claimed(self, tail: Sequence[aiosqlite.Row], now: float | None) -> None:

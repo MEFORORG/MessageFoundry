@@ -1510,8 +1510,8 @@ nothing is written, and the DEAD branch reports `dead=0` with no retry time.
 **What changed for the startup sweeps (#5729).** On Postgres and SQL Server the
 `dead_letter_missing_destinations`, `_handlers` and `_inbounds` sweeps already carried a status
 term on each UPDATE, read from the command tag or `OUTPUT` (BACKLOG #3929). They took every
-affected message's finalize lock before any UPDATE, which inverted the order `mark_done`,
-`dead_letter_now` and `cancel_queued` take, a row lock before its message's finalize lock. Now
+affected message's finalize lock before any UPDATE, which inverted the order at least
+`mark_done`, `dead_letter_now` and `cancel_queued` take, a row lock before its message's finalize lock. Now
 each sweep runs its UPDATEs first, in `seq` order, the order a FIFO lane's batch reaches
 `mark_batch_done` in, then takes the finalize locks in canonical order only for the messages
 actually changed, then finalizes each of them once. On SQL Server one helper,

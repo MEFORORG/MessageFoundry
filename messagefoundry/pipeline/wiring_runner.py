@@ -938,10 +938,11 @@ class _EngineCause(Enum):
 
 
 #: How a permanent-refusal line ends, by whether the store wrote the dead-letter (BACKLOG #5724):
-#: a row another writer already settled, or one the epoch fence rolled back, is not dead-lettered.
+#: a row another writer already settled, or one the epoch fence rolled back, is left as it was. The
+#: second wording never contains the first, so a search for the first finds only rows written.
 _DEAD_LETTERED: Final = "dead-lettered"
 _NOT_DEAD_LETTERED_TAIL: Final = "already settled or not written by this call"
-_NOT_DEAD_LETTERED: Final = f"not dead-lettered: {_NOT_DEAD_LETTERED_TAIL}"
+_NOT_DEAD_LETTERED: Final = f"left as it was: {_NOT_DEAD_LETTERED_TAIL}"
 
 
 class _RefusalLog:
@@ -965,8 +966,9 @@ class _RefusalLog:
     message would write one line per message. The first refusal of a pair always logs, and says
     that more like it in the window are counted rather than logged. Later ones inside
     :data:`_REFUSAL_LOG_WINDOW_SECONDS` are counted by ROW, and the next line the pair writes
-    reports that count. This throttles only the log line. Every refused row is still dead-lettered
-    with its own event, status and count. The count-and-log invariant (CLAUDE.md section 2) is about
+    reports that count. This throttles only the log line. Every refused row the store wrote is
+    still dead-lettered with its own event, status and count; a row already settled, or one the
+    epoch fence rolled back, is not, and its line says so (BACKLOG #5724). The count-and-log invariant (CLAUDE.md section 2) is about
     that store record and its disposition, not one log line per message: a delivered message writes
     no per-message log line either. So the store stays the complete record. A count still held when
     the runner tears down is not written; teardown starts a fresh log, so the first refusal after a
@@ -12668,7 +12670,7 @@ class RegistryRunner:
                     ids[0],
                     _DEAD_LETTERED
                     if written == len(ids)
-                    else f"{written} of them dead-lettered, the rest {_NOT_DEAD_LETTERED_TAIL}",
+                    else f"{written} of them {_DEAD_LETTERED}, the rest left as they were: {_NOT_DEAD_LETTERED_TAIL}",
                 )
                 if self._config_fault_lane_down(name, connector, exc):  # as the single row
                     self._note_lane_config_fault(name, ids[0], exc)

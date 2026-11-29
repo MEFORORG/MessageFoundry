@@ -7323,7 +7323,7 @@ class SqlServerStore(ServerCipherWalk):
         row locks first, through the UPDATEs in ``seq`` order, the order a FIFO lane's batch reaches
         ``mark_batch_done`` in, then the finalize applocks in canonical order, then each changed
         message's finalize once. Taking the applocks first inverted that order against
-        ``mark_done``, ``dead_letter_now`` and ``cancel_queued``, which lock a row before its
+        at least ``mark_done``, ``dead_letter_now`` and ``cancel_queued``, which lock a row before its
         message's applock. A writer that locks several rows out of ``seq`` order, such as a batch on
         an unordered lane, can still deadlock against a sweep, and SQL Server then rolls one of the
         two back (error 1205)."""
@@ -11891,7 +11891,7 @@ class SqlServerStore(ServerCipherWalk):
         )
         row = {**d, "stage": stage}
         try:
-            await self.dead_letter_now(d["id"], f"undecryptable payload: {exc}")
+            wrote = await self.dead_letter_now(d["id"], f"undecryptable payload: {exc}")
         except PROGRAMMING_ERRORS:
             raise
         except Exception as failed:  # noqa: BLE001 -- a store fault, which the caller contains
@@ -11906,7 +11906,21 @@ class SqlServerStore(ServerCipherWalk):
                 )
             return queue_open_fault(failed)
         if isinstance(exc, QueueTagError):
-            await report_queue_tag_failure(self, self._cipher, row, error=exc)
+            # BACKLOG #5724: the tag verdict stands whoever settled the row, but the audit row and
+            # alert say what this call's write did.
+            await report_queue_tag_failure(
+                self,
+                self._cipher,
+                row,
+                error=exc,
+                **(
+                    {}
+                    if wrote
+                    else {
+                        "outcome": "was not dead-lettered: it was already settled, or the epoch fence rolled the write back"
+                    }
+                ),
+            )
         return None
 
     async def _set_aside_claimed(self, tail: Sequence[dict[str, Any]], now: float | None) -> None:
@@ -13162,7 +13176,7 @@ class SqlServerStore(ServerCipherWalk):
                     if row is not None:
                         present.append((outbox_id, row[0], row[1], row[2], row[3]))
                 if not present:
-                    await self._commit(conn)
+                    await self._commit_read(conn)  # nothing written: a read-only release (A1)
                     return FailOutcome()
                 # A resolved member has left the batch, so its attempts decide nothing (BACKLOG
                 # #5724).
@@ -13728,6 +13742,9 @@ class SqlServerStore(ServerCipherWalk):
         # ADR 0157 C1: TERMINAL, and the sharpest of the set: a DEAD row is never re-claimed, so H2's
         # skip-and-complete cannot heal a false dead-letter the way it heals a false DONE.
         output, guard, guard_params = self._resolve_guard()
+        # Sealed before the row lock is taken, so no cipher round trip runs under it; a declined row
+        # wastes this seal.
+        sealed = await self._aenc(error, aad=cell_aad("queue", "last_error", outbox_id))
         async with self._fence_scope(), self._acquire() as conn, self._cursor(conn) as cur:
             try:
                 # ADR 0157 Amendment D (BACKLOG #5724), as mark_failed: UPDLOCK (a plain read takes no
@@ -13752,7 +13769,7 @@ class SqlServerStore(ServerCipherWalk):
                     (
                         OutboxStatus.DEAD.value,
                         now,
-                        await self._aenc(error, aad=cell_aad("queue", "last_error", outbox_id)),
+                        sealed,
                         now,
                         outbox_id,
                         *guard_params,
