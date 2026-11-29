@@ -35,8 +35,9 @@ this line.**
   reads the notice there, before the re-auth, rather than first meeting the field on the confirm
   form. The enroll page's code form states the notice beside the field too. A failed read of
   whether a code is owed, or of whether a confirm proof is held, no longer loses the enroll page
-  that shows the staged secret, where it answered 500: the page offers no notice and no field, or
-  the Continue. (`BACKLOG #5931`)
+  that shows the staged secret, where it answered 500. A failed code read shows no notice and no
+  field; a failed proof read answers as the confirm page does with no proof held, the Continue, or
+  the code form under the `require_action_step_up` opt-out. (`BACKLOG #5931`)
 
 ### Changed
 

@@ -156,20 +156,25 @@ async def test_the_enroll_code_form_carries_the_field_when_the_read_works(
     assert 'name="code"' in r.text and 'name="enrolment_code"' in r.text
 
 
+@pytest.mark.parametrize("bound", [True, False], ids=["default", "opt-out"])
 @pytest.mark.parametrize(
     "fault", [_Outage("stand-in"), RuntimeError("stand-in")], ids=["outage", "store-refusal"]
 )
-async def test_a_failed_proof_read_on_the_enroll_page_offers_the_continue(
-    engine: Engine, monkeypatch: pytest.MonkeyPatch, fault: Exception
+async def test_a_failed_proof_read_on_the_enroll_page_keeps_the_page(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, fault: Exception, bound: bool
 ) -> None:
     """Whether a confirm proof is held is a store read too, made after the secret is staged. A
-    failure there used to escape as a 500 and lose the page; now the page offers the Continue,
-    whose re-auth makes every check again. Control: the first test above."""
+    failure there used to escape as a 500 and lose the page. Now the page answers as the confirm
+    GET does with no proof held: the Continue, whose re-auth makes every check again, or under
+    the ``require_action_step_up`` opt-out, where the Continue's empty post would be checked as
+    a wrong code, the code form. Control: the first test above."""
     from messagefoundry_webconsole.routes import account as account_routes
 
     service = AuthService(
         engine.store,
-        AuthSettings(admin_write_min_interval_seconds=0, require_mfa=False),
+        AuthSettings(
+            admin_write_min_interval_seconds=0, require_mfa=False, require_action_step_up=bound
+        ),
     )
     await service.initialize()
     await provision(service, "op", ["operator"])
@@ -183,5 +188,6 @@ async def test_a_failed_proof_read_on_the_enroll_page_offers_the_continue(
         await mint_bound_proof(c, "/ui/account/mfa/enroll")
         r = await c.post("/ui/account/mfa/enroll", headers=SAME_ORIGIN)
     assert r.status_code == 200, r.text
-    assert "Secret:" in r.text and ">Continue<" in r.text
-    assert 'name="code"' not in r.text and "stand-in" not in r.text
+    assert "Secret:" in r.text and "stand-in" not in r.text
+    assert (">Continue<" in r.text) is bound
+    assert ('name="code"' in r.text) is not bound

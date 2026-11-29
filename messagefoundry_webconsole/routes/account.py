@@ -622,14 +622,21 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         # operator learns before the confirm re-auth that its form will ask for the code (BACKLOG
         # #5931 step 3). The field itself cannot ride the Continue: that post carries no TOTP
         # code, so the gate sends it to the re-auth unread.
-        # No ``Exception`` from either read loses the page that shows the staged secret: a failed
-        # proof read offers the Continue, whose re-auth makes every check again.
+        # No ``Exception`` from either read loses the page that shows the staged secret. A failed
+        # proof read answers as the confirm GET does with no proof held: the Continue, whose
+        # re-auth makes every check again, or under the require_action_step_up opt-out, where the
+        # Continue's empty post would be checked as a wrong code, the code form.
         try:
             code_form = await _confirm_proof_held(request)
         except Exception as exc:
             # Broad on purpose: the secret was staged and is shown nowhere else.
-            _log_enrol_page_fault(identity, "the enroll page offered the Continue", exc)
-            code_form = False
+            code_form = not service.action_step_up_required
+            _log_enrol_page_fault(
+                identity,
+                "the enroll page's confirm proof was not read"
+                + ("" if code_form else "; it offered the Continue"),
+                exc,
+            )
         owed = await _enrolment_code_owed(service, request, identity, fail_soft=True)
         return HTMLResponse(
             pages.mfa_enroll_page(
