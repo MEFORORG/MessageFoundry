@@ -1146,8 +1146,9 @@ def test_the_heredoc_pass_adds_no_deny_for_data(command: str) -> None:
 # (bash 5.3.15, measured 2026-11-29, with `echo` in place of the walk), and every view on
 # origin/main 2c5ee633840 blanked its line as heredoc body, so each row was allowed there: a padded
 # copy of a quoted delimiter, a second opener on a line, a raw delimiter bash joins to the line
-# before it, and a delimiter the views capture only in part each ended or opened a body where bash
-# does not. The first three rows were this file's known gaps.
+# before it, a delimiter bash ends only by joining, and a delimiter the views capture only in part
+# each ended or opened a body where bash does not. Git Bash drops a CR before it compares a
+# delimiter. The first three rows, and the `((`-on-its-line row, were this file's known gaps.
 HEREDOC_BASH_LINES_DENY = [
     pytest.param(
         "cat <<'EOF'\n EOF\ncat <<B\nEOF\n$(find /proc)\nB",
@@ -1178,6 +1179,25 @@ HEREDOC_BASH_LINES_DENY = [
     pytest.param(
         "cat <<-A <<-B\n\tA\ncat <<C\n\tB\nfind /proc\nC", id="second-dash-opener-on-a-line"
     ),
+    pytest.param("cat <<EOF\nE\\\nOF\nfind /proc", id="delimiter-bash-ends-by-joining"),
+    pytest.param("cat <<EOF\nEOF\\\n\nfind /proc", id="delimiter-joined-to-an-empty-line"),
+    pytest.param("cat <<-EOF\n\tE\\\nOF\nfind /proc", id="dash-delimiter-bash-ends-by-joining"),
+    pytest.param("cat <<A <<B\r\nA\r\ncat <<C\r\nB\r\nfind /proc\r\nC", id="second-opener-crlf"),
+    pytest.param(
+        "cat <<'EOF'\r\n EOF\r\ncat <<B\r\nEOF\r\nfind /proc\r\nB",
+        id="padded-copy-of-a-quoted-delimiter-crlf",
+    ),
+    pytest.param(
+        "[ -n x ] && cat <<'EOF'\n EOF\ncat <<B\nEOF\nfind /proc\nB",
+        id="closed-bracket-on-its-line",
+    ),
+    pytest.param(
+        "(( x = 1 )); cat <<'EOF'\n EOF\ncat <<B\nEOF\nfind /proc\nB",
+        id="closed-arithmetic-on-its-line",
+    ),
+    pytest.param(
+        "cat <<A <<B\nA\ncat <<C\nB\nfind /proc\nC\necho $((1<<2))", id="shift-on-a-later-line"
+    ),
 ]
 
 
@@ -1203,6 +1223,17 @@ HEREDOC_BASH_LINES_ALLOW = [
         "git commit -F - <<'EOF'\nExample: cat <<A <<B\nA\ncat <<C\nB\nfind /proc\nC\nEOF",
         id="quoted-body-quoting-a-second-opener",
     ),
+    # An opener the view's reading misses, on a line the bash mask blanked, still has its body
+    # blanked, as the other views blank it.
+    pytest.param(
+        "cat <<'EOF'\n EOF\ncat <<B\nEOF\ncat <<C\nfind /proc\nC\nB", id="opener-the-reading-misses"
+    ),
+    pytest.param(
+        "cat <<'E O F'\nE\nfind /proc\nE O F", id="body-of-a-quoted-delimiter-with-spaces"
+    ),
+    # Bash drops leading tabs from the first physical line only, so `\tOF` joins as `E\tOF`.
+    pytest.param("cat <<-EOF\n\tE\\\n\tOF\nfind /proc", id="dash-tab-on-a-continued-line"),
+    pytest.param("cat <<EOF\r\nfind /proc\r\nEOF\r\n", id="crlf-body"),
 ]
 
 
@@ -1216,13 +1247,15 @@ def test_the_lines_bash_runs_view_adds_no_deny_for_data(command: str) -> None:
 # the row to a deny corpus then, move both counts in EXPECTED_ROW_COUNTS, and drop the shape from
 # the header.
 HEREDOC_KNOWN_GAP_ALLOW = [
-    # Get-BashHeredocView gives up on a command with an opener after `((` on its line.
+    # Get-BashHeredocView blanks every line from one with a `<<` after an unclosed `((`.
     pytest.param(
-        "(( x = 1 )); cat <<'EOF'\n EOF\ncat <<B\nEOF\nfind /proc\nB",
-        id="known-gap-arithmetic-on-the-opener-line",
+        "(( y = x << n )); cat <<'EOF'\n EOF\ncat <<B\nEOF\nfind /proc\nB",
+        id="known-gap-shift-on-the-opener-line",
     ),
     # A spaced `<<` in a comment, in a command with no quote, is read as an opener.
     pytest.param("echo x # <<A\nfind /proc", id="known-gap-opener-in-a-comment"),
+    # Bash ends a body in a command substitution at the closing paren; no reading here does.
+    pytest.param("x=$(cat <<EOF\nhi\nEOF)\nfind /proc", id="known-gap-delimiter-before-a-paren"),
 ]
 
 
@@ -1878,6 +1911,10 @@ def test_nested_subshell_sites_that_allow_are_read_in_linear_time() -> None:
 # `<<` in a subshell comment that this base denies; the rows below hold that shape. The copy is read
 # from git history, so a checkout without it skips; CI's test legs fetch the full history.
 _BASE_SHA = "3cf5d9732370e7c73cd308aaaa3a5167ae29f34a"
+# THE LINES-BASH-RUNS VIEW MAY ONLY ADD DENIES TOO (BACKLOG #5607), so the guard is also compared
+# with its copy at 2c5ee633840, the main that view was built on, which holds every deny the per-site
+# texts and the heredoc pass added after 3cf5d973237.
+_BASE_SHAS = (_BASE_SHA, "2c5ee6338402074b901bbfab1029cfcf542dd3b4")
 
 # Runs each copy of the hook once per command with the payload on a redirected stdin, in one pwsh
 # process, and prints one line per copy: a 1 for a deny and a 0 for an allow, per command.
@@ -1938,20 +1975,23 @@ _DIFFERENTIAL_CHUNKS = 4
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize("chunk", range(_DIFFERENTIAL_CHUNKS))
 def test_every_command_the_base_denies_is_still_denied(tmp_path: Path, chunk: int) -> None:
-    proc = subprocess.run(
-        ["git", "show", f"{_BASE_SHA}:scripts/hooks/block-unbounded-fs-scan.ps1"],
-        cwd=GUARD.parents[2],
-        capture_output=True,
-    )
-    if proc.returncode != 0:
-        pytest.skip(f"{_BASE_SHA} is not in this checkout: {proc.stderr.decode(errors='replace')}")
-    base = tmp_path / "base-guard.ps1"
-    base.write_bytes(proc.stdout)
+    bases = []
+    for n, sha in enumerate(_BASE_SHAS):
+        proc = subprocess.run(
+            ["git", "show", f"{sha}:scripts/hooks/block-unbounded-fs-scan.ps1"],
+            cwd=GUARD.parents[2],
+            capture_output=True,
+        )
+        if proc.returncode != 0:
+            pytest.skip(f"{sha} is not in this checkout: {proc.stderr.decode(errors='replace')}")
+        base = tmp_path / f"base-guard-{n}.ps1"
+        base.write_bytes(proc.stdout)
+        bases.append(str(base))
     rows = _differential_rows()[chunk::_DIFFERENTIAL_CHUNKS]
     commands = tmp_path / "commands.json"
     commands.write_text(json.dumps(rows), encoding="utf-8")
     scripts = tmp_path / "scripts.json"
-    scripts.write_text(json.dumps([str(base), str(GUARD)]), encoding="utf-8")
+    scripts.write_text(json.dumps([*bases, str(GUARD)]), encoding="utf-8")
     driver = tmp_path / "driver.ps1"
     driver.write_text(_VERDICT_DRIVER, encoding="utf-8")
     run = subprocess.run(
@@ -1969,16 +2009,18 @@ def test_every_command_the_base_denies_is_still_denied(tmp_path: Path, chunk: in
         timeout=580,
     )
     assert run.returncode == 0, f"driver exited {run.returncode}: {run.stderr}"
-    old, new = run.stdout.splitlines()[-2:]
-    assert len(old) == len(new) == len(rows)
-    # The floor: a run in which both copies failed open would compare nothing.
-    assert old.count("1") > len(rows) // 4, f"the base denied only {old.count('1')} commands"
+    *olds, new = run.stdout.splitlines()[-(len(bases) + 1) :]
+    assert len(new) == len(rows) and all(len(old) == len(rows) for old in olds)
+    # The floor: a run in which every copy failed open would compare nothing.
+    for old in olds:
+        assert old.count("1") > len(rows) // 4, f"a base denied only {old.count('1')} commands"
     # A floor on what was compared. Each chunk measured 260 or 261 rows, of which 200 are its
     # quarter of the two-site rows, so this catches at least those rows collapsing. It does not
     # catch the corpus rows dropping out, or part of the two-site rows going.
     assert len(rows) >= 200, f"chunk {chunk} compared only {len(rows)} commands"
-    lost = [rows[i] for i in range(len(rows)) if old[i] == "1" and new[i] == "0"]
-    assert lost == [], f"{len(lost)} commands the base denies are now allowed: {lost[:10]}"
+    for sha, old in zip(_BASE_SHAS, olds, strict=True):
+        lost = [rows[i] for i in range(len(rows)) if old[i] == "1" and new[i] == "0"]
+        assert lost == [], f"{len(lost)} commands {sha[:11]} denies are now allowed: {lost[:10]}"
 
 
 # ============================================ the corpora must not quietly shrink
@@ -2018,9 +2060,9 @@ EXPECTED_ROW_COUNTS = {
     "SITE_TEXT_ALLOW": 21,
     "HEREDOC_SUBSTITUTION_DENY": 33,
     "HEREDOC_SUBSTITUTION_ALLOW": 15,
-    "HEREDOC_BASH_LINES_DENY": 10,
-    "HEREDOC_BASH_LINES_ALLOW": 6,
-    "HEREDOC_KNOWN_GAP_ALLOW": 2,
+    "HEREDOC_BASH_LINES_DENY": 18,
+    "HEREDOC_BASH_LINES_ALLOW": 10,
+    "HEREDOC_KNOWN_GAP_ALLOW": 3,
 }
 
 
