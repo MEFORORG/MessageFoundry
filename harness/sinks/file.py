@@ -10,7 +10,8 @@ recorded once it settles, not twice. The scan enters only what ``lstat`` reads a
 directory, never a link or a junction, except in the Windows folder-swap race this module names
 as open, and records each file's path relative to it
 (``meta["relpath"]``) and whether its resolved path, symlinks followed, stays inside it
-(``meta["inside"]``; on Windows a file read must also have its open handle's final path inside).
+(``meta["inside"]``; on Windows a file read must also have its open handle's final path equal to
+the path it was listed at).
 A link that cannot be resolved strictly (a loop, a dangling link, a race) is recorded as not
 inside, never as inside. A file written OUTSIDE the directory is not looked for
 here; a scenario that tests for an escape must look where it would land, and a link the sink
@@ -125,7 +126,7 @@ if sys.platform == "win32":
         prefix Windows puts on it dropped by :func:`_plain`, or None where Windows cannot say. That
         is not always the form :meth:`Path.resolve` gives, which can return a verbatim prefix, kept
         from its input or added where the plain form would not name the same file, so
-        :func:`_within` drops any prefix from the root it compares against. Every link, junction
+        :func:`_same_path` drops any prefix from both paths it compares. Every link, junction
         and swapped folder on the way to the file is already resolved in it, since it names what
         the handle holds. On None, ``ctypes.get_last_error()`` is Windows' error, or 0 where no
         handle was found."""
@@ -218,11 +219,15 @@ def _plain(path: str | os.PathLike[str]) -> Path:
     return Path(text)
 
 
-def _within(path: Path | None, root: Path) -> bool:
-    """Whether ``path`` is ``root`` or under it, compared as :meth:`FileSink._inside` compares,
-    with any verbatim prefix dropped from both; False for no path, so a final path Windows could
-    not give is not taken as inside."""
-    return path is not None and path.is_relative_to(_plain(root))
+def _same_path(final: Path | None, expected: Path) -> bool:
+    """Whether ``final`` names the same path as ``expected``: equal once :func:`_plain` drops any
+    verbatim or device prefix from each, compared case-insensitively on Windows
+    (:func:`os.path.normcase`), as the engine's ``_open_confined`` compares a handle's final path
+    with the root joined with the listed name. False for no path, so a final path Windows could
+    not give is not taken as the listed one."""
+    if final is None:
+        return False
+    return os.path.normcase(_plain(final)) == os.path.normcase(_plain(expected))
 
 
 def _why(exc: OSError) -> str:
@@ -513,15 +518,17 @@ class FileSink(Sink):
             os.close(child)
 
     def _read(
-        self, path: Path, opener: _Opener, again: _Restat, signature: _Signature, root: Path
+        self, path: Path, opener: _Opener, again: _Restat, signature: _Signature, expected: Path
     ) -> tuple[bytes, str, _Signature | None, bool] | None:
         """``(data, refused, None, escaped)`` for the file its ``lstat`` saw, or None to retry on
         the next scan: the open failed, or the open handle is not that file (replaced, or written
         to) before or during the read. Judged on the handle, so a file replaced at its path right
         after the read is still recorded as what was read. ``escaped``: on Windows, the handle's
-        final path is not inside ``root``, or Windows could not give it. A link found at the open and still at the path,
-        refused by ``O_NOFOLLOW`` or followed by the open (Windows), is ``(b"", NOT_REGULAR, <the
-        link's signature>, False)``: nothing is read through it, and it is recorded as a link."""
+        final path is not ``expected``, the resolved root joined with the listed name, or Windows
+        could not give it. So a file read through a link or junction is escaped even where the
+        link points at another folder inside the root. A link found at the open and still at the
+        path, refused by ``O_NOFOLLOW`` or followed by the open (Windows), is ``(b"", NOT_REGULAR,
+        <the link's signature>, False)``: nothing is read through it, and it is recorded as a link."""
         try:
             fd = opener()
         except FileNotFoundError:
@@ -551,7 +558,7 @@ class FileSink(Sink):
                         "it is recorded not inside",
                         ctypes.get_last_error(),
                     )
-                escaped = not _within(final, root)
+                escaped = not _same_path(final, expected)
         except OSError as exc:
             self._warn(
                 "read", path, "file sink: cannot read a file, retried next scan (%s)", _why(exc)
@@ -631,7 +638,8 @@ class FileSink(Sink):
                 # Refused from the lstat size, never opened, as read_capped refuses it.
                 data, refused = b"", over_cap(st.st_size, self.max_file_bytes)
             else:
-                read = self._read(path, opener, again, signature, root)
+                listed = root.joinpath(*path.relative_to(self.directory).parts)
+                read = self._read(path, opener, again, signature, listed)
                 if read is None:
                     return
                 data, refused, link_signature, escaped = read
