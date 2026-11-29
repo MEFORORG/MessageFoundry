@@ -1820,7 +1820,7 @@ class DbCoordinator:
         )
 
     async def _ensure_nodes_table(self) -> None:
-        """Create the ``nodes`` + ``leader_lease`` tables IF NOT EXISTS, serialized across concurrent
+        """Create the ``nodes``, ``leader_lease`` and ``cluster_config`` tables IF NOT EXISTS, serialized across concurrent
         opens by a transaction-scoped advisory lock (auto-released at commit) — the same guard the store
         uses for its own schema DDL, so two nodes opening at once can't race the CREATE. The lock key is
         schema-namespaced (see :attr:`_lock_key`), matching :meth:`PostgresStore._lock_key`, so two

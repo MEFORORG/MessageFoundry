@@ -1253,22 +1253,7 @@ _SCHEMA: list[str] = [
         tracked_since TEXT NOT NULL,
         last_rotated  TEXT NOT NULL
     )""",
-    # Track B Step 6: the cluster-wide CONFIG-RELOAD version token. A single-row table (id always 1)
-    # holding a monotonically-increasing config_version: an operator reload on one node bumps it, and
-    # every other node's config-convergence loop sees the higher version and reloads its OWN (identically
-    # deployed) config dir to converge. The DbCoordinator owns it (read/cache/bump); it lands in
-    # db_schema via the pool's search_path like every other table. CREATE TABLE IF NOT EXISTS is safe on
-    # a fresh OR existing DB; the gated ADD COLUMNs below migrate an existing one. config_digest is
-    # the initiating node's digest of what it applied, and config_digest_version the version it was
-    # stored with, both written by the same bump as the version, so a follower reads them as one
-    # pair (vault BACKLOG #3109; stamped_config_digest in pipeline/cluster.py). NULL is unknown.
-    """CREATE TABLE IF NOT EXISTS cluster_config (
-        id              INTEGER PRIMARY KEY,
-        config_version  BIGINT NOT NULL,
-        config_digest   TEXT,
-        config_digest_version BIGINT,
-        updated_at      DOUBLE PRECISION NOT NULL
-    )""",
+    # Track B Step 6's cluster_config table is in CLUSTER_SCHEMA below (BACKLOG #5751).
     # Track B Step 6b: the per-namespace transform-STATE version token (mirrors reference_version's role
     # for reference sets). A clustered node's transform_handoff bumps a namespace's version in the SAME
     # txn as its state writes; every other node's state-convergence loop sees the higher version and
@@ -1301,7 +1286,7 @@ def _gated_add_column(table: str, column: str, decl: str) -> str:
     )
 
 
-#: The cluster coordinator's own tables (``nodes`` + ``leader_lease``), stated ONCE here and run from
+#: The cluster coordinator's own tables (``nodes``, ``leader_lease``, ``cluster_config``), stated ONCE here and run from
 #: two places: the store's ``_SCHEMA`` batch below, and ``DbCoordinator._ensure_nodes_table`` under
 #: ``auto``. BACKLOG #305 moved them into the batch because under ``[store].schema_management =
 #: external`` the runtime role runs no DDL at all, so a clustered node could not start unless
@@ -1333,12 +1318,30 @@ CLUSTER_SCHEMA: tuple[str, ...] = (
     ")",
     # H1: DEFAULT 0 backfills a pre-existing row, so the first fresh acquire bumps it to 1.
     _gated_add_column("leader_lease", "leader_epoch", "BIGINT NOT NULL DEFAULT 0"),
+    # Track B Step 6: the cluster-wide CONFIG-RELOAD version token. A single-row table (id always 1)
+    # holding a monotonically-increasing config_version: an operator reload on one node bumps it, and
+    # every other node's config-convergence loop sees the higher version and reloads its OWN (identically
+    # deployed) config dir to converge. The DbCoordinator owns it (read/cache/bump); it lands in
+    # db_schema via the pool's search_path like every other table. CREATE TABLE IF NOT EXISTS is safe on
+    # a fresh OR existing DB; the gated ADD COLUMNs below migrate an existing one. config_digest is
+    # the initiating node's digest of what it applied, and config_digest_version the version it was
+    # stored with, both written by the same bump as the version, so a follower reads them as one
+    # pair (vault BACKLOG #3109; stamped_config_digest in pipeline/cluster.py). NULL is unknown.
+    # It sits here, not in _SCHEMA alone, so _ensure_nodes_table creates it too, as SQL Server's
+    # CLUSTER_SCHEMA does (BACKLOG #5751).
+    "CREATE TABLE IF NOT EXISTS cluster_config ("
+    " id              INTEGER PRIMARY KEY,"
+    " config_version  BIGINT NOT NULL,"
+    " config_digest   TEXT,"
+    " config_digest_version BIGINT,"
+    " updated_at      DOUBLE PRECISION NOT NULL"
+    ")",
+    # Vault BACKLOG #3109: the initiator's digest beside the shared config version, for a
+    # cluster_config created before the column. An existing row gets NULL, an unknown digest.
+    _gated_add_column("cluster_config", "config_digest", "TEXT"),
+    _gated_add_column("cluster_config", "config_digest_version", "BIGINT"),
 )
 _SCHEMA.extend(CLUSTER_SCHEMA)
-# Vault BACKLOG #3109: the initiator's digest beside the shared config version, for a cluster_config
-# created before the column. An existing row gets NULL, which reads as an unknown digest.
-_SCHEMA.append(_gated_add_column("cluster_config", "config_digest", "TEXT"))
-_SCHEMA.append(_gated_add_column("cluster_config", "config_digest_version", "BIGINT"))
 # BACKLOG #2143: the IdP auth_time an oidc session's step-up is compared with, for a sessions table
 # created before the column. In _SCHEMA rather than _migrate_lease_columns, so it moves the schema
 # hash itself and its catalog read is scoped to current_schema(). Pre-existing rows get NULL, which
