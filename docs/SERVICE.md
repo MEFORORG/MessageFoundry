@@ -593,59 +593,70 @@ the store key, and the secrets directory for the rest (see
 Removing the variable cannot be undone if it holds the only copy of a key: data under that key,
 at least the encrypted columns and a keyed audit chain, can then no longer be read or verified.
 
-1. Keep an offline copy of any key the variable holds. Write it straight to the offline medium,
-   for example with `Set-Content`, without printing it, for the reason the paragraph *While a
-   list holds a value* below gives.
+1. Read the value from the machine-wide environment itself into an elevated shell, printing
+   nothing, for example
+   `$env:MEFOR_STORE_ENCRYPTION_KEY = [Environment]::GetEnvironmentVariable('MEFOR_STORE_ENCRYPTION_KEY', 'Machine')`.
+   A shell's own copy may differ, at least where a user-scope variable of the same name overrides
+   it or the shell started before the value last changed. Keep an offline copy of any key from
+   that shell, written straight to the offline medium, for example with `Set-Content`, without
+   printing it, for the reason the paragraph *While a list holds a value* below gives.
 2. Give the value its new home. Where each kind of value goes is listed under *What is refused* in
-   [SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#store_key_in_service_environment-service_environment_unobservable-and-secret_in_service_environment-secrets-in-the-windows-services-environment),
-   with these exceptions. The store key goes into a DPAPI key file made as
+   [SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#store_key_in_service_environment-service_environment_unobservable-and-secret_in_service_environment-secrets-in-the-windows-services-environment).
+   For the store key, from the shell step 1 set up, make the DPAPI key file as
    [Protect the store encryption key at rest](#protect-the-store-encryption-key-at-rest-wp-11d)
-   says: run `messagefoundry protect-key --out <new path>` without `--generate`, in a shell where
-   `MEFOR_STORE_ENCRYPTION_KEY` holds the key, with `--grant-account '<service account>'` for any
-   service account other than LocalSystem, then point `[store].encryption_key_file` at that path.
-   A retired store key goes into no file: it belongs in the shell that runs
-   `messagefoundry rotate-key`, so remove it only once the rotation has finished.
-3. Stop the service, remove the variable, and restart the host. The paragraph after these steps
-   says why the host and not only the service.
-4. Confirm the move only now, after the host restart. While the variable can still reach the
-   service, a start shows nothing about the new home, because the variable can still supply the
-   value: under the default `[store].key_provider = "auto"` the engine takes
-   `MEFOR_STORE_ENCRYPTION_KEY` ahead of the key file (`AutoKeyProvider` in
-   `messagefoundry/store/keyprovider.py`), and it takes a setting from its variable wherever the
-   secrets directory supplies no file for it (`secret_settings` in
-   `messagefoundry/engine_secrets.py`). `protect-key` exiting 0 does not confirm it either: it
-   does not read the key back, and an administrator reading a file does not show that the service
-   account can. Confirm at least these:
+   says: run `messagefoundry protect-key --out <new path>` without `--generate`, with
+   `--grant-account '<service account>'` for any service account other than LocalSystem, point
+   `[store].encryption_key_file` at that path, and leave `[store].key_provider` at `"auto"` or set
+   it to `"dpapi"`, the two that read that file; `"env"` ignores it. A retired store key goes
+   into no file: it belongs in the shell that runs `messagefoundry rotate-key`, so remove it only
+   once the rotation has finished.
+3. Stop every service on the host that reads the variable, at least each engine service, remove
+   the variable, and restart the host. The paragraph after these steps says why the host and not
+   only the service.
+4. Confirm the move only now, after the host restart. While the variable still reaches a service,
+   a start may show nothing about the new home, at least because under `[store].key_provider =
+   "auto"` the engine takes `MEFOR_STORE_ENCRYPTION_KEY` ahead of the key file (`AutoKeyProvider`
+   in `messagefoundry/store/keyprovider.py`), and it takes a setting from its variable wherever
+   the secrets directory supplies no file for it (`secret_settings` in
+   `messagefoundry/engine_secrets.py`). `protect-key` exiting 0 does not confirm the move either:
+   it does not read the key back, and an administrator reading a file does not show that the
+   service account can. Check at least these:
    - **The variable no longer reaches the service.** The serve-time loosening warning and
      `GET /security/posture` no longer name it under `store_key_in_service_environment` or
-     `secret_from_outside_service_lists`. This check shows nothing where they name
-     `service_environment_unobservable` instead, or for a `MEFOR_VALUE_*` variable, which the
-     engine does not name when it comes from the machine-wide environment.
-   - **The store key, under `[store].cipher_provider = "aesgcm"`, the default.** A start that
-     opens the store shows its account can unprotect the key file: a key file it cannot read or
-     unprotect refuses the start (`load_protected_key` in `messagefoundry/secrets_dpapi.py`). It
-     does not show that the file holds the key the data was written under, so keep the offline
-     copy. Under `"vault_transit"` a start shows nothing about a key file, since the store opens
-     without reading a local store key there (`_build_store_cipher` in
-     `messagefoundry/store/base.py`); this page names no confirming step for that cipher.
+     `secret_from_outside_service_lists`. Their silence shows nothing where the engine did not
+     find its service, at least where it names `service_environment_unobservable` or runs under
+     a service host it does not recognise, and for a `MEFOR_VALUE_*` variable, which the engine
+     does not name when it comes from the machine-wide environment.
+   - **The store key, under `[store].cipher_provider = "aesgcm"`, the default, and
+     `[store].key_provider` `"auto"` or `"dpapi"`.** A start that opens the store shows its
+     account can unprotect the key file: a key file it cannot read or unprotect refuses the start
+     (`load_protected_key` in `messagefoundry/secrets_dpapi.py`). It does not show that the file
+     holds the key the data was written under, so keep the offline copy. Under any other key
+     provider, or under `"vault_transit"`, where the store opens without reading a local store key
+     (`_build_store_cipher` in `messagefoundry/store/base.py`), a start does not show that its
+     account can unprotect the file, and this page names no step that does.
    - **A secrets-directory file.** A start shows that each file the directory holds for one of the
      engine's own secret settings passed the engine's checks, since the settings load reads each
      of those and refuses one it cannot use (`_secrets_directory_overrides` in
-     `messagefoundry/config/settings.py`); it is not a claim about a `MEFOR_VALUE_*` file. It does not show
-     that the file you meant is there, or that `MEFOR_SECRETS_DIRECTORY` reaches the service:
-     without them the setting is unset, and the engine may still start. Confirm it through what
-     reads it, such as the store connecting with `MEFOR_STORE_PASSWORD`.
+     `messagefoundry/config/settings.py`); it is not a claim about a `MEFOR_VALUE_*` file. It does
+     not show that the file you meant is there, or that `MEFOR_SECRETS_DIRECTORY` reaches the
+     service: without them the setting is unset, and the engine may still start. Confirm it
+     through what reads it, such as the store connecting with `MEFOR_STORE_PASSWORD`.
+
+   For a `MEFOR_VALUE_*` variable none of these checks confirms the move, and this page names no
+   check that does.
 
 If the service then fails to start on the key file, protect the key again from the offline copy,
-to a new path and with the right `--grant-account`; setting the variable again reaches the
-service only after another host restart.
+to a new path and with the right `--grant-account`, and point `[store].encryption_key_file` at
+that new path. Do not put the key back into the machine-wide environment to get the service
+running: every local user can read it there, and the engine names it but does not refuse it.
 
 A service takes its environment from the Service Control Manager, which reads the machine-wide
 environment when Windows starts, so until the host restarts the service may still start with the
-value you removed, while the engine no longer finds it in that registry key and so no longer
-refuses it on that ground. Stop the service first because NSSM restarts a refused engine by
-itself, and that restart may start it holding the removed value. That Windows behaviour is not
-measured by this project.
+value you removed. The engine then no longer finds the variable in that registry key, so a secret
+it refuses there under `[security].enforcement = "enforce"` is no longer refused. Stop the service
+first because NSSM restarts a refused engine by itself, and that restart may start it holding the
+removed value. That Windows behaviour is not measured by this project.
 
 **While a list holds a value `serve` or `supervise` refused, edit it in the registry, never with
 `nssm get` or `nssm set`.** `nssm get` prints every value in the list, and `nssm set` takes the
@@ -961,7 +972,9 @@ NSSM environment.
   [store]
   encryption_key_file = "C:/ProgramData/MessageFoundry/store.key.dpapi"
   ```
-  Then **unset** `MEFOR_STORE_ENCRYPTION_KEY` (the env key takes precedence when both are set). The
+  Then **unset** `MEFOR_STORE_ENCRYPTION_KEY` (the env key takes precedence when both are set). If
+  it is set in the machine-wide environment, follow the steps under *To remove a variable from the
+  machine-wide environment* in [Start / stop / status](#start--stop--status), in their order. The
   service account `CryptUnprotectData`s the file at startup; a missing/foreign/unreadable file makes
   `serve` fail closed rather than store PHI unencrypted. `protect-key` creates the file
   already restricted, with read for the one account `--grant-account` names (a virtual / gMSA
@@ -1070,7 +1083,9 @@ NSSM environment.
 > `MEFOR_STORE_ENCRYPTION_KEY` in the shell that runs it; `--generate` mints a new one. A credential
 > behind a `[secrets].provider = "env"` reference is not read from the directory; the
 > [SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#store_key_in_service_environment-service_environment_unobservable-and-secret_in_service_environment-secrets-in-the-windows-services-environment)
-> section says how to supply it instead. **Do not export a secret from a service-start wrapper.**
+> section says how to supply it instead. For a credential that neither the directory nor a
+> reference field supplies, such as one a library reads for itself, this page names no protected
+> route. **Do not export a secret from a service-start wrapper.**
 > It lands in the engine's environment; what the engine reads, names and refuses there, and what
 > it cannot check, is in
 > [SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#store_key_in_service_environment-service_environment_unobservable-and-secret_in_service_environment-secrets-in-the-windows-services-environment).

@@ -2701,7 +2701,8 @@ count is above `0` (vault BACKLOG #2613).
   the environment, and a secret in a Windows service's NSSM environment, are refused always. The
   names are the one list in `messagefoundry/engine_secrets.py`: a store key,
   `MEFOR_STORE_ENCRYPTION_KEY` or `MEFOR_STORE_ENCRYPTION_KEYS_RETIRED`, whose way in is the DPAPI
-  key file ([`SERVICE.md`](SERVICE.md#protect-the-store-encryption-key-at-rest-wp-11d)), and each
+  key file ([`SERVICE.md`](SERVICE.md#protect-the-store-encryption-key-at-rest-wp-11d)) for the
+  active key and, for a retired key, the shell that runs `messagefoundry rotate-key`, and each
   other secret-class setting, whose way in is the secrets directory that `MEFOR_SECRETS_DIRECTORY`
   names, one restricted file per setting
   ([`CONFIGURATION.md`](CONFIGURATION.md#the-secrets-directory-mefor_secrets_directory)). Every
@@ -2764,9 +2765,8 @@ count is above `0` (vault BACKLOG #2613).
 - **How to clear them:** remove each variable the entry names or counts from the registry value
   it names, NSSM's list or the service's own `Environment` value, and from the machine-wide
   environment. Give each value its new home, and keep an offline copy of any key, before you
-  remove the variable. A start can confirm the new home only once the variable no longer reaches
-  the service, since until then the variable can still supply the value. For the machine-wide
-  environment, the steps, their order and what each confirmation shows are in
+  remove the variable. For the machine-wide environment, the steps, their order and when and how
+  to confirm the move are in
   [SERVICE.md](SERVICE.md#start--stop--status), under *To remove a variable from the
   machine-wide environment*. Let NSSM start the interpreter directly.
 - **`secret_from_outside_service_lists`: another engine secret reaches the service from outside
