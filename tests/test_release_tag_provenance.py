@@ -535,6 +535,74 @@ def test_a_run_of_another_workflow_is_not_waited_for() -> None:
     assert verdict("behind", ["CI gate"], reports, runs=runs) == []
 
 
+def test_a_rerun_attempt_still_going_is_waited_for_though_its_run_reported_green() -> None:
+    """A re-run keeps its run's id and suite, and its gated job has no new check run until it
+    starts, so the first attempt's green must not release the tag while the attempt is going."""
+    owners = {100: ("1", "merge_group", 7, "completed"), 200: ("1", "push", 8, "in_progress")}
+    reports, runs = _owned(
+        _run(10, 100, "completed", "success"), _run(11, 200, "completed", "success"), owners=owners
+    )
+    assert tp.unfinished(["CI gate"], reports, runs) == ["CI gate"]
+    assert verdict("behind", ["CI gate"], reports, runs=runs)
+
+
+def test_only_the_newest_run_of_a_lineage_is_judged_for_a_missing_report() -> None:
+    """A cancelled run with a newer run of its lineage still going is not refused at once: the
+    newer run is waited for."""
+    owners = {
+        100: ("1", "workflow_dispatch", 7, "completed"),
+        200: ("1", "workflow_dispatch", 8, "completed"),
+        300: ("1", "workflow_dispatch", 9, "in_progress"),
+    }
+    reports, runs = _owned(_run(10, 100, "completed", "success"), owners=owners)
+    assert verdict("behind", ["CI gate"], reports, still_running=["CI gate"], runs=runs) == []
+    problems = verdict("behind", ["CI gate"], reports, runs=runs)
+    assert len(problems) == 1 and "workflow run 9" in problems[0], problems
+
+
+def test_a_finished_red_does_not_settle_while_a_newer_run_of_its_lineage_is_going() -> None:
+    """The documented remedy, running the workflow again, is waited for rather than refused."""
+    owners = {
+        100: ("1", "workflow_dispatch", 7, "completed"),
+        200: ("1", "workflow_dispatch", 8, "in_progress"),
+    }
+    reports, runs = _owned(_run(10, 100, "completed", "failure"), owners=owners)
+    assert tp.unfinished(["CI gate"], reports, runs) == ["CI gate"]
+    assert verdict("behind", ["CI gate"], reports, still_running=["CI gate"], runs=runs) == []
+    # Once it ends green, the newer run supersedes the red.
+    owners[200] = ("1", "workflow_dispatch", 8, "completed")
+    healed, runs = _owned(
+        _run(10, 100, "completed", "failure"), _run(11, 200, "completed", "success"), owners=owners
+    )
+    assert verdict("behind", ["CI gate"], healed, runs=runs) == []
+
+
+def test_read_server_reads_the_workflow_runs_before_the_check_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run finished at the runs read has all its check runs by the later read."""
+    order: list[str] = []
+
+    def fake(args: list[str]) -> Any:
+        endpoint = next(a for a in args if a.startswith("repos/"))
+        order.append(endpoint)
+        if "compare/" in endpoint:
+            return {"status": "behind"}
+        if endpoint.endswith("/r/branches/main"):
+            return {"protection": {"required_status_checks": {"contexts": ["a"]}}}
+        if "check-runs" in endpoint:
+            return [{"check_runs": []}]
+        if "actions/runs" in endpoint:
+            return [{"workflow_runs": []}]
+        return [[]]
+
+    monkeypatch.setattr(tp, "gh_api", fake)
+    tp.read_server("o/r", "abc", "main")
+    runs_at = next(i for i, e in enumerate(order) if "actions/runs" in e)
+    checks_at = next(i for i, e in enumerate(order) if "check-runs" in e)
+    assert runs_at < checks_at, order
+
+
 def test_a_workflow_run_the_gate_cannot_place_refuses() -> None:
     with pytest.raises(ValueError, match="no id or check suite id"):
         tp.runs_from([{"workflow_runs": [{"id": 1, "status": "in_progress"}]}])

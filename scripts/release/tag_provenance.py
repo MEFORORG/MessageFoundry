@@ -38,11 +38,13 @@ reviewed commit. This script asks two questions before anything is built:
 
    In an Actions lineage the latest report of the NEWEST workflow run is judged as well as the
    highest id, because re-running an older run adds higher ids to that older run's suite, and a
-   green re-run there must not hide a newer run's red. A workflow run that has not reported a
-   context its workflow reported elsewhere on the commit is read too, because a job gated by
-   ``needs:`` has no check run until it starts: while that run is unfinished the context is
-   waited for, and once it has finished with no report, when an older run of its own lineage did
-   report it, the context refuses.
+   green re-run there must not hide a newer run's red. The workflow runs are read as well,
+   because a job gated by ``needs:`` has no check run until it starts, in a first run or a
+   re-run attempt: while the newest run of a lineage of a workflow that reported a context on the
+   commit is unfinished, the context is waited for, and a finished red in that lineage does not
+   settle the wait. Once that newest run has finished with no report of a context an older run of
+   its lineage reported, the context refuses. A finished run in a lineage that never reported the
+   context is not judged.
 
    The newest run of a context is the latest in its lineage, so this never passes a commit the
    earlier one-latest-run-per-context rule refused. Every run is read (``filter=all``), because the
@@ -187,57 +189,60 @@ def latest_reports(reports: Iterable[Report]) -> list[Report]:
         held = latest.get(key)
         if held is None or report.id > held.id:
             latest[key] = report
-        top = newest.get(key)
-        if report.run is not None and (
-            top is None or (report.run, report.id) > (top.run or 0, top.id)
-        ):
-            newest[key] = report
-    kept = {id(r): r for r in [*latest.values(), *newest.values()]}
-    return list(kept.values())
+        if report.run is not None:
+            top = newest.get(key)
+            if top is None or top.run is None or (report.run, report.id) > (top.run, top.id):
+                newest[key] = report
+    return list(dict.fromkeys([*latest.values(), *newest.values()]))
 
 
 def unreported(
     required: Iterable[str], reports: Iterable[Report], runs: Iterable[WorkflowRun]
 ) -> tuple[list[tuple[str, WorkflowRun]], list[tuple[str, WorkflowRun]]]:
-    """``(waiting, missing)``: required contexts a workflow run on the commit has not reported.
+    """``(waiting, missing)``: required contexts a workflow run on the commit may still change.
 
     A job gated by ``needs:`` has no check run until it starts, so a run still going showed nothing
     for it, and a green of the same name from another run stood unopposed (BACKLOG #5591). For each
-    required context some workflow has reported on this commit, in any of its runs or events, a run
-    of that workflow with no report of the context, and no newer run of its own lineage with one,
-    is:
+    required context some workflow has reported on this commit, in any of its runs or events, the
+    NEWEST run of each lineage (workflow and event) of that workflow, read from the runs and not
+    only from the reports, is:
 
-    * ``waiting`` while the run is unfinished: the context is still to come;
-    * ``missing`` once the run has finished, but only when an older run of the SAME lineage
-      reported the context, so the newest run of a lineage that reported it has dropped it. A
-      finished run in a lineage that never reported the context is not judged here: a run
-      cancelled before its gated job started says nothing either way, and the other lineages'
-      latest reports are judged as before.
+    * ``waiting`` while it is unfinished, whether or not it has reported the context: a re-run
+      attempt keeps the run's id and suite, and its gated job has no new check run until it starts;
+    * ``missing`` once it has finished with no report of the context, but only when an older run
+      of the SAME lineage reported it, so the lineage has dropped it. A finished run in a lineage
+      that never reported the context is not judged here: a run cancelled before its gated job
+      started says nothing either way, and the other lineages' latest reports are judged as before.
 
     A context nothing has reported is not here; :func:`verdict` refuses it as never reported.
     """
     checks = [r for r in reports if r.kind == "check" and r.run is not None]
-    runs = list(runs)
+    newest = _newest_runs(runs)
     waiting: list[tuple[str, WorkflowRun]] = []
     missing: list[tuple[str, WorkflowRun]] = []
     for context in sorted(set(required)):
         mine = [r for r in checks if r.context == context]
         workflows = {r.workflow for r in mine}
-        for run in runs:
-            if run.workflow not in workflows or any(r.run == run.id for r in mine):
-                continue
-            lineage = [
-                r.run
-                for r in mine
-                if r.run is not None and (r.workflow, r.event) == (run.workflow, run.event)
-            ]
-            if any(other > run.id for other in lineage):
+        reported = {(r.workflow, r.event) for r in mine}
+        own = {r.run for r in mine}
+        for run in newest.values():
+            if run.workflow not in workflows:
                 continue
             if not run.finished:
                 waiting.append((context, run))
-            elif lineage:
+            elif run.id not in own and (run.workflow, run.event) in reported:
                 missing.append((context, run))
     return waiting, missing
+
+
+def _newest_runs(runs: Iterable[WorkflowRun]) -> dict[tuple[str, str], WorkflowRun]:
+    """The highest-id workflow run of each (workflow, event)."""
+    newest: dict[tuple[str, str], WorkflowRun] = {}
+    for run in runs:
+        key = (run.workflow, run.event)
+        if key not in newest or run.id > newest[key].id:
+            newest[key] = run
+    return newest
 
 
 def verdict(
@@ -268,13 +273,20 @@ def verdict(
             "there is nothing to prove the commit passed"
         )
     reports = list(reports)
+    runs = list(runs)
     latest = latest_reports(reports)
+    # A lineage whose newest run is still going may yet supersede its finished red, so a caller
+    # that is waiting does not settle on that red; it is judged again once the run ends.
+    going = {key: run.id for key, run in _newest_runs(runs).items() if not run.finished}
     for context in wanted:
         lasts = [r for r in latest if r.context == context]
         if not lasts and context not in skip:
             problems.append(f"required context {context!r} never reported on the tagged commit")
         for last in lasts:
-            if context in skip and last.is_unfinished():
+            if context in skip and (
+                last.is_unfinished()
+                or (last.run is not None and going.get((last.workflow, last.event), 0) > last.run)
+            ):
                 continue
             if not last.passed():
                 problems.append(
@@ -379,14 +391,17 @@ def read_server(
     server = branch_protection_contexts(gh_api([f"repos/{repo}/branches/{branch}"]))
     rule_pages = gh_api(["--paginate", "--slurp", f"repos/{repo}/rules/branches/{branch}"])
     server += ruleset_contexts([rule for page in rule_pages for rule in page])
+    # The runs are read FIRST: a run already finished at this read has every check run it will
+    # have by the read below, so a run that ends between the two reads is never seen finished
+    # with its last check run missing.
+    runs = gh_api(
+        ["--paginate", "--slurp", f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100"]
+    )
     checks = gh_api(
         ["--paginate", "--slurp", f"repos/{repo}/commits/{sha}/check-runs?filter=all&per_page=100"]
     )
     statuses = gh_api(
         ["--paginate", "--slurp", f"repos/{repo}/commits/{sha}/statuses?per_page=100"]
-    )
-    runs = gh_api(
-        ["--paginate", "--slurp", f"repos/{repo}/actions/runs?head_sha={sha}&per_page=100"]
     )
     return str(compare["status"]), server, reports_from(checks, statuses, runs), runs_from(runs)
 

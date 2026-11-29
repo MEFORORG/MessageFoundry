@@ -10,6 +10,11 @@ which both sides of the fix share, so they collect on either and the run says wh
 side gives. Each builds an archive for the TOOLKIT distribution that would put a file into the
 engine's ``messagefoundry/`` package on install or extraction, which ADR 0201's split forbids.
 
+Each case pins the verdict, refused, not which rule refuses it: on the fixed gate the leading dot,
+the hyphenated wheel and the link are refused by its name, filename and link rules before the split
+rule is reached, and ``tests/test_release_member_gate.py`` pins each rule on its own. The comments
+below say why the pre-fix gate let each shape through.
+
 The positive controls keep the cases honest: a clean toolkit wheel and sdist must pass, so a red
 below is the shape being refused, not the gate refusing everything.
 """
