@@ -220,11 +220,11 @@ harness driver. After every `--fuzz-batch` cases it checks that `/health` answer
 positive ACK (AA/CA) names, in MSA-2, a control id the store holds with a disposition; that the
 store grew across the batch by at least the number of ACKs and NAKs sent (a NAK's row often has no
 control id, so it is counted, not matched); that every complete frame sent got exactly one reply,
-each a well-formed ACK or NAK, followed by a clean close, with an exception for a reset once the
-send has gone past the start of a frame over the engine's default frame cap; and that no API call
-answered 5xx.
-`harness/fuzz/invariants.py` says what that exception lets pass, and what engine a campaign must
-run against for the store count to hold. It also says why
+each a well-formed ACK or NAK, followed by a clean close; and that no API call answered 5xx. A
+frame over the engine's default frame cap, and every frame after it, owes no reply, and a case
+holding one is sent only up to the byte that trips the cap.
+`harness/fuzz/invariants.py` says what engine a campaign must run against for the store count to
+hold. It also says why
 each holds.
 
 ```powershell

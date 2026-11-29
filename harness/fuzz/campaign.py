@@ -84,8 +84,7 @@ class Failure:
 class CampaignResult:
     seed: int
     cases: int = 0
-    #: Reply frames by MSA-1 code, plus ``closed`` (no reply), ``reset-at-cap`` (a reset after a
-    #: frame over the cap lost some acknowledgements) and ``bad-reply`` exchanges.
+    #: Reply frames by MSA-1 code, plus ``closed`` (no reply) and ``bad-reply`` exchanges.
     replies: Counter[str] = field(default_factory=Counter)
     layers: Counter[str] = field(default_factory=Counter)
     #: Positive acknowledgements matched to a new stored row against a pre-send count. Zero means
@@ -271,33 +270,29 @@ class _Session:
         """Send one case; return its acknowledgement count and its broken invariants."""
         self.result.cases += 1
         self.result.layers[case.layer] += 1
-        sent_frames, cap_at = decode_frames(case.data)
-        verdict = judge(self.transport.send(case.data), expected=len(sent_frames), cap_at=cap_at)
-        # judge passed the acknowledgements as answering the first frames in order. Fewer than the
-        # frames only where a reset at the cap lost the rest, which judge alone lets pass.
-        unanswered = sent_frames[len(verdict.acks) :]
-        sent_frames = sent_frames[: len(verdict.acks)]
+        sent_frames, cut = decode_frames(case.data)
+        # Past the byte that trips the engine's cap nothing is owed, and a send that went on would
+        # leave the listener closing with bytes unread, which can reset the connection.
+        data = case.data if cut is None else case.data[:cut]
+        verdict = judge(self.transport.send(data), expected=len(sent_frames))
         for ack in verdict.acks:
             self.result.replies[ack.code] += 1
         if verdict.problem:
             self.result.replies["bad-reply"] += 1
             return len(verdict.acks), [verdict.problem]
-        if unanswered:
-            self.result.replies["reset-at-cap"] += 1
-        elif not verdict.acks:
+        if not verdict.acks:
             self.result.replies["closed"] += 1
         problems: list[str] = []
         # A frame whose ACK did not match its id may still have stored a row under that id, and no
         # read can fall between two frames of one send, so an ACK of that id proves presence only.
-        # So may a frame whose ACK a reset at the cap lost.
-        shared: set[str | None] = {control_id_of(payload) for payload in unanswered}
+        shared: set[str | None] = set()
         for ack, payload in zip(verdict.acks, sent_frames, strict=True):
             carried = control_id_of(payload)
             if not ack.positive:
                 shared |= {ack.control_id, carried}
             elif carried is not None and carried.rstrip() != ack.control_id:
                 shared.add(carried)
-        # judge held the count to one acknowledgement per frame answered, in the order sent.
+        # judge held the count to one acknowledgement per frame, answered in the order sent.
         for ack, payload in zip(verdict.acks, sent_frames, strict=True):
             if not ack.positive:
                 continue

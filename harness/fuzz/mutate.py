@@ -149,18 +149,18 @@ def frames(wire: bytes) -> list[bytes]:
 
 
 def decode_frames(wire: bytes) -> tuple[list[bytes], int | None]:
-    """:func:`frames`, and where the list ended at a frame over the cap: the offset in ``wire`` of
-    the start block opening that frame, or None when no frame is over it. There the listener
-    closes with bytes of the send unread, so the connection may be reset and acknowledgements it
-    already wrote lost (:func:`~harness.fuzz.invariants.judge`), but only once the send has gone
-    past that offset."""
+    """:func:`frames`, and where the list ended at a frame over the cap: how many bytes of ``wire``
+    the listener reads up to and including the one that trips its cap, or None when no frame is
+    over it. The campaign sends only those bytes. Sent more, the listener would close with bytes of
+    the send unread, and the kernel could reset the connection and drop acknowledgements it had
+    already written; sent exactly these, it has read everything it was sent when it closes."""
     found: list[bytes] = []
     try:
         for payload in MLLPDecoder(max_frame_bytes=DEFAULT_MAX_FRAME_BYTES).feed(wire):
             found.append(payload)
     except MLLPFrameError:
-        # The listener closes here; what it answered before stands.
-        return found, _frame_start(wire, len(found))
+        # The decoder holds at most the cap of one frame's payload, so the byte after that trips it.
+        return found, _frame_start(wire, len(found)) + 1 + DEFAULT_MAX_FRAME_BYTES + 1
     return found, None
 
 

@@ -23,7 +23,6 @@ own shape. ``--fuzz-driver`` takes ``mllp`` alone at the argument parser, too.
 from __future__ import annotations
 
 import abc
-import dataclasses
 import socket
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -51,16 +50,11 @@ _MAX_EXCHANGE_BYTES = 16 * _MAX_REPLY_BYTES
 @dataclass(frozen=True)
 class Exchange:
     """One case's round trip. ``outcome`` is one of the module constants; ``replies`` holds every
-    reply frame received; ``detail`` names a transport error and never quotes a body. ``sent`` is
-    how many bytes of the case the local socket accepted before the send ended or failed: what this
-    side handed the kernel, not what the engine read. 0 where nothing was sent, or where a transport
-    does not count it, so a reset :func:`~harness.fuzz.invariants.judge` would pass only once the
-    send got past an over-cap frame's start fails there instead."""
+    reply frame received; ``detail`` names a transport error and never quotes a body."""
 
     outcome: str
     replies: tuple[bytes, ...] = ()
     detail: str = ""
-    sent: int = 0
 
 
 class Transport(abc.ABC):
@@ -89,21 +83,15 @@ class WireMLLPDriver(MLLPDriver):
             return Exchange(REFUSED, detail=str(exc))
         with sock:
             sock.settimeout(self.timeout)
-            # Counted a send at a time, not with sendall, so a reset says how far the send got:
-            # judge passes a reset at the cap only past the over-cap frame's start.
-            sent = 0
-            view = memoryview(wire)
             try:
-                while sent < len(wire):
-                    sent += sock.send(view[sent:])
+                sock.sendall(wire)
                 sock.shutdown(socket.SHUT_WR)
             except TimeoutError:
-                # Not a reset: the engine stopped reading, which judge must never pass at the cap.
-                detail = "send timed out: the engine stopped reading"
-                return Exchange(TIMEOUT, detail=detail, sent=sent)
+                # Not a reset: the engine stopped reading.
+                return Exchange(TIMEOUT, detail="send timed out: the engine stopped reading")
             except OSError as exc:
-                return Exchange(RESET, detail=f"send failed: {exc}", sent=sent)
-            return dataclasses.replace(_read_replies(sock), sent=sent)
+                return Exchange(RESET, detail=f"send failed: {exc}")
+            return _read_replies(sock)
 
     def inject(self, payloads: Sequence[bytes]) -> list[Injection]:
         """The :class:`~harness.drivers.Driver` contract over :meth:`exchange`: each payload is wire

@@ -35,23 +35,16 @@ Replies are counted against frames. The engine's listener answers every complete
 so an exchange must carry exactly one acknowledgement per complete frame sent (counted with the same
 decoder), then a clean close; an incomplete frame owes nothing, so a case whose framing a mutation
 broke may end in silence. A frame over the engine's default frame cap, and every frame after it,
-owes nothing either: the listener answers the frames before it and closes, and that close may reset
-the connection and lose some or all of those answers (:func:`judge`). That capped reset is one the
-transport reports after its send got past the over-cap frame's start block; a reset before that, one
-on connect included, is not one. On that capped reset the
-transport's byte-exact reply framing check does not run (``harness.fuzz.transport._read_replies``
-and ``WireMLLPDriver.exchange`` return on the reset before it), so a pass there does not show that
-every frame before the cap was answered, nor that the bytes that arrived were exactly framed
-replies. At least these pass there: bytes outside a reply frame, a wrong trailer, a start byte
-inside a reply, and a reply the reset cut off. Each reply decoded before the reset must still be an
-acknowledgement, and no more may come back than frames were sent before the cap. An inbound
-configured with ``ack_mode = "none"`` never answers and is not a target for the MLLP transport.
+owes nothing either: the listener answers the frames before it and closes. The campaign sends such
+a case only up to the byte that trips the cap (:func:`~harness.fuzz.mutate.decode_frames`), so the
+listener has read everything it was sent when it closes, and every frame before the cap is still
+owed its acknowledgement and a clean close. An inbound configured with ``ack_mode = "none"`` never
+answers and is not a target for the MLLP transport.
 
-At least these break the reply invariant: a timeout, a reset other than the capped one, a refused
-connection, and a reply that is not an acknowledgement. Outside the capped reset, at least these
-break it too: a reply cut off mid-frame, bytes outside a reply frame, a start byte inside a reply,
-and a frame whose trailer is not exactly FS CR (BACKLOG #5421). Any API call answering 5xx breaks
-the API invariant, and ``/health`` must answer ``ok``.
+At least these break the reply invariant: a timeout, a reset, a refused connection, a reply cut off
+mid-frame, bytes outside a reply frame, a start byte inside a reply, a frame whose trailer is not
+exactly FS CR (BACKLOG #5421), and a reply that is not an acknowledgement. Any API call answering
+5xx breaks the API invariant, and ``/health`` must answer ``ok``.
 
 Nothing here quotes a message or reply body: problems name codes, counts and control ids.
 """
@@ -63,7 +56,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 
-from harness.fuzz.transport import CLOSED, REPLY, RESET, Exchange
+from harness.fuzz.transport import CLOSED, REPLY, Exchange
 from messagefoundry.apiclient import ApiError, EngineClient
 from messagefoundry.mllpcodec import build_ack
 from messagefoundry.parsing import Peek
@@ -142,16 +135,9 @@ class Judgement:
     problem: str = ""
 
 
-def judge(exchange: Exchange, *, expected: int, cap_at: int | None = None) -> Judgement:
+def judge(exchange: Exchange, *, expected: int) -> Judgement:
     """Hold an exchange to the reply invariant: one acknowledgement per complete frame sent, then a
-    clean close. ``expected`` is that frame count. ``cap_at``: where the frames ended at one over
-    the engine's cap, the offset of that frame's start block in the send
-    (:func:`~harness.fuzz.mutate.decode_frames`); None when no frame is over it. Past that offset
-    the listener closes with bytes of the send unread, and the kernel may then reset the
-    connection and drop acknowledgements already written. So a reset passes there, with at most
-    ``expected`` acknowledgements read as answering the first frames in order, only once the send
-    has gone past that offset (``exchange.sent``). A reset before it, one on connect included,
-    fails as any other reset does."""
+    clean close. ``expected`` is that frame count."""
     acks: list[Ack] = []
     for reply in exchange.replies:
         ack, problem = _read_ack(reply)
@@ -159,9 +145,6 @@ def judge(exchange: Exchange, *, expected: int, cap_at: int | None = None) -> Ju
             return Judgement(tuple(acks), problem)
         assert ack is not None
         acks.append(ack)
-    past_cap = cap_at is not None and exchange.sent > cap_at
-    if past_cap and exchange.outcome == RESET and len(acks) <= expected:
-        return Judgement(tuple(acks))
     if exchange.outcome not in (REPLY, CLOSED):
         return Judgement(tuple(acks), f"{exchange.outcome}: {exchange.detail}")
     if len(acks) != expected:
