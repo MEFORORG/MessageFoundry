@@ -636,11 +636,22 @@ def test_posix_loads_a_module_whose_target_sits_under_a_sticky_folder(
     assert "o" in load_config(cfg).outbound
 
 
+def _escape(monkeypatch: pytest.MonkeyPatch, honoured: bool) -> None:
+    """The dev/test escape honoured (set, at warn), or not set at all."""
+    if honoured:
+        monkeypatch.setenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, "1")
+        monkeypatch.setenv(SECURITY_ENFORCEMENT_ENV, "warn")
+    else:
+        monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX stat")
+@pytest.mark.parametrize("escape", [False, True], ids=["enforce", "escape"])
 def test_posix_refuses_a_folder_above_it_cannot_stat(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    escape: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+    """Refused past the dev/test escape too: nothing about the folder was vetted."""
+    _escape(monkeypatch, escape)
     cfg, top, _target = _link_module_under(tmp_path)
     real_lstat = Path.lstat
 
@@ -678,12 +689,14 @@ def test_posix_refuses_a_folder_above_that_is_not_a_directory(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX stat")
+@pytest.mark.parametrize("escape", [False, True], ids=["enforce", "escape"])
 def test_posix_refuses_a_trust_list_path_it_cannot_stat(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    escape: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A trust-list path the policy cannot stat, for any reason but nothing being there, refuses:
-    the POSIX arm skipped it, so nothing judged it (vault BACKLOG #2596 step 4)."""
-    monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
+    """A trust-list path the policy cannot stat, for any reason but nothing being there, refuses,
+    past the dev/test escape too: the POSIX arm skipped it, so nothing judged it (vault BACKLOG
+    #2596 step 4)."""
+    _escape(monkeypatch, escape)
     _write_tree(tmp_path)
     table = tmp_path / "codesets" / "a.csv"
     real_stat = Path.stat
@@ -729,7 +742,7 @@ _STOCK_PROGRAMDATA = (
         (0x00, _OI_CI_IO, _FULL, "S-1-3-0"),
         (0x00, _OI_CI, _RX, _USERS),
         # Write data, append data, write attributes and write extended attributes, which
-        # WIN_DIR_MASK does not vet: see docs/SERVICE.md on the case-sensitivity swap.
+        # WIN_DIR_MASK does not vet the last two: see docs/SERVICE.md.
         (0x00, 0x02, 0x00000116, _USERS),
     ),
 )
@@ -767,9 +780,9 @@ def test_windows_loads_with_a_stock_shaped_folder_above(
     fake_windows_readers: FakeReaders,
 ) -> None:
     """A right only to add a name cannot replace an existing one, and an inherit-only entry grants
-    nothing on the folder itself, so a stock-shaped folder above passes the check. That is not a
-    claim it is safe: the rule does not vet write attributes (docs/SERVICE.md). The config
-    directory's own rule would have refused both (the control below)."""
+    nothing on the folder itself, so a stock-shaped folder above passes the check. The rule does not
+    vet write attributes; docs/SERVICE.md says what is measured about that. The config directory's
+    own rule would have refused both (the control below)."""
     from messagefoundry.auth.anchor_path import WinSecurity
 
     monkeypatch.delenv(INSECURE_CONFIG_SOURCE_ESCAPE_ENV, raising=False)
@@ -903,3 +916,34 @@ def test_a_member_that_is_another_name_surrogate_refuses_the_load(
     # Control: the same member, with no tag reported, loads under the same setup.
     monkeypatch.setattr(os, "lstat", real_lstat)
     assert "o" in load_config(cfg).outbound
+
+
+@pytest.mark.parametrize(
+    "member", ["connections.toml", "codesets", "__pycache__", "codesets/b.csv"]
+)
+def test_a_member_whose_lstat_fails_stays_on_the_list(
+    member: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A name whose lstat fails for any reason but absence was left off as absent, so no policy
+    read ran on it (vault BACKLOG #2596 step 4). It stays on the list now, for the policy to read.
+    A missing name is still left off (the bare-directory test above)."""
+    _write_tree(tmp_path)
+    unreadable = tmp_path / member
+    if member == "codesets/b.csv":
+        unreadable.write_text("code,display\n", encoding="utf-8")
+    real_lstat, real_stat = os.lstat, os.stat
+
+    def refusing(real: Any) -> Any:
+        def call(path: Any, *args: Any, **kwargs: Any) -> Any:
+            named = isinstance(path, (str, os.PathLike)) and os.fspath(path) == os.fspath(
+                unreadable
+            )
+            if named and not args and "dir_fd" not in kwargs:
+                raise PermissionError(errno.EACCES, "Permission denied", os.fspath(path))
+            return real(path, *args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(os, "lstat", refusing(real_lstat))
+    monkeypatch.setattr(os, "stat", refusing(real_stat))
+    assert unreadable in config_source_trust_paths(tmp_path)

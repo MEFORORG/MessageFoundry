@@ -1162,17 +1162,24 @@ trust boundary: anyone who can write a `.py` file there can run code as the serv
     TrustedInstaller), and no other account may delete or rename an entry in it, rename it, or
     change its permissions or owner. A right only to add a name passes, as a sticky `/tmp` does,
     and on Windows an inherit-only entry grants nothing on the folder itself, so a volume root or
-    `C:\ProgramData` as Windows ships them passes the check. Passing it does not make such a
-    folder safe: the rule (`WIN_DIR_MASK` in `messagefoundry/auth/anchor_path.py`) does not vet the
-    right to write a folder's attributes, and `C:\ProgramData` as Windows ships it lets Users write
-    them on the folder itself. Per-directory case sensitivity is such an attribute, so an account
-    with that right may be able to turn it on and create a folder whose name differs from a link
-    target's only in case, which the link would then reach; this check does not cover that swap.
-    Keep a link's target out of a folder that others can write attributes on. On POSIX the rule
-    reads each folder with `lstat`, so one that is a link, or not a directory, refuses. One whose
-    owner and permissions, or `lstat`, cannot be read refuses the load. The dev/test escape downgrades these refusals as it does the
-    rule's others. On POSIX a path on the list that cannot be stat'ed, for any reason but nothing
-    being there, refuses the load too (vault BACKLOG #2596 step 4). So the layout also
+    `C:\ProgramData` as Windows ships them passes the check. The rule (`WIN_DIR_MASK` in
+    `messagefoundry/auth/anchor_path.py`) does not vet the right to write a folder's attributes or
+    extended attributes, and `C:\ProgramData` as Windows ships it lets Users write attributes on
+    the folder itself. One attribute that right touches is per-directory case sensitivity.
+    Microsoft's documentation for turning that on names more rights than write attributes: create
+    files, create folders, and delete subfolders and files, the last of which (delete-child) this
+    rule refuses to another account. Whether an account holding write attributes alone can turn it
+    on, or swap a folder some other way, is not measured. On POSIX the rule reads each folder with
+    `lstat`, so one that is a link, or not a directory, refuses. The dev/test escape downgrades
+    these refusals as it does the rule's others, a folder above whose owner and permissions cannot
+    be read on Windows included. **A path the check cannot read.** On POSIX a path on the list,
+    or a folder above, that cannot be stat'ed (`lstat` for a folder above), for any reason but
+    nothing being there, refuses the load, and the dev/test escape does not downgrade that, as for
+    a link that cannot be resolved; one with nothing there is skipped, or for a folder above,
+    refused as the rule's others are. `__pycache__`, `connections.toml`, `codesets` or a code-set
+    table whose `lstat` so fails stays on the list rather than being left off as absent. On
+    Windows a read of a path's owner and access list that fails is refused as the guard bullet
+    above says (vault BACKLOG #2596 step 4). So the layout also
     depends on at least these, which it does not check: every directory above the config
     directory is writable only by root, and the file system reports real owners and modes (a
     network mount may synthesize them).

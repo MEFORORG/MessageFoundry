@@ -10315,11 +10315,12 @@ def _config_source_trust_lists(
     if cache.is_dir():
         paths.append(cache)
         paths.extend(sorted(cache.iterdir()))
-    elif _is_link(cache):
+    elif _is_link(cache) or _unread_entry(cache):
         paths.append(cache)
     connections = directory / CONNECTIONS_FILE_NAME
-    # A dangling link is listed too, so the link check refuses it rather than leaving it unread.
-    if connections.exists() or _is_link(connections):
+    # A dangling link is listed too, so the link check refuses it rather than leaving it unread,
+    # and so is a name whose lstat fails for any reason but absence, so the policy reads it.
+    if connections.exists() or _is_link(connections) or _unread_entry(connections):
         paths.append(connections)
     codesets = directory / CODESETS_DIR_NAME
     if codesets.is_dir():
@@ -10329,9 +10330,9 @@ def _config_source_trust_lists(
         paths.extend(
             p
             for p in sorted(codesets.iterdir())
-            if (p.is_file() or _is_link(p)) and is_code_set_name(p.name)
+            if (p.is_file() or _is_link(p) or _unread_entry(p)) and is_code_set_name(p.name)
         )
-    elif _is_link(codesets):
+    elif _is_link(codesets) or _unread_entry(codesets):
         paths.append(codesets)
     # The directory raises rather than being handed to refuse: see _with_link_targets.
     own, own_above = _with_link_targets(paths[:1])
@@ -10366,16 +10367,30 @@ def _folders_above_directory(directory: Path) -> frozenset[Path]:
     return frozenset(folders)
 
 
+def _unread_entry(path: Path) -> bool:
+    """Whether ``lstat`` of ``path`` fails for any reason but nothing being there, so a member at
+    that name is listed for the policy to read rather than left off as absent (vault BACKLOG #2596
+    step 4). ``_is_link`` logs the failure."""
+    try:
+        os.lstat(path)
+    except ValueError:  # a name holding a NUL, which no file can have
+        return False
+    except OSError as exc:
+        return not is_missing_directory(exc)
+    return False
+
+
 def _is_link(path: Path) -> bool:
     """Whether ``path`` is a symbolic link or, on Windows, any name-surrogate reparse point, a
     junction among them, whether or not it leads anywhere (``atomic_edit._names_a_link``).
 
     A name surrogate that is neither a symbolic link nor a junction names another object too, so
     it is walked as a link is, and :func:`_link_chain` refuses it (vault BACKLOG #2596 step 4).
-    A path whose ``lstat`` fails is not a link, as ``Path.is_symlink`` answered when this used it.
-    A failure other than nothing being there is logged, and where the policy's own read of that
-    path fails too, the policy refuses it, on POSIX and on Windows (:func:`_check_trusted_paths`).
-    A path with nothing there is skipped by both."""
+    A path whose ``lstat`` fails is not a link, as ``Path.is_symlink`` answered when this used it,
+    and a failure other than nothing being there is logged. The trust list keeps such a path:
+    every ``*.py``, and ``__pycache__``, ``connections.toml``, ``codesets`` or a code-set table
+    whose ``lstat`` so fails (:func:`_unread_entry`). The policy then reads it as a plain path
+    (:func:`_check_trusted_paths` says what a failed read there does)."""
     # Lazy: atomic_edit imports the config layer's leaf modules, and only this test is needed.
     from messagefoundry.config.atomic_edit import _names_a_link
 
@@ -11562,8 +11577,8 @@ def _enforce_windows_paths(
 
     One read failure is not a refusal: a ``*.py`` that is gone by the time it is read, confirmed by
     ``os.path.lexists`` so a dangling link (which reads as not-found too) still refuses. A file that
-    no longer exists is not code this load can execute. The POSIX arm also skips this race, inside a
-    wider ``except OSError: continue`` that this change leaves as it is.
+    no longer exists is not code this load can execute. The POSIX arm skips a path with nothing
+    there too; :func:`_check_trusted_paths` says what it does with any other failed read.
 
     Kept free of ctypes so the whole decision is testable on every platform. ``above`` is judged
     even where ``paths`` is empty."""
@@ -12048,6 +12063,13 @@ def _refuse_unvetted_link(message: str) -> NoReturn:
     raise WiringError(message)
 
 
+def _refuse_unvetted_path(message: str) -> NoReturn:
+    """Raise ``WiringError(message)`` for a path the POSIX policy could not ``stat`` for any reason
+    but nothing being there, whatever the dev/test escape says: nothing about it was vetted, as for
+    a link :func:`_refuse_unvetted_link` refuses (vault BACKLOG #2596 step 4)."""
+    raise WiringError(message)
+
+
 def _assert_safe_config_source(directory: Path) -> None:
     """Refuse to execute config Python from a writable-by-others location.
 
@@ -12058,8 +12080,9 @@ def _assert_safe_config_source(directory: Path) -> None:
     uid; when the engine runs as root, only a root owner is trusted** -- the owner rule
     :func:`messagefoundry.auth.anchor_path.posix_path_verdict` applies to a trust anchor. A
     root-owned, read-only config is therefore accepted under a service-account engine. This check
-    reads the paths :func:`config_source_trust_paths` lists (following links), which says what it
-    holds and leaves out; docs/SERVICE.md states what the layout then still depends on. On
+    reads both lists :func:`_config_source_trust_lists` returns, the paths
+    :func:`config_source_trust_paths` lists (following links) and the folders above a link's paths;
+    docs/SERVICE.md states what the layout then still depends on. On
     Windows the equivalent NTFS-DACL check now runs in-process
     (:func:`_assert_safe_config_source_windows`, SEC-003): the owner and DACL of each of those
     paths is parsed via ctypes and a source is refused when its DACL grants a broad/low-privilege
@@ -12095,6 +12118,7 @@ def _assert_safe_config_source(directory: Path) -> None:
             refuse=_refuse_unsafe_config_source,
             first_is_required=True,
             above=above,
+            unvetted=_refuse_unvetted_path,
         )
     except _ConfigDirUnreached as exc:
         # As a plain WiringError, so a log that names the refusal's type names a public one.
@@ -12124,10 +12148,21 @@ def _check_trusted_paths(
     refuse: Callable[[str], None],
     first_is_required: bool = False,
     above: Sequence[Path] = (),
+    unvetted: Callable[[str], None] | None = None,
 ) -> None:
     """Hand ``refuse`` a reason for each path in ``paths`` the config-source policy would refuse:
     the owner and DACL on Windows, the mode and owning uid on POSIX. Every caller of the policy, the
     config load and the ``serve`` start check, comes through here.
+
+    **A path it cannot read.** On POSIX a path in ``paths``, or a folder in ``above``, whose
+    ``stat`` (``lstat`` for a folder above) fails for any reason but nothing being there is handed
+    to ``unvetted`` (``refuse`` when none is given): nothing about it was vetted. The config load
+    and the ``serve`` start check hand :func:`_refuse_unvetted_path`, which the dev/test escape
+    does not downgrade, as for a link that cannot be resolved; the install report hands its own
+    list. A path in ``paths`` with nothing there is skipped, and a folder above with nothing there
+    is handed to ``refuse``. On Windows a read of the owner and DACL that fails is handed to
+    ``refuse``, which the escape downgrades (ADR 0036 Amendment B), and so is a folder above whose
+    read fails: :func:`_enforce_windows_paths` says which failures it skips.
 
     Each of ``above``, the folders above a trust-list link's paths (vault BACKLOG #2596 step 4),
     is judged instead by the rule the trust-anchor walk applies to a folder in a chain
@@ -12135,17 +12170,15 @@ def _check_trusted_paths(
     its access list or owner. A right only to add a name is not refused, since it cannot replace an
     existing one; on Windows an inherit-only entry grants nothing on the folder itself, and on POSIX
     a sticky folder others can write passes, since the folder below it is vetted for its own owner.
-    ``WIN_DIR_MASK`` does not vet the right to write a folder's attributes or extended attributes,
-    so a folder above that passes is not shown safe from a case-sensitivity change followed by a
-    case-variant folder (docs/SERVICE.md).
-    A folder above whose owner and access list, or ``stat``, cannot be read is refused, on both
-    platforms. Each refusal goes through ``refuse``, so the dev/test escape downgrades it."""
+    ``WIN_DIR_MASK`` does not vet the right to write a folder's attributes or extended attributes;
+    docs/SERVICE.md says what that is measured to leave. Every other refusal goes through
+    ``refuse``, so the dev/test escape downgrades it."""
     if sys.platform == "win32":
         _assert_safe_config_source_windows(
             paths, lead=lead, refuse=refuse, first_is_required=first_is_required, above=above
         )
     elif os.name == "posix":
-        _enforce_posix_paths(paths, lead=lead, refuse=refuse, above=above)
+        _enforce_posix_paths(paths, lead=lead, refuse=refuse, above=above, unvetted=unvetted)
 
 
 def _enforce_posix_paths(
@@ -12154,12 +12187,14 @@ def _enforce_posix_paths(
     lead: str,
     refuse: Callable[[str], None],
     above: Sequence[Path] = (),
+    unvetted: Callable[[str], None] | None = None,
 ) -> None:
     """Hand ``refuse`` a reason for each path in ``paths`` another account could write: a group- or
     world-writable mode, or an owner other than root or the engine's own effective uid; and for each
-    of ``above`` the folder-in-a-chain rule refuses (:func:`_check_trusted_paths`). Each message
-    starts with ``lead``. A path with nothing there is skipped, and one that cannot be stat'ed for
-    any other reason is refused: nothing about it was vetted (vault BACKLOG #2596 step 4)."""
+    of ``above`` the folder-in-a-chain rule refuses. Each message starts with ``lead``. What a path
+    that cannot be stat'ed is handed to is in :func:`_check_trusted_paths` (vault BACKLOG #2596
+    step 4)."""
+    unread = refuse if unvetted is None else unvetted
     if sys.platform == "win32":  # pragma: no cover - callers reach this arm off Windows only
         return
     # The EFFECTIVE uid is the account the executed code runs as, so it is the one to compare. Called
@@ -12182,7 +12217,7 @@ def _enforce_posix_paths(
             st = path.stat()
         except OSError as exc:
             if not is_missing_directory(exc):
-                refuse(_posix_unread(lead, path, exc))
+                unread(_posix_unread(lead, path, exc))
             continue
         if st.st_mode & _GROUP_WORLD_WRITABLE:
             refuse(
@@ -12211,7 +12246,7 @@ def _enforce_posix_paths(
         except OSError as exc:
             # A folder above something the walk reached: nothing there is a change since the walk,
             # so it is refused rather than skipped.
-            refuse(_posix_unread(lead, folder, exc))
+            (refuse if is_missing_directory(exc) else unread)(_posix_unread(lead, folder, exc))
             continue
         found = posix_folder_findings(
             str(folder), PosixStat(uid=st.st_uid, mode=st.st_mode), euid=euid
@@ -12436,7 +12471,9 @@ def assert_trusted_start_paths(
     reads later, such as a key, certificate or CRL file. Those have their own checks where they are
     read, or none."""
     paths = _file_and_folder(files, folders, lead=lead)
-    _check_trusted_paths(paths, lead=lead, refuse=_refuse_unsafe_config_source)
+    _check_trusted_paths(
+        paths, lead=lead, refuse=_refuse_unsafe_config_source, unvetted=_refuse_unvetted_path
+    )
 
 
 def _file_and_folder(
