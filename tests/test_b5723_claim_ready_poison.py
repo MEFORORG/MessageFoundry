@@ -69,6 +69,7 @@ class _Sink:
 
     def __init__(self, fail_with: Exception | None = None, *, dead: int = 1) -> None:
         self.dead_lettered: list[str] = []
+        self.reasons: list[str] = []
         self.audited: list[str] = []
         self.fail_with = fail_with
         self.dead = dead
@@ -76,8 +77,9 @@ class _Sink:
     async def record_audit(self, action: str, **_kw: Any) -> None:
         self.audited.append(action)
 
-    async def dead_letter(self, row_id: str, _error: str) -> Any:
+    async def dead_letter(self, row_id: str, error: str) -> Any:
         self.dead_lettered.append(row_id)
+        self.reasons.append(error)
         if self.fail_with is not None:
             raise self.fail_with
         return SimpleNamespace(dead=self.dead)
@@ -127,10 +129,49 @@ async def test_a_tag_failed_row_whose_fallback_fails_is_still_reported() -> None
     assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
 
 
-async def test_a_row_already_dead_is_not_reported_again() -> None:
-    sink = _Sink(dead=0)  # mark_failed declined a resolved row
+async def test_a_declined_row_whose_error_the_claims_report_raised_is_not_reported_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The claim's own report ran (its audit row is written) and its alert step raised; the
+    fallback's mark_failed declines the row it already dead-lettered, so no second report."""
+    sink = _Sink(dead=0)
+    cipher = make_cipher(generate_key(), write_v2=True)
+
+    def _broken_alert(*_a: Any, **_kw: Any) -> None:
+        raise KeyError("SYNTH")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(queue_tag, "alert_queue_tag_failure", _broken_alert)
+        with pytest.raises(KeyError) as raised:
+            await queue_tag.report_queue_tag_failure(sink, cipher, _ROW, error=QueueTagError("t"))
+    assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
+    await settle_unsettled_claim(
+        sink,
+        cipher,
+        _ROW,
+        raised.value,
+        open_error=QueueTagError("t"),
+        dead_letter=sink.dead_letter,
+    )
+    assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
+
+
+async def test_a_declined_row_the_claims_report_never_reached_is_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR 3462 hold item 1: a dead-letter that commits and then raises before the claim's
+    report runs. mark_failed declines the resolved row, so this report is its only audit row and
+    alert, and its outcome claims no write the fallback did not make."""
+    outcomes: list[str] = []
+
+    def _alert(*_a: Any, outcome: str, **_kw: Any) -> None:
+        outcomes.append(outcome)
+
+    monkeypatch.setattr(queue_tag, "alert_queue_tag_failure", _alert)
+    sink = _Sink(dead=0)
     await _settle(sink, TypeError("bug"), QueueTagError("t"))
-    assert sink.audited == []
+    assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
+    assert outcomes == ["was left as the claim's writes left it"]
 
 
 async def test_a_failing_fallback_report_is_an_error_line(
@@ -857,3 +898,149 @@ async def test_the_server_claim_clears_its_locals_on_a_cancel_mid_loop(backend: 
     _assert_cleared(found)
     if backend == "sqlserver":
         assert found["payload"] == ""
+
+
+# --- PR 3462 hold 2 ---------------------------------------------------------------------------
+
+
+async def test_sqlite_a_dead_letter_that_commits_then_raises_is_still_audited_and_alerted(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hold item 1: an engine error injected right after the claim's DEAD commit, before its
+    tag-failure report runs. The row is DEAD, so it must carry its audit row and alert."""
+    store, dest, healthy, bad = await _two_row_store(tmp_path, "commit-then-raise")
+    try:
+        opener = store._outbox_item_from_row
+        dead_letter_now = store.dead_letter_now
+
+        async def _open(row: Any) -> Any:
+            if row["message_id"] == bad:
+                raise QueueTagError("t")
+            return await opener(row)
+
+        async def _commit_then_raise(*a: Any, **kw: Any) -> Any:
+            await dead_letter_now(*a, **kw)
+            raise TypeError("SYNTH")
+
+        audited: list[str] = []
+        record_audit = store.record_audit
+
+        async def _record_audit(action: str, **kw: Any) -> Any:
+            audited.append(action)
+            return await record_audit(action, **kw)
+
+        alerted: list[str] = []
+
+        def _alert(*_a: Any, outcome: str, **_kw: Any) -> None:
+            alerted.append(outcome)
+
+        monkeypatch.setattr(store, "_outbox_item_from_row", _open)
+        monkeypatch.setattr(store, "dead_letter_now", _commit_then_raise)
+        monkeypatch.setattr(store, "record_audit", _record_audit)
+        monkeypatch.setattr(queue_tag, "alert_queue_tag_failure", _alert)
+
+        items = await store.claim_ready(10, now=10.0, destination_name=dest)
+        assert [i.message_id for i in items] == [healthy]
+        rows = list(await store.outbox_for(bad))
+        assert [str(r["status"]) for r in rows] == [OutboxStatus.DEAD.value]
+        assert audited == [QUEUE_TAG_FAILED_ACTION]
+        assert alerted == ["was left as the claim's writes left it"]
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("kind", [OSError, RuntimeError, ValueError], ids=lambda k: k.__name__)
+async def test_a_fallback_report_error_outside_the_settled_set_propagates(
+    kind: type[Exception], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hold item 2: the catch around the fallback's report is no wider than the owner's
+    2026-11-29 ruling ("Accept, narrow catch"); only CLAIM_ROW_SETTLED_ERRORS is logged."""
+
+    async def _broken_report(*_a: Any, **_kw: Any) -> None:
+        raise kind("SYNTH")
+
+    monkeypatch.setattr(queue_tag, "report_queue_tag_failure", _broken_report)
+    with pytest.raises(kind):
+        await _settle(_Sink(), TypeError("bug"), QueueTagError("t"))
+
+
+async def test_a_fallback_report_cipher_error_is_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The other half of the settled set: a CipherError from the report is an ERROR line."""
+
+    async def _broken_report(*_a: Any, **_kw: Any) -> None:
+        raise CipherError("SYNTH")
+
+    monkeypatch.setattr(queue_tag, "report_queue_tag_failure", _broken_report)
+    caplog.set_level(logging.ERROR)
+    await _settle(_Sink(), TypeError("bug"), QueueTagError("t"))
+    assert any(
+        "could not report the tag failure" in r.getMessage() and "CipherError" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+_REASON = "payload could not be opened ({open}); its handling raised {name}"
+
+
+async def test_the_fallback_reason_names_only_the_two_error_types() -> None:
+    """Hold item 3: the reason names the open's error type and the handling error's type, and
+    claims nothing about which step of the handling raised."""
+    sink = _Sink()
+    await _settle(sink, AttributeError("SYNTH"), QueueTagError("t"))
+    assert sink.reasons == [_REASON.format(open="QueueTagError", name="AttributeError")]
+
+
+@pytest.mark.parametrize(
+    "where", ["dead-letter-write", "before-the-write", "set-aside", "fault-report"]
+)
+async def test_sqlite_the_fallback_dead_event_reason_is_true_in_each_case(
+    where: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hold item 3, one case per step of the claim's handling that can raise an engine error and
+    leave the row for the fallback to write DEAD: the dead-letter write itself, the step before
+    it, the set-aside after a failed write, and the tag-failure report after a failed write. Each
+    dead event's reason is the same true text, and none says the write failed."""
+    import messagefoundry.store.store as store_module
+
+    store, dest, healthy, bad = await _two_row_store(tmp_path, f"reason-{where}")
+    try:
+        opener = store._outbox_item_from_row
+
+        async def _open(row: Any) -> Any:
+            if row["message_id"] == bad:
+                raise QueueTagError("t")
+            return await opener(row)
+
+        async def _async_type_error(*_a: Any, **_kw: Any) -> None:
+            raise TypeError("SYNTH")
+
+        async def _store_fault(*_a: Any, **_kw: Any) -> None:
+            raise OSError("SYNTH")
+
+        def _sync_type_error(*_a: Any, **_kw: Any) -> Any:
+            raise TypeError("SYNTH")
+
+        monkeypatch.setattr(store, "_outbox_item_from_row", _open)
+        if where == "dead-letter-write":
+            monkeypatch.setattr(store, "dead_letter_now", _async_type_error)
+        elif where == "before-the-write":
+            monkeypatch.setattr(store_module, "unopenable_log_text", _sync_type_error)
+        elif where == "set-aside":
+            monkeypatch.setattr(store, "dead_letter_now", _store_fault)
+            monkeypatch.setattr(store, "_set_aside_claimed", _async_type_error)
+        else:
+            monkeypatch.setattr(store, "dead_letter_now", _store_fault)
+            monkeypatch.setattr(queue_tag, "alert_queue_tag_failure", _sync_type_error)
+
+        items = await store.claim_ready(10, now=10.0, destination_name=dest)
+        assert [i.message_id for i in items] == [healthy]
+        rows = list(await store.outbox_for(bad))
+        assert [str(r["status"]) for r in rows] == [OutboxStatus.DEAD.value]
+        reasons = [str(e["detail"]) for e in await store.events_for(bad) if e["event"] == "dead"]
+        assert len(reasons) == 1, reasons
+        assert reasons[0].endswith(_REASON.format(open="QueueTagError", name="TypeError"))
+        assert "dead-letter write failed" not in reasons[0]
+    finally:
+        await store.close()
