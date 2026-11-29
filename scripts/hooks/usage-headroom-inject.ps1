@@ -758,11 +758,13 @@ if (-not $j.seven_day) {
 # The countdown, truncated as the status line's is, from usage.ps1's seconds_to_reset. Never from
 # minutes_to_reset: that one is rounded for the run-out bands, so 59m50s would print 1h00m (BACKLOG #5877).
 function Get-ResetText($w) {
-    # No seconds, or a non-numeric value, means no reset time was read, so no countdown is printed. The
-    # field is tested before the cast because -as [long] turns $null into 0, which printed "0h00m".
-    if ($null -eq $w.seconds_to_reset) { return "" }
-    $s = $w.seconds_to_reset -as [long]
-    if ($null -eq $s -or $s -lt 0) { return "" }
+    # A missing, non-numeric or non-finite value means no reset time was read, so nothing is printed.
+    # The test is -lt 0, not -le 0: a reset already passed never reaches here as 0, so 0 is the live
+    # last second. Floored first, so -0.4 is a passed reset rather than a rounded 0.
+    $s = Get-Finite $w.seconds_to_reset
+    if ($null -eq $s) { return "" }
+    $s = [math]::Floor($s)
+    if ($s -lt 0) { return "" }
     $m = [long][math]::Floor($s / 60)
     return ("   resets in {0}h{1:00}m" -f [math]::Floor($m / 60), ($m % 60))
 }

@@ -238,6 +238,71 @@ def test_a_reading_with_no_reset_time_prints_no_countdown(tmp_path: Path) -> Non
     assert "resets in" not in ctx, ctx
 
 
+def reader_echoing(tmp_path: Path, seconds_to_reset: Any) -> Path:
+    """A stand-in reader that prints the REAL reader's verdict on a fresh reading, with only
+    seven_day.seconds_to_reset replaced. The collector derives that field from resets_at, so a
+    string, a boolean or a fractional second can reach the hook only through its reader."""
+    state = tmp_path / "s"
+    collect(state, reading())
+    proc = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(READ),
+            "-StateDir",
+            str(state),
+            "-Json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+        check=False,
+        env=_env(),
+    )
+    doc = json.loads(proc.stdout.strip())
+    doc["seven_day"]["seconds_to_reset"] = seconds_to_reset
+    out = tmp_path / "reader-output.json"
+    out.write_text(json.dumps(doc), encoding="utf-8")
+    stub = tmp_path / "echo-usage.ps1"
+    stub.write_text(
+        "param([string]$StateDir,[switch]$Json,[int]$MaxAgeMinutes,"
+        "[int]$RateWindowMinutes,[switch]$AllRoots,[string]$HomeDir)\n"
+        f"Get-Content -Raw -LiteralPath '{out}'\n",
+        encoding="utf-8",
+    )
+    return stub
+
+
+@pytest.mark.parametrize(
+    ("seconds_to_reset", "countdown"),
+    [
+        # Not numbers: -as [long] read "", " " and false as 0 and true as 1, each printed 0h00m.
+        ("", None),
+        (" ", None),
+        (False, None),
+        (True, None),
+        # Floored, as the status line truncates: -as [long] rounded 3599.6 up to 1h00m.
+        (3599.6, "0h59m"),
+        # A reset passed a fraction of a second ago: rounded to 0, it printed 0h00m.
+        (-0.4, None),
+        # The live last second still counts down.
+        (0, "0h00m"),
+    ],
+)
+def test_the_countdown_prints_only_for_a_finite_number_of_seconds(
+    tmp_path: Path, seconds_to_reset: Any, countdown: str | None
+) -> None:
+    """BACKLOG #5877."""
+    ctx = context_of(usage_script=reader_echoing(tmp_path, seconds_to_reset))
+    assert "41.2%" in ctx, ctx
+    if countdown is None:
+        assert "resets in" not in ctx, ctx
+    else:
+        assert f"resets in {countdown}" in ctx, ctx
+
+
 def test_a_document_still_carrying_five_hour_prints_no_line_for_it(tmp_path: Path) -> None:
     """Anthropic removed the five-hour limit. An older latest.json may still name it, and the block
     must carry only the weekly line, whose number is the positive control."""
