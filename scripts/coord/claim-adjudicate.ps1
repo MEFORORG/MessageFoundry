@@ -76,8 +76,10 @@
     than closed. An unknown symbol of another category, at least an arrow or a letter, is not held
     on. Its BLOCKING line names the symbol and says to correct the ledger row: give it a status this
     grammar knows, or, where the vault has adopted the symbol as a status, add it to the lists here
-    and in owed_ledger_acts.py. The same remedy is printed where the item's copies or readings
-    disagree, some protecting it and some not.
+    and in owed_ledger_acts.py. Correcting the row is also the remedy for every other hold that is
+    not a plain OPEN: at least a closed symbol beside an open one, an open symbol only in prose, no
+    status line this tool counts, and copies or readings that disagree. A plain OPEN reads as one
+    open status in every copy and reading. Only it gets the land-or-abandon decision.
 
     A STALE LEDGER (BACKLOG #5480 items 5 and 10). A ledger checkout that has not fetched errs BOTH
     ways: a banner it has not fetched reads as absent, which holds a claim that is safe to release,
@@ -369,9 +371,9 @@ if (-not $backlogFiles.Count) {
 # Each reading is right where the other is not, and each alone released open work somewhere the
 # other held it: the raw one past a U+2028 that hides an OPEN line, the normalised one where a
 # control-character line ends the banner run early or a U+2028 makes a CLOSED line. So the raw
-# reading alone decides whether the key names an item at all -- no new key, none origin/main read
-# NO-ITEM -- and the normalised reading may only ADD copies and lines that hold. An item supersedes
-# only when every copy in BOTH readings protects it.
+# reading alone decides whether the key names an item at all, no key origin/main read NO-ITEM is
+# released ($namingFiles, below), and the normalised reading may only ADD copies and lines that
+# hold. An item supersedes only when every copy in BOTH readings protects it.
 $LINE_BREAK = [regex]'\r\n|[\n\r\v\f\x1c\x1d\x1e\x85  ]'
 # KEYED ORDINALLY, as git names a path (BACKLOG #5480, Lander hold on 64695101cd3). PowerShell's own
 # tables fold case, so of two files whose names differ only in case the second overwrote the first
@@ -406,9 +408,9 @@ foreach ($bf in $backlogFiles) {
 # reads each digit as its value, as int() does for a decimal digit in the Basic Multilingual Plane,
 # and drops leading zeros. The raw index keeps the digits as written, origin/main's key, so a
 # spelling origin/main never matched cannot make a key resolve. .NET's `\d` matches one UTF-16 unit,
-# so at least a heading spelled in decimal digits outside that plane is indexed in neither reading
-# while int() reads it: that copy is never judged, and the key can supersede on its other copies, as
-# on origin/main, which does not read it either.
+# so at least a heading spelled in decimal digits outside that plane, or one with \x1f after its
+# dot, is indexed in neither reading while owed_ledger_acts.py reads it: that copy is never judged,
+# and the key can supersede on its other copies, as on origin/main, which does not read it either.
 function ConvertTo-ItemNumber([string]$Digits) {
     $t = (-join @(foreach ($c in $Digits.ToCharArray()) { [int][char]::GetNumericValue($c) })).TrimStart('0')
     if ($t) { $t } else { '0' }
@@ -454,6 +456,13 @@ if (-not $corpus.raw.Count) {
         "key against. Refusing rather than report every key NO-ITEM.$remedy")
 }
 $corpusFiles = @($corpus.raw.Keys | Sort-Object)
+# THE FILES THAT MAY RELEASE A KEY. Of two files whose names differ only in case, origin/main's
+# case-folding table kept the last one holding an item heading, so a key that only the other file
+# holds read NO-ITEM there. That file's copies are judged here, so they can hold an item, but they
+# never release one on their own. $folded is that same table, on purpose.
+$folded = @{}
+foreach ($f in $corpus.raw.Keys) { $folded[$f] = $f }
+$namingFiles = [System.Collections.Generic.HashSet[string]]::new([string[]]@($folded.Values), [StringComparer]::Ordinal)
 
 # IS IT RECENT (BACKLOG #5480 item 10). The rule and its reason are .NOTES' "A STALE LEDGER"; the
 # code below is its only copy. It runs only after the refusals above, so a namespace with no item
@@ -646,6 +655,7 @@ function Get-BannerState([string]$Block, [string]$Mode) {
     $closed = [System.Collections.Generic.List[string]]::new()
     $open = [System.Collections.Generic.List[string]]::new()
     $unknown = [System.Collections.Generic.List[string]]::new()
+    $closedSeen = $false
     $pastVault = $false
     foreach ($l in ($lead -split "`n")) {
         if (-not (Test-BlankLine $l $Mode) -and -not $l.StartsWith('>', [StringComparison]::Ordinal)) { $pastVault = $true }
@@ -654,6 +664,7 @@ function Get-BannerState([string]$Block, [string]$Mode) {
         $g = $m.Groups['g'].Value
         if ($OPEN_GLYPH.Contains($g)) { $open.Add($g); continue }
         if ($CLOSED_GLYPH.Contains($g)) {
+            $closedSeen = $true
             if ($m.Groups['sp'].Success -and -not $m.Groups['ind'].Length -and -not $pastVault) { $closed.Add($g) }
             continue
         }
@@ -668,7 +679,7 @@ function Get-BannerState([string]$Block, [string]$Mode) {
         # CLOSED only where a closed status line stands and no open one does -- the vault's own verdict.
         foreach ($g in $CLOSED_GLYPH) {
             if ($closed.Contains($g)) {
-                return [pscustomobject]@{ State = "CLOSED/" + $GLYPH_NAME[$g]; Why = ""; Protects = $true }
+                return [pscustomobject]@{ State = "CLOSED/" + $GLYPH_NAME[$g]; Why = ""; Protects = $true; Plain = $false; Unknown = "" }
             }
         }
         foreach ($p in $(if (-not $openAnywhere.Count) { $LANDED_BANNER })) {
@@ -677,7 +688,7 @@ function Get-BannerState([string]$Block, [string]$Mode) {
                 # rests on rather than a label the reader must take on trust.
                 $line = ($lead -split "`n" | Where-Object { [regex]::IsMatch($_, $p) } | Select-Object -First 1)
                 $why = (($line -replace '^\s*>\s*', '') -replace '\*', '').Trim()
-                return [pscustomobject]@{ State = "LANDED-BANNER"; Why = $why; Protects = $true }
+                return [pscustomobject]@{ State = "LANDED-BANNER"; Why = $why; Protects = $true; Plain = $false; Unknown = "" }
             }
         }
     }
@@ -685,7 +696,11 @@ function Get-BannerState([string]$Block, [string]$Mode) {
              elseif ($unknown.Count) { "UNKNOWN-STATUS/" + $unknown[0] }
              elseif ($openAnywhere.Count) { "OPEN-IN-PROSE/" + $GLYPH_NAME[$openAnywhere[0]] }
              else { "NO-BANNER" }
-    [pscustomobject]@{ State = $state; Why = ""; Protects = $false }
+    # A PLAIN OPEN reads as one open status: an OPEN line, and no closed or unknown symbol opening
+    # another banner line.
+    [pscustomobject]@{ State = $state; Why = ""; Protects = $false
+        Plain = [bool]($open.Count -and -not $closedSeen -and -not $unknown.Count)
+        Unknown = "$($unknown | Select-Object -First 1)" }
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -831,7 +846,7 @@ foreach ($f in $files) {
     # zero-padded or non-ASCII-digit heading, or one after a U+2028, stands only in the normalised one.
     $judged = @(foreach ($b in $blocks) {
             $s = Get-BannerState $b.Text $b.Mode
-            [pscustomobject]@{ File = $b.File; State = $s.State; Why = $s.Why; Protects = $s.Protects }
+            [pscustomobject]@{ File = $b.File; State = $s.State; Why = $s.Why; Protects = $s.Protects; Plain = $s.Plain; Unknown = $s.Unknown }
         })
     $holding = @($judged | Where-Object { -not $_.Protects })
     $nCopies = [Math]::Max($rawBlocks.Count, $normBlocks.Count)
@@ -839,7 +854,12 @@ foreach ($f in $files) {
         " (the item stands $nCopies times, in " + ((@($judged | ForEach-Object File) | Select-Object -Unique) -join ', ') + ", and every copy is read)"
     } else { "" }
 
-    if (-not $holding.Count) {
+    if (-not $holding.Count -and -not @($rawBlocks | Where-Object { $namingFiles.Contains($_.File) }).Count) {
+        $rows += [pscustomobject]@{ key = $k; holder = $holder; branch = $branch; note = $note
+            item = ""; banner = ""; citations = $cites; verdict = "NO-ITEM"
+            why = "'$k' stands on $ledgerAt only in $($rawBlocks[0].File), and another backlog file there has the same name apart from case, so this tool does not release on it. Rename one of the two files in the ledger, then adjudicate again" }
+    }
+    elseif (-not $holding.Count) {
         $bannerState = $judged[0].State; $bannerWhy = $judged[0].Why
         $quote = if ($bannerWhy) { ": `"" + $bannerWhy.Substring(0, [Math]::Min(140, $bannerWhy.Length)) + "`"" } else { "" }
         $rows += [pscustomobject]@{ key = $k; holder = $holder; branch = $branch; note = $note
@@ -877,12 +897,13 @@ foreach ($f in $files) {
                     else { "'$branch' carries $($parts[0].Text)" }
         # EACH KEY SAYS WHAT HOLDS IT (BACKLOG #5480, Lander hold on 64695101cd3). The copies note is
         # this key's own and names each file's state, so a branch roll-up cannot lend one key's copies
-        # to another. A PLAIN OPEN is a hold where no copy protects the item and none carries an
-        # unknown symbol: an OPEN status, an open symbol in prose, or no status at all, each of which
-        # the vault's own reading takes as open. Nothing protects it, and the branch decision applies.
-        # The other holds -- an unknown symbol, or copies and readings that disagree, some protecting
-        # the item -- are a ledger row that does not read as one status. Their text names the cause
-        # and the remedy, correcting the row, and says nothing about the work or the branch.
+        # to another. A PLAIN OPEN is a hold where every copy, in both readings, reads as one
+        # open status (Get-BannerState's Plain). Nothing protects it, and the branch decision
+        # applies. Every other hold -- at least an unknown symbol, a closed symbol beside an open
+        # one, an open symbol only in prose, no status line, or copies and readings that disagree --
+        # is a ledger row that does not read as one status. The vault's backlog_status_check.py
+        # reports a row with no status, or with both, as an error in the row. So the text names the
+        # cause and the remedy, correcting the row, and says nothing about the work or the branch.
         $byFile = New-OrdinalMap
         foreach ($j in $judged) {
             if (-not $byFile.Contains($j.File)) { $byFile[$j.File] = [System.Collections.Generic.List[string]]::new() }
@@ -891,18 +912,20 @@ foreach ($f in $files) {
         # A file's distinct states, across its copies and both readings.
         $perFile = @(foreach ($cf in $byFile.Keys) { "$cf reads " + ($byFile[$cf] -join ' and ') })
         $copiesOwn = if ($nCopies -gt 1) { " (the item stands $nCopies times: " + ($perFile -join '; ') + "; every copy is read)" } else { "" }
-        $unknownCopy = @($judged | Where-Object { $_.State -clike 'UNKNOWN-STATUS/*' })
-        $plain = ($holding.Count -eq $judged.Count) -and -not $unknownCopy.Count
+        $unknownCopy = @($judged | Where-Object { $_.Unknown })
+        $plain = -not @($judged | Where-Object { -not $_.Plain }).Count
         $tail = "so the key is unclaimable by any future session while nothing on $ledgerAt protects it"
         if (-not $plain) {
             $cause = if ($holding.Count -lt $judged.Count) {
                 "its copies or readings disagree (" + ($perFile -join '; ') + "), and a release needs every one to protect the item"
+            } elseif (-not $unknownCopy.Count) {
+                "not every copy and reading carries exactly one status in a line this tool counts (" + ($perFile -join '; ') + ")"
             } else {
-                "a banner line opens with $($unknownCopy[0].State.Substring(15)), a symbol in Unicode's Other Symbol category outside this tool's status and decoration lists, which holds the item whatever else the banner says"
+                "a banner line opens with $($unknownCopy[0].Unknown), a symbol in Unicode's Other Symbol category outside this tool's status and decoration lists, which holds the item whatever else the banner says"
             }
-            $tail = "$cause. Correct the ledger row on $ledgerAt so every copy carries the item's status in a line the ledger grammar reads"
+            $tail = "$cause. Correct the ledger row on $ledgerAt so every copy carries the item's true status, open or closed, in one line the ledger grammar reads"
             if ($unknownCopy.Count) {
-                $tail += ", or, where the vault has adopted $($unknownCopy[0].State.Substring(15)) as a status, add it to the status lists in this script and in owed_ledger_acts.py"
+                $tail += ", or, where the vault has adopted $($unknownCopy[0].Unknown) as a status, add it to the status lists in this script and in owed_ledger_acts.py"
             }
             $tail += ", then adjudicate again"
         }
@@ -1021,7 +1044,7 @@ if ($blk.Count) {
             Write-Host ("      one decision for the branch -- land it, or abandon it and release all {0}." -f $grp.Count)
         }
         elseif ($open.Count) {
-            Write-Host ("      for the {0} key(s) that read open ({1}), one decision for the branch -- land it, or abandon it and release them; the others wait on their ledger row." -f $open.Count, ($open -join ', '))
+            Write-Host ("      for the {0} key(s) that read OPEN ({1}), one decision for the branch -- land it, or abandon it and release them; the others wait on their ledger row." -f $open.Count, ($open -join ', '))
         }
         else { Write-Host "      no branch decision until each ledger row above is corrected." }
         Write-Host ""

@@ -1812,15 +1812,17 @@ def test_a_hold_that_is_not_a_plain_open_names_the_ledger_remedy(
     [
         # Copies that disagree, one protecting the item: the row is the ledger's to correct.
         (f"> {SHIPPED} SHIPPED", f"> {PRIORITIZED} reopened", False),
-        # No copy protects it and none carries an unknown symbol: open work, the branch decision.
-        ("plain prose", f"> {PRIORITIZED} open", True),
+        # A copy with no status line is the ledger's to correct too.
+        ("plain prose", f"> {PRIORITIZED} open", False),
+        # Every copy reads as one open status: open work, the branch decision.
+        (f"> {IN_PROGRESS} open", f"> {PRIORITIZED} open", True),
     ],
 )
 def test_disagreeing_copies_name_the_ledger_remedy_and_open_ones_the_branch(
     repo: Path, tmp_path: Path, archive: str, live: str, plain: bool
 ) -> None:
-    """Hold item 5: only a hold with no protecting copy and no unknown symbol keeps the branch
-    decision; copies that disagree name each file's state and the ledger remedy instead."""
+    """Only a hold whose every copy reads as one open status keeps the branch decision; any other
+    names each file's state and the ledger remedy instead."""
     _publish(repo, "docs/archive/backlog/BACKLOG-CLOSED.md", f"# C\n\n## 84. T\n\n{archive}\n\nb\n")
     backlog(repo, f"## 84. T\n\n{live}\n\nbody\n")
     unmerged_branch(repo, "seat")
@@ -1833,8 +1835,73 @@ def test_disagreeing_copies_name_the_ledger_remedy_and_open_ones_the_branch(
         assert "release all 1" in proc.stdout, proc.stdout
         assert "Correct the ledger row" not in proc.stdout, proc.stdout
     else:
-        assert "disagree" in proc.stdout and "Correct the ledger row" in proc.stdout, proc.stdout
+        assert "Correct the ledger row" in proc.stdout, proc.stdout
+        assert ("readings disagree" in proc.stdout) == (SHIPPED in archive), proc.stdout
         assert "abandon" not in proc.stdout, proc.stdout
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        # origin/main released each of these; the row, not the branch, is what must change.
+        f"> {SHIPPED}\n> landed in PR 12",
+        f"> {SHIPPED}\N{NO-BREAK SPACE}SHIPPED",
+        f"  > a note\n> {SHIPPED} SHIPPED",
+        f"  > {IN_PROGRESS} indented\n> {SHIPPED} SHIPPED",
+        f"> was {IN_PROGRESS}. THE BUILD HAS LANDED. DO NOT REBUILD.",
+        # origin/main held these and gave the branch decision.
+        "plain prose",
+        f"> **PARTIAL** {IN_PROGRESS} half B open",
+        f"> {PRIORITIZED} open\n> {SHIPPED} SHIPPED",
+        f"> {PRIORITIZED} open\n> {UNKNOWN} later",
+    ],
+)
+def test_a_row_that_does_not_read_as_one_status_names_the_ledger_remedy(
+    repo: Path, tmp_path: Path, lead: str
+) -> None:
+    """MUST TRIP: each read as a plain OPEN, so the report said to land or abandon the branch."""
+    backlog(repo, f"## 85. T\n\n{lead}\n\nbody\n")
+    unmerged_branch(repo, "seat")
+    write_claim(repo, "85", tmp_path / "gone", "seat")
+    r = rows(repo)["85"]
+    assert r["verdict"] == "BLOCKING", r
+    assert "Correct the ledger row" in r["why"] and "nothing on" not in r["why"], r
+    assert ("U+1F7E5" in r["why"]) == (UNKNOWN in lead), r
+    proc = adjudicate(repo)
+    assert proc.returncode == 0, proc.stderr
+    assert "abandon" not in proc.stdout and "read open" not in proc.stdout, proc.stdout
+
+
+def test_an_open_row_with_a_landing_phrase_keeps_the_branch_decision(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Control: one OPEN status line is a plain OPEN, whatever its prose says."""
+    backlog(repo, f"## 86. T\n\n> {PRIORITIZED} open\n> Half A: DO NOT REBUILD\n\nbody\n")
+    unmerged_branch(repo, "seat")
+    write_claim(repo, "86", tmp_path / "gone", "seat")
+    proc = adjudicate(repo)
+    assert "release all 1" in proc.stdout, proc.stdout
+    assert "Correct the ledger row" not in proc.stdout, proc.stdout
+
+
+def test_a_key_only_the_dropped_file_of_a_case_pair_holds_is_not_released(
+    repo: Path, tmp_path: Path
+) -> None:
+    """MUST TRIP: origin/main read only the second file of the pair, so key 7 was NO-ITEM
+    there, not released. A key the second file holds still supersedes."""
+    backlog(repo, f"## 9. Nine\n\n> {PRIORITIZED} open\n\nbody\n")
+    _commit_blobs(
+        repo,
+        {
+            "docs/archive/backlog/BACKLOG-OLD.md": f"# O\n\n## 7. T\n\n> {SHIPPED} S\n\nb\n",
+            "docs/archive/backlog/BACKLOG-old.md": f"# N\n\n## 8. T\n\n> {SHIPPED} S\n\nb\n",
+        },
+    )
+    write_claim(repo, "7", tmp_path / "gone", "seat")
+    write_claim(repo, "8", tmp_path / "gone", "seat")
+    got = rows(repo)
+    assert {k: v["verdict"] for k, v in got.items()} == {"7": "NO-ITEM", "8": "SUPERSEDED"}
+    assert "BACKLOG-OLD.md" in got["7"]["why"] and "Rename" in got["7"]["why"], got["7"]
 
 
 def _ps_codepoints(line_marker: str) -> set[str]:

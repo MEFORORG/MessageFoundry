@@ -1122,10 +1122,14 @@ A do-not-rebuild banner does not count where any line of the banner carries an O
 or a banner line opens with an unknown symbol in Unicode's Other Symbol category (most emoji). It
 still counts where neither stands, so at least an item marked open only in words, such as
 `**PARTIAL**` with no status symbol, supersedes on it. An item whose number stands more than once
-supersedes only when every copy protects it. A banner line opening with such an unknown symbol
+supersedes only when every copy the script reads protects it. At least a copy whose heading number
+uses digits outside Unicode's Basic Multilingual Plane, or has `\x1f` after its dot, is not read,
+as on `origin/main`. A banner line opening with such an unknown symbol
 holds the item; the report names the symbol and says to correct the ledger row, or to add the
 symbol to the script's lists where the vault has adopted it as a status. An unknown symbol of
-another category, at least an arrow or a letter, is not held on. The script's `Get-BannerState` and its item index state the
+another category, at least an arrow or a letter, is not held on. Correcting the row is
+also the remedy for every other held item whose copies do not each read as one open status, at least
+a row with no status line. The script's `Get-BannerState` and its item index state the
 exact rules (BACKLOG #5480, items 1 to 3).
 
 Nothing else is ever proposed for release. Not age, not quiet, not a note saying the work is done.
@@ -1148,12 +1152,18 @@ Each was tried against the live data on 2026-08-18 and produced a wrong answer.
 `SUPERSEDED` is a **floor** on what is safe to release, never a ceiling on what has landed. Every
 other verdict is a question the instrument could not close, not a finding that the work is live:
 
-- **BLOCKING** — nothing on `origin/main` protects the item, so the key is stuck in the worst way:
-  unclaimable *and* unbuilt. These are **grouped by branch**, because that is where the decision
-  lives — one *land it or abandon it* call cleared nine keys at once on the day this was written.
-  A claim that records no branch has no such decision, so those keys are listed one by one.
+- **BLOCKING** means that not every copy of the item protects it on `origin/main`, so the claim stays.
+  Each key prints its own state, file and copies. Where every copy reads as one open status,
+  nothing protects the item, and the branch needs one *land it or abandon it* decision. Those keys
+  are **grouped by branch**: one call cleared nine keys at once on the day this was written. A
+  claim that records no branch has no such decision, so those keys are listed one by one. Any
+  other held key names its cause. Correct its ledger row and adjudicate again before any branch
+  decision: the item may already be built.
 - **NO-ITEM** — the key is outside the backlog namespace (`ha-recheck-inc145`, `usage-forecast` on
   the live registry). The instrument does not reach it. That is not a finding about the work.
+  A key also reads NO-ITEM where its only copies would release it but stand in a backlog file that
+  `origin/main`'s script skipped, because another file has the same name apart from case. The
+  report names the file. Rename one of the two.
 - **STRANDED-REGISTERED** — half a removal. `prune-merged.ps1` owns it and releases as it removes.
 - **UNREADABLE** — `claim_check.py` reads a malformed claim as *unclaimed*, so the key is already
   ungated. Deleting the file would hide that rather than fix it.
