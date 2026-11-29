@@ -137,28 +137,33 @@ class _Slept(Exception):
     """Raised from the patched sleep, so the poll loop stops after printing its first wait line."""
 
 
+@pytest.mark.parametrize(
+    "b_in_run_8",
+    [None, "success", "failure"],
+    ids=["no-check-run", "green-already", "red-awaiting-rerun"],
+)
 def test_the_wait_line_does_not_call_a_context_with_no_check_run_running(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    b_in_run_8: str | None,
 ) -> None:
-    """Lander hold on PR 3451: ``A`` has a check run still running in push run 8, while ``B`` has
-    no check run in that run yet, only a finished green in merge-queue run 7. The wait line named
-    both as "still running", which is false of ``B``."""
+    """Lander hold on PR 3451: ``A`` has a check run still going in push run 8, which is still
+    going. ``B`` has a finished green in merge-queue run 7, and in run 8 either no check run, a
+    finished green, or a finished red a re-run may supersede. The gate waits on both. The wait line
+    named both "still running", which is false of ``B`` in every case."""
 
     def check(id_: int, name: str, suite: int, status: str, conclusion: str | None) -> Any:
         return {**_check(id_, suite, status, conclusion), "name": name}
 
+    checks = [check(10, "B", 100, "completed", "success"), check(11, "A", 200, "in_progress", None)]
+    if b_in_run_8:
+        checks.append(check(12, "B", 200, "completed", b_in_run_8))
     answers: dict[str, Any] = {
         "compare": {"status": "behind"},
         "branches": {"protection": {"required_status_checks": {"contexts": ["A", "B"]}}},
         "rules": [[]],
-        "check-runs": [
-            {
-                "check_runs": [
-                    check(10, "B", 100, "completed", "success"),
-                    check(11, "A", 200, "in_progress", None),
-                ]
-            }
-        ],
+        "check-runs": [{"check_runs": checks}],
         "statuses": [[]],
         "actions": [
             {
@@ -185,8 +190,9 @@ def test_the_wait_line_does_not_call_a_context_with_no_check_run_running(
         tp.main(["--repo", "o/r", "--sha", "abc", "--contexts-file", str(contexts)])
     out = capsys.readouterr().out
     line = next(x for x in out.splitlines() if x.startswith("waiting for"))
-    # Whatever the line calls "still running" stops at the next clause.
-    running = line.split("still running", 1)[1].split(";", 1)[0]
-    assert "'A'" in running, line
-    assert "'B'" not in running, line
-    assert "'B'" in line, line
+    clauses = line.split(";")
+    a_clause = next(c for c in clauses if "'A'" in c)
+    b_clause = next(c for c in clauses if "'B'" in c)
+    assert a_clause is not b_clause, line
+    assert "running" not in b_clause, line
+    assert "workflow run still going" in b_clause, line

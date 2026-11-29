@@ -474,14 +474,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         left = deadline - time.monotonic()
         if not running or settled or left <= 0:
             break
-        # A context waited on only because a workflow run still going has not reported it has no
-        # check run of its own still running, so the line names the two kinds apart.
+        # Some waited contexts have no unfinished check. The gate waits on them for a workflow
+        # run still going, which may report them or not. So the line names the two kinds apart.
         unfinished_now = {r.context for r in latest_reports(reports) if r.is_unfinished()}
-        reporting = [c for c in running if c in unfinished_now]
-        to_report = [c for c in running if c not in unfinished_now]
+        checking = [c for c in running if c in unfinished_now]
+        in_run = [c for c in running if c not in unfinished_now]
         print(
-            f"waiting for {len(running)} required context(s): still running: {reporting}; not "
-            f"reported yet by a workflow run still going: {to_report}"
+            f"waiting for {len(running)} required context(s): with a check not finished: "
+            f"{checking}; with no check unfinished, held for a workflow run still going: {in_run}"
         )
         time.sleep(min(args.poll_seconds, left))
 
