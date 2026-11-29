@@ -426,7 +426,7 @@ function Add-HistoryLine([string]$Line) {
 # one answering for the other: a holder spelled differently from the listing reads `present`. Only the
 # drive letter folds, because it is case-insensitive on every volume. One exception, and it only ever
 # reports a session: where the disk shows that the two spellings are one directory, an occupant the
-# answer places there reads `occupied` (Resolve-OnDiskSpelling).
+# answer places there reads `occupied` (Test-SameDirectoryByCase).
 $script:OccupancyProbes = @{}
 $script:OccupancyLoaded = $null   # $null = not looked up yet. Whether occupancy.ps1 loaded cannot change.
 
@@ -469,16 +469,28 @@ function Get-OccupancyForHolder([string]$HeldPath) {
         $exact = ConvertTo-ExactPathKey $HeldPath
         if ($probe.Listed.Contains($exact)) { return [pscustomobject]@{ Answer = $probe.Answer; Exact = $true } }
         # A listing that differs from the holder by case alone, which a directory renamed by case
-        # gives: git keeps the old spelling. It may answer only where both spellings resolve on disk
-        # to one directory, and only with an occupant (Get-HolderPresence). Zero occupants still needs
-        # the exact spelling, so a stand-in for a case-sensitive volume keeps reading `present`.
+        # gives: git keeps the old spelling. It may answer only with an occupant, and only where the
+        # disk shows one directory (Get-HolderPresence). Zero occupants still needs the exact
+        # spelling, so a stand-in for a case-sensitive volume keeps reading `present`.
         if (-not $probe.Folded.Contains($exact)) { return $false }
         $alike = @($probe.Listed | Where-Object { [string]::Equals($_, $exact, [System.StringComparison]::OrdinalIgnoreCase) })
         if ($alike.Count -ne 1) { return $false }
-        if (-not (Resolve-OnDiskSpelling $HeldPath) -or -not (Test-Path -LiteralPath $alike[0] -PathType Container)) { return $false }
-        return [pscustomobject]@{ Answer = $probe.Answer; Exact = $false }
+        return [pscustomobject]@{ Answer = $probe.Answer; Exact = $false; Alike = $alike[0] }
     }
     catch { return $false }
+}
+
+# Whether a holder and the listed spelling that differs from it by case alone are one directory on
+# disk. Memoised per holder path, because -List walks every claim and the walk reads each ancestor.
+$script:SameDirectoryByCase = @{}
+
+function Test-SameDirectoryByCase([string]$HeldPath, [string]$Listed) {
+    $k = ConvertTo-ExactPathKey $HeldPath
+    if (-not $script:SameDirectoryByCase.ContainsKey($k)) {
+        $script:SameDirectoryByCase[$k] = (Test-Path -LiteralPath $Listed -PathType Container) -and
+            [bool](Resolve-OnDiskSpelling $HeldPath)
+    }
+    return $script:SameDirectoryByCase[$k]
 }
 
 # The spelling a directory has on disk, found one component at a time, or $null where any component
@@ -576,7 +588,7 @@ function Get-HolderPresence([string]$HeldPath, $Record = $null) {
             $occ = Get-OccupancyForHolder $HeldPath
             if ($occ) {
                 $who = @(Get-WorktreeOccupants -Occupancy $occ.Answer -Path $HeldPath)
-                if ($who.Count -gt 0) {
+                if ($who.Count -gt 0 -and ($occ.Exact -or (Test-SameDirectoryByCase $HeldPath $occ.Alike))) {
                     return [pscustomobject]@{ State = 'occupied'; QuietHours = $quiet; Occupants = $who.Count }
                 }
                 if ($occ.Exact) {
@@ -973,10 +985,10 @@ function Show-List {
                     $age = "  [held ${hrs}h; LIVE SESSION in the holder, last committed $($live.QuietHours)h ago]"
                     if ($live.QuietHours -ge 12) { $age += " -- QUIET but OCCUPIED, ask before releasing" }
                 }
-                # The probe gave no answer for this path -- no Claude config root, it failed, or it does not list the path. Says what it knows
+                # The probe gave no answer it could use for this path -- no Claude config root, it failed, it does not list the path, or it lists the path by case alone with no occupant. Says what it knows
                 # and no more: the path is there. It must NOT claim a session it never looked for.
                 'present' {
-                    $age = "  [held ${hrs}h; holder present, last committed $($live.QuietHours)h ago; OCCUPANCY UNKNOWN -- the session probe gave no answer for this path]"
+                    $age = "  [held ${hrs}h; holder present, last committed $($live.QuietHours)h ago; OCCUPANCY UNKNOWN -- the session probe gave no answer it could use for this path]"
                 }
                 # THE THIRD STATE, and the listing is the surface that matters (BACKLOG #1348).
                 # -List is what a dispatching seat reads to decide where to spend attention, so a
@@ -1061,7 +1073,7 @@ if ($Release) {
             }
             'present' {
                 Write-Host "  HOLDER IS STILL THERE -- that worktree exists and last committed $($live.QuietHours)h ago." -ForegroundColor Red
-                Write-Host "  OCCUPANCY UNKNOWN: the session probe gave no answer for this path, so this does NOT say whether"
+                Write-Host "  OCCUPANCY UNKNOWN: the session probe gave no answer it could use for this path, so this does NOT say whether"
                 Write-Host "  anyone is in it. Treat that as MORE reason to coordinate, not less."
                 Write-Host "  Do NOT -Force it on the strength of a quiet period: a session can be alive and"
                 Write-Host "  simply not committing. Ask that session first -- releasing a live claim is how two"
@@ -1348,7 +1360,7 @@ try {
         }
         'present' {
             Write-Host "  HOLDER IS STILL THERE -- that worktree exists and last committed $($live.QuietHours)h ago." -ForegroundColor Red
-            Write-Host "  OCCUPANCY UNKNOWN: the session probe gave no answer for this path, so this does NOT say whether"
+            Write-Host "  OCCUPANCY UNKNOWN: the session probe gave no answer it could use for this path, so this does NOT say whether"
             Write-Host "  anyone is in it. Treat that as MORE reason to coordinate, not less."
             Write-Host "  Do NOT build it in parallel -- that is the duplicate-work this gate exists to stop,"
             Write-Host "  and do NOT -Force it: quiet is not dead. Coordinate with that session or pick"

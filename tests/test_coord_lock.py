@@ -619,18 +619,26 @@ def test_a_create_that_returns_no_stream_leaves_the_holders_file(repo: Path) -> 
     assert held.read_text(encoding="utf-8") == _HOLDER
 
 
-def test_off_windows_a_failed_create_with_no_file_fails_at_once(repo: Path) -> None:
-    """Off Windows the code is an errno, so a taken name is told by the file being there.
+@pytest.mark.parametrize(
+    ("platform", "error"),
+    [
+        ("Linux", "[IO.IOException]::new('simulated disk full')"),
+        ("Windows_NT", f"[IO.IOException]::new('simulated disk full', [int]{_signed(0x80070021)})"),
+    ],
+    ids=["off-windows", "windows-lock-violation"],
+)
+def test_a_failed_create_with_no_file_fails_at_once(repo: Path, platform: str, error: str) -> None:
+    """A taken name is a file at the path, whatever the code says.
 
-    $env:OS stands in for the platform. With nothing at the path, a full disk must not spin to the
-    timeout and be reported as a wedged holder. It gets exactly one more try.
+    Off Windows the code is an errno, and $env:OS stands in for the platform. On Windows a code
+    that usually means a taken name can come from elsewhere. With nothing at the path, neither may
+    spin to the timeout and be reported as a wedged holder. Each gets three more tries.
     """
     script = (
         f". '{LOCK}'\n"
-        "$env:OS = 'Linux'\n"
+        f"$env:OS = '{platform}'\n"
         "$script:attempts = 0\n"
-        "function Open-CoordLockFile([string]$Path) { $script:attempts++; "
-        "throw [IO.IOException]::new('simulated disk full') }\n"
+        f"function Open-CoordLockFile([string]$Path) {{ $script:attempts++; throw {error} }}\n"
         f"try {{ Enter-CoordLock -Name 't' -TimeoutSeconds 5 -Repo '{repo}' }}\n"
         "catch { Write-Output $_.Exception.Message }\n"
         'Write-Output "ATTEMPTS=$script:attempts"'
@@ -638,7 +646,7 @@ def test_off_windows_a_failed_create_with_no_file_fails_at_once(repo: Path) -> N
     proc = _pwsh(script, timeout=60)
     assert "simulated disk full" in proc.stdout, f"{proc.stdout}{proc.stderr}"
     assert "Timed out" not in proc.stdout, proc.stdout
-    assert "ATTEMPTS=2" in proc.stdout, proc.stdout
+    assert "ATTEMPTS=4" in proc.stdout, proc.stdout
 
 
 def test_off_windows_a_taken_name_still_waits_and_names_the_holder(repo: Path) -> None:
@@ -722,7 +730,7 @@ def test_a_release_that_stays_blocked_warns_and_does_not_throw(repo: Path) -> No
     script = (
         f". '{LOCK}'; {_READER}\n"
         f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}'\n"
-        "[B5Reader]::Hold($l, 2500)\n"
+        "[B5Reader]::Hold($l, 4000)\n"
         "Exit-CoordLock $l\n"
         "Write-Output 'RETURNED'"
     )
@@ -747,6 +755,39 @@ def test_a_release_retry_never_deletes_a_lock_another_session_took(repo: Path) -
     assert "RETURNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
     assert held.exists(), "a retry deleted a lock that no longer named this process"
     assert held.read_text(encoding="utf-8") == _HOLDER
+
+
+def test_a_release_never_deletes_a_lock_that_took_its_place(repo: Path) -> None:
+    """Removed by hand while its holder was slow, then taken by another session: the slow holder's
+    release must leave the new lock alone, on its first attempt too."""
+    script = (
+        f". '{LOCK}'\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}'\n"
+        "Remove-Item -LiteralPath $l\n"
+        f"[IO.File]::WriteAllText($l, '{_HOLDER}')\n"
+        "Exit-CoordLock $l\n"
+        "Write-Output 'RETURNED'"
+    )
+    proc = _pwsh(script, timeout=60)
+    assert "RETURNED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
+    held = _lock_file(repo)
+    assert held.exists(), "the release deleted the lock another session took"
+    assert held.read_text(encoding="utf-8") == _HOLDER
+
+
+def test_a_release_removes_a_read_only_lock_and_resolves_a_relative_path(repo: Path) -> None:
+    """Remove-Item -Force did both: it cleared read-only, and it read a relative path against
+    PowerShell's location, which the process's own directory does not follow."""
+    script = (
+        f". '{LOCK}'\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}'\n"
+        "Set-ItemProperty -LiteralPath $l -Name IsReadOnly -Value $true\n"
+        "Set-Location -LiteralPath (Split-Path -Parent $l)\n"
+        "Exit-CoordLock (Split-Path -Leaf $l)\n"
+        "if (Test-Path -LiteralPath $l) { Write-Output 'LEFT' } else { Write-Output 'RELEASED' }"
+    )
+    proc = _pwsh(script, timeout=60)
+    assert "RELEASED" in proc.stdout, f"{proc.stdout}{proc.stderr}"
 
 
 def test_a_cleanup_delete_that_is_blocked_for_a_moment_still_removes_its_own_file(
