@@ -155,6 +155,25 @@ def test_mail_for_another_session_neither_ends_the_watch_nor_repeats_held_mail(
     assert "not for me" not in err and "held from the prompt" not in err, err
 
 
+def test_a_file_the_drain_could_not_read_yet_is_watched_again(repo: Path, tmp_path: Path) -> None:
+    """A drain that shows nothing for a reason other than "not yours" must not end the watch on it.
+
+    The file is first unreadable, as a write still in progress would be, then complete. The earlier
+    watcher skipped every file a wake drain did not show, so the completed mail never woke anyone.
+    """
+    proc = _start(repo, "UserPromptSubmit", max_wait=40)
+    try:
+        _wait_armed(repo)
+        (row,) = seed(repo, tmp_path, [{"raw": "{"}])["rows"]
+        time.sleep(4)
+        assert proc.poll() is None, "the watcher ended on a file nobody could read"
+        seed(repo, tmp_path, [{"name": row["name"], "stem": row["stem"], "body": "now complete"}])
+    finally:
+        rc, err = _finish(proc)
+    assert rc == 2, err
+    assert "now complete" in err, err
+
+
 # --------------------------------------------------------------------------------------------------
 # The box: the watcher keys it exactly as the drain does, on the worktree the session STARTED in.
 # --------------------------------------------------------------------------------------------------
