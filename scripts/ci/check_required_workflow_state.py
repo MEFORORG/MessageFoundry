@@ -167,9 +167,9 @@ class _Reach(NamedTuple):
     """Which direct workflow files a fault may stand for, matched on ``_skeleton``.
 
     ``exact`` matches a file whose skeleton equals this one. Otherwise the file's skeleton need
-    only begin it, up to a separator or a wildcard, so a suffix still matches. A ``?`` in it
-    matches any one letter or digit. A fault that may stand for any file carries no reach at all,
-    so no value of this type can mean "any" by accident.
+    only begin it, up to a separator, so a suffix still matches. A fault that may stand for any
+    file carries no reach at all, a refused path holding a character outside printable ASCII
+    included, so no value of this type can mean "any" by accident.
     """
 
     skeleton: str
@@ -189,15 +189,15 @@ _ESCAPE = re.compile(r"[\\%]|[&=][#A-Za-z0-9]")
 def _skeleton(text: str) -> str:
     """``text`` folded for comparison: letters and digits, with ``|`` between their runs.
 
-    Case is folded, and each letter or digit outside ASCII becomes ``?``, so a lookalike becomes a
-    wildcard rather than passing for another file. Control, format and combining characters are
-    dropped, being invisible. Every other run of characters becomes one ``|``, and none is kept at
-    either end, so padding and leading dots vanish.
+    Case is folded. Control, format and combining characters are dropped, being invisible. Every
+    other run of characters, a letter or digit outside ASCII included, becomes one ``|``, and none
+    is kept at either end, so padding and leading dots vanish. A refused path holding a character
+    outside printable ASCII never reaches here: ``_path_reach`` makes it any file.
     """
     out: list[str] = []
     for ch in text.casefold():
-        if ch.isalnum():
-            out.append(ch if ch.isascii() else "?")
+        if ch.isascii() and ch.isalnum():
+            out.append(ch)
         elif unicodedata.category(ch)[0] == "C" or unicodedata.category(ch) in ("Mn", "Me"):
             continue
         elif out and out[-1] != "|":
@@ -210,10 +210,12 @@ def _path_reach(path: str) -> _Reach | None:
 
     A path ``_direct_workflow_file`` accepts names its own file exactly, or none if it is nested or
     under ``dynamic/``. A refused one is compared by name only where it is ``.github/workflows/``
-    plus segments that each keep a letter or digit and hold no escape. Its first segment may then
-    be any file whose skeleton begins it, so padding, case, a lookalike letter and a suffix such as
-    ``@main`` or ``@refs/heads/main`` still match, and ``nightly ci.yml`` does not match ``ci.yml``.
-    Anything else, an empty or dot-only segment included, may be a spelling of any file.
+    plus segments that each keep a letter or digit and hold no escape and no character outside
+    printable ASCII, because a canonical path is ASCII only. Its first segment may then be any file
+    whose skeleton begins it, so padding, case and a suffix such as ``@main`` or
+    ``@refs/heads/main`` still match, and ``nightly ci.yml`` does not match ``ci.yml``. Anything
+    else, an empty or dot-only segment, a lookalike letter, a tab or a NUL included, may be a
+    spelling of any file.
     """
     try:
         name = _direct_workflow_file(path)
@@ -223,6 +225,8 @@ def _path_reach(path: str) -> _Reach | None:
         return _NOWHERE if name is None else _Reach(_skeleton(name), exact=True)
     rest = path.removeprefix(_DIRECT_PREFIX)
     if rest == path or _ESCAPE.search(rest):
+        return None
+    if any(not (ch.isascii() and ch.isprintable()) for ch in rest):
         return None
     segments = [_skeleton(part) for part in rest.split("/")]
     if not all(segments):
@@ -236,15 +240,9 @@ def _may_name(reach: _Reach | None, name: str) -> bool:
     if reach is None:
         return True
     have, want = reach.skeleton, _skeleton(name)
-    if len(have) < len(want) or (reach.exact and len(have) != len(want)):
-        return False
-    # zip stops at the end of ``want``, which ``have`` is at least as long as.
-    if not all(
-        got == wanted or (got == "?" and wanted != "|")
-        for got, wanted in zip(have, want)  # noqa: B905
-    ):
-        return False
-    return len(have) == len(want) or have[len(want)] in "|?"
+    if reach.exact:
+        return have == want
+    return have.startswith(want) and (len(have) == len(want) or have[len(want)] == "|")
 
 
 class _Fault(NamedTuple):
@@ -477,7 +475,7 @@ def main(argv: list[str] | None = None) -> int:
         _print_unread(exc)
         return 2
     # Only where no fault may stand for a direct file is "zero" a reading rather than a guess.
-    if not read.records and all(fault.reach == _NOWHERE for fault in read.faults):
+    if not read.records and all(fault.reach is _NOWHERE for fault in read.faults):
         print(
             "::error::the API returned ZERO workflows in .github/workflows — refusing to report "
             "success.",

@@ -927,12 +927,12 @@ _ZWSP, _FILLER, _BLANK, _SLASH, _CYRILLIC_A = map(chr, (0x200B, 0x3164, 0x2800, 
     ("template", "scope"),
     [
         pytest.param("/.github/workflows/{name}", "all", id="slash"),
-        pytest.param(".github/workflows/{name}" + _ZWSP, "one", id="zwsp"),
-        pytest.param(".github/workflows/{name}" + _FILLER, "one", id="hangul-filler"),
-        pytest.param(".github/workflows/{name}" + _BLANK, "one", id="braille-blank"),
+        pytest.param(".github/workflows/{name}" + _ZWSP, "all", id="zwsp"),
+        pytest.param(".github/workflows/{name}" + _FILLER, "all", id="hangul-filler"),
+        pytest.param(".github/workflows/{name}" + _BLANK, "all", id="braille-blank"),
         pytest.param(".github/workflows" + _SLASH + "{name}", "all", id="division-slash"),
         pytest.param(".GITHUB\\workflows\\{upper}", "all", id="case-and-sep"),
-        pytest.param(".github/workflows/" + _CYRILLIC_A + "{tail}", "one", id="non-ascii-letter"),
+        pytest.param(".github/workflows/" + _CYRILLIC_A + "{tail}", "all", id="non-ascii-letter"),
         pytest.param(".github/workflows/{name}@refs/heads/main", "one", id="ref-suffix"),
         pytest.param(".github/workflows/{stem}%252E{ext}", "all", id="double-percent"),
         pytest.param(".github/workflows/{name} ", "one", id="trailing-space"),
@@ -963,23 +963,30 @@ def test_a_refused_path_that_may_be_an_active_file_leaves_it_not_checked(
     hidden = total if scope == "all" else _contexts_owned_by(name)
     assert f"checked {total - hidden} of {total} " in out, out
     assert "belong to active workflows" not in out, out
+    if scope == "all":
+        for other in _required_workflow_files():
+            assert f"{_UNCHECKED} {other}: " in err, err
+    assert "EVERY required context" not in err, err
 
 
 @pytest.mark.parametrize(
-    "template",
+    ("template", "scope"),
     [
-        pytest.param(".github/workflows/{name} (old)", id="name-then-suffix"),
-        pytest.param(".github/workflows/{shape}", id="non-ascii-in-its-shape"),
+        pytest.param(".github/workflows/{name} (old)", "one", id="name-then-suffix"),
+        pytest.param(".github/workflows/{shape}", "all", id="non-ascii-in-its-shape"),
+        pytest.param(".github/workflows/" + chr(0x6D4B) * 3 + ".yml", "all", id="short-non-ascii"),
+        pytest.param(".github/workflows/" + chr(0x6D4B) * 40 + ".yml", "all", id="long-non-ascii"),
     ],
 )
 def test_a_stray_that_may_spell_a_disabled_file_names_it_not_checked(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], template: str
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], template: str, scope: str
 ) -> None:
     """The fold's chosen over-match, round-7e0d03c6aa finding 4: the safe direction, still exit 2.
 
-    A stray that begins with a required file's name, or whose letters outside ASCII could each be
-    one of that name's, may be that file's true record, so the disabled state is not printed as
-    read. Only that file is marked.
+    A stray that begins with a required file's name may be that file's true record, so the
+    disabled state is not printed as read, and only that file is marked. A stray holding a
+    character outside printable ASCII may be any file's record (round-512a274740 findings 1, 3
+    and 4), so every file is marked.
     """
     entries = _active_entries()
     name = Path(str(entries[0]["path"])).name
@@ -992,23 +999,26 @@ def test_a_stray_that_may_spell_a_disabled_file_names_it_not_checked(
     assert f"{_UNCHECKED} {name}: " in err, err
     assert "[state='disabled_manually']" not in err, err
     total = len(required_contexts())
-    assert f"checked {total - _contexts_owned_by(name)} of {total} " in out, out
+    hidden = total if scope == "all" else _contexts_owned_by(name)
+    assert f"checked {total - hidden} of {total} " in out, out
+    if scope == "all":
+        for other in _required_workflow_files():
+            assert f"{_UNCHECKED} {other}: " in err, err
+    assert "EVERY required context" not in err, err
 
 
 @pytest.mark.parametrize(
     "template",
     [
         pytest.param(".github/workflows/nightly {name}", id="name-after-a-word"),
-        pytest.param(".github/workflows/" + chr(0x6D4B) * 3 + ".yml", id="short-non-ascii"),
-        pytest.param(".github/workflows/" + chr(0x6D4B) * 40 + ".yml", id="long-non-ascii"),
     ],
 )
 def test_a_stray_that_cannot_spell_a_disabled_file_keeps_its_finding(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], template: str
 ) -> None:
-    """Round-4fc482b4ce finding 5, and the wildcard run a long non-ASCII name would otherwise be.
+    """Round-4fc482b4ce finding 5: a word before the name makes it another file's name.
 
-    The short one may still spell a short required file, such as ``cla.yml``; it cannot spell this.
+    A non-ASCII stray no longer belongs here: it may be any file, the test above.
     """
     entries = _active_entries()
     name = Path(str(entries[0]["path"])).name
@@ -1022,17 +1032,87 @@ def test_a_stray_that_cannot_spell_a_disabled_file_keeps_its_finding(
     assert f"{_UNCHECKED} {name}: " not in err, err
 
 
-def test_a_non_ascii_stray_that_cannot_spell_a_file_keeps_the_vault_shape(
+def test_a_non_ascii_stray_leaves_every_file_not_checked(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Round-4fc482b4ce finding 4: one accented branch workflow must not hide every finding."""
+    """Round-512a274740 findings 1, 3 and 4 reverse round-4fc482b4ce finding 4's vault shape.
+
+    A character outside printable ASCII may hide a letter of any file's name, so one accented
+    branch workflow beside every file disabled leaves each not checked, and the EVERY banner,
+    which would be a guess, does not print. The run still exits 2.
+    """
     entries = [{**entry, "state": "disabled_manually"} for entry in _active_entries()]
     stray = {"path": ".github/workflows/d" + chr(0xE9) + "ploiement.yml", "state": "active"}
     _stub_gh(monkeypatch, json.dumps([{"workflows": [*entries, stray]}]))
     assert main(["--repo", "owner/name"]) == 2
+    out, err = capsys.readouterr()
+    assert "EVERY required context" not in err, err
+    assert f"checked 0 of {len(required_contexts())} " in out, out
+    for name in _required_workflow_files():
+        assert f"{_UNCHECKED} {name}: " in err, err
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param(".github/workflows/c" + _FILLER + "i.yml", id="hangul-filler-inside"),
+        pytest.param(".github/workflows/" + chr(0x24D2) + "i.yml", id="circled-c"),
+        pytest.param(".github/workflows/c" + chr(0x2223) + "a.yml", id="divides-for-l"),
+        pytest.param(
+            ".github/workflows/backlog-hygie" + chr(0x0149) + "e.yml", id="casefold-grows"
+        ),
+        pytest.param(".github/workflows/backlog\thygiene.yml", id="tab-between-runs"),
+        pytest.param(".github/workflows/backlog\x00hygiene.yml", id="nul-between-runs"),
+    ],
+)
+def test_a_refused_path_outside_printable_ascii_may_be_any_file(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], path: str
+) -> None:
+    """Review round-512a274740 findings 1, 3 and 4: a disabled stray beside every file active.
+
+    A lookalike, an invisible letter, a casefold that grows a character, or a control character
+    each moved the fold off the name it may spell, so that file was counted checked and active.
+    """
+    assert {"ci.yml", "cla.yml", "backlog-hygiene.yml"} <= _required_workflow_files()
+    odd = {"path": path, "state": "disabled_manually"}
+    _stub_gh(monkeypatch, json.dumps([{"workflows": [*_active_entries(), odd]}]))
+    assert main(["--repo", "owner/name"]) == 2
+    out, err = capsys.readouterr()
+    total = len(required_contexts())
+    assert f"checked 0 of {total} " in out, out
+    for name in _required_workflow_files():
+        assert f"{_UNCHECKED} {name}: " in err, err
+    assert "EVERY required context" not in err, err
+
+
+def test_a_filler_before_the_only_record_is_not_called_absent(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Review round-512a274740 finding 1: ci.yml listed only as a Hangul filler then ``ci.yml``."""
+    entries = [e for e in _active_entries() if Path(str(e["path"])).name != "ci.yml"]
+    assert len(entries) < len(_active_entries())
+    odd = {"path": ".github/workflows/" + _FILLER + "ci.yml", "state": "active"}
+    _stub_gh(monkeypatch, json.dumps([{"workflows": [*entries, odd]}]))
+    assert main(["--repo", "owner/name"]) == 2
     err = capsys.readouterr().err
-    assert "EVERY required context" in err, err
-    assert _UNCHECKED not in err, err
+    assert "workflow ci.yml not present on the server" not in err, err
+    assert f"{_UNCHECKED} ci.yml: " in err, err
+
+
+def test_a_malformed_entry_for_an_empty_skeleton_alone_is_not_the_zero_shape(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Review round-512a274740 finding 8: ``_`` is a direct file, so the API returned one.
+
+    Its reach had an empty skeleton, equal by value to the reach of a fault that names no direct
+    file, so ZERO printed.
+    """
+    bad = {"path": ".github/workflows/_", "state": None}
+    _stub_gh(monkeypatch, json.dumps([{"workflows": [bad]}]))
+    assert main(["--repo", "owner/name"]) == 2
+    err = capsys.readouterr().err
+    assert "ZERO workflows" not in err, err
+    assert "lacks a usable `path` or `state`" in err, err
 
 
 @pytest.mark.parametrize(
