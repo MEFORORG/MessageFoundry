@@ -952,9 +952,9 @@ _NOT_DEAD_LETTERED: Final = f"not written by this call: {_NOT_DEAD_LETTERED_TAIL
 
 def _dead_letter_write_raised(exc: BaseException) -> str:
     """How an internal-error line ends when the dead-letter write raised ``exc`` (BACKLOG #5724).
-    The write may have committed before it raised: a cancellation can arrive after the commit, and
+    The write may have committed before it raised. A cancellation can arrive after the commit, and
     a network store's commit or transaction exit can raise after the server committed. The runner
-    cannot tell which from the exception, so the row may already be DEAD and the line never says
+    cannot tell which from the exception. So the row may already be DEAD, and the line never says
     the write failed. It names only the error's class, never its text."""
     return f"the dead-letter write raised {type(exc).__name__}, so its outcome is unknown"
 

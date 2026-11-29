@@ -6213,7 +6213,7 @@ class PostgresStore(ServerCipherWalk):
         lease and startup recovery re-pend them."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened, or"
-            " written as a dead letter, for a reason the claim could not settle",
+            " its dead-letter write raised, for a reason the claim could not settle",
             len(tail),
             TRANSIENT_OPEN_BACKOFF_SECONDS,
         )

@@ -669,10 +669,9 @@ UNOPENABLE_NOT_WRITTEN_OUTCOME: Final = (
     " write back"
 )
 #: The ``outcome`` a queue-tag report carries when the dead-letter write itself raised. A network
-#: store's commit can raise after the server committed, so whether the row was written is unknown
-#: and the outcome never says the write failed. The claim keeps the row from being delivered past:
-#: a set-aside retries it, and ``claim_fifo_heads`` hands it to the T17 policy, which may stop the
-#: lane (BACKLOG #5735).
+#: store's commit can raise after the server committed. So whether the row was written is unknown,
+#: and the outcome never says the write failed. The claim keeps the row from being delivered past
+#: (BACKLOG #5735).
 UNOPENABLE_WRITE_FAILED_OUTCOME: Final = (
     "is held back from delivery: its dead-letter write raised, so whether it was written is unknown"
 )
