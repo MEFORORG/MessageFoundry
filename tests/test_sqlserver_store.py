@@ -852,6 +852,14 @@ async def test_account_write_audit_contract(store) -> None:
     await assert_account_write_audit_contract(store)
 
 
+async def test_create_user_roles_contract(store, monkeypatch: pytest.MonkeyPatch) -> None:
+    """BACKLOG #5968 on SQL Server: the account, its roles and its audit row are one transaction, so a
+    fault between the account row and its role rows leaves no account."""
+    from tests._create_user_roles_contract import assert_create_user_roles_contract
+
+    await assert_create_user_roles_contract(store, monkeypatch)
+
+
 async def test_role_write_if_held_contract(store) -> None:
     """Vault BACKLOG #3085 on SQL Server: the reconciler's compare-and-set role write writes only
     while the record holds the set the caller read."""
