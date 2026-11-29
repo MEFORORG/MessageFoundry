@@ -28,6 +28,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -37,6 +38,7 @@ sys.path.insert(0, str(ROOT / "scripts" / "asvs"))
 
 from anchor_provenance import ABSENT, AMBIGUOUS, AT_LINE, classify  # noqa: E402
 from anchor_report import (  # noqa: E402
+    _FRAMES_NAMED,
     EXIT_FINDINGS,
     EXIT_INSTRUMENT,
     EXIT_OK,
@@ -519,6 +521,11 @@ def test_a_directory_at_a_cited_path_is_still_missing(
     assert "file missing     : 1" in out, out
 
 
+def _frames_named(out: str) -> list[str]:
+    """The refusal's frame list, outermost first."""
+    return out.split(", at ", 1)[1].split("). ", 1)[0].split(" > ")
+
+
 def test_a_defect_after_the_record_loads_names_where_it_failed(
     tree: tuple[Path, Path],
     capsys: pytest.CaptureFixture[str],
@@ -536,21 +543,26 @@ def test_a_defect_after_the_record_loads_names_where_it_failed(
     code, out = _run(["--scorecard", str(record), "--root", str(root)], capsys)
 
     _assert_instrument_refusal(code, out, "KeyError")
-    assert f"{Path(__file__).name}:_defective_summarise:" in out, out
-    assert "anchor_report.py:main:" in out, out
-    assert "anchor_report.py:_measure:" in out, out
+    raise_line = _defective_summarise.__code__.co_firstlineno + 1
+    frames = _frames_named(out)
+    assert frames[0].startswith("anchor_report.py:main:"), out
+    assert frames[1].startswith("anchor_report.py:_measure:"), out
+    # The line the exception was RAISED on, not the line the frame's code starts on.
+    assert frames[-1] == f"{Path(__file__).name}:_defective_summarise:{raise_line}", out
     # The directory is the runner's checkout path, not a location in the code.
-    assert str(Path(__file__).parent) not in out, out
-    assert str(root.parent) not in out, out
+    assert str(ROOT) not in out, out
 
 
+@pytest.mark.parametrize("depth_past_bound", [0, 1, 20])
 def test_a_deep_failure_keeps_the_outer_frames_and_the_failing_one(
     tree: tuple[Path, Path],
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
+    depth_past_bound: int,
 ) -> None:
-    """RED when: a deep stack loses either the failing call or this module's own entry frames, or
-    names every frame of it."""
+    """RED when: a stack at or past the bound loses the failing call or this module's entry frames,
+    names every frame of it, or is cut while it still fits. ``sys.tracebacklimit = 0`` must not
+    hide the frames either."""
     root, record = tree
 
     def _descend(depth: int) -> list[str]:
@@ -561,19 +573,31 @@ def test_a_deep_failure_keeps_the_outer_frames_and_the_failing_one(
     def _innermost_failure() -> list[str]:
         raise KeyError(SENTINEL_ID)
 
-    monkeypatch.setattr("anchor_report.summarise", lambda *_a, **_k: _descend(20))
-    monkeypatch.setattr(sys, "tracebacklimit", 0, raising=False)
-
-    code, out = _run(["--scorecard", str(record), "--root", str(root)], capsys)
+    # main, _measure, the lambda, depth + 1 calls of _descend and _innermost_failure.
+    total = _FRAMES_NAMED + depth_past_bound
+    monkeypatch.setattr("anchor_report.summarise", lambda *_a, **_k: _descend(total - 5))
+    saved_limit = getattr(sys, "tracebacklimit", None)
+    sys.tracebacklimit = 0
+    try:
+        code, out = _run(["--scorecard", str(record), "--root", str(root)], capsys)
+    finally:
+        # Restored before the assertions, so a failure here still reports its own traceback.
+        if saved_limit is None:
+            del sys.tracebacklimit
+        else:
+            sys.tracebacklimit = saved_limit
 
     _assert_instrument_refusal(code, out, "KeyError")
-    where = out.split(", at ", 1)[1].split("). ", 1)[0]
-    frames = where.split(" > ")
-    assert frames[0].startswith("anchor_report.py:main:"), where
-    assert frames[1].startswith("anchor_report.py:_measure:"), where
-    assert frames[2] == "...", where
-    assert frames[-1].startswith(f"{Path(__file__).name}:_innermost_failure:"), where
-    assert len(frames) == 9, where
+    frames = _frames_named(out)
+    assert frames[0].startswith("anchor_report.py:main:"), out
+    assert frames[1].startswith("anchor_report.py:_measure:"), out
+    assert frames[-1].startswith(f"{Path(__file__).name}:_innermost_failure:"), out
+    if depth_past_bound == 0:
+        assert len(frames) == _FRAMES_NAMED, out
+        assert not any(f.startswith("...") for f in frames), out
+    else:
+        assert frames[2] == f"... ({depth_past_bound} more)", out
+        assert len(frames) == _FRAMES_NAMED + 1, out
 
 
 def test_a_failure_to_name_the_frames_still_exits_2(
@@ -591,12 +615,13 @@ def test_a_failure_to_name_the_frames_still_exits_2(
         raise RuntimeError(SENTINEL_ID)
 
     monkeypatch.setattr("anchor_report.summarise", _defective_summarise)
-    monkeypatch.setattr("anchor_report.traceback.walk_tb", _broken_walk)
+    # A stub in place of the module's own binding, so the stdlib module stays whole for pytest.
+    monkeypatch.setattr("anchor_report.traceback", SimpleNamespace(walk_tb=_broken_walk))
 
     code, out = _run(["--scorecard", str(record), "--root", str(root)], capsys)
 
     _assert_instrument_refusal(code, out, "KeyError")
-    assert "at unknown" in out, out
+    assert "at unknown (naming the frames failed: RuntimeError)" in out, out
 
 
 def test_a_refusal_with_no_usable_stderr_still_exits_2(

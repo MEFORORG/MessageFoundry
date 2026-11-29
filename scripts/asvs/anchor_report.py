@@ -123,10 +123,9 @@ class AnchorOutcome:
 #: THE DISCLOSURE RULE, stated once where the type is defined. The ASVS VOCABULARY is public: anchor,
 #: scorecard, verifier, stale. The CONTENT is not. A path-to-requirement map enumerates what is
 #: covered over a closed domain, so publishing it hands out the gaps by subtraction. This module
-#: therefore reports COUNTS and FILE PATHS (and, on a refusal, an exception's class and the code
-#: locations it failed at) and never a requirement identifier, a verdict, or a
-#: coverage figure -- and there is deliberately no flag to opt back in, because the safe place to read
-#: per-row detail is the verifier, run where the record lives.
+#: therefore never reports a requirement identifier, a verdict, or a coverage figure -- and there is
+#: deliberately no flag to opt back in, because the safe place to read per-row detail is the
+#: verifier, run where the record lives.
 #:
 #: THE RULE COVERS ERROR PATHS, which is where output stops being reviewed and where this module has
 #: already lost it once. See :func:`_refuse_unreadable`.
@@ -322,10 +321,12 @@ def _refuse_unreadable(scorecard: Path, exc: BaseException) -> int:
     )
 
 
-#: How many frames a refusal names. Past it, the two outermost (``main`` and ``_measure``) and the
-#: innermost rest are kept, so a deep stdlib tail cannot push this module's own frames out and a
-#: deep stack cannot flood the log.
+#: How many frames a refusal names, and how many of them are the outermost. Past the bound the
+#: refusal keeps the outermost (``main`` and ``_measure``), a count of the frames it dropped, and
+#: the innermost rest, so a deep stack cannot flood the log. Frames of this module between the two
+#: ends are dropped with the rest.
 _FRAMES_NAMED = 8
+_ENTRY_FRAMES = 2
 
 
 def _where(exc: BaseException) -> str:
@@ -336,8 +337,9 @@ def _where(exc: BaseException) -> str:
     about the defect. Read from the frames directly rather than through ``traceback.extract_tb``,
     which obeys ``sys.tracebacklimit`` (``0`` would name nothing) and reads every source line.
     """
-    # THIS RUNS INSIDE THE LAST-RESORT GUARD, so it must not raise: an exception here would escape
-    # main and exit 1, the findings code, which is the inversion the guard exists to prevent.
+    # THIS RUNS INSIDE THE LAST-RESORT GUARD, so it must not raise. An exception here would escape
+    # main: exit 1, the findings code, and a chained traceback that prints the ORIGINAL exception's
+    # message, which the refusal withholds, to the public log.
     try:
         names = [
             f"{Path(frame.f_code.co_filename).name}:{frame.f_code.co_name}:"
@@ -345,10 +347,12 @@ def _where(exc: BaseException) -> str:
             for frame, lineno in traceback.walk_tb(exc.__traceback__)
         ]
         if len(names) > _FRAMES_NAMED:
-            names = [*names[:2], "...", *names[2 - _FRAMES_NAMED :]]
+            kept_inner = _FRAMES_NAMED - _ENTRY_FRAMES
+            dropped = len(names) - _FRAMES_NAMED
+            names = [*names[:_ENTRY_FRAMES], f"... ({dropped} more)", *names[-kept_inner:]]
         return " > ".join(names) or "unknown"
-    except Exception:
-        return "unknown"
+    except Exception as naming_exc:
+        return f"unknown (naming the frames failed: {type(naming_exc).__name__})"
 
 
 def _refuse_unfinished(exc: BaseException) -> int:
@@ -482,7 +486,7 @@ def main(argv: list[str] | None = None) -> int:
         # BROAD for the reason the read boundary in _measure is: at least a missing or hung git, a
         # cited file that will not open and a console that cannot encode the report land here, and
         # each would otherwise be a traceback and exit 1, a finding nobody measured. A defect in
-        # this module lands here too, which is why the refusal names the failing frames.
+        # this module lands here too; see _refuse_unfinished.
         return _refuse_unfinished(exc)
 
 
