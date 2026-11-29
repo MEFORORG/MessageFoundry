@@ -2766,6 +2766,11 @@ class _Reading:
     attr_stores: frozenset[str] = frozenset()
     #: Whether either source calls anything named ``setattr``, ``delattr`` or ``__setattr__``.
     any_setattr: bool = False
+    #: Whether to read an accessor reached through another name (``@Base.x.setter``) as origin/main
+    #: did: not compared, leaving the name bound as it was before it. :func:`_screen_mutation`
+    #: reads a second time this way, so that no mutation passes that such a reading refuses
+    #: (BACKLOG #5590).
+    legacy_accessors: bool = False
     #: At least some of the names whose origin at a def may not be the one this reading resolves:
     #: those the loops enclosing the statement being read may bind (:func:`_loop_bound`), and those
     #: any function declares ``global``, which a call may rebind at any point. A name rebound
@@ -2970,6 +2975,8 @@ def _is_accessor(
         for d in decorators
         if isinstance(d.value, ast.Attribute) and d.value.attr == node.name
     ]
+    if reached and reading.legacy_accessors:
+        return True
     if reached:
         for base in reached:
             if _not_a_property(base, node.name, state, outer, reading):
@@ -3522,6 +3529,32 @@ def _attr_stores(*trees: ast.Module) -> tuple[frozenset[str], bool]:
     return frozenset(names), calls
 
 
+def _read_both(
+    source: ast.Module, mutation: ast.Module, *, legacy_accessors: bool = False
+) -> tuple[_Reading, tuple[_ScopeState, _ScopeState] | None]:
+    """The :class:`_Reading` of `source` then `mutation` appended to it, with the two final module
+    scopes, or ``None`` for them and an empty reading where the walk ran out of stack."""
+    reading = _Reading(
+        loop_bound=frozenset(
+            name
+            for tree in (source, mutation)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Global)
+            for name in node.names
+        ),
+        legacy_accessors=legacy_accessors,
+    )
+    reading.attr_stores, reading.any_setattr = _attr_stores(source, mutation)
+    try:
+        live = _run_block(source.body, _ScopeState(), reading, generous=True)
+        return reading, (live, _run_block(mutation.body, live, reading))
+    except RecursionError:
+        # Nesting deeper than the interpreter's stack (a long ``elif`` chain). The second check only
+        # adds refusals, so it is skipped, and the first compares no decorators, since the walk
+        # stopped before reading them all.
+        return _Reading(), None
+
+
 def _screen_mutation(a: Absence, cell_id: str, target: Path, findings: Findings) -> bool:
     """Refuse a mutation that would redden the observable for a reason other than the change it
     claims. ``False`` means refused, and a PROVE-ERROR has been recorded.
@@ -3538,6 +3571,9 @@ def _screen_mutation(a: Absence, cell_id: str, target: Path, findings: Findings)
     ``class``, such as an import under ``try:`` with a fallback ``def`` (:func:`_scope_mismatch`).
     Before either, a mutation is refused where the second check's reading records one of its defs
     as decorated as an accessor of a binding it sees is not a property (:func:`_is_accessor`).
+    Where that reading holds an accessor reached through another name, the second check runs again
+    on a reading that leaves such an accessor uncompared, as origin/main did
+    (:attr:`_Reading.legacy_accessors`), and that refusal stands too.
 
     A REFUSAL IS PROBLEM-ONLY: it appends a PROVE-ERROR and increments NO counter, which is why the
     accounting identity on :class:`Findings` still closes. That was a choice between three options and
@@ -3565,26 +3601,7 @@ def _screen_mutation(a: Absence, cell_id: str, target: Path, findings: Findings)
         # The TARGET does not parse. Not this claim's defect, and not something to refuse it over --
         # leave it to execution, where the baseline will already be red and fail closed.
         return True
-    reading = _Reading(
-        loop_bound=frozenset(
-            name
-            for tree in (source, mutation)
-            for node in ast.walk(tree)
-            if isinstance(node, ast.Global)
-            for name in node.names
-        ),
-    )
-    reading.attr_stores, reading.any_setattr = _attr_stores(source, mutation)
-    walked: tuple[_ScopeState, _ScopeState] | None
-    try:
-        live = _run_block(source.body, _ScopeState(), reading, generous=True)
-        walked = live, _run_block(mutation.body, live, reading)
-    except RecursionError:
-        # Nesting deeper than the interpreter's stack (a long ``elif`` chain). The second check only
-        # adds refusals, so it is skipped, and the first compares no decorators, since the walk
-        # stopped before reading them all.
-        walked = None
-        reading = _Reading()
+    reading, walked = _read_both(source, mutation)
     broken = [
         node
         for node in ast.walk(mutation)
@@ -3617,6 +3634,21 @@ def _screen_mutation(a: Absence, cell_id: str, target: Path, findings: Findings)
         mismatch = _scope_mismatch(
             walked[1].defs, walked[0].defs, "", a.mutation_path, reading, method=False
         )
+    if mismatch is None and walked is not None and reading.accessors:
+        # An accessor reached through another name replaces the binding it decorates and is
+        # compared only by whether it binds a property, so the getter it replaced is not compared.
+        # Read again as origin/main did, where it replaced nothing, and refuse what that refuses:
+        # at least a getter plain attribute access cannot call (BACKLOG #5590).
+        legacy, legacy_walked = _read_both(source, mutation, legacy_accessors=True)
+        if legacy_walked is not None:
+            mismatch = _scope_mismatch(
+                legacy_walked[1].defs,
+                legacy_walked[0].defs,
+                "",
+                a.mutation_path,
+                legacy,
+                method=False,
+            )
     if isinstance(mismatch, _OuterClause):
         findings.problems.append(
             f"{cell_id}: absence claim PROVE-ERROR — the mutation {mismatch}. {mismatch.tail}"

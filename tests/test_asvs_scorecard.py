@@ -2823,6 +2823,35 @@ def test_prove_absences_screen_reads_an_inherited_accessor_as_binding_a_property
     assert _refused("class C(C):\n    def x(self): ...\n", live, tmp_path)
 
 
+_ACCESSOR_BASE = "class B:\n    @property\n    def x(self):\n        return 1\n\n\n"
+_ACCESSOR_SETTER = "    @B.x.setter\n    def x(self, v):\n        pass\n"
+
+
+@pytest.mark.parametrize(
+    "getter",
+    ["    @property\n    def x(self):\n        return 1\n", "    def x(self):\n        return 1\n"],
+    ids=["property-getter", "plain-def"],
+)
+def test_prove_absences_compares_the_getter_an_inherited_accessor_replaces(
+    tmp_path: Path, getter: str
+) -> None:
+    """End to end: a live ``class C(B)`` binds ``x`` and then ``@B.x.setter def x``, and the
+    mutation redefines ``x`` as a property whose getter plain attribute access cannot call, so the
+    observable goes red on the TypeError, not on a reintroduction. Origin/main read the accessor as
+    binding nothing, compared the mutation with the getter, and refused it. Reading the accessor as
+    replacing that getter, compared only by whether each binds a property, recorded a proof for
+    both live getters, as the Lander's hold on PR 3458 found. BACKLOG #5590."""
+    _module(tmp_path, "props.py", _ACCESSOR_BASE + "class C(B):\n" + getter + _ACCESSOR_SETTER)
+    _obs_test(
+        tmp_path, "test_props.py", "from props import C\n\n\ndef test_x():\n    assert C().x == 1\n"
+    )
+    mutation = "class C(C):\n    @property\n    def x(self, extra):\n        return 1\n"
+    claim = _live_claim(mutation, "props.py", "test_props.py::test_x")
+    findings = prove_absences([claim], tmp_path)
+    assert findings.proved_absences == 0
+    assert any("PROVE-ERROR" in p for p in findings.problems), findings.problems
+
+
 def test_prove_absences_screen_accepts_an_accessor_it_cannot_read_as_not_a_property(
     tmp_path: Path,
 ) -> None:
