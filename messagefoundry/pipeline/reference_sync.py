@@ -103,12 +103,11 @@ class ReferenceStatementTimedOut(ReferenceSyncError):
 
 
 class ReferenceStatementStillRunning(ReferenceSyncError):
-    """A ``DatabaseRef`` sync was not started: a call an earlier sync of the set abandoned at its
-    wall-clock bound, at least its statement, its cursor close or the ``cursor()`` call, has not
-    returned yet, or the close job that waits for it, the connection's discard or the cursor
-    close, has not ended (BACKLOG #5891). Nothing was dialled, and the last-good snapshot keeps
-    serving. What clears it, at least: that close job ending, the set pointed at another login,
-    server or database, and an engine restart."""
+    """A ``DatabaseRef`` sync was not started: the engine's close job for a call an earlier sync of
+    the set and login left running on its connection has not ended (BACKLOG #5891; the cap is
+    stated in docs/CONNECTIONS.md, *The statement timeout*). Nothing was dialled, and the
+    last-good snapshot keeps serving. What clears it, at least: that close job ending, the set
+    pointed at another login, server or database, and an engine restart."""
 
 
 class ReferenceStatementTimeoutRefused(ReferenceSyncError):
@@ -356,22 +355,12 @@ async def _load_database_source(
     **A statement past its wall-clock bound is cancelled, then its connection discarded** (BACKLOG
     #5891, decided under the owner's delegation of 2026-11-29). The cancel is ``SQLCancel``, which
     a driver may ignore; the discard closes the connection once the abandoned call returns, and
-    never lends it again. ``abandoned`` caps such calls at one per set and login: it holds, keyed as
-    ``probed`` is, the future of the close job
-    (:func:`~messagefoundry.transports.database._close_and_release`'s ``settles``) of each sync
-    the bound abandoned, and a sync of that set while one is not done is refused before anything
-    is dialled, as :class:`ReferenceStatementStillRunning`. That job runs only after the abandoned
-    call, and any cancel against it, has returned. Where the bound fired in the statement or the
-    ``cursor()`` call, the job is the discard, cursor and connection close both. Where it fired in
-    the cursor close, the connection is not discarded: the job is that cursor close, and the
-    connection, returned open to its pool, which the sync closes, is closed after the cap has let
-    go. The cap is recorded whenever the bound fires in the statement or its cursor close,
-    whatever then ends the sync: its ``TimeoutError``, a ``BaseException`` from the cancel's
-    start, or an outside cancel that lands once the bound has fired. It is not recorded, at
-    least: where no close job starts (``settles`` names where), or starting one raises; for a
-    call an outside cancel abandons before the bound fires, such as an engine stop mid-statement;
-    and where ``abandoned`` is ``None``. Two syncs already running when both reach the bound can
-    each leave one."""
+    never lends it again. ``abandoned`` is the cap on calls a sync leaves running, which
+    docs/CONNECTIONS.md, *The statement timeout*, states once, with the paths where none is
+    recorded; ``None`` records none. It holds, keyed as ``probed`` is, each close job's future
+    (:func:`~messagefoundry.transports.database._close_and_release`'s ``settles``) still pending
+    when the sync's close returned, and a sync of that set while one is pending is refused before
+    anything is dialled, as :class:`ReferenceStatementStillRunning`."""
     from messagefoundry.transports.database import (
         LoginRoleVerdict,
         _apply_statement_timeout,
@@ -427,16 +416,15 @@ async def _load_database_source(
     # What names the set and its login, never the password, so the remembered key holds no
     # credential; a set re-pointed at another login, server or database is a new key.
     probe_key = (str(name),) + tuple(str(settings.get(k, "")) for k in _LOGIN_KEYS)
-    # BACKLOG #5891: at most one abandoned call per set. Read before the pool is made, so a refusal
-    # dials nothing and opens no second session beside the one still running.
+    # BACKLOG #5891: the cap docs/CONNECTIONS.md, *The statement timeout*, states. Read before the
+    # pool is made, so a refusal dials nothing and opens no second session beside the one running.
     if abandoned is not None:
         _prune_abandoned(abandoned)
         if probe_key in abandoned:
             raise ReferenceStatementStillRunning(
-                f"{where}a call an earlier sync abandoned at its statement_timeout has not"
-                " returned, or its connection's close has not ended; not synced until that close"
-                " ends, the set is pointed at another login, server or database, or the engine"
-                " restarts"
+                f"{where}the close of a call an earlier sync left running on its connection has"
+                " not ended; not synced until that close ends, the set is pointed at another"
+                " login, server or database, or the engine restarts"
             )
     pool = await _make_pool(
         dsn,
@@ -548,16 +536,13 @@ async def _load_database_source(
                                 pool, conn, cur, discard=discard, settles=closing
                             )
                         finally:
-                            # BACKLOG #5891: expired in the statement or in its cursor close, a
-                            # call may still run on the connection, so its close job counts
-                            # against the cap until it has ended. Read here rather than in the
-                            # TimeoutError handler below, which a BaseException from the cancel
-                            # start, or an outside cancel that lands once the deadline has
-                            # fired, would skip. Nothing awaits after this inside the bound,
-                            # so a deadline that has not fired by now cannot fire in the
-                            # statement or its close.
-                            if abandoned is not None and closing and deadline.expired():
-                                abandoned.setdefault(probe_key, []).extend(closing)
+                            # BACKLOG #5891: a close job still pending here waits on a call
+                            # still running on the connection, whatever abandoned it, so it
+                            # counts against the cap until it has ended. docs/CONNECTIONS.md,
+                            # *The statement timeout*, states the cap and where none is recorded.
+                            pending = [f for f in closing if not f.done()]
+                            if abandoned is not None and pending:
+                                abandoned.setdefault(probe_key, []).extend(pending)
         except TimeoutError:
             if not deadline.expired():
                 raise
@@ -580,7 +565,7 @@ async def _load_database_source(
 
 
 def _prune_abandoned(abandoned: dict[tuple[str, ...], list[asyncio.Future[Any]]]) -> None:
-    """Drop from ``abandoned`` every call that has returned, and any future of a loop that is not
+    """Drop from ``abandoned`` every close job that has ended, and any future of a loop that is not
     the running one, whose call nothing here can still wait on; then every key left empty."""
     loop = asyncio.get_running_loop()
     for key in list(abandoned):
@@ -703,8 +688,8 @@ class ReferenceSyncRunner:
         self._unsupported: set[str] = set()
         # BACKLOG #2617: each DATABASE set's login is role-probed once per DSN, not every pass.
         self._roles_probed: set[tuple[str, ...]] = set()
-        # BACKLOG #5891: by set and login, the calls a DATABASE sync abandoned at its wall-clock
-        # bound, until they return; a sync of that set is refused meanwhile rather than abandon more.
+        # BACKLOG #5891: by set and login, the close jobs of calls a DATABASE sync left running,
+        # until they end; the cap docs/CONNECTIONS.md, *The statement timeout*, states.
         self._abandoned_calls: dict[tuple[str, ...], list[asyncio.Future[Any]]] = {}
         # BACKLOG #5892: load start order, the last start each set has written, and a per-set lock
         # held across the check and the write only, so a wedged source read holds nothing.

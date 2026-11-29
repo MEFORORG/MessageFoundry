@@ -2755,25 +2755,34 @@ A `DatabaseRef(...)` reference sync reads a partner database too, so it gets the
   call with `SQLCancel`; it issues none at least during the `cursor()` call or the cursor close.
   A driver may ignore the cancel, so the abandoned call can still keep its connection, server
   session and worker threads until it returns, and a cancel that never returns holds them too,
-  even after the statement has; either can also hold an engine stop. Any call abandoned at the
-  bound, the cursor close's included, counts against a cap of one per set and the login keys the
-  role probe remembers (at least server, port, database, auth and username). The cap holds until
-  the engine's close job for that call has ended, which runs only after the call, and any cancel
-  against it, has returned: until then each sync of that set fails as
+  even after the statement has; either can also hold an engine stop.
+  **The abandoned-call cap, stated here once.** A sync that ends while a call of its statement,
+  from the `cursor()` call to the cursor close, is still running on its connection records the
+  engine's close job for that call, whatever ended the sync: the wall-clock bound, an interrupt
+  raised while the cancel starts, or an engine stop, a reload or another outside cancel, before
+  the bound or after it. That job runs only after the call, and any cancel against it, has
+  returned. Until it has ended, each sync of that set and login (the login keys the role probe
+  remembers: at least server, port, database, auth and username) fails as
   `ReferenceStatementStillRunning` before anything is dialled, and the last-good snapshot keeps
-  serving. Where the bound fired in the statement, that job is the discard, so the cap covers
-  the connection's close. Where it fired in the cursor close, the connection is not discarded:
-  the job is that cursor close, and the connection, returned open to its pool, which the sync
-  closes, is closed after the cap has let go, so a close that hangs there is not held by the
-  cap. A call that never returns holds the set so until an engine restart, or until the set is
-  pointed at another login, server or database, which the cap does not hold. The cap is taken
-  whenever the bound fires in the statement or its cursor close, whatever then ends the sync:
-  the timeout, an interrupt raised while the cancel starts, or an engine stop or other outside
-  cancel that lands once the bound has fired. It is not taken, at least: where no close job
-  could be started, or starting one failed; for a call an outside cancel, such as an engine stop
-  or reload, abandons before the bound fires. Two syncs of one
-  set already running when both reach the bound can each leave one, at least on a reload that
-  overlaps a pass. The login role
+  serving. A call that never returns holds the set so until an engine restart, or until the set
+  is pointed at another login, server or database, which the cap does not hold. Where the
+  connection was discarded, as where the bound fired in the statement, the job is the discard,
+  so the cap covers the connection's close. Where it was not, as where the bound fired in the
+  cursor close or an outside cancel landed before the bound, the job is the cursor close, with a
+  rollback in the second case, and the connection, returned open to its pool, which the
+  sync closes, is closed after the cap has let go, so a close that hangs there is not held by the
+  cap. So a set and login holds at most one such call, except on these paths, where no cap is
+  recorded:
+  - No close job starts: on a connection the engine could not put a call gate on, which is
+    logged at ERROR, the call is left running with its handle dropped; or the pool's executor is
+    shut down.
+  - Starting the close job raises.
+  - Two syncs of one set already running when both leave a call behind can each leave one, since
+    each passed the check before either recorded, at least on a reload that overlaps a pass.
+  - A call outside the statement is not under the cap: the login role probe's, and the one that
+    sets the statement timeout, which an outside cancel can abandon.
+
+  The login role
   probe that runs before the statement is not under the wall-clock bound; it runs at least on a
   set's first sync, after its login, server or database changes, and on each pass after a probe
   that did not run. On a pool the engine could not track, the pool

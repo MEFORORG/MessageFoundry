@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """BACKLOG #5891: a ``DatabaseRef`` statement past its wall-clock bound is cancelled, its connection
-discarded, and a set holds at most one such abandoned call.
+discarded, and a call a sync leaves running is capped as docs/CONNECTIONS.md, *The statement
+timeout*, states.
 
 Decided under the owner's delegation of 2026-11-29 (decision d20261129T034309483-3f6d80). Before
 this, the bound abandoned the statement and nothing more: the call ran on, its connection went back
@@ -453,3 +454,36 @@ async def test_an_outside_cancel_once_the_bound_has_fired_still_holds_the_cap(
     rig.release.set()
     assert await wait_until(lambda: bool(rig.pools[0].back_closed)), rig.log
     assert rig.pools[0].back_closed == [True], "the connection was not discarded"
+
+
+async def test_an_outside_cancel_before_the_bound_still_holds_the_cap(
+    monkeypatch: pytest.MonkeyPatch, rig: _Rig
+) -> None:
+    """Red at c598550783c: the cap was recorded only where the deadline had fired, so an outside
+    cancel, such as an engine stop or a reload, landing in the statement before the bound left
+    the call running on its connection with nothing recorded, and the next sync dialled a second
+    pool beside it. Now the cap is keyed on the close job still pending, whatever ended the sync."""
+    _serve(monkeypatch, rig, honours_cancel=False)
+    abandoned: _Abandoned = {}
+    sync = asyncio.ensure_future(
+        _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned)
+    )
+    assert await asyncio.to_thread(rig.started.wait, WAIT), "the statement never started"
+    sync.cancel()
+    await asyncio.wait([sync], timeout=WAIT)
+    assert sync.cancelled(), "the outside cancel did not end the sync"
+    assert "execute:end" not in rig.log, "the arm is vacuous: the statement had returned"
+    assert "cursor.cancel:start" not in rig.log, "the bound fired: this is not the outside case"
+    assert sum(map(len, abandoned.values())) == 1, "the abandoned call was not held by the cap"
+    with pytest.raises(ReferenceStatementStillRunning):
+        await _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned)
+    assert len(rig.pools) == 1, "a sync dialled a second pool beside the call still running"
+    rig.release.set()
+    (held,) = abandoned.values()
+    await asyncio.wait_for(held[0], WAIT)
+    assert await wait_until(lambda: bool(rig.pools[0].back_closed)), rig.log
+    assert (
+        await _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned)
+        == {}
+    )
+    assert len(rig.pools) == 2
