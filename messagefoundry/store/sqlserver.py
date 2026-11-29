@@ -14673,12 +14673,20 @@ class SqlServerStore(ServerCipherWalk):
         """Re-queue dead-lettered outbound deliveries (optionally scoped), reverting each affected
         message from ``error`` to ``routed``. Mirrors :meth:`MessageStore.replay_dead`.
 
-        Rows whose body retention has ERASED are excluded (:data:`_REPLAYABLE_BODY`, BACKLOG #1560).
-        The predicate lives in the shared ``clause`` so it reaches BOTH the ``SELECT DISTINCT`` that
-        computes the affected message set and the UPDATE: guarding only the write would revert a purged
-        message from ``ERROR`` to ``ROUTED`` with nothing re-queued. It binds no parameter, so it does
-        not disturb the positional ``?`` order ``params`` depends on. The pass-through marker exclusion
-        (:data:`_NOT_PT_MARKER`, BACKLOG #1580) rides the same ``clause`` for the same reason."""
+        Rows whose body retention has ERASED are excluded (:data:`_REPLAYABLE_BODY`, BACKLOG #1560),
+        and so is a pass-through marker (:data:`_NOT_PT_MARKER`, BACKLOG #1580). Both bind no
+        parameter, so they do not disturb the positional ``?`` order ``params`` depends on.
+
+        BACKLOG #5731: ONE UPDATE re-queues the rows, and the affected messages are the ones its
+        OUTPUT rowset names, so a row another writer changed after it was read (at least another
+        replay or a retention erase) is neither re-queued nor counted, and its message is not
+        reverted. The count is that rowset too, never ``cursor.rowcount``, which ``SET NOCOUNT ON``
+        would turn to -1. The row locks come first, through the UPDATE, then the finalize applocks in
+        canonical order, then each message's status, the order the other writers take them. Under
+        the applock no finalizer that read the queue before this commit can write a terminal status
+        over the ``routed`` written here. The UPDATE locks its rows in scan order, not ``seq`` order,
+        so a writer that locks several of the same rows in another order can deadlock it, and SQL
+        Server then rolls one of the two back (error 1205)."""
         audit = require_mutation_audit(audit, "store.replay_dead")  # BACKLOG #5069
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", f"({_REPLAYABLE_BODY})", f"({_NOT_PT_MARKER})"]
@@ -14695,19 +14703,16 @@ class SqlServerStore(ServerCipherWalk):
             try:
                 async with self._cursor(conn) as cur:
                     await cur.execute(
-                        f"SELECT DISTINCT message_id FROM queue WHERE {clause}", tuple(params)
-                    )
-                    message_ids = [r[0] for r in await cur.fetchall()]
-                    if not message_ids:
-                        await self._append_operator_audit(cur, written, audit, 0)
-                        await self._commit(conn)
-                        return 0
-                    await cur.execute(
                         "UPDATE queue SET status=?, attempts=0, worker_deaths=0, next_attempt_at=?,"
-                        f" last_error=NULL, updated_at=? WHERE {clause}",
+                        " last_error=NULL, updated_at=? OUTPUT inserted.message_id"
+                        f" WHERE {clause}",
                         (OutboxStatus.PENDING.value, now, now, *params),
                     )
-                    count = cur.rowcount
+                    requeued = await cur.fetchall()
+                    count = len(requeued)
+                    message_ids = sorted({r[0] for r in requeued})
+                    if message_ids:
+                        await self._lock_finalize_batch(cur, message_ids)
                     for message_id in message_ids:
                         await cur.execute(
                             "UPDATE messages SET status=?, error=NULL WHERE id=? AND status=?",
@@ -14716,14 +14721,14 @@ class SqlServerStore(ServerCipherWalk):
                         await self._event(
                             cur, message_id, "replayed", None, "dead-letter replay", now
                         )
-                    await self._append_operator_audit(cur, written, audit, int(count))
+                    await self._append_operator_audit(cur, written, audit, count)
                     await self._commit(conn)
             except Exception:
                 # BACKLOG #2624: the transaction may hold the audit applock and an
                 # audit row. After the cursor closes, so a detached close cannot race it.
                 await self._rollback_or_discard(conn)
                 raise
-        return int(count)
+        return count
 
     async def cancel_queued(
         self,

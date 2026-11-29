@@ -19013,13 +19013,17 @@ class MessageStore:
             where.append("destination_name=?")
             params.append(destination_name)
         clause = " AND ".join(where)
-        async with AuditedWrite(now) as written, _writer_guard(self._db, self._lock):
+        # BEGIN IMMEDIATE (BACKLOG #5731): the SELECT names the messages the status writes and
+        # events go to, so a writer in another process must not change one of the rows it read, at
+        # least by a replay or a retention erase, before the UPDATE. The asyncio lock covers only
+        # this process, and the SELECT used to run before any transaction began.
+        async with AuditedWrite(now) as written, _writer_txn(self._db, self._lock, immediate=True):
             cur = await self._db.execute(
                 f"SELECT DISTINCT message_id FROM queue WHERE {clause}", tuple(params)
             )
             message_ids = [r["message_id"] for r in await cur.fetchall()]
             if not message_ids:
-                await self._commit_operator_noop(written, audit, 0)
+                await self._close_operator_noop_txn(written, audit, 0, now)
                 return 0
             # All-or-nothing, matching the SQL Server backend's atomicity.
             upd = await self._db.execute(
@@ -19088,14 +19092,7 @@ class MessageStore:
             cur = await self._db.execute(query, tuple(params))
             rows = list(await cur.fetchall())
             if not rows:
-                # The audit row commits in this transaction. With none, close it without a commit,
-                # which would count a transaction that wrote nothing.
-                noop_audits = operator_audits(audit, 0)
-                if noop_audits:
-                    written.add(noop_audits, await self._append_audits(noop_audits, now=now))
-                    await self._commit()
-                else:
-                    await self._db.rollback()
+                await self._close_operator_noop_txn(written, audit, 0, now)
                 return 0
             if top_only:
                 where.append("id=?")
@@ -20295,6 +20292,19 @@ class MessageStore:
         that fails rolls the mutation back with it. ``written`` tees the row once the commit lands."""
         audits = operator_audits(audit, result)
         written.add(audits, await self._append_audits(audits, now=written.now))
+
+    async def _close_operator_noop_txn[R](
+        self, written: AuditedWrite, audit: OperatorAudit[R], result: R, now: float
+    ) -> None:
+        """:meth:`_commit_operator_noop` for a block inside :func:`_writer_txn`, whose ``BEGIN`` has
+        already opened the transaction. The audit row, if any, commits in it. With none, it closes
+        without a commit, which would count a transaction that wrote nothing."""
+        noop_audits = operator_audits(audit, result)
+        if noop_audits:
+            written.add(noop_audits, await self._append_audits(noop_audits, now=now))
+            await self._commit()
+        else:
+            await self._db.rollback()
 
     async def _commit_operator_noop[R](
         self, written: AuditedWrite, audit: OperatorAudit[R], result: R

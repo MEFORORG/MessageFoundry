@@ -9431,37 +9431,34 @@ class PostgresStore(ServerCipherWalk):
         ``pending`` with attempts reset, revert each affected message from ``error`` to ``routed``.
         Scoped to ``stage='outbound'`` to match the dead-letter view. Returns rows requeued.
 
-        Rows whose body retention has ERASED are excluded (:data:`_REPLAYABLE_BODY`, BACKLOG #1560).
-        Unlike the SQLite and SQL Server backends this spells its two statements out separately, so the
-        predicate is written TWICE on purpose: the affected message set comes from the ``SELECT
-        DISTINCT``, and guarding only the UPDATE would revert a purged message from ``ERROR`` to
-        ``ROUTED`` with nothing re-queued. ``tests/test_replay_erased_body_scope.py`` pins both. The
-        pass-through marker exclusion (:data:`_NOT_PT_MARKER`, BACKLOG #1580) is written twice for the
-        same reason, and the same file pins it. ``audit``'s row commits with the replay, zero
-        included (BACKLOG #2624)."""
+        Rows whose body retention has ERASED are excluded (:data:`_REPLAYABLE_BODY`, BACKLOG #1560),
+        and so is a pass-through marker (:data:`_NOT_PT_MARKER`, BACKLOG #1580). ``audit``'s row
+        commits with the replay, zero included (BACKLOG #2624).
+
+        BACKLOG #5731: ONE statement picks, locks and re-queues the rows, and the affected messages
+        are the ones its ``RETURNING`` names, so a row another writer changed after the pick read it
+        (at least another replay or a retention erase) is neither re-queued nor counted, and its
+        message is not reverted. The row locks are taken in ``seq`` order, then the finalize locks in
+        canonical order, then each message's status, the order the other writers take them. Under the
+        finalize lock no finalizer that read the queue before this commit can write a terminal status
+        over the ``routed`` written here. Pinned to READ COMMITTED, as the finalizer's is, because the
+        locked read re-checks each row a concurrent writer committed and the later statements wait on
+        those locks (BACKLOG #5674)."""
         audit = require_mutation_audit(audit, "store.replay_dead")  # BACKLOG #5069
         now = time.time() if now is None else now
-        async with AuditedWrite(now) as written, self._timed_acquire() as conn, conn.transaction():
-            ids = await conn.fetch(
-                "SELECT DISTINCT message_id FROM queue WHERE stage=$1 AND status=$2"
-                " AND ($3::text IS NULL OR channel_id=$3)"
-                f" AND ($4::text IS NULL OR destination_name=$4) AND ({_REPLAYABLE_BODY})"
-                f" AND {_NOT_PT_MARKER}",
-                Stage.OUTBOUND.value,
-                OutboxStatus.DEAD.value,
-                channel_id,
-                destination_name,
-            )
-            message_ids = [r["message_id"] for r in ids]
-            if not message_ids:
-                await self._append_operator_audit(conn, written, audit, 0)
-                return 0
-            result = await conn.execute(
-                "UPDATE queue SET status=$1, attempts=0, worker_deaths=0, next_attempt_at=$2,"
-                " last_error=NULL, updated_at=$2 WHERE stage=$3 AND status=$4"
+        async with (
+            AuditedWrite(now) as written,
+            self._timed_acquire() as conn,
+            conn.transaction(isolation=_FINALIZE_ISOLATION),
+        ):
+            rows = await conn.fetch(
+                "WITH picked AS (SELECT id FROM queue WHERE stage=$3 AND status=$4"
                 " AND ($5::text IS NULL OR channel_id=$5)"
                 f" AND ($6::text IS NULL OR destination_name=$6) AND ({_REPLAYABLE_BODY})"
-                f" AND {_NOT_PT_MARKER}",
+                f" AND {_NOT_PT_MARKER} ORDER BY seq FOR UPDATE)"
+                " UPDATE queue SET status=$1, attempts=0, worker_deaths=0, next_attempt_at=$2,"
+                " last_error=NULL, updated_at=$2 FROM picked WHERE queue.id = picked.id"
+                " RETURNING queue.message_id",
                 OutboxStatus.PENDING.value,
                 now,
                 Stage.OUTBOUND.value,
@@ -9469,7 +9466,9 @@ class PostgresStore(ServerCipherWalk):
                 channel_id,
                 destination_name,
             )
-            count = _rowcount(result)
+            message_ids = sorted({r["message_id"] for r in rows})
+            if message_ids:
+                await self._lock_finalize_batch(conn, message_ids)
             for message_id in message_ids:
                 await conn.execute(
                     "UPDATE messages SET status=$1, error=NULL WHERE id=$2 AND status=$3",
@@ -9478,8 +9477,8 @@ class PostgresStore(ServerCipherWalk):
                     MessageStatus.ERROR.value,
                 )
                 await self._event(conn, message_id, "replayed", None, "dead-letter replay", now)
-            await self._append_operator_audit(conn, written, audit, count)
-        return count
+            await self._append_operator_audit(conn, written, audit, len(rows))
+        return len(rows)
 
     async def cancel_queued(
         self,
