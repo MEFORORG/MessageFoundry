@@ -55,6 +55,7 @@ from messagefoundry.redaction import (
     safe_text,
     safe_text_bound,
 )
+from messagefoundry.secretscrub import dsn_readings_as_before_batch_20010
 
 __all__ = [
     "AuditObserver",
@@ -327,6 +328,8 @@ def _bounded_detail(kept: str, note: str, old: str) -> str:
 def _scrub_field(value: str, *, detail: bool = False) -> str: ...
 @overload
 def _scrub_field(value: None, *, detail: bool = False) -> None: ...
+# The readings compared here read the DSN passes as before batch 20010; the function says why.
+@dsn_readings_as_before_batch_20010()
 def _scrub_field(value: str | None, *, detail: bool = False) -> str | None:
     """One tee field, scrubbed by the handlers' text passes before ``json.dumps`` escapes a C0
     control in it (BACKLOG #3045). A value the scrub finds no C0 control in, within the window
@@ -428,6 +431,8 @@ def _log_line_fault(exc: Exception) -> None:
         )
 
 
+# Its sink readings of both lines read the DSN passes as before batch 20010, as _scrub_field's do.
+@dsn_readings_as_before_batch_20010()
 def _tee_line(
     before: dict[str, object],
     after: dict[str, object],
