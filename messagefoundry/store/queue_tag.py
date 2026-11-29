@@ -62,6 +62,8 @@ __all__ = [
     "QUEUE_TAG_CAUSES",
     "QUEUE_TAG_FAILED_ACTION",
     "TRANSIENT_OPEN_BACKOFF_SECONDS",
+    "UNOPENABLE_NOT_WRITTEN_OUTCOME",
+    "UNOPENABLE_WRITE_FAILED_OUTCOME",
     "QueueOpenFault",
     "fault_text",
     "no_verdict_fault",
@@ -74,6 +76,8 @@ __all__ = [
     "alert_queue_tag_failure",
     "is_tag_failure",
     "is_transient_open_failure",
+    "log_unopenable",
+    "log_unopenable_write_failed",
     "open_queue_cell",
     "queue_payload_aad",
     "queue_row_aad",
@@ -664,9 +668,12 @@ UNOPENABLE_NOT_WRITTEN_OUTCOME: Final = (
     "was not settled by this call: it was already settled or gone, or the epoch fence rolled the"
     " write back"
 )
-#: The ``outcome`` a queue-tag report carries when the dead-letter write itself raised; the row
-#: is retried (BACKLOG #5735).
-UNOPENABLE_WRITE_FAILED_OUTCOME: Final = "could not be written as a dead letter, and is retried"
+#: The ``outcome`` a queue-tag report carries when the dead-letter write itself raised. The claim
+#: keeps the row from being delivered past: a set-aside retries it, and ``claim_fifo_heads`` hands
+#: it to the T17 policy, which may stop the lane (BACKLOG #5735).
+UNOPENABLE_WRITE_FAILED_OUTCOME: Final = (
+    "could not be written as a dead letter, and is held back from delivery"
+)
 
 
 def unopenable_log_text(exc: BaseException) -> str:

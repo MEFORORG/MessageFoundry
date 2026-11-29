@@ -5409,6 +5409,10 @@ class PostgresStore(ServerCipherWalk):
                 # same transaction — crash before commit leaves no metadata; a re-run re-derives it.
                 if meta_ops:
                     merged = merge_user_metadata(pmeta_json, meta_ops, row_id=message_id)
+                    # The finalize lock before the message row's lock, the order every finalizer and
+                    # resend_to take them in; the other order could deadlock them (lane < finalize
+                    # still holds: the lane locks were taken first).
+                    await self._lock_finalize_batch(conn, (message_id,))
                     await conn.execute(
                         "UPDATE messages SET metadata=$1 WHERE id=$2",
                         (
@@ -6196,8 +6200,8 @@ class PostgresStore(ServerCipherWalk):
         too, its error propagates out of the claim; the rows'
         lease and startup recovery re-pend them."""
         log.warning(
-            "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
-            " dead-lettered, for a reason the claim could not settle",
+            "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened, or"
+            " written as a dead letter, for a reason the claim could not settle",
             len(tail),
             TRANSIENT_OPEN_BACKOFF_SECONDS,
         )
@@ -9023,7 +9027,9 @@ class PostgresStore(ServerCipherWalk):
         audit = require_mutation_audit(audit, "store.resend_to")  # BACKLOG #5069
         now = time.time() if now is None else now
         async with AuditedWrite(now) as written, self._timed_acquire() as conn:  # noqa: SIM117
-            async with conn.transaction():
+            # Pinned like the finalizer's, since this waits on the finalize lock: under a REPEATABLE
+            # READ default the status write after that wait would fail to serialize (BACKLOG #5674).
+            async with conn.transaction(isolation=_FINALIZE_ISOLATION):
                 await self._lock_outbound_lanes(conn, (to,))
                 # Idempotency gate FIRST: claim the key; proceed only if we created the row.
                 claimed = await conn.fetchval(

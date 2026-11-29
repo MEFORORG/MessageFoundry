@@ -25,9 +25,11 @@ from tests._store_audit import no_operator_audit
 class _Conn:
     def __init__(self, log: list[str]) -> None:
         self.log = log
+        self.isolation: list[Any] = []
 
     @asynccontextmanager
-    async def transaction(self, **_kw: Any) -> AsyncIterator[None]:
+    async def transaction(self, **kw: Any) -> AsyncIterator[None]:
+        self.isolation.append(kw.get("isolation"))
         yield
 
     async def fetchval(self, sql: str, *args: Any) -> Any:
@@ -49,6 +51,7 @@ def _store(log: list[str]) -> Any:
     store: Any = PostgresStore.__new__(PostgresStore)
     store._settings = StoreSettings()
     conn = _Conn(log)
+    store.test_conn = conn
 
     @asynccontextmanager
     async def acquire(**_kw: Any) -> AsyncIterator[_Conn]:
@@ -78,10 +81,13 @@ def _store(log: list[str]) -> Any:
 
 async def test_the_stored_body_resend_writes_status_under_the_finalize_lock() -> None:
     log: list[str] = []
-    outcome = await _store(log).resend_to(
+    store = _store(log)
+    outcome = await store.resend_to(
         message_id="m-1", to="OB_B", idempotency_key="k-1", audit=no_operator_audit
     )
     assert outcome.status == "resent", outcome
+    # Pinned like the finalizer's: a REPEATABLE READ default would fail the write after the wait.
+    assert store.test_conn.isolation == [pg._FINALIZE_ISOLATION], store.test_conn.isolation
     finalize = f"lock {pg._LOCK_CLASS_FINALIZE} {pg._FINALIZE_LOCK_PREFIX}m-1"
     lane = next(
         i for i, s in enumerate(log) if s.startswith(f"lock {pg._LOCK_CLASS_OUTBOUND_LANE}")
@@ -91,3 +97,39 @@ async def test_the_stored_body_resend_writes_status_under_the_finalize_lock() ->
     held = log.index(finalize)
     assert lane < held < status, log  # lane before finalize, and both before the write
     assert held < log.index("insert outbound"), log
+
+
+async def test_a_setmeta_handoff_takes_the_finalize_lock_before_the_metadata_write() -> None:
+    """The transform handoff's SetMeta write locks the message row; it now takes the finalize lock
+    first, the order resend_to and every finalizer use, so the two cannot deadlock. Red before:
+    the metadata UPDATE ran before any finalize lock."""
+    log: list[str] = []
+    store = _store(log)
+
+    async def fetchrow(sql: str, *args: Any) -> None:
+        log.append(sql)
+        return None  # no stored metadata: the merge starts from an empty bag
+
+    async def seal(value: str, **_kw: Any) -> str:
+        return value
+
+    async def finalizer(_conn: Any, message_id: str, _now: float) -> None:
+        log.append(f"finalize {message_id}")
+
+    store.test_conn.fetchrow = fetchrow
+    store._aenc = seal
+    store._maybe_finalize_message = finalizer
+    store._cluster_state_convergence = False
+    store._publish_state_cache = lambda _applied: None
+    store._record_own_state_bumps = lambda _bumped: None
+    done = await store.transform_handoff(
+        routed_id="r-1",
+        message_id="m-1",
+        channel_id="IB_A",
+        deliveries=[("OB_B", "MSH|^~\\&|")],
+        meta_ops=[("k", "v")],
+    )
+    assert done is True
+    finalize = f"lock {pg._LOCK_CLASS_FINALIZE} {pg._FINALIZE_LOCK_PREFIX}m-1"
+    meta = next(i for i, s in enumerate(log) if s.startswith("UPDATE messages SET metadata"))
+    assert log.index(finalize) < meta, log

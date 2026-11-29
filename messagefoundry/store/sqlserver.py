@@ -3182,7 +3182,8 @@ _SCHEMA: list[str] = [
     # Resend idempotency ledger (ADR 0090, BACKLOG #123) — one row per accepted resend-to-alternate,
     # keyed on the caller idempotency_key. IDS ONLY, no body/PHI (NOT ciphered). resend_to serializes
     # same-key inserts under a per-key applock, INSERTs here FIRST (WHERE NOT EXISTS), and creates the
-    # outbound row only when rowcount==1 — so racing API nodes never double-send (ADR 0090 §4).
+    # outbound row only when that insert's OUTPUT returns the key, never on rowcount (_claim_resend_key)
+    # — so racing API nodes never double-send (ADR 0090 §4).
     """IF OBJECT_ID('resend_log','U') IS NULL CREATE TABLE resend_log (
         resend_key NVARCHAR(256) NOT NULL PRIMARY KEY, message_id NVARCHAR(64) NOT NULL,
         to_destination NVARCHAR(256) NOT NULL, from_destination NVARCHAR(256) NOT NULL,
@@ -8561,6 +8562,9 @@ class SqlServerStore(ServerCipherWalk):
                 # same transaction — crash before commit leaves no metadata; a re-run re-derives it.
                 if meta_ops:
                     merged = merge_user_metadata(pmeta_dec, meta_ops, row_id=message_id)
+                    # The finalize applock before the message row's lock, the order every finalizer
+                    # and resend_to take them in; the other order could deadlock them.
+                    await self._applock(cur, f"mefor:finalize:{message_id}")
                     await cur.execute(
                         _SQL_UPDATE_METADATA,
                         (
@@ -8784,6 +8788,8 @@ class SqlServerStore(ServerCipherWalk):
             # SetMeta (ADR 0081, #150): merge the user bag under messages.metadata."user" in THIS txn.
             if meta_ops:
                 merged = merge_user_metadata(pmeta_dec, meta_ops, row_id=message_id)
+                # As the async twin: the finalize applock before the message row's lock.
+                self._applock_sync(cur, f"mefor:finalize:{message_id}")
                 cur.execute(
                     _SQL_UPDATE_METADATA,
                     (
@@ -11955,8 +11961,8 @@ class SqlServerStore(ServerCipherWalk):
         this backend only ``reset_stale_inflight`` at the next start re-pends the rows: a claim
         here sets no lease."""
         log.warning(
-            "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
-            " dead-lettered, for a reason the claim could not settle",
+            "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened, or"
+            " written as a dead letter, for a reason the claim could not settle",
             len(tail),
             TRANSIENT_OPEN_BACKOFF_SECONDS,
         )
@@ -14343,6 +14349,11 @@ class SqlServerStore(ServerCipherWalk):
                         self.body_copies += (
                             1  # A1: one inline transformed-body copy (parity with _insert_outbound)
                         )
+                        # The origin's finalize applock, the lock the finalizer holds while it counts
+                        # the queue and writes the status (BACKLOG #5691): without it a finalizer whose
+                        # RCSI count could not see this uncommitted row could write a terminal status
+                        # over ROUTED once this commits, with the resend pending.
+                        await self._applock(cur, f"mefor:finalize:{message_id}")
                         await cur.execute(
                             "UPDATE messages SET status=?, error=NULL WHERE id=?",
                             (MessageStatus.ROUTED.value, message_id),

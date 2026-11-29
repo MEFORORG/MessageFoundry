@@ -734,7 +734,11 @@ async def test_the_unopenable_warning_follows_the_write(
     for fail_with, writes, wording in (
         (None, True, "was dead-lettered"),
         (None, False, "was not settled by this call"),
-        (OSError("disk"), True, "could not be written as a dead letter, and is retried (OSError)"),
+        (
+            OSError("disk"),
+            True,
+            "could not be written as a dead letter, and is held back from delivery (OSError)",
+        ),
     ):
         caplog.clear()
         fake = _FakeServer(fail_with, writes=writes)

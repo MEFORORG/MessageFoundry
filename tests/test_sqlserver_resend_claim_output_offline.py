@@ -17,6 +17,7 @@ import pytest
 
 from messagefoundry.store import sqlserver as sqlserver_module
 from messagefoundry.store.base import ResendKeyConflict
+from messagefoundry.store.queue_tag import QUEUE_TAG_COLUMNS
 from messagefoundry.store.store import REINGRESS_TARGET_PREFIX
 from tests._store_audit import no_operator_audit
 from tests.test_sqlserver_store_batch609_unit import _NocountCursor, _store
@@ -94,3 +95,39 @@ async def test_the_claim_reads_its_output_row() -> None:
     assert await sqlserver_module._claim_resend_key(made, "k", "m", "OB", "", 1.0) is True
     taken = _NocountCursor([[]])
     assert await sqlserver_module._claim_resend_key(taken, "k", "m", "OB", "", 1.0) is False
+
+
+async def test_the_stored_body_resend_writes_status_under_the_finalize_applock() -> None:
+    """BACKLOG #5691, the SQL Server half: the origin's finalize applock is held before the
+    resend writes ROUTED, so a finalizer whose RCSI count missed the uncommitted row cannot write
+    a terminal status over it. Red before the fix: no finalize applock was taken."""
+    src = dict.fromkeys(QUEUE_TAG_COLUMNS)
+    src.update(destination_name="OB_A", channel_id="IB_A", payload="sealed", body_ref=None)
+    source_row = tuple(src[c] for c in QUEUE_TAG_COLUMNS) + ("sealed",)
+    cur = _NocountCursor([[("k-1",)], [source_row]])
+    store = _resend_store(cur)
+
+    async def applock(_cur: Any, resource: str) -> None:
+        cur.executed.append(f"applock {resource}")
+        cur._current = []
+
+    async def open_body(_cur: Any, _row: Any) -> str:
+        return "MSH|^~\\&|"
+
+    async def seal(body: str, **_kw: Any) -> str:
+        return body
+
+    store._applock = applock
+    store._open_queue_body = open_body
+    store._aencrypt = seal
+    store._event = _nothing
+    store.body_copies = 0
+    outcome = await store.resend_to(
+        message_id="m-1", to="OB_B", idempotency_key="k-1", audit=no_operator_audit
+    )
+    assert outcome.status == "resent", outcome
+    held = cur.executed.index("applock mefor:finalize:m-1")
+    status = next(
+        i for i, s in enumerate(cur.executed) if s.startswith("UPDATE messages SET status")
+    )
+    assert held < status, cur.executed

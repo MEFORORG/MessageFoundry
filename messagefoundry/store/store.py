@@ -16234,8 +16234,8 @@ class MessageStore:
         its error propagates out of the claim and the rows stay ``inflight`` until
         ``reset_stale_inflight`` at the next start."""
         log.warning(
-            "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
-            " dead-lettered, for a reason the claim could not settle",
+            "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened, or"
+            " written as a dead letter, for a reason the claim could not settle",
             len(tail),
             TRANSIENT_OPEN_BACKOFF_SECONDS,
         )
