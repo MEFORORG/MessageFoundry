@@ -126,7 +126,7 @@ def _cell_111(**over: object) -> dict:
         ],
     }
     if over.get("anchor_repair"):
-        # A repair moves neither stamp, so its payload restates the record's (BACKLOG #5867).
+        # A repair moves neither stamp, so a payload that states them must match the record's.
         base["verified_at"] = "1111111111111111111111111111111111111111"
     base.update(over)
     return base
@@ -3773,11 +3773,17 @@ def test_a_repair_stating_an_empty_optional_field_the_record_lacks_applies(
     assert field not in _cell_after(rec)
 
 
-def _record_without_verified_at(tmp_path: Path) -> Path:
+#: The fixture's first cell's stamp lines, so a splice can remove either.
+_STAMP_LINES = {
+    "last_verified": 'last_verified = "2026-08-09"\n',
+    "verified_at": 'verified_at = "1111111111111111111111111111111111111111"\n',
+}
+
+
+def _record_without(tmp_path: Path, stamp: str) -> Path:
     rec = tmp_path / "asvs-scorecard.toml"
-    sha = 'verified_at = "1111111111111111111111111111111111111111"\n'
-    rec.write_text(FIXTURE.replace(sha, "", 1), encoding="utf-8")
-    assert "verified_at" not in _cell_after(rec), "the fixture splice did not land"
+    rec.write_text(FIXTURE.replace(_STAMP_LINES[stamp], "", 1), encoding="utf-8")
+    assert stamp not in _cell_after(rec), "the fixture splice did not land"
     return rec
 
 
@@ -3793,27 +3799,40 @@ def test_a_repair_that_omits_the_stamps_keeps_the_records(tmp_path: Path) -> Non
     assert got["verified_at"] == "1" * 40
 
 
-def test_a_repair_of_a_cell_with_no_stamp_that_omits_it_writes_none(tmp_path: Path) -> None:
-    """The required check made every repair state `verified_at`, so a repair of a cell with none
+@pytest.mark.parametrize("stamp", sorted(_STAMP_LINES))
+def test_a_repair_of_a_cell_with_no_stamp_that_omits_it_writes_none(
+    tmp_path: Path, stamp: str
+) -> None:
+    """The required check made every repair state both stamps, so a repair of a cell lacking one
     wrote a fresh stamp claiming a full read the repair never made."""
-    rec = _record_without_verified_at(tmp_path)
+    rec = _record_without(tmp_path, stamp)
     repair = _repair_111()
-    del repair["verified_at"]
+    del repair[stamp]
     rc = main([str(_payload(tmp_path, [repair])), "--scorecard", str(rec), "--apply"])
     assert rc == 0
     got = _cell_after(rec)
-    assert "verified_at" not in got
+    assert stamp not in got
     assert got["evidence"][0]["line"] == 11
 
 
+@pytest.mark.parametrize("stamp", sorted(_STAMP_LINES))
 def test_a_repair_that_states_a_stamp_the_record_lacks_is_refused(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, stamp: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    rec = _record_without_verified_at(tmp_path)
+    rec = _record_without(tmp_path, stamp)
     before = rec.read_bytes()
     rc = main([str(_payload(tmp_path, [_repair_111()])), "--scorecard", str(rec), "--apply"])
     assert rc == 1
-    assert "declared anchor_repair but 'verified_at' differs from the record" in (
-        capsys.readouterr().out
-    )
+    out = capsys.readouterr().out
+    assert f"declared anchor_repair but {stamp!r} differs from the record" in out
+    assert "omit it and the repair carries the record's" in out
     assert rec.read_bytes() == before
+
+
+def test_render_does_not_drop_a_stamp_the_record_holds() -> None:
+    """Only `main` carries a repair's stamps. A direct caller that omits one the record holds is
+    refused rather than writing the cell without it."""
+    cell = _cell_111()
+    del cell["verified_at"]
+    with pytest.raises(KeyError):
+        render(cell, {"verified_at": "1" * 40})

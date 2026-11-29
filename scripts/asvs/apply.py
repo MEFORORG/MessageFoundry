@@ -185,9 +185,10 @@ def toml_str(s: object) -> str:
 #: `review_notes`, the free text that moves out of `reviewed_by`, is deliberately NOT ordered. It is
 #: carried like any other key, so a payload that omits it keeps the record's value.
 _ORDERED = ("id", "level", "verdict", "residual", "last_verified", "verified_at", "reviewed_by")
-#: The ordered fields `render` omits when empty. Every other ordered field is always written, which
-#: is why `main` requires them; `reviewed_by` is required too unless the run is an anchor repair. A
-#: repair that omits either takes the record's value, which `main` fills in (BACKLOG #5867).
+#: The ordered fields `render` omits when empty. `main` requires every other ordered field, except
+#: the stamps on an anchor repair (`_STAMPS`); `reviewed_by` is required too unless the run is an
+#: anchor repair. A repair that omits either takes the record's value, which `main` fills in
+#: (BACKLOG #5867).
 _OPTIONAL_ORDERED = ("residual", "reviewed_by")
 
 #: AT LEAST these top-level keys carry free text. **NOT every field that can** -- `posture`,
@@ -312,6 +313,7 @@ _REPAIR_WITNESS = "anchor_repaired_at"
 #: The verification stamps, which name a cell's last full read. A pass that only repairs anchors
 #: moves neither (docs/ASVS-ASSESSMENT-METHOD.md section 3.1), so a declared repair carries both
 #: from the record and refuses a stated one that differs from it, a stamp the record lacks included.
+#: A repair need not state either, and a stamp the record lacks stays absent (BACKLOG #5867).
 _STAMPS = ("last_verified", "verified_at")
 
 
@@ -566,11 +568,9 @@ def render(cell: dict[str, Any], live: dict[str, Any] | None = None) -> str:
             out.append(f"level = {int(cell[key])}")
         elif key == "reviewed_by" and isinstance(cell.get(key), dict) and cell[key]:
             out.append(f"reviewed_by = {_reviewed_by_table(cell[key])}")
-        elif key in _STAMPS and key not in cell:
-            # `main` requires both stamps on every payload but a declared repair, and carries the
-            # record's into a repair, so from `main` this is reached only for a stamp the record
-            # lacks. Writing nothing keeps the record's bytes rather than inventing a read (BACKLOG
-            # #5867).
+        elif key in _STAMPS and key not in cell and key not in (live or {}):
+            # A stamp neither side holds is written as nothing (BACKLOG #5867). One the record
+            # holds and the cell lacks still raises, rather than being dropped.
             continue
         elif cell.get(key) or key not in _OPTIONAL_ORDERED:
             out.append(f"{key} = {toml_str(cell[key])}")
@@ -1011,18 +1011,16 @@ def main(argv: list[str] | None = None) -> int:
         anchor_repair = bool(c.get("anchor_repair"))
         if anchor_repair:
             # AN OMITTED OPTIONAL FIELD TAKES THE RECORD'S VALUE HERE, ONCE, SO THE CHECKS BELOW AND
-            # `render` READ THE SAME VALUE (BACKLOG #5867). `render` reads these two from the
-            # payload alone and writes nothing for an absent one, so the key-set guard refused the
-            # omission as field loss, and the `na` rationale check refused an omitted `residual`.
+            # `render` READ THE SAME VALUE (BACKLOG #5867). `render` reads the two optional fields
+            # from the payload alone and writes nothing for an absent one, so the key-set guard
+            # refused the omission as field loss, and the `na` rationale check refused an omitted `residual`.
             # Only an absent key is filled: a stated empty value is a change, and is refused as one.
             # A legacy plain-string `reviewed_by` is left in the record, where its own refusal names
             # it. A copy, so the payload never shares an object with the record it is checked against.
-            # A blank record value is still written as nothing, and refused as field loss, as it is
-            # on the ordinary path.
+            # A blank optional record value is still written as nothing, and refused as field loss,
+            # as it is on the ordinary path.
             #
-            # THE STAMPS ARE CARRIED THE SAME WAY (BACKLOG #5867). A pass that only repairs anchors
-            # moves neither (docs/ASVS-ASSESSMENT-METHOD.md section 3.1), so a repair is not required
-            # to state them, and a stamp the record lacks stays absent: `render` writes none.
+            # The verification stamps are carried too; `_STAMPS` says why.
             for f in (*_OPTIONAL_ORDERED, *_STAMPS):
                 kept = live.get(f, _ABSENT)
                 legacy = f == "reviewed_by" and isinstance(kept, str) and bool(kept.strip())
@@ -1052,11 +1050,9 @@ def main(argv: list[str] | None = None) -> int:
             # The sub-tables are not held at all: a repair can add, drop or rewrite an entry, or a
             # key inside one, and the retirement and anchor checks are what read them. Before
             # this a repair could move the level or the verification stamps, add a posture, or
-            # close the cell by setting `decision_closed`. A pass that only repairs anchors moves
-            # neither stamp (docs/ASVS-ASSESSMENT-METHOD.md section 3.1). An omitted key is carried,
-            # so it is held; a key the record lacks is a change, an empty string included, except an
-            # empty optional ordered field, which `render` writes as nothing. The stamps are held
-            # like any other field, so a repair that states one the record lacks is refused.
+            # close the cell by setting `decision_closed`. An omitted key is carried, so it is held;
+            # a key the record lacks is a change, an empty string included, except an empty optional
+            # ordered field, which `render` writes as nothing.
             #
             # A cell the record lacks is not held either. Its refusal is that it is not present.
             #
@@ -1068,6 +1064,11 @@ def main(argv: list[str] | None = None) -> int:
                     problems.append(
                         f"{c.get('id')}: declared anchor_repair but {what} differs from the "
                         "record; that is a rescore, not a repair"
+                        + (
+                            "; omit it and the repair carries the record's"
+                            if key in _STAMPS
+                            else ""
+                        )
                     )
         # THE REPAIR WITNESS IS THE PAYLOAD'S, AND IT NEVER MOVES BACKWARDS (BACKLOG #2865). A
         # declared repair must date itself, with a real date, not in the future, and no earlier
@@ -1118,10 +1119,10 @@ def main(argv: list[str] | None = None) -> int:
                     f"  note: {c.get('id')} declares a repair dated {new}, the same date as the "
                     "repair the record already holds. If this repair was later, state its date."
                 )
-        # Every field `render` always writes, derived so the two cannot drift apart.
+        # Derived from `_ORDERED`, so a field added there is required by default.
         required = tuple(k for k in _ORDERED if k not in _OPTIONAL_ORDERED)
         if anchor_repair:
-            # The stamps are the record's, carried above and held to it, not stated (BACKLOG #5867).
+            # A repair's stamps are carried, not stated (`_STAMPS`).
             required = tuple(k for k in required if k not in _STAMPS)
         else:
             required = required + ("reviewed_by",)
