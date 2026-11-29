@@ -335,7 +335,8 @@ byte-identical behaviour (no preflight runs, no audit rows, no new settings effe
     only signal. Any check-then-load leaves a swap window, as for ``sslkey``. There is no pin:
     ``odbc_params`` has no pin setting. An ``sslcapath`` CA directory, which a driver also reads
     to choose whom to trust, is not an anchor at all: no ACL, path, content or audit check covers
-    it or its entries, only the remote-path check of the folder and, on Windows, of each entry. Nor
+    it or its entries, only the remote-path check of the folder and, on Windows, the check of its
+    listing and entries (``transports.database._capath_entries_leave_host``). Nor
     is the lane check skipped for a TLS-off keyword other than ``sslmode``, such as ``Encrypt``.
 """
 
@@ -2475,10 +2476,11 @@ def database_ca_anchor_spec(
     answers ``None``, left to the build's refusal, which names the keyword.
 
     The other driver file keywords, ``sslcapath``, ``sslcert`` and ``sslkey``, are judged here
-    again the same way first, and on Windows each entry of an ``sslcapath`` folder too, so on
-    Windows a path the build cleared that leads off the host later is refused at the lane check
-    (item 18). None of them is read as an anchor: no ACL, path or audit check covers them (module
-    item 12)."""
+    again the same way first, and on Windows the entries of an ``sslcapath`` folder by the build's
+    own entry check (``transports.database._capath_entries_leave_host``), so on Windows the lane
+    check refuses what the build's check would refuse of a path that leads off the
+    host after the build (item 18). None of them is read as an anchor: no ACL, path or audit check
+    covers them (module item 12)."""
     files = _lane_driver_files(settings)
     if not files:
         return None

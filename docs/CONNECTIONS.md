@@ -2312,12 +2312,14 @@ another host.
 When the check cannot finish, or finds that the path leads to another host, a WARNING names the
 kind of cause, never the path; the path is logged at DEBUG only. At least where the build or the
 lane check judges the value, the WARNING also names the connection and the keyword. The value is judged as the text
-the build sends, so `0` is checked as the path `0`. On Windows each entry of an `SSLCAPATH` folder
-takes the same check, since the driver opens a `<hash>.0` entry there by name: an entry that leads
-to another host, or one the check cannot finish, refuses the value, and so does a folder the engine
-cannot list or one holding more entries than the cap `transports.database._MAX_CAPATH_ENTRIES`
-names. A missing folder, or a value that names a file, is left to the driver. The build runs
-these checks itself, so every build judges the entries and a refusal fails it. A running engine
+the build sends, so `0` is checked as the path `0`. On Windows an entry check judges
+each entry of an `SSLCAPATH` folder too, since the driver opens a `<hash>.0` entry there by name: a
+folder the engine cannot list, or one holding more entries than the cap
+`transports.database._MAX_CAPATH_ENTRIES` names, refuses the value, and so does an entry the entry
+check finds leads to another host or cannot finish. A plain entry takes one `lstat` there, not the
+path check, so it is not refused for what only that check reads. A missing folder, or a value
+that names a file, is left to the driver. The build runs these checks itself, so every build
+judges the entries and a refusal fails it. A running engine
 builds a connector in a worker thread, off its event loop, at least at a lane start (at boot, at
 an operator start and when a reload or a DR activation binds a lane), in a reload's build check,
 a dry-run reload's included, and its rebuilds, and in a connection test. What happens to a build
@@ -2326,17 +2328,19 @@ at any of these points when the executor cannot run it is stated once, in
 `reason`*. `messagefoundry check` runs no event loop, so it
 builds in place.
 The lane check runs this check again on all four
-keywords, and on Windows on the folder entries too, at least when the lane is built or an operator starts it and before a reload that builds it or keeps it
-running, so a path that leads to another host after the build is refused there as a setting.
+keywords, and on Windows the entry check above on the folder entries too, at least when the lane is built or an operator starts it and before a reload that builds it or keeps it
+running, so what the build's checks would refuse of a path that leads to another host after the
+build is refused there as a setting.
 The check is defence in depth, not a guarantee. It misses at least: links to some object paths;
 paths that change after a check, an entry added to an `SSLCAPATH` folder included; who can write
-an `SSLCAPATH` folder; and, on POSIX, anything beyond the spelling. The owner, 2026-11-03,
+an `SSLCAPATH` folder; a DOS device name in an `SSLCAPATH` entry or its folder (vault BACKLOG
+#5515); and, on POSIX, anything beyond the spelling. The owner, 2026-11-03,
 accepted two of these as recorded limits: a path that changes after a check, which also leaves
 the anchor check below a swap window, and the contents of an `SSLCAPATH` folder, which that
-anchor check does not read either. Where each entry leads is now checked as above (vault BACKLOG
-#5197). The rest of the second limit stands, at least: who can write the folder or its entries,
-and what an entry holds, since no entry takes the content checks or the audit an `SSLCA` file
-takes below. The check does not change the value sent to the driver.
+anchor check does not read either. Where each entry leads is now checked by the entry check above,
+with the misses listed above (vault BACKLOG #5197). The rest of the second limit stands, at
+least: who can write the folder or its entries, and what an entry holds, since no entry takes the
+content checks or the audit an `SSLCA` file takes below. The check does not change the value sent to the driver.
 
 This is a rule about keywords. It assumes `odbc_driver` names a network database driver that
 reads `SERVER` as its target.
@@ -2369,7 +2373,7 @@ too, and a pipe or device is refused unread. **What it does not
 cover**, at least: a running lane's pool goes on reading the file at each new connect until the
 lane is rebuilt, even after a later check refuses it; any check-then-load leaves a swap window, as
 for `SSLKEY`; and an `SSLCAPATH` directory is not checked this way at all, though its entries
-take the file-keyword check above. The swap window and the rest of the `SSLCAPATH` limit are the
+take the entry check above. The swap window and the rest of the `SSLCAPATH` limit are the
 recorded limits that paragraph names. A padded or boolean value of any file keyword is refused here too, as the build refuses it, before
 any spelling is read.
 

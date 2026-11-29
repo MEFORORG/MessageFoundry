@@ -566,8 +566,8 @@ _ERROR_FILE_NOT_FOUND = 2
 @functools.cache
 def _query_dos_device() -> Callable[[str, Any, int], int]:
     """``QueryDosDeviceW`` from a private ``kernel32`` handle, typed once, since a walk asks it for
-    every drive it meets and an ``sslcapath`` folder walks each entry. Private, so the argument
-    types set here never reach another module's ``ctypes.windll``. Windows only."""
+    every drive it meets and an ``sslcapath`` folder can walk many entries. Private, so the
+    argument types set here never reach another module's ``ctypes.windll``. Windows only."""
     if sys.platform != "win32":  # pragma: no cover - guard for the type checker on POSIX
         raise OSError("QueryDosDeviceW exists only on Windows")
     import ctypes
@@ -692,8 +692,9 @@ def windows_chain(
       folder, or as its last name once a link or ``subst`` target is spliced in. The walk probes
       and reads each object by its own Win32 text, which opens the device, where the open passes
       through a folder of that name, and reads a file of it after a link. The caller's own last
-      name is walked, since the open reads the device there too; ``restricted_file.py``, which
-      walks a key's folder, refuses that folder's device name itself.
+      name is walked, since the open reads the device there too, so a caller that walks a file's
+      folder must refuse that folder's device name itself, as ``restricted_file.py``, which walks
+      a key's folder, does.
     - A relative path under a working directory whose first four characters are a device prefix,
       in any slashes: a rooted one (``\\x``); one under a working directory that strips to a bare
       drive, or keeps a ``\\\\?\\`` prefix with nothing after its drive or volume part; and one
@@ -803,7 +804,7 @@ def windows_chain(
                 # The probe and the security read would open the device, where the open passes
                 # through a folder of that name, or reads a file of it after a link or a subst
                 # splice. The caller's own last name is the device for the open too, so it is
-                # walked; a caller that walks a file's folder judges that folder's name itself.
+                # walked; a caller that walks a file's folder must judge that folder's name itself.
                 return chain, WalkCause(f"{child!r}: {_DEVICE_NAME}", _DEVICE_NAME)
             try:
                 kind, target = probe(child)
