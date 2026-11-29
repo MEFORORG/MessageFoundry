@@ -675,7 +675,7 @@ function Get-GitFacts {
     # unquoted, so a space or a non-ASCII letter is recorded as the file's real name.
     $st = Read-GitStatusZ -Dir $Wt
     # $null is a failed read and '' is a clean tree. The record keeps them apart, with null counts
-    # and statusKnown false (BACKLOG #5875). fleet.ps1's briefing does not read that field yet.
+    # and statusKnown false (BACKLOG #5875).
     $statusKnown = $null -ne $st
     if ($st) {
         $entries = $st.Split([char]0)
