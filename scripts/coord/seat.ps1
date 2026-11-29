@@ -582,11 +582,11 @@ function Invoke-PoolEpochBump {
 # Git-derived facts. Every one is a fact with a time, never a verdict.
 # ---------------------------------------------------------------------------------------------
 
-function Read-GitStatusZ {
-    # `git status --porcelain -z`, verbatim, or $null when git failed. NEVER throws, like Invoke-Git.
-    # A Process rather than `& git` because -z paths are raw UTF-8, and `&` would decode them with
-    # the console's code page and record a non-ASCII name as mojibake.
-    param([string]$Dir)
+function Read-GitRaw {
+    # A git command's stdout, verbatim and untrimmed, or $null when git failed. NEVER throws, like
+    # Invoke-Git. A Process rather than `& git` because -z paths are raw UTF-8, and `&` would decode
+    # them with the console's code page and record a non-ASCII name as mojibake.
+    param([string]$Dir, [string[]]$GitArgs)
     $proc = $null
     try {
         # Resolved through PATH first: a bare 'git' here would let CreateProcess search the current
@@ -594,7 +594,7 @@ function Read-GitStatusZ {
         $gitExe = (Get-Command git -CommandType Application -EA Stop | Select-Object -First 1).Source
         $psi = [System.Diagnostics.ProcessStartInfo]::new($gitExe)
         # --no-optional-locks: this runs on every Stop, beside a seat that may be committing here.
-        foreach ($a in @('-C', $Dir, '--no-optional-locks', 'status', '--porcelain', '-z')) { $psi.ArgumentList.Add($a) }
+        foreach ($a in @('-C', $Dir) + $GitArgs) { $psi.ArgumentList.Add($a) }
         $psi.UseShellExecute = $false
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
@@ -608,6 +608,20 @@ function Read-GitStatusZ {
         return $out
     } catch { return $null }
     finally { if ($proc) { $proc.Dispose() } }
+}
+
+function Read-GitStatusZ {
+    # `git status --porcelain -z`, verbatim, or $null when git failed.
+    param([string]$Dir)
+    return Read-GitRaw -Dir $Dir -GitArgs @('--no-optional-locks', 'status', '--porcelain', '-z')
+}
+
+function Split-GitZ {
+    # The NUL-separated names a -z read returns. -z stops git escaping control characters, and these
+    # names are printed into a successor's briefing, so a newline in one must not become a line of
+    # its own. '?' is also the one-character wildcard, so a name used as a pathspec still matches.
+    param([string]$Text)
+    return @($Text.Split([char]0) | Where-Object { $_ } | ForEach-Object { $_ -replace '\p{Cc}', '?' })
 }
 
 function Get-GitFacts {
@@ -632,10 +646,14 @@ function Get-GitFacts {
     # touchedPaths exists so the reader's landed probe can never run UNSCOPED. An unscoped whole-tree
     # diff against origin/main is non-empty for branches that ARE landed by content -- measured up to
     # 583 files -- so a probe without a pathspec answers a different question than the one asked.
+    #
+    # -z for the reason the status read below gives: without it git quotes a name holding a space or
+    # a non-ASCII letter, and Invoke-Git's Trim eats a name's leading or trailing space, so the
+    # record named a path that does not exist and the probe scoped to it found nothing (BACKLOG #5874).
     $touched = @()
     if ($mergeBase) {
-        $t = Invoke-Git -Dir $Wt -GitArgs @('diff', '--name-only', $mergeBase, 'HEAD')
-        if ($t) { $touched = @($t -split "`n" | Where-Object { $_ }) }
+        $t = Read-GitRaw -Dir $Wt -GitArgs @('diff', '--name-only', '-z', $mergeBase, 'HEAD')
+        if ($t) { $touched = @(Split-GitZ $t) }
     }
 
     # TRACKED AND UNTRACKED ARE SEPARATED ON PURPOSE, and the separation is load-bearing.

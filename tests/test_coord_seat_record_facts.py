@@ -4,7 +4,8 @@
 
 Three defects, one per group below, each of which left a valid-looking record that was wrong:
 
-- BACKLOG #5874: the first dirty path lost a character when its status line began with a space.
+- BACKLOG #5874: the first dirty path lost a character when its status line began with a space,
+  and a dirty or touched path git would quote was recorded quoted.
 - BACKLOG #5875: a claim or allocation was attributed to the wrong episode, or to none.
 - BACKLOG #5876: a plain record pass erased the roster verdict a declaration had written.
 
@@ -152,6 +153,18 @@ def test_a_path_git_would_quote_is_recorded_as_its_real_name(repo: Path) -> None
     dirty = declare(repo)["dirty"]
     assert dirty["untracked"] == [name]
     assert dirty["untrackedCount"] == 1
+
+
+def test_a_touched_path_git_would_quote_is_recorded_as_its_real_name(repo: Path) -> None:
+    """touchedPaths scopes the reader's landed probe, so a quoted name would scope it to nothing."""
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(repo, "switch", "-qc", "feature")
+    name = "café notes.txt"
+    (repo / name).write_text("new\n", encoding="utf-8")
+    (repo / "alpha.txt").write_text("changed\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "touch")
+    assert sorted(declare(repo)["touchedPaths"]) == ["alpha.txt", name]
 
 
 def test_tracked_and_untracked_stay_separated(repo: Path) -> None:
