@@ -356,17 +356,22 @@ def merge_output(result: dict, update: dict) -> None:
                 target[key] = "\n".join(filter(None, (target.get(key), value)))
             elif key not in ("permissionDecision", "permissionDecisionReason", "decision"):
                 target[key] = value
-        # An unrecognised or malformed decision is emitted as ask: above an allow, so a later allow
-        # never replaces it, and below a deny. On a tie the earlier one, and its reason, is kept.
+        # An unrecognised or malformed decision is emitted as deny, ranked as one, so it fails closed:
+        # Codex does not support ask for PreToolUse. On a tie the earlier one, and its reason, is
+        # kept.
         decision = source.get("permissionDecision")
-        if _rank(decision, _PERMISSION_RANKS) > _rank(
-            target.get("permissionDecision"), _PERMISSION_RANKS
+        if _rank(decision, _PERMISSION_RANKS, unknown=3) > _rank(
+            target.get("permissionDecision"), _PERMISSION_RANKS, unknown=3
         ):
-            target["permissionDecision"] = (
-                decision if isinstance(decision, str) and decision in _PERMISSION_RANKS else "ask"
-            )
+            known = isinstance(decision, str) and decision in _PERMISSION_RANKS
+            target["permissionDecision"] = decision if known else "deny"
             if "permissionDecisionReason" in source:
                 target["permissionDecisionReason"] = source["permissionDecisionReason"]
+            elif not known:
+                # Never the weaker decision's reason, and never the raw value.
+                target["permissionDecisionReason"] = (
+                    "Codex bridge: a hook returned an unrecognised permissionDecision"
+                )
         # PermissionRequest's decision is an object whose behavior is allow or deny, ranked the same
         # way; a malformed one is passed on, having no neutral value. On a tie the later one wins
         # whole, as before ranking, so its updatedInput or interrupt is kept.
@@ -380,10 +385,10 @@ _PERMISSION_RANKS = {"allow": 1, "ask": 2, "deny": 3}
 _BEHAVIOR_RANKS = {"allow": 1, "deny": 3}
 
 
-def _rank(value: object, ranks: dict[str, int]) -> int:
+def _rank(value: object, ranks: dict[str, int], unknown: int = 2) -> int:
     if value is None:
         return 0
-    return ranks.get(value, 2) if isinstance(value, str) else 2
+    return ranks.get(value, unknown) if isinstance(value, str) else unknown
 
 
 def _behavior(decision: object) -> object:

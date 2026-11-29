@@ -93,17 +93,6 @@ def test_on_a_tie_the_later_decision_wins_whole(bridge, first, later):
     assert result["hookSpecificOutput"]["decision"] == later
 
 
-@pytest.mark.parametrize("unknown", ["Deny", "block", "", ["deny"]], ids=repr)
-def test_an_unknown_permission_decision_is_emitted_as_ask(bridge, unknown):
-    result: dict = {}
-    bridge.merge_output(result, {"hookSpecificOutput": {"permissionDecision": unknown}})
-    assert result["hookSpecificOutput"]["permissionDecision"] == "ask"
-    bridge.merge_output(result, {"hookSpecificOutput": {"permissionDecision": "allow"}})
-    assert result["hookSpecificOutput"]["permissionDecision"] == "ask"
-    bridge.merge_output(result, {"hookSpecificOutput": {"permissionDecision": "deny"}})
-    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
-
-
 def test_an_allow_alone_is_kept(bridge):
     """Positive control: the ranking does not drop a decision no other hook contests."""
     result: dict = {}

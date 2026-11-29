@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """BACKLOG #5879, the Codex bridge failing closed: a present but falsy or wrongly typed hooks value
-raises outside SessionStart. Disposable sources only."""
+raises outside SessionStart, and an unrecognised permissionDecision is emitted as deny. Disposable
+sources only."""
 
 from __future__ import annotations
 
@@ -69,3 +70,48 @@ def test_a_falsy_session_start_value_is_reported_and_keeps_the_context(bridge, t
     result = bridge.dispatch(tmp_path, _SESSION_START)
     assert "Read CLAUDE.md now" in result["hookSpecificOutput"]["additionalContext"]
     assert "malformed" in result["systemMessage"]
+
+
+# --- An unrecognised permissionDecision is emitted as deny --------------------------------------
+
+
+def _permission(decision: object, **extra: object) -> dict:
+    return {"hookSpecificOutput": {"permissionDecision": decision, **extra}}
+
+
+@pytest.mark.parametrize("unknown", ["Deny", "block", "", ["deny"], {"x": 1}], ids=repr)
+def test_an_unknown_permission_decision_is_emitted_as_deny(bridge, unknown):
+    result: dict = {}
+    bridge.merge_output(result, _permission(unknown))
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert result["hookSpecificOutput"]["permissionDecisionReason"]
+    bridge.merge_output(result, _permission("allow", updatedInput={"command": "x"}))
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize("earlier", ["allow", "ask"])
+def test_an_unknown_decision_after_a_weaker_one_is_deny(bridge, earlier):
+    result: dict = {}
+    bridge.merge_output(result, _permission(earlier, permissionDecisionReason="fine"))
+    bridge.merge_output(result, _permission("block"))
+    specific = result["hookSpecificOutput"]
+    assert specific["permissionDecision"] == "deny"
+    assert specific["permissionDecisionReason"] != "fine"
+
+
+def test_an_unknown_decision_keeps_its_own_reason(bridge):
+    result: dict = {}
+    bridge.merge_output(result, _permission("block", permissionDecisionReason="mine"))
+    assert result["hookSpecificOutput"]["permissionDecisionReason"] == "mine"
+
+
+def test_a_known_decision_is_kept_as_it_is(bridge):
+    """Positive control: deny still beats allow, and a lone allow or ask is passed on."""
+    for decision in ("allow", "ask", "deny"):
+        result: dict = {}
+        bridge.merge_output(result, _permission(decision))
+        assert result["hookSpecificOutput"]["permissionDecision"] == decision
+    result = {}
+    bridge.merge_output(result, _permission("allow"))
+    bridge.merge_output(result, _permission("deny"))
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"

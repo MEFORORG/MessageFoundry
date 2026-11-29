@@ -22,8 +22,9 @@ and timeouts. Removing or changing a source handler affects the next call.
 The bridge combines context. Among the hooks of one event that complete, it keeps
 a `hookSpecificOutput.permissionDecision` of deny over ask or allow, and a
 top-level `decision: block` or `continue: false` over later hooks. An
-unrecognised `permissionDecision` is emitted as ask, so a later allow does not
-replace it; between two of the same rank the earlier one and its reason are
+unrecognised or malformed `permissionDecision` is emitted as deny, because Codex
+does not support ask for PreToolUse, so it fails closed and a later allow does
+not replace it; between two of the same rank the earlier one and its reason are
 kept. PermissionRequest's `hookSpecificOutput.decision` is ranked by its
 `behavior`: deny over a malformed or unknown decision, which is passed on as it
 is, and either over allow, so a later allow never replaces an earlier deny.
