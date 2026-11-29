@@ -1799,20 +1799,24 @@ host; under the deny default it refuses every one. At least `allowed_proxy` and
 that carries a `%` zone id matches no entry, so while its list is set a zoned IPv6 destination is
 refused whatever the entries say. A URL brackets its IPv6 host, and that is read correctly.
 
-**A bracketed host is refused** (BACKLOG #5915 step 8). At least a connection's `host` setting,
-an inbound `bind_address`, `[inbound].bind_host` and `[logging].forward_host` name an IPv6 literal
-bare, as `::1`. One holding a `[` or `]`, such as `[::1]`, is refused whatever the `[egress]` lists
-say, and `forward_host` with log forwarding off too, rather than having its brackets stripped. A
-full-width bracket, which the network layer's name encoding turns into `[` or `]`, counts as one.
-A bracketed connection `host` or `forward_host` matches no allowlist entry, and resolvers
-disagree on every one of these settings: on Linux `[::1]` resolves to nothing, while Windows
-reads it as `::1` and dials or binds it. `bind_address`, `[inbound].bind_host`
-and `forward_host` are refused when the config or the settings load. A connection's `host` is
-refused when it is built, after any `env()` value is substituted, at least by `messagefoundry
-check`, by a reload's build check and when a lane starts, and the refusal names the connection.
-No refusal quotes the value. **The remedy is to write the address without brackets**, such as
-`host = "::1"`, and keep the brackets for the `[egress]` entry that admits it, such as
-`[::1]:2575`.
+**A bracketed host is refused** (BACKLOG #5915 step 8). The four settings that refuse it are a
+connection's `host` setting, an inbound connection's `bind_address`, `[inbound].bind_host` and
+`[logging].forward_host`. Each names an IPv6 literal bare, as `::1`. One holding a `[` or `]`,
+such as `[::1]`, is refused whatever the `[egress]` lists say, and `forward_host` with log
+forwarding off too, rather than having its brackets stripped. **No other host setting is
+checked.** At least `[logging].ntp_peer`, `[api].host` and `[alerts].email_smtp_host` still accept
+brackets, and this refusal says nothing about how they resolve. A full-width bracket, which the
+network layer's name encoding turns into `[` or `]`, counts as one in the four settings. A
+bracketed connection `host` or `forward_host` matches no allowlist entry, and resolvers disagree
+on these settings: with glibc `[::1]` resolves to nothing, while Windows reads it as `::1` and
+dials or binds it. `bind_address`, `[inbound].bind_host` and `forward_host` are refused when the
+config or the settings load. A connection's `host` is refused when it is built, after any `env()`
+value is substituted, at the egress check on an outbound connection and the source check on an
+inbound one, so at least by `messagefoundry check`, by a reload's build check and when a lane
+starts, and the refusal names the connection. A connection declared `deployed=False` is not
+built by the check, so none of those catches it until it is deployed. No refusal quotes the value. **The remedy is to
+write the address without brackets**, such as `host = "::1"`, and keep the brackets for the
+`[egress]` entry that admits it, such as `[::1]:2575`.
 
 **How a pinned port is matched.** Ports compare as numbers on both sides, so a port that reaches the
 check as text, such as an uncast `env()` value supplied by a `MEFOR_VALUE_*` variable or by a quoted
