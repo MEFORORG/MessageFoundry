@@ -852,15 +852,17 @@ function Get-WindowReport($w, [string]$ReadRoot) {
     $pct = Get-Percentage $w.used_percentage
     $resetEpoch = $w.resets_at_epoch
     $minsToReset = $null
+    $secsToReset = $null
     if ($resetEpoch) {
-        # TRUNCATED, as the status line's countdown is: 59m50s left is 59, not the 60 that Round gave and
-        # every printer then showed as 1h00m (BACKLOG #5877).
-        try { $minsToReset = [math]::Floor(([System.DateTimeOffset]::FromUnixTimeSeconds([long]$resetEpoch) - [System.DateTimeOffset]::UtcNow).TotalMinutes) } catch { }
-    }
-    # The reset can pass between Test-WindowResetPassed above and the subtraction here, so a negative
-    # count is the same gone window, never a negative countdown.
-    if ($null -ne $minsToReset -and $minsToReset -lt 0) {
-        return [ordered]@{ label = $Label; state = "UNKNOWN"; reason = "no current reading: this window's reset has passed"; used_percentage = $null }
+        try {
+            $span = ([System.DateTimeOffset]::FromUnixTimeSeconds([long]$resetEpoch) - [System.DateTimeOffset]::UtcNow).TotalSeconds
+            # ROUNDED, for the run-out bands below and the decision gate, which compare it with rounded
+            # minutes_to_empty. Never print it: 59m50s rounds to 60, which reads 1h00m (BACKLOG #5877).
+            $minsToReset = [math]::Round($span / 60.0, 0)
+            # TRUNCATED, for the printers only, which count down as the status line does.
+            $secsToReset = [math]::Max(0, [long][math]::Floor($span))
+        }
+        catch { }
     }
 
     $o = [ordered]@{
@@ -869,6 +871,7 @@ function Get-WindowReport($w, [string]$ReadRoot) {
         reading_age_min  = $age
         resets_at        = $w.resets_at
         minutes_to_reset = $minsToReset
+        seconds_to_reset = $secsToReset
         rate_pct_per_hr  = $null
         # Why the history rows gave no rate on a FRESH reading, or $null. See Get-Rate. A stale reading's
         # refusal goes in its reason only, so Get-DecisionCostRung can read this as "fresh, level only".
@@ -1147,7 +1150,11 @@ function Show-Window($o) {
         return
     }
     $colour = switch ($o.state) { "CRITICAL" { "Red" } "WARN" { "Yellow" } "UNKNOWN" { "DarkGray" } default { "Green" } }
-    $reset = if ($null -ne $o.minutes_to_reset) { "resets in {0}h{1:00}m" -f [math]::Floor($o.minutes_to_reset / 60), ($o.minutes_to_reset % 60) } else { "reset unknown" }
+    $reset = if ($null -ne $o.seconds_to_reset) {
+        $m = [long][math]::Floor($o.seconds_to_reset / 60)
+        "resets in {0}h{1:00}m" -f [math]::Floor($m / 60), ($m % 60)
+    }
+    else { "reset unknown" }
     Write-Host ("  {0,-14} {1,5:0.0}%  {2}   [confirmed {3} min ago]" -f $o.label, $o.used_percentage, $reset, $o.reading_age_min) -ForegroundColor $colour
     if ($null -ne $o.rate_pct_per_hr) {
         $proj = if ($null -ne $o.projected_at_reset) { ", ~{0}% by reset" -f $o.projected_at_reset } else { "" }

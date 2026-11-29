@@ -209,6 +209,15 @@ def test_a_reading_whose_reset_has_passed_prints_no_number(tmp_path: Path) -> No
     assert "95.0%" not in ctx, ctx
 
 
+def test_the_countdown_is_truncated_as_the_status_line_prints_it(tmp_path: Path) -> None:
+    """59m59s left is 0h59m. Printing usage.ps1's rounded minutes_to_reset gave 1h00m (BACKLOG #5877)."""
+    state = tmp_path / "s"
+    collect(state, {"session_id": "f", "rate_limits": {"seven_day": window(41.2, 3599)}})
+    ctx = context_of(state)
+    assert "41.2%" in ctx, ctx
+    assert re.search(r"resets in 0h\d\dm", ctx) and "resets in 1h00m" not in ctx, ctx
+
+
 def test_a_document_still_carrying_five_hour_prints_no_line_for_it(tmp_path: Path) -> None:
     """Anthropic removed the five-hour limit. An older latest.json may still name it, and the block
     must carry only the weekly line, whose number is the positive control."""

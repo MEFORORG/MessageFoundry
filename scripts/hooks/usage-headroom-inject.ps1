@@ -755,6 +755,15 @@ if (-not $j.seven_day) {
     Write-Unknown "$why ($where)" @(Get-CauseNote $j)
 }
 
+# The countdown, truncated as the status line's is, from usage.ps1's seconds_to_reset. Never from
+# minutes_to_reset: that one is rounded for the run-out bands, so 59m50s would print 1h00m (BACKLOG #5877).
+function Get-ResetText($w) {
+    $s = $w.seconds_to_reset -as [long]
+    if ($null -eq $s -or $s -le 0) { return "" }
+    $m = [long][math]::Floor($s / 60)
+    return ("   resets in {0}h{1:00}m" -f [math]::Floor($m / 60), ($m % 60))
+}
+
 function Format-Window($w) {
     $label = "  7d "
     # A FLOOR PRINTS ITS NUMBER: the reader says the window has reached at least this, and the gate may be
@@ -764,10 +773,7 @@ function Format-Window($w) {
             "$label at least {0:0.0}% used   [dated {1} min in the future: this machine's clock looks wrong, so fix the clock]" -f ([double]$w.level_floor), [math]::Abs([double]$w.reading_age_min)
         }
         else { "$label at least {0:0.0}% used   [confirmed {1} min ago; a stale reading whose reset is still ahead]" -f ([double]$w.level_floor), $w.reading_age_min }
-        if ($null -ne $w.minutes_to_reset -and [int]$w.minutes_to_reset -gt 0) {
-            $m = [int]$w.minutes_to_reset
-            $line += ("   resets in {0}h{1:00}m" -f [math]::Floor($m / 60), ($m % 60))
-        }
+        $line += (Get-ResetText $w)
         # A run-out projected beside the floor is the reason the verdict is CRITICAL, so it is printed too.
         if ([string]$w.state -eq "CRITICAL") { $line += "   CRITICAL -- " + (Get-Folded $w.reason 200) }
         return $line
@@ -779,10 +785,7 @@ function Format-Window($w) {
     # dropped when it is null: an undated number is worth less than no number.
     $age = if ($null -ne $w.reading_age_min) { "confirmed {0} min ago" -f $w.reading_age_min } else { "age UNKNOWN" }
     $line = "$label {0,5:0.0}% used   [{1}]" -f ([double]$w.used_percentage), $age
-    if ($null -ne $w.minutes_to_reset -and [int]$w.minutes_to_reset -gt 0) {
-        $m = [int]$w.minutes_to_reset
-        $line += ("   resets in {0}h{1:00}m" -f [math]::Floor($m / 60), ($m % 60))
-    }
+    $line += (Get-ResetText $w)
     if ([string]$w.state -in @("WARN", "CRITICAL")) {
         $line += "   " + [string]$w.state + " -- " + (Get-Folded $w.reason 160)
     }
