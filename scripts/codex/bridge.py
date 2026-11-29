@@ -362,26 +362,28 @@ def merge_output(result: dict, update: dict) -> None:
             elif key not in ("permissionDecision", "permissionDecisionReason", "decision"):
                 target[key] = value
         # An unrecognised or malformed decision is emitted as deny, ranked as one, so it fails closed:
-        # Codex does not support ask for PreToolUse. An explicit null ranks as absent, as no decision.
-        # On a tie the earlier one, and its reason, is kept.
+        # Codex does not support ask for PreToolUse. An explicit null ranks as absent, as no decision,
+        # and an explicit null reason is no reason, so it never replaces one. On a tie the earlier
+        # one, and its reason, is kept.
         decision = source.get("permissionDecision")
+        reason = source.get("permissionDecisionReason")
         if _rank(decision, _PERMISSION_RANKS, unknown=3) > _rank(
             target.get("permissionDecision"), _PERMISSION_RANKS, unknown=3
         ):
             known = isinstance(decision, str) and decision in _PERMISSION_RANKS
             target["permissionDecision"] = decision if known else "deny"
-            if "permissionDecisionReason" in source:
-                target["permissionDecisionReason"] = source["permissionDecisionReason"]
+            if reason is not None:
+                target["permissionDecisionReason"] = reason
             elif not known:
                 # Never the weaker decision's reason, and never the raw value.
                 target["permissionDecisionReason"] = _UNKNOWN_DECISION_REASON
         elif (
             decision == "deny"
             and target.get("permissionDecisionReason") == _UNKNOWN_DECISION_REASON
-            and "permissionDecisionReason" in source
+            and reason is not None
         ):
             # A real deny's reason tells the model what to do; the bridge's own does not.
-            target["permissionDecisionReason"] = source["permissionDecisionReason"]
+            target["permissionDecisionReason"] = reason
         # PermissionRequest's decision is an object whose behavior is allow or deny, ranked the same
         # way; a malformed one is passed on, having no neutral value. On a tie the later one wins
         # whole, as before ranking, so its updatedInput or interrupt is kept.
@@ -676,6 +678,7 @@ _DENY_FIELDS = frozenset(
 )
 _DENY_TOP_FIELDS = frozenset(("hookSpecificOutput", "systemMessage", "decision", "reason"))
 _BLOCK_REASON = "Codex bridge: a hook blocked this tool call"
+_DENY_REASON = "Codex bridge: a hook denied this tool call"
 
 
 def _final_pre_tool_use(result: dict) -> dict:
@@ -694,10 +697,15 @@ def _final_pre_tool_use(result: dict) -> dict:
     if specific.get("permissionDecision") != "deny":
         return result
     final = {key: value for key, value in result.items() if key in _DENY_TOP_FIELDS}
+    reason = specific.get("permissionDecisionReason")
     final["hookSpecificOutput"] = {
         **{key: value for key, value in specific.items() if key in _DENY_FIELDS},
         # Merged from whichever hook wrote it last, so possibly absent or another event's name.
         "hookEventName": "PreToolUse",
+        # A deny always carries a text reason; a hook may have given none, or a blank one.
+        "permissionDecisionReason": reason
+        if isinstance(reason, str) and reason.strip()
+        else _DENY_REASON,
     }
     return final
 

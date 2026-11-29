@@ -628,3 +628,36 @@ def test_a_stray_reason_at_session_start_keeps_that_hooks_context(bridge, tmp_pa
     result = bridge.dispatch(tmp_path, _SESSION_START)
     assert "mine" in result["hookSpecificOutput"]["additionalContext"]
     assert "systemMessage" not in result
+
+
+# --- A deny always carries a text reason --------------------------------------------------------
+
+
+def test_an_explicit_null_reason_never_replaces_the_bridges_own(bridge):
+    result: dict = {}
+    bridge.merge_output(result, _permission("block"))
+    bridge.merge_output(result, _permission("deny", permissionDecisionReason=None))
+    assert result["hookSpecificOutput"]["permissionDecisionReason"] == (
+        bridge._UNKNOWN_DECISION_REASON
+    )
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{"permissionDecisionReason": None}, {}, {"permissionDecisionReason": " "}],
+    ids=["null", "absent", "blank"],
+)
+def test_a_final_deny_always_carries_a_text_reason(bridge, tmp_path, extra):
+    deny = {"hookSpecificOutput": {"permissionDecision": "deny", **extra}}
+    _write(tmp_path, _pre_tool(_prints(json.dumps(deny))))
+    specific = bridge.hook_output(tmp_path, _PRE_TOOL)["hookSpecificOutput"]
+    assert specific["permissionDecision"] == "deny"
+    assert specific["permissionDecisionReason"] == bridge._DENY_REASON
+
+
+def test_a_deny_after_an_unknown_one_keeps_the_bridge_reason_end_to_end(bridge, tmp_path):
+    unknown = _prints('{"hookSpecificOutput": {"permissionDecision": "block"}}')
+    null = _prints(json.dumps(_permission("deny", permissionDecisionReason=None)))
+    _write(tmp_path, _pre_tool(unknown, null))
+    specific = bridge.hook_output(tmp_path, _PRE_TOOL)["hookSpecificOutput"]
+    assert specific["permissionDecisionReason"] == bridge._UNKNOWN_DECISION_REASON
