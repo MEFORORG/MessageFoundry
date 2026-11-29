@@ -164,8 +164,9 @@ that ignores every cancellation, which only an injected spawn can make, is repor
 `asyncio.run`'s teardown may then still wait on it. The `supervise` docstring in
 `messagefoundry/pipeline/supervisor.py` lists every code.
 
-**Note (2026-11-28, BACKLOG #5894):** a shutdown signal now only calls `Supervisor.stop()`, and
-never cancels a task. On Windows, `supervise` replaces `asyncio.run`'s own SIGINT handler while
+**Note (2026-11-28, BACKLOG #5894):** a shutdown signal now calls `Supervisor.stop()`. One that
+lands before the supervisor's run task has taken its first step also cancels that unstarted task.
+On Windows, `supervise` replaces `asyncio.run`'s own SIGINT handler while
 the supervisor runs, so a second Ctrl-C during the drain repeats the stop request instead of
 raising `KeyboardInterrupt` out of the loop, and the drain finishes. One set of handlers spans the
 supervisor and the CRL reload's stop that follows, so a Ctrl-C during that stop cuts it rather
@@ -190,8 +191,10 @@ CLI's `supervise` loop now runs with a default executor whose closing wait is bo
 the 2026-11-28 note gives as up to 300 s is at most that long; what a signal in that window does is
 still as that note says. A signal the loop delivers before the CRL reload's stop has taken its
 first step is logged and dropped, so the stop still runs. A cancellation of `supervise`'s own task
-from outside is raised once the drain ends, with two exceptions at least: a failed drain still
-returns 3, and a watcher that failed is raised in its place.
+from outside is raised once the drain ends, with three exceptions at least: a failed drain still
+returns 3, and withdraws no cancel request; a watcher that failed is raised in its place; and where
+SIGINT could not be given the supervisor's handler, a cancellation is read as the Ctrl-C that
+`asyncio.run`'s own handler turns into one, and returns a code.
 **Known limit:** the interpreter's own exit still joins every pool worker thread with no timeout.
 A call that never returns, such as an abandoned CRL pass hung on a share, still holds the process
 after the loop has closed, and only killing the process bounds that.

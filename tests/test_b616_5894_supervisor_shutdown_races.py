@@ -951,9 +951,9 @@ async def test_an_outside_cancel_after_a_failed_drain_still_returns_3() -> None:
 
 @pytest.mark.timeout(30)
 @pytest.mark.asyncio
-async def test_a_suppressed_cancel_is_withdrawn_when_exit_3_outranks_it() -> None:
-    # Returning 3 suppresses the caller's cancellation, so the task must not still read as being
-    # cancelled, or a TaskGroup or timeout around it misreads its own state.
+async def test_exit_3_withdraws_no_cancel_request() -> None:
+    # As on origin/main: returning 3 leaves every cancel request pending, so a timeout or TaskGroup
+    # around the call withdraws its own and still reads any other.
     proc = _Proc(terminate_error=PermissionError("refused"), kill_error=PermissionError("refused"))
 
     async def spawn(spec: ShardSpec) -> _Proc:
@@ -973,7 +973,7 @@ async def test_a_suppressed_cancel_is_withdrawn_when_exit_3_outranks_it() -> Non
     task.cancel()
     await asyncio.sleep(0)
     task.cancel()  # a second request, as a timeout and a TaskGroup abort together make
-    assert await asyncio.wait_for(task, 5) == (3, 0)
+    assert await asyncio.wait_for(task, 5) == (3, 2)
 
 
 @pytest.mark.timeout(30)
@@ -1146,38 +1146,128 @@ def test_the_teardown_bound_refuses_a_value_that_is_not_one() -> None:
 # BACKLOG #5894, round 3 repair: the wave review's regressions against origin/main.
 
 
-@pytest.mark.timeout(30)
-@pytest.mark.asyncio
-async def test_exit_3_withdraws_only_the_cancels_made_since_entry() -> None:
-    # A cancel request pending on entry belongs to an outer scope, or to a task that swallowed
-    # it earlier without withdrawing it (as BACKLOG #5004). Exit 3 suppresses only the caller's
-    # cancel made during the drain, so only that one is withdrawn; the outer one stays pending.
+def _failing_drain_supervisor() -> tuple[_Proc, Supervisor, list[ShardSpec]]:
+    """A supervisor whose drain fails, so a stop or cancel of it ends in exit 3."""
     proc = _Proc(terminate_error=PermissionError("refused"), kill_error=PermissionError("refused"))
 
     async def spawn(spec: ShardSpec) -> _Proc:
         return proc
 
     specs = [_spec("default")]
-    sup = Supervisor(specs, spawn=_spawner(spawn), terminate_grace=0.3)
+    return proc, Supervisor(specs, spawn=_spawner(spawn), terminate_grace=0.3), specs
+
+
+async def _swallow_a_cancel() -> None:
+    """Leave one cancel request pending on the current task, as an outer scope still unwinding
+    does: the cancel is delivered and suppressed, never withdrawn."""
+    current = asyncio.current_task()
+    assert current is not None
+    current.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await asyncio.sleep(0)
+    assert current.cancelling() == 1
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.asyncio
+async def test_a_pending_outer_cancel_survives_exit_3_inside_asyncio_timeout() -> None:
+    # The timeout expires during the drain, and withdraws its own request on exit. Had exit 3
+    # withdrawn that request too, the timeout's withdrawal would take the outer one instead.
+    proc, sup, specs = _failing_drain_supervisor()
+
+    async def expire(scope: asyncio.Timeout) -> None:
+        await proc.waiting.wait()
+        scope.reschedule(asyncio.get_running_loop().time())
 
     async def run() -> tuple[int, int]:
         current = asyncio.current_task()
         assert current is not None
-        current.cancel()
-        # Swallowed, not withdrawn: an outer scope's request still pending.
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.sleep(0)
-        assert current.cancelling() == 1
-        code = await _run_supervisor(sup, specs, install_signal_handlers=False)
+        await _swallow_a_cancel()
+        async with asyncio.timeout(None) as scope:
+            expiry = asyncio.create_task(expire(scope))
+            code = await _run_supervisor(sup, specs, install_signal_handlers=False)
+        await expiry
         return code, current.cancelling()
 
+    # Red at 0fe90ce9b04, where exit 3 withdrew the timeout's request too: (3, 0).
+    assert await asyncio.wait_for(run(), 5) == (3, 1)
+
+
+@pytest.mark.timeout(30)
+@pytest.mark.asyncio
+async def test_a_pending_outer_cancel_survives_exit_3_inside_a_task_group() -> None:
+    # A failing child aborts the group, which cancels the body's task and withdraws that request
+    # on exit. Had exit 3 withdrawn it too, the group's withdrawal would take the outer one.
+    proc, sup, specs = _failing_drain_supervisor()
+    codes: list[int] = []
+
+    class _ChildFailed(Exception):
+        pass
+
+    async def fail_once_running() -> None:
+        await proc.waiting.wait()
+        raise _ChildFailed
+
+    async def run() -> None:
+        await _swallow_a_cancel()
+        with contextlib.suppress(ExceptionGroup):
+            async with asyncio.TaskGroup() as group:
+                group.create_task(fail_once_running())
+                codes.append(await _run_supervisor(sup, specs, install_signal_handlers=False))
+
     task = asyncio.create_task(run())
-    await asyncio.wait_for(proc.waiting.wait(), 5)
-    task.cancel()  # the caller's, during the drain
-    await asyncio.sleep(0)
-    task.cancel()
-    # Red on the head before this repair, where every pending request was withdrawn: (3, 0).
-    assert await asyncio.wait_for(task, 5) == (3, 1)
+    await asyncio.wait({task}, timeout=5)
+    assert codes == [3]
+    # The group finds the outer request still pending, and cancels the task again for it. Red at
+    # 0fe90ce9b04, where exit 3 withdrew the group's request, the group's withdrawal then took the
+    # outer one, and the task finished as if never cancelled.
+    assert task.cancelled()
+
+
+@pytest.mark.timeout(30)
+def test_a_ctrl_c_with_no_sigint_handler_still_ends_in_an_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Where SIGINT cannot be given the supervisor's handler, asyncio.run's own handler turns a
+    # Ctrl-C into a cancellation of the main task. That is a shutdown, and ends in a code, as on
+    # origin/main. At 0fe90ce9b04 it was raised, and asyncio.run raised KeyboardInterrupt.
+    real_signal = signal.signal
+
+    def refuse_ours(sig: int, handler: object) -> object:
+        if getattr(handler, "__qualname__", "").startswith("_install_shutdown_handlers"):
+            raise ValueError("refused, as off the main thread")
+        return real_signal(sig, handler)  # type: ignore[arg-type]
+
+    previous = _save_signals()
+    monkeypatch.setattr(signal, "signal", refuse_ours)
+    proc = _Proc(exit_on_terminate=True)
+    specs = [_spec("default")]
+
+    async def main() -> int:
+        async def spawn(spec: ShardSpec) -> _Proc:
+            return proc
+
+        sup = Supervisor(specs, spawn=_spawner(spawn), terminate_grace=0.3)
+
+        async def operator() -> None:
+            await proc.waiting.wait()
+            signal.raise_signal(signal.SIGINT)
+
+        ctrl_c = asyncio.create_task(operator())
+        try:
+            return await _run_supervisor(sup, specs, install_signal_handlers=True)
+        finally:
+            ctrl_c.cancel()
+
+    try:
+        outcome: int | BaseException = asyncio.run(main(), loop_factory=_windows_like_loop)
+    except BaseException as exc:  # noqa: BLE001 - the escape is the defect under test
+        outcome = exc
+    finally:
+        monkeypatch.undo()
+        _restore_signals(previous)
+    assert outcome == 0
+    assert proc.terminated.is_set()
 
 
 @pytest.mark.timeout(30)
@@ -1205,7 +1295,8 @@ async def test_a_stop_made_before_run_does_not_end_the_next_run() -> None:
 async def test_a_signal_before_the_run_task_starts_ends_it_with_exit_0() -> None:
     # A signal that lands after _run_supervisor made the run task but before its first step must
     # still end it, though run() clears a stop when it starts: the unstarted task is cancelled, as
-    # on main. A cancel request pending on entry does not make that read as the caller's.
+    # on main. A cancel request already pending on the task running _run_supervisor does not make
+    # that read as the caller's.
     spawned: list[ShardSpec] = []
 
     async def spawn(spec: ShardSpec) -> _Proc:
@@ -1216,23 +1307,20 @@ async def test_a_signal_before_the_run_task_starts_ends_it_with_exit_0() -> None
     sup = Supervisor(specs, spawn=_spawner(spawn), terminate_grace=0.3)
     route = _ShutdownRoute()
 
-    async def run() -> int:
+    async def run() -> tuple[int, int]:
         current = asyncio.current_task()
         assert current is not None
-        current.cancel()
-        # A stale request, as an outer scope can leave.
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.sleep(0)
-        loop = asyncio.get_running_loop()
-        task = asyncio.create_task(
-            _run_supervisor(sup, specs, install_signal_handlers=False, route=route)
-        )
-        # Queued after the task's first step, which makes the run task and enters the phase,
-        # and before the run task's own first step.
-        loop.call_soon(route.fire)
-        return await task
+        # A stale request on this task, the one _run_supervisor runs in, as an outer scope can
+        # leave.
+        await _swallow_a_cancel()
+        # Queued before the call below, which makes the run task and enters the phase before it
+        # yields, so this runs ahead of the run task's first step, queued after it.
+        asyncio.get_running_loop().call_soon(route.fire)
+        code = await _run_supervisor(sup, specs, install_signal_handlers=False, route=route)
+        return code, current.cancelling()
 
-    assert await asyncio.wait_for(run(), 5) == 0
+    # Read against no baseline, the stale request would be the caller's, and be raised.
+    assert await asyncio.wait_for(run(), 5) == (0, 1)
     assert spawned == []
 
 
