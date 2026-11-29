@@ -1104,7 +1104,7 @@ async def test_the_tag_failed_row_names_the_whole_row_id(monkeypatch: pytest.Mon
     assert [json.loads(d or "{}") for d in rows] == [{"cell": "criteria", "row": whole}]
     assert err.row_ref == whole[:12] and whole not in str(err) and whole not in err.alert_reason()
     # A planted row that shares the 12-character prefix does not mute the real row's report, and
-    # two planted rows do not mute each other: the memo is keyed by the id as given, though each
+    # two planted rows do not mute each other: the memo is keyed by a fixed-size key of the id as given, though each
     # planted id is recorded only as the fixed token.
     for decoy in (whole[:12] + "-decoy", whole[:12] + "-decoy2"):
         await report_cell_tag_failure(

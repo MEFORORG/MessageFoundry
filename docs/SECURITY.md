@@ -5160,12 +5160,13 @@ store's WARNING, its alert and its error text follow the same rule, with a 12-ch
 place of the whole id. On a
 keyed store the store also raises the `integrity_drift` alert, under `search_presets-tag`. On a
 keyless store the route raises that alert instead, under the same subject. The shape check reads
-the shape only. A keyless store has no tag, so a planted object that names both keys still reads as
+the shape only, and has at least these gaps. A keyless store has no tag, so a planted object that names both keys still reads as
 a filter there. A keyed store with `[store].allow_unmarked_ciphertext = true` has the same gap: it
 reads an unmarked plaintext cell back as written, so a planted object that names both keys reads as
 a filter there too. So does a keyed store with `[store].aad_bind = false`: its `mfenc:v1` writer
 binds no row into the tag, so a sealed object that names both keys, cut from another preset, reads
-as a filter there.
+as a filter there. Any v1 cell stays open to the same gap after `aad_bind` is
+turned back on.
 
 The route raises `integrity_drift` under `search_presets-refused` for at least these refusals the
 store raises no alert for: a corrupt cell, a cell the store's keys cannot open, and a sealed cell on

@@ -134,8 +134,8 @@ _PRESET_KIND: Final = "preset-criteria"
 
 #: How much of a row id an alert, a log line or an error text names. The tag-failed audit row names
 #: the whole id, so it links to the row a route writes for the same refusal (BACKLOG #5523 item 26).
-#: Only an id of the store's own shape (:data:`_ROW_ID_SHAPE`), random and never PHI, is named at
-#: all; any other id is named only as :data:`NONCONFORMING_ROW_ID`.
+#: Only an id matching the store's shape (:data:`_ROW_ID_SHAPE`) is named at all; the shape
+#: check does not prove the store made the id. Any other id is replaced by :data:`NONCONFORMING_ROW_ID`.
 _ROW_REF_LEN: Final = 12
 #: The shape of every id the store writes: ``uuid4().hex``. A row planted outside the store may
 #: carry any id, control characters or PHI-like text included (BACKLOG #5523, review findings 10
@@ -273,10 +273,13 @@ class CellTagError(CipherError):
         self.row_id = _recorded_row_id(row_id)
         #: What an alert, a log line and the error text name: :func:`_row_ref`.
         self.row_ref = _row_ref(row_id)
-        #: The id as given, for the in-memory report memos only, never an output: every
-        #: non-conforming id records as the same token, and one planted row must not mute
-        #: another's report.
-        self._memo_id = str(row_id)
+        #: A fixed-size key for the in-memory report memos only, never an output: a conforming id
+        #: as is, any other id as its process-seeded hash, so a huge planted id cannot grow the
+        #: memo. Every non-conforming id records as the same token, and one planted row must not
+        #: mute another's report; a hash collision would mute one, at about 2**-64 odds.
+        self._memo_id = (
+            self.row_id if self.row_id != NONCONFORMING_ROW_ID else f"~{hash(str(row_id)):x}"
+        )
         self.channel_id = channel_id
         #: Set once this error needs no further audit write: its row was written, or the cell's row
         #: was written within the interval. So nested boundaries report it once.
@@ -688,7 +691,7 @@ _reported_lock = threading.Lock()
 
 def _memo_key(err: CellTagError) -> _Key:
     # By class, not only by drift: a corrupt or unmarked read never mutes a moved cell (BACKLOG #5650).
-    # By the whole row id as given, not its 12-character prefix or its recorded form: a planted row
+    # By the conforming id or a fixed-size hash of any other id, not the 12-character prefix: a planted row
     # sharing a prefix, or another planted row, must not mute a row's report (BACKLOG #5523 item 26).
     return (err.table, err.column, err._memo_id, type(err))
 
