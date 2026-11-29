@@ -43,8 +43,19 @@ function Open-CoordLockFile([string]$Path) {
 
 # The start of the line a lock file records, which names this process. The trailing space keeps pid=12
 # from matching pid=123.
+# On its own so a test can make it throw.
+function Get-CoordMachineName { return [Environment]::MachineName }
+
 # MachineName, not $env:COMPUTERNAME, which is inherited, can be overwritten, and is unset off Windows.
-function Get-CoordLockOwner { return "pid=$PID host=$([Environment]::MachineName) " }
+# MachineName can throw, and a throw here would stop the failed-write cleanup before its delete, so it
+# falls back to the variable and then to a fixed placeholder.
+function Get-CoordLockOwner {
+    $hostName = $null
+    try { $hostName = Get-CoordMachineName } catch { $hostName = $null }
+    if (-not $hostName) { $hostName = $env:COMPUTERNAME }
+    if (-not $hostName) { $hostName = 'unknown-host' }
+    return "pid=$PID host=$hostName "
+}
 
 # A lock file's bytes, or $null where it cannot be read. Opened with delete sharing, so this file's own
 # reads never make the holder's release fail.
@@ -221,9 +232,15 @@ function Enter-CoordLock {
                 if ([string]::IsNullOrWhiteSpace($held)) {
                     $seen = if ($isFile) { "A file is at the lock path, but no holder line could be read from it" }
                     else { "No file is at the lock path" }
+                    # The override main printed stays, so a leftover file with no line can still be
+                    # cleared, on the same confirm-first terms.
                     throw (
                         "Timed out after ${TimeoutSeconds}s waiting for the '$safe' lock at '$lock'.`n" +
                         "  $seen, so no holder is named.`n" +
+                        "  NOT stealing it -- there is no reliable way to prove that session is gone, and`n" +
+                        "  breaking the lock re-opens the race it exists to prevent.`n" +
+                        "  If you are certain the session that made it is dead, delete it by hand:`n" +
+                        "      Remove-Item -LiteralPath '$lock'`n" +
                         $last)
                 }
                 throw (

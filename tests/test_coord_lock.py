@@ -684,8 +684,10 @@ def test_a_release_says_a_line_that_names_no_holder_was_read_but_did_not_match(
 
 
 def test_a_timeout_on_a_file_with_no_holder_line_names_no_holder(repo: Path) -> None:
-    """An empty file at the path is contention, but it names nobody, so the timeout must not."""
-    _lock_file(repo).write_text("", encoding="utf-8")
+    """An empty file at the path is contention, but it names nobody, so the timeout must not. It
+    still prints main's confirm-first override, so the leftover file can be cleared."""
+    lock = _lock_file(repo)
+    lock.write_text("", encoding="utf-8")
     script = (
         f". '{LOCK}'\n"
         f"try {{ Enter-CoordLock -Name 't' -TimeoutSeconds 1 -Repo '{repo}' }}\n"
@@ -696,6 +698,39 @@ def test_a_timeout_on_a_file_with_no_holder_line_names_no_holder(repo: Path) -> 
     assert "no holder line could be read" in proc.stdout, proc.stdout
     assert "last error:" in proc.stdout, proc.stdout
     assert "held by" not in proc.stdout, proc.stdout
+    assert "NOT stealing it" in proc.stdout, proc.stdout
+    assert "is dead, delete it by hand" in proc.stdout, proc.stdout
+    assert f"Remove-Item -LiteralPath '{lock}'" in proc.stdout, proc.stdout
+    assert lock.exists(), "the timeout must not remove the file itself"
+
+
+def test_a_machine_name_that_throws_still_records_a_host_and_cleans_up(repo: Path) -> None:
+    """[Environment]::MachineName can throw. The owner line falls back to $env:COMPUTERNAME, then
+    to a fixed placeholder, and a failed write still deletes the file it made."""
+    script = (
+        f". '{LOCK}'; {_FAILING_STREAM}\n"
+        "function Get-CoordMachineName { throw [InvalidOperationException]::new('simulated') }\n"
+        "$env:COMPUTERNAME = 'FALLBACK'\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}'\n"
+        'if ((Get-Content -LiteralPath $l -Raw) -cmatch "^pid=$PID host=FALLBACK at=") '
+        "{ Write-Output 'FALLBACK-HOST' }\n"
+        "Exit-CoordLock $l\n"
+        "$env:COMPUTERNAME = $null\n"
+        f"$l = Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}'\n"
+        'if ((Get-Content -LiteralPath $l -Raw) -cmatch "^pid=$PID host=unknown-host at=") '
+        "{ Write-Output 'PLACEHOLDER-HOST' }\n"
+        "Exit-CoordLock $l\n"
+        "function Open-CoordLockFile([string]$Path) { New-Object B4FailingStream $Path, $true }\n"
+        f"try {{ Enter-CoordLock -Name 't' -TimeoutSeconds 2 -Repo '{repo}' }} "
+        "catch { Write-Output $_.Exception.Message }"
+    )
+    proc = _pwsh(script, timeout=60)
+    out = proc.stdout + proc.stderr
+    assert "FALLBACK-HOST" in proc.stdout, out
+    assert "PLACEHOLDER-HOST" in proc.stdout, out
+    assert "simulated disk full on write" in proc.stdout, out
+    assert "Could not remove" not in out, out
+    assert not _lock_file(repo).exists(), "the failed write left its lock behind"
 
 
 def test_a_name_that_vanishes_and_reappears_within_the_timeout_is_acquired(repo: Path) -> None:
