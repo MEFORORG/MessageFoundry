@@ -493,13 +493,12 @@ def test_known_false_denies_of_the_added_readings_still_deny(
 
 
 # Quoted forms the gate's unquoting does not read as the shell does (closing step 7), left ALLOW as on
-# origin/main f0e49f45c5c. Each names the primary, so each should be DENY; a fix flips its row.
+# origin/main f0e49f45c5c. Each names the primary, so each should be DENY; a fix flips its row. The
+# step's `$'<p>'`, `''<p>` and `<p>''` rows flipped with the joined reading and are DENY rows in
+# tests/test_worktree_gate_shell_words.py.
 @pytest.mark.parametrize(
     "template",
     [
-        "git -C $'{p}' reset --hard",
-        "git -C ''{p} reset --hard",
-        "git -C {p}'' reset --hard",
         "bash -c 'git -C '\"'\"'{p}'\"'\"' reset --hard'",
         r"bash -c 'git -C '\''{p}'\'' reset --hard'",
     ],

@@ -161,7 +161,13 @@ step 3, once the command as given is allowed, the hook judges a few rewrites of 
 `\git` spelled `git` and a Bash backtick substitution spelled `$( )`. A rewrite can only add a
 refusal, because the command as given has already been judged. One visible effect: inside double
 quotes Bash runs a backtick, so `` git commit -m "... `git reset --hard` ..." `` in the primary is now
-refused, while the same message in single quotes is not. The `Get-AddedCommandReadings` note in the
+refused, while the same message in single quotes is not. Two more rewrites came later: a word whose
+quoting is not one plain span, such as `-C ''<path>` or `core.hooks""Path`, is spelled as the shell
+passes it, and a `GIT_CONFIG_KEY_<n>` or `GIT_CONFIG_PARAMETERS` assignment naming a disarm key is
+judged as the `-c` it is (BACKLOG #5588, #5655). Rule 3d also reads some worktree paths the way the
+shell splits and unquotes them, and rule 3c refuses removing the `core`, `alias`, `include` or an
+`includeIf` section, or renaming one to or from those names (BACKLOG #5588, #5643). Each still misses
+spellings; the hook's notes beside each reading name at least some. The `Get-AddedCommandReadings` note in the
 hook is the source of record for what the rewrites are, what they read and what they miss;
 [`tests/test_worktree_gate_added_command_readings.py`](../tests/test_worktree_gate_added_command_readings.py)
 holds the measured rows and a differential test against a fixed baseline commit.

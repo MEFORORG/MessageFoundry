@@ -289,6 +289,7 @@ tests/test_worktree_gate_removal_route.py
 tests/test_worktree_gate_rule_agnostic_coverage.py
 tests/test_worktree_gate_scope_wording.py
 tests/test_worktree_gate_shell_semantics.py
+tests/test_worktree_gate_shell_words.py
 tests/test_worktree_gate.py
 tests/test_worktree_hygiene_report.py
 tests/test_worktree_install_daily_prune.py
