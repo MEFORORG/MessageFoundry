@@ -2385,7 +2385,7 @@ local disk of this host whose path the check can walk, then start the lane again
 lane the refusal is a configuration fault, which `credential_fault_policy` handles: by default the
 lane stops with its queue kept. One kind is retried as a transient failure instead: a read of
 the `SSLCA` file, once its spelling was found, that fails with a fault the engine counts as
-passing, at least a network or I/O error. A denied read is never retried. A `DatabasePoll` logs
+transient, at least a network or I/O error. A denied read is never retried. A `DatabasePoll` logs
 the failure and tries
 again at its next poll. **What it does not
 cover**, at least: a connection the pool already holds keeps running on the file as it was; a file

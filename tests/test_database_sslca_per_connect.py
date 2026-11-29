@@ -187,9 +187,10 @@ async def test_a_writable_sslca_refuses_the_connect_at_enforce_and_dials_at_warn
 async def test_a_file_the_check_cannot_read_refuses_the_connect(
     tmp_path: Path, dialled: list[str], judged: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A read fault never skips the check. One the next read may not repeat, such as a file
-    caught mid-rename, is retried as a transient failure rather than stop the lane; a denied read
-    or a file that is not regular stops it. Red on main: the connect dials."""
+    """A read fault never skips the check. A read of the found file that fails with a fault the
+    engine counts as transient, here a ``FileNotFoundError`` at the read, is retried rather than
+    stop the lane; a denied read or a file that is not regular stops it. Red on main: the
+    connect dials."""
     dest = _destination(_ca(tmp_path))
     fault: list[OSError] = [FileNotFoundError(errno.ENOENT, "No such file")]
 

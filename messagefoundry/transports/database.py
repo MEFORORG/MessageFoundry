@@ -4009,7 +4009,9 @@ def _sslca_connect_check(
     if name is None or not inbound_lane_reads_ca(ConnectorType.DATABASE, settings):
         return None
     enforcing = (current_hop_posture() or HopPosture.fail_closed(enforcing=None)).enforcing
-    # Only the keys the lane check reads, so the closure holds no credential or statement.
+    # Only the keys the lane check reads, so the closure holds no statement and no top-level
+    # credential. odbc_params is copied whole, though, so it can hold sslpassword or another
+    # credential keyword the allowlist admits, for as long as the pool's executor lives.
     frozen = {k: settings[k] for k in _CONNECTION_ANCHOR_KEYS if k in settings}
     if isinstance(params := frozen.get("odbc_params"), Mapping):
         frozen["odbc_params"] = dict(params)
