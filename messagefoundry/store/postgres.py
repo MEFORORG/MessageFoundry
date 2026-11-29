@@ -154,10 +154,10 @@ from messagefoundry.store.crypto import (
     StoreKeylessError,
     allows_unmarked,
     cell_aad,
-    cipher_blocks_on_io,
     cipher_info,
     cipher_meta_key,
     decrypt_json_cell,
+    encrypt_many,
     report_sealed_surface,
     reseal_rotation_fingerprints,
     rotation_fingerprint_cipher,
@@ -223,6 +223,7 @@ from messagefoundry.store.row_seal import (
     RowSealError,
     SealPager,
     cipher_bulk_call,
+    cipher_bulk_off_loop,
     cipher_call,
     classify_unrotated,
     reseal_pass_refusals,
@@ -529,6 +530,10 @@ _LOCK_CLASS_UPLOAD_QUOTA = 6
 # BACKLOG #5688: one lock per reference set, so two processes' snapshot writes of one set cannot
 # both DELETE before either commits and leave one version's rows orphaned.
 _LOCK_CLASS_REFERENCE = 7
+#: Rows per ``executemany`` of a reference snapshot write (BACKLOG #5688). A judgement, not a
+#: measurement: large enough to cut round trips, small enough that one statement stays well
+#: inside ``command_timeout``.
+_REFERENCE_INSERT_CHUNK = 1000
 _AUDIT_LOCK = "mefor_audit_chain"
 _ADMIN_GUARD_LOCK = "mefor_last_admin"
 #: The ``$n`` twin of the SQLite store's ``_SQL_ADMIN_GUARD_HOLDERS`` (BACKLOG #2592), read by
@@ -5514,7 +5519,7 @@ class PostgresStore(ServerCipherWalk):
         commit, so a failed sync leaves the last-good snapshot live. Ported, not stubbed.
 
         BACKLOG #5688: the invocations are reserved and the rows encoded and encrypted off the loop
-        before the transaction opens, as on SQLite, and the rows go in as one ``executemany``. The
+        before the transaction opens, as on SQLite, and the rows go in by ``executemany``. The
         transaction's first statement is a per-set advisory lock: two processes writing one set at
         once (engine shards, a former leader) are not ordered by ``reference_sync``'s in-process
         lock, and under READ COMMITTED the second writer's DELETE would not see the first's
@@ -5525,29 +5530,22 @@ class PostgresStore(ServerCipherWalk):
 
         def build() -> tuple[SealedDict[str], list[tuple[str, str, str, str]]]:
             encoded = [(k, encode_reference_value(v)) for k, v in items]
-            encrypted = [
-                (
-                    name,
-                    version,
-                    k,
-                    cipher.encrypt(text, aad=cell_aad("reference", "value", name, version, k)),
-                )
-                for k, text in encoded
-            ]
+            sealed = encrypt_many(
+                cipher,
+                [(text, cell_aad("reference", "value", name, version, k)) for k, text in encoded],
+            )
+            encrypted = [(name, version, k, v) for (k, _), v in zip(encoded, sealed, strict=True)]
             return sealed_reference_set(name, encoded), encrypted
 
-        cache, encrypted = await (
-            cipher_bulk_call(cipher, build)
-            if cipher_blocks_on_io(cipher)
-            else asyncio.to_thread(build)
-        )
+        cache, encrypted = await cipher_bulk_off_loop(cipher, build)
         async with self._timed_acquire() as conn, conn.transaction():
             await self._advisory_lock(conn, _LOCK_CLASS_REFERENCE, f"reference:{name}")
             await conn.execute("DELETE FROM reference WHERE name=$1", name)
-            if encrypted:
+            # In chunks, so one large set is not a single command under one command_timeout.
+            for start in range(0, len(encrypted), _REFERENCE_INSERT_CHUNK):
                 await conn.executemany(
                     "INSERT INTO reference (name, version, key, value) VALUES ($1,$2,$3,$4)",
-                    encrypted,
+                    encrypted[start : start + _REFERENCE_INSERT_CHUNK],
                 )
             await conn.execute(
                 "INSERT INTO reference_version (name, version, synced_at, row_count)"
