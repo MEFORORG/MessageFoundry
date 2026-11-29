@@ -801,10 +801,18 @@ async def test_replay_requeues(store) -> None:
     assert (await store.get_message(mid))["status"] == MessageStatus.ROUTED.value
 
 
-async def _until_waiting_on_advisory(conn: Any) -> None:
+async def _until_waiting_on_finalize(store: Any, conn: Any, mid: str) -> None:
+    """Wait until a session in this database waits on ``mid``'s finalize advisory lock."""
+    from messagefoundry.store.postgres import _FINALIZE_LOCK_PREFIX, _LOCK_CLASS_FINALIZE
+
+    key = store._lock_key(f"{_FINALIZE_LOCK_PREFIX}{mid}")
     for _ in range(200):
         if await conn.fetchval(
-            "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted"
+            "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database"
+            " WHERE l.locktype='advisory' AND NOT l.granted AND d.datname = current_database()"
+            " AND l.classid::bigint = $1 AND l.objid::bigint = (hashtext($2)::bigint & 4294967295)",
+            _LOCK_CLASS_FINALIZE,
+            key,
         ):
             return
         await asyncio.sleep(0.025)
@@ -828,19 +836,28 @@ async def test_replay_of_a_done_and_dead_message_does_not_deadlock_a_purge(store
     assert await store.mark_done(delivered.id, now=0.0)
     failed = (await store.claim_ready(now=0.0, destination_name="OB2"))[0]
     await store.mark_failed(failed.id, "boom", RetryPolicy(max_attempts=1), now=0.0)
+    tasks: list[asyncio.Task[int]] = []
     async with store._pool.acquire() as blocker, store._pool.acquire() as probe:
         held = blocker.transaction()
         await held.start()
         try:
             await store._lock_finalize_batch(blocker, [mid])
-            replay = asyncio.create_task(store.replay(mid, now=2000.0, audit=no_operator_audit))
-            await _until_waiting_on_advisory(probe)
-            purge = asyncio.create_task(store.purge_message_bodies(older_than=1000.0, now=2000.0))
-            await asyncio.wait({purge}, timeout=5.0)
-            purged_while_paused = purge.done()
+            tasks.append(
+                asyncio.create_task(store.replay(mid, now=2000.0, audit=no_operator_audit))
+            )
+            await _until_waiting_on_finalize(store, probe, mid)
+            tasks.append(
+                asyncio.create_task(store.purge_message_bodies(older_than=1000.0, now=2000.0))
+            )
+            await asyncio.wait({tasks[1]}, timeout=5.0)
+            purged_while_paused = tasks[1].done()
         finally:
             await held.rollback()
-        results = await asyncio.gather(replay, purge, return_exceptions=True)
+            if len(tasks) < 2:  # the probe failed: do not leave the replay holding a connection
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+        results = await asyncio.gather(*tasks, return_exceptions=True)
     assert list(results) == [1, 1]
     assert purged_while_paused
     statuses = {r["destination_name"]: r["status"] for r in await store.outbox_for(mid)}

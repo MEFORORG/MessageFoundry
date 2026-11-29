@@ -283,6 +283,7 @@ from messagefoundry.store.store import (
     AlertSummary,
     AppendedAuditRow,
     ApprovalRow,
+    AttachmentHeader,
     AuditAppend,
     AuditedWrite,
     AuditVerdict,
@@ -13685,20 +13686,18 @@ class SqlServerStore(ServerCipherWalk):
         statements, so a GC between two of them must not read as an empty or short document, and
         a page at a time, so the whole document's ciphertext is not held at once (BACKLOG #5728)."""
 
-        async def _total() -> int | None:
+        async def _header() -> AttachmentHeader | None:
             async with self._acquire() as conn, self._cursor(conn) as cur:
                 try:
-                    await cur.execute("SELECT total_bytes FROM attachment WHERE id=?", (ref,))
-                    header = await cur.fetchone()
+                    await cur.execute(
+                        "SELECT total_bytes, created_at FROM attachment WHERE id=?", (ref,)
+                    )
+                    row = await cur.fetchone()
                     await self._commit_read(conn)
                 except Exception:
                     await conn.rollback()
                     raise
-            return None if header is None else int(header[0])
-
-        total = await _total()
-        if total is None:
-            raise KeyError(f"attachment {ref!r} not found")
+            return None if row is None else (int(row[0]), float(row[1]))
 
         async def _page(seq: int) -> list[tuple[int, str]]:
             async with self._acquire() as conn, self._cursor(conn) as cur:
@@ -13715,10 +13714,7 @@ class SqlServerStore(ServerCipherWalk):
                     raise
             return rows
 
-        async def _present() -> bool:
-            return await _total() is not None
-
-        async for chunk in read_attachment_pages(self._cipher, ref, total, _page, _present):
+        async for chunk in read_attachment_pages(self._cipher, ref, _header, _page):
             yield chunk
 
     async def attachments_for(
@@ -14166,12 +14162,15 @@ class SqlServerStore(ServerCipherWalk):
 
         BACKLOG #5730: the message's queue rows are locked first under ``UPDLOCK``, one keyed read
         at a time in ``seq`` order, then its finalize applock is taken, and only then is the
-        ``stuck`` count read, ``inflight`` included. The reasons, and why a ``pending`` row is
-        locked too, are :meth:`PostgresStore.replay`'s. Rows, then the applock, then the message
-        row is the order the finalizing writers take (at least a completion and
-        ``cancel_queued``). :meth:`purge_message_bodies` is not one of them: it takes no finalize
-        applock, and its statements write the message row before its ``done`` and ``cancelled``
-        rows, the reverse of this order for a ``done`` row this locks, so the two can deadlock.
+        ``stuck`` count read, ``inflight`` included. Why the rows are locked before the count, and
+        why a ``pending`` row is locked too, are :meth:`PostgresStore.replay`'s; unlike it, this
+        locks every row of the message, ``done`` rows included, in recover mode too. Rows, then the
+        applock, then the message row is the order the finalizing writers take (at least a
+        completion and ``cancel_queued``). :meth:`purge_message_bodies` is not one of them: it takes
+        no finalize applock, and its statements write the message row before its ``done`` and
+        ``cancelled`` rows, the reverse of this order for a ``done`` row this locks, so a replay of
+        a message with a ``done`` row can deadlock a purge. At low priority the replay is then the
+        victim and re-runs, as below.
         A row inserted after the plain read is not locked by it, and the UPDATE can still meet one
         while it holds the applock. That can close a deadlock with a writer holding that row and
         waiting on the applock, so each attempt runs at ``DEADLOCK_PRIORITY LOW``, making the

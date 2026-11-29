@@ -134,7 +134,10 @@ async def test_postgres_with_nothing_stuck_locks_only_the_rows_resend_requeues()
     pg, _conn, calls, _isolation = _postgres_fake(stuck=0, requeued=1)
     assert await pg.replay("m1", now=5.0, audit=no_operator_audit) == 1
     assert "status = ANY" in calls[0]
-    assert calls[1].startswith("SELECT id FROM queue WHERE message_id=$1 AND status=$2 AND (")
+    assert calls[1].startswith(
+        "SELECT id FROM queue WHERE message_id=$1 AND (status = ANY($2::text[])"
+    )
+    assert "OR (status=$3 AND (" in calls[1]
     assert calls[1].endswith(" ORDER BY seq FOR UPDATE")
     assert calls[2] == "finalize-lock ['m1']"
 

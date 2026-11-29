@@ -1203,16 +1203,20 @@ async def test_damaged_stored_chunks_are_refused_and_audited_as_a_refusal(
 
 
 async def test_an_attachment_gone_since_the_linkage_read_is_still_a_404(
-    engine: Engine, client: httpx.AsyncClient
+    engine: Engine, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The control for the test above: a plain KeyError, a header gone, stays the 404."""
+    """The control for the test above: the read's plain KeyError, an attachment collected after
+    the linkage read found it, stays the 404 and writes no download or refusal row."""
     mid, ref = await _seed_streaming(engine)
-    db: Any = engine.store._db  # type: ignore[attr-defined]
-    await db.execute("DELETE FROM attachment_chunk WHERE attachment_id=?", (ref,))
-    await db.execute("DELETE FROM attachment WHERE id=?", (ref,))
-    await db.commit()
+
+    async def collected(attachment_id: str) -> AsyncIterator[str]:
+        raise KeyError(f"attachment {attachment_id!r} not found")
+        yield ""  # pragma: no cover - makes this an async generator, as the store's read is
+
+    monkeypatch.setattr(engine.store, "read_attachment", collected)
     r = await client.get(f"/messages/{mid}/attachments/{ref}")
     assert r.status_code == 404
+    assert r.json()["detail"] == f"attachment content unavailable: {ref}"
     audit = await engine.store.list_audit()
     assert not [a for a in audit if a["action"].startswith("attachment_download")]
 

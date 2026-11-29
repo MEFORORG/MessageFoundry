@@ -282,6 +282,7 @@ from messagefoundry.store.store import (
     AlertSummary,
     AppendedAuditRow,
     ApprovalRow,
+    AttachmentHeader,
     AuditAppend,
     AuditedWrite,
     AuditVerdict,
@@ -8489,14 +8490,12 @@ class PostgresStore(ServerCipherWalk):
         a page at a time, so the whole document's ciphertext is not held at once (BACKLOG #5728,
         S03-23)."""
 
-        async def _total() -> int | None:
+        async def _header() -> AttachmentHeader | None:
             async with self._timed_acquire() as conn:
-                found = await conn.fetchval("SELECT total_bytes FROM attachment WHERE id=$1", ref)
-            return None if found is None else int(found)
-
-        total = await _total()
-        if total is None:
-            raise KeyError(f"attachment {ref!r} not found")
+                row = await conn.fetchrow(
+                    "SELECT total_bytes, created_at FROM attachment WHERE id=$1", ref
+                )
+            return None if row is None else (int(row["total_bytes"]), float(row["created_at"]))
 
         async def _page(seq: int) -> list[tuple[int, str]]:
             async with self._timed_acquire() as conn:
@@ -8509,10 +8508,7 @@ class PostgresStore(ServerCipherWalk):
                 )
             return [(int(r["seq"]), str(r["ciphertext"])) for r in rows]
 
-        async def _present() -> bool:
-            return await _total() is not None
-
-        async for chunk in read_attachment_pages(self._cipher, ref, total, _page, _present):
+        async for chunk in read_attachment_pages(self._cipher, ref, _header, _page):
             yield chunk
 
     async def attachments_for(
@@ -8996,22 +8992,26 @@ class PostgresStore(ServerCipherWalk):
 
         BACKLOG #5730: the message's ``dead``, ``pending`` and ``inflight`` rows are locked first,
         in ``seq`` order, and only when it has none of those are its ``done`` rows locked instead,
-        the ones re-send re-queues. Then its finalize lock is taken, and only then is the ``stuck``
+        the ones re-send re-queues, with any row that became stuck while that read waited on it.
+        Then its finalize lock is taken, and only then is the ``stuck``
         count read, ``inflight`` included. A locked ``inflight`` row cannot finish and a locked
         ``done`` row cannot be re-pended before the write, and no finalizer that read the queue
         before this commit can write a terminal status over the one written here. Rows, then the
         finalize lock, then the message row is the order the finalizing writers take (at least a
         completion and ``cancel_queued``). A ``pending`` row is locked too: left unlocked, the UPDATE
         would lock it while holding the finalize lock, and a cancel or completion holding that row
-        and waiting on the finalize lock would deadlock it. Recover mode locks no ``done`` or
-        ``cancelled`` row, which :meth:`purge_message_bodies` takes after the message row and with
-        no finalize lock, so a replay of a message with a ``dead`` row does not deadlock a purge
-        (PR 3461 hold, item A). Re-send locks ``done`` rows before the message row, the reverse of
-        the purge's order, as the re-send UPDATE always did, so a re-send can still deadlock a
-        purge, and Postgres then rolls one of the two back. An ``inflight`` row is locked, which at
-        least :meth:`reclaim_expired_leases` also updates, several rows in one statement and in its
-        scan's order rather than ``seq``, so a message with two expired-lease ``inflight`` rows can
-        deadlock such a sweep too, with the same outcome.
+        and waiting on the finalize lock would deadlock it.
+
+        :meth:`purge_message_bodies` takes no finalize lock, and writes the message row before its
+        ``done`` and ``cancelled`` outbound rows and its ``dead`` RESPONSE rows. Recover mode locks
+        no ``done`` or ``cancelled`` row, so a replay whose stuck rows are outbound, routed or
+        ingress rows takes no row lock the purge wants (PR 3461 hold, item A). It does lock a
+        ``dead`` RESPONSE row, as main's recover UPDATE does, and re-send locks ``done`` rows, as
+        main's re-send UPDATE does, each before the message row, the reverse of the purge's order.
+        Either can deadlock a purge, and Postgres then rolls one of the two back. An ``inflight``
+        row is locked, which at least :meth:`reclaim_expired_leases` also updates, several rows in
+        one statement and in its scan's order rather than ``seq``, so a message with two
+        expired-lease ``inflight`` rows can deadlock such a sweep too, with the same outcome.
 
         A ``SKIP LOCKED`` claim passes over a locked pending head until this transaction ends. A
         per-row claim that takes the next row, :meth:`claim_next_fifo` (at least the per-lane
@@ -9039,12 +9039,17 @@ class PostgresStore(ServerCipherWalk):
                 stuck_statuses,
             )
             if not locked:
-                # Nothing stuck: the rows re-send would re-queue, and only those, as its UPDATE
-                # locks them on main.
+                # Nothing stuck: the rows re-send would re-queue, as its UPDATE locks them on
+                # main. A stuck row is matched too: one this read waited on, such as a done row a
+                # concurrent replay re-pended, is re-checked under READ COMMITTED once its lock is
+                # free, and is then locked here, before the finalize lock, rather than met unlocked
+                # by the UPDATE while that lock is held.
                 await conn.fetch(
-                    "SELECT id FROM queue WHERE message_id=$1 AND status=$2"
-                    f" AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER} ORDER BY seq FOR UPDATE",
+                    "SELECT id FROM queue WHERE message_id=$1 AND (status = ANY($2::text[])"
+                    f" OR (status=$3 AND ({_REPLAYABLE_BODY}) AND {_NOT_PT_MARKER}))"
+                    " ORDER BY seq FOR UPDATE",
                     message_id,
+                    stuck_statuses,
                     OutboxStatus.DONE.value,
                 )
             await self._lock_finalize_batch(conn, (message_id,))

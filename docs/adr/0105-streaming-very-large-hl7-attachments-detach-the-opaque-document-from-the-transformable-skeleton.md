@@ -275,7 +275,9 @@ and (B) a Handler that picks up a PDF, base64-encodes it, and builds a large MDM
   `OBX-5.5` (`EscapedDocumentError`) and a raw LF ends the segment,
   so no payload can leave one, and one there points at the store or the engine. The re-attach raises
   it as a plain `ValueError`. A read whose stored chunks do not make up their document raises
-  `AttachmentIntegrityError` (BACKLOG #5728), which is store corruption too. The outbound's
+  `AttachmentIntegrityError` (BACKLOG #5728), which is store corruption too. A read a collection
+  overtook, its header gone or put again since the read began, raises the plain `KeyError` instead,
+  and takes the retry path above. The outbound's
   [`internal_error`](../CONFIGURATION.md#delivery) policy judges both, as it judges a parser fault: `continue` dead-letters, and `stop` stops the
   connection with a `connection_stopped` alert. On a batched outbound that policy applies to the
   whole batch, so under `continue` every member of the batch still open is dead-lettered with it

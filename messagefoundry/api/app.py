@@ -9061,9 +9061,9 @@ def create_app(
         delivery buffer-once posture); an SVG is then sanitized or refused (see the comment below).
         Every download is audited (``record_view`` + an
         ``attachment_download`` row in the tamper-evident chain, docs/PHI.md §6) BEFORE the bytes leave.
-        The handler's three 422 refusals (stored chunks that do not make up the document, an
-        undecodable stored value, an SVG it cannot sanitize) write an ``attachment_download_refused``
-        row naming its ``reason`` instead.
+        Each 422 refusal the handler answers, at least stored chunks that do not make up the
+        document, an undecodable stored value and an SVG it cannot sanitize, writes an
+        ``attachment_download_refused`` row naming its ``reason`` instead.
         The document bytes/base64 are **never logged**."""
         # 404 (not 403) outside the caller's channel scope — don't reveal a message in another tenant's
         # channel (per-channel RBAC), mirroring get_message.
@@ -9091,7 +9091,7 @@ def create_app(
             )
 
         async def refuse(reason: str, answer: str) -> NoReturn:
-            # Each of this handler's three 422s is an attempted PHI read by an authorized actor, so it
+            # Each of this handler's 422s is an attempted PHI read by an authorized actor, so it
             # goes in the tamper-evident chain under its own action (BACKLOG #2387). No reader
             # filtering on attachment_download then counts it as a document that left. No
             # record_view, since nothing was viewed. Callers call this after their except block

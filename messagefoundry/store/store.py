@@ -1378,28 +1378,37 @@ class AttachmentIntegrityError(KeyError):
     that catches one still catches this."""
 
 
+#: An attachment header as :func:`read_attachment_pages` reads it: ``(total_bytes, created_at)``.
+AttachmentHeader = tuple[int, float]
+
+
 async def read_attachment_pages(
     cipher: Cipher,
     ref: str,
-    total_bytes: int,
+    read_header: Callable[[], Awaitable[AttachmentHeader | None]],
     fetch_page: Callable[[int], Awaitable[Sequence[tuple[int, str]]]],
-    header_present: Callable[[], Awaitable[bool]],
 ) -> AsyncIterator[str]:
     """Yield attachment ``ref``'s chunks as plaintext, a page at a time, for every backend's
-    ``read_attachment`` (BACKLOG #5728). A collection that landed during the read is a plain
-    :class:`KeyError`, not damage: on an :class:`AttachmentIntegrityError`, ``header_present()``
-    reads the header again, and a header gone since the first read raises the ``not found``
-    :class:`KeyError` a read that started after the collection would raise. A delivery then takes
-    its retry path, as for any missing attachment, rather than the internal-error policy that
-    store damage reaches. The header and chunks go in one transaction, so a header still there
-    means the chunks were lost under it, and the integrity error stands.
+    ``read_attachment`` (BACKLOG #5728). ``read_header()`` reads ``ref``'s header, or ``None``
+    when there is none, which raises the ``not found`` :class:`KeyError`.
+
+    A collection that landed during the read is a plain :class:`KeyError`, not damage. On an
+    :class:`AttachmentIntegrityError` the header is read again, and a header gone since the first
+    read, or put again since (a new ``created_at``: a content address can be collected and then
+    put again), raises that same ``not found`` :class:`KeyError`. A delivery then takes its retry
+    path, as for any missing attachment, rather than the internal-error policy that store damage
+    reaches. A collection deletes the header with its chunks, in one transaction, so the same
+    header still there means the chunks were lost under it, and the integrity error stands.
 
     :func:`_read_attachment_pages` does the reading and says what it checks."""
+    header = await read_header()
+    if header is None:
+        raise KeyError(f"attachment {ref!r} not found")
     try:
-        async for chunk in _read_attachment_pages(cipher, ref, total_bytes, fetch_page):
+        async for chunk in _read_attachment_pages(cipher, ref, header[0], fetch_page):
             yield chunk
     except AttachmentIntegrityError as exc:
-        if await header_present():
+        if await read_header() == header:
             raise
         raise KeyError(f"attachment {ref!r} not found") from exc
 
@@ -15155,15 +15164,13 @@ class MessageStore:
         connections and a WAL snapshot for the whole document."""
         self._require_streaming_attachments()
 
-        async def _total() -> int | None:
+        async def _header() -> AttachmentHeader | None:
             async with self._read() as conn:
-                cur = await conn.execute("SELECT total_bytes FROM attachment WHERE id=?", (ref,))
-                header = await cur.fetchone()
-            return None if header is None else int(header["total_bytes"])
-
-        total = await _total()
-        if total is None:
-            raise KeyError(f"attachment {ref!r} not found")
+                cur = await conn.execute(
+                    "SELECT total_bytes, created_at FROM attachment WHERE id=?", (ref,)
+                )
+                row = await cur.fetchone()
+            return None if row is None else (int(row["total_bytes"]), float(row["created_at"]))
 
         async def _page(seq: int) -> list[tuple[int, str]]:
             async with self._read() as conn:
@@ -15174,10 +15181,7 @@ class MessageStore:
                 )
                 return [(int(r["seq"]), str(r["ciphertext"])) for r in await cur.fetchall()]
 
-        async def _present() -> bool:
-            return await _total() is not None
-
-        async for chunk in read_attachment_pages(self._cipher, ref, total, _page, _present):
+        async for chunk in read_attachment_pages(self._cipher, ref, _header, _page):
             yield chunk
 
     async def attachments_for(

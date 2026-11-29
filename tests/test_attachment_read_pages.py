@@ -128,21 +128,34 @@ class _Chunks:
     then that many pages before every chunk is collected, as a GC between two statements would."""
 
     def __init__(
-        self, chunks: list[str], *, gc_after: int | None = None, gc_header: bool = False
+        self,
+        chunks: list[str],
+        *,
+        gc_after: int | None = None,
+        gc_header: bool = False,
+        reput: bool = False,
     ) -> None:
         self.total: int | None = len("".join(chunks).encode("utf-8"))
+        self.created = 1.0
         self.rows = list(enumerate(chunks))
         self.pages = 0
         self.gc_after = gc_after
         # A real collection deletes the header with the chunks; without it the chunks were lost
-        # under a live header.
+        # under a live header. ``reput`` then puts the same content back, a new header, before the
+        # read looks again.
         self.gc_header = gc_header
+        self.reput = reput
+
+    def header(self) -> tuple[int, float] | None:
+        return None if self.total is None else (self.total, self.created)
 
     def page(self, seq: int, limit: int) -> list[tuple[int, str]]:
         if self.gc_after is not None and self.pages >= self.gc_after:
             self.rows = []
             if self.gc_header:
                 self.total = None
+            if self.reput:
+                self.created = 2.0
         self.pages += 1
         return [r for r in self.rows if r[0] >= seq][:limit]
 
@@ -155,7 +168,10 @@ class _MsCursor:
 
     async def execute(self, sql: str, params: tuple[Any, ...]) -> None:
         # The pre-#5728 statements are answered too, so a red there is the read's, not the fake's.
-        if sql.startswith(("SELECT total_bytes FROM attachment", "SELECT 1 FROM attachment")):
+        if sql.startswith("SELECT total_bytes, created_at FROM attachment"):
+            header = self._db.header()
+            self._rows = [] if header is None else [header]
+        elif sql.startswith(("SELECT total_bytes FROM attachment", "SELECT 1 FROM attachment")):
             self._rows = [] if self._db.total is None else [(self._db.total,)]
         elif sql.startswith("SELECT TOP (?) seq, ciphertext FROM attachment_chunk"):
             limit, _, seq = params
@@ -207,6 +223,11 @@ class _PgConn:
         assert sql.startswith(("SELECT total_bytes", "SELECT 1")), sql
         return self._db.total
 
+    async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
+        assert sql.startswith("SELECT total_bytes, created_at FROM attachment"), sql
+        header = self._db.header()
+        return None if header is None else {"total_bytes": header[0], "created_at": header[1]}
+
     async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
         assert sql.startswith("SELECT seq, ciphertext FROM attachment_chunk"), sql
         # The pre-#5728 statement read every row in one statement.
@@ -248,13 +269,18 @@ async def test_a_server_read_raced_by_a_gc_raises(make: Any, gc_after: int) -> N
 
 @pytest.mark.parametrize("make", _SERVERS)
 @pytest.mark.parametrize("gc_after", [0, 1], ids=["before-the-chunks", "between-pages"])
+@pytest.mark.parametrize(
+    ("gc_header", "reput"), [(True, False), (False, True)], ids=["header-gone", "put-again"]
+)
 async def test_a_server_read_raced_by_a_whole_collection_is_a_plain_key_error(
-    make: Any, gc_after: int
+    make: Any, gc_after: int, gc_header: bool, reput: bool
 ) -> None:
     """Hold finding 1 on PR 3461: a collection that took the header too is a missing attachment,
-    so the read raises the plain ``not found`` KeyError that delivery retries."""
+    so the read raises the plain ``not found`` KeyError that delivery retries. So is one whose
+    content was then put again: a new header, the same address, ``created_at`` changed."""
+    db = _Chunks(CHUNKS, gc_after=gc_after, gc_header=gc_header, reput=reput)
     with pytest.raises(KeyError, match="not found") as gone:
-        await _read(make(_Chunks(CHUNKS, gc_after=gc_after, gc_header=True)), REF)
+        await _read(make(db), REF)
     assert not isinstance(gone.value, AttachmentIntegrityError)
 
 
