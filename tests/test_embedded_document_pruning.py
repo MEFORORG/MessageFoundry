@@ -619,9 +619,8 @@ async def test_the_scan_reads_candidates_in_bounded_keyset_batches(
 
     assert (result.messages_stripped, result.documents_stripped) == (5, 5)
     # Five eligible rows and the keep-forever row pass the loose scan bound; the in-flight row never.
-    # PostgreSQL's read leaves the keep-forever connection out (BACKLOG #5651 step 11).
-    read = 5 if type(store).__name__ == "PostgresStore" else 6
-    assert batches and max(batches) <= 2 and sum(batches) == read
+    # PostgreSQL returns the keep-forever row with no body (BACKLOG #5651 step 11), still a row.
+    assert batches and max(batches) <= 2 and sum(batches) == 6
     for mid in eligible:
         assert binary.is_document_tombstone((await _get(store, mid))["raw"])
     for mid in (in_flight, kept):
@@ -1263,11 +1262,11 @@ async def test_the_postgres_write_locks_in_keyset_order_then_runs_guarded_update
     assert result.messages_stripped == 1
     assert conn.isolations == ["read_committed"] and conn.max_depth == 1
     [(lock_sql, lock_depth, lock_args, lock_to), (sql, in_txn, args, to)] = conn.calls
-    assert (
-        lock_sql == _PG_STRIP_LOCK_SQL and "ORDER BY received_at, id FOR NO KEY UPDATE" in lock_sql
-    )
-    assert lock_depth == 1 and in_txn == 1 and lock_to == to == 60.0
-    assert lock_args == (["M-LOCK", "M-LOCK-2"],)
+    assert lock_sql == _PG_STRIP_LOCK_SQL
+    for part in ("ORDER BY m.received_at, m.id FOR NO KEY UPDATE", "m.documents_pruned IS NULL"):
+        assert part in lock_sql
+    assert lock_depth == 1 and in_txn == 1 and (lock_to, to) == (30.0, 60.0)
+    assert lock_args == (["M-LOCK", "M-LOCK-2"], ["pending", "inflight"])
     assert sql.startswith("UPDATE messages")
     for part in (
         "documents_pruned IS NULL",
@@ -1284,8 +1283,9 @@ async def test_the_postgres_write_locks_in_keyset_order_then_runs_guarded_update
 
 async def test_the_postgres_scan_applies_each_connections_own_cutoff() -> None:
     """BACKLOG #5651 step 11: the Postgres batch read applies each row's own connection cutoff in
-    SQL, as the body purge does, so a keep-forever connection's rows, and a tighter connection's
-    rows not yet due, are not read, bodies included, only to be skipped."""
+    SQL, as the body purge does, to decide whether it returns the body, so a keep-forever
+    connection's rows, and a tighter connection's rows not yet due, come back without one. It is a
+    column rather than a filter, so a statement still returns at most a batch of rows."""
     reads: list[tuple[str, tuple[Any, ...]]] = []
 
     async def fetchall(sql: str, *args: Any) -> list[Any]:
@@ -1302,9 +1302,10 @@ async def test_the_postgres_scan_applies_each_connections_own_cutoff() -> None:
     )
     [(sql, args)] = reads
     assert (
-        "AND m.received_at < (CASE m.channel_id WHEN $6 THEN $7::double precision"
-        " WHEN $8 THEN $9::double precision ELSE $10::double precision END)"
+        "CASE WHEN m.received_at < (CASE m.channel_id WHEN $6 THEN $7::double precision"
+        " WHEN $8 THEN $9::double precision ELSE $10::double precision END) THEN m.raw END AS raw"
     ) in sql
+    assert sql.index("AS raw") < sql.index(" FROM messages m")
     keep_floor = args[6]
     assert args[5:] == ("IB_KEEP", keep_floor, "IB_SHORT", DAY, 4 * DAY)
     assert keep_floor != float("-inf") and keep_floor < 0
@@ -1313,7 +1314,7 @@ async def test_the_postgres_scan_applies_each_connections_own_cutoff() -> None:
     reads.clear()
     await store.strip_embedded_documents(older_than=4 * DAY, now=PRUNED_AT)
     [(sql, args)] = reads
-    assert "AND m.received_at < $6" in sql and "CASE" not in sql and args[5:] == (4 * DAY,)
+    assert "CASE WHEN m.received_at < $6 THEN m.raw END AS raw" in sql and args[5:] == (4 * DAY,)
 
 
 async def test_the_postgres_write_splits_a_batch_by_size_in_one_transaction() -> None:
@@ -1346,7 +1347,8 @@ async def test_the_postgres_write_splits_a_batch_by_size_in_one_transaction() ->
     kinds = ["lock" if "FOR NO KEY UPDATE" in sql else "update" for sql, *_ in conn.calls]
     assert kinds == ["lock", "update"] * 3
     assert [list(c[2][0]) for c in conn.calls[::2]] == conn.updates()
-    assert [c[3] for c in conn.calls] == [60.0, 60.0, 60.0, 60.0, 30.0, 30.0]
+    # The lock waits within one command timeout; the UPDATE gets one per row it writes.
+    assert [c[3] for c in conn.calls] == [30.0, 60.0, 30.0, 60.0, 30.0, 30.0]
 
     # A cap smaller than one row: each row is still written, alone, and none is dropped.
     conn = _RecordingPgConn()
@@ -1396,18 +1398,10 @@ async def test_the_postgres_scan_and_lock_stay_in_keyset_order(
     whatever the connection cutoffs: a plan on a ``channel_id`` index sorts each batch, and then
     every batch re-reads all the remaining rows of those connections. The write's lock statement
     must feed its rows to the lock in ``(received_at, id)`` order. Read with EXPLAIN on a live
-    server, over sparse rows on a connection given a finite cutoff among keep-forever rows."""
+    server, over sparse rows on a connection given a finite cutoff among keep-forever rows, as a
+    custom plan and as the generic plan a cached prepared statement may switch to. The rows and
+    their statistics are removed after, so later cases on the shared database do not plan on them."""
     from messagefoundry.store.postgres import _PG_STRIP_LOCK_SQL
-
-    async with pg_store._pool.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO messages(id, channel_id, received_at, raw, status)"
-            " SELECT 'P' || lpad(g::text, 7, '0'),"
-            " CASE WHEN g % 200 = 0 THEN 'IB_DOCS' ELSE 'IB_KEEP' END, g::float8,"
-            " repeat('x', 200), 'processed' FROM generate_series(1, 100000) g"
-        )
-        await conn.execute("ANALYZE messages")
-        await conn.execute("ANALYZE queue")
 
     reads: list[tuple[str, tuple[Any, ...]]] = []
 
@@ -1426,25 +1420,49 @@ async def test_the_postgres_scan_and_lock_stay_in_keyset_order(
         )
     assert len(reads) == 3
 
+    plans: list[dict[str, Any]] = []
+    locks: list[dict[str, Any]] = []
     async with pg_store._pool.acquire() as conn:
-        plans = [
-            json.loads(await conn.fetchval(f"EXPLAIN (FORMAT JSON) {sql}", *args))[0]["Plan"]
-            for sql, args in reads
-        ]
-        ids = [r["id"] for r in await conn.fetch("SELECT id FROM messages LIMIT 200")]
-        async with conn.transaction():
-            [lock] = json.loads(
-                await conn.fetchval(f"EXPLAIN (FORMAT JSON) {_PG_STRIP_LOCK_SQL}", ids)
+        try:
+            await conn.execute(
+                "INSERT INTO messages(id, channel_id, received_at, raw, status)"
+                " SELECT 'P' || lpad(g::text, 7, '0'),"
+                " CASE WHEN g % 200 = 0 THEN 'IB_DOCS' ELSE 'IB_KEEP' END, g::float8,"
+                " repeat('x', 200), 'processed' FROM generate_series(1, 100000) g"
             )
+            await conn.execute("ANALYZE messages")
+            await conn.execute("ANALYZE queue")
+            ids = [r["id"] for r in await conn.fetch("SELECT id FROM messages LIMIT 200")]
+            # A cached prepared statement may switch to a generic plan, made with its parameters
+            # unknown; force_generic_plan makes EXECUTE use that plan whatever values it is given.
+            for sql, args in [*reads, (_PG_STRIP_LOCK_SQL, (ids, [_PENDING]))]:
+                into = locks if sql == _PG_STRIP_LOCK_SQL else plans
+                async with conn.transaction():
+                    explained = await conn.fetchval(f"EXPLAIN (FORMAT JSON) {sql}", *args)
+                    into.append(json.loads(explained)[0]["Plan"])
+                    await conn.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+                    await conn.execute(f"PREPARE strip_plan_5651 AS {sql}")
+                    try:
+                        nulls = ", ".join(["NULL"] * len(args))
+                        explained = await conn.fetchval(
+                            f"EXPLAIN (FORMAT JSON) EXECUTE strip_plan_5651({nulls})"
+                        )
+                    finally:
+                        await conn.execute("DEALLOCATE strip_plan_5651")
+                    into.append(json.loads(explained)[0]["Plan"])
+        finally:
+            await conn.execute("DELETE FROM messages WHERE id LIKE 'P%'")
+            await conn.execute("ANALYZE messages")
 
+    assert len(plans) == 6 and len(locks) == 2
     for plan in plans:
         nodes = list(_plan_nodes(plan))
         assert not [n for n in nodes if n["Node Type"] == "Sort"], plan
         assert any(_ordered_by_keyset(n) for n in nodes), plan
-    top = lock["Plan"]
-    assert top["Node Type"] == "LockRows"
-    [feed] = top["Plans"]
-    assert _ordered_by_keyset(feed), top
+    for top in locks:
+        assert top["Node Type"] == "LockRows"
+        [feed] = top["Plans"]
+        assert _ordered_by_keyset(feed), top
 
 
 async def test_a_replay_holding_the_row_when_the_postgres_write_starts_wins(

@@ -6,6 +6,6 @@
 - That write-back is now a few guarded UPDATEs per batch, split by the size of the stored and new
   cells, rather than one per row. Its compare-and-swap compares the SHA-256 of the stored cell
   (BACKLOG #5651).
-- The PostgreSQL strip scan applies each connection's own cutoff in SQL, so it no longer reads the
+- The PostgreSQL strip scan applies each connection's own cutoff in SQL, so it no longer fetches the
   bodies of keep-forever connections, or of connections not yet due, only to skip them
   (BACKLOG #5651).
