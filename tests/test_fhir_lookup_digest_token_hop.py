@@ -3,8 +3,8 @@
 """A FhirLookup's SMART token hop behind a Digest web proxy is refused before the proxy
 credential's crossing is recorded (BACKLOG #5911, vault #8299 item 5).
 
-The FHIR and REST outbounds already run this refusal early, through ``builds_token_hop``. The
-lookup did not: it met the same refusal only when its SMART provider was built, after
+Callers that set ``builds_token_hop``, which ``rest.proxy_auth_handler_from_settings``'s
+docstring names, already ran this refusal early. The lookup did not: it met the same refusal only when its SMART provider was built, after
 ``egress_route_from_settings`` had judged the proxy credential's hop and logged an accepted
 crossing for a lookup that never builds. Every key below is synthetic; nothing is dialled.
 

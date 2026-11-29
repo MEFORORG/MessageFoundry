@@ -2443,8 +2443,11 @@ def proxy_auth_handler_from_settings(
     item 4), this leg can be declared, with ``cleartext_accepted`` and a reason alone.
     ``docs/CONNECTIONS.md`` states the owner's rulings on this credential (vault BACKLOG #3007).
 
-    ``builds_token_hop`` is set by at least the REST and FHIR outbounds, and by
-    ``fhir.FhirLookupExecutor`` where it builds a SMART bearer. For them a Digest credential also
+    ``builds_token_hop`` is set, through :func:`egress_route_from_settings`, by at least the REST
+    and FHIR outbounds that build a proxy route (a REST outbound with an ECH sidecar builds none),
+    and by ``fhir.FhirLookupExecutor`` only where the lookup uses SMART, and then only on the
+    settings it passes after stripping their ``oauth2_*`` keys. This is the one statement of those
+    callers; other mentions point here. For them a Digest credential also
     meets ``http_auth.refuse_a_digest_proxy_on_the_token_hop`` here, before the guard below. A
     caller that leaves it unset, such as the SOAP outbound, although it builds its bearer the way
     the REST and FHIR outbounds do, keeps for its token hop, if any, the later refusal in

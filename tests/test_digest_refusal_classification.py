@@ -1014,9 +1014,8 @@ def test_an_accepted_proxy_credential_crossing_is_still_recorded(
 # --- the early refusal is for a caller that builds the provider the settings name -----------------
 #
 # Vault BACKLOG #2989, review round 3. ``rest.proxy_auth_handler_from_settings`` runs the token
-# hop's Digest refusal early for the REST and FHIR outbounds, which pass ``builds_token_hop``,
-# and, since BACKLOG #5911, for a FhirLookup with SMART, which passes it with its OAuth2 settings
-# set aside. A DICOMweb outbound builds no token provider, and a FhirLookup builds SMART only, so
+# hop's Digest refusal early for a caller that sets ``builds_token_hop``; its docstring names
+# them. A DICOMweb outbound builds no token provider, and a FhirLookup builds SMART only, so
 # OAuth2 settings on either name a provider that is never built. Each fails on 19540d5bb7, where the
 # early refusal read the settings for every caller.
 
