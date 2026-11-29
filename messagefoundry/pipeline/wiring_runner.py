@@ -4719,8 +4719,8 @@ class RegistryRunner:
         hold F2). Raises as that method does: anything else that reaches here, which the build's
         own normaliser never saw, is a :class:`WiringError` too, so the route's ``except
         WiringError`` stays exhaustive and records it as a refused build (Lander hold 6703229134,
-        item 2). A build the executor never began runs on the loop instead (Lander hold
-        6730392844, item 3)."""
+        item 2). A build the executor never began runs on a thread of its own instead, or on
+        the loop when no thread can start (Lander hold 6730392844, item 3; BACKLOG #5747)."""
         direction, build = self._test_connector_build(name)
         try:
             return direction, await _build_off_loop(self._hop_posture, build)
@@ -9094,15 +9094,16 @@ class RegistryRunner:
         2815, hold F2). What the build reads from this runner is read here, on the loop, first
         (:meth:`_build_check_call`), and the one write the build makes to ``registry``, the
         idempotent :func:`apply_sync_reply_capture_implication`, is made here too, so the thread
-        repeats it as a no-op. A check the executor never began runs on the loop instead, with a
-        WARNING (:func:`_build_off_loop`); one that began and then failed raises."""
+        repeats it as a no-op. A check the executor never began runs on a thread of its own
+        instead, or on the loop when no thread can start, with a WARNING
+        (:func:`_build_off_loop`); one that began and then failed raises."""
 
         def prepare() -> Callable[[], None]:
             apply_sync_reply_capture_implication(registry)
             return self._build_check_call(registry, env_values, now)
 
         # Prepared here, on the loop; only the builds run in the thread, through the connector
-        # builds' own hop, so a check the executor never began runs on the loop instead (Lander
+        # builds' own hop, so a check the executor never began has the same fallback (Lander
         # hold 6733221092, item 2).
         check = _normalised_build_failure(prepare)()
         await _build_off_loop(self._hop_posture, check, what="connector build check")
@@ -15878,10 +15879,14 @@ async def _build_off_loop[T](
     runs in the default executor, in a copy of the caller's context.
 
     A build the executor never began, because it refused the work at submit (shut down, a broken
-    pool, or no thread it could start) or cancelled or failed it while queued, runs on the loop
-    instead, as every build did before builds left the loop, with a WARNING naming the cause. So
-    an executor fault at this hop never leaves a connector unbuilt (Lander hold 6730392844, item
-    3). ``run()`` never began in those cases, so nothing is built twice. A reload's build check
+    pool, or no thread it could start) or cancelled or failed it while queued, runs on a daemon
+    thread of its own instead, so it stays off the loop, with a WARNING naming the cause and
+    where it runs (BACKLOG #5747). Only when no thread can be started does it run on the loop, as
+    every build did before builds left the loop, which blocks the loop while it builds. So an
+    executor fault at this hop never leaves a connector unbuilt (Lander hold 6730392844, item
+    3). ``run()`` never began in those cases, so nothing is built twice. A caller cancelled while
+    the fallback thread builds is treated as one cancelled while a worker builds: the build
+    finishes and what it built is closed. A reload's build check
     comes through here too (:meth:`RegistryRunner.build_check_off_loop`, ``what`` naming it in
     the WARNING), so it has the same fallback (Lander hold 6733221092, item 2). Some other hops
     a reload makes take it through :func:`~messagefoundry.threadhop.to_thread_or_loop`, which
@@ -15899,23 +15904,28 @@ async def _build_off_loop[T](
 
     loop = asyncio.get_running_loop()
     context = contextvars.copy_context()
-    built: concurrent.futures.Future[T] = concurrent.futures.Future()
 
-    def run() -> None:
-        if not built.set_running_or_notify_cancel():
-            return  # cancelled while queued: nothing is built
-        try:
-            result = context.run(stamped)
-        except BaseException as exc:  # noqa: BLE001 - handed to the awaiting caller, not swallowed
-            built.set_exception(exc)
-        else:
-            built.set_result(result)
+    def runner(into: concurrent.futures.Future[T]) -> Callable[[], None]:
+        def run() -> None:
+            if not into.set_running_or_notify_cancel():
+                return  # cancelled while queued: nothing is built
+            try:
+                result = context.run(stamped)
+            except BaseException as exc:  # noqa: BLE001 - handed to the awaiting caller
+                into.set_exception(exc)
+            else:
+                into.set_result(result)
+
+        return run
+
+    built: concurrent.futures.Future[T] = concurrent.futures.Future()
+    run = runner(built)
 
     def settle(queued: asyncio.Future[None]) -> None:
         # A work item the executor cancelled or failed before run() began leaves ``built`` pending;
-        # build it here, on the loop, so the caller is not left waiting. The fault is read even
-        # when ``built`` is already done, so asyncio never logs it as an exception that was never
-        # retrieved.
+        # build it now, on a thread of its own, or on the loop when no thread can start, so the
+        # caller is not left waiting. The fault is read even when ``built`` is already done, so
+        # asyncio never logs it as an exception that was never retrieved.
         exc = None if queued.cancelled() else queued.exception()
         if built.done():
             return
@@ -15923,40 +15933,56 @@ async def _build_off_loop[T](
             built.set_exception(exc)  # a BaseException that is not an Exception passes through
             return
         # Only the executor cancels or fails ``queued`` with run() not begun, so this is never the
-        # build's own failure. The WARNING never raises an Exception (_warn_build_fault), so a
-        # raising log filter neither leaves ``built`` pending, with its caller waiting forever
-        # while it holds the reload lock, nor becomes the context of a refusal the build raises;
-        # run() is in the finally as well (Lander hold 6733221092, item 1).
+        # build's own failure. The thread starts before the WARNING, and the WARNING never raises
+        # an Exception (_warn_build_fault), so a raising log filter neither leaves ``built``
+        # pending, with its caller waiting forever while it holds the reload lock, nor becomes the
+        # context of a refusal the build raises; an on-loop run() is in the finally as well
+        # (Lander hold 6733221092, item 1).
+        started = _start_build_thread(run)
         try:
-            _warn_build_fault(loop, what, exc)
+            _warn_build_fault(loop, what, exc, on_loop=not started)
         finally:
-            run()
+            if not started:
+                run()
 
+    # What the caller awaits, and whether the build runs on the loop here instead.
+    awaited = built
+    on_loop = False
     try:
         queued = loop.run_in_executor(None, run)
     except RuntimeError as exc:  # the executor was shut down, or its pool is broken
         # A pool can queue the work item and then fail to start a thread for it, so a later
         # dequeue must find the build cancelled and build nothing, since it is built below.
-        refused = built.cancel()
-        if refused:
-            _warn_build_fault(loop, what, exc)
+        if built.cancel():
+            awaited = concurrent.futures.Future()
+            on_loop = not _start_build_thread(runner(awaited))
+            _warn_build_fault(loop, what, exc, on_loop=on_loop)
         else:
             # A worker already took it, so the build's own outcome is the answer, awaited below
             # (Lander hold 6704342060, item 2). The fault is logged, since nothing else reports it.
             _warn_build_fault(loop, what, exc, taken=True)
     else:
-        refused = False
         queued.add_done_callback(settle)
-    if refused:
+    if on_loop:
         # Outside the handler, so a refusal the build raises does not carry the executor's fault
         # as its context into the tracebacks that log it.
         return context.run(stamped)
     try:
         # Not shielded: a cancelled caller cancels this wrapper, which cancels a build still queued.
-        return await asyncio.wrap_future(built, loop=loop)
+        return await asyncio.wrap_future(awaited, loop=loop)
     except asyncio.CancelledError:
-        built.add_done_callback(functools.partial(_close_abandoned_build, loop))
+        awaited.add_done_callback(functools.partial(_close_abandoned_build, loop))
         raise
+
+
+def _start_build_thread(run: Callable[[], None]) -> bool:
+    """Start ``run`` on a daemon thread of its own, for a build the executor never began
+    (:func:`_build_off_loop`); ``False`` when no thread can be started."""
+    try:
+        threading.Thread(target=run, name="connector-build-fallback", daemon=True).start()
+    except RuntimeError:
+        return False
+    return True
 
 
 def _warn_build_fault(
@@ -15965,10 +15991,12 @@ def _warn_build_fault(
     fault: BaseException | None,
     *,
     taken: bool = False,
+    on_loop: bool = False,
 ) -> None:
     """Log the WARNING :func:`_build_off_loop` gives for an executor ``fault`` (``None`` for a
-    cancellation) that met ``what``: that the build runs on the loop instead, or, when ``taken``,
-    that a worker already took it and its own outcome stands.
+    cancellation) that met ``what``: where the build runs instead, on a thread of its own or,
+    when ``on_loop``, on the event loop, or, when ``taken``, that a worker already took it and
+    its own outcome stands.
 
     It never raises an Exception, so the WARNING never stops or strands the build it announces
     (Lander hold 6733221092, item 1). A fault in it, such as a raising log filter, goes to
@@ -15986,7 +16014,12 @@ def _warn_build_fault(
             )
         else:
             log.warning(
-                "the executor never began a %s, so it runs on the event loop: %s", what, cause
+                "the executor never began a %s, so it runs %s: %s",
+                what,
+                "on the event loop, since no thread could start"
+                if on_loop
+                else "on its own thread",
+                cause,
             )
     except Exception as log_fault:  # noqa: BLE001 - reported to the loop's handler below
         log_fault.__suppress_context__ = True

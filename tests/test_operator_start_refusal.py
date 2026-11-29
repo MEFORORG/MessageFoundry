@@ -372,12 +372,12 @@ async def test_a_gate_refused_window_open_alerts_once_over_three_ticks(
         await runner.stop()
 
 
-# --- Lander hold 6730392844, item 3: a build the executor never began runs on the loop ----------
+# --- Lander hold 6730392844, item 3: a build the executor never began still runs -----------------
 
 
 @pytest.mark.parametrize("fault", ["cancelled", "broken", "shut-down"])
 @pytest.mark.parametrize("action", ["start", "restart"])
-async def test_an_executor_fault_on_an_operator_start_builds_on_the_loop_and_starts(
+async def test_an_executor_fault_on_an_operator_start_builds_off_the_loop_and_starts(
     store: MessageStore,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -385,8 +385,8 @@ async def test_an_executor_fault_on_an_operator_start_builds_on_the_loop_and_sta
     fault: str,
 ) -> None:
     """The executor cancels the inbound's build, fails it as a broken pool, or refuses it because
-    it was shut down. The build never began, so it runs on the loop instead, as every build did
-    before builds left the loop, and the start succeeds, with a WARNING naming the cause. Red
+    it was shut down. The build never began, so it runs on a thread of its own instead (BACKLOG
+    #5747), and the start succeeds, with a WARNING naming the cause. Red
     (Lander hold 6730392844, item 3): the start raised an executor fault and answered 409, so an
     executor fault left the inbound down where main started it. Before that (Lander hold
     6703229134, item 2), a bare RuntimeError or BrokenThreadPool escaped as a 500."""
@@ -428,7 +428,7 @@ async def test_an_executor_fault_on_an_operator_start_builds_on_the_loop_and_sta
             "shut-down": "Executor shutdown has been called",
         }[fault]
         assert any(
-            "runs on the event loop" in rec.getMessage() and cause in rec.getMessage()
+            "runs on its own thread" in rec.getMessage() and cause in rec.getMessage()
             for rec in caplog.records
             if rec.levelno == logging.WARNING
         ), [rec.getMessage() for rec in caplog.records]
@@ -451,8 +451,8 @@ async def test_an_engine_restart_whose_build_submit_is_refused_leaves_the_inboun
     store: MessageStore, caplog: pytest.LogCaptureFixture
 ) -> None:
     """An engine-driven restart, as an alert rule drives one, meets a pool that refuses a new
-    thread at submit. The build never began, so it runs on the loop, and the inbound is running
-    again after the restart, as on main, which built on the loop. Red (Lander hold 6730392844,
+    thread at submit. The build never began, so it runs on a thread of its own, and the inbound
+    is running again after the restart. Red (Lander hold 6730392844,
     item 3): the restart raised an executor fault and left the inbound down, recorded failed."""
     reg = Registry()
     reg.add_inbound(
@@ -485,7 +485,7 @@ async def test_an_engine_restart_whose_build_submit_is_refused_leaves_the_inboun
         assert rr.inbound_running("IB_UP")
         assert rr.inbound_failed("IB_UP") is None
         assert any(
-            "runs on the event loop" in rec.getMessage()
+            "runs on its own thread" in rec.getMessage()
             and "can't start new thread" in rec.getMessage()
             for rec in caplog.records
         )
@@ -518,8 +518,8 @@ async def test_a_build_the_pool_queued_before_it_failed_to_start_a_thread_is_bui
     assert runs == [answer]
 
 
-async def test_a_refusal_the_on_loop_build_raises_does_not_chain_the_executor_fault() -> None:
-    """A build made on the loop after a refused submit raises its own refusal with no context, so
+async def test_a_refusal_the_fallback_build_raises_does_not_chain_the_executor_fault() -> None:
+    """A build made after a refused submit raises its own refusal with no context, so
     its traceback never reads as if the executor caused the config refusal."""
     loop = asyncio.get_running_loop()
 

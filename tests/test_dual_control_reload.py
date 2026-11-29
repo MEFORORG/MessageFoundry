@@ -2990,7 +2990,7 @@ async def test_an_executor_fault_in_a_reload_build_is_never_an_invalid_config(
     engine: Engine, tmp_path: Path, cause: str
 ) -> None:
     """A reload whose connector builds the executor fails, by a broken pool, builds them on the
-    loop instead, since the pool never began them, and succeeds with no failed row: nothing is
+    fallback thread instead, since the pool never began them, and succeeds with no failed row: nothing is
     wrong with the config. The build that meets it first is the reload's build check, which goes
     through _build_off_loop too (Lander hold 6733221092, item 2). Red (Lander hold 6703767989):
     _build_off_loop raised a plain WiringError, which the route answered 422 invalid
@@ -3053,7 +3053,7 @@ async def test_a_reload_executor_fault_leaves_the_previous_inbounds_running(
     engine: Engine,
 ) -> None:
     """The pool fails every connector build for the whole reload, the build check included.
-    Every connector build the pool never began runs on the loop, so the reload goes through and
+    Every connector build the pool never began runs on a thread of its own, so the reload goes through and
     intake is up. Red (Lander hold 6704342060,
     item 1): the rollback built through the same pool, so IB_T_ADT failed to start and intake was
     left down; then (Lander hold 6730392844, item 3) the reload failed where main, building on the
@@ -3101,7 +3101,7 @@ async def test_a_bare_executor_refusal_in_a_reload_leaves_the_previous_inbounds_
 ) -> None:
     """A hop other than the connector build meets the executor's refusal at submit, a bare
     RuntimeError, and the pool stays refusing for the rollback. The rollback still restarts the
-    previous inbounds, building on the loop what the pool refuses. Red (Lander hold 6704973771,
+    previous inbounds, building on a thread of its own what the pool refuses. Red (Lander hold 6704973771,
     item 1): only an executor fault from a connector build or a broken pool switched the
     rollback, so its builds met the refusing pool and IB_T_ADT was left down."""
     from messagefoundry.pipeline.wiring_runner import RegistryRunner
@@ -3142,7 +3142,7 @@ async def test_a_reload_that_fails_for_another_reason_then_meets_a_refusing_pool
 ) -> None:
     """A reload fails for a reason that is no executor fault, a bind conflict, and from then on the
     pool refuses a new thread, so the rollback's restarts meet the refusal. Each build the pool
-    never began runs on the loop, so the previous inbounds are running after the rollback, as on
+    never began runs on a thread of its own, so the previous inbounds are running after the rollback, as on
     main. Red (Lander hold 6730392844, item 3): the rollback switched to on-loop builds only after
     an executor fault, so its builds met the refusing pool and IB_T_ADT was left down."""
     from messagefoundry.config.wiring import PortConflictError
@@ -3182,14 +3182,14 @@ async def test_a_reload_that_fails_for_another_reason_then_meets_a_refusing_pool
 
 @pytest.mark.parametrize("bad_config", [False, True])
 @pytest.mark.parametrize("dry_run", [False, True])
-async def test_a_reload_whose_build_check_submit_is_refused_checks_on_the_loop(
+async def test_a_reload_whose_build_check_submit_is_refused_checks_off_the_loop(
     engine: Engine, caplog: pytest.LogCaptureFixture, dry_run: bool, bad_config: bool
 ) -> None:
     """The pool refuses the reload's build check at submit, as a pool that cannot start a new
-    thread does. The check never began, so it runs on the loop instead, with a WARNING, and the
+    thread does. The check never began, so it runs on a thread of its own, with a WARNING, and the
     reload, applied or a dry run, succeeds with no failed row, as on main, which ran the check on
     the loop. Only the check's own submit is refused, so every other hop of the reload meets the
-    real pool. The control is a connector the check refuses, which the check run on the loop
+    real pool. The control is a connector the check refuses, which the check run that way
     still refuses, 422 invalid_config. Red (Lander hold 6733221092, item 2): build_check_off_loop
     ran the check through asyncio.to_thread with no such fallback, so the reload failed
     reload_fault with a 500."""

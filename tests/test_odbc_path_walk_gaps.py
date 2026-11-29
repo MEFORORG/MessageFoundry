@@ -1405,23 +1405,36 @@ def test_hold_d_a_build_whose_loop_stopped_unclosed_logs_that_it_was_not_closed(
         loop.close()
 
 
+class _NoThread(threading.Thread):
+    """A thread that cannot start, as when the process is out of threads."""
+
+    def start(self) -> None:
+        raise RuntimeError("can't start new thread")
+
+
+@pytest.mark.parametrize("threads", ["start", "none"])
 @pytest.mark.parametrize("fault", ["cancelled", "shut-down"])
-async def test_hold_an_executor_fault_on_the_connection_test_builds_on_the_loop(
+async def test_hold_an_executor_fault_on_the_connection_test_builds_off_the_loop(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     db_store: MessageStore,
     caplog: pytest.LogCaptureFixture,
     fault: str,
+    threads: str,
 ) -> None:
     """A connection test whose build the executor cancels, or refuses because it was shut down,
-    builds on the loop instead, since the build never began, and the test gets its connector.
-    Red (Lander hold 6730392844, item 3): the test failed with an executor fault where main,
-    building on the loop, built it. Before that (Lander hold 6703229134, item 2), a bare
+    builds on a thread of its own instead, since the build never began, so its folder listing
+    does not hold the event loop, and the test gets its connector. Only when no thread can start
+    does it build on the loop, which is the control. Red (BACKLOG #5747): the build ran on the
+    loop thread whether or not a thread could start. Before that (Lander hold 6730392844, item
+    3), the test failed with an executor fault, and (Lander hold 6703229134, item 2) a bare
     RuntimeError escaped as a 500 with no audit row."""
     from messagefoundry.pipeline import wiring_runner
     from messagefoundry.transports.base import DestinationConnector
 
-    runner = _db_runner(db_store, _db_graph(_capath(tmp_path, "0a1b2c3d.0")))
+    folder = _capath(tmp_path, "0a1b2c3d.0")
+    _entry_verdicts(monkeypatch, {"0a1b2c3d.0": False})
+    runner = _db_runner(db_store, _db_graph(folder))
     loop = asyncio.get_running_loop()
 
     def faulty(_executor: object, _fn: object, *_args: object) -> asyncio.Future[None]:
@@ -1431,16 +1444,69 @@ async def test_hold_an_executor_fault_on_the_connection_test_builds_on_the_loop(
         queued.cancel()
         return queued
 
-    monkeypatch.setattr(loop, "run_in_executor", faulty)
-    with caplog.at_level(logging.WARNING, logger=wiring_runner.log.name):
-        direction, connector = await asyncio.wait_for(
-            runner.build_test_connector_off_loop(_OUT), timeout=5
-        )
-    monkeypatch.undo()
+    watch = _LoopWatch(monkeypatch, seconds=0.0 if threads == "none" else 0.2)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(loop, "run_in_executor", faulty)
+        if threads == "none":
+            patch.setattr(threading, "Thread", _NoThread)
+        with caplog.at_level(logging.WARNING, logger=wiring_runner.log.name):
+            async with watch.ticking():
+                direction, connector = await asyncio.wait_for(
+                    runner.build_test_connector_off_loop(_OUT), timeout=5
+                )
     assert direction == "out"
     assert isinstance(connector, DestinationConnector)
     await connector.aclose()
-    assert any("runs on the event loop" in r.getMessage() for r in caplog.records)
+    messages = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(watch.threads) == 1, watch.threads
+    if threads == "none":
+        assert watch.threads == [threading.get_ident()]
+        assert any("since no thread could start" in m for m in messages), messages
+    else:
+        assert threading.get_ident() not in watch.threads
+        assert all(watch.loop_ran), watch.loop_ran
+        assert any("runs on its own thread" in m for m in messages), messages
+
+
+async def test_a_build_on_its_fallback_thread_whose_caller_is_cancelled_is_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A build the executor refused runs on a thread of its own. A caller cancelled while that
+    thread builds leaves the build to finish, and what it built goes to the abandoned-build
+    close, as a build a worker ran does (BACKLOG #5747)."""
+    from messagefoundry.pipeline import wiring_runner
+
+    loop = asyncio.get_running_loop()
+    entered, release = threading.Event(), threading.Event()
+    handed: list[object] = []
+    built = object()
+
+    def build() -> object:
+        entered.set()
+        release.wait(5)
+        return built
+
+    def refuse(_executor: object, _fn: object, *_args: object) -> Any:
+        raise RuntimeError("can't start new thread")
+
+    def record(_loop: object, work: Any) -> None:
+        handed.append(work.result())
+
+    monkeypatch.setattr(wiring_runner, "_close_abandoned_build", record)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(loop, "run_in_executor", refuse)
+        task = asyncio.create_task(wiring_runner._build_off_loop(None, build))
+        await asyncio.sleep(0)  # the task reaches its refused submit
+    await asyncio.to_thread(entered.wait, 5)
+    assert entered.is_set()  # the control: the build began, on a thread, with the loop free
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled()
+    release.set()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not handed:
+        await asyncio.sleep(0.01)
+    assert handed == [built]
 
 
 def test_hold_e_an_abandoned_build_that_has_not_started_never_runs() -> None:
