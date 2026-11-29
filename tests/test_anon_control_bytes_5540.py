@@ -18,12 +18,16 @@ the value. A control row beside each shows what still passes. Every value here i
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Iterator
 from types import ModuleType
 
 import pytest
 
 import messagefoundry_toolkit.anon as engine_anon
 import tee.anon as tee_anon
+from messagefoundry.parsing.message import Message
+from messagefoundry_toolkit.anon import leak as engine_leak
 from messagefoundry_toolkit.anon import surrogates as engine_surrogates
 from tee.anon import surrogates as tee_surrogates
 
@@ -69,7 +73,7 @@ def _same_on_both(message: str) -> str:
 _C0_ESCAPES = ["\x07", "\x1b", "\x01", "\x1a"]
 
 
-_C0_ESCAPE_REFUSAL = "declares a C0 control character as its escape character"
+_C0_ESCAPE_REFUSAL = "declares a C0 control character as its escape or truncation"
 
 
 @pytest.mark.parametrize("anon", [engine_anon, tee_anon], ids=["engine", "tee"])
@@ -176,7 +180,7 @@ def test_a_c0_hex_escape_in_copied_text_is_refused(
     anon: ModuleType, refused: type[Exception], escape: str
 ) -> None:
     """Item 4, in sender text an identifier rule keeps (CX.4)."""
-    with pytest.raises(refused, match="PID-3 would hold a hex escape") as caught:
+    with pytest.raises(refused, match="PID-3 would hold an escape sequence that decodes") as caught:
         anon.anonymize(_pid(f"HOSP{escape}A"), salt=_SALT)
     assert _NEEDLE not in str(caught.value)
     assert _MARK not in str(caught.value)
@@ -192,7 +196,7 @@ def test_a_c0_hex_escape_in_a_preserved_obx5_value_is_refused(
     anon: ModuleType, refused: type[Exception], escape: str
 ) -> None:
     """Item 4, in an OBX-5 coded value the free-text rule preserves."""
-    with pytest.raises(refused, match="OBX-5 would hold a hex escape"):
+    with pytest.raises(refused, match="OBX-5 would hold an escape sequence that decodes"):
         anon.anonymize(_obx("ID", f"A{escape}B"), salt=_SALT)
 
 
@@ -202,7 +206,7 @@ def test_a_c0_hex_escape_is_refused_even_for_a_declared_c0_delimiter(
 ) -> None:
     """A hex escape is refused whatever the message declares: ``\\X1F\\`` under a US component
     separator decodes to that separator, which a reader takes as structure in decoded text."""
-    with pytest.raises(refused, match="PID-3 would hold a hex escape"):
+    with pytest.raises(refused, match="PID-3 would hold an escape sequence that decodes"):
         anon.anonymize(_pid("HOSP\\X1F\\A", "\x1f~\\&"), salt=_SALT)
 
 
@@ -213,7 +217,7 @@ def test_a_hex_escape_under_a_hex_digit_escape_character_is_refused(
 ) -> None:
     """The escape character closes the hex body even when it is itself a hex digit, as the
     engine's parser reads it: under escape ``A``, ``AX7A`` is the body ``X7``, a BEL."""
-    with pytest.raises(refused, match="PID-3 would hold a hex escape"):
+    with pytest.raises(refused, match="PID-3 would hold an escape sequence that decodes"):
         anon.anonymize(_pid(f"HOSP{escape}X7{escape}Z", f"^~{escape}&"), salt=_SALT)
 
 
@@ -234,6 +238,127 @@ def test_a_value_the_engine_decodes_to_no_c0_byte_is_not_refused(value: str) -> 
     """Control: a hex escape that decodes to a printable character or DEL, a delimiter escape, a
     hex body whose first pair is not hex, ``X07`` written as text after ``\\E\\``, and an escape
     no second one closes all decode to no C0 byte on the engine's parser, so they pass, alike on
-    both adapters."""
+    both adapters. The engine's own component read of the output is the instrument."""
     out = _same_on_both(_pid(value))
     assert value in out
+    assert not _has_c0(Message.parse(out).field("PID-3.4"))
+
+
+def _has_c0(text: str | None) -> bool:
+    return any(char < " " for char in text or "")
+
+
+@_SIDES
+@pytest.mark.parametrize(
+    ("encoding", "value"),
+    [
+        ("^~\\&", "HOSP\\X07&\\A"),
+        ("^~\\&", "HOSP\\X09&\\R"),
+        ("^~\\A", "HOSP\\X0D12A\\Z"),
+    ],
+    ids=["X07-across-sub", "X09-across-sub", "hex-letter-subcomponent-separator"],
+)
+def test_a_hex_escape_closed_past_a_subcomponent_separator_is_refused(
+    anon: ModuleType, refused: type[Exception], encoding: str, value: str
+) -> None:
+    """The engine's component read decodes a component whole, so an escape whose closing escape
+    character sits past a subcomponent separator still decodes to a C0 byte there."""
+    message = _pid(value, encoding)
+    # The engine's own component read is the instrument: the row is a real C0 path.
+    assert _has_c0(Message.parse(message).field("PID-3.4"))
+    with pytest.raises(refused, match="PID-3 would hold an escape sequence that decodes"):
+        anon.anonymize(message, salt=_SALT)
+
+
+@_SIDES
+def test_a_hex_escape_closed_past_a_subcomponent_separator_in_a_preserved_obx5_is_refused(
+    anon: ModuleType, refused: type[Exception]
+) -> None:
+    with pytest.raises(refused, match="OBX-5 would hold an escape sequence that decodes"):
+        anon.anonymize(_obx("CE", "C\\X07&\\D"), salt=_SALT)
+
+
+@_SIDES
+@pytest.mark.parametrize("command", ["\\.br\\", "\\.sp\\", "\\.ce\\", "\\.sp2\\"])
+def test_a_formatting_command_that_decodes_to_a_cr_is_refused(
+    anon: ModuleType, refused: type[Exception], command: str
+) -> None:
+    """The engine's parser decodes ``\\.br\\``, ``\\.sp\\`` and ``\\.ce\\`` to a CR, as it does
+    ``\\X0D\\``, so copied sender text holding one is refused too."""
+    message = _pid(f"HOSP{command}A")
+    assert _has_c0(Message.parse(message).field("PID-3.4"))
+    with pytest.raises(refused, match="PID-3 would hold an escape sequence that decodes"):
+        anon.anonymize(message, salt=_SALT)
+
+
+@pytest.mark.parametrize("anon", [engine_anon, tee_anon], ids=["engine", "tee"])
+@pytest.mark.parametrize(
+    "message",
+    [
+        f"{_header()}\rPID|1||{_NEEDLE}34^^^H^MR\r{_header(chr(0x5E) + '~' + chr(7) + '&')}\r"
+        f"PID|1||{_NEEDLE}35^^^H^MR",
+        f"{_header('^~\\&' + chr(7))}\rPID|1||{_NEEDLE}34^^^H^MR",
+        f"BHS|^~{chr(7)}&|APP|FAC\r{_header()}\rPID|1||{_NEEDLE}34^^^H^MR",
+    ],
+    ids=["later-MSH", "truncation-character", "BHS-ahead-of-MSH"],
+)
+def test_a_c0_escape_or_truncation_character_on_any_header_line_is_refused(
+    anon: ModuleType, message: str
+) -> None:
+    """Every MSH, BHS or FHS line is read, not only the one the separators come from, and a C0
+    truncation character after the four encoding characters counts too."""
+    with pytest.raises(anon.AnonError, match=_C0_ESCAPE_REFUSAL) as caught:
+        anon.anonymize(message, salt=_SALT)
+    assert _NEEDLE not in str(caught.value)
+
+
+@_SIDES
+def test_a_nul_declared_as_a_separator_in_a_preserved_obx5_is_refused(
+    anon: ModuleType, refused: type[Exception]
+) -> None:
+    """Both whole-field writes refuse NUL in any field a rule writes, so a preserved OBX-5 is not
+    let through with one either, even when MSH-2 declares it as the subcomponent separator."""
+    message = f"{_header('^~\\' + chr(0))}\rOBX|1|CE|X^Y||CODE^^^AL{chr(0)}T|||||F|{_MARK}"
+    with pytest.raises(refused, match="OBX-5 would hold a C0 control character"):
+        anon.anonymize(message, salt=_SALT)
+
+
+@contextlib.contextmanager
+def _site_prefix(monkeypatch: pytest.MonkeyPatch, prefix: str) -> Iterator[None]:
+    """``prefix`` as the only synthetic site prefix in BOTH copies, as tests/test_anon_b224_5632.py
+    loads one."""
+    with contextlib.suppress(engine_leak.LeakCheckUnavailable):
+        engine_leak._scanner()
+    try:
+        monkeypatch.setenv("MEFOR_FORBIDDEN_TOKENS", f"[site_prefix]\n{prefix}\n")
+        engine_surrogates.reload_site_prefixes()
+        tee_surrogates.reload_site_prefixes()
+        yield
+    finally:
+        monkeypatch.undo()
+        engine_surrogates.reload_site_prefixes()
+        tee_surrogates.reload_site_prefixes()
+
+
+@pytest.mark.parametrize("anon", [engine_anon, tee_anon], ids=["engine", "tee"])
+def test_no_hex_escape_the_site_code_pass_rewrites_decodes_to_a_c0_byte(
+    anon: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The site-code pass rewrites a site code's digits after the rule checks ran. Under a ``A``
+    subcomponent separator, ``\\XA971234A\\`` is a component the engine decodes whole to no C0
+    byte, while its middle subcomponent is the site code ``971234``; rewritten, the hex body can
+    decode to one, by the salt. Across many salts, every output's PID-3.4 decodes to no C0 byte,
+    and at least one salt is refused for it."""
+    message = _pid("\\XA971234A\\", "^~\\A")
+    assert not _has_c0(Message.parse(message).field("PID-3.4"))
+    refused = 0
+    with _site_prefix(monkeypatch, "97"):
+        for n in range(40):
+            try:
+                out = anon.anonymize(message, salt=f"{_SALT}-{n:02d}")
+            except anon.AnonError as exc:
+                assert "site-code pass" in str(exc)
+                refused += 1
+                continue
+            assert not _has_c0(Message.parse(out).field("PID-3.4"))
+    assert refused

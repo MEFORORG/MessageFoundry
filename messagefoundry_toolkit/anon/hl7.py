@@ -19,9 +19,8 @@ names at least the cases known to differ. The contract:
 * OBX-5 is preserved only against an **allowlist** of value types (``preserve_obx5_value``) — an
   unrecognized, absent or empty OBX-2 means the value is redacted, never passed through. A value
   under a date type keeps its year only (``obx5_kind``); and
-* a message that declares a C0 escape character is refused, and so is a field a rule other than
-  a ``keep`` writes, or an OBX-5 value the free-text rule preserves, that holds an undeclared C0
-  byte or a hex escape that decodes to one (:func:`_refuse_control`, BACKLOG #5540).
+* a C0 control byte is refused on the paths :func:`_refuse_c0_escape_character`,
+  :func:`_refuse_control` and :func:`_refuse_rewritten_escapes` name (BACKLOG #5540).
 
 Never string-slices raw HL7: surrogation goes through ``Message.set``'s whole-field write, and the
 site-code pass splits only on the message's actual separators.
@@ -29,12 +28,16 @@ site-code pass splits only on the message's actual separators.
 
 from __future__ import annotations
 
-import re
-
 from messagefoundry.parsing.message import Message
 
 from .keying import Keyer
-from .rules import AnonError, FieldRule, SurrogateKind, _refuse_unwritable_rules
+from .rules import (
+    HEADER_SEGMENTS,
+    AnonError,
+    FieldRule,
+    SurrogateKind,
+    _refuse_unwritable_rules,
+)
 from .surrogates import (
     Seps,
     SurrogateSeparatorRefused,
@@ -77,7 +80,7 @@ def anonymize_message(
             raise AnonError("message MSH-2 repeats an encoding character — refusing to emit")
         raise AnonError("message has no parseable MSH / encoding characters — refusing to emit")
     seps, _field_sep = parsed
-    _refuse_c0_escape_character(seps)
+    _refuse_c0_escape_character(text)
     # None when the caller asked for no record, so the date check is not run for nothing.
     found: list[str] | None = [] if blanked is not None else None
     try:
@@ -119,58 +122,99 @@ def anonymize_message(
         # raises for a body with no leading MSH and for a parser fault.
         raise AnonError("could not anonymize HL7 message (malformed structure)") from exc
     output = scrub_message_site_codes(encoded, keyer, rules)
+    _refuse_rewritten_escapes(encoded, output, seps)
     if blanked is not None and found:
         blanked.extend(found)
     return output
 
 
-def _refuse_c0_escape_character(seps: Seps) -> None:
-    """Refuse, body-free, a message whose MSH-2 declares a C0 control character as its escape
-    character: ``surrogates._no_control`` exempts a declared escape character, so sender text a
-    rule copies would carry that byte out (vault BACKLOG #5540). A declared C0 field, component,
-    repetition or subcomponent separator is the message's structure and is not refused here. The
-    same check is in ``tee/anon/hl7.py``."""
-    if seps.escape < " ":
-        raise AnonError(
-            "message MSH-2 declares a C0 control character as its escape character — refusing to emit"
-        )
+def _refuse_c0_escape_character(text: str) -> None:
+    """Refuse, body-free, a message any of whose ``MSH``, ``BHS`` or ``FHS`` lines declares a C0
+    control character as its escape character, or as its truncation character or anything after
+    it in MSH-2: ``surrogates._no_control`` exempts a declared escape character, so sender text a
+    rule copies would carry that byte out, and the header line itself would carry it too (vault
+    BACKLOG #5540). A C0 field, component, repetition or subcomponent separator is the message's
+    structure and is not refused here. The same check is in ``tee/anon/hl7.py``."""
+    for line in text.split("\r"):
+        if line[:3].upper() not in HEADER_SEGMENTS or len(line) < 5:
+            continue
+        encoding = line[4:].split(line[3], 1)[0]
+        if any(char < " " for char in encoding[2:3] + encoding[4:]):
+            raise AnonError(
+                "message MSH-2 declares a C0 control character as its escape or truncation "
+                "character — refusing to emit"
+            )
 
 
 def _refuse_control(path: str, value: str, seps: Seps) -> None:
-    """Refuse, body-free (:class:`SurrogateSeparatorRefused`), a value that holds a C0 control
-    character the message does not declare as its field, component, repetition or subcomponent
-    separator, or a hex escape that the engine's parser decodes to a C0 control character, such
-    as ``\\X07\\`` or ``\\X09\\``, whatever the message declares (vault BACKLOG #5540).
-    ``surrogates._no_control`` reads no escape sequence and never sees an OBX-5 value the
-    free-text rule preserves. The escapes are paired in each component and subcomponent as that
-    parser pairs them, and each hex body is decoded by ``surrogates._decode_hex``, which reads a
-    pair as that parser does; an ``x`` in lower case counts too. Not refused, at least: any other
-    escape sequence, such as ``\\.br\\``, which that parser decodes to a CR. The same check is in
-    ``tee/anon/hl7.py``."""
-    structure = seps.field + seps.component + seps.repetition + seps.subcomponent
+    """Refuse, body-free (:class:`SurrogateSeparatorRefused`), a value that holds NUL or a C0
+    control character the message does not declare as its field, component, repetition or
+    subcomponent separator, or an escape sequence that decodes to a C0 control character
+    (:func:`_escape_to_c0`), whatever the message declares (vault BACKLOG #5540). It runs on what
+    a rule other than a ``keep`` writes and on an OBX-5 value the free-text rule preserves, which
+    ``surrogates._no_control`` never sees. The same check is in ``tee/anon/hl7.py``."""
+    structure = (seps.field + seps.component + seps.repetition + seps.subcomponent).replace(
+        "\x00", ""
+    )
     if any(char < " " and char not in structure for char in value):
         cause = "a C0 control character"
-    elif _hex_escape_to_c0(value, seps):
-        cause = "a hex escape that decodes to a C0 control character"
+    elif _escape_to_c0(value, seps):
+        cause = "an escape sequence that decodes to a C0 control character"
     else:
         return
     raise SurrogateSeparatorRefused(path, cause)
 
 
-def _hex_escape_to_c0(value: str, seps: Seps) -> bool:
-    """True if a closed hex escape in any component or subcomponent of ``value`` decodes to a C0
-    control character. The text between an escape character and the next one is a sequence when
-    a later escape character closes it, as the engine's parser reads a leaf."""
+#: The formatting commands the engine's parser decodes to a CR (``_builtin_hl7._RICH_TEXT_MAP``).
+_CR_COMMANDS = (".br", ".sp", ".ce")
+
+
+def _escape_to_c0(value: str, seps: Seps) -> bool:
+    """True if an escape sequence in ``value`` decodes to a C0 control character on at least the
+    engine's parser: a hex escape (``\\X07\\``, ``\\X09\\``; an ``x`` in lower case counts too),
+    its body read pair by pair by ``surrogates._decode_hex``, which reads a pair as that parser
+    does, or a ``.br``, ``.sp`` or ``.ce`` command, which it decodes to a CR. A sequence is the
+    text between an escape character and the next one, and is paired in the whole value, in each
+    repetition, in each component and in each subcomponent, since a reader may decode at any of
+    those levels. Not refused, at least: a delimiter escape such as ``\\T\\``, which decodes to a
+    separator the message declares, even a C0 one."""
     escape = seps.escape
     if escape not in value:
         return False
-    leaves = re.split(f"[{re.escape(seps.repetition + seps.component + seps.subcomponent)}]", value)
-    for leaf in leaves:
+    parts = [value]
+    for rep in value.split(seps.repetition):
+        parts.append(rep)
+        for comp in rep.split(seps.component):
+            parts.append(comp)
+            parts.extend(comp.split(seps.subcomponent))
+    for part in parts:
         # Pieces 1, 3, 5... are sequence bodies; the last piece is never one, since nothing closes it.
-        for body in leaf.split(escape)[1:-1:2]:
+        for body in part.split(escape)[1:-1:2]:
             if body[:1] in ("X", "x") and any(char < " " for char in _decode_hex(body[1:])):
                 return True
+            if body[:3].lower() in _CR_COMMANDS:
+                return True
     return False
+
+
+def _refuse_rewritten_escapes(encoded: str, output: str, seps: Seps) -> None:
+    """Refuse, body-free, an output field the shared site-code pass rewrote that now holds an
+    escape sequence decoding to a C0 control character: that pass rewrites digits after
+    :func:`_refuse_control` has run, so it could turn a hex escape's body into a C0 byte, by the
+    salt (vault BACKLOG #5540). The same check is in ``tee/anon/hl7.py``."""
+    before = encoded.split("\r")
+    for at, segment in enumerate(output.split("\r")):
+        old = before[at].split(seps.field) if at < len(before) else []
+        fields = segment.split(seps.field)
+        offset = 1 if fields[0] in HEADER_SEGMENTS else 0
+        for index, field in enumerate(fields):
+            changed = index >= len(old) or field != old[index]
+            if changed and _escape_to_c0(field, seps):
+                raise SurrogateSeparatorRefused(
+                    f"{fields[0]}-{index + offset}",
+                    "an escape sequence the site-code pass rewrote to decode to a C0 control "
+                    "character",
+                )
 
 
 def _skip_obx5(rule: FieldRule, msg: Message, occurrence: int, value: str, seps: Seps) -> bool:
