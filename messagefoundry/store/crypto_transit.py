@@ -621,7 +621,8 @@ def _connection_pools(client: object) -> list[Any]:
                 continue
             for key in keys():
                 pool = container.get(key)
-                if pool is not None:
+                # One adapter can be mounted on several prefixes; each pool is listed once.
+                if pool is not None and all(pool is not seen for seen in pools):
                     pools.append(pool)
     return pools
 
@@ -660,10 +661,12 @@ def _close_idle_connections(client: object) -> None:
                 while True:
                     idle.append(slots.get(block=False))
             for conn in idle:
-                if conn:
-                    _close_one(conn)
-                with contextlib.suppress(queue.Full):  # a request returned its own meanwhile
-                    slots.put(None, block=False)
+                try:
+                    if conn:
+                        _close_one(conn)
+                finally:  # one slot back per item taken, whatever the close did
+                    with contextlib.suppress(queue.Full):  # a request returned its own meanwhile
+                        slots.put(None, block=False)
     except Exception as exc:  # noqa: BLE001 -- a close is best-effort; logged, not raised
         name = type(exc).__name__
         _warn_quietly(lambda: ("closing a Transit client's idle connections raised %s", name))
