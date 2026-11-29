@@ -426,6 +426,42 @@ def test_an_allow_keeps_its_updated_input(bridge, tmp_path):
     assert specific["updatedInput"] == {"command": "x"}
 
 
+# --- The prose says what the code does ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("earlier", [None, "allow", "ask"])
+def test_an_explicit_null_decision_ranks_as_absent(bridge, earlier):
+    result: dict = {}
+    if earlier:
+        bridge.merge_output(result, _permission(earlier))
+    bridge.merge_output(result, _permission(None))
+    assert result.get("hookSpecificOutput", {}).get("permissionDecision") == earlier
+
+
+def _codex_doc() -> str:
+    return " ".join((ROOT / "docs/CODEX.md").read_text(encoding="utf-8").split())
+
+
+def test_the_doc_says_an_explicit_null_is_no_decision():
+    assert "An explicit `permissionDecision: null` ranks as absent" in _codex_doc()
+
+
+def test_the_doc_says_a_winning_ask_does_not_stop_the_tool():
+    """Codex's hook documentation: PreToolUse parses ask but does not support it; the run fails and
+    the tool call continues. The doc used to give that as the reason for an unknown decision's deny
+    without saying what an ask that wins does."""
+    doc = _codex_doc()
+    assert "A merged `ask` is passed on as it is." in doc
+    assert "an `ask` that wins does not stop the tool on PreToolUse" in doc
+
+
+def test_the_null_list_comment_credits_the_deny_not_the_raise():
+    text = (ROOT / "scripts/codex/bridge.py").read_text(encoding="utf-8").replace("#", " ")
+    source = " ".join(text.split())
+    assert "or a null PreToolUse list would skip every guard" not in source
+    assert "hook_output turns the raise into a deny" in source
+
+
 def _main(tmp_path: Path, config: object) -> subprocess.CompletedProcess[str]:
     scripts = tmp_path / "scripts/codex"
     scripts.mkdir(parents=True)

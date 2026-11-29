@@ -357,8 +357,8 @@ def merge_output(result: dict, update: dict) -> None:
             elif key not in ("permissionDecision", "permissionDecisionReason", "decision"):
                 target[key] = value
         # An unrecognised or malformed decision is emitted as deny, ranked as one, so it fails closed:
-        # Codex does not support ask for PreToolUse. On a tie the earlier one, and its reason, is
-        # kept.
+        # Codex does not support ask for PreToolUse. An explicit null ranks as absent, as no decision.
+        # On a tie the earlier one, and its reason, is kept.
         decision = source.get("permissionDecision")
         if _rank(decision, _PERMISSION_RANKS, unknown=3) > _rank(
             target.get("permissionDecision"), _PERMISSION_RANKS, unknown=3
@@ -546,7 +546,9 @@ def dispatch(root: Path, payload: dict, phase: _Phase | None = None) -> dict:
     # Claude Code treats any SessionStart hook failure as non-blocking, so each SessionStart step below
     # that can fault on a malformed setting or output reports it and keeps every other hook's context.
     # Elsewhere a fault propagates. Only an absent key means no hooks: a present value that is
-    # falsy or wrongly typed is malformed, or a null PreToolUse list would skip every guard.
+    # falsy or wrongly typed is malformed and raises. Raising alone does not stop the tool, since
+    # Codex reads the bridge's non-zero exit as non-blocking; on PreToolUse, hook_output turns the
+    # raise into a deny, and that is what keeps a null PreToolUse list from skipping every guard.
     hooks_config = config.get("hooks", {})
     hooks_fault = None
     if not isinstance(hooks_config, dict):

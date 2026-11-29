@@ -22,10 +22,14 @@ and timeouts. Removing or changing a source handler affects the next call.
 The bridge combines context. Among the hooks of one event that complete, it keeps
 a `hookSpecificOutput.permissionDecision` of deny over ask or allow, and a
 top-level `decision: block` or `continue: false` over later hooks. An
-unrecognised or malformed `permissionDecision` is emitted as deny, because Codex
-does not support ask for PreToolUse, so it fails closed and a later allow does
-not replace it; between two of the same rank the earlier one and its reason are
-kept. A PreToolUse output whose final decision is deny keeps only
+unrecognised or malformed `permissionDecision` is emitted as deny, so it fails
+closed and a later allow does not replace it; between two of the same rank the
+earlier one and its reason are kept. An explicit `permissionDecision: null`
+ranks as absent: it is no decision, and a weaker one beside it stands. A merged
+`ask` is passed on as it is. Codex's hook documentation says PreToolUse parses
+`ask` but does not support it yet: the hook run fails and the tool call
+continues. So an `ask` that wins does not stop the tool on PreToolUse; only a
+deny or a block does. A PreToolUse output whose final decision is deny keeps only
 `hookEventName`, `permissionDecision`, `permissionDecisionReason` and
 `additionalContext` in `hookSpecificOutput`, so a losing hook's `updatedInput`,
 which Codex accepts only with allow, does not turn the deny into a failed run.
