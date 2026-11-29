@@ -1134,22 +1134,36 @@ try {
                     $nowKey = ConvertTo-BoxKey -Path $nowRoot
                     $nowInbox = Join-Path $root "box/$nowKey/inbox"
                     $nowUtc = [DateTime]::UtcNow
-                    $waiting = @(foreach ($f in @(Get-ChildItem -LiteralPath $nowInbox -Filter '*.json' -File -EA SilentlyContinue)) {
+                    # ONE MESSAGE PER STEM, AND THE DELIVERY LOOP'S FIRST FILE DECIDES IT (BACKLOG #5864).
+                    # That loop reads the inbox in name order and takes the first file under a stem; a later
+                    # file under it is a duplicate it leaves in the inbox. So a stem whose first file does
+                    # not parse as a message, or is addressed to another session, is not counted on the
+                    # strength of a later file: the delivery loop never shows that later file. Two cases
+                    # decide nothing and the scan reads on, as it did before:
+                    #   - An expired first file. That box's drain sweeps it, and on its next pass the next
+                    #     file under the stem is first and is shown. The pass that sweeps does not show it.
+                    #   - A first file this scan cannot read. Get-Content fails at once on a locked file,
+                    #     while the delivery loop retries, so a read failure says nothing about the file.
+                    # It still differs from the delivery loop in at least these ways: it lists files only,
+                    # and it does not apply this session's shown markers.
+                    $decided = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                    $waiting = @(foreach ($f in @(Get-ChildItem -LiteralPath $nowInbox -Filter '*.json' -File -EA SilentlyContinue | Sort-Object Name)) {
                             $parts = Split-MailFileName -Name $f.Name
                             if (-not $parts) { continue }
+                            if ($decided.Contains($parts.Stem)) { continue }
+                            # This is an advisory scan of a box this drain does not read, so it must not
+                            # spend Read-CoordText's retries.
+                            $raw = $null
+                            try { $raw = Get-Content -LiteralPath $f.FullName -Raw -EA Stop } catch { continue }
                             $m = $null
-                            # Get-Content fails at once on a locked file. This is an advisory scan of a
-                            # box this drain does not read, so it must not spend Read-CoordText's retries.
-                            try { $m = Get-Content -LiteralPath $f.FullName -Raw -EA Stop | ConvertFrom-Json -EA Stop } catch { continue }
-                            # The delivery loop's two tests, so what is counted is what it would show.
-                            if ($m -isnot [System.Management.Automation.PSCustomObject]) { continue }
+                            try { $m = $raw | ConvertFrom-Json -EA Stop } catch { }
+                            if ($m -isnot [System.Management.Automation.PSCustomObject]) { [void]$decided.Add($parts.Stem); continue }
                             if (Test-MailExpired -Message $m -LastWriteUtc $f.LastWriteTimeUtc -NowUtc $nowUtc) { continue }
+                            [void]$decided.Add($parts.Stem)
                             $to = if ($m.to -and $m.to.sessionId) { [string]$m.to.sessionId } else { '' }
                             if ($to -and $to -ne $sessionId) { continue }
                             $parts.Stem
                         })
-                    # One message per stem, as the delivery loop counts them.
-                    $waiting = @($waiting | Sort-Object -Unique)
                     if ($waiting.Count -gt 0) {
                         $newest = ($waiting | Sort-Object -Descending | Select-Object -First 1)
                         $stampDir = Join-Path ([System.IO.Path]::GetTempPath()) 'mefor-mail-moved'
