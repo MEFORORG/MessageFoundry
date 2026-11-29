@@ -654,6 +654,8 @@ class DrCoordinator:
                 actor,
                 now,
             )
+        # Read again before the seed marker's store write, since the recovery awaits (BACKLOG #5906).
+        await self._refuse_if_not_leading(actor, now, after_recovery=True)
         progress.seed_segment = await self._record_seed_marker(seed, verify, now)
 
         # (3) Acquire-VIP-or-abort (ADR 0048). The optional takeover_hook is belt-and-braces for a
@@ -1606,20 +1608,35 @@ class DrCoordinator:
         return True
 
     async def _refuse_if_not_leading(
-        self, actor: str, now: float, *, after_store: bool = False
+        self, actor: str, now: float, *, after_recovery: bool = False, after_store: bool = False
     ) -> None:
         """Abort with kind ``lease`` (a 503) when this is a cluster node that does not hold the
-        lease (BACKLOG #5906), before a step that would recover the shared store's in-flight rows
-        or run the takeover hook. ``after_store`` marks the read before the hook, which comes
-        after the store recovery and the seed marker, so its reason says they ran. A point in time
-        read; the profile step refuses at least some later losses, as
-        :class:`DrProfileNotLeading`."""
+        lease (BACKLOG #5906), before a step that would recover the shared store's in-flight rows,
+        write the seed marker or run the takeover hook. ``after_recovery`` marks the read before
+        the seed marker, and ``after_store`` the read before the hook, which comes after the store
+        recovery and the seed marker, so each reason says what ran. An ERROR names the step and
+        the lease state. A point in time read; the profile step's listener binds read the lease
+        again, before and after each bind, and refuse as :class:`DrProfileNotLeading`."""
         if self._not_leading is not None and self._not_leading():
-            ran = (
-                " The store recovery had already run, re-pending the in-flight rows it recovers, "
-                "and the seed marker was written; the takeover hook did not run."
-                if after_store
-                else ""
+            if after_store:
+                ran = (
+                    " The store recovery had already run, re-pending the in-flight rows it "
+                    "recovers, and the seed marker was written; the takeover hook did not run."
+                )
+                step = "the takeover hook"
+            elif after_recovery:
+                ran = (
+                    " The store recovery had already run, re-pending the in-flight rows it "
+                    "recovers; the seed marker was not written and the takeover hook did not run."
+                )
+                step = "the seed marker"
+            else:
+                ran = ""
+                step = "the store recovery"
+            log.error(
+                "DR activation stopped before %s: this node does not hold the cluster lease "
+                "(not_leading=True)",
+                step,
             )
             await self._record_aborted(
                 "lease",

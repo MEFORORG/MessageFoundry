@@ -10,6 +10,7 @@ Handler graph.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -159,6 +160,7 @@ __all__ = [
     "ConfigReloadDenied",
     "ConnectionFlagNotRecorded",
     "Engine",
+    "PromotionLeaseLostError",
     "ReloadOutcome",
     "ReloadStepFailure",
 ]
@@ -327,6 +329,19 @@ class ConfigRefusedBeforeApprovalCheck(WiringError):
     def __init__(self, refusal: WiringError, approved: str | None) -> None:
         super().__init__(str(refusal))
         self.approved = approved
+
+
+class PromotionLeaseLostError(RuntimeError):
+    """A promotion's bring-up (:meth:`Engine._start_graph`) stopped before ``step`` because this
+    node's coordinator no longer reads it as leader (BACKLOG #5906). Nothing from ``step`` on ran,
+    so no store step and no bind acts for a node that lost the lease. Each step it skips is
+    idempotent and runs again at the next promotion."""
+
+    def __init__(self, step: str) -> None:
+        super().__init__(
+            f"promotion stopped before {step}: this node no longer holds the cluster lease"
+        )
+        self.step = step
 
 
 class ConnectionFlagNotRecorded(Exception):
@@ -2933,6 +2948,9 @@ class Engine:
         # expired-lease residue / tolerates clock skew). Single-node has no leader maintenance
         # (_leader_maintenance is None), and its own crash residue was already recovered by the
         # unconditional reset_stale_inflight in start().
+        # BACKLOG #5906: the lease is read before each store step and before the bind below, since
+        # each step awaits and leadership can be lost during any of them.
+        self._require_lease_for("the in-flight recovery")
         if self._leader_maintenance is not None:
             await self._leader_maintenance.recover_on_promotion()
         elif self._coordinator.is_clustered():
@@ -2975,6 +2993,7 @@ class Engine:
             # bug that raises any other type in the sets reads as a refusal here. As the convergence
             # pass does (state_convergence.py), the log and the alert carry the
             # exception CLASS only: a decrypt failure's text can carry a PHI-bearing key.
+            self._require_lease_for("the state cache re-read")
             try:
                 await self.store.reload_state_cache()
             except AUDIT_WRITE_DEFECTS:
@@ -2996,9 +3015,11 @@ class Engine:
         # in-flight rows (the hazard the old unconditional placement carried). Single-node is unchanged
         # (it always runs the graph). Keyed off THIS node's registry, so clustered nodes must still run
         # identical config (a coordinated, not rolling, restart for config changes).
+        self._require_lease_for("the missing-destination sweep")
         await self.store.dead_letter_missing_destinations(
             set(self._registry_runner.registry.outbound)
         )
+        self._require_lease_for("the missing-handler sweep")
         await self.store.dead_letter_missing_handlers(set(self._registry_runner.registry.handlers))
         # A3c — the third lane key. Ingress, routed and response rows key on `channel_id`, and the
         # pooled lane provider for those stages is the live registry's inbound set, so a removed
@@ -3010,6 +3031,7 @@ class Engine:
         # latter is only THIS shard's slice, and the store is unified, so it would kill every sibling
         # shard's live rows. As with the two sweeps above, clustered/sharded nodes must run identical
         # config (a coordinated, not rolling, restart for config changes).
+        self._require_lease_for("the missing-inbound sweep")
         await self.store.dead_letter_missing_inbounds(
             set(self._registry_runner.registry.inbound_names())
         )
@@ -3017,6 +3039,7 @@ class Engine:
         # reference(...) resolves on the first message), then keep the periodic loop running (idempotent
         # — already started on every node in start() for clustered followers to converge). Leader-gated
         # materialize inside the runner; a sync failure is isolated per-set and never blocks intake.
+        self._require_lease_for("the reference-set materialize")
         await self._reconcile_reference_sync(startup=True)
         # Pre-warm the store pool in the BACKGROUND now that the on-promotion recovery above is done (so
         # the warm never competes with recover_on_promotion/reset_stale_inflight for the pool) and just
@@ -3027,11 +3050,27 @@ class Engine:
             # A stop that began during the bring-up above may already have stopped this runner,
             # so it must not start now (BACKLOG #5743). Nothing yields from here to the start.
             raise RuntimeError("the engine is stopping, so the graph was not started")
+        # The runner reads the lease again before and after each listener binds.
+        self._require_lease_for("the graph start")
         await self._registry_runner.start(
             warn_query_credentials=warn_query_credentials,
             fhir_lookup_refused=fhir_lookup_refused,
         )
         log.info("engine graph started — this node is processing")
+
+    def _require_lease_for(self, step: str) -> None:
+        """Stop a promotion's bring-up before ``step`` when this node's coordinator no longer
+        reads it as leader (BACKLOG #5906): an ERROR naming the step and the lease state, then
+        :class:`PromotionLeaseLostError`. A no-op on a single node, which always leads."""
+        if self._coordinator.is_leader():
+            return
+        log.error(
+            "engine: promotion stopped before %s: this node no longer holds the cluster lease "
+            "(is_leader=False, held epoch %s), so nothing from that step on ran",
+            step,
+            self._coordinator.current_epoch(),
+        )
+        raise PromotionLeaseLostError(step)
 
     async def _fire_pool_warm(self) -> None:
         """(Re)fire the best-effort background store-pool warm-up. ``_start_graph`` re-runs on every
@@ -3109,10 +3148,14 @@ class Engine:
         async with self._graph_lock:
             running = self._registry_runner.running
             if self._coordinator.is_leader() and not running:
-                await self._start_graph(
-                    warn_query_credentials=warn_query_credentials,
-                    fhir_lookup_refused=fhir_lookup_refused,
-                )
+                # BACKLOG #5906: a bring-up stopped at a lease read has logged its ERROR, and the
+                # runner unwound any partial start. The read below tears down what is left; the
+                # next promotion runs the whole bring-up again.
+                with contextlib.suppress(PromotionLeaseLostError, RunnerLeaseLostError):
+                    await self._start_graph(
+                        warn_query_credentials=warn_query_credentials,
+                        fhir_lookup_refused=fhir_lookup_refused,
+                    )
                 # Leadership can be lost DURING the (potentially slow) bring-up — a fence mid-start. If
                 # so, tear straight back down within the same lock so a demoted node never keeps the
                 # graph running for a whole extra poll cycle.

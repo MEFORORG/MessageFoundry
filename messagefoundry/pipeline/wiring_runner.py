@@ -4851,7 +4851,9 @@ class RegistryRunner:
         try:
             await self._check_inbound_lane_anchor(name)
             await self._start_inbound_unsafe(name)
-        except NotDeployedError:
+        except (NotDeployedError, RunnerLeaseLostError):
+            # A lease refusal (BACKLOG #5906) is not a failed start: it records nothing, as the
+            # door's own lease refusal does not.
             raise
         except Exception as exc:
             if (
@@ -6541,6 +6543,10 @@ class RegistryRunner:
         # a wire reply/ACK and whose None means both "committed" and "refused". The transport declares the
         # contract rather than the runner keying on a connector type (CLAUDE.md sec. 4).
         make_handler = self._make_http_handler if source.wants_receipt else self._make_handler
+        # BACKLOG #5906: the lease is read right before the bind, after the last await above, so a
+        # node that lost it during the build or the startup validation binds nothing. This is the
+        # one door every bind passes, start, promotion, reload, its rollback and every runtime start.
+        self._refuse_bind_without_lease(name)
         try:
             await source.start(make_handler(ic), leader_gate=self._coordinator.is_leader)
         except OSError as exc:
@@ -6561,6 +6567,9 @@ class RegistryRunner:
                     f"inbound connection {name!r}: cannot bind {host}:{port} — {detail}"
                 ) from exc
             raise
+        # BACKLOG #5906: read again once the bind returned, since the bind awaits. A lease lost
+        # during it releases the listener before it is registered, so nothing is left bound.
+        await self._release_bind_without_lease(name, source)
         self._sources[name] = source
         self._failed.pop(
             ("inbound", name), None
@@ -6594,6 +6603,52 @@ class RegistryRunner:
                 await self._stop_inbound_unsafe(name)
                 return
             self._ensure_inbound_workers(name)
+
+    def _lease_state(self) -> str:
+        """The lease state a lease refusal's ERROR names (BACKLOG #5906)."""
+        return f"is_leader=False, held epoch {self._coordinator.current_epoch()}"
+
+    def _refuse_bind_without_lease(self, name: str) -> None:
+        """Raise :class:`RunnerLeaseLostError`, with an ERROR naming the step and the lease state,
+        when this node's coordinator no longer reads it as leader, before inbound ``name`` binds
+        (BACKLOG #5906). A no-op on a single node, which always leads."""
+        if self._coordinator.is_leader():
+            return
+        log.error(
+            "inbound %r: bind refused: this node no longer holds the cluster lease (%s), so the "
+            "listener was not bound",
+            name,
+            self._lease_state(),
+        )
+        raise RunnerLeaseLostError(
+            name,
+            f"connection {name!r}: this node lost the cluster lease before its listener bound, so "
+            "it bound nothing; the leader runs it",
+        )
+
+    async def _release_bind_without_lease(self, name: str, source: Any) -> None:
+        """The re-check after inbound ``name``'s bind returned (BACKLOG #5906): a lease lost
+        during the bind stops the listener ``source`` before it is registered, then raises
+        :class:`RunnerLeaseLostError` with an ERROR naming the step and the lease state. A stop
+        that fails is logged, and the refusal is still raised."""
+        if self._coordinator.is_leader():
+            return
+        try:
+            await source.stop()
+        except Exception:
+            log.exception(
+                "inbound %r: could not release the listener bound after the lease was lost", name
+            )
+        log.error(
+            "inbound %r: lease lost during the bind (%s), so the listener that bound was released",
+            name,
+            self._lease_state(),
+        )
+        raise RunnerLeaseLostError(
+            name,
+            f"connection {name!r}: this node lost the cluster lease while its listener bound, so "
+            "the listener was released; the leader runs it",
+        )
 
     async def _stop_inbound_unsafe(self, name: str) -> None:
         """stop_inbound body without the reload lock — for callers that already hold it."""
@@ -7480,6 +7535,10 @@ class RegistryRunner:
                     try:
                         await self._check_inbound_lane_anchor(ic.name)
                         await self._start_inbound_unsafe(ic.name)
+                    except RunnerLeaseLostError:
+                        # BACKLOG #5906: not one connection's fault. The whole start unwinds
+                        # below, so no listener stays bound on a node that lost its lease.
+                        raise
                     except Exception as exc:
                         # Isolate this inbound (bad bind / port in use / cleartext-exposure refusal /
                         # bad env): record it failed and continue. It never binds insecurely — the
@@ -10031,9 +10090,12 @@ class RegistryRunner:
         ``is_leader()`` is read twice here: once this method holds the reload lock, and again just
         before step 1. The engine reads it first for an ungated reload (``Engine.reload_detail``)
         and a DR activation's profile step, before their preflights; a released reload reaches
-        this lock after its preflights and the load. Each read is point in time: leadership lost
-        after the second read is not refused, and steps 1 to 3a then run on this node until
-        ``Engine._stop_graph``, which waits on the same lock, takes them down.
+        this lock after its preflights and the load. Each read is point in time. Leadership lost
+        after the second read is still refused at each listener's bind, which reads it before and
+        after binding (:meth:`_start_inbound_unsafe`): the reload rolls back, and on such a node
+        the rollback binds none of the previous graph's listeners either. Lost after the last bind,
+        steps 2b to 3a, which bind nothing, still run on this node until ``Engine._stop_graph``, which waits on the same
+        lock, takes them down.
 
         ``require_running`` refuses, with :class:`RunnerNotRunningError` and nothing changed, a
         graph that is not running once this method holds the lock, rather than applying the graph
@@ -10370,6 +10432,16 @@ class RegistryRunner:
                         await self._stop_inbound_unsafe(name)
                     except Exception:
                         log.exception("rollback: could not stop inbound %r", name)
+                if not self._coordinator.is_leader():
+                    # BACKLOG #5906: a node that lost its lease binds no listener, so the
+                    # previous graph's intake is not restored; Engine._stop_graph takes the rest.
+                    log.error(
+                        "rollback: this node no longer holds the cluster lease (%s), so the "
+                        "previous graph's %d listener(s) were left unbound",
+                        self._lease_state(),
+                        len(old_inbound_names),
+                    )
+                    raise
                 for name in old_inbound_names:
                     try:
                         await self._checked_inbound_start(name)  # vault BACKLOG #2371
