@@ -2144,12 +2144,14 @@ async def _share_account_row_pg(conn: Any, user_id: str) -> None:
 
 
 #: The first statement of each run of the strip write-back (BACKLOG #5651): it locks the run's
-#: message rows in ``(received_at, id)`` order, the order the scan read them in. It locks only a
-#: row the guarded UPDATE could still change, not pruned and not in flight, the rows the per-row
-#: UPDATEs locked. ``FOR NO KEY UPDATE`` is the lock the UPDATE itself takes, so an insert that
-#: only references the row is not held up.
+#: message rows in ``(received_at, id)`` order, the order the scan read them in, and returns the
+#: ids it locked. It locks only a row the guarded UPDATE could still change, not pruned and not in
+#: flight when it ran. The run's UPDATE takes only the ids it returned, so the UPDATE never writes
+#: a row this statement skipped, and no row outside the locked set can make the UPDATE wait.
+#: ``FOR NO KEY UPDATE`` is the lock the UPDATE itself takes, so an insert that only references
+#: the row is not held up.
 _PG_STRIP_LOCK_SQL = (
-    "SELECT 1 FROM messages m WHERE m.id = ANY($1::text[]) AND m.documents_pruned IS NULL"
+    "SELECT m.id FROM messages m WHERE m.id = ANY($1::text[]) AND m.documents_pruned IS NULL"
     " AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.message_id = m.id"
     " AND q.status = ANY($2::text[])) ORDER BY m.received_at, m.id FOR NO KEY UPDATE"
 )
@@ -13141,8 +13143,9 @@ class PostgresStore(ServerCipherWalk):
 
         async def write(updates: Sequence[StripUpdate]) -> list[StripUpdate]:
             # document_strip's module docstring states the guard, this lock and their limit. Each
-            # run of rows is locked, then written, so its UPDATE's snapshot is taken after its
-            # locks are held; READ COMMITTED is pinned because only then does it take a fresh one.
+            # run of rows is locked, then only the rows the lock returned are written, so the
+            # UPDATE's snapshot is taken after its locks are held and it touches no row it does
+            # not hold; READ COMMITTED is pinned because only then does it take a fresh snapshot.
             # The lock waits within one command_timeout, as each per-row UPDATE's own wait did;
             # the UPDATE, which only hashes and writes rows it already holds, gets one per row. A
             # failure rolls back the whole batch.
@@ -13151,8 +13154,14 @@ class PostgresStore(ServerCipherWalk):
             ids: set[str] = set()
             async with self._timed_acquire() as conn, conn.transaction(isolation="read_committed"):
                 for run in runs(pairs):
+                    held = await conn.fetch(
+                        _PG_STRIP_LOCK_SQL, [u.message_id for u, _ in run], inflight, timeout=budget
+                    )
+                    locked = {r["id"] for r in held}
+                    run = [pair for pair in run if pair[0].message_id in locked]
+                    if not run:
+                        continue
                     run_ids = [u.message_id for u, _ in run]
-                    await conn.execute(_PG_STRIP_LOCK_SQL, run_ids, inflight, timeout=budget)
                     changed = await conn.fetch(
                         "UPDATE messages m SET raw = u.new_cell, documents_pruned = $1"
                         " FROM ROWS FROM (pg_catalog.unnest($2::text[]),"

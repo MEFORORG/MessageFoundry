@@ -33,8 +33,9 @@ the row is left as the other writer left it, and the strip never writes old cont
 counts a row only when its own guarded update changed it. On SQLite and SQL Server this
 compare-and-swap is the strip's only protection against a concurrent writer, and it takes no row
 locks of its own. On PostgreSQL the write also locks each run of the batch's message rows in
-``(received_at, id)`` order, then writes that run with one guarded UPDATE, under READ COMMITTED, so
-the UPDATE's snapshot is taken after its locks are held; the limit below says what the lock adds.
+``(received_at, id)`` order, then writes only the rows that lock returned, with one guarded UPDATE,
+under READ COMMITTED, so the UPDATE's snapshot is taken after its locks are held; the limit below
+says what the lock adds.
 
 **Its limit.** The queue check is a ``NOT EXISTS`` inside each UPDATE statement, so it sees what was
 committed when that statement ran. On PostgreSQL and SQL Server, a replay that re-pends one of the
@@ -42,7 +43,10 @@ message's queue rows after that statement and before the batch commits can still
 stripped, and the replay then re-processes the stripped body. On PostgreSQL the UPDATE runs after
 its run's row locks are held, so a replay that held the message row when the lock reached it
 is seen once it commits; one that has re-pended the queue row but not yet reached the message row
-still is not. SQLite's single writer cannot interleave them.
+still is not. The lock skips a row that was pruned or had a queue row ``pending``/``inflight``
+when it ran, and the UPDATE takes only the rows the lock returned, so a skipped row is not written
+in that pass even if it could be written by the time the UPDATE runs, and no row outside the locked
+set can make the UPDATE wait. SQLite's single writer cannot interleave them.
 
 A row that fails on its own, in its decrypt or its strip, is logged and skipped, and so is a row
 whose encrypt the key service gives no verdict on (a :class:`~messagefoundry.store.crypto.CipherError`
