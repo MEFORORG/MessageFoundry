@@ -15,6 +15,7 @@ import ast
 import asyncio
 import base64
 import copy
+import json
 import logging
 import pathlib
 import sqlite3
@@ -968,9 +969,9 @@ def test_a_blank_or_non_text_preset_criteria_cell_is_refused_at_the_store(
     if setter is not None:
         setter(lambda table, reason: seen.append((table, reason)))
     aad = preset_criteria_aad(preset_id="pblank", owner_user_id="u1")
-    sealed = cipher.encrypt('{"channel_id": "ch2"}', aad=aad)
+    sealed = cipher.encrypt('{"channel_id": "ch2", "target": "both", "limit": 50}', aad=aad)
     opened = open_preset_criteria(cipher, sealed, preset_id="pblank", owner_user_id="u1")
-    assert opened == '{"channel_id": "ch2"}'  # control
+    assert opened == '{"channel_id": "ch2", "target": "both", "limit": 50}'  # control
     for stored in (None, ""):
         with pytest.raises(BlankCellError) as blank:
             open_preset_criteria(cipher, stored, preset_id="pblank", owner_user_id="u1")
@@ -983,6 +984,97 @@ def test_a_blank_or_non_text_preset_criteria_cell_is_refused_at_the_store(
         assert [t for t, reason in seen if "not text" in reason] == ["search_presets"]
 
 
+@pytest.mark.parametrize("keyed", [True, False], ids=["keyed", "keyless"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{}",
+        '{"channel_id": null}',
+        "[]",
+        "5",
+        '{"content": "x',
+        '{"target": "raw"}',
+        '{"limit": 5}',
+    ],
+)
+def test_criteria_that_are_not_a_preset_object_are_drift(
+    keyed: bool, text: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #5523 items 1 and 23: every preset write dumps the whole criteria model, ``target``
+    and ``limit`` included, so criteria that are not a JSON object naming both were written outside
+    the store. A planted ``{}`` read as an empty filter and widened a layered search, even on a
+    keyless store, which has no tag to fail. ``open_preset_criteria`` refuses it as drift, alerted
+    on a keyed store, and the write path refuses it too. Control: the smallest object an API write
+    makes opens."""
+    monkeypatch.setattr(cell_tag, "_reported", {})
+    cipher = make_cipher(generate_key() if keyed else None, write_v2=True)
+    seen: list[tuple[str, str]] = []
+    setter = getattr(cipher, "set_tag_failure_hook", None)
+    if setter is not None:
+        setter(lambda table, reason: seen.append((table, reason)))
+    aad = preset_criteria_aad(preset_id="pshape", owner_user_id="u1")
+    good = '{"target": "both", "limit": 50}'
+    assert (
+        open_preset_criteria(
+            cipher, cipher.encrypt(good, aad=aad), preset_id="pshape", owner_user_id="u1"
+        )
+        == good
+    )
+    cell_tag.require_preset_criteria(good)  # control: the write path takes it
+    with pytest.raises(cell_tag.MalformedCriteriaError) as refused:
+        open_preset_criteria(
+            cipher, cipher.encrypt(text, aad=aad), preset_id="pshape", owner_user_id="u1"
+        )
+    assert refused.value.drift and refused.value.__cause__ is None
+    assert text not in str(refused.value)
+    with pytest.raises(ValueError, match="JSON object naming target and limit"):
+        cell_tag.require_preset_criteria(text)
+    if setter is not None:
+        assert [t for t, reason in seen if "not a preset object" in reason] == ["search_presets"]
+
+
+async def test_the_tag_failed_row_names_the_whole_row_id() -> None:
+    """BACKLOG #5523 item 26: the route's refusal row names the whole preset id, and the store's
+    tag-failed row named only a 12-character prefix, so the two were linked by a prefix alone.
+    The audit row now names the whole id; the alert and the error text keep the prefix."""
+    rows: list[str | None] = []
+
+    class _Sink:
+        async def record_audit(self, action: str, **kw: Any) -> None:
+            rows.append(kw.get("detail"))
+
+    whole = "0123456789abcdef0123456789abcdef"
+    err = CellTagError("search_presets", "criteria", whole, None)
+    await report_cell_tag_failure(_Sink(), err)
+    assert [json.loads(d or "{}") for d in rows] == [{"cell": "criteria", "row": whole}]
+    assert err.row_ref == whole[:12] and whole not in str(err) and whole not in err.alert_reason()
+
+
+def test_a_refused_cell_names_the_key_its_marker_names() -> None:
+    """BACKLOG #5523 items 6 and 15: the plain-CipherError record carried only the class name, so a
+    key not supplied, a retired key and a corrupt value looked alike. The cipher's error now carries
+    the marker's key id, only where it has a key id's shape, and a tag failure carries it too."""
+    sealer = make_cipher(generate_key(), write_v2=True)
+    assert isinstance(sealer, AesGcmCipher)
+    sealed = sealer.encrypt('{"target": "both", "limit": 50}', aad=b"x")
+    key = sealer.named_key_id(sealed)
+    assert key is not None
+    other = make_cipher(generate_key(), write_v2=True)
+    with pytest.raises(UnauthenticatedCipherError) as missing:
+        other.decrypt(sealed, aad=b"x")
+    assert missing.value.key_id == key  # a key this keyring does not hold
+    with pytest.raises(CellTagError) as moved:
+        open_tagged_cell(
+            sealer, sealed, b"y", table="search_presets", column="criteria", row_id="p1"
+        )
+    assert moved.value.key_id == key  # a tag failure under a held key carries it too
+    planted = sealed.replace(key, "not-a-key-id!!!!")
+    with pytest.raises(CipherError) as odd:
+        other.decrypt(planted, aad=b"x")
+    assert odd.value.key_id is None  # a marker field without a key id's shape is not passed on
+    assert CipherError("x").key_id is None
+
+
 def test_a_sealed_preset_criteria_cell_on_a_keyless_store_is_refused() -> None:
     """BACKLOG #5523 item 7: the identity cipher hands a sealed cell back unchanged, so a keyless
     store read a keyed store's criteria as their ciphertext. ``open_preset_criteria`` refuses it as
@@ -991,9 +1083,9 @@ def test_a_sealed_preset_criteria_cell_on_a_keyless_store_is_refused() -> None:
     keyed = make_cipher(generate_key(), write_v2=True)
     keyless = make_cipher(None, write_v2=True)
     aad = preset_criteria_aad(preset_id="pkeyless", owner_user_id="u1")
-    sealed = keyed.encrypt('{"channel_id": "ch2"}', aad=aad)
+    sealed = keyed.encrypt('{"channel_id": "ch2", "target": "both", "limit": 50}', aad=aad)
     assert open_preset_criteria(keyed, sealed, preset_id="pkeyless", owner_user_id="u1") == (
-        '{"channel_id": "ch2"}'
+        '{"channel_id": "ch2", "target": "both", "limit": 50}'
     )
     with pytest.raises(KeylessSealedCellError) as refused:
         open_preset_criteria(keyless, sealed, preset_id="pkeyless", owner_user_id="u1")
@@ -1006,7 +1098,7 @@ def test_a_sealed_preset_criteria_cell_on_a_keyless_store_is_refused() -> None:
         "criteria",
         str(refused.value),
     )
-    plain = '{"channel_id": "ch2"}'
+    plain = '{"channel_id": "ch2", "target": "both", "limit": 50}'
     assert open_preset_criteria(keyless, plain, preset_id="pkeyless", owner_user_id="u1") == plain
 
 
@@ -1497,7 +1589,10 @@ async def test_the_seal_pass_binds_legacy_plaintext_to_the_channel(tmp_path: pat
             channel_id="IB_S", raw=_RAW, status=MessageStatus.RECEIVED, summary="SYNTH-S"
         )
         await keyless.upsert_search_preset(
-            preset_id="p-seal", owner_user_id="u-seal", name="n", criteria='{"c": 1}'
+            preset_id="p-seal",
+            owner_user_id="u-seal",
+            name="n",
+            criteria='{"c": 1, "target": "both", "limit": 50}',
         )
     finally:
         await keyless.close()
@@ -1509,7 +1604,9 @@ async def test_the_seal_pass_binds_legacy_plaintext_to_the_channel(tmp_path: pat
         record = await keyed.get_message(mid)
         assert record is not None and record["raw"] == _RAW and record["summary"] == "SYNTH-S"
         preset = await keyed.get_search_preset(preset_id="p-seal", owner_user_id="u-seal")
-        assert preset is not None and preset["criteria"] == '{"c": 1}'
+        assert (
+            preset is not None and preset["criteria"] == '{"c": 1, "target": "both", "limit": 50}'
+        )
         side.execute("UPDATE messages SET channel_id='IB_OTHER' WHERE id=?", (mid,))
         side.commit()
         with pytest.raises(CellTagError):
@@ -1536,7 +1633,10 @@ async def test_rotation_rebinds_the_tag_and_steps_over_a_moved_cell(
             channel_id="IB_R", raw=_RAW, status=MessageStatus.RECEIVED, summary="SYNTH-R"
         )
         await store.upsert_search_preset(
-            preset_id="p-rot", owner_user_id="u-rot", name="n", criteria='{"c": 2}'
+            preset_id="p-rot",
+            owner_user_id="u-rot",
+            name="n",
+            criteria='{"c": 2, "target": "both", "limit": 50}',
         )
         side.execute("UPDATE messages SET channel_id='IB_ELSE' WHERE id=?", (moved,))
         side.commit()
@@ -1554,7 +1654,9 @@ async def test_rotation_rebinds_the_tag_and_steps_over_a_moved_cell(
         record = await rotated.get_message(keep)
         assert record is not None and record["raw"] == _RAW  # re-sealed under the new key and tag
         preset = await rotated.get_search_preset(preset_id="p-rot", owner_user_id="u-rot")
-        assert preset is not None and preset["criteria"] == '{"c": 2}'
+        assert (
+            preset is not None and preset["criteria"] == '{"c": 2, "target": "both", "limit": 50}'
+        )
         with pytest.raises(CellTagError):  # still refused after the rotation
             await rotated.get_message(moved)
     finally:
@@ -1577,13 +1679,16 @@ async def test_the_restore_verify_cell_list_opens_message_and_preset_cells(
             channel_id="IB_V", raw=_RAW, status=MessageStatus.RECEIVED, metadata='{"a": 1}'
         )
         await store.upsert_search_preset(
-            preset_id="p-ver", owner_user_id="u-ver", name="n", criteria='{"c": 3}'
+            preset_id="p-ver",
+            owner_user_id="u-ver",
+            name="n",
+            criteria='{"c": 3, "target": "both", "limit": 50}',
         )
         cells = {(c.table, c.column): c for c in SQLITE_CIPHER_CELLS}
         for (table, column), key, expected in (
             (("messages", "raw"), mid, _RAW),
             (("messages", "metadata"), mid, '{"a": 1}'),
-            (("search_presets", "criteria"), "p-ver", '{"c": 3}'),
+            (("search_presets", "criteria"), "p-ver", '{"c": 3, "target": "both", "limit": 50}'),
         ):
             spec = cells[(table, column)]
             cols = ", ".join(spec.aad_columns)

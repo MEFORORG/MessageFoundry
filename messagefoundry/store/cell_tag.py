@@ -72,6 +72,7 @@ __all__ = [
     "MESSAGE_TAG_CELLS",
     "MESSAGE_TAG_COLUMNS",
     "MESSAGE_TAG_FAILED_ACTION",
+    "PRESET_CRITERIA_KEYS",
     "PRESET_TAG_COLUMNS",
     "PRESET_TAG_FAILED_ACTION",
     "BlankCellError",
@@ -79,6 +80,7 @@ __all__ = [
     "CellTagSink",
     "CorruptCellError",
     "KeylessSealedCellError",
+    "MalformedCriteriaError",
     "NonTextCellError",
     "NonTextListedCellError",
     "SealedBlankCellError",
@@ -129,8 +131,13 @@ _TAG_FAILED_ACTION: Final[Mapping[str, str]] = {
 _MESSAGE_KIND: Final = "message-cell"
 _PRESET_KIND: Final = "preset-criteria"
 
-#: How much of a row id an audit row or alert names. Message and preset ids are random, never PHI.
+#: How much of a row id an alert, a log line or an error text names. The tag-failed audit row names
+#: the whole id, so it links to the row a route writes for the same refusal (BACKLOG #5523 item 26).
+#: Message and preset ids are random, never PHI.
 _ROW_REF_LEN: Final = 12
+#: The keys every preset write's criteria carry: the API dumps the whole criteria model, defaults
+#: included. Criteria without them were written outside the store (BACKLOG #5523 item 1).
+PRESET_CRITERIA_KEYS: Final = ("target", "limit")
 
 
 def _framed(table: str, column: str, kind: str, fields: tuple[tuple[str, object], ...]) -> bytes:
@@ -232,7 +239,9 @@ class CellTagError(CipherError):
         _require_tagged_table(table)
         self.table = table
         self.column = column
-        self.row_ref = str(row_id)[:_ROW_REF_LEN]
+        #: The whole row id, for the tag-failed audit row only (BACKLOG #5523 item 26).
+        self.row_id = str(row_id)
+        self.row_ref = self.row_id[:_ROW_REF_LEN]
         self.channel_id = channel_id
         #: Set once this error needs no further audit write: its row was written, or the cell's row
         #: was written within the interval. So nested boundaries report it once.
@@ -365,6 +374,25 @@ class NonTextCellError(CellTagError):
         )
 
 
+class MalformedCriteriaError(CellTagError):
+    """A preset's ``criteria`` cell opens to text that is not the shape the store writes: not a JSON
+    object, or an object without the keys :data:`PRESET_CRITERIA_KEYS` names (BACKLOG #5523 items 1
+    and 23). A planted ``{}`` or ``{"channel_id": null}`` would otherwise read as an empty filter
+    and widen a layered search, on a keyless store too. Drift, as :class:`BlankCellError` is."""
+
+    def _describe(self) -> str:
+        return (
+            f"integrity: the {self.table}.{self.column} cell of row {self.row_ref} is not a preset"
+            " object, which the store never writes"
+        )
+
+    def alert_reason(self) -> str:
+        return (
+            f"a {self.table}.{self.column} cell is not a preset object, which the store never"
+            f" writes (row {self.row_ref})"
+        )
+
+
 class KeylessSealedCellError(CipherError):
     """A keyless store read a sealed (``mfenc:``) preset criteria cell (BACKLOG #5523 item 7): a
     keyed store wrote it, or it was written outside the store. The identity cipher hands such a
@@ -467,6 +495,7 @@ def open_tagged_cell(
         if kind is None:
             raise
         err = kind(table, column, row_id, channel_id)
+        err.key_id = exc.key_id  # the refused value's key, for a log that names it (BACKLOG #5523)
         _alert(cipher, err)
         raise err from exc
 
@@ -508,7 +537,9 @@ def open_preset_criteria(
     The store writes every preset's criteria as non-blank text, so a NULL or empty cell raises
     :class:`BlankCellError` and a value that is not text, a planted BLOB say, raises
     :class:`NonTextCellError`, on a keyed and a keyless store alike, and a sealed cell that opens to
-    an empty string raises :class:`SealedBlankCellError` (BACKLOG #5523). Each is drift:
+    an empty string raises :class:`SealedBlankCellError` (BACKLOG #5523). Criteria that are not a
+    JSON object holding every key :data:`PRESET_CRITERIA_KEYS` names raise
+    :class:`MalformedCriteriaError` (items 1 and 23). Each is drift:
     logged here, alerted here on a keyed store only, and audited by the store's read, before the
     caller reads the cell or stamps the preset as used. The store's whole-surface cell walks do not run this check.
 
@@ -537,16 +568,35 @@ def open_preset_criteria(
         refused = SealedBlankCellError("search_presets", "criteria", preset_id, None)
         _alert(cipher, refused)
         raise refused
+    if not _is_preset_object(opened):
+        refused = MalformedCriteriaError("search_presets", "criteria", preset_id, None)
+        _alert(cipher, refused)
+        raise refused
     return opened
 
 
+def _is_preset_object(text: str) -> bool:
+    """Whether ``text`` is a JSON object holding every key :data:`PRESET_CRITERIA_KEYS` names. Never
+    raises, and chains nothing: a decode error holds the whole text, which can quote a needle."""
+    try:
+        value = json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(value, dict) and all(key in value for key in PRESET_CRITERIA_KEYS)
+
+
 def require_preset_criteria(criteria: object) -> None:
-    """Refuse, with ``ValueError``, criteria that are not text or are the empty string, before a
-    preset write seals them: :func:`open_preset_criteria` refuses either as drift, so no writer
-    stores one (BACKLOG #5523). It does not check the text is a JSON object; the layered search
-    refuses one that is not, as malformed."""
+    """Refuse, with ``ValueError``, criteria that are not text, are the empty string, or are not a
+    JSON object holding every key :data:`PRESET_CRITERIA_KEYS` names, before a preset write seals
+    them: :func:`open_preset_criteria` refuses each as drift, so no writer stores one (BACKLOG
+    #5523)."""
     if not isinstance(criteria, str) or criteria == "":
         raise ValueError("a search preset's criteria must be text and not empty")
+    if not _is_preset_object(criteria):
+        raise ValueError(
+            "a search preset's criteria must be a JSON object naming "
+            + " and ".join(PRESET_CRITERIA_KEYS)
+        )
 
 
 def withhold_message_cells(
@@ -880,7 +930,8 @@ async def report_cell_tag_failure(store: _AuditSink, err: CellTagError) -> None:
             action,
             actor="system",
             channel_id=err.channel_id,
-            detail=json.dumps({"cell": err.column, "row": err.row_ref}, sort_keys=True),
+            # The whole id, so the row links to a route's row for the same refusal (item 26).
+            detail=json.dumps({"cell": err.column, "row": err.row_id}, sort_keys=True),
         )
     except Exception as exc:  # noqa: BLE001 -- the refusal stands whatever the audit write does
         # Class and an error code only (SQLSTATE, or SQLite's error name), as the store's other

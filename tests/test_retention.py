@@ -539,7 +539,7 @@ async def _preset(store: MessageStore, name: str, *, now: float, owner: str = "a
         preset_id=f"p-{name}",
         owner_user_id=owner,
         name=name,
-        criteria='{"content": "MRN001"}',  # a PHI-shaped needle — synthetic
+        criteria='{"content": "MRN001", "target": "both", "limit": 50}',  # a PHI-shaped needle — synthetic
         now=now,
     )
     return pid

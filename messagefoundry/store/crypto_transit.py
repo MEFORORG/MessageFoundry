@@ -84,6 +84,7 @@ from messagefoundry.store.crypto import (
     detached,
     gave_no_verdict,
     require_bound_aad,
+    with_key_id,
 )
 from messagefoundry.store.keyprovider import KeyProviderError
 from messagefoundry.store.keyprovider_vault import (
@@ -509,6 +510,24 @@ def _log_unread_decrypt_body(length: int) -> None:
     )
 
 
+#: The most digits a ``vault:v<N>:`` version may have and still be named on an error (BACKLOG #5523).
+_CIPHERTEXT_VERSION_MAX_DIGITS = 10
+
+
+def _ciphertext_key_id(key: str, ciphertext: str) -> str | None:
+    """``<key>:vault:v<N>`` for a Transit ciphertext that starts ``vault:v<N>:``, ``N`` 1 to 10 ASCII
+    digits with no leading zero, else ``None`` (BACKLOG #5523 items 6 and 15). Only that prefix is
+    read; it is stored text, so nothing else of it is passed on."""
+    if not ciphertext.startswith("vault:v"):
+        return None
+    head, sep, _rest = ciphertext[len("vault:v") :].partition(":")
+    if not sep or not 0 < len(head) <= _CIPHERTEXT_VERSION_MAX_DIGITS:
+        return None
+    if not all("0" <= c <= "9" for c in head) or head.startswith("0"):
+        return None
+    return f"{key}:vault:v{head}"
+
+
 def _probe_mac_version(answer: object) -> int | None:
     """The key version a probe's ``answer`` names when it is a well-formed Transit MAC, by
     :func:`~messagefoundry.store.row_seal.transit_mac_version`; ``None`` for any other answer,
@@ -870,8 +889,12 @@ class TransitCipher(_UnmarkedPolicy):
             # Covers a failed AEAD tag (wrong cell AAD / corrupt blob) AND transport failure — both fail
             # closed: the first is UnauthenticatedCipherError (BACKLOG #5650), the second
             # CipherUnavailableError (BACKLOG #3734). Type-only: a Transit error can echo
-            # ciphertext, and we never surface key material.
-            raise _transit_failure("decrypt", self._key, exc) from exc
+            # ciphertext, and we never surface key material. The key id is the key name and the
+            # version the value names (BACKLOG #5523).
+            raise with_key_id(
+                _transit_failure("decrypt", self._key, exc),
+                _ciphertext_key_id(self._key, ciphertext),
+            ) from exc
         # Refused OUTSIDE the handler: a UnicodeDecodeError's .object is the decrypted plaintext, so
         # chaining it would put the PHI this cipher protects on the error (BACKLOG #2085).
         plaintext = _plaintext(plaintext_b64)

@@ -67,3 +67,28 @@ def test_the_defaults_are_the_seal_reporters_policy(clock: _Clock) -> None:
     for i in range(SEAL_FAILURE_TRACK_MAX):
         assert throttle.due(i)
     assert throttle.due("row")  # forgotten once the bound was passed
+
+
+def test_a_due_key_names_how_many_times_it_was_muted(clock: _Clock) -> None:
+    """BACKLOG #5523 item 20: a muted repeat left no trace. ``due_after`` counts each muted call
+    and hands the count to the next record, which then names it; ``due`` still answers as before."""
+    throttle = SealFailureThrottle(interval=3600.0, track_max=4, clock=clock)
+    assert throttle.due_after("k") == 0  # the first record has nothing muted before it
+    assert throttle.due_after("k") is None
+    assert not throttle.due("k")  # due() counts a muted call too
+    assert throttle.due_after("other") == 0  # another key keeps its own count
+    clock.now += 3600.0
+    assert throttle.due_after("k") == 2
+    clock.now += 3600.0
+    assert throttle.due_after("k") == 0  # the count starts again after each record
+
+
+def test_a_forgotten_key_takes_its_muted_count_with_it(clock: _Clock) -> None:
+    """The muted counts are bounded by ``track_max`` too: a key forgotten past the bound drops its
+    count, so a returning key does not name repeats from before it was forgotten."""
+    throttle = SealFailureThrottle(interval=3600.0, track_max=2, clock=clock)
+    assert throttle.due_after("a") == 0
+    assert throttle.due_after("a") is None
+    assert throttle.due_after("b") == 0
+    assert throttle.due_after("c") == 0  # forgets "a", the oldest, and its count
+    assert throttle.due_after("a") == 0

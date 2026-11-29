@@ -600,7 +600,7 @@ async def _assert_transform_handoff(store: Any, raw: RawSql, fetch: RawFetch, ho
 
 
 async def _assert_presets(store: Any, raw: RawSql, fetch: RawFetch, hook: _Hook) -> None:
-    criteria = json.dumps({"content": "SYNTH-200"})
+    criteria = json.dumps({"content": "SYNTH-200", "target": "both", "limit": 50})
     owner1, owner2 = f"u-ct-1-{_RUN}", f"u-ct-2-{_RUN}"
     ctl, _ = await store.upsert_search_preset(
         preset_id=uuid4().hex, owner_user_id=owner2, name="ctl", criteria=criteria

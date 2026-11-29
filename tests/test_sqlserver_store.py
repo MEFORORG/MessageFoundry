@@ -2567,10 +2567,18 @@ async def test_purge_search_presets_ss(store) -> None:
     """
     try:
         await store.upsert_search_preset(
-            preset_id="ss-stale", owner_user_id="alice", name="stale", criteria="{}", now=0.0
+            preset_id="ss-stale",
+            owner_user_id="alice",
+            name="stale",
+            criteria='{"target": "both", "limit": 50}',
+            now=0.0,
         )
         await store.upsert_search_preset(
-            preset_id="ss-fresh", owner_user_id="alice", name="fresh", criteria="{}", now=40 * DAY
+            preset_id="ss-fresh",
+            owner_user_id="alice",
+            name="fresh",
+            criteria='{"target": "both", "limit": 50}',
+            now=40 * DAY,
         )
 
         assert await store.purge_search_presets(older_than=30 * DAY) == 1
@@ -2595,7 +2603,11 @@ async def test_search_preset_retention_keys_on_last_used_ss(store) -> None:
     try:
         for pid, name in (("ss-used", "used"), ("ss-idle", "idle"), ("ss-legacy", "legacy")):
             await store.upsert_search_preset(
-                preset_id=pid, owner_user_id="alice", name=name, criteria="{}", now=0.0
+                preset_id=pid,
+                owner_user_id="alice",
+                name=name,
+                criteria='{"target": "both", "limit": 50}',
+                now=0.0,
             )
         # The recall stamps last_used_at past the cutoff...
         got = await store.get_search_preset(
@@ -2658,7 +2670,7 @@ async def test_a_v032_preset_table_is_migrated_ss(store) -> None:
                 preset_id=pid,
                 owner_user_id=owner,
                 name=name,
-                criteria='{"target": "raw"}',
+                criteria='{"target": "raw", "limit": 50}',
                 now=now,
             )
         await store._execute("EXEC sp_rename 'search_presets.owner_user_id', 'owner', 'COLUMN'")
@@ -7379,7 +7391,10 @@ async def test_writes_that_read_output_hold_under_nocount(store) -> None:
     from messagefoundry.store.sqlserver import SqlServerStore
 
     await store.upsert_search_preset(
-        preset_id="nocount-preset", owner_user_id="alice", name="nocount", criteria="{}"
+        preset_id="nocount-preset",
+        owner_user_id="alice",
+        name="nocount",
+        criteria='{"target": "both", "limit": 50}',
     )
     settings = load_settings(environ=os.environ).store
     async with SqlServerStore._one_connection_store(settings, posture=None) as one:

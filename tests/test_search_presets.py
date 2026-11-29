@@ -16,7 +16,7 @@ from messagefoundry.store.cell_tag import CellTagError
 from messagefoundry.store.crypto import Cipher, generate_key, make_cipher
 from messagefoundry.store.store import MessageStore
 
-CRIT = json.dumps({"content": "MRN12345", "target": "raw", "message_type": "ADT^A01"})
+CRIT = json.dumps({"content": "MRN12345", "target": "raw", "message_type": "ADT^A01", "limit": 50})
 
 
 @pytest.fixture
@@ -68,7 +68,7 @@ async def test_save_by_name_replaces(store: MessageStore) -> None:
     id1, r1 = await store.upsert_search_preset(
         preset_id="first", owner_user_id="op", name="dup", criteria=CRIT
     )
-    other = json.dumps({"field_path": "PID-3", "field_value": "X", "target": "raw"})
+    other = json.dumps({"field_path": "PID-3", "field_value": "X", "target": "raw", "limit": 50})
     id2, r2 = await store.upsert_search_preset(
         preset_id="second", owner_user_id="op", name="dup", criteria=other
     )

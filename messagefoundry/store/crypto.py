@@ -187,6 +187,14 @@ _ALG_AES_256_GCM = "a256gcm"
 _NONCE_BYTES = 12  # 96-bit random nonce, the standard size for AES-GCM
 _GCM_TAG_BYTES = 16  # the AES-GCM authentication tag every sealed value ends with
 _KEY_ID_LEN = 16  # hex chars of the SHA-256 key fingerprint embedded as key_id
+
+
+def _shaped_key_id(key_id: str) -> str | None:
+    """``key_id``, cut from a marker, when it has the shape of a whole key id this module writes,
+    else ``None``: a marker's id is stored text, so only that shape is passed on (BACKLOG #3737)."""
+    return key_id if len(key_id) == _KEY_ID_LEN and not key_id.strip("0123456789abcdef") else None
+
+
 #: The most characters of one marker field an error message echoes (BACKLOG #5553). A version, an
 #: algorithm id or a key id is cut from the stored text, so a damaged or planted value decides its
 #: length, and the message reaches logs, refusals and HTTP answers. Every real one is far shorter.
@@ -750,6 +758,20 @@ class CipherError(Exception):
     It also covers a **corrupt row** that no key fixes (BACKLOG #2308): a value whose tag verified
     but whose plaintext is not UTF-8, or, at an eager read seam (:func:`decrypt_json_cell`), is not
     JSON. The message says which, so an operator is not sent looking for a missing key."""
+
+    #: The non-secret id of the key the refused value's marker names, when the cipher read one of
+    #: the shape it writes, else ``None`` (BACKLOG #5523 items 6 and 15). In-process, the key
+    #: fingerprint; under Vault Transit, the key name and the ``vault:v<N>`` version. A caller that
+    #: logs only the class name can log this too, so a key not supplied, a retired version and a
+    #: corrupt value read apart. Never ciphertext or plaintext. A planted value of that shape can
+    #: name a key that does not exist.
+    key_id: str | None = None
+
+
+def with_key_id[E: CipherError](error: E, key_id: str | None) -> E:
+    """``error`` with :attr:`CipherError.key_id` set to ``key_id``; returned for a ``raise``."""
+    error.key_id = key_id
+    return error
 
 
 class AADComponentError(CipherError, TypeError):
@@ -2032,9 +2054,7 @@ class AesGcmCipher(_UnmarkedPolicy):
             key_id, _salt, _blob = self._parse(stored)
         except CipherError:
             return None
-        return (
-            key_id if len(key_id) == _KEY_ID_LEN and not key_id.strip("0123456789abcdef") else None
-        )
+        return _shaped_key_id(key_id)
 
     def audit_mac_key(self) -> bytes:
         """The HKDF-derived HMAC key for the tamper-evident audit chain (#190-B). Keys the
@@ -2377,14 +2397,20 @@ class AesGcmCipher(_UnmarkedPolicy):
         gcm_aad = aad if stored.startswith((_V2_PREFIX, _V4_PREFIX)) else None
         require_bound_aad(gcm_aad)
         key_id, salt, blob = self._parse(stored)
+        # Each refusal below carries the marker's key id where it has a key id's shape (#5523).
+        shaped = _shaped_key_id(key_id)
         try:
             raw = base64.b64decode(blob)
         except (ValueError, base64.binascii.Error) as exc:  # type: ignore[attr-defined]
-            raise CipherError(f"malformed ciphertext (bad base64, key_id={_echo(key_id)})") from exc
+            raise with_key_id(
+                CipherError(f"malformed ciphertext (bad base64, key_id={_echo(key_id)})"), shaped
+            ) from exc
         if len(raw) < _NONCE_BYTES + _GCM_TAG_BYTES:
             # Too short to hold a nonce and a tag. AESGCM.decrypt would raise a bare ValueError for a
             # short nonce, which no caller contains as a CipherError (BACKLOG #2593).
-            raise CipherError(f"malformed ciphertext (too short, key_id={_echo(key_id)})")
+            raise with_key_id(
+                CipherError(f"malformed ciphertext (too short, key_id={_echo(key_id)})"), shaped
+            )
         nonce, ct = raw[:_NONCE_BYTES], raw[_NONCE_BYTES:]
         # Try the named key first (the fast path for current-format rows), then every other key — this
         # transparently decrypts legacy key_id='0' rows and rows written under a retired key mid-rotation.
@@ -2442,12 +2468,18 @@ class AesGcmCipher(_UnmarkedPolicy):
                 _secure_zero(pt)
                 if locked:
                     _unlock_memory(pt)
-            raise CipherError(
-                f"decrypted value is not valid UTF-8 (key_id={_echo(key_id)}); the row is corrupt"
+            raise with_key_id(
+                CipherError(
+                    f"decrypted value is not valid UTF-8 (key_id={_echo(key_id)}); the row is corrupt"
+                ),
+                shaped,
             )
-        raise UnauthenticatedCipherError(
-            f"no configured key decrypts this value (key_id={_echo(key_id)}); if rotating, supply the "
-            "prior key via MEFOR_STORE_ENCRYPTION_KEYS_RETIRED"
+        raise with_key_id(
+            UnauthenticatedCipherError(
+                f"no configured key decrypts this value (key_id={_echo(key_id)}); if rotating, supply"
+                " the prior key via MEFOR_STORE_ENCRYPTION_KEYS_RETIRED"
+            ),
+            shaped,
         )
 
 

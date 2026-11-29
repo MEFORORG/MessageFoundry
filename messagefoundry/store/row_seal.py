@@ -237,7 +237,7 @@ class SealFailureThrottle:
     service and the approval gate each hold one, so both follow one policy. The layered search's
     refusal log holds one with its own interval and bound (BACKLOG #5523 item 27)."""
 
-    __slots__ = ("_clock", "_interval", "_last", "_track_max")
+    __slots__ = ("_clock", "_interval", "_last", "_muted", "_track_max")
 
     def __init__(
         self,
@@ -253,18 +253,30 @@ class SealFailureThrottle:
         self._track_max = track_max
         self._clock = clock
         self._last: dict[Hashable, float] = {}
+        #: How many times each remembered key was not due since it was last reported. Its keys are
+        #: a subset of ``_last``'s, so it is bounded by ``track_max`` too.
+        self._muted: dict[Hashable, int] = {}
 
     def due(self, key: Hashable) -> bool:
         """Whether ``key`` should be reported now; if so, records that it was."""
+        return self.due_after(key) is not None
+
+    def due_after(self, key: Hashable) -> int | None:
+        """``None`` when ``key`` is not due, counting it; else how many times it was not due since
+        it was last reported, recording that it is reported now (BACKLOG #5523 item 20). A caller
+        names that count in its record, so a muted repeat still leaves a trace in the next one."""
         now = self._clock()
         last = self._last.get(key)
         if last is not None and now - last < self._interval:
-            return False
+            self._muted[key] = self._muted.get(key, 0) + 1
+            return None
         self._last.pop(key, None)
         if len(self._last) >= self._track_max:
-            self._last.pop(next(iter(self._last)))
+            oldest = next(iter(self._last))
+            del self._last[oldest]
+            self._muted.pop(oldest, None)
         self._last[key] = now
-        return True
+        return self._muted.pop(key, 0)
 
 
 def _part(value: bytes) -> bytes:
