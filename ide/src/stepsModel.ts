@@ -3336,11 +3336,14 @@ export type ChainMark =
  * the buffer the page shows by position: the chain's end at the read, or the pending write whose output
  * it read, which takes the position {@link record} gives that write, or none when the write is
  * discarded. A render of any other buffer is placed at the chain's end when it is exactly the end
- * buffer, and otherwise starts a new chain at it. Buffer text never picks a position inside the chain.
+ * buffer, at the chain's start when it is exactly the buffer {@link record} last started a new chain at
+ * and the chain still starts there, and otherwise starts a new chain at it. Buffer text picks no
+ * other position in the chain.
  * The rebaser keeps the newest projection, the one before it unless the newest started a new chain,
  * and the projection of the edit the drain is applying ({@link begin}), so {@link record} can place
  * its write. It drops every write before the oldest of their bases. An edit from any other
- * projection, or from one with no base, is sent as posted.
+ * projection is sent as posted, and so is one from a projection with no base, except as the last
+ * paragraph below says.
  *
  * What the page shows is decided by evidence, not inferred from buffers. A page shows its own base, and
  * the value of each param it typed itself, in the field it typed into. It does not show a pick until it
@@ -3348,13 +3351,15 @@ export type ChainMark =
  * rebaser acknowledges the row's new source to that page ({@link RowSourceAck}) when every write on the
  * row since the page's last acknowledged version came from the page's own typing. The page's edits echo
  * the version it applied as {@link EditMessage.rowVer}, and the rebaser accepts only a version it sent
- * to that page for that row.
+ * to that page for that row, including one a later restart of the chain has dropped.
  *
- * An edit's `expectSrc` is replaced with the live row's text only when all of these hold; otherwise it is
- * sent as posted, and the engine's stale guard decides exactly as it does with no rebaser:
+ * An edit's `expectSrc` is replaced with the live row's text only when all of these hold, and with the
+ * row its page was projected with only as the last paragraph says; otherwise it is sent as posted, and
+ * the engine's stale guard decides exactly as it does with no rebaser:
  *
  *  - its projection is kept and has a base, and its `rowVer`, when it has one, was acknowledged to it;
- *  - its `expectSrc` is the row's text in the buffer at that base or version;
+ *  - its `expectSrc` is the row's text in the buffer at that base, or at its `rowVer` while the chain
+ *    still holds that version;
  *  - every write since on a row overlapping the edit's row is on that same row, and each one that wrote
  *    the edit's own param is a typed write from the edit's own page. A write of another param of the
  *    row is carried over: the edit sets its own param only. A same-param write is carried over only
@@ -3363,8 +3368,16 @@ export type ChainMark =
  *    its picker opens, so a value typed while the picker is open is never written over;
  *  - the live buffer, read just before the edit is sent, is exactly the chain's end. A change made
  *    between recorded writes (an undo, a structural op, another panel, split-view typing) leaves the
- *    edit unrebased. Split-view typing made while a rewrite is in flight is not covered: applyOne
+ *    edit unrebased, except as the last paragraph says. Split-view typing made while a rewrite is in flight is not covered: applyOne
  *    overwrites it with the rewrite's output, as it always has, and the write is recorded as clean.
+ *
+ * An edit stamped with a version acknowledged to its page, with the row it gave the page, from a kept
+ * projection, that is not carried from that version is tried from the projection's base with the row
+ * the page was projected with, which is the row main sends, under the same conditions. It is sent as
+ * posted when the page does not show a write since that base. When it is still not carried, it is sent
+ * with that projected row, as main sends it, when the live row reads that row and the live buffer is
+ * exactly the page's projected buffer or, while the page has a base, a buffer the chain holds, as after
+ * an undo of the acknowledged write; otherwise it is sent as posted.
  */
 export class QueuedEditRebaser {
   // Every chain position ever issued, so a version is never reused across chains.
@@ -3379,8 +3392,14 @@ export class QueuedEditRebaser {
   private pending: PendingWrite | undefined;
   // The projection of the edit being applied, from begin() or pend() until record().
   private writer: number | undefined;
+  // The buffer record() last started a new chain at, kept only while it is still the chain's start.
+  private recordedStart: string | undefined;
   // Per projection, per row (`lineStart lineEnd`), the versions acknowledged to that page, oldest first.
   private readonly acked = new Map<number, Map<string, number[]>>();
+  // Per projection, per row, every version acknowledged to that page, delivered or not, with the row
+  // source it gave the page, kept across the restarts and latches that clear `acked`, because the page
+  // still echoes the last one it applied. No edit is carried from a version the chain no longer holds.
+  private readonly sent = new Map<number, Map<string, Map<number, string>>>();
 
   private static rowText(source: string, msg: { lineStart: number; lineEnd: number }): string {
     return physicalLines(source).slice(msg.lineStart - 1, msg.lineEnd).join("\n");
@@ -3424,9 +3443,19 @@ export class QueuedEditRebaser {
     this.start = buffer;
     this.startSeq = ++this.seqCounter;
     this.writes = [];
+    this.recordedStart = undefined;
     this.acked.clear();
     for (const p of this.projections.values()) {
       p.base = p.source === buffer ? this.startSeq : undefined;
+    }
+  }
+
+  /** Delete the entries of `byProjection` for projections no longer kept. */
+  private dropUnkept(byProjection: Map<number, unknown>): void {
+    for (const id of [...byProjection.keys()]) {
+      if (!this.projections.has(id)) {
+        byProjection.delete(id);
+      }
     }
   }
 
@@ -3491,7 +3520,8 @@ export class QueuedEditRebaser {
    * pending write's output takes that write's recorded position, or awaits it while the write is still
    * pending. Any other buffer is placed at the chain's end only when it is exactly the end buffer: a
    * page whose rows are the end's rows shows every write before the end. A projection with no position
-   * and no pending write starts a new chain at its buffer.
+   * and no pending write is placed at the chain's start when its buffer is the one {@link record} last
+   * started a new chain at and the chain still starts there, and otherwise starts a new chain at it.
    */
   project(id: number, source: string, at?: ChainMark): void {
     let seq: number | undefined;
@@ -3509,6 +3539,13 @@ export class QueuedEditRebaser {
     if (base === undefined && awaiting === undefined && source === this.bufferAt(this.endSeq)) {
       base = this.endSeq;
     }
+    // A render of the buffer record() last started a new chain at, for example one that read it before
+    // that write was recorded, is placed at the chain's start: restarting would drop the writes since,
+    // which rebase() still checks one by one. Only a start record() made, because a start a render
+    // made may be a buffer an undo produced.
+    if (base === undefined && awaiting === undefined && source === this.recordedStart) {
+      base = this.startSeq;
+    }
     const prevId = this.latest;
     const prev = prevId === undefined ? undefined : this.projections.get(prevId);
     // The page whose edit the drain is applying: record() needs its projection to place the write.
@@ -3522,6 +3559,7 @@ export class QueuedEditRebaser {
     if (base === undefined && awaiting === undefined) {
       this.restart(source); // the writer's projection keeps a base only when projected from `source`
       this.projections.set(id, { source, base: this.startSeq, awaiting: undefined });
+      this.dropUnkept(this.sent);
       return;
     }
     if (prevId !== undefined && prev !== undefined) {
@@ -3529,11 +3567,8 @@ export class QueuedEditRebaser {
     }
     this.projections.set(id, { source, base, awaiting });
     const bases = [...this.projections.values()].flatMap((p) => (p.base === undefined ? [] : [p.base]));
-    for (const kept of [...this.acked.keys()]) {
-      if (!this.projections.has(kept)) {
-        this.acked.delete(kept);
-      }
-    }
+    this.dropUnkept(this.acked);
+    this.dropUnkept(this.sent);
     // Drop the writes before the oldest kept base. Positions, not buffer text, so a value retyped back
     // or a render that finished out of order can never drop a kept projection's own buffer. A pending
     // write is recorded at the chain's end, so no trim drops the position a projection awaits.
@@ -3546,6 +3581,7 @@ export class QueuedEditRebaser {
       this.writes = this.writes.slice(oldest - this.startSeq);
       this.start = buffer;
       this.startSeq = oldest;
+      this.recordedStart = undefined;
     }
   }
 
@@ -3591,6 +3627,7 @@ export class QueuedEditRebaser {
         return undefined;
       }
       this.restart(p.source); // a new chain, from a write that read its own projection's buffer
+      this.recordedStart = p.source;
     }
     const seq = ++this.seqCounter;
     this.writes.push({
@@ -3608,8 +3645,9 @@ export class QueuedEditRebaser {
     if (kind !== "typed" || id !== this.latest || p.base === undefined) {
       return undefined;
     }
+    const key = QueuedEditRebaser.rowKey(msg);
     const rows = this.acked.get(id) ?? new Map<string, number[]>();
-    const versions = rows.get(QueuedEditRebaser.rowKey(msg)) ?? [];
+    const versions = rows.get(key) ?? [];
     const from = versions.length > 0 ? versions[versions.length - 1] : p.base;
     const fromBuffer = this.bufferAt(from);
     const shown = this.rowWritesSince(from, msg, (w) => w.kind === "typed" && w.projection === id);
@@ -3617,8 +3655,11 @@ export class QueuedEditRebaser {
       return undefined;
     }
     versions.push(seq);
-    rows.set(QueuedEditRebaser.rowKey(msg), versions);
+    rows.set(key, versions);
     this.acked.set(id, rows);
+    const sentRows = this.sent.get(id) ?? new Map<string, Map<number, string>>();
+    sentRows.set(key, (sentRows.get(key) ?? new Map<number, string>()).set(seq, row));
+    this.sent.set(id, sentRows);
     return {
       command: "rowSource",
       projection: id,
@@ -3635,6 +3676,7 @@ export class QueuedEditRebaser {
   latch(): void {
     this.start = undefined;
     this.writes = [];
+    this.recordedStart = undefined;
     this.acked.clear();
     for (const p of this.projections.values()) {
       p.base = undefined;
@@ -3645,21 +3687,51 @@ export class QueuedEditRebaser {
   rebase(msg: EditMessage, readSource: () => string): EditMessage {
     const id = msg.projection;
     const p = id === undefined ? undefined : this.projections.get(id);
-    if (msg.expectSrc === undefined || id === undefined || p === undefined || p.base === undefined) {
+    if (msg.expectSrc === undefined || id === undefined || p === undefined) {
       return msg;
     }
-    let base = p.base;
-    if (msg.rowVer !== undefined) {
-      if (!(this.acked.get(id)?.get(QueuedEditRebaser.rowKey(msg))?.includes(msg.rowVer) ?? false)) {
-        return msg;
+    if (msg.rowVer === undefined) {
+      if (p.base === undefined || p.base === this.endSeq || !this.shows(p.base, id, msg)) {
+        return msg; // no base, nothing written since it, or a write since that the page does not show
       }
-      base = msg.rowVer;
+      const live = readSource();
+      return live === this.bufferAt(this.endSeq) ? QueuedEditRebaser.withRow(msg, live) : msg;
     }
+    if (this.sent.get(id)?.get(QueuedEditRebaser.rowKey(msg))?.get(msg.rowVer) !== msg.expectSrc) {
+      return msg; // a version the host never sent this page for this row, or not with that row
+    }
+    const projected = { ...msg, expectSrc: QueuedEditRebaser.rowText(p.source, msg) };
+    // The chain's buffers line up with the page's rows only while the page has a base in it.
+    if (p.base !== undefined && !this.shows(p.base, id, projected)) {
+      return msg; // a write since the page's base that the page does not show
+    }
+    const live = readSource();
+    if (p.base !== undefined && live === this.bufferAt(this.endSeq)) {
+      // From the acknowledged version; a version a restart has since dropped names no position in the
+      // chain, since none is reused. Failing that, for example after an undo of the acknowledged write,
+      // from the page's base with the row the page was projected with.
+      return QueuedEditRebaser.withRow(this.shows(msg.rowVer, id, msg) ? msg : projected, live);
+    }
+    // Not carried. When the live buffer is exactly the page's projected buffer, or, while the page has
+    // a base, one the chain holds, every row is where the page has it; when its row is also the row the
+    // page was projected with, as after an undo of the acknowledged write, send that row, as main does.
+    const aligned =
+      live === p.source ||
+      (p.base !== undefined && (live === this.start || this.writes.some((w) => w.after === live)));
+    return aligned && QueuedEditRebaser.rowText(live, msg) === projected.expectSrc ? projected : msg;
+  }
+
+  /**
+   * Whether `msg`, from the page of projection `id`, may be carried from chain position `base`: the
+   * chain holds `base`, the page shows `msg.expectSrc` as that buffer's row, and the page shows every
+   * write since on the row that the edit would be carried over.
+   */
+  private shows(base: number, id: number, msg: EditMessage): boolean {
     const from = this.bufferAt(base);
-    if (from === undefined || base === this.endSeq || QueuedEditRebaser.rowText(from, msg) !== msg.expectSrc) {
-      return msg; // nothing written since the page's base, or the page does not show that buffer's row
+    if (from === undefined || QueuedEditRebaser.rowText(from, msg) !== msg.expectSrc) {
+      return false;
     }
-    const carried = this.rowWritesSince(
+    return this.rowWritesSince(
       base,
       msg,
       (w) =>
@@ -3668,13 +3740,10 @@ export class QueuedEditRebaser {
           w.projection === id &&
           !(msg.arrival !== undefined && w.arrival !== undefined && w.arrival > msg.arrival)),
     );
-    if (!carried) {
-      return msg;
-    }
-    const liveSource = readSource();
-    if (liveSource !== this.bufferAt(this.endSeq)) {
-      return msg;
-    }
+  }
+
+  /** `msg` with the row's text in `liveSource` as its `expectSrc`. */
+  private static withRow(msg: EditMessage, liveSource: string): EditMessage {
     const live = QueuedEditRebaser.rowText(liveSource, msg);
     return live === msg.expectSrc ? msg : { ...msg, expectSrc: live };
   }

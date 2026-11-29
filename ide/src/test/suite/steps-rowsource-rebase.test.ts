@@ -684,6 +684,245 @@ suite("Steps edit -- the row-source acknowledgement (BACKLOG #5943)", () => {
   });
 });
 
+suite("Steps edit -- sequences that refused a different-param edit main carries (BACKLOG #5943)", () => {
+  // The Lander's hold on 9df2d4ea0fb, H1 to H3. Each sequence ran in a scratch harness through the real
+  // drainEdits and QueuedEditRebaser of origin/main at befef4d819f and of 9df2d4ea0fb, against a fake
+  // engine with the F7 stale check; "main" below means that run, not whatever main is when you read
+  // this. 9df2d4ea0fb refuses the last edit of each, as stale; main writes it.
+  //
+  // Two rows of three params, on lines 3 and 4, so a write on one row can be told from the other.
+  const row = (a: string, b: string, c: string): string => `    op(a=${a}, b=${b}, c=${c})`;
+  const r000 = row("0", "0", "0");
+
+  class RowsEditor {
+    text = ["@handler", "def h(msg):", r000, r000, "    return msg"].join("\n");
+    readonly rebaser = new QueuedEditRebaser();
+    readonly refused: string[] = [];
+    readonly acks: RowSourceAck[] = [];
+    readonly guard = new EditLoopGuard();
+    rejectNext = false;
+    private readonly undos: string[] = [];
+    private landedGate: Promise<void> | undefined;
+    private openLanded: (() => void) | undefined;
+    private signalLanded: (() => void) | undefined;
+
+    constructor() {
+      this.rebaser.project(1, this.text);
+    }
+
+    row(line: number): string {
+      return physicalLines(this.text)[line - 1];
+    }
+
+    /** An undo of the last applied write, which the rebaser never records. */
+    undo(): void {
+      const previous = this.undos.pop();
+      assert.ok(previous !== undefined, "nothing to undo");
+      this.text = previous;
+    }
+
+    /** A render reads the buffer here and takes its mark; `finish` projects it as page `id`. */
+    read(): { finish: (id: number) => void } {
+      const source = this.text;
+      const at = this.rebaser.mark(source);
+      return { finish: (id) => this.rebaser.project(id, source, at) };
+    }
+
+    /** Hold the next apply open after its write has changed the text and before it returns. */
+    holdLanded(): Promise<void> {
+      this.landedGate = new Promise<void>((resolve) => {
+        this.openLanded = resolve;
+      });
+      return new Promise<void>((resolve) => {
+        this.signalLanded = resolve;
+      });
+    }
+
+    releaseLanded(): void {
+      this.openLanded?.();
+    }
+
+    type(line: number, name: string, value: string, expectSrc: string, projection: number, rowVer?: number): Promise<void> {
+      const msg: EditMessage = { command: "edit", handler: "h", lineStart: line, lineEnd: line, name, value, expectSrc, projection, rowVer };
+      const rebase = { rebaser: this.rebaser, readSource: () => this.text, onAck: (a: RowSourceAck) => void this.acks.push(a) };
+      return drainEdits(this.guard, msg, this.apply, () => undefined, undefined, rebase);
+    }
+
+    private readonly apply = async (msg: EditMessage, pend?: (write: AppliedRewrite) => void): Promise<AppliedRewrite | void> => {
+      const before = this.text;
+      const landed = this.landedGate;
+      this.landedGate = undefined;
+      const lines = physicalLines(before);
+      const live = lines[msg.lineStart - 1];
+      if (msg.expectSrc !== live) {
+        this.refused.push(`${msg.name}=${String(msg.value)}`);
+        if (landed) {
+          this.signalLanded?.(); // a held edit that is refused never lands: let the test go on and fail
+        }
+        return undefined;
+      }
+      const m = /op\(a=([^,]*), b=([^,]*), c=([^)]*)\)/.exec(live);
+      assert.ok(m, `the fake row is not an op call: ${live}`);
+      const v: Record<string, string> = { a: m[1], b: m[2], c: m[3] };
+      v[msg.name] = String(msg.value);
+      lines[msg.lineStart - 1] = row(v.a, v.b, v.c);
+      const after = lines.join("\n");
+      pend?.({ before, after }); // as applyOne does, before the document changes
+      if (this.rejectNext) {
+        this.rejectNext = false;
+        throw new Error("applyEdit rejected"); // the drain latches the rebase off
+      }
+      this.undos.push(before);
+      this.text = after;
+      if (landed) {
+        this.signalLanded?.();
+        await landed;
+      }
+      return { before, after };
+    };
+  }
+
+  test("H1: an edit stamped with an acknowledged version, after an undo of that write, is sent as main sends it", async () => {
+    // 9df2d4ea0fb sends the acknowledged row a=1, which the undo took away. main writes b=1 against row000.
+    const ed = new RowsEditor();
+    await ed.type(3, "a", "1", r000, 1);
+    assert.strictEqual(ed.acks.length, 1);
+    const ack = ed.acks[0];
+    assert.strictEqual(ack.to, row("1", "0", "0"), "the page applies it: expect-src row100 at that version");
+    ed.undo(); // back to row000, unrecorded; the post-write render has not landed
+    await ed.type(3, "b", "1", ack.to, 1, ack.version);
+    assert.deepStrictEqual(ed.refused, []);
+    assert.strictEqual(ed.row(3), row("0", "1", "0"));
+  });
+
+  test("H1's projected row is not sent when a row elsewhere changed unrecorded", async () => {
+    // Review round-bb3911015d finding 1: a row elsewhere changed too, unrecorded, so the line numbers
+    // the page holds are not proven. 9df2d4ea0fb sends it as posted and so does this head; main sends
+    // row000 and writes it.
+    const ed = new RowsEditor();
+    await ed.type(3, "a", "1", r000, 1);
+    const ack = ed.acks[0];
+    const lines = physicalLines(ed.text);
+    lines[2] = r000; // the undo of row 3
+    lines[3] = row("9", "9", "9"); // and a split-view change to row 4
+    ed.text = lines.join("\n");
+    await ed.type(3, "b", "1", ack.to, 1, ack.version);
+    assert.deepStrictEqual(ed.refused, ["b=1"], "sent as posted");
+    assert.strictEqual(ed.row(3), r000);
+  });
+
+  test("H1: a version a later restart dropped is carried from the page's base with the projected row", async () => {
+    // After the undo, page 1's write on row 4 restarts the chain, which drops the acknowledged version.
+    // 9df2d4ea0fb no longer trusts it and sends row100; main writes b=1 against row000.
+    const ed = new RowsEditor();
+    await ed.type(3, "a", "1", r000, 1);
+    const ack = ed.acks[0];
+    ed.undo();
+    await ed.type(4, "a", "1", r000, 1);
+    await ed.type(3, "b", "1", ack.to, 1, ack.version);
+    assert.deepStrictEqual(ed.refused, []);
+    assert.strictEqual(ed.row(3), row("0", "1", "0"));
+  });
+
+  test("H1: after an undo to a buffer the chain holds, the projected row is sent", async () => {
+    // Page 2 is placed at the chain's start (H3), its own write on row 4 is acknowledged, and an undo
+    // takes that write back to page 1's buffer, which the chain holds. main writes a=7 against row000.
+    const ed = new RowsEditor();
+    ed.rebaser.latch();
+    const render = ed.read();
+    await ed.type(3, "a", "1", r000, 1);
+    render.finish(2);
+    await ed.type(4, "a", "1", r000, 2);
+    const ack = ed.acks[ed.acks.length - 1];
+    assert.strictEqual(ack.projection, 2);
+    ed.undo();
+    await ed.type(4, "a", "7", ack.to, 2, ack.version);
+    assert.deepStrictEqual(ed.refused, []);
+    assert.strictEqual(ed.row(4), row("7", "0", "0"));
+  });
+
+  // H2: page 1 types a=1 on row 3, an undo reverts it, a render reads that buffer, page 1 types b=1 on
+  // row 4, which record() records by restarting the chain there, and the render then finishes.
+  test("H2: a late render of the buffer a write restarted the chain at keeps that write", async () => {
+    // 9df2d4ea0fb restarts the chain at the render and drops page 1's b, so page 2's c is refused.
+    const ed = new RowsEditor();
+    await ed.type(3, "a", "1", r000, 1);
+    ed.undo();
+    const render = ed.read(); // a rows-only re-render: no position, the chain's end is row100
+    await ed.type(4, "b", "1", r000, 1);
+    render.finish(2);
+    await ed.type(4, "c", "5", r000, 2);
+    assert.deepStrictEqual(ed.refused, []);
+    assert.strictEqual(ed.row(4), row("0", "1", "5"), "main writes 015");
+  });
+
+  test("H2: the render placed at the chain's start is not carried over page 1's write of its own param", async () => {
+    // The owner's same-param ruling: page 2 never showed page 1's typed b.
+    const ed = new RowsEditor();
+    await ed.type(3, "a", "1", r000, 1);
+    ed.undo();
+    const render = ed.read();
+    await ed.type(4, "b", "1", r000, 1);
+    render.finish(2);
+    await ed.type(4, "b", "7", r000, 2);
+    assert.deepStrictEqual(ed.refused, ["b=7"]);
+    assert.strictEqual(ed.row(4), row("0", "1", "0"));
+  });
+
+  test("H2, the undo between pend and record: the late render keeps the write too", async () => {
+    const ed = new RowsEditor();
+    const landed = ed.holdLanded();
+    const first = ed.type(3, "a", "1", r000, 1);
+    await landed; // the write has changed the document; record() has not run
+    ed.undo();
+    const render = ed.read();
+    ed.releaseLanded();
+    await first;
+    await ed.type(4, "b", "1", r000, 1);
+    render.finish(2);
+    await ed.type(4, "c", "5", r000, 2);
+    assert.deepStrictEqual(ed.refused, []);
+    assert.strictEqual(ed.row(4), row("0", "1", "5"), "main writes 015");
+  });
+
+  // H3: a render reads the chain's start, the rebase latches, page 1 types a=1, which record()
+  // records by restarting the chain at that buffer, and the render then finishes.
+  test("H3: a render of the chain start, then a latch on an applyEdit rejection, keeps the write after it", async () => {
+    // 9df2d4ea0fb restarts the chain at the render and drops page 1's a, so page 2's b is refused.
+    const ed = new RowsEditor();
+    const render = ed.read();
+    ed.rejectNext = true;
+    await ed.type(4, "a", "9", r000, 1); // an unexpected rejection: the drain latches the rebase off
+    await ed.type(3, "a", "1", r000, 1);
+    render.finish(2);
+    await ed.type(3, "b", "1", r000, 2);
+    assert.deepStrictEqual(ed.refused, []);
+    assert.strictEqual(ed.row(3), row("1", "1", "0"), "main writes 110");
+  });
+
+  test("H3, a bare latch, the call made for an undelivered acknowledgement: the render keeps the write too", async () => {
+    const ed = new RowsEditor();
+    const render = ed.read();
+    ed.rebaser.latch(); // the call the provider makes when an acknowledgement is not delivered
+    await ed.type(3, "a", "1", r000, 1);
+    render.finish(2);
+    await ed.type(3, "b", "1", r000, 2);
+    assert.deepStrictEqual(ed.refused, []);
+    assert.strictEqual(ed.row(3), row("1", "1", "0"), "main writes 110");
+  });
+
+  test("H3: the render placed at the chain's start is not carried over page 1's write of its own param", async () => {
+    const ed = new RowsEditor();
+    const render = ed.read();
+    ed.rebaser.latch();
+    await ed.type(3, "a", "1", r000, 1);
+    render.finish(2);
+    await ed.type(3, "a", "7", r000, 2);
+    assert.deepStrictEqual(ed.refused, ["a=7"]);
+    assert.strictEqual(ed.row(3), row("1", "0", "0"));
+  });
+});
+
 // ---- the page: its one receiver, under jsdom -------------------------------------------------------
 
 interface DomNode {

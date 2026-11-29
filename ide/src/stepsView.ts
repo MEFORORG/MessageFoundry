@@ -541,8 +541,8 @@ export class StepsEditorProvider implements vscode.CustomTextEditorProvider {
       onAck: (ack) => {
         if (!disposed && ack.projection === projectionId) {
           panelState.reSource(ack.handler, ack.lineStart, ack.lineEnd, ack.from, ack.to);
-          // Undelivered: put the panel's record back and stop rebasing, so neither side keeps a
-          // version the page never applied; the next projection starts both afresh.
+          // Undelivered: put the panel's record back and stop rebasing, so the page keeps no version
+          // it never applied and no edit is carried from one; the next projection starts both afresh.
           const undelivered = (why: string): void => {
             panelState.reSource(ack.handler, ack.lineStart, ack.lineEnd, ack.to, ack.from);
             rebaser.latch();
