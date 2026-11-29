@@ -1697,6 +1697,140 @@ def test_a_fallback_build_that_finishes_after_its_loop_closed_is_logged_once(
     del task  # held until here, so the pending task is not collected while the build runs
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_a_fallback_build_its_caller_took_before_the_loop_closed_is_not_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, cancel: bool
+) -> None:
+    """A fallback build whose caller took it, or was cancelled and handed it to the abandoned
+    build's close, after which the loop closed before the fallback thread read the loop, as at
+    the end of ``asyncio.run``, is not logged as one that may not reach its caller (BACKLOG
+    #5747). Red: the thread read the loop after delivering the build and logged "may not reach
+    its caller" for a build the caller already held (27 of 300 ``asyncio.run`` runs), and, once
+    that was fixed, still for a cancelled caller, since it read ``abandoned`` before the loop.
+    The window is held open here: the thread's read of the loop waits until the loop has closed.
+    The controls are that the caller got the build, or for a cancelled caller that its close
+    ran, and that the thread read the loop as closed."""
+    from unittest import mock
+
+    from messagefoundry.pipeline import wiring_runner
+    from messagefoundry.transports.base import DestinationConnector
+
+    built = mock.MagicMock(spec=DestinationConnector)
+    threads: list[threading.Thread] = []
+    closed = threading.Event()
+    reads: list[bool] = []
+    stalling, cancel_queued = threading.Event(), threading.Event()
+
+    def stall() -> None:
+        # Holds the loop, so the build's delivery and the cancel below queue up behind it in
+        # that order, and the caller is cancelled as it resumes, with the build already set.
+        stalling.set()
+        assert cancel_queued.wait(5)
+
+    def build() -> object:
+        threads.append(threading.current_thread())
+        if cancel:
+            loop.call_soon_threadsafe(stall)
+            assert stalling.wait(5)
+        return built
+
+    def refuse(_executor: object, _fn: object, *_args: object) -> Any:
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    loop = asyncio.new_event_loop()
+    real_is_closed = loop.is_closed
+    task: asyncio.Task[object] | None = None
+
+    def is_closed() -> bool:
+        # Only the fallback thread's own read after the build is held; asyncio's delivery reads
+        # the loop on that thread too, from its own frame.
+        if sys._getframe(1).f_code.co_name == "target":
+            if cancel:
+                assert task is not None
+                loop.call_soon_threadsafe(task.cancel)
+                cancel_queued.set()
+            assert closed.wait(5)
+            reads.append(real_is_closed())
+            return reads[-1]
+        return real_is_closed()
+
+    with caplog.at_level(logging.WARNING, logger=wiring_runner.log.name):
+        try:
+            monkeypatch.setattr(loop, "run_in_executor", refuse)
+            monkeypatch.setattr(loop, "is_closed", is_closed)
+            task = loop.create_task(wiring_runner._build_off_loop(None, build))
+            loop.run_until_complete(asyncio.wait([task], timeout=5))
+        finally:
+            loop.close()
+            closed.set()
+        for thread in threads:
+            thread.join(5)
+    assert task is not None
+    if cancel:
+        assert task.cancelled()
+        built.aclose.assert_called_once()  # the abandoned build's close ran
+    else:
+        assert task.result() is built
+    assert [thread.name for thread in threads] == ["connector-build-fallback"]
+    assert reads == [True]
+    assert not [r for r in caplog.records if "may not reach its caller" in r.getMessage()], [
+        r.getMessage() for r in caplog.records
+    ]
+
+
+def test_a_fallback_build_that_finishes_while_its_loop_is_stopped_is_not_logged(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A fallback build that finishes while its loop is stopped but not closed, as between
+    ``asyncio.run``'s last passes, is not logged as one that may not reach its caller: the loop
+    runs again, and the caller, cancelled there, takes the build or hands it to the abandoned
+    build's close (BACKLOG #5747). Red: the thread logged "may not reach its caller or be closed"
+    for a loop that was only stopped. The controls are that the build finished on its thread
+    while the loop was stopped, and that the caller took it or its close ran once the loop ran
+    again."""
+    from unittest import mock
+
+    from messagefoundry.pipeline import wiring_runner
+    from messagefoundry.transports.base import DestinationConnector
+
+    built = mock.MagicMock(spec=DestinationConnector)
+    threads: list[threading.Thread] = []
+    entered, release = threading.Event(), threading.Event()
+
+    def build() -> object:
+        threads.append(threading.current_thread())
+        entered.set()
+        assert release.wait(5)
+        return built
+
+    def refuse(_executor: object, _fn: object, *_args: object) -> Any:
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    loop = asyncio.new_event_loop()
+    with caplog.at_level(logging.WARNING, logger=wiring_runner.log.name):
+        try:
+            monkeypatch.setattr(loop, "run_in_executor", refuse)
+            task = loop.create_task(wiring_runner._build_off_loop(None, build))
+            loop.run_until_complete(asyncio.sleep(0))  # the task's refused submit
+            assert entered.wait(5)  # the control: the build began, off the loop
+            release.set()
+            for thread in threads:
+                thread.join(5)  # the build finished, with the loop stopped
+            assert not loop.is_closed()
+            task.cancel()
+            loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
+        finally:
+            loop.close()
+    assert [thread.name for thread in threads] == ["connector-build-fallback"]
+    if task.cancelled():
+        built.aclose.assert_called_once()  # the abandoned build's close ran
+    else:
+        assert task.result() is built  # the delivery ran before the cancel
+    assert not [r for r in caplog.records if "may not reach its caller" in r.getMessage()], [
+        r.getMessage() for r in caplog.records
+    ]
+
+
 async def test_a_fallback_thread_start_that_raises_a_base_exception_still_builds(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

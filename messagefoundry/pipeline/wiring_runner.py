@@ -15888,17 +15888,19 @@ async def _build_off_loop[T](
     3). ``run()`` never began in those cases, and each build has one claim, so of the executor,
     the fallback thread and the loop at most one builds it, even when a thread start raised
     after its thread began, at least a ``MemoryError``, and the loop runs it too (BACKLOG
-    #5747); the caller then awaits what the thread builds, and the WARNING, given once the build
-    is claimed and before any on-loop build runs, names the thread. A caller cancelled while the
-    fallback
-    thread builds is treated as one cancelled while a worker builds: the build finishes and
+    #5747); the caller then awaits what the thread builds. The WARNING comes before any on-loop
+    build runs. When a thread start raised, it comes once the build is claimed, so it names
+    whichever of the thread and the loop took it; when the thread started, it comes as the
+    thread starts, and may come before the thread claims the build. A caller cancelled while the
+    fallback thread builds is treated as one cancelled while a worker builds: the build finishes and
     what it built is closed. The fallback thread is a daemon that the loop's shutdown does not
     join, unlike the default executor's threads, so a fallback build whose caller the shutdown
     cancels and which finishes only after its loop closed is not closed: it is logged as one
     that may not be closed, as any abandoned build is when its loop is not running. A fallback
-    build whose caller was not cancelled, and which finishes with its loop not running, is
-    logged at WARNING too, since that caller may never resume to take it. A reload's build check
-    comes through here too (:meth:`RegistryRunner.build_check_off_loop`, ``what`` naming it in
+    build whose caller was not cancelled, and which finishes after its loop closed, before that
+    caller took it, is logged at WARNING too, since that caller can never resume to take it; one
+    whose loop is stopped but not closed is not, since a stopped loop can run again. A reload's
+    build check comes through here too (:meth:`RegistryRunner.build_check_off_loop`, ``what`` naming it in
     the WARNING), so it has the same fallback (Lander hold 6733221092, item 2). Some other hops
     a reload makes take it through :func:`~messagefoundry.threadhop.to_thread_or_loop`, which
     closes nothing on a cancellation (BACKLOG #5755); docs/SECURITY.md names them, and at least
@@ -15917,8 +15919,11 @@ async def _build_off_loop[T](
     context = contextvars.copy_context()
 
     # Set once the caller's cancellation hands what the build makes to _close_abandoned_build, so a
-    # fallback thread that finishes with its loop not running does not log it a second time.
+    # fallback thread that finishes with its loop closed does not log it a second time.
     abandoned = False
+    # Set once the caller has taken what the build made, so a fallback thread that sees its loop
+    # closed only after the caller resumed, as at the end of ``asyncio.run``, logs nothing.
+    delivered = False
 
     def runner(
         into: concurrent.futures.Future[T],
@@ -15948,13 +15953,17 @@ async def _build_off_loop[T](
         into: concurrent.futures.Future[T],
     ) -> Callable[[], None]:
         # The fallback thread is a daemon the loop's shutdown does not join, so its build can
-        # finish with the loop no longer running, where its caller may never resume to take what
-        # it built. That is logged, as an abandoned build is when its loop is not running.
+        # finish after the loop closed, where its caller can never resume to take what it built.
+        # That is logged. A loop that is only stopped is not, since it can run again, as between
+        # ``asyncio.run``'s last passes, and its caller then takes the build or, cancelled, hands
+        # it to _close_abandoned_build. The loop is read before ``abandoned`` and ``delivered``: a
+        # caller resumes only while its loop runs, so a loop read as closed with both still unset
+        # afterwards means the caller had done neither when the loop closed.
         def target() -> None:
             if not claim():
                 return  # the loop took the build
             build_claimed()
-            if not abandoned and not loop.is_running():
+            if loop.is_closed() and not abandoned and not delivered:
                 _warn_undelivered_build(into)
 
         return target
@@ -15970,8 +15979,10 @@ async def _build_off_loop[T](
         # (_warn_build_fault) raises an Exception, and the on-loop build is in a finally, so even
         # a BaseException from either still builds it, rather than leaving ``into`` pending with
         # its caller waiting forever while it holds the reload lock (Lander hold 6733221092, item
-        # 1). The claim is taken before the WARNING, so the WARNING names where the build runs,
-        # the thread when a start that raised began anyway, and comes before any on-loop build.
+        # 1). When the start raised, the claim is taken before the WARNING, so the WARNING names
+        # where the build runs, the thread when a start that raised began anyway; a thread that
+        # started claims the build itself, perhaps after the WARNING. Either way the WARNING comes
+        # before any on-loop build.
         started = False
         no_thread: BaseException | None = None
         try:
@@ -16044,11 +16055,13 @@ async def _build_off_loop[T](
             raise
     try:
         # Not shielded: a cancelled caller cancels this wrapper, which cancels a build still queued.
-        return await asyncio.wrap_future(awaited, loop=loop)
+        result = await asyncio.wrap_future(awaited, loop=loop)
     except asyncio.CancelledError:
         abandoned = True
         awaited.add_done_callback(functools.partial(_close_abandoned_build, loop))
         raise
+    delivered = True
+    return result
 
 
 def _start_build_thread(run: Callable[[], None]) -> Exception | None:
@@ -16133,10 +16146,10 @@ def _warn_build_fault(
 
 
 def _warn_undelivered_build(work: concurrent.futures.Future[Any]) -> None:
-    """Log the connector ``work`` built on a fallback thread whose loop was not running when the
-    build finished, for a caller that was not cancelled (:func:`_build_off_loop`): that caller may
-    never resume to take it, and no close can be handed to a loop that is not running, so it may
-    never be closed. A build that failed, or made no connector, built nothing to close."""
+    """Log the connector ``work`` built on a fallback thread whose loop had closed when the build
+    finished, for a caller that had neither taken it nor been cancelled (:func:`_build_off_loop`):
+    that caller can never resume to take it, and no close can be handed to a closed loop, so it
+    is never closed. A build that failed, or made no connector, built nothing to close."""
     built = _built_connector(work)
     if built is not None:
         log.warning(
