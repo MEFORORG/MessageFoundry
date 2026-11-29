@@ -396,12 +396,14 @@ numpy**), lazily imported so a SQLite-only install and a console peek-import sta
   `__str__` or metaclass code is outside it and can still get text past it, and an ordinary class's name is
   written, so a name carrying a value would be written too.
 
-  **A library exception the SCU does not wrap keeps its text.** At least one raised while the SCU opens the
-  association does. The delivery worker logs only its class, but the text would reach the row's `last_error`
-  through `safe_exc`, which does not recognise a refused UID. If the worker's write of that error to the store
-  then fails with an error that is not a database driver's, its fault log prints the text as well. Test
-  Connection has the same limit: an exception raised while it opens the association or sends the C-ECHO would
-  reach the result's detail through `safe_exc`.
+  **A library exception that no arm of the SCU classifies leaves it as a `DicomLibraryError`.** That is any
+  `Exception` other than a delivery error raised from the step that builds the SCU's AE through the step that
+  reads the peer's status, on a send and on Test Connection. Its text is the screened one the engine's own log lines carry,
+  and its chain holds only the same stand-in naming the library class. It is not a delivery error, so the
+  worker still treats it as an internal error, as it treated the library's exception before, and the row's
+  `last_error`, the worker's fault log and Test Connection's result detail get that screened text. The limit
+  above for a hostile exception class still applies. An exception raised before that step, such as a missing
+  `[dicom]` extra, is not wrapped and keeps its own text.
 
   `tests/_dicom_log_census.py` scans both installed libraries' log and `warn_and_log` calls against a pinned
   census, so a call it can read that a library adds or rewords fails a test until it is read: at least a

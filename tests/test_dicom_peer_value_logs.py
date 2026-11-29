@@ -1491,11 +1491,13 @@ def test_the_scu_ignores_pydicoms_copies_before_it_reads_the_object(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from messagefoundry.parsing.dicom import DicomPeek
+    from messagefoundry.transports.base import DeliveryError
     from tests._dicom_sample import make_sr_part10
     from tests.test_dicom_scu import _scu
 
-    class Reached(Exception):
-        """The read is over; the association is not under test."""
+    class Reached(DeliveryError):
+        """The read is over; the association is not under test. A delivery error, so the SCU's
+        screen of an unclassified library error lets it through as it is."""
 
     def stop() -> Any:
         raise Reached

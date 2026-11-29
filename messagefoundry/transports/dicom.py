@@ -868,6 +868,32 @@ def _drop_library_text_from_chain(exc: BaseException) -> None:
     exc.__cause__ = None if link is None else _library_cause_class(_type_name(link))()
 
 
+class DicomLibraryError(Exception):
+    """An exception pydicom or pynetdicom raised on the SCU's path that no arm classified, standing
+    in for it with only :func:`_safe_library_exc`'s text and a :class:`_LibraryCause` chain.
+
+    It is not a :class:`DeliveryError`, so the runner still treats the failure as an internal error,
+    as it treated the library's own exception: only what is written changes. Without it, the
+    library's text would reach the store's ``last_error``, the worker's fault log and Test
+    Connection's result detail, where ``redact()`` does not recognise a refused UID."""
+
+
+def _call_screened[T](call: Callable[[], T]) -> T:
+    """``call()``, with any exception other than a :class:`DeliveryError` re-raised as a
+    :class:`DicomLibraryError`. Keep a deploy error, such as a missing ``[dicom]`` extra, outside the
+    call: an engine fault inside it is written as the library's are, with its message withheld."""
+    try:
+        return call()
+    except DeliveryError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a library failure no arm classified; screened, not dropped
+        failure = DicomLibraryError(_safe_library_exc(exc))
+        failure.__cause__ = exc
+    # Raised outside the except, so the library's exception is not set again as the context.
+    _drop_library_text_from_chain(failure)
+    raise failure
+
+
 _TRACEBACK_OF: Any = BaseException.__dict__["__traceback__"]
 
 
@@ -3160,6 +3186,24 @@ class DicomScuDestination(DestinationConnector):
                 permanent=True,
             ) from exc
         logged_class = _loggable_uid(sop_class)
+        _call_screened(
+            lambda: self._send_parsed(
+                dataset, object_bytes, sop_class, transfer_syntax, logged_class, sop_instance
+            )
+        )
+
+    def _send_parsed(
+        self,
+        dataset: Any,
+        object_bytes: bytes,
+        sop_class: str,
+        transfer_syntax: Any,
+        logged_class: str,
+        sop_instance: str,
+    ) -> None:
+        """Blocking: associate, C-STORE and classify an object :meth:`_store_object` has read. Runs
+        under :func:`_call_screened`, so a library failure no arm here classifies leaves as a
+        :class:`DicomLibraryError`."""
         ae = self._build_ae()
         try:
             ae.add_requested_context(sop_class, transfer_syntax)
@@ -3377,8 +3421,14 @@ class DicomScuDestination(DestinationConnector):
             Verification,  # generated SOP-class const
         )
 
+        _call_screened(lambda: self._echo(Verification))
+
+    def _echo(self, verification: Any) -> None:
+        """Blocking: associate, C-ECHO and read the status. Runs under :func:`_call_screened`, so a
+        library failure leaves as a :class:`DicomLibraryError`, whose text is what Test Connection's
+        result detail carries."""
         ae = self._build_ae()
-        ae.add_requested_context(Verification)
+        ae.add_requested_context(verification)
         assoc = self._associate(ae)
         if not assoc.is_established:
             raise DeliveryError(
