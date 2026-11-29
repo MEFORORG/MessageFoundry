@@ -12,7 +12,8 @@ the event loop, and serializes overlapping writers of one set so none leaves orp
   the same set at once, and the in-process keyed lock in ``reference_sync`` does not order them.
   Under READ COMMITTED (Postgres) or RCSI (SQL Server) the second writer's DELETE does not see the
   first's uncommitted rows, so both inserts survive and one version's rows are orphaned. Each
-  backend now takes a per-set transaction-scoped lock as the transaction's first statement.
+  backend now takes a per-set transaction-scoped lock before its DELETE: first on Postgres, and on
+  SQL Server after a one-row read that opens the transaction the applock needs.
 
 Postgres and SQL Server are checked WITHOUT a database, against fakes that model only what the
 claim needs: committed rows, a transaction's own pending writes, a DELETE that sees committed rows
@@ -174,6 +175,8 @@ class _Db:
         self.versions: dict[str, str] = {}
         self.locks: dict[Any, asyncio.Lock] = {}
         self.inserts_one_by_one = 0
+        self.batches: list[int] = []  # rows per executemany
+        self.isolations: list[Any] = []
         #: Set on a transaction to hold its commit until released, so another can overlap it.
         self.hold: asyncio.Event | None = None
         self.held = asyncio.Event()
@@ -220,7 +223,8 @@ class _PgConn:
         self.txn = _Txn(db)
 
     @asynccontextmanager
-    async def transaction(self, **_: Any) -> AsyncIterator[None]:
+    async def transaction(self, *, isolation: Any = None, **_: Any) -> AsyncIterator[None]:
+        self.db.isolations.append(isolation)
         try:
             yield
         except BaseException:
@@ -245,6 +249,7 @@ class _PgConn:
 
     async def executemany(self, sql: str, rows: list[tuple[Any, ...]], **_: Any) -> None:
         assert sql.startswith("INSERT INTO reference "), sql
+        self.db.batches.append(len(rows))
         self.txn.inserted |= {(n, v, k) for n, v, k, _value in rows}
         await asyncio.sleep(0)
 
@@ -302,6 +307,17 @@ async def test_postgres_snapshot_inserts_in_one_batch() -> None:
     assert db.inserts_one_by_one == 0
     assert len(db.rows) == len(_ROWS)
     assert dict(store.reference_view()["codes"]) == _ROWS
+    # READ COMMITTED pinned, so the DELETE after the lock wait sees a rival's commit.
+    assert db.isolations == ["read_committed"]
+
+
+async def test_postgres_snapshot_inserts_a_large_set_in_chunks() -> None:
+    db = _Db()
+    store = _pg_store(db, IdentityCipher())
+    rows = {f"k{i}": i for i in range(2001)}
+    await store.write_reference_snapshot(name="codes", version="v1", rows=rows)
+    assert db.batches == [1000, 1000, 1]
+    assert {k for _n, _v, k in db.rows} == set(rows)
 
 
 async def test_postgres_snapshot_reserves_first_and_encrypts_off_the_loop(

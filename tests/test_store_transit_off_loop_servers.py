@@ -428,7 +428,9 @@ async def test_a_sql_server_reference_write_encrypts_off_the_loop() -> None:
     executed = _fake_sql_server_db(store, [], [])
     snapshot = {key: f"value-{key}" for key in _KEYS}
     await _measure(
-        transit, lambda: store.write_reference_snapshot(name="codes", version="v1", rows=snapshot)
+        transit,
+        lambda: store.write_reference_snapshot(name="codes", version="v1", rows=snapshot),
+        on=(_BULK_THREADS,),  # one bulk walk (BACKLOG #5688), never the seal pool
     )
     _assert_reference_written(cipher, store, executed)
 
@@ -478,7 +480,7 @@ async def test_a_postgres_reference_write_encrypts_off_the_loop() -> None:
             executed.extend((sql, row) for row in rows)
 
         @asynccontextmanager
-        async def transaction(self) -> AsyncIterator[None]:
+        async def transaction(self, **_: Any) -> AsyncIterator[None]:
             yield
 
     @asynccontextmanager
@@ -488,7 +490,9 @@ async def test_a_postgres_reference_write_encrypts_off_the_loop() -> None:
     store._timed_acquire = timed_acquire
     snapshot = {key: f"value-{key}" for key in _KEYS}
     await _measure(
-        transit, lambda: store.write_reference_snapshot(name="codes", version="v1", rows=snapshot)
+        transit,
+        lambda: store.write_reference_snapshot(name="codes", version="v1", rows=snapshot),
+        on=(_BULK_THREADS,),  # one bulk walk (BACKLOG #5688), never the seal pool
     )
     _assert_reference_written(cipher, store, executed)
 

@@ -849,17 +849,30 @@ async def cipher_bulk_off_loop[T](cipher: object, call: Callable[[], T]) -> T:
     For a bulk encrypt the caller reserved in the persisted invocation bound first. A cancelled
     caller waits for the worker to end before the cancellation propagates, because the worker
     keeps encrypting: returning at once would let a store close settle the bound while invocations
-    are still being spent, which under-counts them. A second cancellation stops that wait."""
+    are still being spent, which under-counts them. The cost is that a stop waits out the whole
+    burst, every Transit round trip in it included. A second cancellation stops that wait. A
+    failure the worker raises after the cancellation is logged by class, never dropped."""
     work = asyncio.ensure_future(
         _in_transit_bulk_pool(call) if cipher_blocks_on_io(cipher) else asyncio.to_thread(call)
     )
     try:
         return await asyncio.shield(work)
     except asyncio.CancelledError:
+        work.add_done_callback(_log_abandoned_failure)
         await asyncio.wait([work])
-        if not work.cancelled():
-            work.exception()  # retrieved, so the loop never reports it as unretrieved
         raise
+
+
+def _log_abandoned_failure(work: asyncio.Future[Any]) -> None:
+    """Log, by class only, a failure of a burst whose caller was cancelled (no value, no key)."""
+    if work.cancelled():
+        return
+    exc = work.exception()
+    if exc is not None:
+        log.warning(
+            "an off-loop cipher burst failed after its caller was cancelled: %s",
+            type(exc).__name__,
+        )
 
 
 def _batch_cost(plaintext: str, aad: bytes | None) -> int:
