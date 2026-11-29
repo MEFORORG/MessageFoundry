@@ -1970,11 +1970,12 @@ QUEUE_TAG_SUBJECT = "queue-tag"
 QUEUE_CORRUPT_SUBJECT = "queue-corrupt"
 
 
-#: The ``integrity_drift`` subject for a layered-search preset refusal that the store raised no alert
-#: for (BACKLOG #5523 items 2 and 14): a corrupt cell, a key or format refusal, a sealed cell on a
-#: keyless store, or drift on a keyless store, whose cipher has no alert hook. Apart from
-#: ``search_presets-tag``, the store's drift subject, so a key refusal never holds a drift page
-#: back inside the notifier's per-subject cooldown.
+#: The ``integrity_drift`` subject for a layered-search preset refusal that is not drift and that
+#: the store raised no alert for (BACKLOG #5523 items 2 and 14): at least a corrupt cell, a key or
+#: format refusal, and a sealed cell on a keyless store. Drift on a keyless store, whose cipher has
+#: no alert hook, goes under ``search_presets-tag``, the store's own drift subject. The two are apart
+#: so a key refusal on this subject never holds a drift page back inside the notifier's per-subject
+#: cooldown.
 PRESET_REFUSAL_SUBJECT = "search_presets-refused"
 
 

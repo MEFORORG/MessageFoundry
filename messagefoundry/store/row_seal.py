@@ -258,17 +258,22 @@ class SealFailureThrottle:
         self._muted: dict[Hashable, int] = {}
 
     def due(self, key: Hashable) -> bool:
-        """Whether ``key`` should be reported now; if so, records that it was."""
-        return self.due_after(key) is not None
+        """Whether ``key`` should be reported now; if so, records that it was. Counts nothing."""
+        return self._check(key, count=False) is not None
 
     def due_after(self, key: Hashable) -> int | None:
         """``None`` when ``key`` is not due, counting it; else how many times it was not due since
         it was last reported, recording that it is reported now (BACKLOG #5523 item 20). A caller
-        names that count in its record, so a muted repeat still leaves a trace in the next one."""
+        names that count in its record, so a muted repeat still leaves a trace in the next one.
+        Only calls made through this method are counted."""
+        return self._check(key, count=True)
+
+    def _check(self, key: Hashable, *, count: bool) -> int | None:
         now = self._clock()
         last = self._last.get(key)
         if last is not None and now - last < self._interval:
-            self._muted[key] = self._muted.get(key, 0) + 1
+            if count:
+                self._muted[key] = self._muted.get(key, 0) + 1
             return None
         self._last.pop(key, None)
         if len(self._last) >= self._track_max:

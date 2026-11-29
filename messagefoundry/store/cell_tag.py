@@ -228,7 +228,8 @@ class CellTagError(CipherError):
     """A message cell or a preset's criteria did not open under the tag its own row builds.
 
     A subclass of :class:`CipherError`, so every path that already refuses an undecryptable cell
-    refuses this one the same way. Names the cell and a short row-id prefix, never a row value."""
+    refuses this one the same way. Its text names the cell and a short row-id prefix, never a row
+    value; the tag-failed audit row names the row id, bounded (BACKLOG #5523 item 26)."""
 
     #: Whether this is tag drift: the cell was sealed for another row, or changed outside the
     #: store's writers. Only drift writes the tag-failed audit row and raises the

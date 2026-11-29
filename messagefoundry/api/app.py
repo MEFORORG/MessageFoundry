@@ -481,6 +481,7 @@ from messagefoundry.pipeline.alerts import (
     AlertSink,
     LoggingAlertSink,
     administrator_granted_alert,
+    alert_cell_tag_failure,
     alert_preset_refusal,
     authority_seal_alert,
     authority_seal_page,
@@ -570,7 +571,12 @@ from messagefoundry.store.content_search import (
     make_spec,
     sends_a_needle,
 )
-from messagefoundry.store.crypto import CipherError, CipherUnavailableError, audit_body_digests
+from messagefoundry.store.crypto import (
+    AADComponentError,
+    CipherError,
+    CipherUnavailableError,
+    audit_body_digests,
+)
 from messagefoundry.store.metadata import MetadataTooDeepError, user_metadata
 from messagefoundry.store.privilege import run_store_privilege_preflight
 from messagefoundry.store.row_seal import (
@@ -10796,17 +10802,20 @@ def create_app(
                 )
             return refusal
 
-        def alert(preset_id: str, cause: str, key_id: str | None = None) -> None:
+        def alert(preset_id: str, cause: str, key_id: str | None = None, *, drift: bool) -> None:
             # BACKLOG #5523 items 2 and 14: a refusal the store raised no alert for, once per
             # preset, cause and key per interval, so a refusal naming another key alerts again. The
-            # sink's own per-subject cooldown applies on top. Off-box, so the preset is named by
-            # the 12-character prefix the store's own alerts use.
-            if _layered_refusal_log.due((preset_id, f"alert:{cause}:{key_id}")):
-                alert_preset_refusal(
-                    alert_sink_for(request.app.state),
-                    f"the layered search refused preset {preset_id[:12]}: {cause}"
-                    + (f" (key {key_id})" if key_id else ""),
-                )
+            # sink's own per-subject cooldown applies on top. Drift goes under the store's own
+            # drift subject, so a key refusal on its subject never holds a drift page back. Off-box,
+            # so it names the 12-character preset prefix the store's alerts use, and no key.
+            if not _layered_refusal_log.due((preset_id, f"alert:{cause}:{key_id}")):
+                return
+            reason = f"the layered search refused preset {preset_id[:12]}: {cause}"
+            sink = alert_sink_for(request.app.state)
+            if drift:
+                alert_cell_tag_failure(sink, "search_presets", reason)
+            else:
+                alert_preset_refusal(sink, reason)
 
         criterias: list[dict[str, Any]] = []
         for preset_id in ids:
@@ -10834,7 +10843,7 @@ def create_app(
                 else:
                     shape = "non-text criteria"
                 if not engine.store.cipher_info().encrypts:
-                    alert(preset_id, cause)
+                    alert(preset_id, cause, drift=True)
                 refusal = HTTPException(
                     423,
                     f"preset {preset_id} has {shape}, written outside the store, and cannot be used",
@@ -10847,7 +10856,7 @@ def create_app(
                 # exists, so a refusal, never a 500. Caught before CipherError, which it subclasses.
                 cause, key_id = type(exc).__name__, exc.key_id
                 if isinstance(exc, CorruptCellError):
-                    alert(preset_id, cause, key_id)
+                    alert(preset_id, cause, key_id, drift=False)
                 refusal = HTTPException(
                     423, f"preset {preset_id} failed its integrity check and cannot be used"
                 )
@@ -10881,10 +10890,12 @@ def create_app(
                 # above is a WARNING: it says nothing about the cell. The record names the key id
                 # the cipher read from the value, where it did (items 6 and 15), so a key not
                 # supplied, a retired version and a corrupt value read apart; it is alerted too
-                # (items 2 and 14), since the store raises no alert for it.
+                # (items 2 and 14), since the store raises no alert for it, unless it is an AAD
+                # the code built wrong: a defect, not a cell, so it is logged and not paged.
                 cause, key_id = type(exc).__name__, exc.key_id
                 keyless = isinstance(exc, KeylessSealedCellError)
-                alert(preset_id, cause, key_id)
+                if not isinstance(exc, AADComponentError):
+                    alert(preset_id, cause, key_id, drift=False)
                 # Keyed by the key id too, so a refusal naming another key is logged again.
                 if (more := _layered_due((preset_id, f"{cause}:{key_id}"))) is not None:
                     # A keyless open is most likely a store-wide setting: the log names the

@@ -76,8 +76,8 @@ def test_a_refused_transit_decrypt_names_the_key_and_version() -> None:
 async def test_a_preset_recall_under_transit_decrypts_off_the_loop(tmp_path: Path) -> None:
     """Items 5 and 19: met by BACKLOG #3929 (engine PR 3156), which routes the stores' cell decrypts
     and audit MACs through ``cipher_call``. ``tests/test_store_transit_off_loop.py`` covers a message
-    read and an audit append; this pins the preset read the layered search makes, and the refusal
-    audit row it writes."""
+    read and an audit append; this pins the preset read the layered search makes, and an append
+    of its audit action. The route's refusal path itself is not run here."""
     pytest.importorskip("hvac", reason="the Transit cipher needs the [vault] extra")
     from messagefoundry.store.crypto_transit import TransitCipher
     from messagefoundry.store.store import MessageStore

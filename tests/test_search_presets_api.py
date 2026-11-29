@@ -307,16 +307,18 @@ async def test_a_stored_criteria_cell_that_is_not_a_preset_object_is_drift(
     ]
     tagged = await engine.store.list_audit(action=PRESET_TAG_FAILED_ACTION)
     assert [json.loads(a["detail"]) for a in tagged] == [{"cell": "criteria", "row": pid}]
-    assert _refusal_alerts(caplog) == [
+    # Drift goes under the store's own drift subject, apart from the key-refusal subject.
+    assert _refusal_alerts(caplog, "search_presets-tag") == [
         f"the layered search refused preset {pid[:12]}: MalformedCriteriaError"
     ]
+    assert _refusal_alerts(caplog) == []
     assert "MRN999" not in caplog.text
 
 
-def _refusal_alerts(caplog: pytest.LogCaptureFixture) -> list[str]:
-    """The reasons of the ``integrity_drift`` alerts the route raised under its preset-refusal
-    subject (BACKLOG #5523 items 2 and 14), read from the logging fallback sink an app with no
-    ``[alerts]`` notifier uses."""
+def _refusal_alerts(caplog: pytest.LogCaptureFixture, subject: str | None = None) -> list[str]:
+    """The reasons of the ``integrity_drift`` alerts the route raised under ``subject``, by default
+    its preset-refusal subject (BACKLOG #5523 items 2 and 14), read from the logging fallback sink
+    an app with no ``[alerts]`` notifier uses."""
     from messagefoundry.pipeline.alerts import PRESET_REFUSAL_SUBJECT
 
     return [
@@ -325,7 +327,7 @@ def _refusal_alerts(caplog: pytest.LogCaptureFixture) -> list[str]:
         if rec.name == "messagefoundry.pipeline.alerts"
         and rec.msg.startswith("ALERT integrity_drift")
         and isinstance(rec.args, tuple)
-        and rec.args[0] == PRESET_REFUSAL_SUBJECT
+        and rec.args[0] == (subject or PRESET_REFUSAL_SUBJECT)
     ]
 
 
@@ -746,9 +748,7 @@ async def test_a_transit_refusal_on_the_criteria_is_logged_at_error(
     }
     assert await _refusal_audits(engine) == [refused, refused, refused]
     assert await engine.store.list_audit(action=PRESET_TAG_FAILED_ACTION) == []
-    assert _refusal_alerts(caplog) == [
-        f"the layered search refused preset {pid[:12]}: CipherError (key mf-store-secret:vault:v3)"
-    ]
+    assert _refusal_alerts(caplog) == [f"the layered search refused preset {pid[:12]}: CipherError"]
     assert "MRN999" not in caplog.text
 
 
@@ -851,6 +851,9 @@ async def test_a_store_returning_non_text_criteria_answers_400_not_500(
     assert await _refusal_audits(engine) == [
         {"presets": 1, "refused": pid, "status": 400, "cause": "malformed"}
     ]
+    assert [(rec.levelno, rec.getMessage()) for rec in _layered_refusal_log(caplog)] == [
+        (logging.WARNING, f"layered search refused preset {pid}: its criteria are malformed")
+    ]
 
 
 async def test_a_sealed_blank_criteria_cell_answers_423_naming_what_opened(
@@ -898,7 +901,7 @@ async def test_a_corrupt_or_tag_failed_criteria_cell_answers_423(
         {"presets": 1, "refused": pid, "status": 423, "cause": kind, "key_id": _SYNTH_KEY_ID}
     ]
     expected = (
-        [f"the layered search refused preset {pid[:12]}: CorruptCellError (key {_SYNTH_KEY_ID})"]
+        [f"the layered search refused preset {pid[:12]}: CorruptCellError"]
         if kind == "CorruptCellError"
         else []
     )

@@ -5153,16 +5153,19 @@ answer, and it is logged at ERROR.
 
 The store refuses criteria it never writes: a NULL, empty or non-text cell, a sealed one that opens
 to an empty string, and text that is not a JSON object naming `target` and `limit`. Each is drift.
-The store logs a WARNING and writes the `integrity.preset_tag_failed` row, which names the same
-whole preset id, on every store. On a keyed store it also raises the `integrity_drift` alert. On a
-keyless store the route raises that alert instead, under the subject `search_presets-refused`. The
-shape check reads the shape only. A keyless store has no tag, so a planted object that names both
-keys still reads as a filter there.
+The store logs a WARNING and writes the `integrity.preset_tag_failed` row on every store. That row
+names the preset id, up to 64 characters, so it links to the route's row for a store-made id. On a
+keyed store the store also raises the `integrity_drift` alert, under `search_presets-tag`. On a
+keyless store the route raises that alert instead, under the same subject. The shape check reads
+the shape only. A keyless store has no tag, so a planted object that names both keys still reads as
+a filter there.
 
-The route raises the same alert where the store raises none: a corrupt cell, a cell the store's
-keys cannot open, and a sealed cell on a store opened with no key. A key service outage answers 503
-and raises no alert. On a store a key wrote and that is reopened with no key, the keyed audit chain
-refuses the route's row, so the only records are the route's ERROR lines and the alert.
+The route raises `integrity_drift` under `search_presets-refused` for at least these refusals the
+store raises no alert for: a corrupt cell, a cell the store's keys cannot open, and a sealed cell on
+a store opened with no key. An AAD the code built wrong is logged and not alerted. A key service
+outage answers 503 and raises no alert. The alert names a 12-character preset prefix and no key. On
+a store a key wrote and that is reopened with no key, the keyed audit chain refuses the route's
+row, so the only records are the route's ERROR lines and the alert.
 
 At least these are rate-limited, best effort, in memory per engine process: the store's WARNING,
 alert and `integrity.preset_tag_failed` row, and the route's refusal logs and alert. The route

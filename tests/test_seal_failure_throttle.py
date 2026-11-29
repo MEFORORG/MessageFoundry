@@ -71,11 +71,13 @@ def test_the_defaults_are_the_seal_reporters_policy(clock: _Clock) -> None:
 
 def test_a_due_key_names_how_many_times_it_was_muted(clock: _Clock) -> None:
     """BACKLOG #5523 item 20: a muted repeat left no trace. ``due_after`` counts each muted call
-    and hands the count to the next record, which then names it; ``due`` still answers as before."""
+    and hands the count to the next record, which then names it; ``due`` still answers as before
+    and counts nothing, so the throttle's other users pay for no count."""
     throttle = SealFailureThrottle(interval=3600.0, track_max=4, clock=clock)
     assert throttle.due_after("k") == 0  # the first record has nothing muted before it
     assert throttle.due_after("k") is None
-    assert not throttle.due("k")  # due() counts a muted call too
+    assert throttle.due_after("k") is None
+    assert not throttle.due("k")  # muted, and not counted
     assert throttle.due_after("other") == 0  # another key keeps its own count
     clock.now += 3600.0
     assert throttle.due_after("k") == 2

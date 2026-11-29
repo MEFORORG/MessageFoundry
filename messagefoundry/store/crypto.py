@@ -2397,19 +2397,19 @@ class AesGcmCipher(_UnmarkedPolicy):
         gcm_aad = aad if stored.startswith((_V2_PREFIX, _V4_PREFIX)) else None
         require_bound_aad(gcm_aad)
         key_id, salt, blob = self._parse(stored)
-        # Each refusal below carries the marker's key id where it has a key id's shape (#5523).
-        shaped = _shaped_key_id(key_id)
         try:
             raw = base64.b64decode(blob)
         except (ValueError, base64.binascii.Error) as exc:  # type: ignore[attr-defined]
             raise with_key_id(
-                CipherError(f"malformed ciphertext (bad base64, key_id={_echo(key_id)})"), shaped
+                CipherError(f"malformed ciphertext (bad base64, key_id={_echo(key_id)})"),
+                _shaped_key_id(key_id),
             ) from exc
         if len(raw) < _NONCE_BYTES + _GCM_TAG_BYTES:
             # Too short to hold a nonce and a tag. AESGCM.decrypt would raise a bare ValueError for a
             # short nonce, which no caller contains as a CipherError (BACKLOG #2593).
             raise with_key_id(
-                CipherError(f"malformed ciphertext (too short, key_id={_echo(key_id)})"), shaped
+                CipherError(f"malformed ciphertext (too short, key_id={_echo(key_id)})"),
+                _shaped_key_id(key_id),
             )
         nonce, ct = raw[:_NONCE_BYTES], raw[_NONCE_BYTES:]
         # Try the named key first (the fast path for current-format rows), then every other key — this
@@ -2472,14 +2472,14 @@ class AesGcmCipher(_UnmarkedPolicy):
                 CipherError(
                     f"decrypted value is not valid UTF-8 (key_id={_echo(key_id)}); the row is corrupt"
                 ),
-                shaped,
+                _shaped_key_id(key_id),
             )
         raise with_key_id(
             UnauthenticatedCipherError(
                 f"no configured key decrypts this value (key_id={_echo(key_id)}); if rotating, supply"
                 " the prior key via MEFOR_STORE_ENCRYPTION_KEYS_RETIRED"
             ),
-            shaped,
+            _shaped_key_id(key_id),
         )
 
 
