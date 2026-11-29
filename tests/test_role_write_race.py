@@ -164,6 +164,34 @@ async def test_create_user_refused_by_the_role_foreign_key_is_400(
         assert await service.store.get_user_by_username("fk") is None
 
 
+@pytest.mark.parametrize("name_read", ["held", "faults"])
+async def test_a_role_refusal_is_read_before_the_username(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, name_read: str
+) -> None:
+    """A role foreign-key refusal stays the 400 when the username re-read would say 409 (a rival
+    holds the name) or would fault (500): the role refusal is read first."""
+    service = await _service(engine)
+    async with _client(engine, service) as c:
+        headers = await _admin_headers(service, c)
+        role_id = await _custom_role(service)
+
+        async def fk_refused(*_args: Any, **_kwargs: Any) -> Any:
+            await service.delete_custom_role(role_id, actor="other-admin")
+            raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")
+
+        async def name_read_answer(_username: str) -> bool:
+            if name_read == "faults":
+                raise sqlite3.OperationalError("synthetic name re-read fault")
+            return True
+
+        monkeypatch.setattr(service.store, "create_user", fk_refused)
+        monkeypatch.setattr(service, "_username_held", name_read_answer)
+        body = {"username": "fk2", "roles": [role_id], "email": "fk2@example.org"}
+        r = await c.post("/users", headers=headers, json=body)
+        assert r.status_code == 400, r.text
+        assert r.json()["detail"] == f"unknown role(s): {role_id}"
+
+
 async def test_set_roles_racing_a_role_delete_is_400_and_writes_nothing(
     engine: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -16137,7 +16137,9 @@ class SqlServerStore(ServerCipherWalk):
         THE IN-PROCESS ``_audit_lock`` IS HELD ACROSS THE WRITE, so every ``record_audit`` in this
         process waits behind it. BACKLOG #2222 reviews that scope for a first sign-in's INSERT
         only; the directory repoint's UPDATE and the administrator's create (BACKLOG #2221) widen
-        it and are not yet in that item."""
+        it and are not yet in that item. That create no longer runs here: ``create_user`` with
+        roles also reads ``roles`` and holds its role rows, in its own transaction of the same
+        shape (BACKLOG #5968)."""
         if not audits:
             await self._execute(sql, params)
             return

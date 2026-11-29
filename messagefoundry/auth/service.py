@@ -2501,7 +2501,7 @@ def _role_write_refusal(
 
     A caller checks its role ids in a read of its own before the write, so a custom role deleted
     between that read and the write's commit reaches the write. The store raises
-    :class:`UnknownRoleError` when the role was already gone when its transaction read ``roles``,
+    :class:`UnknownRoleError` when the role was already gone when the write read ``roles``,
     and the driver's integrity error when the delete commits after that read and the role foreign
     key refuses the row. Both mean that a role the caller named no longer exists, and nothing was
     written.
@@ -21747,8 +21747,13 @@ class AuthService:
             )
         except Exception as exc:
             # A custom role deleted after the caller's check, refused as UnknownRoleError or as a
-            # role foreign-key error, is read first, so a role refusal stays the 400 it is.
-            role_refusal = await self._role_write_refusal(exc, roles)
+            # role foreign-key error, is read first, so a role refusal stays the 400 it is. Only a
+            # custom role can be deleted, so a create naming none skips the role re-read.
+            role_refusal = (
+                await self._role_write_refusal(exc, roles)
+                if isinstance(exc, UnknownRoleError) or any(is_custom_role_id(r) for r in roles)
+                else None
+            )
             if role_refusal is exc:
                 raise
             if role_refusal is not None:

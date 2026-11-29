@@ -5831,7 +5831,8 @@ def roles_if_held(
 class UnknownRoleError(LookupError):
     """A role write named a role id with no ``roles`` row; nothing was written (BACKLOG #2592).
 
-    Raised by each backend's ``_write_user`` for an id the write ADDS whose role was gone when the
+    Raised by each backend's ``_write_user``, and by its ``create_user`` through
+    :func:`refuse_unknown_birth_roles` (BACKLOG #5968), for an id the write ADDS whose role was gone when the
     write read the ``roles`` table, so a role deleted after a caller's own check is not granted. A
     delete that commits after that read is refused instead by the ``user_roles`` foreign key, which
     every backend has, as the driver's integrity error. Either way no record seals the id. SQL
