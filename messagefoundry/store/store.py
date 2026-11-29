@@ -5789,8 +5789,8 @@ def report_user_reseal(resealed: int, refused: int) -> None:
     if refused:
         log.warning(
             "%d user record(s) failed their integrity seal and were left as they are, any TOTP"
-            " secret included under its prior key; each is refused on every read (BACKLOG #2592,"
-            " #5611)",
+            " secret included, under whatever key or none it was stored with; each is refused on"
+            " every read (BACKLOG #2592, #5611)",
             refused,
         )
 
@@ -13762,8 +13762,9 @@ class MessageStore:
         plaintext or under a *retired* key; skips values already under the active key (idempotent) and
         NULL/blank ones. A value no configured key can decrypt raises (rotation needs the prior key
         supplied via ``MEFOR_STORE_ENCRYPTION_KEYS_RETIRED``) — it never silently drops PHI. At least
-        one kind of value is left under its prior key: the TOTP secret of an account whose seal the user
-        re-seal pass refused, which ``report_user_reseal`` logs (BACKLOG #5611). Returns the number of
+        one kind of value is left as it is stored, never read, so it raises nothing even under a key
+        nobody supplied: the TOTP secret of an account whose seal the user re-seal pass refused,
+        which ``report_user_reseal`` logs (BACKLOG #5611). Returns the number of
         values rewritten."""
         cipher = self._cipher
         self._reseal_outcome = ResealOutcome()  # this run's alone (vault BACKLOG #5635)
@@ -14011,18 +14012,24 @@ class MessageStore:
         a time so the whole document is never materialized to re-seal it; the content-address ``id`` is
         over the PLAINTEXT, so a re-seal never changes it (rotation-stable). At most 16 rows a
         batch, as on postgres.py and sqlserver.py: a chunk is about 1.33 MiB sealed, so the 500-row
-        batch of the other passes would hold about 650 MiB of ciphertext at once (BACKLOG #5611)."""
+        batch of the other passes would hold about 650 MiB of ciphertext at once (BACKLOG #5611).
+        Pages by the primary key, so a small batch does not rescan the chunks already rotated; every
+        selected row is rewritten or the pass raises, so no page skips a row it left behind."""
         batch = min(batch, 16)
         rotated = 0
+        after: tuple[Any, Any] | None = None
         while True:
+            page = "" if after is None else " AND (attachment_id, seq) > (?3, ?4)"
             cur = await self._db.execute(
                 "SELECT attachment_id, seq, ciphertext FROM attachment_chunk"
-                f" WHERE {self._rotation_scan('ciphertext')} LIMIT ?",
-                (active_like, batch),
+                f" WHERE {self._rotation_scan('ciphertext')}{page}"
+                " ORDER BY attachment_id, seq LIMIT ?2",
+                (active_like, batch, *(after or ())),
             )
             rows = list(await cur.fetchall())
             if not rows:
                 break
+            after = (rows[-1]["attachment_id"], rows[-1]["seq"])
             updates = [
                 (
                     self._reencrypt_value(

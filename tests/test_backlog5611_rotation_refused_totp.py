@@ -27,7 +27,7 @@ from typing import Any
 
 import pytest
 
-from messagefoundry.store.crypto import generate_key, make_cipher
+from messagefoundry.store.crypto import cell_aad, generate_key, make_cipher
 from messagefoundry.store.postgres import PostgresStore
 from messagefoundry.store.sqlserver import SqlServerStore
 from messagefoundry.store.store import MessageStore
@@ -79,7 +79,7 @@ async def test_the_attachment_chunk_pass_batches_at_most_16(tmp_path: Path) -> N
 
     async def spy(sql: str, params: Any = ()) -> Any:
         if sql.startswith("SELECT attachment_id, seq, ciphertext FROM attachment_chunk"):
-            limits.append(params[-1])
+            limits.append(params[1])
         return await real(sql, params)
 
     try:
@@ -89,6 +89,40 @@ async def test_the_attachment_chunk_pass_batches_at_most_16(tmp_path: Path) -> N
         store._db.execute = real  # type: ignore[method-assign]
         await store.close()
     assert limits == [16]
+
+
+async def test_the_attachment_chunk_pass_pages_through_every_chunk(tmp_path: Path) -> None:
+    old, new = generate_key(), generate_key()
+    path = tmp_path / "paged.db"
+    await (await MessageStore.open(path, cipher=make_cipher(old, write_v2=True))).close()
+    sealer = make_cipher(old, write_v2=True)
+    chunks = [(f"a{n % 3}", n) for n in range(40)]  # more than two batches, keys interleaved
+    with sqlite3.connect(path) as db:
+        db.executemany(
+            "INSERT INTO attachment_chunk (attachment_id, seq, ciphertext) VALUES (?, ?, ?)",
+            [
+                (
+                    aid,
+                    seq,
+                    sealer.encrypt(
+                        f"chunk-{seq}", aad=cell_aad("attachment_chunk", "ciphertext", aid, seq)
+                    ),
+                )
+                for aid, seq in chunks
+            ],
+        )
+    store = await MessageStore.open(path, cipher=make_cipher(new, [old], write_v2=True))
+    try:
+        assert await store.reencrypt_to_active() >= len(chunks)
+    finally:
+        await store.close()
+    only_new = make_cipher(new, write_v2=True)
+    with sqlite3.connect(path) as db:
+        rows = db.execute("SELECT attachment_id, seq, ciphertext FROM attachment_chunk").fetchall()
+    assert len(rows) == len(chunks)
+    for aid, seq, value in rows:
+        aad = cell_aad("attachment_chunk", "ciphertext", aid, seq)
+        assert only_new.decrypt(value, aad=aad) == f"chunk-{seq}"
 
 
 def _stubbed(cls: type[Any], fetched: list[str], rows_for: dict[str, list[dict[str, str]]]) -> Any:

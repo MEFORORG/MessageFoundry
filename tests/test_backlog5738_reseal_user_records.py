@@ -90,30 +90,40 @@ async def test_a_seal_prefix_differing_only_in_case_is_not_skipped(
 
 
 async def test_a_lost_compare_and_set_is_still_charged(
-    keyed: tuple[MessageStore, Path], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store, _ = keyed
-    for uid in ("l-1", "l-2"):
-        await _user(store, uid)
-    _rotate_sealer(store)
-    applied: list[str] = []
-    charged: list[str] = []
+    old, new = generate_key(), generate_key()
+    path = tmp_path / "lost.db"
+    first = await MessageStore.open(path, cipher=make_cipher(old, write_v2=True))
+    try:
+        for uid in ("l-1", "l-2"):
+            await _user(first, uid)
+            await first.set_totp_secret(uid, secret="JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP")
+    finally:
+        await first.close()
+    store = await MessageStore.open(path, cipher=make_cipher(new, [old], write_v2=True))
+    events: list[str] = []
 
     async def lost_write(user_id: str, change: Any, **_kwargs: Any) -> None:
         # Apply the change, as the real writer does before its compare, then lose the compare.
         record = await store._read_user_record(user_id)
         assert record is not None
-        assert change(record) is not None
-        applied.append(user_id)
+        changed = change(record)
+        # The secret was under the old key, so the change spent a re-encrypt.
+        assert changed is not None and changed.row.totp_secret != record.row.totp_secret
+        events.append(f"spent {user_id}")
 
     async def checkpoint(**_kwargs: Any) -> None:
-        charged.append("checkpoint")
+        events.append("checkpoint")
 
-    monkeypatch.setattr(store, "_write_user", lost_write)
-    monkeypatch.setattr(store, "checkpoint_cipher_invocations", checkpoint)
-    assert await store.reseal_user_records() == (0, 0)
-    assert applied == ["l-1", "l-2"]
-    assert charged == ["checkpoint"] * 2
+    try:
+        monkeypatch.setattr(store, "_write_user", lost_write)
+        monkeypatch.setattr(store, "checkpoint_cipher_invocations", checkpoint)
+        assert await store.reseal_user_records() == (0, 0)
+    finally:
+        monkeypatch.undo()
+        await store.close()
+    assert events == ["spent l-1", "checkpoint", "spent l-2", "checkpoint"]
 
 
 @pytest.mark.parametrize("cls", [PostgresStore, SqlServerStore])
