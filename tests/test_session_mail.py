@@ -247,9 +247,35 @@ def seed(
 # Sets the culture, then runs the hook in the same process so it inherits stdin and the culture.
 # The path and culture arrive by environment, because pwsh joins -Command arguments into its text.
 # The explicit exit carries the hook's code out, or run_drain's exit-0 check would prove nothing.
+#
+# MAIL_TEST_ZONE_HOURS pins the process's local zone to a fixed offset (BACKLOG #5864). .NET ignores
+# TZ on Windows, so on a Windows host at UTC every local-versus-UTC case skipped. Reflection on
+# TimeZoneInfo's private cache is the only in-process pin there. It sets both cached fields: the local
+# zone, which ConvertFrom-Json, ToUniversalTime and ToLocalTime read, and the current year's offset,
+# which DateTime.Now reads, so Get-Date agrees with the rest. The zone is built in place, so no zone
+# database is needed. It runs in a child scope, so the drain sees none of its variables. A pin that
+# cannot be applied throws, and the zone probe applies the same pin.
+_ZONE_PIN = (
+    "if ($env:MAIL_TEST_ZONE_HOURS) { & { "
+    "$instance = [Reflection.BindingFlags]'NonPublic,Instance'; "
+    "$offset = [TimeSpan]::FromHours([double]$env:MAIL_TEST_ZONE_HOURS); "
+    "$zone = [TimeZoneInfo]::CreateCustomTimeZone('mail-test-pin', $offset, 'mail-test-pin', "
+    "'mail-test-pin'); "
+    "$cache = [TimeZoneInfo].GetField('s_cachedData', [Reflection.BindingFlags]'NonPublic,Static')"
+    ".GetValue($null); "
+    "$cache.GetType().GetField('_localTimeZone', $instance).SetValue($cache, $zone); "
+    "$rule = [TimeZoneInfo].GetNestedType('OffsetAndRule', [Reflection.BindingFlags]'NonPublic'); "
+    "$any = [Reflection.BindingFlags]'NonPublic,Public,Instance'; "
+    "$year = [Activator]::CreateInstance($rule, $any, $null, "
+    "[object[]]@([DateTime]::UtcNow.Year, $offset, $null), $null); "
+    "$cache.GetType().GetField('_oneYearLocalFromUtc', $instance).SetValue($cache, $year) } }; "
+)
 _CULTURE_WRAPPER = (
-    "[Globalization.CultureInfo]::CurrentCulture = "
-    "[Globalization.CultureInfo]::GetCultureInfo($env:MAIL_TEST_CULTURE); "
+    "$ErrorActionPreference = 'Stop'; "
+    + _ZONE_PIN
+    + "if ($env:MAIL_TEST_CULTURE) { [Globalization.CultureInfo]::CurrentCulture = "
+    "[Globalization.CultureInfo]::GetCultureInfo($env:MAIL_TEST_CULTURE) }; "
+    "$ErrorActionPreference = 'Continue'; "
     "& $env:MAIL_TEST_DRAIN; exit $LASTEXITCODE"
 )
 
@@ -274,7 +300,8 @@ def run_drain(
     ``culture`` runs the hook under that CurrentCulture, through a wrapper, because a process's
     culture comes from the machine and a test cannot otherwise choose it.
 
-    ``tz`` sets the TZ variable, which moves the hook's local zone only where .NET honours it.
+    ``tz`` pins the hook's local zone, through TZ where .NET honours it and through the wrapper's
+    reflection pin where it does not, which includes Windows.
 
     The payload MUST carry ``cwd``: mail-drain.ps1:272 falls back to ``(Get-Location).Path``, so a
     payload without it would point the drain at the LIVE checkout's mail root, which is both a false
@@ -291,16 +318,20 @@ def run_drain(
         payload["session_id"] = session_id
     argv = ["pwsh", "-NoProfile", "-NonInteractive"]
     env: dict[str, str] | None = None
-    if culture is None:
+    if culture is None and tz is None:
         argv += ["-File", str(DRAIN)]
         if anchor_repo is not None:
             argv += ["-AnchorRepo", str(anchor_repo)]
     else:
-        assert anchor_repo is None, "the culture wrapper does not forward -AnchorRepo"
+        assert anchor_repo is None, "the culture and zone wrapper does not forward -AnchorRepo"
         argv += ["-Command", _CULTURE_WRAPPER]
-        env = {**os.environ, "MAIL_TEST_DRAIN": str(DRAIN), "MAIL_TEST_CULTURE": culture}
-    if tz is not None:
-        env = {**(env if env is not None else os.environ), "TZ": tz}
+        env = {**os.environ, "MAIL_TEST_DRAIN": str(DRAIN)}
+        env.pop("MAIL_TEST_CULTURE", None)
+        env.pop("MAIL_TEST_ZONE_HOURS", None)
+        if culture is not None:
+            env["MAIL_TEST_CULTURE"] = culture
+        if tz is not None:
+            env.update(_zone_env(tz))
     # run_from exists because the PAYLOAD cwd and the PROCESS cwd are separable in production and
     # must be separable here: a payload can name a directory that no longer exists, which Windows
     # refuses as a process working directory. Defaulting it to the payload keeps every other test
@@ -2641,42 +2672,83 @@ _EXPIRY_CULTURES = ["en-GB", "en-US"]
 _EXPIRY_STEM = "20260101T000000001-aaaaaa"
 
 
-# .NET honours TZ on Linux and macOS and ignores it on Windows.
+# .NET honours TZ on Linux and macOS and ignores it on Windows, so run_drain also pins the offset by
+# reflection. Nine hours from UTC, so a UTC runner reads a local-time misread too.
 _PINNED_ZONE = "Asia/Tokyo"
+# The fixed offset the reflection pin applies for each zone a test names. Tokyo keeps no daylight time.
+_ZONE_HOURS = {_PINNED_ZONE: 9, "UTC": 0}
 
 
 def _offset_stamp(hours: int) -> str:
     return (datetime.now(UTC) + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
 
 
-def _require_a_zone_away_from_utc() -> None:
-    """Skip, visibly, where a one-hour stamp cannot tell a local reading from a UTC one."""
-    offset = _effective_utc_offset_hours(_PINNED_ZONE)
-    if abs(offset) < 2:
-        pytest.skip(
-            f"host reads as UTC{offset:+g} and ignores TZ, so this cannot detect a local-time misread"
-        )
+def test_the_zone_pin_moves_the_local_zone_whatever_the_host_zone() -> None:
+    """The control that the local-versus-UTC cases run rather than fail on a Windows host at UTC.
 
-
-@functools.cache
-def _effective_utc_offset_hours(tz: str) -> float:
-    """The offset pwsh itself sees with TZ set, which is the only reading that settles the pin."""
+    UTC is the case a host already at UTC+9 would otherwise pass without the pin doing anything. The
+    second reading is the wall clock: Get-Date must agree with UtcNow under the pin, or the drain's
+    ages and stamps would be read in two zones at once.
+    """
+    assert _effective_utc_offset_hours(_PINNED_ZONE) == 9
+    assert _effective_utc_offset_hours("UTC") == 0
     proc = subprocess.run(
         [
             "pwsh",
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "[TimeZoneInfo]::Local.GetUtcOffset([DateTime]::UtcNow).TotalHours.ToString("
+            "$ErrorActionPreference = 'Stop'; "
+            + _ZONE_PIN
+            + "((Get-Date).ToUniversalTime() - [DateTime]::UtcNow).TotalSeconds.ToString("
             "[Globalization.CultureInfo]::InvariantCulture)",
         ],
         capture_output=True,
         text=True,
         timeout=TIMEOUT,
         check=True,
-        env={**os.environ, "TZ": tz},
+        env={**os.environ, **_zone_env(_PINNED_ZONE)},
+    )
+    assert abs(float(proc.stdout.strip())) < 60, proc.stdout
+
+
+def _require_a_zone_away_from_utc() -> None:
+    """Fail, never skip, where the pin did not move the zone. A skip here is what left a UTC
+    Windows runner with no local-versus-UTC coverage, since a one-hour stamp cannot tell a local
+    reading from a UTC one there."""
+    offset = _effective_utc_offset_hours(_PINNED_ZONE)
+    assert abs(offset) >= 2, f"pinned zone reads as UTC{offset:+g}; the pin did not take"
+
+
+@functools.cache
+def _effective_utc_offset_hours(tz: str) -> float:
+    """The offset pwsh itself sees under run_drain's pin, which is the only reading that settles it.
+
+    It applies the wrapper's own pin, so a pin that does not take here does not take there either.
+    """
+    proc = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$ErrorActionPreference = 'Stop'; "
+            + _ZONE_PIN
+            + "[TimeZoneInfo]::Local.GetUtcOffset([DateTime]::UtcNow).TotalHours.ToString("
+            "[Globalization.CultureInfo]::InvariantCulture)",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+        check=True,
+        env={**os.environ, **_zone_env(tz)},
     )
     return float(proc.stdout.strip())
+
+
+def _zone_env(tz: str) -> dict[str, str]:
+    """TZ for a platform that honours it, and the wrapper's pin for one that does not."""
+    return {"TZ": tz, "MAIL_TEST_ZONE_HOURS": str(_ZONE_HOURS[tz])}
 
 
 def test_the_culture_wrapper_carries_the_exit_code(tmp_path: Path) -> None:
@@ -2752,7 +2824,8 @@ def test_an_offset_stamp_is_read_as_the_instant_it_names(
 
     The two stamps cover both directions: the live one catches a host west of UTC, the dead one a
     host east of it. Within two hours of UTC neither can tell the old reader from this one, so the
-    zone is pinned where the platform honours TZ, and the test SKIPS where it still lands there.
+    zone is pinned, by TZ and by the wrapper's reflection pin, and the test fails where the pin
+    does not take.
     """
     _require_a_zone_away_from_utc()
     specs = [
@@ -2800,6 +2873,51 @@ def test_the_moved_box_count_counts_a_duplicated_stem_once(repo: Path, tmp_path:
     assert "1 message(s) wait in the box of" in text, text
 
 
+_FIRST_STEM = "20260101T000000004-aaaaaa"
+_CONTROL_STEM = "20260101T000000005-aaaaaa"
+_LIVE = "2099-01-13T00:00:00Z"
+
+
+def _foreign_message(stem: str, body: str) -> dict[str, Any]:
+    spec = _raw_message(stem, body, _LIVE)
+    message = json.loads(spec["raw"])
+    message["to"]["sessionId"] = "other-session"
+    return {"stem": stem, "raw": json.dumps(message)}
+
+
+def _drain_the_moved_box(repo: Path, tmp_path: Path) -> str:
+    """One SessionStart drain by a session pinned to the moved-into box: what that box shows."""
+    wt = Path(os.path.realpath(tmp_path)) / "moved-wt"
+    owner = str(uuid.uuid4())
+    seed_pin(repo, wt, owner)
+    return injection(run_drain(repo, cwd=wt, event="SessionStart", session_id=owner))
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        pytest.param(
+            _raw_message(_FIRST_STEM, "first, long expired", "2020-01-13T00:00:00Z"), id="expired"
+        ),
+        pytest.param(_foreign_message(_FIRST_STEM, "first, for another session"), id="foreign"),
+    ],
+)
+def test_the_moved_box_count_looks_past_a_first_file_that_leaves(
+    repo: Path, tmp_path: Path, first: dict[str, Any]
+) -> None:
+    """A guard that matches origin/main: a later live file under a stem whose first file is
+    expired, or addressed to another session, is counted with the control. The box's own drain, on
+    a pass that has not yet removed that first file, shows only the control (BACKLOG #5864)."""
+    specs = [first, _raw_message(_CONTROL_STEM, "the control", _LIVE)]
+    later = {_FIRST_STEM: _raw_message(_FIRST_STEM, "later, still live", _LIVE)["raw"]}
+    text = _moved_box_notice(repo, tmp_path, specs, later=later)
+    assert "2 message(s) wait in the box of" in text, text
+
+    shown = _drain_the_moved_box(repo, tmp_path)
+    assert "    | the control" in shown, shown
+    assert "later, still live" not in shown, shown
+
+
 def _moved_box_notice(
     repo: Path,
     tmp_path: Path,
@@ -2808,8 +2926,13 @@ def _moved_box_notice(
     culture: str | None = None,
     tz: str | None = None,
     duplicate: bool = False,
+    later: dict[str, str] | None = None,
 ) -> str:
-    """What a session pinned to ``repo`` is told about a box it moved into, seeded with ``specs``."""
+    """What a session pinned to ``repo`` is told about a box it moved into, seeded with ``specs``.
+
+    ``later`` maps a seeded stem to the raw text of a second file under that stem, named to sort
+    after the seeded one, so the seeded file is the one the delivery loop reads first.
+    """
     wt = Path(os.path.realpath(tmp_path)) / "moved-wt"
     subprocess.run(
         ["git", "-C", str(repo), "worktree", "add", "-q", "-b", wt.name, str(wt)],
@@ -2822,6 +2945,12 @@ def _moved_box_notice(
         for p in list((mail_root(repo) / "box").glob("*/inbox/*.json")):
             last = "1" if p.stem[-1] == "0" else "0"
             shutil.copy(p, p.with_name(f"{p.stem[:-1]}{last}.json"))
+    assert not (duplicate and later), "a later file would be renamed onto a duplicate"
+    for p in list((mail_root(repo) / "box").glob("*/inbox/*.json")) if later else []:
+        stem = p.stem.split("--", 1)[0]
+        if later and stem in later:
+            first = p if p.stem[-1] == "0" else p.rename(p.with_name(f"{p.stem[:-1]}0.json"))
+            first.with_name(f"{p.stem[:-1]}1.json").write_text(later[stem], encoding="utf-8")
     if age:
         _age_inbox(repo, age)
     sid = str(uuid.uuid4())
