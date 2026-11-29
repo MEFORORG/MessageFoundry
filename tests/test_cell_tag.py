@@ -1179,7 +1179,7 @@ async def test_a_planted_row_id_reaches_no_output(
                 assert "sha256" not in text and "\\u0000" not in text, text
     assert len(alerts) == 3  # control: the alert path ran for every id
     # Upper-case hex is not the store's shape either.
-    assert cell_tag._recorded_row_id("A" * 32) == NONCONFORMING_ROW_ID
+    assert cell_tag.recorded_row_id("A" * 32) == NONCONFORMING_ROW_ID
 
 
 def test_a_refused_cell_names_the_key_its_marker_names() -> None:

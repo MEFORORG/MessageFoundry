@@ -1403,3 +1403,75 @@ async def test_a_sealed_criteria_cell_on_a_keyless_store_answers_423_not_malform
     ]
     # Not drift: the store writes no tag-failed row for it.
     assert await engine.store.list_audit(action=PRESET_TAG_FAILED_ACTION) == []
+
+
+@pytest.mark.parametrize(
+    ("planted", "cause"),
+    [
+        ("{}", "MalformedCriteriaError"),
+        (
+            make_cipher(generate_key(), write_v2=True).encrypt('{"content": "SYNTH"}'),
+            "KeylessSealedCellError",
+        ),
+    ],
+    ids=["drift-alert", "error-log"],
+)
+async def test_a_planted_preset_id_reaches_no_output_but_as_the_fixed_token(
+    engine: Engine, caplog: pytest.LogCaptureFixture, planted: str, cause: str
+) -> None:
+    """BACKLOG #5523 (wave review): the layered route named the first 12 characters of a
+    caller-supplied preset id in its off-box alert, and the whole id in its logs and audit row. A
+    row planted outside the store can carry any id, SYNTH text and control characters included, as
+    the store's own rows treat it (``cell_tag.row_ref``): only an id of the store's shape appears,
+    any other as the fixed token. Control: a row of the store's shape is named by its id."""
+    pytest.importorskip("psutil")
+    from messagefoundry.api import create_app
+    from messagefoundry.store.cell_tag import NONCONFORMING_ROW_ID
+
+    bad = "SYNTH-DOE^JANE\x1b[31m\x07-MRN999\x00end"
+    service = await _user(engine, Role.OPERATOR, "op")
+    transport = httpx.ASGITransport(app=create_app(engine, auth=service))
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+        h = await _login(c, "op")
+        r = await c.post(
+            "/search/presets", json={"name": "n", "criteria": {"content": "MRN999"}}, headers=h
+        )
+        assert r.status_code == 200, r.text
+        good = r.json()["id"]
+        assert isinstance(engine.store, MessageStore)  # a SQLite engine: the raw write needs _db
+        await engine.store._db.execute(
+            "INSERT INTO search_presets (id, owner_user_id, name, criteria, created_at, updated_at)"
+            " SELECT ?, owner_user_id, 'planted', ?, created_at, updated_at"
+            " FROM search_presets WHERE id=?",
+            (bad, planted, good),
+        )
+        await engine.store._db.execute(
+            "UPDATE search_presets SET criteria=? WHERE id=?", (planted, good)
+        )
+        await engine.store._db.commit()
+        caplog.set_level(logging.INFO)
+        r = await c.get("/search/layered", params={"presets": bad}, headers=h)
+        assert r.status_code == 423, r.text
+        r = await c.get("/search/layered", params={"presets": good}, headers=h)
+        assert r.status_code == 423, r.text  # control
+    audits = await _refusal_audits(engine)
+    assert sorted(a["refused"] for a in audits) == sorted([NONCONFORMING_ROW_ID, good])
+    if cause == "MalformedCriteriaError":
+        assert _refusal_alerts(caplog, "search_presets-tag") == [
+            f"the layered search refused preset {NONCONFORMING_ROW_ID}: {cause}",
+            f"the layered search refused preset {good[:12]}: {cause}",
+        ]
+    else:
+        assert [rec.getMessage().split(":")[0] for rec in _layered_refusal_log(caplog)] == [
+            f"layered search refused preset {NONCONFORMING_ROW_ID}",
+            f"layered search refused preset {good}",
+        ]
+    # The engine's own logs only: the test client's request line echoes the URL it sent.
+    engine_logs = "\n".join(
+        rec.getMessage() for rec in caplog.records if rec.name.startswith("messagefoundry")
+    )
+    everything = engine_logs + json.dumps(
+        [dict(a) for a in await engine.store.list_audit(limit=500)]
+    )
+    for planted_text in ("SYNTH", "DOE", "MRN999", "\x1b", "\x07", "\x00"):
+        assert planted_text not in everything, planted_text

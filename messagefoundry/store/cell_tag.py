@@ -99,9 +99,11 @@ __all__ = [
     "open_tagged_cell",
     "preset_criteria_aad",
     "refused_for_key",
+    "recorded_row_id",
     "report_cell_tag_failure",
     "report_cell_tag_failures",
     "require_preset_criteria",
+    "row_ref",
     "row_tag_aad",
     "row_tag_columns",
     "withhold_message_cells",
@@ -148,16 +150,16 @@ _ROW_ID_SHAPE: Final = re.compile(r"[0-9a-f]{32}")
 NONCONFORMING_ROW_ID: Final = "<non-conforming id>"
 
 
-def _recorded_row_id(row_id: object) -> str:
+def recorded_row_id(row_id: object) -> str:
     """``row_id`` when it has the shape the store writes, else :data:`NONCONFORMING_ROW_ID`."""
     text = str(row_id)
     return text if _ROW_ID_SHAPE.fullmatch(text) else NONCONFORMING_ROW_ID
 
 
-def _row_ref(row_id: object) -> str:
+def row_ref(row_id: object) -> str:
     """The prefix of ``row_id`` an alert, a log line or the error text names, or
     :data:`NONCONFORMING_ROW_ID` for an id not of the store's shape."""
-    recorded = _recorded_row_id(row_id)
+    recorded = recorded_row_id(row_id)
     return recorded if recorded == NONCONFORMING_ROW_ID else recorded[:_ROW_REF_LEN]
 
 
@@ -267,12 +269,12 @@ class CellTagError(CipherError):
         _require_tagged_table(table)
         self.table = table
         self.column = column
-        #: The row id as :func:`_recorded_row_id` gives it, for the tag-failed audit row (BACKLOG
+        #: The row id as :func:`recorded_row_id` gives it, for the tag-failed audit row (BACKLOG
         #: #5523 item 26): the whole id when it has the store's shape, else the fixed token. Never
         #: in an alert or the error text.
-        self.row_id = _recorded_row_id(row_id)
-        #: What an alert, a log line and the error text name: :func:`_row_ref`.
-        self.row_ref = _row_ref(row_id)
+        self.row_id = recorded_row_id(row_id)
+        #: What an alert, a log line and the error text name: :func:`row_ref`.
+        self.row_ref = row_ref(row_id)
         #: A fixed-size key for the in-memory report memos only, never an output: a conforming id
         #: as is, any other id as its process-seeded hash, so a huge planted id cannot grow the
         #: memo. Every non-conforming id records as the same token, and one planted row must not
@@ -416,7 +418,8 @@ class MalformedCriteriaError(CellTagError):
     """A preset's ``criteria`` cell opens to text that is not the shape the store writes: not a JSON
     object, or an object without the keys :data:`PRESET_CRITERIA_KEYS` names (BACKLOG #5523 items 1
     and 23). A planted ``{}`` or ``{"channel_id": null}`` would otherwise read as an empty filter
-    and widen a layered search, on a keyless store too. Drift, as :class:`BlankCellError` is."""
+    and widen a layered search. The check reads the shape only, so an object that names both keys
+    still reads as a filter. Drift, as :class:`BlankCellError` is."""
 
     def _describe(self) -> str:
         return (

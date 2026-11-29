@@ -1980,8 +1980,8 @@ PRESET_REFUSAL_SUBJECT = "search_presets-refused"
 
 
 def alert_preset_refusal(sink: AlertSink, reason: str) -> None:
-    """Raise ``integrity_drift`` under :data:`PRESET_REFUSAL_SUBJECT`. The reason names a preset id
-    and an error class, never a criterion, so it carries no PHI. Never raises: an alert failure must
+    """Raise ``integrity_drift`` under :data:`PRESET_REFUSAL_SUBJECT`. The reason names a preset by
+    ``cell_tag.row_ref`` and an error class, never a criterion. Never raises: an alert failure must
     not change the refusal the route answers."""
     try:
         sink.integrity_drift(PRESET_REFUSAL_SUBJECT, reason=reason, drift_count=1)

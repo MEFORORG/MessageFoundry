@@ -5146,7 +5146,8 @@ unconditional dedicated rows (`message_view`, `message_search`) regardless, and 
 `GET /messages/{id}/responses` (`response.read`) and `GET /search/layered` (`preset.layered_search`).
 **Refused presets (BACKLOG #5523).** When `GET /search/layered` refuses a stored preset as it
 loads it, it tries to write a `preset.layered_search` row. The row names at least the number of
-presets layered, the whole preset id, the status and the cause, and the key id the cipher read
+presets layered, the preset id (the fixed token `<non-conforming id>` for an id not of the
+shape the store writes), the status and the cause, and the key id the cipher read
 from the value where it read one. A refusal row has `refused` in its detail. A refusal of the
 composed layers writes no such row. The write is best effort: a failed write does not change the
 answer, and it is logged at ERROR.
@@ -5174,7 +5175,8 @@ a store opened with no key. An AAD the code built wrong is alerted as a corrupt 
 in-process cipher when the cell's marker names a key the store holds. When the marker names a key
 the store does not hold, it is logged and not alerted, as measured; under Vault Transit it is
 logged and not alerted too. A key service
-outage answers 503 and raises no alert. The alert names a 12-character preset prefix and no key. On
+outage answers 503 and raises no alert. The alert names a 12-character prefix of a preset id of the shape the store writes, else the fixed
+token `<non-conforming id>`, and no key. On
 a store a key wrote and that is reopened with no key, the keyed audit chain refuses the route's
 row, so the only records are the route's ERROR lines and the alert.
 
