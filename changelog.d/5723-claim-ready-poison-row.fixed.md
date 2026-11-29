@@ -15,8 +15,10 @@
   re-pends it.
   Each case writes an ERROR line with the row id, the error's type and where it was raised. The
   claim still raises the first such error when none of its rows opened; when healthy rows come
-  back with it, the ERROR line is the only signal. When that fallback reports the row's tag
-  failure, an error the report's alert step raises is contained to the claim: one of a
-  `PROGRAMMING_ERRORS` type is named by its type on an ERROR line, and any other is logged by
-  its type and swallowed. Every other caller of the tag-failure report still lets an alert-step
-  error propagate. (`BACKLOG #5723`)
+  back with it, the ERROR line is the only signal. That includes an error the alert step of the
+  claim's own tag-failure report raises: the report lets it propagate, as before, and the claim
+  then settles that row alone like any other. When the fallback reports the row's tag failure,
+  an error its alert step raises is contained there: one of a `PROGRAMMING_ERRORS` type is named
+  by its built-in type on an ERROR line, and any other is logged by its type and swallowed.
+  Every other caller of the tag-failure report still lets an alert-step error propagate out of
+  it, the other claims included. (`BACKLOG #5723`)

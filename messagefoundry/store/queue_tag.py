@@ -293,9 +293,9 @@ async def settle_unsettled_claim(
     leaves the row to the new leader and its tag failure unreported here. A row whose ``mark_failed``
     raises is reported here whether or not the claim's own report wrote an audit row for it first,
     so it can have two. This report sets ``contain_alert`` (owner ruling 2026-11-29), so an alert
-    error of a :data:`PROGRAMMING_ERRORS` type reaches the handler below as a new instance with no
-    text, and any other alert error is logged there by its type and swallowed. If this report
-    raises, an ERROR line names the row id and the error's type.
+    error of a :data:`PROGRAMMING_ERRORS` type reaches the handler below as a new instance of a
+    built-in type with no text, and the report itself logs any other alert error by its type and
+    swallows it. If this report raises, an ERROR line here names the row id and the error's type.
 
     Every other case is left as the claim's writes left it, and is not dead-lettered here. At least
     these are: an error in the open itself on PostgreSQL and SQL Server that is not a
@@ -326,7 +326,7 @@ async def settle_unsettled_claim(
         )
         return
     _log.error(
-        "claimed queue row %s does not open and its handling raised a PROGRAMMING_ERRORS error (%s at %s);"
+        "claimed queue row %s does not open and its handling raised a programming error (%s at %s);"
         " settling it through mark_failed (a no-op if it is already resolved), and the claim goes"
         " on with its other rows",
         row_id,
@@ -847,8 +847,9 @@ async def report_queue_tag_failure(
 
     An error the alert step raises propagates, unless ``contain_alert`` is set. Only
     :func:`settle_unsettled_claim` sets it (owner ruling 2026-11-29, BACKLOG #5723). Then an error
-    of a type in :data:`PROGRAMMING_ERRORS` is raised again as a new instance of its type with no
-    text, and any other is logged at ERROR by its type, with no exception text, and swallowed."""
+    of a type in :data:`PROGRAMMING_ERRORS` is raised again as a new instance, with no text, of the
+    nearest built-in type it derives from, and any other is logged at ERROR by its type, with no
+    exception text, and swallowed."""
     row_id = str(row["id"])
     ref = row_id[:_ROW_REF_LEN]
     stage = row["stage"]  # outside the try, so a missing column is not logged as the audit's
@@ -893,21 +894,24 @@ async def report_queue_tag_failure(
     if engine_fault is not None:
         # Raised outside the handler, and as a new instance, so it carries neither the alert
         # error's text nor that error on its chain. settle_unsettled_claim's callers call it
-        # outside their own handler, so no claim error lands on its __context__ either.
-        raise engine_fault
+        # outside their own handler, so no claim error lands on its __context__ either. The local
+        # is cleared on the way out, so this frame and the error's traceback make no cycle that
+        # keeps the claim frame's opened bodies alive until the GC.
+        try:
+            raise engine_fault
+        finally:
+            engine_fault = None
 
 
 def _textless(error: Exception) -> Exception:
-    """A new instance of ``error``'s type with no arguments or, when that type needs some, of the
-    first :data:`PROGRAMMING_ERRORS` type it is an instance of, so a re-raise names the type and
-    carries none of the original's text."""
-    for kind in (type(error), *PROGRAMMING_ERRORS):
-        if isinstance(error, kind):
-            try:
-                return kind()
-            except TypeError:  # a type whose constructor needs arguments: try the next one
-                pass
-    return TypeError()
+    """A new instance, with no arguments, of the nearest built-in :data:`PROGRAMMING_ERRORS` type
+    ``error`` derives from, so a re-raise names that type and carries none of the original's text.
+    Only a built-in constructor runs, never a subclass's own code, and each built-in subclass of
+    those types accepts no arguments (``tests/test_b5723_claim_ready_poison.py`` checks)."""
+    for kind in type(error).__mro__:
+        if kind.__module__ == "builtins" and issubclass(kind, PROGRAMMING_ERRORS):
+            return kind()
+    return TypeError()  # not reached for an error of a PROGRAMMING_ERRORS type
 
 
 def alert_queue_tag_failure(

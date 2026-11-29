@@ -206,21 +206,25 @@ async def test_sqlite_a_tag_failure_whose_alert_raises_writes_one_audit_row(
         await store.close()
 
 
-_ALERT_ERRORS = [
-    OSError("SYNTH"),
-    RuntimeError("SYNTH"),
-    KeyError("SYNTH"),
-    *(kind("SYNTH") for kind in queue_tag.PROGRAMMING_ERRORS),
+# Types, not instances: each test raises a fresh instance, so no traceback or __context__ one
+# test leaves on an error reaches another.
+_ALERT_ERROR_TYPES: list[type[Exception]] = [
+    OSError,
+    RuntimeError,
+    KeyError,
+    *queue_tag.PROGRAMMING_ERRORS,
 ]
 
 
-@pytest.mark.parametrize("error", _ALERT_ERRORS, ids=lambda e: type(e).__name__)
+@pytest.mark.parametrize("kind", _ALERT_ERROR_TYPES, ids=lambda k: k.__name__)
 async def test_the_report_lets_every_alert_error_propagate_by_default(
-    error: Exception, monkeypatch: pytest.MonkeyPatch
+    kind: type[Exception], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Owner ruling 2026-11-29, read narrowly: only the claim_ready settle path contains an alert
     error. Every other caller gets origin/main's report, which has no try around the alert step,
     so any error there propagates, after the audit row was attempted."""
+
+    error = kind("SYNTH")
 
     def _broken_alert(*_a: Any, **_kw: Any) -> None:
         raise error
@@ -236,29 +240,62 @@ async def test_the_report_lets_every_alert_error_propagate_by_default(
 
 
 def test_only_the_settle_path_contains_the_alert() -> None:
-    """Every call of the report in the store, on every backend, passes no ``contain_alert``,
-    except the one in ``settle_unsettled_claim``, so those callers behave as on origin/main."""
+    """Every call of the report in the engine passes no ``contain_alert``, except the one in
+    ``settle_unsettled_claim``, so those callers behave as on origin/main. A ``**kwargs`` call
+    counts as containing, and so does any other mention of the name that is not a plain call (a
+    ``functools.partial`` or an alias), so a widening cannot hide behind one."""
     import ast
 
-    root = pathlib.Path(queue_tag.__file__).parent
+    import messagefoundry
+
+    root = pathlib.Path(messagefoundry.__file__).parent
     containing: list[str] = []
     calls = 0
-    for path in sorted(root.glob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
+    for path in sorted(root.rglob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        if "report_queue_tag_failure" not in source:
+            continue
+        tree = ast.parse(source)
+        called: set[int] = set()
         for func in ast.walk(tree):
             if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             for node in ast.walk(func):
-                if (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Name)
-                    and node.func.id == "report_queue_tag_failure"
-                ):
-                    calls += 1
-                    if any(k.arg in {"contain_alert", None} for k in node.keywords):
+                if not isinstance(node, ast.Call):
+                    continue
+                target = node.func
+                name = target.id if isinstance(target, ast.Name) else getattr(target, "attr", "")
+                if name != "report_queue_tag_failure":
+                    continue
+                called.add(id(target))
+                calls += 1
+                for kw in node.keywords:
+                    off = isinstance(kw.value, ast.Constant) and kw.value.value is False
+                    if kw.arg is None or (kw.arg == "contain_alert" and not off):
                         containing.append(f"{path.name}::{func.name}")
+        for node in ast.walk(tree):
+            if id(node) in called:
+                continue
+            if (isinstance(node, ast.Name) and node.id == "report_queue_tag_failure") or (
+                isinstance(node, ast.Attribute) and node.attr == "report_queue_tag_failure"
+            ):
+                containing.append(f"{path.name}:{node.lineno} not a plain call")
     assert calls >= 9, calls  # positive control: the claim, handoff and reply-read callers
     assert containing == ["queue_tag.py::settle_unsettled_claim"], containing
+
+
+def test_every_builtin_programming_error_takes_no_arguments() -> None:
+    """``_textless`` builds the nearest built-in type with no arguments; each must allow it."""
+    import builtins
+
+    kinds = [
+        k
+        for k in vars(builtins).values()
+        if isinstance(k, type) and issubclass(k, queue_tag.PROGRAMMING_ERRORS)
+    ]
+    assert len(kinds) >= len(queue_tag.PROGRAMMING_ERRORS)
+    for kind in kinds:
+        assert kind().args == (), kind
 
 
 async def _tag_failed_store(
@@ -283,10 +320,11 @@ async def _tag_failed_store(
     return store, dest
 
 
-@pytest.mark.parametrize("error", _ALERT_ERRORS, ids=lambda e: type(e).__name__)
+@pytest.mark.parametrize("kind", _ALERT_ERROR_TYPES, ids=lambda k: k.__name__)
 async def test_sqlite_dead_letter_unopenable_lets_an_alert_error_propagate(
-    error: Exception, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    kind: type[Exception], tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    error = kind("SYNTH")
     store, dest = await _tag_failed_store(tmp_path, monkeypatch, error)
     try:
         async with store._read() as db:
@@ -300,10 +338,11 @@ async def test_sqlite_dead_letter_unopenable_lets_an_alert_error_propagate(
         await store.close()
 
 
-@pytest.mark.parametrize("error", _ALERT_ERRORS, ids=lambda e: type(e).__name__)
+@pytest.mark.parametrize("kind", _ALERT_ERROR_TYPES, ids=lambda k: k.__name__)
 async def test_sqlite_claim_next_fifo_batch_lets_an_alert_error_propagate(
-    error: Exception, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    kind: type[Exception], tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    error = kind("SYNTH")
     store, dest = await _tag_failed_store(tmp_path, monkeypatch, error)
     try:
         with pytest.raises(type(error)) as raised:
@@ -313,10 +352,11 @@ async def test_sqlite_claim_next_fifo_batch_lets_an_alert_error_propagate(
         await store.close()
 
 
-@pytest.mark.parametrize("error", _ALERT_ERRORS, ids=lambda e: type(e).__name__)
+@pytest.mark.parametrize("kind", _ALERT_ERROR_TYPES, ids=lambda k: k.__name__)
 async def test_sqlite_response_body_read_lets_an_alert_error_propagate(
-    error: Exception, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    kind: type[Exception], tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    error = kind("SYNTH")
     import messagefoundry.store.store as store_module
     from messagefoundry.store import Stage
 
@@ -343,12 +383,12 @@ async def test_sqlite_response_body_read_lets_an_alert_error_propagate(
         await store.close()
 
 
-@pytest.mark.parametrize(
-    "error", [OSError("SYNTH"), RuntimeError("SYNTH")], ids=lambda e: type(e).__name__
-)
+@pytest.mark.parametrize("kind", [OSError, RuntimeError], ids=lambda k: k.__name__)
 async def test_the_contained_report_logs_and_swallows_another_alert_error(
-    error: Exception, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    kind: type[Exception], monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    error = kind("SYNTH")
+
     def _broken_alert(*_a: Any, **_kw: Any) -> None:
         raise error
 
@@ -368,23 +408,30 @@ async def test_the_contained_report_logs_and_swallows_another_alert_error(
     assert "SYNTH" not in errors[0].getMessage() and errors[0].exc_info is None
 
 
+class _NeedsArgs(KeyError):
+    """A subclass whose own constructor fails with no arguments: never run on a re-raise."""
+
+    def __init__(self, required: str) -> None:
+        super().__init__(required)
+
+
 @pytest.mark.parametrize(
-    "error",
-    [KeyError("SYNTH"), *(kind("SYNTH") for kind in queue_tag.PROGRAMMING_ERRORS)],
-    ids=lambda e: type(e).__name__,
+    "kind", [KeyError, _NeedsArgs, *queue_tag.PROGRAMMING_ERRORS], ids=lambda k: k.__name__
 )
 async def test_the_contained_report_raises_a_programming_error_with_no_text_or_chain(
-    error: Exception, monkeypatch: pytest.MonkeyPatch
+    kind: type[Exception], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Owner ruling 2026-11-29: an error of a PROGRAMMING_ERRORS type in the alert step is raised
-    again on the settle path, as a new instance with no text and nothing on its chain."""
+    again on the settle path, as a new instance of its nearest built-in type, with no text and
+    nothing on its chain."""
+    error = kind("SYNTH")
 
     def _broken_alert(*_a: Any, **_kw: Any) -> None:
         raise error
 
     monkeypatch.setattr(queue_tag, "alert_queue_tag_failure", _broken_alert)
     sink = _Sink()
-    with pytest.raises(type(error)) as raised:
+    with pytest.raises(queue_tag.PROGRAMMING_ERRORS) as raised:
         await queue_tag.report_queue_tag_failure(
             sink,
             make_cipher(generate_key(), write_v2=True),
@@ -393,6 +440,8 @@ async def test_the_contained_report_raises_a_programming_error_with_no_text_or_c
             contain_alert=True,
         )
     assert raised.value is not error and raised.value.args == ()
+    nearest = next(k for k in kind.__mro__ if k.__module__ == "builtins")
+    assert type(raised.value) is nearest
     assert raised.value.__context__ is None and raised.value.__cause__ is None
     assert sink.audited == [QUEUE_TAG_FAILED_ACTION]
 
@@ -591,6 +640,32 @@ async def test_the_server_claim_returns_the_healthy_rows_past_a_poison_row(backe
     items = await _server_claim(backend, stub)
     assert [i.id for i in items] == healthy
     assert stub.marked == ["p0"]
+
+
+@pytest.mark.parametrize("backend", ["postgres", "sqlserver"])
+async def test_the_server_claim_settles_outside_its_handler(
+    backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """As on SQLite: the settle runs with no exception being handled, so nothing it raises
+    carries the claim's error, and its driver text, on ``__context__``."""
+    import sys
+
+    import messagefoundry.store.postgres as postgres_module
+    import messagefoundry.store.sqlserver as sqlserver_module
+
+    module = postgres_module if backend == "postgres" else sqlserver_module
+    handling: list[BaseException | None] = []
+    settle = queue_tag.settle_unsettled_claim
+
+    async def _spy(*a: Any, **kw: Any) -> None:
+        handling.append(sys.exception())
+        await settle(*a, **kw)
+
+    monkeypatch.setattr(module, "settle_unsettled_claim", _spy)
+    stub = _server_stub(backend, _rows(["h0", "p0"]), {"p0"})
+    items = await _server_claim(backend, stub)
+    assert [i.id for i in items] == ["h0"]
+    assert handling == [None]
 
 
 @pytest.mark.parametrize("backend", ["postgres", "sqlserver"])
