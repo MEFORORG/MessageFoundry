@@ -223,9 +223,10 @@ def row_matches(spec: SearchSpec, *, raw: str | None, summary: str | None) -> bo
     """Whether one candidate row matches ``spec``, given its **already-decrypted** ``raw``/``summary``.
 
     Pure (no I/O, no cipher). A field-path query on a body ``Peek.parse`` refuses (``HL7PeekError``)
-    is **no match** (tolerant — a malformed body simply doesn't satisfy ``PID-3``). Any other fault
-    raised while parsing or walking the body is not caught here, so it aborts the whole search
-    rather than skipping the row: fail-closed. A field-path query tests each segment occurrence and field repetition that
+    is **no match** (tolerant — a malformed body simply doesn't satisfy ``PID-3``). A fault in the
+    parser itself reaches here as that ``HL7PeekError``, so that row also reads as no match and the
+    search goes on. A fault raised while walking the parsed body is not caught here, so it aborts the
+    whole search rather than skipping the row: fail-closed. A field-path query tests each segment occurrence and field repetition that
     ``field_values`` can read reliably, up to :data:`MAX_FIELD_VALUES_PER_ROW` of them."""
     if spec.substring is not None:
         needle = spec.substring.casefold()
