@@ -11853,8 +11853,8 @@ class SqlServerStore(ServerCipherWalk):
         to drain others), flipping them to ``inflight`` and bumping ``attempts``. ``READPAST, UPDLOCK,
         ROWLOCK`` is the T-SQL ``FOR UPDATE SKIP LOCKED`` analog so concurrent workers skip rather than
         block or double-claim. An undecryptable payload is dead-lettered and dropped (poison-row
-        containment), not raised. A row whose open or its settling raises any other error is
-        settled alone, as the base protocol says (BACKLOG #5723)."""
+        containment), not raised. A row whose open or its settling raises an engine error or
+        another ``CipherError`` is settled alone, as the base protocol says (BACKLOG #5723)."""
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", "next_attempt_at<=?"]
         filters: list[Any] = [stage, OutboxStatus.PENDING.value, now]
