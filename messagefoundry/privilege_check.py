@@ -55,6 +55,7 @@ from messagefoundry.store.privilege import (
     preflight_outcome,
     refusal_reason,
 )
+from messagefoundry.store.token_renewal_rule import renew_self_needed
 from messagefoundry.terminal_text import escape_for_terminal
 
 if TYPE_CHECKING:
@@ -308,9 +309,9 @@ def vault_consumers(settings: ServiceSettings) -> list[VaultConsumer]:
                 "store Transit cipher (token in MEFOR_STORE_VAULT_TOKEN)",
                 "read on transit/keys/<data key> and transit/keys/<audit key>; update on "
                 "transit/encrypt/<data key>, transit/decrypt/<data key>, transit/hmac/<audit key> "
-                "and transit/verify/<audit key>; update on auth/token/renew-self when the token is "
-                "renewable and has a TTL, for the cipher's token renewal (BACKLOG #5609), which "
-                "also reads lookup-self; " + _SELF_READ_GRANT,
+                "and transit/verify/<audit key>; update on auth/token/renew-self for the "
+                "cipher's token renewal, at least when the token has a TTL (BACKLOG #5609), "
+                "which also reads lookup-self; " + _SELF_READ_GRANT,
             )
         )
     elif store.key_provider == "vault":
@@ -406,7 +407,8 @@ def vault_hop(
     serving two hops holds the union of both grants, so each hop holds more than its own least
     grant. A capability the engine needs and the token lacks is reported but is not an over-grant:
     the engine's own call would fail. ``auth/token/renew-self`` is reported as lacking only on a
-    token the lookup read as renewable with a TTL, the one token the Transit cipher renews.
+    token the Transit cipher calls it on, by the cipher's own rule
+    (:func:`~messagefoundry.store.token_renewal_rule.renew_self_needed`).
     Unobservable: any part of the reading could not be made, and no over-grant was seen.
     Over-grant wins, as it does in the exit code.
 
@@ -440,7 +442,8 @@ def vault_hop(
                 "apart from root by reading it; read the policy by hand"
             )
     # Whether the Transit cipher renews this token, so needs renew-self (BACKLOG #5609).
-    renewed = reading.renewable is True and reading.ttl is not None and reading.ttl > 0
+    # The cipher's own rule (token_renewal_rule), so this cannot pass a token it fails to renew.
+    renewed = renew_self_needed(reading.lookup_forbidden, reading.ttl, reading.renewable)
     for path, needed in reading.required.items():
         if path not in reading.capabilities:
             continue  # the probe already reports it as a problem

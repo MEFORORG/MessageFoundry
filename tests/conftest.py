@@ -538,6 +538,8 @@ def _no_transit_token_renewal_thread(monkeypatch: pytest.MonkeyPatch) -> None:
     from messagefoundry.store import crypto_transit
 
     monkeypatch.setattr(crypto_transit, "_RENEW_IN_BACKGROUND", False)
+    # A test that turns the thread on records into a map of its own, so none outlives it.
+    monkeypatch.setattr(crypto_transit, "_RENEWALS", {})
 
 
 @pytest.fixture(scope="session", autouse=True)

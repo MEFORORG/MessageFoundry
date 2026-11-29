@@ -87,6 +87,8 @@ class VaultTokenReading:
     high-entropy token gives nothing back to a reader, but it is still not shown."""
 
     looked_up: bool = False
+    #: Vault refused ``auth/token/lookup-self`` with its 403 (BACKLOG #5609).
+    lookup_forbidden: bool = False
     policies: tuple[str, ...] = ()
     ttl: int | None = None
     renewable: bool | None = None
@@ -340,6 +342,7 @@ def read_vault_token(
     from messagefoundry.config.tls_policy import InsecureHopRefused
 
     looked_up = False
+    lookup_forbidden = False
     policies: tuple[str, ...] = ()
     ttl: int | None = None
     renewable: bool | None = None
@@ -370,6 +373,9 @@ def read_vault_token(
             token_ref=token_ref,
         )
     except Exception as exc:  # Vault answered and refused, or answered in an unexpected shape
+        from messagefoundry.store.keyprovider_vault import is_vault_forbidden  # noqa: PLC0415
+
+        lookup_forbidden = is_vault_forbidden(exc)
         problems.append(_problem(f"token lookup-self failed: {why(exc)}"))
 
     from messagefoundry.store.keyprovider_vault import TRANSIT_MOUNT
@@ -399,6 +405,7 @@ def read_vault_token(
 
     return VaultTokenReading(
         looked_up=looked_up,
+        lookup_forbidden=lookup_forbidden,
         policies=policies,
         ttl=ttl,
         renewable=renewable,
