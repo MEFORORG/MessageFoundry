@@ -2748,13 +2748,17 @@ A `DatabaseRef(...)` reference sync reads a partner database too, so it gets the
   more. The driver does not cut a call in at least these cases: at `0`, on a pool the engine could
   not track, or on a driver connection that carries no timeout; the last two are logged at
   WARNING. On a driver connection with no timeout, the wall-clock bound still ends that set's
-  statement: the pass moves on. At the bound the engine cancels the statement with `SQLCancel`,
-  then discards its connection: it is closed once the abandoned call returns, never lent again.
-  A driver may ignore the cancel, so the abandoned call can still keep its connection, server
-  session and a worker thread until it returns. A set holds at most one such call: while it runs,
-  each sync of that set fails as `ReferenceStatementStillRunning` before anything is dialled, and
-  the last-good snapshot keeps serving. Two syncs of one set already running when both reach the
-  bound can each leave one, at least on a reload that overlaps a pass. The login role
+  statement, and the pass moves on.
+  **At the wall-clock bound, on any driver connection,** the engine cancels a statement still
+  running with `SQLCancel`, then discards its connection: it is closed once the abandoned call
+  returns, never lent again. A driver may ignore the cancel, so the abandoned call can still keep
+  its connection, server session and a worker thread until it returns; a cancel that never
+  returns holds them too, even after the statement has. A call abandoned at the bound, the
+  statement or its cursor close, counts against a cap of one per set, login, server and
+  database: while one runs, each sync of that set fails as `ReferenceStatementStillRunning`
+  before anything is dialled, and the last-good snapshot keeps serving. A set pointed at another
+  login, server or database is not held by it. Two syncs of one set already running when both
+  reach the bound can each leave one, at least on a reload that overlaps a pass. The login role
   probe that runs before the statement is not under the wall-clock bound; it runs at least on a
   set's first sync, after its login, server or database changes, and on each pass after a probe
   that did not run. On a pool the engine could not track, the pool
@@ -5351,7 +5355,7 @@ reading this page already applies to a file the scan never opened.
 | EMAIL (SMTP) destination | `timeout_seconds` 30 s passed to the `smtplib` constructor (covers connect and each command) | the SMTP session is closed per send | SMTP errors classified transient vs permanent | `RetryPolicy` |
 | DIRECT (S/MIME over SMTP) | `timeout_seconds` 30 s on the `smtplib` constructor | as EMAIL; key/cert material is loaded once at construction | as EMAIL, plus the send-time certificate check before anything is built or dialled: expired or not yet valid → configuration fault (`direct-cert-validity:<setting>:<bound>`), the lane stops and the queue stays under the default `credential_fault_policy` | `RetryPolicy`, except that certificate class, which stops the lane (or dead-letters under `credential_fault_policy = "dead_letter"`) |
 | DATABASE destination / poll source / `db_lookup` | `connect_timeout` 15 s (**login** timeout only, both dialects), `acquire_timeout` 30 s on the pool borrow and `statement_timeout` on each statement, 30 s on the SQL Server preset and on a generic Microsoft driver, and `0` on any other generic driver, unless set (`0` = no limit; BACKLOG #5756). For `db_lookup` there is additionally a 30 s Handler-side **result bridge** (`pipeline/wiring_runner.py::_LOOKUP_RESULT_TIMEOUT_SECONDS`) that releases the transform worker; it does **not** cancel the statement, which completes on the loop and only then releases its connection | every acquire is paired with a `pool.release()` in `finally`; the pool is closed on connection stop | an acquire expiry raises a **transient** PHI-free `DeliveryError`; SQLSTATE drives transient vs permanent | `RetryPolicy`. `db_lookup` itself is **single-shot** — it raises into the Handler |
-| Reference-set sync (`DatabaseRef`) | `connect_timeout` 15 s (**login** timeout), `acquire_timeout` 30 s on the pool borrow and `statement_timeout` 30 s on each statement call (execute, each fetch) and on the statement as a whole, at the bound *The statement timeout* states, unless set (`0` = no limit; at least the unbounded cases are listed under *The statement timeout*, in *A `DatabaseRef` statement passes the same gate, and a row ceiling*) | the connection is released and the throwaway pool closed in nested `finally` blocks | a sync error (including an acquire expiry) is logged, the AlertSink fires and the previous snapshot keeps serving | one attempt per `refresh_seconds` (default 3600) — **no inner retry** |
+| Reference-set sync (`DatabaseRef`) | `connect_timeout` 15 s (**login** timeout), `acquire_timeout` 30 s on the pool borrow and `statement_timeout` 30 s on each statement call (execute, each fetch) and on the statement as a whole, at the bound *The statement timeout* states, unless set (`0` = no limit; at least the unbounded cases are listed under *The statement timeout*, in *A `DatabaseRef` statement passes the same gate, and a row ceiling*) | the connection is released, or discarded where the wall-clock bound abandoned its statement, and the throwaway pool closed in nested `finally` blocks | a sync error (including an acquire expiry) is logged, the AlertSink fires and the previous snapshot keeps serving | one attempt per `refresh_seconds` (default 3600) — **no inner retry** |
 | Internal sources — Timer / Loopback / PassThrough | n/a — no socket, no timeout | the worker task is cooperatively cancelled on stop | n/a | n/a |
 | Engine API + `/ui` + `/ws/stats` (`[api].port`) | uvicorn defaults (the engine passes no `timeout_keep_alive`) | the ASGI lifespan calls `engine.stop()`, cancelling every worker | throttled requests get `429` + an audit row | n/a — the caller retries |
 | Reverse proxy → engine segment (`[api].trusted_proxies`) | **none the engine owns** — the proxy's timeouts govern | connection lifetime is the proxy's | operator-owned | n/a |

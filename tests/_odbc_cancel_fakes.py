@@ -83,7 +83,8 @@ class RawCursor:
 
     def cancel(self) -> None:
         """``SQLCancel``, which pyodbc runs from another thread while this cursor's call runs. A
-        connection that ``honours_cancel`` lets the held call return, then the cancel lingers in
+        connection that ``honours_cancel`` sets ``release``, which every connection on that
+        event shares, so it lets every held call return, then the cancel lingers in
         the driver for ``cancel_lingers`` seconds, a window for a close to free the handle under
         it, recorded as a use after free."""
         c = self._conn

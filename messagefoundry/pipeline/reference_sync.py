@@ -313,7 +313,7 @@ async def _load_database_source(
     posture: HopPosture | None = None,
     name: str | None = None,
     probed: set[tuple[str, ...]] | None = None,
-    abandoned: dict[str, asyncio.Future[None]] | None = None,
+    abandoned: dict[tuple[str, ...], list[asyncio.Future[None]]] | None = None,
 ) -> dict[str, Any]:
     """Materialize a SQL-backed reference source (ADR 0006 increment 2) into ``{key: value}``.
 
@@ -353,10 +353,11 @@ async def _load_database_source(
     **A statement past its wall-clock bound is cancelled, then its connection discarded** (BACKLOG
     #5891, decided under the owner's delegation of 2026-11-29). The cancel is ``SQLCancel``, which
     a driver may ignore; the discard closes the connection once the abandoned call returns, and
-    never lends it again. ``abandoned`` caps such calls at one per set: it holds, by set name, the
-    future of the last call abandoned, and a sync of the set while that call has not returned is
-    refused before anything is dialled, as :class:`ReferenceStatementStillRunning`. ``None``
-    applies no cap."""
+    never lends it again. ``abandoned`` caps such calls at one per set and login: it holds, keyed as
+    ``probed`` is, a future for each call a sync abandoned at the bound, the statement's or its
+    cursor close's, and a sync of that set while one has not returned is refused before anything is
+    dialled, as :class:`ReferenceStatementStillRunning`. Two syncs already running when both reach
+    the bound can each leave one. ``None`` applies no cap."""
     from messagefoundry.transports.database import (
         LoginRoleVerdict,
         _apply_statement_timeout,
@@ -410,21 +411,18 @@ async def _load_database_source(
     acquire_timeout = reference_acquire_timeout(settings)
     limit = reference_max_rows(settings)  # BACKLOG #2617, read early for the same reason
     statement_timeout = reference_statement_timeout(settings)  # read early for the same reason
+    # What names the set and its login, never the password, so the remembered key holds no
+    # credential; a set re-pointed at another login, server or database is a new key.
+    probe_key = (str(name),) + tuple(str(settings.get(k, "")) for k in _LOGIN_KEYS)
     # BACKLOG #5891: at most one abandoned call per set. Read before the pool is made, so a refusal
     # dials nothing and opens no second session beside the one still running.
-    held_key = str(name)
     if abandoned is not None:
-        prior = abandoned.get(held_key)
-        if (
-            prior is not None
-            and not prior.done()
-            and prior.get_loop() is asyncio.get_running_loop()
-        ):
+        _prune_abandoned(abandoned)
+        if probe_key in abandoned:
             raise ReferenceStatementStillRunning(
-                f"{where}the statement an earlier sync abandoned at statement_timeout="
+                f"{where}a call an earlier sync abandoned at statement_timeout="
                 f"{statement_timeout}s has not returned; not synced until it does"
             )
-        abandoned.pop(held_key, None)  # returned, or from a loop that is gone
     pool = await _make_pool(
         dsn,
         count_setting(
@@ -438,8 +436,6 @@ async def _load_database_source(
     # *The statement timeout*; the wall-clock half is the deadline below (BACKLOG #5891).
     _bound_statements(pool, statement_timeout)
     try:
-        # What names the login, never the password, so the remembered key holds no credential.
-        probe_key = (str(name),) + tuple(str(settings.get(k, "")) for k in _LOGIN_KEYS)
         if probed is None or probe_key not in probed:
             reading = await probe_login_roles(
                 pool,
@@ -526,13 +522,15 @@ async def _load_database_source(
                     # bound where the pool is tracked (docs/CONNECTIONS.md, *The statement
                     # timeout*, names where it is not).
                     await _close_and_release(pool, conn, cur, discard=discard)
-                    if expired and abandoned is not None:
-                        settled = _settled_after_running_call(conn, pool)
-                        if settled is not None:
-                            abandoned[held_key] = settled
         except TimeoutError:
             if not deadline.expired():
                 raise
+            # Expired in the statement or in its cursor close: either way a call may still run
+            # on the connection, so it counts against the cap until it returns (BACKLOG #5891).
+            if abandoned is not None:
+                settled = _settled_after_running_call(conn, pool)
+                if settled is not None:
+                    abandoned.setdefault(probe_key, []).append(settled)
             # A deadline that fired in the close keeps the outcome the statement already had:
             # the rows it fetched, or the failure it raised.
             if outcome is None and not fetched:
@@ -549,6 +547,18 @@ async def _load_database_source(
             " narrow the statement, or raise statement_timeout on this DatabaseRef"
         )
     return _rows_to_snapshot(columns, rows, key_col, value_col, name)
+
+
+def _prune_abandoned(abandoned: dict[tuple[str, ...], list[asyncio.Future[None]]]) -> None:
+    """Drop from ``abandoned`` every call that has returned, and any future of a loop that is not
+    the running one, whose call nothing here can still wait on; then every key left empty."""
+    loop = asyncio.get_running_loop()
+    for key in list(abandoned):
+        live = [f for f in abandoned[key] if not f.done() and f.get_loop() is loop]
+        if live:
+            abandoned[key] = live
+        else:
+            del abandoned[key]
 
 
 def _rows_to_snapshot(
@@ -663,9 +673,9 @@ class ReferenceSyncRunner:
         self._unsupported: set[str] = set()
         # BACKLOG #2617: each DATABASE set's login is role-probed once per DSN, not every pass.
         self._roles_probed: set[tuple[str, ...]] = set()
-        # BACKLOG #5891: by set, the call a DATABASE sync abandoned at its wall-clock bound, until
-        # it returns; a sync of that set waits for it rather than abandon a second one.
-        self._abandoned_calls: dict[str, asyncio.Future[None]] = {}
+        # BACKLOG #5891: by set and login, the calls a DATABASE sync abandoned at its wall-clock
+        # bound, until they return; a sync of that set is refused meanwhile rather than abandon more.
+        self._abandoned_calls: dict[tuple[str, ...], list[asyncio.Future[None]]] = {}
         # BACKLOG #5892: load start order, the last start each set has written, and a per-set lock
         # held across the check and the write only, so a wedged source read holds nothing.
         self._load_sequence = 0

@@ -4289,7 +4289,8 @@ async def _close_and_release(pool: Any, conn: Any, cur: Any, *, discard: bool = 
 
 def _cancel_running_statement(conn: Any, cur: Any) -> bool:
     """Cancel the statement running on ``cur``, with ``SQLCancel``, and say whether a cancel was
-    issued (BACKLOG #5891). Never waits, and never raises.
+    started (BACKLOG #5891). Never waits for the cancel, and never raises. ``False`` does not mean
+    nothing is running (:meth:`~messagefoundry.odbc_call_gate.CallGate.cancel_running`).
 
     pyodbc 5.3.0's ``Cursor.cancel`` calls ``SQLCancel`` and is made to be called from another
     thread while that cursor's call runs; aioodbc 0.5.0's ``Cursor`` has no ``cancel`` of its own,

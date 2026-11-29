@@ -21,7 +21,7 @@ import asyncio
 import sys
 import threading
 import types
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +44,7 @@ from messagefoundry.transports import database
 from tests._odbc_cancel_fakes import USE_AFTER_FREE, WAIT, AioConn, Pool, RawConn, wait_until
 
 _EGRESS = EgressSettings(deny_by_default=False)
+_Abandoned = dict[tuple[str, ...], list[asyncio.Future[None]]]
 _REF = "SELECT r FROM ref"
 _SETTINGS: dict[str, Any] = {
     "server": "db.example",
@@ -68,11 +69,14 @@ class _ClosingPool(Pool):
         self.closed = True
 
     async def release(self, conn: AioConn) -> None:
-        self.back_closed.append(conn.closed)
+        # Recorded once the close below has ended, as aioodbc wakes a waiter only after it
+        # (the reason the BACKLOG #2394 gate arms give for their own _ClosingPool).
+        was_closed = conn.closed
         if self.closed and not conn.closed:
             await conn.close()
         else:
             await super().release(conn)
+        self.back_closed.append(was_closed)
 
     async def wait_closed(self) -> None:
         await wait_until(lambda: bool(self.back_closed))
@@ -98,12 +102,20 @@ async def rig() -> AsyncIterator[_Rig]:
         executor.shutdown(wait=True)
 
 
-def _serve(monkeypatch: pytest.MonkeyPatch, rig: _Rig, **raw_kw: Any) -> None:
+def _serve(
+    monkeypatch: pytest.MonkeyPatch,
+    rig: _Rig,
+    *,
+    blocks: Callable[[str], bool] = lambda sql: sql == _REF,
+    **raw_kw: Any,
+) -> None:
     """Stand ``aioodbc`` in, one ``_ClosingPool`` per pool the sync makes, and stand the login
-    role probe and the deadline's grace down, so the bound fires one second in."""
+    role probe and the deadline's grace down, so the bound fires one second in. The pool close's
+    tick is shortened too, so a sync ends well inside the fake's WAIT, which a held call outlasts
+    only by that margin."""
 
     async def create_pool(**_kwargs: Any) -> _ClosingPool:
-        raw = RawConn(rig.log, rig.release, rig.started, blocks=lambda sql: sql == _REF, **raw_kw)
+        raw = RawConn(rig.log, rig.release, rig.started, blocks=blocks, **raw_kw)
         pool = _ClosingPool(AioConn(raw, rig.executor))
         rig.pools.append(pool)
         return pool
@@ -117,6 +129,7 @@ def _serve(monkeypatch: pytest.MonkeyPatch, rig: _Rig, **raw_kw: Any) -> None:
     monkeypatch.setitem(sys.modules, "pyodbc", None)  # the #2049 pooling guard becomes a no-op
     monkeypatch.setattr(database, "probe_login_roles", no_probe)
     monkeypatch.setattr(reference_sync, "_DEADLINE_GRACE_S", 0.0)
+    monkeypatch.setattr(database, "_POOL_CLOSE_TIMEOUT_S", 0.1)
 
 
 async def test_an_expired_statement_is_cancelled_then_its_connection_discarded(
@@ -129,7 +142,7 @@ async def test_an_expired_statement_is_cancelled_then_its_connection_discarded(
     _serve(monkeypatch, rig, cancel_lingers=0.2)
     with pytest.raises(ReferenceStatementTimedOut):
         await asyncio.wait_for(_load_database_source(dict(_SETTINGS), _EGRESS, name="codes"), WAIT)
-    assert await wait_until(lambda: "conn.close" in rig.log), rig.log
+    assert await wait_until(lambda: bool(rig.pools[0].back_closed)), rig.log
     log = rig.log
     assert "cursor.cancel:start" in log, "no cancel was issued at the bound"
     assert log.index("cursor.cancel:start") < log.index("execute:end"), log
@@ -150,33 +163,66 @@ async def test_a_set_holds_at_most_one_abandoned_call(
     abandoned another call. Now a sync while the abandoned call runs is refused before anything
     is dialled, and the set syncs again once that call has returned."""
     _serve(monkeypatch, rig, honours_cancel=False)  # a driver that ignores SQLCancel
-    abandoned: dict[str, asyncio.Future[None]] = {}
+    abandoned: _Abandoned = {}
     with pytest.raises(ReferenceStatementTimedOut):
         await asyncio.wait_for(
             _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned),
             WAIT,
         )
     assert "execute:end" not in rig.log, "the arm is vacuous: the statement had returned"
-    assert not abandoned["codes"].done()
+    (held,) = abandoned.values()
+    assert len(held) == 1 and not held[0].done()
 
     with pytest.raises(ReferenceStatementStillRunning, match="'codes'"):
         await _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned)
     assert len(rig.pools) == 1, "a refused sync dialled a second session"
 
     rig.release.set()
-    await asyncio.wait_for(abandoned["codes"], WAIT)
+    await asyncio.wait_for(held[0], WAIT)
     assert rig.log.index("execute:end") < rig.log.index("conn.close"), rig.log
     assert (
         await _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned)
         == {}
     )
     assert len(rig.pools) == 2
-    assert "codes" not in abandoned
+    assert abandoned == {}
+
+
+async def test_a_set_pointed_elsewhere_is_not_held_by_the_old_call(
+    monkeypatch: pytest.MonkeyPatch, rig: _Rig
+) -> None:
+    """The cap is keyed by set and login, server and database, as the role probe is, so a reload
+    that re-points a set away from a source that never returns is not refused by it."""
+    _serve(monkeypatch, rig, honours_cancel=False)
+    abandoned: _Abandoned = {}
+    with pytest.raises(ReferenceStatementTimedOut):
+        await _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned)
+    rig.release.set()  # the re-pointed set's statement returns at once
+    moved = {**_SETTINGS, "server": "replica.example"}
+    assert await _load_database_source(moved, _EGRESS, name="codes", abandoned=abandoned) == {}
+    assert len(rig.pools) == 2
+
+
+async def test_a_close_abandoned_at_the_bound_counts_against_the_cap(
+    monkeypatch: pytest.MonkeyPatch, rig: _Rig
+) -> None:
+    """A statement that fetched its rows keeps them when the bound fires in its cursor close, but
+    that close may still be draining on the connection, so the set's next sync waits for it."""
+    _serve(monkeypatch, rig, blocks=lambda sql: False, block_cursor_close=True)
+    abandoned: _Abandoned = {}
+    rows = await asyncio.wait_for(
+        _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned), WAIT
+    )
+    assert rows == {}
+    assert "cursor.close:start" in rig.log and "cursor.close" not in rig.log, rig.log
+    with pytest.raises(ReferenceStatementStillRunning):
+        await _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned)
+    assert len(rig.pools) == 1
 
 
 async def test_the_cap_is_per_set(monkeypatch: pytest.MonkeyPatch, rig: _Rig) -> None:
     _serve(monkeypatch, rig, honours_cancel=False)
-    abandoned: dict[str, asyncio.Future[None]] = {}
+    abandoned: _Abandoned = {}
     with pytest.raises(ReferenceStatementTimedOut):
         await _load_database_source(dict(_SETTINGS), _EGRESS, name="codes", abandoned=abandoned)
     rig.release.set()  # the next statement returns at once; the abandoned one returns too
@@ -187,8 +233,10 @@ async def test_the_cap_is_per_set(monkeypatch: pytest.MonkeyPatch, rig: _Rig) ->
 async def test_the_runner_refuses_a_second_abandoned_call_and_keeps_the_last_good(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rig: _Rig
 ) -> None:
-    """The runner hands its own record to every DATABASE load, so the cap holds across passes."""
-    _serve(monkeypatch, rig, honours_cancel=False)
+    """The runner hands its own record to every DATABASE load, so the cap holds across passes,
+    and a refused pass leaves the set's last-good snapshot serving."""
+    hang = [False]
+    _serve(monkeypatch, rig, blocks=lambda sql: hang[0] and sql == _REF, honours_cancel=False)
     spec = ReferenceSpec(
         name="codes",
         source=DatabaseRef(
@@ -203,9 +251,13 @@ async def test_the_runner_refuses_a_second_abandoned_call_and_keeps_the_last_goo
     store = await MessageStore.open(tmp_path / "r.db")
     try:
         runner = ReferenceSyncRunner(store, lambda: [spec], ReferenceSettings(), egress=_EGRESS)
-        assert (await runner.sync_all()).failed == 1
-        assert (await runner.sync_all()).failed == 1
-        assert len(rig.pools) == 1, "the second pass dialled beside the abandoned call"
+        assert (await runner.sync_all()).synced == 1
+        good = store.reference_view()["codes"]
+        hang[0] = True
+        assert (await runner.sync_all()).failed == 1  # abandoned at the bound
+        assert (await runner.sync_all()).failed == 1  # refused: the abandoned call still runs
+        assert len(rig.pools) == 2, "the third pass dialled beside the abandoned call"
+        assert store.reference_view()["codes"] == good
     finally:
         rig.release.set()
         await store.close()

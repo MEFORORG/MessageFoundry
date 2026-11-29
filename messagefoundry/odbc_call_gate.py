@@ -265,8 +265,10 @@ class CallGate:
             return self._running
 
     def cancel_running(self, cancel: Callable[[], None]) -> bool:
-        """If a call is running, run ``cancel`` on a thread of its own, and say so. Never waits.
-        ``False`` means nothing is running, so there is nothing to cancel.
+        """If a call is running, run ``cancel`` on a thread of its own, and say whether it started.
+        Never waits for ``cancel``; only starting its thread takes the caller's time. ``False``
+        means no cancel started: nothing was running, or no thread could start, so it says
+        nothing about whether a call is running now.
 
         For ``pyodbc.Cursor.cancel`` (``SQLCancel``), which is made to be called from another thread
         while that cursor's call runs (BACKLOG #5891). The running call, as it returns, waits for
