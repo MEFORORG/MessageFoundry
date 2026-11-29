@@ -763,8 +763,7 @@ function Get-ResetText($w) {
     # last second. Floored first, so -0.4 is a passed reset rather than a rounded 0.
     $s = Get-Finite $w.seconds_to_reset
     if ($null -eq $s) { return "" }
-    $s = [math]::Floor($s)
-    if ($s -lt 0) { return "" }
+    $s = [math]::Floor($s) -as [long]; if ($null -eq $s -or $s -lt 0) { return "" }
     $m = [long][math]::Floor($s / 60)
     return ("   resets in {0}h{1:00}m" -f [math]::Floor($m / 60), ($m % 60))
 }

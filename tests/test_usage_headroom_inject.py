@@ -279,16 +279,21 @@ def reader_echoing(tmp_path: Path, seconds_to_reset: Any) -> Path:
     ("seconds_to_reset", "countdown"),
     [
         # Not numbers: -as [long] read "", " " and false as 0 and true as 1, each printed 0h00m.
-        ("", None),
-        (" ", None),
-        (False, None),
-        (True, None),
+        pytest.param("", None, id="empty-string"),
+        pytest.param(" ", None, id="blank-string"),
+        pytest.param(False, None, id="false"),
+        pytest.param(True, None, id="true"),
         # Floored, as the status line truncates: -as [long] rounded 3599.6 up to 1h00m.
-        (3599.6, "0h59m"),
+        pytest.param(3599.6, "0h59m", id="fraction-floored"),
         # A reset passed a fraction of a second ago: rounded to 0, it printed 0h00m.
-        (-0.4, None),
+        pytest.param(-0.4, None, id="just-passed"),
         # The live last second still counts down.
-        (0, "0h00m"),
+        pytest.param(0, "0h00m", id="last-second"),
+        # Not finite: json.dumps writes the bare NaN and Infinity tokens.
+        pytest.param(float("nan"), None, id="nan"),
+        pytest.param(float("inf"), None, id="infinity"),
+        # Finite but past [long]: the later [long] cast failed, and it printed 0h00m.
+        pytest.param(1e21, None, id="past-long"),
     ],
 )
 def test_the_countdown_prints_only_for_a_finite_number_of_seconds(
