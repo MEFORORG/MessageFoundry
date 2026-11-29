@@ -2702,8 +2702,7 @@ count is above `0` (vault BACKLOG #2613).
   names are the one list in `messagefoundry/engine_secrets.py`: a store key,
   `MEFOR_STORE_ENCRYPTION_KEY` or `MEFOR_STORE_ENCRYPTION_KEYS_RETIRED`, whose way in is the DPAPI
   key file ([`SERVICE.md`](SERVICE.md#protect-the-store-encryption-key-at-rest-wp-11d)) for the
-  active key and, for a retired key, the environment of each command that needs it, at least
-  `messagefoundry rotate-key`, and each
+  active key, while this page names no home in the service for a retired key, and each
   other secret-class setting, whose way in is the secrets directory that `MEFOR_SECRETS_DIRECTORY`
   names, one restricted file per setting
   ([`CONFIGURATION.md`](CONFIGURATION.md#the-secrets-directory-mefor_secrets_directory)). Every
@@ -2763,13 +2762,17 @@ count is above `0` (vault BACKLOG #2613).
   `messagefoundry security show` is a separate process, so it reports none of them, and its scope
   line says so. The reading is taken once per process: as `serve` or `supervise` starts, or at
   the first reading an app built without them takes.
-- **How to clear them:** remove each variable the entry names or counts from the registry value
-  it names, NSSM's list or the service's own `Environment` value, and from the machine-wide
-  environment. Give each value its new home, and keep an offline copy of any key, before you
-  remove the variable. For the machine-wide environment, the steps, their order and when and how
-  to confirm the move are in
-  [SERVICE.md](SERVICE.md#start--stop--status), under *To remove a variable from the
-  machine-wide environment*. Let NSSM start the interpreter directly.
+- **How to clear them:** for each variable the entry names or counts, first give its value the
+  home *What is refused* above names, and keep an offline copy of any key. For a retired store key
+  there is none in the service: what still needs one is in the `encryption_keys_retired` row of
+  [CONFIGURATION.md](CONFIGURATION.md#store--message-store--db), and it stays where it is while
+  anything there needs it. Then remove the variable from where it is set. In a service's list,
+  NSSM's `AppEnvironmentExtra` or `AppEnvironment` or the service's own `Environment` value, edit
+  the registry value as
+  [SERVICE.md](SERVICE.md#start--stop--status) says under *While a list holds a value*. In the
+  machine-wide environment, follow the steps under *To remove a variable from the machine-wide
+  environment* on the same page, in their order. Anywhere else that sets it, such as a wrapper
+  between NSSM and the engine, remove it there too.
 - **`secret_from_outside_service_lists`: another engine secret reaches the service from outside
   its lists.** An engine secret other than a store key is in the engine's own environment, the
   engine read its service's lists, and it did not read the secret there, so it came from
@@ -2779,10 +2782,8 @@ count is above `0` (vault BACKLOG #2613).
   the engine starts and names it here. One the engine does not find there, such as a
   `python.exe` wrapper's, is named here and not refused. A store key from outside the lists is named as
   `store_key_in_service_environment` and not refused. The rule each follows is stated once, in
-  the `messagefoundry/serviceenv.py` module docstring. Move it to the secrets directory and
-  remove it from where it is set. Such places include at least the machine-wide environment,
-  cleared in the order *How to clear them* gives, and a `python.exe` wrapper, cleared by letting
-  NSSM start the interpreter directly (vault BACKLOG #2595).
+  the `messagefoundry/serviceenv.py` module docstring. Clear it as *How to clear them* above says
+  (vault BACKLOG #2595).
 - **Not covered**, at least: a service host other than NSSM, an `nssm.exe` under another name,
   a variable named by a `[secrets].provider = "env"` reference, whose name only your config
   knows, unless that name starts with `MEFOR_VALUE_`, and a `MEFOR_VALUE_*` variable that
