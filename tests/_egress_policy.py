@@ -17,27 +17,25 @@ import urllib.parse
 from collections.abc import Mapping
 from typing import Any
 
-from messagefoundry.config.settings import EgressSettings, pinned_host_port
-from messagefoundry.transports.egress import http_dial_port
+from messagefoundry.config.settings import EgressSettings
+from messagefoundry.transports.egress import ech_sidecar_dialled
 from messagefoundry.transports.email import envelope_address_problem, envelope_recipients
 from messagefoundry.transports.rest import ech_sidecar_url_from_settings
 
 
 def _ech_sidecar_entries(settings: Mapping[str, Any]) -> list[str]:
-    """The ``host:port`` entry that lists this connection's ECH sidecar, at the port urllib dials,
-    or none when ``ech_egress`` is off or no entry could list the sidecar (the gate refuses that)."""
+    """The ``host:port`` entry that lists this connection's ECH sidecar, at the address the gate
+    reads it at (:func:`ech_sidecar_dialled`), or none when ``ech_egress`` is off or no entry could
+    list the sidecar (the gate refuses that)."""
     try:
         sidecar = ech_sidecar_url_from_settings(settings)
-        parts = urllib.parse.urlsplit(sidecar or "")
-        port = parts.port
     except ValueError:
         return []
-    if sidecar is None or not parts.hostname:
+    dialled = None if sidecar is None else ech_sidecar_dialled(sidecar)
+    if dialled is None:
         return []
-    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
-    entry = f"{host}:{http_dial_port(parts.scheme, port)}"
-    # A sidecar no entry could list (port 0) gets none, and the gate refuses it.
-    return [entry] if pinned_host_port(entry) is not None else []
+    host, port = dialled
+    return [f"[{host}]:{port}" if ":" in host else f"{host}:{port}"]
 
 
 def permitting(settings: Mapping[str, Any]) -> EgressSettings:

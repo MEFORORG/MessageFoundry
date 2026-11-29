@@ -138,6 +138,7 @@ from messagefoundry.remotedebug import (
 from messagefoundry.service_status import is_safe_service_name
 from messagefoundry.serviceenv import ServiceEnvPosture, service_env_loosenings
 from messagefoundry.startupcode import StartupPosture, startup_loosenings
+from messagefoundry.urlscreen import HTTP_DEFAULT_PORTS
 
 __all__ = [
     "StoreBackend",
@@ -1693,7 +1694,6 @@ _WS_ORIGIN_FORM = (
     "MEFOR_API_WS_ALLOWED_ORIGINS, comma-separated; docs/CONFIGURATION.md has the rules "
     "(BACKLOG #3764)"
 )
-_DEFAULT_PORTS = {"http": 80, "https": 443}
 # A registered name as a browser serializes it into Origin: ASCII, lower case, and no character the
 # WHATWG host parser forbids, decodes or rewrites (at least '%', '\', '<', '>', '^', '|').
 _WS_ORIGIN_HOST = re.compile(r"[a-z0-9._-]+")
@@ -1766,7 +1766,7 @@ def _check_ws_allowed_origin(entry: str, position: int) -> None:
     scheme = parts.scheme  # urlsplit lowercases the scheme, and .hostname the host
     host = parts.hostname
     if (
-        scheme not in _DEFAULT_PORTS
+        scheme not in HTTP_DEFAULT_PORTS
         or not host
         or parts.path not in ("", "/")
         # urlsplit drops an empty "?" or "#", so read the raw text for them.
@@ -1797,7 +1797,7 @@ def _check_ws_allowed_origin(entry: str, position: int) -> None:
                 f"{field} is not an IPv4 address a browser sends as written; write it as four "
                 f"decimal parts from 0 to 255 with no leading zeros: {_WS_ORIGIN_FORM}"
             )
-    suffix = "" if port is None or port == _DEFAULT_PORTS[scheme] else f":{port}"
+    suffix = "" if port is None or port == HTTP_DEFAULT_PORTS[scheme] else f":{port}"
     canonical = f"{scheme}://{host}{suffix}"
     if canonical != entry:
         # Quoting the canonical form is safe: it is built from the scheme, host and port alone.
@@ -5692,8 +5692,9 @@ def pinned_host_port(entry: str) -> tuple[str, int] | None:
     """``entry`` read as a loopback ``host:port``, or ``None`` when it is not one.
 
     The one parse ``[egress].allowed_ech_sidecar`` is validated with at load and matched with at
-    the gate, which reads the sidecar it dials back through it, so the two cannot read a host or a
-    port differently (BACKLOG #5528). It splits at the LAST ``:``, so ``[::1]:8123`` reads as a
+    the gate, which reads the host and port it dials through :func:`loopback_host_port`, this
+    parse's comparison half, so the two cannot read a host or a port differently (BACKLOG #5528).
+    It splits at the LAST ``:``, so ``[::1]:8123`` reads as a
     host and a port. The ``host[:port]`` lists have their own entry parse,
     :func:`~messagefoundry.hostlist.parse_allow_entry` (BACKLOG #5915), which differs at least in that a port is optional there. ``None`` for at
     least: no port; a port that is not 1 to 65535 in at most five ASCII digits; a host holding a
@@ -5702,30 +5703,61 @@ def pinned_host_port(entry: str) -> tuple[str, int] | None:
     machine. An IP literal is returned in :mod:`ipaddress`'s compressed form, so ``::1`` and
     ``0:0:0:0:0:0:0:1`` are one host, and an IPv4-mapped IPv6 literal as the IPv4 address it
     can reach, so ``::ffff:127.0.0.1`` and ``127.0.0.1`` are one host; a name is returned lowercased."""
-    host, _, port = entry.strip().rpartition(":")
-    host = host.strip()
+    return _read_pinned_entry(entry)[0]
+
+
+def _read_pinned_entry(entry: str) -> tuple[tuple[str, int] | None, str | None]:
+    """``entry`` read as :func:`pinned_host_port` reads it, as ``(pin, None)``, or ``(None,
+    problem)`` naming which half of it is wrong in words that quote none of it.
+
+    The one parse behind both :func:`pinned_host_port` and the load refusal (BACKLOG #5528 item
+    14), so the refusal's reason cannot drift from what the parse refused. It splits at the last
+    ``:``; ASCII whitespace around the host and around the port is dropped alike (item 22), and a
+    non-ASCII space such as U+00A0 is kept, so the entry is refused rather than read unseen."""
+    host, _, port = entry.strip(string.whitespace).rpartition(":")
+    host, port = host.strip(string.whitespace), port.strip(string.whitespace)
+    # The length cap first: int() refuses a string of more than 4300 digits with its own error.
+    number = int(port) if port.isascii() and port.isdigit() and len(port) <= 5 else 0
+    if not 1 <= number <= 65535:
+        return None, (
+            "names no port from 1 to 65535 after its last ':'; an entry with no port is refused "
+            "rather than read as any port"
+        )
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]
         if ":" not in host:
-            return None
+            return None, "puts a host that is not an IPv6 address in brackets"
     elif ":" in host:
-        return None
-    # The length cap first: int() refuses a string of more than 4300 digits with its own error.
-    if not (port.isascii() and port.isdigit()) or len(port) > 5:
-        return None
-    number = int(port)
+        return None, (
+            "has a ':' in its host, which is either an IPv6 address written without brackets "
+            "or a URL"
+        )
+    pin = loopback_host_port(host, number)
+    if pin is None:
+        return None, "names no host, or a host that is not this machine's loopback"
+    return pin, None
+
+
+def loopback_host_port(host: str, port: int) -> tuple[str, int] | None:
+    """``host`` and ``port`` in the form :func:`pinned_host_port` returns, or ``None`` when the
+    host is not one the sidecar resolver accepts or the port is not 1 to 65535.
+
+    The comparison half of :func:`pinned_host_port`, for a host and port already read apart, such
+    as a URL's ``hostname`` and the port urllib dials: the ``[egress].allowed_ech_sidecar`` gate
+    reads the sidecar through it rather than formatting ``host:port`` and parsing that back
+    (BACKLOG #5528 items 18 and 23). ``host`` is unbracketed."""
     # A '%' is refused: urlsplit keeps an IPv6 zone ID still encoded, and urllib decodes it before
     # it dials, so `[::1%31]` would compare as one host here and be dialled as `::11`.
-    if "%" in host or not 1 <= number <= 65535 or not is_loopback_hop_host(host):
+    if "%" in host or not 1 <= port <= 65535 or not is_loopback_hop_host(host):
         return None
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
-        return host.lower(), number
+        return host.lower(), port
     # An IPv4-mapped IPv6 address can reach no listener but its IPv4 address, so it compares as
     # that (BACKLOG #5528).
     mapped = address.ipv4_mapped if isinstance(address, ipaddress.IPv6Address) else None
-    return (mapped or address).compressed, number
+    return (mapped or address).compressed, port
 
 
 class EgressSettings(_Section):
@@ -6005,16 +6037,18 @@ class EgressSettings(_Section):
         env form drops blank items before this runs, so the position skips blanks in both forms."""
         cleaned: list[str] = []
         for raw in value:
-            item = raw.strip()
+            # ASCII whitespace only, as the parse strips it, so a non-ASCII space is refused.
+            item = raw.strip(string.whitespace)
             if not item:
                 continue
-            if pinned_host_port(item) is None:
+            # The parse's own reason, so the refusal says which half is wrong (#5528 item 14).
+            problem = _read_pinned_entry(item)[1]
+            if problem is not None:
                 raise ValueError(
                     f"[egress].allowed_ech_sidecar entry {len(cleaned) + 1} (counting non-blank "
-                    "entries) is not a loopback 'host:port'. "
+                    f"entries) {problem}. "
                     "Write the sidecar's loopback host and its port, such as '127.0.0.1:8123', "
-                    "'localhost:8123' or '[::1]:8123'; an entry with no port is refused rather "
-                    "than read as any port"
+                    "'localhost:8123' or '[::1]:8123'"
                 )
             cleaned.append(item)
         return cleaned
