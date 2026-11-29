@@ -875,21 +875,22 @@ def _drop_library_text_from_chain(exc: BaseException) -> None:
 
 class DicomLibraryError(Exception):
     """An exception raised on the SCU's library span that no arm classified, standing in for it
-    with only :func:`_safe_library_exc`'s text and a :class:`_LibraryCause` chain. The span is
-    mostly pydicom's and pynetdicom's calls, but an engine fault raised in it is wrapped the same
-    way, its message withheld and its class still named on the chain.
+    with only :func:`_safe_library_exc`'s text and a :class:`_LibraryCause` chain naming the raised
+    class. The span is mostly pydicom's and pynetdicom's calls, but an engine fault raised in it is
+    screened the same way: its message is kept only where it is a pinned line.
 
-    It is not a :class:`DeliveryError`, so the runner still treats the failure as an internal error,
-    as it treated the raw exception: only what is written changes. Without it, the library's text
-    would reach the store's ``last_error``, the worker's fault log and Test Connection's result
-    detail, where ``redact()`` does not recognise a refused UID."""
+    It is not a :class:`DeliveryError`, so the runner treats the failure as an internal error, and
+    its log line and alert name this class rather than the raised one. Without it, the library's
+    text would reach at least the store's ``last_error``, the worker's fault log and Test
+    Connection's result detail, where ``redact()`` does not recognise a refused UID."""
 
 
 def _call_screened(call: Callable[[], None]) -> None:
     """``call()``, with a :class:`DeliveryError` given :func:`_drop_library_text_from_chain`, a
     :class:`MemoryError` left as it is, and any other ``Exception`` re-raised as a
-    :class:`DicomLibraryError`. Keep a deploy error, such as a missing ``[dicom]`` extra, outside the
-    call: an engine fault inside it is written as the library's are, with its message withheld.
+    :class:`DicomLibraryError` carrying the raised exception's traceback, which is code. Keep a
+    deploy error, such as a missing ``[dicom]`` extra, outside the call: an engine fault inside it
+    is screened as the library's are.
 
     The new error is raised outside the ``except``, so the library's exception is not set as its
     context. That holds only while no caller up the stack is itself handling an exception, since a
@@ -905,6 +906,8 @@ def _call_screened(call: Callable[[], None]) -> None:
     except Exception as exc:  # noqa: BLE001 - a failure no arm classified; screened, not dropped
         failure = DicomLibraryError(_safe_library_exc(exc))
         failure.__cause__ = _library_cause_class(_type_name(exc))()
+        # By the builtin descriptor, as _raised_at reads it, so the class's own code does not run.
+        failure.__traceback__ = _TRACEBACK_OF.__get__(exc)
     raise failure
 
 

@@ -1618,3 +1618,35 @@ def test_a_memory_error_is_not_screened() -> None:
     # A resource fault keeps its own type, as the DICOMweb client leaves it.
     with pytest.raises(MemoryError):
         dicom_module._call_screened(_raiser(MemoryError()))
+
+
+def test_a_missing_pynetdicom_is_a_deploy_error_not_a_screened_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests._dicom_sample import make_sr_part10
+    from tests.test_dicom_scu import _scu
+
+    scu = _scu(1)
+    monkeypatch.setitem(sys.modules, "pynetdicom", None)
+    with pytest.raises(ImportError) as raised:
+        scu._store_object(make_sr_part10())
+    assert not isinstance(raised.value, dicom_module.DicomLibraryError)
+    assert "pynetdicom" in str(raised.value)  # its own text, which names the module
+
+
+async def test_an_engine_fault_in_the_span_is_screened_and_keeps_its_place(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from messagefoundry.redaction import safe_exc
+    from tests._dicom_sample import make_sr_part10
+    from tests.test_dicom_scu import _carry, _scu
+
+    scu = _scu(1)
+    monkeypatch.setattr(scu, "_build_ae", _raiser(KeyError(_UNPINNED)))
+    with pytest.raises(dicom_module.DicomLibraryError) as raised:
+        await scu.send(_carry(make_sr_part10()))
+    assert "KeyError" in safe_exc(raised.value)  # CONTROL: the class is named
+    assert _UID not in safe_exc(raised.value)
+    _assert_stands_for(raised.value.__cause__, "KeyError")
+    frames = traceback.extract_tb(raised.value.__traceback__)
+    assert "fail" in [frame.name for frame in frames]  # where it was raised, below the screen
