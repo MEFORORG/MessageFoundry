@@ -12,6 +12,7 @@ import {
   physicalLines,
   rowAfterRewrite,
   type AppliedRewrite,
+  type ApplyEdit,
   type EditMessage,
 } from "../../stepsModel";
 
@@ -55,8 +56,15 @@ class FakeEditor {
     return { rebaser: this.rebaser, readSource: () => this.text };
   }
 
-  /** The value change, applied in place on the row's line; `extraLine` simulates a line-count change. */
-  apply = async (msg: EditMessage, extraLine = false): Promise<AppliedRewrite | void> => {
+  /**
+   * The value change, applied in place on the row's line; `extraLine` simulates a line-count change.
+   * Like applyOne, it registers the write through `pend` before the document changes.
+   */
+  apply = async (
+    msg: EditMessage,
+    pend?: (write: AppliedRewrite) => void,
+    extraLine = false,
+  ): Promise<AppliedRewrite | void> => {
     // The rewrite reads the buffer sent when the edit started, as `lens rewrite` reads its stdin.
     const before = this.text;
     const gate = this.gate;
@@ -75,6 +83,7 @@ class FakeEditor {
       sent.splice(msg.lineStart, 0, "    # wrapped");
     }
     const after = sent.join("\n");
+    pend?.({ before, after });
     this.text = after;
     this.applied.push(String(msg.value));
     return { before, after };
@@ -138,7 +147,7 @@ suite("Steps edit -- an edit on a rewritten row carries its expectSrc over (BACK
     const ed = new FakeEditor(source());
     const guard = new EditLoopGuard();
     ed.hold();
-    const apply = (m: EditMessage): Promise<AppliedRewrite | void> => ed.apply(m, m.value === "A");
+    const apply: ApplyEdit = (m, pend) => ed.apply(m, pend, m.value === "A");
     const run1 = drainEdits(guard, edit("A"), apply, undefined, undefined, ed.rebase);
     const run2 = drainEdits(guard, edit("B"), apply, undefined, undefined, ed.rebase);
     ed.release();
@@ -150,8 +159,8 @@ suite("Steps edit -- an edit on a rewritten row carries its expectSrc over (BACK
     const ed = new FakeEditor(source());
     const guard = new EditLoopGuard();
     ed.hold();
-    const apply = async (m: EditMessage): Promise<AppliedRewrite | void> => {
-      const wrote = await ed.apply(m);
+    const apply: ApplyEdit = async (m, pend) => {
+      const wrote = await ed.apply(m, pend);
       if (m.value === "A") {
         ed.text = `${ed.text}\n# typed in a split view`;
       }
@@ -167,12 +176,12 @@ suite("Steps edit -- an edit on a rewritten row carries its expectSrc over (BACK
   test("an unexpected rejection after a recorded write latches rebasing off", async () => {
     const ed = new FakeEditor(source());
     const guard = new EditLoopGuard();
-    const apply = async (m: EditMessage): Promise<AppliedRewrite | void> => {
+    const apply: ApplyEdit = async (m, pend) => {
       if (m.value === "X") {
         guard.queue(edit("C"));
         throw new Error("applyEdit rejected");
       }
-      return ed.apply(m);
+      return ed.apply(m, pend);
     };
     ed.hold();
     const run1 = drainEdits(guard, edit("A"), apply, () => undefined, undefined, ed.rebase);
@@ -226,7 +235,7 @@ suite("Steps edit -- rowAfterRewrite and QueuedEditRebaser (BACKLOG #5943)", () 
 
   test("an edit is rebased onto the live row; one on another row, or not reading its projection, is not", () => {
     const r = fresh();
-    r.record(edit("A"), { before, after });
+    r.record(edit("A"), { before, after }, "typed");
     assert.strictEqual(r.rebase(edit("B"), () => after).expectSrc, afterRow);
     const otherRow: EditMessage = { ...edit("B"), lineStart: 4, lineEnd: 4, expectSrc: "    return msg" };
     assert.strictEqual(r.rebase(otherRow, () => after), otherRow, "an unrewritten row is already current");
@@ -236,7 +245,7 @@ suite("Steps edit -- rowAfterRewrite and QueuedEditRebaser (BACKLOG #5943)", () 
 
   test("an edit with no projection id, or one the rebaser never saw, is sent as posted", () => {
     const r = fresh();
-    r.record(edit("A"), { before, after });
+    r.record(edit("A"), { before, after }, "typed");
     const noId: EditMessage = { ...edit("B"), projection: undefined };
     assert.strictEqual(r.rebase(noId, () => after), noId);
     const unknown = edit("B", "value", `    ${ROW}`, 7);
@@ -249,8 +258,8 @@ suite("Steps edit -- rowAfterRewrite and QueuedEditRebaser (BACKLOG #5943)", () 
       { ...edit("X"), lineStart: 4, lineEnd: 4, expectSrc: "    return msg", projection: undefined },
     ]) {
       const r = fresh();
-      r.record(edit("A"), { before, after });
-      r.record(bad, { before: after, after: after.replace("    return msg", "    return None") });
+      r.record(edit("A"), { before, after }, "typed");
+      r.record(bad, { before: after, after: after.replace("    return msg", "    return None") }, "typed");
       const queued = edit("B");
       assert.strictEqual(r.rebase(queued, () => after), queued);
     }
@@ -258,11 +267,11 @@ suite("Steps edit -- rowAfterRewrite and QueuedEditRebaser (BACKLOG #5943)", () 
 
   test("a recorded write whose input is neither the chain's output nor its projection's buffer ends the chain", () => {
     const r = fresh();
-    r.record(edit("A"), { before, after });
+    r.record(edit("A"), { before, after }, "typed");
     // Something outside the recorded writes changed the buffer, then a write on another row landed.
     const gap = `${after}\n# typed`;
     const gapAfter = gap.replace("    return msg", "    return None");
-    r.record({ ...edit("Y"), lineStart: 4, lineEnd: 4, expectSrc: "    return msg" }, { before: gap, after: gapAfter });
+    r.record({ ...edit("Y"), lineStart: 4, lineEnd: 4, expectSrc: "    return msg" }, { before: gap, after: gapAfter }, "typed");
     const queued = edit("B");
     assert.strictEqual(r.rebase(queued, () => gapAfter), queued);
   });
@@ -279,18 +288,18 @@ suite("Steps edit -- rowAfterRewrite and QueuedEditRebaser (BACKLOG #5943)", () 
     const e1: EditMessage = { ...edit("E1"), lineStart: 4, lineEnd: 4, projection: 1 };
     const e1After = physicalLines(shifted);
     e1After[3] = '    msg.set("PID-5", "E1")';
-    r.record(e1, { before: shifted, after: e1After.join("\n") });
+    r.record(e1, { before: shifted, after: e1After.join("\n") }, "typed");
     const e2: EditMessage = { ...edit("E2"), lineStart: 4, lineEnd: 4, projection: 1 };
     assert.strictEqual(r.rebase(e2, () => e1After.join("\n")), e2, "E2 is sent as posted, so F7 refuses it");
   });
 
   test("an in-chain projection keeps the one before it; an older or out-of-chain one is dropped", () => {
     const r = fresh();
-    r.record(edit("A"), { before, after });
+    r.record(edit("A"), { before, after }, "typed");
     r.project(2, after); // a re-projection mid-drain, of the buffer A wrote
     assert.strictEqual(r.rebase(edit("B"), () => after).expectSrc, afterRow, "projection 1 is still kept");
     const after2 = source('msg.set("PID-5", "B")');
-    r.record(edit("B", "value", afterRow, 2), { before: after, after: after2 });
+    r.record(edit("B", "value", afterRow, 2), { before: after, after: after2 }, "typed");
     r.project(3, after2);
     const old = edit("C");
     assert.strictEqual(r.rebase(old, () => after2), old, "projection 1 is two projections back: dropped");
@@ -310,14 +319,14 @@ suite("Steps edit -- rowAfterRewrite and QueuedEditRebaser (BACKLOG #5943)", () 
     };
     r.rebase(edit("B"), read);
     assert.strictEqual(reads, 0, "nothing recorded: no buffer copy");
-    r.record(edit("A"), { before, after });
+    r.record(edit("A"), { before, after }, "typed");
     r.rebase(edit("B"), read);
     assert.strictEqual(reads, 1);
   });
 
   test("drainEdits logs a throw from the buffer read", async () => {
     const r = fresh();
-    r.record(edit("A"), { before, after });
+    r.record(edit("A"), { before, after }, "typed");
     const logged: string[] = [];
     const rebase = {
       rebaser: r,
@@ -370,7 +379,7 @@ suite("Steps edit -- rowAfterRewrite and QueuedEditRebaser (BACKLOG #5943)", () 
     ];
     for (const { thrown, log } of cases) {
       const r = fresh();
-      r.record(edit("A"), { before, after });
+      r.record(edit("A"), { before, after }, "typed");
       const guard = new EditLoopGuard();
       const sent: EditMessage[] = [];
       guard.beginEdit();
@@ -415,7 +424,8 @@ suite("Steps edit -- the provider wires the rebase (BACKLOG #5943)", () => {
     assert.ok(capture >= 0 && send > capture, "`before` is read before lens rewrite is awaited");
     assert.ok(/spec,\s*before,/.test(applyOne), "the buffer sent is `before` itself");
     const landed = applyOne.indexOf("if (!(await vscode.workspace.applyEdit(edit)))");
-    const ret = applyOne.indexOf("return { before, after: outcome.source };");
+    const ret = applyOne.indexOf("return write;");
+    assert.ok(applyOne.includes("const write = { before, after: outcome.source };"));
     assert.ok(landed >= 0 && ret > landed, "the write is returned only after applyEdit reports it landed");
   });
 
@@ -424,14 +434,14 @@ suite("Steps edit -- the provider wires the rebase (BACKLOG #5943)", () => {
     const render = src.slice(src.indexOf("const render = async"), src.indexOf("const applyOne = async"));
     const id = render.indexOf("const projection = ++projectionId;");
     const html = render.indexOf("panel.webview.html = pageHtml(");
-    const project = render.indexOf("rebaser.project(projection, source);");
+    const project = render.indexOf("rebaser.project(projection, source, at);");
     assert.ok(id >= 0 && html > id && project > html, "the id is minted, stamped, then reported");
     assert.ok(src.includes('<meta name="mf-projection" content="${projection}" />'));
-    assert.ok(/readSource: \(\) => document\.getText\(\)/.test(src.slice(src.indexOf("const applyEdit = (msg"))));
+    // The drains' rebase is defined once, between applyOne and applyEdit, and reads the live buffer.
+    const rebase = src.slice(src.indexOf("const rebase: EditRebase = {"), src.indexOf("const applyEdit = (msg"));
+    assert.ok(/readSource: \(\) => document\.getText\(\)/.test(rebase));
   });
 
-  test("both edit posts in the page echo the projection id", () => {
-    const js = read("media", "stepsWebview.js");
-    assert.strictEqual((js.match(/projection: projectionId\(\)/g) ?? []).length, 2);
-  });
+  // Every post that writes a row now echoes the id: both edit posts and the pickPath request, so the
+  // count moved from 2 to 3 with BACKLOG #5943's remainder (steps-rowsource-rebase.test.ts pins it).
 });
