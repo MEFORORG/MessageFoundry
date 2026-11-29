@@ -329,10 +329,23 @@ byte-identical behaviour (no preflight runs, no audit rows, no new settings effe
     (:func:`read_if_regular`). Only a driver file's value goes through the remote-path check before
     that stat; a ``tls_ca_file`` does not.
 
-    **Not covered**, at least, as in item 9: the driver reads the file by path, at every connect
-    its pool opens. A running lane is not stopped when its file fails a later check: its pool goes on
-    reading the file at each new connect until the lane is rebuilt, and the refused reload is the
-    only signal. Any check-then-load leaves a swap window, as for ``sslkey``. There is no pin:
+    **Each connect the lane's pool opens checks the file again** (vault BACKLOG #3090, step 7):
+    its first fill, every grow and every replacement. The pool's executor
+    (``transports.database._CaGatedExecutor``) runs :func:`refuse_lane_anchor_at_connect`, this
+    check's judgement less its store, on the worker thread right before ``pyodbc.connect``, at the
+    ``[security].enforcement`` dial the connection was built under. A file it refuses, or cannot
+    read, refuses that connect. On an outbound lane that is a ``config_fault``, as a build refusal
+    fails the lane, except a read fault the next read may not repeat (:class:`AnchorReadFault`),
+    which is retried; a ``DatabasePoll`` tries again at its next tick.
+
+    **Not covered**, at least, as in item 9: the driver reads the file by path. A connection the
+    pool already holds is not closed when its file fails a later check; it was opened on the file
+    as it was then. A connect's re-check writes no audit row and keeps no baseline, so a file
+    swapped for another that passes connects, with no ``changed`` row until the next lane check.
+    It checks only the spelling the driver is handed, as the lane check does. Any check-then-load
+    leaves a swap window, as for ``sslkey``: here it runs from the re-check's read of the file to
+    the driver's own open of it inside ``pyodbc.connect``, which comes during the TLS handshake,
+    after the dial, so it spans at least the path and ACL reads and the dial. There is no pin:
     ``odbc_params`` has no pin setting. An ``sslcapath`` CA directory, which a driver also reads
     to choose whom to trust, is not an anchor at all: no ACL, path, content or audit check covers
     it or its entries, only the remote-path check of the folder and, on Windows, the check of its
@@ -455,6 +468,23 @@ class TrustAnchorError(Exception):
         self.setting = setting
         self.fixed_text = fixed_text
         self.scope = scope
+
+
+class AnchorReadFault(TrustAnchorError):
+    """A trust anchor that could not be read, refused as :func:`_unreadable_anchor` words it, with
+    ``transient`` saying whether the next read may not repeat the fault: what
+    :func:`_transient_read_fault` counts, less any ``PermissionError``, since a file the engine is
+    denied may stay denied, and a refusal that stops the lane keeps its queue where a retry would
+    drain it. Raised by :func:`refuse_lane_anchor_at_connect`, so a connect that met such a fault
+    can be retried rather than stop its lane (vault BACKLOG #3090, step 7)."""
+
+    transient: bool = False
+
+    @classmethod
+    def of(cls, spec: AnchorSpec, exc: OSError) -> AnchorReadFault:
+        refusal = cls(str(_unreadable_anchor(spec, exc)), setting=spec.setting)
+        refusal.transient = not isinstance(exc, PermissionError) and _transient_read_fault(exc)
+        return refusal
 
 
 class AnchorSettingRefused(ValueError):
@@ -2452,9 +2482,14 @@ def database_ca_anchor_spec(
     *,
     kind: str = "outbound connection",
     label: str | None = None,
+    strict: bool = False,
 ) -> AnchorSpec | None:
     """The CA file a generic DATABASE connection hands its driver as ``odbc_params`` ``sslca``, or
     ``None`` (module item 12, vault BACKLOG #3090 step 7).
+
+    ``strict`` is the connect-time check's (:func:`refuse_lane_anchor_at_connect`): a spelling
+    whose stat fails for any reason other than a missing name raises that ``OSError``, rather than
+    reading as no file, so a fault never skips the check (:func:`_names_a_file`).
 
     ``None`` when the connection names no ``sslca``, when its driver never reads it
     (:func:`unread_ca_reason`) and the value is not refused below, and when no spelling the build
@@ -2485,6 +2520,7 @@ def database_ca_anchor_spec(
     if not files:
         return None
     from messagefoundry.transports.database import (
+        _MAX_DRIVER_CA_FILE_BYTES,
         driver_file_rule,
         driver_file_spellings,
         file_keyword_verdicts,
@@ -2517,7 +2553,7 @@ def database_ca_anchor_spec(
         # keyword, where a refusal here would be reported against tls_ca_file.
         return None
     spellings = driver_file_spellings(*ca)
-    path = next((p for p in spellings if os.path.exists(p) and not os.path.isdir(p)), None)
+    path = next((p for p in spellings if _names_a_file(p, strict=strict)), None)
     if path is None:
         return None
     return AnchorSpec(
@@ -2526,7 +2562,25 @@ def database_ca_anchor_spec(
         path,
         loads_verified_bytes=False,  # the driver reads the file by path, at each connect
         refuses_encryption_header=True,
+        # The build's own read cap, so the lane check and each connect refuse a file the build
+        # would refuse for its size, and never read more of one (vault BACKLOG #3090, step 7).
+        max_bytes=_MAX_DRIVER_CA_FILE_BYTES,
     )
+
+
+def _names_a_file(path: str, *, strict: bool) -> bool:
+    """Whether ``path`` names something other than a directory, as :func:`database_ca_anchor_spec`
+    picks a spelling. Without ``strict``, any stat failure reads as no file, as
+    ``os.path.exists`` reads it. With ``strict``, only a missing name does
+    (``FileNotFoundError``, ``NotADirectoryError``); any other ``OSError``, such as a denied stat
+    of a parent folder or a share fault, is raised."""
+    if not strict:
+        return os.path.exists(path) and not os.path.isdir(path)
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return not stat.S_ISDIR(st.st_mode)
 
 
 def outbound_anchor_spec(
@@ -2666,7 +2720,9 @@ _CONNECTION_ANCHOR_KEYS = (
 )
 
 
-def lane_anchor_spec(direction: str, name: str, settings: Mapping[str, Any]) -> AnchorSpec | None:
+def lane_anchor_spec(
+    direction: str, name: str, settings: Mapping[str, Any], *, strict: bool = False
+) -> AnchorSpec | None:
     """The dialling CA of one outbound lane, of one inbound ``Ftp`` poller, or of one
     ``FhirLookup``, or ``None``.
 
@@ -2680,7 +2736,8 @@ def lane_anchor_spec(direction: str, name: str, settings: Mapping[str, Any]) -> 
     (vault BACKLOG #3582).
 
     A generic DATABASE lane's CA is its ``odbc_params`` ``sslca`` (:func:`database_ca_anchor_spec`,
-    module item 12), under the same label. It takes no ``tls_ca_file``, so a lane has one CA."""
+    module item 12), under the same label. It takes no ``tls_ca_file``, so a lane has one CA.
+    ``strict`` is :func:`database_ca_anchor_spec`'s."""
     if direction == "fhir_lookup":
         return outbound_anchor_spec(
             name, settings, kind="fhir lookup", label=fhir_lookup_record_name(name)
@@ -2688,8 +2745,12 @@ def lane_anchor_spec(direction: str, name: str, settings: Mapping[str, Any]) -> 
     if direction == "inbound":
         kind, label = "inbound connection", inbound_record_name(name)
         spec = outbound_anchor_spec(name, settings, kind=kind, label=label)
-        return spec or database_ca_anchor_spec(name, settings, kind=kind, label=label)
-    return outbound_anchor_spec(name, settings) or database_ca_anchor_spec(name, settings)
+        return spec or database_ca_anchor_spec(
+            name, settings, kind=kind, label=label, strict=strict
+        )
+    return outbound_anchor_spec(name, settings) or database_ca_anchor_spec(
+        name, settings, strict=strict
+    )
 
 
 def registry_anchor_specs(
@@ -3270,12 +3331,9 @@ async def _preflight_checks(
             # CA the encryption-header check (module item 12): the rest of the shape check would
             # refuse a TRUSTED CERTIFICATE block its build accepts.
             try:
-                if spec.loads_verified_bytes:
-                    await to_thread_or_loop(_ANCHOR_HOP, anchor_cadata, verdict.data, spec)
-                else:
-                    pin_warning = await to_thread_or_loop(
-                        _ANCHOR_HOP, _refuse_by_path_content, verdict.data, spec
-                    )
+                pin_warning = await to_thread_or_loop(
+                    _ANCHOR_HOP, _judge_content, verdict.data, spec
+                )
             except TrustAnchorError as exc:
                 shape_error = exc
     except (OSError, ValueError) as exc:
@@ -3351,6 +3409,89 @@ async def _preflight_checks(
     if store_fault is not None:
         raise store_fault
     return verdict.fingerprint
+
+
+def _judge_content(data: bytes, spec: AnchorSpec) -> PinReason | None:
+    """The content checks an anchor takes once its pin did not fail: :func:`anchor_cadata`'s
+    shape check for a consumer that loads the checked bytes, or :func:`_refuse_by_path_content`
+    for one that reads the file again by path. Raises :class:`TrustAnchorError` for content it
+    refuses; returns a server pin's warning, or ``None``. One body for the audited preflight
+    (:func:`_preflight_checks`) and the connect-time lane check
+    (:func:`refuse_lane_anchor_at_connect`), so the two judge content alike."""
+    if spec.loads_verified_bytes:
+        anchor_cadata(data, spec)
+        return None
+    return _refuse_by_path_content(data, spec)
+
+
+def refuse_lane_anchor_at_connect(
+    direction: str,
+    name: str,
+    settings: Mapping[str, Any],
+    *,
+    enforcing: bool,
+    built_with: str | None = None,
+) -> None:
+    """The lane check's judgement of one lane's CA, for a connection the lane's pool opens after
+    the build (vault BACKLOG #3090, step 7; module item 12). The pool's executor runs it on the
+    thread that then runs ``pyodbc.connect``, just before that call, so it blocks no event loop.
+
+    It is the check :func:`make_lane_anchor_check` runs, less what needs the store: the same spec
+    (:func:`lane_anchor_spec`, which applies the build's remote-path rules again and picks the
+    spelling the driver is handed), the same read (:func:`evaluate_anchor`), the same content
+    checks (:func:`_judge_content`) and the same posture fork (:func:`_enforce_verdict`), in the
+    order :func:`_preflight_checks` runs them. ``enforcing`` is the ``[security].enforcement`` dial
+    the lane check was built with. It writes no audit row and keeps no memory, so a file swapped
+    since the build is judged afresh, not refused for having changed, and leaves no ``changed`` row.
+
+    Raises :class:`AnchorSettingRefused` where the lane check does: for a value the spec refuses,
+    and for a path the OS will not take or a pin that does not parse. It raises
+    :class:`AnchorReadFault` for a file it cannot read, so a fault never skips the check, and
+    :class:`TrustAnchorError` for a refused file. A ``MemoryError`` is raised as it is.
+
+    The spec is picked with ``strict`` (:func:`database_ca_anchor_spec`): a spelling whose stat
+    fails for any reason other than a missing name raises :class:`AnchorReadFault`. ``built_with``
+    is the ``setting`` of the spec the build found, or ``None`` when it found none: a lane whose
+    build found its CA file, and whose spec now finds none, is refused, since the file the build
+    judged is gone. A spec of ``None`` otherwise passes, at least for a missing file the build
+    did not find either, a directory, or a CA the driver never reads, as the build leaves those
+    to the driver."""
+    try:
+        spec = lane_anchor_spec(direction, name, settings, strict=True)
+    except ValueError as exc:
+        raise AnchorSettingRefused(str(exc)) from exc
+    except OSError as exc:
+        setting = built_with or f"{direction} connection '{name}' odbc_params sslca"
+        why = exc.strerror or type(exc).__name__
+        raise AnchorReadFault(
+            f"{setting}: the CA file's path could not be read to pick the file: {why}",
+            setting=setting,
+        ) from exc
+    if spec is None:
+        if built_with is not None:
+            raise AnchorReadFault(
+                f"{built_with}: no spelling names the CA file the build checked; it was moved "
+                "or removed since",
+                setting=built_with,
+            )
+        return
+    try:
+        verdict = evaluate_anchor(spec)
+    except (ValueError, TrustAnchorError) as exc:
+        # As the lane check classes them: a setting refused before the file was judged.
+        raise AnchorSettingRefused(str(exc)) from exc
+    except OSError as exc:
+        raise AnchorReadFault.of(spec, exc) from exc
+    try:
+        # The posture fork first, then the content, so the refusal raised is the preflight's.
+        # A pin that failed raises in the fork, so the content of failed bytes is never parsed.
+        _enforce_verdict(spec, verdict, enforcing=enforcing)
+        # A lane spec is never a server pin, so this returns no warning to log.
+        _judge_content(verdict.data, spec)
+    except TrustAnchorError as refusal:
+        if refusal.setting is None:
+            refusal.setting = spec.setting
+        raise
 
 
 async def run_anchor_preflight(
