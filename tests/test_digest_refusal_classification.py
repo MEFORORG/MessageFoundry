@@ -1064,8 +1064,9 @@ def test_a_fhir_lookup_with_oauth2_settings_behind_a_digest_proxy_builds() -> No
 def test_a_fhir_lookup_with_smart_and_oauth2_settings_is_refused_by_its_smart_provider(
     ec_pem: str,
 ) -> None:
-    """THE CONTROL, as on main: a FhirLookup builds its SMART provider whatever OAuth2 settings sit
-    beside it, and that provider refuses the Digest proxy when it is built. The read hop is
+    """THE CONTROL: a FhirLookup reads its SMART token hop whatever OAuth2 settings sit beside it,
+    and refuses the Digest proxy; since BACKLOG #5911 that refusal runs where the lookup's proxy
+    route is built, before its crossing is judged, rather than when the provider is. The read hop is
     loopback, because a cleartext read off this machine now refuses the SMART bearer before the
     provider is built (BACKLOG #8299 item 4)."""
     from messagefoundry.transports.smart import SmartAuthError

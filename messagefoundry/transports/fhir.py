@@ -2038,32 +2038,6 @@ def _bounded_lookup_request(url: str, headers: dict[str, str], label: str) -> No
         raise ValueError(f"{hop_name_prefix(label)}FhirLookup {exc}") from exc
 
 
-def _refuse_a_digest_proxy_on_the_smart_token_hop(
-    s: Mapping[str, Any], scheme: str, *, connection: str
-) -> None:
-    """The lookup's half of the outbounds' early token-hop refusal (BACKLOG #5911, vault #8299
-    item 5): a SMART lookup whose https token endpoint would be reached through a web proxy set
-    up for Digest is refused before any lookup reaches a hop gate, so the refusal leaves no record
-    of the proxy credential's crossing. The provider's own build refusal stays as the backstop.
-
-    A lookup builds SMART only, so OAuth2 settings beside it name no provider it builds and are
-    not read; otherwise :func:`refuse_a_digest_proxy_on_the_token_hop` would read two providers
-    and pass. Only a Digest credential pair on a proxy reaches the check, and only for an http
-    ``url``: an https one is refused by the proxy route's own Digest-over-CONNECT rule first."""
-    from messagefoundry.transports.smart import smart_auth_configured
-
-    if scheme == "https" or not smart_auth_configured(s):
-        return
-    if not (s.get("proxy_url") and s.get("proxy_user") and s.get("proxy_password")):
-        return
-    if str(s.get("proxy_auth_type") or "basic").strip().lower() != "digest":
-        return
-    from messagefoundry.transports.http_auth import refuse_a_digest_proxy_on_the_token_hop
-
-    smart_only = {k: v for k, v in s.items() if not k.startswith("oauth2_")}
-    refuse_a_digest_proxy_on_the_token_hop(smart_only, connection=connection)
-
-
 class _LookupPlan(NamedTuple):
     """What :meth:`FhirLookupExecutor._planned` settles for one lookup before any is built."""
 
@@ -2166,12 +2140,18 @@ class FhirLookupExecutor:
             smart = smart_auth_configured(s)
             # BACKLOG #112/#127/#128 (ADR 0126): per-connection forward/egress proxy for the read hop AND
             # the SMART token endpoint (None → byte-identical). Bypass resolved per target host (#128).
+            # BACKLOG #5911, vault #8299 item 5: a SMART lookup meets the outbounds' early refusal
+            # of a Digest web proxy on its https token hop, so the refusal comes before this
+            # lookup's proxy credential crossing is judged and recorded. A lookup builds SMART only,
+            # so the OAuth2 settings beside it, which name no provider it builds, are set aside;
+            # the proxy route reads only proxy_* keys and headers.
             proxy = egress_route_from_settings(
-                s,
+                {k: v for k, v in s.items() if not k.startswith("oauth2_")} if smart else s,
                 dest_scheme=scheme,
                 cleartext_accepted=lk_accepted,
                 cleartext_reason=lk_reason,
                 connection=label,
+                builds_token_hop=smart,
             )
             proxy_dest = proxy.for_host(url) if proxy is not None else None
             proxy_handlers = proxy_dest.opener_handlers() if proxy_dest is not None else ()
@@ -2260,9 +2240,9 @@ class FhirLookupExecutor:
         cls, cname: str, s: Mapping[str, Any], trust_anchor_policy: TrustAnchorPolicy | None
     ) -> _LookupPlan:
         """What this lookup's checks run before any lookup is built settle, once it passes them
-        (BACKLOG #8299 items 2, 3, 5 and 9): its base url, scheme and static headers, screened and
+        (BACKLOG #8299 items 2, 3 and 9): its base url, scheme and static headers, screened and
         bounded, its timeout, its hop declarations, the SMART settings refusals of BACKLOG #5800,
-        the SMART token hop's Digest-proxy refusal, and its read hop's trust anchor, with the #5511 chain-check refusal of an http url. At
+        and its read hop's trust anchor, with the #5511 chain-check refusal of an http url. At
         least the SMART refusals and a non-bool ``verify_tls`` name the setting and not the lookup.
         The build loop runs at least the cleartext-credential check, the #5511 refusal of an https
         url on the OS roots, and the rest of the SMART provider's checks later, so a refusal from
@@ -2321,7 +2301,6 @@ class FhirLookupExecutor:
         from messagefoundry.transports.smart import refuse_unusable_smart_settings
 
         refuse_unusable_smart_settings(s)
-        _refuse_a_digest_proxy_on_the_smart_token_hop(s, scheme, connection=label)
         anchor: TrustAnchor | None = None
         if bool_setting(s, "verify_tls", default=True):
             # #1180 (ADR 0093): the sanctioned live read-only lookup against an internal FHIR

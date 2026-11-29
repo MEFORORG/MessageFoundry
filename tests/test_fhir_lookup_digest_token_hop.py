@@ -7,6 +7,9 @@ The FHIR and REST outbounds already run this refusal early, through ``builds_tok
 lookup did not: it met the same refusal only when its SMART provider was built, after
 ``egress_route_from_settings`` had judged the proxy credential's hop and logged an accepted
 crossing for a lookup that never builds. Every key below is synthetic; nothing is dialled.
+
+The refusal runs in the build loop, so a lookup built before the refused one can still leave its
+own crossing record: that is the #5529 residual vault #8299 item 7 holds, not pinned here.
 """
 
 from __future__ import annotations
