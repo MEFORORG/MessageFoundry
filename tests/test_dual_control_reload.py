@@ -3242,7 +3242,7 @@ async def test_a_reload_whose_build_check_submit_is_refused_checks_off_the_loop(
         assert r.status_code == 200, r.text
         assert rows == []
     assert any(
-        "never began a connector build check" in rec.getMessage()
+        "never began a connector build check, so it runs on its own thread" in rec.getMessage()
         and "can't start new thread" in rec.getMessage()
         for rec in caplog.records
     ), [rec.getMessage() for rec in caplog.records]

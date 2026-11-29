@@ -15876,7 +15876,8 @@ async def _build_off_loop[T](
     and E). The build is held by a thread
     future and not by a task, so the loop's shutdown cancel, which reaches every task, cannot drop
     what it builds (Lander hold 6698688363, item 5). As in :func:`asyncio.to_thread`, the thread
-    runs in the default executor, in a copy of the caller's context.
+    runs in the default executor, in a copy of the caller's context, except on the fallback
+    below.
 
     A build the executor never began, because it refused the work at submit (shut down, a broken
     pool, or no thread it could start) or cancelled or failed it while queued, runs on a daemon
@@ -15886,7 +15887,11 @@ async def _build_off_loop[T](
     executor fault at this hop never leaves a connector unbuilt (Lander hold 6730392844, item
     3). ``run()`` never began in those cases, so nothing is built twice. A caller cancelled while
     the fallback thread builds is treated as one cancelled while a worker builds: the build
-    finishes and what it built is closed. A reload's build check
+    finishes and what it built is closed. The fallback thread is a daemon that the loop's
+    shutdown does not join, unlike the default executor's threads, so a fallback build whose
+    caller the shutdown cancels and which finishes only after its loop closed is not closed: it
+    is logged as one that may not be closed, as any abandoned build is when its loop is not
+    running. A reload's build check
     comes through here too (:meth:`RegistryRunner.build_check_off_loop`, ``what`` naming it in
     the WARNING), so it has the same fallback (Lander hold 6733221092, item 2). Some other hops
     a reload makes take it through :func:`~messagefoundry.threadhop.to_thread_or_loop`, which
@@ -15933,8 +15938,9 @@ async def _build_off_loop[T](
             built.set_exception(exc)  # a BaseException that is not an Exception passes through
             return
         # Only the executor cancels or fails ``queued`` with run() not begun, so this is never the
-        # build's own failure. The thread starts before the WARNING, and the WARNING never raises
-        # an Exception (_warn_build_fault), so a raising log filter neither leaves ``built``
+        # build's own failure. Neither the thread start (_start_build_thread) nor the WARNING
+        # (_warn_build_fault) raises an Exception, so neither a failed thread nor a raising log
+        # filter leaves ``built``
         # pending, with its caller waiting forever while it holds the reload lock, nor becomes the
         # context of a refusal the build raises; an on-loop run() is in the finally as well
         # (Lander hold 6733221092, item 1).
@@ -15977,10 +15983,17 @@ async def _build_off_loop[T](
 
 def _start_build_thread(run: Callable[[], None]) -> bool:
     """Start ``run`` on a daemon thread of its own, for a build the executor never began
-    (:func:`_build_off_loop`); ``False`` when no thread can be started."""
+    (:func:`_build_off_loop`); ``False`` when no thread can be started.
+
+    It never raises an Exception, so a thread that cannot be created, at least for lack of a
+    thread or of memory, leaves the build to run on the loop rather than stranding its caller.
+    Why no thread could start is logged, and a fault in that log line is dropped, since the
+    WARNING :func:`_warn_build_fault` gives still reports the fallback."""
     try:
         threading.Thread(target=run, name="connector-build-fallback", daemon=True).start()
-    except RuntimeError:
+    except Exception as exc:  # noqa: BLE001 - logged below; the build then runs on the loop
+        with suppress(Exception):
+            log.warning("no thread could start for a connector build: %s", safe_exc(exc))
         return False
     return True
 

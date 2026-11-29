@@ -495,7 +495,7 @@ async def test_an_engine_restart_whose_build_submit_is_refused_leaves_the_inboun
 
 async def test_a_build_the_pool_queued_before_it_failed_to_start_a_thread_is_built_once() -> None:
     """A pool can queue the work item and then raise from its thread start. The build is made on
-    the loop, so a later dequeue must build nothing, or the build would run twice and one
+    a fallback thread, so a later dequeue must build nothing, or the build would run twice and one
     connector would be built that no caller would close."""
     loop = asyncio.get_running_loop()
     runs: list[object] = []

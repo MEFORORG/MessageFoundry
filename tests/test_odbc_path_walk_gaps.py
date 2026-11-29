@@ -1405,11 +1405,25 @@ def test_hold_d_a_build_whose_loop_stopped_unclosed_logs_that_it_was_not_closed(
         loop.close()
 
 
-class _NoThread(threading.Thread):
-    """A thread that cannot start, as when the process is out of threads."""
+@pytest.mark.parametrize("fault", [RuntimeError("can't start new thread"), MemoryError()])
+def test_a_fallback_thread_that_cannot_start_is_reported_not_raised(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, fault: Exception
+) -> None:
+    """A fallback thread that cannot be created, for lack of a thread or of memory, answers
+    ``False`` so the build runs on the loop, and why is logged; it never raises, which would
+    strand the build's caller (BACKLOG #5747)."""
+    from messagefoundry.pipeline import wiring_runner
 
-    def start(self) -> None:
-        raise RuntimeError("can't start new thread")
+    class Failing(threading.Thread):
+        def start(self) -> None:
+            raise fault
+
+    ran: list[bool] = []
+    monkeypatch.setattr(threading, "Thread", Failing)
+    with caplog.at_level(logging.WARNING, logger=wiring_runner.log.name):
+        assert wiring_runner._start_build_thread(lambda: ran.append(True)) is False
+    assert ran == []
+    assert any("no thread could start" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.parametrize("threads", ["start", "none"])
@@ -1448,7 +1462,7 @@ async def test_hold_an_executor_fault_on_the_connection_test_builds_off_the_loop
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(loop, "run_in_executor", faulty)
         if threads == "none":
-            patch.setattr(threading, "Thread", _NoThread)
+            patch.setattr(wiring_runner, "_start_build_thread", lambda _run: False)
         with caplog.at_level(logging.WARNING, logger=wiring_runner.log.name):
             async with watch.ticking():
                 direction, connector = await asyncio.wait_for(
@@ -1468,12 +1482,13 @@ async def test_hold_an_executor_fault_on_the_connection_test_builds_off_the_loop
         assert any("runs on its own thread" in m for m in messages), messages
 
 
+@pytest.mark.parametrize("fault", ["refused", "cancelled"])
 async def test_a_build_on_its_fallback_thread_whose_caller_is_cancelled_is_closed(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
-    """A build the executor refused runs on a thread of its own. A caller cancelled while that
-    thread builds leaves the build to finish, and what it built goes to the abandoned-build
-    close, as a build a worker ran does (BACKLOG #5747)."""
+    """A build the executor refused at submit, or cancelled while queued, runs on a thread of its
+    own. A caller cancelled while that thread builds leaves the build to finish, and what it
+    built goes to the abandoned-build close, as a build a worker ran does (BACKLOG #5747)."""
     from messagefoundry.pipeline import wiring_runner
 
     loop = asyncio.get_running_loop()
@@ -1487,7 +1502,11 @@ async def test_a_build_on_its_fallback_thread_whose_caller_is_cancelled_is_close
         return built
 
     def refuse(_executor: object, _fn: object, *_args: object) -> Any:
-        raise RuntimeError("can't start new thread")
+        if fault == "refused":
+            raise RuntimeError("can't start new thread")
+        queued: asyncio.Future[None] = loop.create_future()
+        queued.cancel()
+        return queued
 
     def record(_loop: object, work: Any) -> None:
         handed.append(work.result())
