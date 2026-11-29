@@ -956,8 +956,8 @@ def test_a_later_whole_second_success_beats_an_older_fractional_failure(tmp_path
 
 @pytest.mark.parametrize(
     "stamp",
-    # "not a time" sorts after every digit as text, so the old string key let the failure win by
-    # accident; "-" sorts before them, so it is the garbage case that bit the old key.
+    # Two unparseable stamps, one sorting above the digits as text and one below, so the failure
+    # fails closed whichever way a text comparison would have ordered it.
     [None, "", "not a time", "-"],
     ids=["absent", "empty", "garbage", "garbage-sorting-below-digits"],
 )
@@ -1019,9 +1019,12 @@ def test_a_run_cancelled_while_queued_is_ranked_by_its_completion(tmp_path: Path
         assert _required(tmp_path, *order)["state"] == "SUCCESS"
 
 
-def test_a_failure_that_never_started_is_ranked_by_its_completion(tmp_path: Path) -> None:
-    """No startedAt, a completedAt after an older success: the failure speaks, either order. The
-    old string key read the missing start as an empty stamp, so the older success won."""
+def test_a_later_failure_with_no_start_time_does_not_lose_to_an_older_success(
+    tmp_path: Path,
+) -> None:
+    """No startedAt, a completedAt after an older success: the failure speaks, either order. Both
+    the completedAt fallback and the fail-closed tie give that answer, so this pins the outcome,
+    not which of the two produced it; the cancelled-while-queued test above pins the fallback."""
     green = {**_run("test"), "startedAt": "2026-10-22T10:00:00Z"}
     red = {
         **_run("test", "FAILURE"),
