@@ -754,14 +754,18 @@ def test_the_digest_does_not_turn_on_listing_order(
     _link_or_skip(tmp_path / folder / target, tmp_path / folder / alias)
     listed_in_order = config_fingerprint(tmp_path, strict=True)
     real_scandir = os.scandir
+    reversed_folders: list[Path] = []
 
     def reversed_scandir(path: Any = ".") -> Any:
         with real_scandir(path) as entries:
             listed = list(entries)
+        reversed_folders.append(Path(path).resolve())
         return _Listing(listed[::-1])
 
     monkeypatch.setattr(os, "scandir", reversed_scandir)
     assert config_fingerprint(tmp_path, strict=True) == listed_in_order
+    # The positive control: the reversed listing was the one the fold read, for the alias's folder.
+    assert (tmp_path / folder).resolve() in reversed_folders
 
 
 class _Listing(list[Any]):

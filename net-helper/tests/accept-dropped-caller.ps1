@@ -69,13 +69,12 @@ try {
 # since a script block has no runspace there. A null config is enough, since a turn that accepts nobody never
 # reads it.
 $configType = $assembly.GetType('MessageFoundry.NetHelper.HelperConfig', $true)
-function Invoke-ServeOne($pipe) {
+function Start-ServeOne($pipe) {
     $call = [System.Linq.Expressions.Expression]::Call($serveOne,
         [System.Linq.Expressions.Expression]::Constant($pipe, [System.IO.Pipes.NamedPipeServerStream]),
         [System.Linq.Expressions.Expression]::Constant($null, $configType))
     $turn = [System.Linq.Expressions.Expression]::Lambda([Action], $call).Compile()
-    $serving = [System.Threading.Tasks.Task]::Run($turn)
-    if (-not $serving.Wait(10000)) { throw 'a turn of the loop did not return within 10 seconds' }
+    return [System.Threading.Tasks.Task]::Run($turn)
 }
 $pipe = [System.IO.Pipes.NamedPipeServerStream]::new($name + '-turn', [System.IO.Pipes.PipeDirection]::InOut, 1,
     [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]'Asynchronous, FirstPipeInstance')
@@ -87,9 +86,13 @@ try {
     $logged = [System.IO.StringWriter]::new()
     [Console]::SetOut($logged)
     try {
-        Invoke-ServeOne $pipe
-    } catch {
-        throw "a turn of Run's loop threw after an early close, which would stop the helper: $($_.Exception.GetBaseException().Message)"
+        $serving = Start-ServeOne $pipe
+        try {
+            $returned = $serving.Wait(10000)
+        } catch {
+            throw "a turn of Run's loop threw after an early close, which would stop the helper: $($_.Exception.GetBaseException().Message)"
+        }
+        if (-not $returned) { throw 'a turn of the loop hung after an early close: it did not return within 10 seconds' }
     } finally {
         [Console]::SetOut($stdout)
     }

@@ -76,8 +76,32 @@ suite("b20031: a Win32 alias of the workspace folder is checked by link (BACKLOG
     assert.strictEqual(escapesByLink(ws, `\\\\.\\${path.join(tmp, "outside.")}`), false);
   });
 
-  test("a \\\\?\\ path keeps a trailing dot as written, so it names another folder and is not checked", () => {
-    assert.strictEqual(escapesByLink(ws, `\\\\?\\${path.join(tmp, "ws.", "out")}`), false);
+  test("a \\\\?\\ path with a trailing dot on the folder's name is refused, since an abspath drops it", () => {
+    assert.strictEqual(escapesByLink(ws, `\\\\?\\${path.join(tmp, "ws.", "out")}`), true);
+  });
+
+  test("a device path whose '..' climbs past its drive back into the folder is refused", () => {
+    const drive = ws.slice(0, 2);
+    const other = drive.toUpperCase() === "C:" ? "D:" : "C:";
+    for (const prefix of ["\\\\.\\", "//./", "\\\\?\\"]) {
+      assert.strictEqual(escapesByLink(ws, `${prefix}${other}\\..\\${path.join(ws, "plain")}`), true, prefix);
+    }
+    assert.strictEqual(escapesByLink(ws, `\\\\.\\UNC\\srv\\share\\..\\..\\..\\${path.join(ws, "out")}`), true);
+  });
+
+  test("an NTFS stream suffix on the folder's name is refused", () => {
+    for (const suffix of ["::$INDEX_ALLOCATION", ":$I30:$INDEX_ALLOCATION"]) {
+      assert.strictEqual(escapesByLink(ws, `${ws}${suffix}\\out`), true, suffix);
+    }
+  });
+
+  test("an admin share of the folder's drive is refused", () => {
+    const rest = ws.slice(3);
+    const letter = ws[0];
+    for (const server of ["localhost", "127.0.0.1", os.hostname()]) {
+      assert.strictEqual(escapesByLink(ws, `\\\\${server}\\${letter}$\\${rest}\\plain`), true, server);
+    }
+    assert.strictEqual(escapesByLink(ws, `\\\\?\\UNC\\localhost\\${letter}$\\${rest}\\out`), true);
   });
 
   test("a \\\\?\\ path that climbs with '..' is refused", () => {
