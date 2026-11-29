@@ -505,15 +505,25 @@ Two results, and the second is the one that matters:
 >
 > What changed, and what did not:
 >
-> - **The tier is OPT-IN, not a default row.** `scripts/coord/install-coordination.ps1` carries a
->   second `mail-watch.ps1` row, on `UserPromptSubmit`, with `async`, `asyncRewake` and the
->   `exit $LASTEXITCODE` wake shim. A run installs it only when `-Script mail-watch` names it; the
->   installer's header states which runs keep and strip it. The row's comment names what this arming
->   gives up against the `Stop` row, which the measurement must look for.
-> - **The old `Stop` row stays `Retired`**, so a root that still carries the `Stop` wiring has it
->   stripped on its next run.
-> - **The arming event follows the rebuild path** recorded in [SESSION-MAIL.md](../SESSION-MAIL.md):
->   `UserPromptSubmit`, which re-arms the one-shot watcher on every real turn.
+> - **The tier is OPT-IN, not a default row.** `scripts/coord/install-coordination.ps1` carries two
+>   `mail-watch.ps1` rows, on `UserPromptSubmit` and on `Stop`, each with `async`, `asyncRewake` and
+>   the `exit $LASTEXITCODE` wake shim, under their own marker. A run installs them only when
+>   `-Script mail-watch` names them; the installer's header states which runs keep and strip them.
+>   The rows' comment names what this arming costs, which the measurement must look for.
+> - **The old `Stop` row stays `Retired`**, so a root that still carries the old `Stop` wiring, under
+>   the old marker, has it stripped on its next run, and the revived `Stop` row is never stripped by it.
+> - **The arming events are both turn boundaries.** `UserPromptSubmit` follows the rebuild path
+>   recorded in [SESSION-MAIL.md](../SESSION-MAIL.md). `Stop` was added by a Manager decision under
+>   this ruling, because the ruling's purpose is the idle window and `Stop` is where it opens: it arms
+>   after every turn, a turn started by a wake included, which submits no prompt. The newest watcher
+>   for a session stands the older down, so a session holds one watcher at a time.
+>   **CORRECTED 2026-11-29:** this bullet read *"`UserPromptSubmit`, which re-arms the one-shot
+>   watcher on every real turn"*. A turn started by a wake submits no prompt, so that arming alone did
+>   not re-arm after a wake.
+> - **A wake shows and holds; it never consumes.** The watcher runs `mail-drain.ps1 -Wake`, which
+>   renders only the arrivals the watcher names under a wake frame and marks them only after the
+>   delivery is written. Each wake costs an extra model turn, whose `Stop` drain re-renders the same
+>   mail as it consumes it.
 > - **The measurement has not run.** Nothing has yet shown that a rewake wakes a session sitting
 >   idle at a prompt, with nobody typing. `scripts/coord/mail-wake-probe.ps1` states the procedure
 >   in its header. Making the row a default is a later change, made only after a pass and its wake

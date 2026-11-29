@@ -63,15 +63,15 @@ a full-budget pass, which would delay the prompt, so a `UserPromptSubmit` drain 
 them to the next `SessionStart` or `Stop`. **The `UserPromptSubmit` row is tested
 against fixture settings and fixture mail only. The end-to-end verification below predates it and does
 not cover it.** **A session that never takes a turn is still not reached**: no
-hook fires while a session sits idle with nobody typing, and the tier that tried to cover that window is
-retired on `Stop`; since 2026-11-29 it is revived as opt-in, unmeasured (see the urgent-tier paragraph
-below).
+hook fires while a session sits idle with nobody typing, and the tier that tried to cover that window had
+its old `Stop` wiring retired; since 2026-11-29 it is revived as opt-in on `UserPromptSubmit` and `Stop`,
+unmeasured (see the urgent-tier paragraph below).
 
 The coordination banner (`scripts/worktree/session-context.ps1`) is a *different* hook that shares the
 `SessionStart` event and is deliberately still absent. **Install one tier at a time with
 `-Only <event> -Script mail-drain`**: `-Only SessionStart` alone would wire the banner too.
 
-The urgent tier's `Stop` arming ([`scripts/hooks/mail-watch.ps1`](../scripts/hooks/mail-watch.ps1)) **is
+The urgent tier's old `Stop` arming ([`scripts/hooks/mail-watch.ps1`](../scripts/hooks/mail-watch.ps1)) **is
 RETIRED**, by owner ruling of 2026-10-01: the 2026-08-06 NOT WIRED decision stands. ADR 0161 holds the record, in the
 RESOLVED note under its contradiction quote; it is not restated here. Its installer row is marked
 `Retired`, so the next run of `install-coordination.ps1` strips any installed copy and never adds one,
@@ -79,9 +79,10 @@ and `-Status` names a copy that is still installed. Until a root has been re-run
 registered there. Nothing relies on it either way: no seat may rely on a notice arriving (`CLAUDE.md`
 section 5).
 **REVIVED 2026-11-29, OPT-IN (owner ruling, BACKLOG #1215).** The owner chose *"Revive it, measure
-first"*; ADR 0161's 2026-11-29 note holds the record. The installer now carries a second row for the
-tier, on `UserPromptSubmit` as the rebuild path below says, installed only when `-Script mail-watch`
-names it. The installer's header states which runs add, keep and strip it; it is not restated here.
+first"*; ADR 0161's 2026-11-29 note holds the record. The installer now carries two opt-in rows for the
+tier, on `UserPromptSubmit` as the rebuild path below says and on `Stop`, under their own marker so the
+retired row never strips them, installed only when `-Script mail-watch` names them. The installer's
+header states which runs add, keep and strip them; it is not restated here.
 **CORRECTED 2026-11-29:** this paragraph opened *"The urgent tier ... is RETIRED"*, of the whole tier. The open
 question is whether a rewake wakes a session idle at a prompt;
 [`scripts/coord/mail-wake-probe.ps1`](../scripts/coord/mail-wake-probe.ps1) states how to measure it.
@@ -775,14 +776,16 @@ behaviour is conditional on the run being interactive.
 
 ### Decided 2026-08-06: NOT wired, and the rebuild path, so it is not rediscovered
 
-**The tier is retired.** Its status, and why the installer keeps a `Retired` row for it, are stated
-once, near the top of this file and in ADR 0161's RESOLVED note. **CORRECTED 2026-10-01:** this
+**The tier's old wiring is retired, and the tier is revived as opt-in.** Its status, and why the
+installer keeps a `Retired` row beside the opt-in rows, are stated once, near the top of this file and
+in ADR 0161's RESOLVED and REVIVED notes. **CORRECTED 2026-11-29:** this paragraph opened *"The tier is
+retired."*, which stopped being true of the tier when the owner revived it. **CORRECTED 2026-10-01:** this
 paragraph used to say the tier *"is not wired and is not in the installer's wiring table"*, which was
 false from 2026-08-12, and that the default tier had not yet delivered mail in real use, which the
 receipts have since disproved. The decision stood on its other ground: nobody has measured the latency
 a second tier would cut.
-**2026-11-29:** rebuilt as an opt-in `UserPromptSubmit` row, pending the wake measurement; see the
-REVIVED note near the top of this file.
+**2026-11-29:** rebuilt as opt-in rows on `UserPromptSubmit` and `Stop`, pending the wake measurement;
+see the REVIVED note near the top of this file.
 
 **If it is ever rebuilt, arm it on `UserPromptSubmit`, not `SessionStart`.** The phantom measurement
 makes this concrete, and it fixes both objections at once:
@@ -809,9 +812,10 @@ structural argument look like it depended on a contingent observation, which wou
 reader to discard both if the count ever came back different.
 
 **CORRECTED 2026-11-29:** the re-arming bullet above is true only of turns that start with a submitted
-prompt. A turn started by a wake is not one, so it may arm no new watcher, and that is unmeasured; the
-installer's opt-in row comment names it and at least two other things this arming gives up against
-`Stop`, and `scripts/coord/mail-wake-probe.ps1` step 7 measures it. Do not read the bullet as settled.
+prompt. A turn started by a wake is not one, so `UserPromptSubmit` alone would arm no new watcher after
+a wake. The revival therefore arms on `Stop` as well, which ends every turn, woken ones included; that
+re-arming is unmeasured, and `scripts/coord/mail-wake-probe.ps1` step 7 measures it with a second probe.
+The installer's opt-in rows' comment names what the two armings cost. Do not read the bullet as settled.
 
 ---
 
