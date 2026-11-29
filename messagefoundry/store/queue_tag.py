@@ -62,6 +62,7 @@ __all__ = [
     "QUEUE_TAG_COLUMNS",
     "QUEUE_TAG_SELECT",
     "PROGRAMMING_ERRORS",
+    "CLAIM_ROW_SETTLED_ERRORS",
     "QUEUE_CORRUPT_ALERT_TABLE",
     "QUEUE_TAG_CAUSES",
     "QUEUE_TAG_FAILED_ACTION",
@@ -153,6 +154,14 @@ def set_aside_deadline(claim_now: float | None) -> float:
 #: healthy rows come back with it, and raises it only when none did (BACKLOG #5723,
 #: :func:`settle_unsettled_claim`).
 PROGRAMMING_ERRORS: Final = (AssertionError, AttributeError, LookupError, NameError, TypeError)
+
+#: The errors the unordered claim settles row by row (BACKLOG #5723): an engine error
+#: (:data:`PROGRAMMING_ERRORS`), which the owner's 2026-11-29 ruling ("Accept, narrow catch") lets
+#: it log rather than raise when healthy rows come back, and a cipher or tag fault
+#: (:class:`CipherError`, of which :class:`QueueTagError` is one), which
+#: :func:`settle_unsettled_claim` handles. Any other error propagates out of the claim, and leaves
+#: its batch ``inflight``, as before that item.
+CLAIM_ROW_SETTLED_ERRORS: Final = (*PROGRAMMING_ERRORS, CipherError)
 
 
 class QueueOpenFault(Exception):

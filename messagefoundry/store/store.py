@@ -186,6 +186,7 @@ from messagefoundry.store.metadata import (
 from messagefoundry.store.pool_metrics import PoolStatus
 from messagefoundry.store.privilege import StorePrivilegeReport, sqlite_not_applicable
 from messagefoundry.store.queue_tag import (
+    CLAIM_ROW_SETTLED_ERRORS,
     LIVE_INLINE_ROW,
     PROGRAMMING_ERRORS,
     QUEUE_TAG_COLUMNS,
@@ -16080,8 +16081,8 @@ class MessageStore:
         ``channel_id`` / ``destination_name`` scope the claim so a per-lane worker only takes its own
         rows; omitting both claims across all lanes at the stage (tests / single-dispatcher). This is
         the UNORDERED claim — it skips a backing-off row to drain others; :meth:`claim_next_fifo` is
-        the strict-order variant. A row whose open or its settling raises is settled alone, as the
-        base protocol says (BACKLOG #5723)."""
+        the strict-order variant. A row whose open or its settling raises an engine error or a
+        ``CipherError`` is settled alone, as the base protocol says (BACKLOG #5723)."""
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", "next_attempt_at<=?"]
         params: list[object] = [stage, OutboxStatus.PENDING.value, now]
@@ -16117,45 +16118,48 @@ class MessageStore:
         unsettled: Exception | None = None
         open_error: Exception | None = None
         failed: Exception | None = None
-        for row in rows:
-            open_error = failed = None
-            try:
-                try:
-                    items.append(await self._outbox_item_from_row(row))
-                except Exception as exc:
-                    open_error = exc
-                    # STANDALONE: this runs post-claim-commit; force an immediate inline commit so it
-                    # never tries to join a group batch (Hazard A — a claim's dead-letter must not
-                    # group).
-                    if await self._dead_letter_unopenable(row, exc) is not None:
-                        await self._set_aside_claimed([row], now)
-            except Exception as caught:  # noqa: BLE001 -- settled per row, raised below if nothing opened
-                failed = caught
-            if failed is not None:
-                # BACKLOG #5723: one row's failed handling must not throw away the rows already
-                # opened, nor leave the rest of the batch inflight. Standalone too (Hazard A).
-                # Settled outside the handler, so an error the settling raises does not carry
-                # this one on its __context__.
-                await settle_unsettled_claim(
-                    self,
-                    self._cipher,
-                    row,
-                    failed,
-                    open_error=open_error,
-                    dead_letter=lambda rid, err: self.mark_failed(
-                        rid, err, no_retry(), _standalone=True
-                    ),
-                )
-                if unsettled is None:
-                    unsettled = failed
         try:
+            for row in rows:
+                open_error = failed = None
+                try:
+                    try:
+                        items.append(await self._outbox_item_from_row(row))
+                    except Exception as exc:
+                        open_error = exc
+                        # STANDALONE: this runs post-claim-commit; force an immediate inline commit
+                        # so it never tries to join a group batch (Hazard A — a claim's dead-letter
+                        # must not group).
+                        if await self._dead_letter_unopenable(row, exc) is not None:
+                            await self._set_aside_claimed([row], now)
+                except CLAIM_ROW_SETTLED_ERRORS as caught:
+                    failed = caught
+                if failed is not None:
+                    # BACKLOG #5723: one row's failed handling must not throw away the rows already
+                    # opened, nor leave the rest of the batch inflight. Standalone too (Hazard A).
+                    # Settled outside the handler, so an error the settling raises does not carry
+                    # this one on its __context__.
+                    await settle_unsettled_claim(
+                        self,
+                        self._cipher,
+                        row,
+                        failed,
+                        open_error=open_error,
+                        dead_letter=lambda rid, err: self.mark_failed(
+                            rid, err, no_retry(), _standalone=True
+                        ),
+                    )
+                    if unsettled is None:
+                        unsettled = failed
             if unsettled is not None and not items:
                 raise unsettled
             return items
         finally:
             # A held error's traceback reaches this frame, whose locals hold the opened bodies, so
-            # drop the references on every exit rather than leave the cycle to the GC.
+            # drop the references on every exit, a cancellation or an error that propagates
+            # included, rather than leave the cycle to the GC. Rebinding ``items`` does not touch
+            # the list already returned.
             unsettled = open_error = failed = None
+            items = []
 
     async def _outbox_item_from_row(self, row: aiosqlite.Row) -> OutboxItem:
         """Build an :class:`OutboxItem` from a claimed queue row, dereferencing a shared body if any.
@@ -16259,7 +16263,7 @@ class MessageStore:
         ``claim_fifo_heads`` hands a fault to T17. If this write fails too,
         its error propagates out of the claim and the rows stay ``inflight`` until
         ``reset_stale_inflight`` at the next start; ``claim_ready`` contains it to the one row and
-        returns the rest (BACKLOG #5723)."""
+        returns the rest only when it is an engine error or a ``CipherError`` (BACKLOG #5723)."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
             " dead-lettered, for a reason the claim could not settle",
@@ -16421,8 +16425,9 @@ class MessageStore:
         stalls the lane and never reorders the surviving tail), as :meth:`claim_ready` does. A row
         that could not be opened for a reason that is not the row (BACKLOG #5735) ends the list
         instead, and it and every later claimed row are set aside (:meth:`_set_aside_claimed`).
-        Unlike :meth:`claim_ready`, which settles such a row alone and raises the error only when
-        no row of its batch opened (BACKLOG #5723), an error raised by that dead-letter or set-aside
+        Unlike :meth:`claim_ready`, which settles such a row alone when the error is an engine
+        error or a ``CipherError``, and raises it only when no row of its batch opened (BACKLOG
+        #5723), an error raised by that dead-letter or set-aside
         handling propagates out of this claim. When it raises, the claimed rows it had not settled
         are left ``inflight`` until :meth:`reset_stale_inflight`, and since this claim selects only
         ``pending`` rows, the next claim on the lane takes the rows after them, so the FIFO lane

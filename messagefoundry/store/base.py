@@ -647,16 +647,22 @@ class QueueStore(StoreLifecycle, Protocol):
         claim commits. A row that does not open is settled as :meth:`claim_next_fifo` says, and the
         rest are returned.
 
-        **A row whose open, or the settling of its failed open, raises** is settled on its own
-        (BACKLOG #5723, :func:`~messagefoundry.store.queue_tag.settle_unsettled_claim` says how), so
-        it never throws away the rows already opened or leaves the rest of the batch ``inflight``. A
-        row whose own cell was refused, and whose dead-letter handling then raised an error of a
-        type in ``PROGRAMMING_ERRORS``, is a poison row: it is dead-lettered through :meth:`mark_failed` with no
-        retry, unless that write fails too or, on PostgreSQL and SQL Server, the epoch fence declines it. Any
-        other such row is left as it stands until :meth:`reset_stale_inflight` or, on PostgreSQL,
-        its lease expiry re-pends it. Each writes an ERROR line. The claim returns the rows that
-        opened, and raises the first such error only when none did, so such an error is a log line,
-        not a raise, when healthy rows come back with it."""
+        **A row whose open, or the settling of its failed open, raises an error of a type in**
+        ``CLAIM_ROW_SETTLED_ERRORS`` (an engine error in ``PROGRAMMING_ERRORS``, or a
+        ``CipherError``) is settled on its own (BACKLOG #5723,
+        :func:`~messagefoundry.store.queue_tag.settle_unsettled_claim` says how), so it never throws
+        away the rows already opened or leaves the rest of the batch ``inflight``. A row whose own
+        cell was refused, and whose dead-letter handling then raised an error of a type in
+        ``PROGRAMMING_ERRORS``, is a poison row: it is dead-lettered through :meth:`mark_failed`
+        with no retry, unless that write fails too or, on PostgreSQL and SQL Server, the epoch fence
+        declines it. Any other such row is left as the claim's writes left it: ``inflight``, unless
+        a write the claim made before the error had already settled it, for example a dead-letter
+        that committed before the error was raised. A row left ``inflight`` stays so until
+        :meth:`reset_stale_inflight` or, on PostgreSQL, its lease expiry re-pends it. Each writes an
+        ERROR line. The claim returns the rows that opened, and raises the first such error only
+        when none did, so such an error is a log line, not a raise, when healthy rows come back with
+        it. An error of any other type, a database error for example, propagates out of the claim
+        and leaves the rows it had not returned ``inflight``, as before that item."""
         ...
 
     async def claim_next_fifo(
@@ -687,8 +693,8 @@ class QueueStore(StoreLifecycle, Protocol):
         ``CipherError``, any other error propagates and leaves the row ``inflight`` until
         :meth:`reset_stale_inflight` or, on Postgres, its lease expiry re-pends it; the SQLite
         claims dead-letter it as an unopenable row. :meth:`claim_next_fifo_batch` settles a row
-        the same way. So does :meth:`claim_ready`, except that it contains an error in the open or
-        in that settling to the one row, as its own docstring says.
+        the same way. So does :meth:`claim_ready`, except that it contains an engine error or a
+        ``CipherError`` in the open or in that settling to the one row, as its own docstring says.
 
         On the Postgres backend (active-passive HA) the claim also reclaims this lane's stranded head —
         a crashed/fenced prior leader's expired-lease ``inflight`` row — in the same transaction before

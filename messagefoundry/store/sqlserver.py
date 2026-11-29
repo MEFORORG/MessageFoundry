@@ -186,6 +186,7 @@ from messagefoundry.store.privilege import (
     view_definition_grant,
 )
 from messagefoundry.store.queue_tag import (
+    CLAIM_ROW_SETTLED_ERRORS,
     LIVE_INLINE_ROW,
     PROGRAMMING_ERRORS,
     QUEUE_TAG_COLUMNS,
@@ -11897,53 +11898,57 @@ class SqlServerStore(ServerCipherWalk):
         unsettled: Exception | None = None
         open_error: Exception | None = None
         failed: Exception | None = None
-        for row in rows:
-            d = dict(zip(columns, row))  # noqa: B905
-            open_error = failed = None
-            try:
-                try:
-                    payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
-                except CipherError as exc:
-                    open_error = exc
-                    if await self._dead_letter_unopenable(d, stage, exc) is not None:
-                        await self._set_aside_claimed([d], now)
-                    continue
-                items.append(
-                    OutboxItem(
-                        id=d["id"],
-                        message_id=d["message_id"],
-                        channel_id=d["channel_id"],
-                        destination_name=d["destination_name"],
-                        handler_name=d["handler_name"],
-                        payload=payload,
-                        attempts=d["attempts"],
-                        stage=stage,
-                    )
-                )
-            except Exception as caught:  # noqa: BLE001 -- settled per row, raised below if nothing opened
-                failed = caught
-            if failed is not None:
-                # BACKLOG #5723: one row's failed handling must not throw away the rows already
-                # opened, nor leave the rest of the batch inflight. The SQLite twin is the same,
-                # settled outside the handler too.
-                await settle_unsettled_claim(
-                    self,
-                    self._cipher,
-                    {**d, "stage": stage},
-                    failed,
-                    open_error=open_error,
-                    dead_letter=lambda rid, err: self.mark_failed(rid, err, no_retry()),
-                )
-                if unsettled is None:
-                    unsettled = failed
         try:
+            for row in rows:
+                d = dict(zip(columns, row))  # noqa: B905
+                open_error = failed = None
+                try:
+                    try:
+                        payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
+                    except CipherError as exc:
+                        open_error = exc
+                        if await self._dead_letter_unopenable(d, stage, exc) is not None:
+                            await self._set_aside_claimed([d], now)
+                        continue
+                    items.append(
+                        OutboxItem(
+                            id=d["id"],
+                            message_id=d["message_id"],
+                            channel_id=d["channel_id"],
+                            destination_name=d["destination_name"],
+                            handler_name=d["handler_name"],
+                            payload=payload,
+                            attempts=d["attempts"],
+                            stage=stage,
+                        )
+                    )
+                except CLAIM_ROW_SETTLED_ERRORS as caught:
+                    failed = caught
+                if failed is not None:
+                    # BACKLOG #5723: one row's failed handling must not throw away the rows already
+                    # opened, nor leave the rest of the batch inflight. The SQLite twin is the same,
+                    # settled outside the handler too.
+                    await settle_unsettled_claim(
+                        self,
+                        self._cipher,
+                        {**d, "stage": stage},
+                        failed,
+                        open_error=open_error,
+                        dead_letter=lambda rid, err: self.mark_failed(rid, err, no_retry()),
+                    )
+                    if unsettled is None:
+                        unsettled = failed
             if unsettled is not None and not items:
                 raise unsettled
             return items
         finally:
             # A held error's traceback reaches this frame, whose locals hold the opened bodies, so
-            # drop the references on every exit rather than leave the cycle to the GC.
+            # drop the references on every exit, a cancellation or an error that propagates
+            # included, rather than leave the cycle to the GC. Rebinding a local does not touch
+            # the list already returned.
             unsettled = open_error = failed = None
+            items = []
+            payload = ""
 
     def _open_claimed(self, d: dict[str, Any], stage: str) -> str:
         """A claimed row's body, opened under its routing tag (BACKLOG #2593).
@@ -12002,7 +12007,7 @@ class SqlServerStore(ServerCipherWalk):
         too, its error propagates out of the claim, and on
         this backend only ``reset_stale_inflight`` at the next start re-pends the rows: a claim
         here sets no lease. ``claim_ready`` contains it to the one row and returns the rest
-        (BACKLOG #5723)."""
+        only when it is an engine error or a ``CipherError`` (BACKLOG #5723)."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
             " dead-lettered, for a reason the claim could not settle",

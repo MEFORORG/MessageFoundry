@@ -9,15 +9,18 @@
   SQL Server, the epoch fence declines it, which leaves the row to the new leader. Its message
   goes to `ERROR` once its other rows resolve. The fallback shares code with
   the dead-letter write, so a bug in that shared code leaves the row in place. Any other row
-  whose open or settling raised is left as it stands and is not dead-lettered here, at least an
-  error other than a `CipherError` in the open itself on PostgreSQL and SQL Server and any error
-  after a key service gave no verdict, until the next start or, on PostgreSQL, its lease expiry
-  re-pends it.
+  whose open or settling raised an error of a `PROGRAMMING_ERRORS` type or a `CipherError` is
+  left as the claim's writes left it and is not dead-lettered here, at least an engine error in
+  the open itself on PostgreSQL and SQL Server and any such error after a key service gave no
+  verdict; one still `inflight` stays so until the next start or, on PostgreSQL, its lease expiry
+  re-pends it. An error of any other type, a database error for example, still propagates out
+  of the claim as before.
   Each case writes an ERROR line with the row id, the error's type and where it was raised. The
   claim still raises the first such error when none of its rows opened; when healthy rows come
   back with it, the ERROR line is the only signal. That includes an error the alert step of the
   claim's own tag-failure report raises: the report lets it propagate, as before, and the claim
-  then settles that row alone like any other. When the fallback reports the row's tag failure,
+  then settles that row alone when that error is of a `PROGRAMMING_ERRORS` type or a
+  `CipherError`, and otherwise raises it, as before. When the fallback reports the row's tag failure,
   an error its alert step raises is contained there: one of a `PROGRAMMING_ERRORS` type is named
   by its built-in type on an ERROR line, and any other is logged by its type and swallowed.
   Every other caller of the tag-failure report still lets an alert-step error propagate out of

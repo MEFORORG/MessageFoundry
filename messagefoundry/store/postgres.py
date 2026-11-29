@@ -190,6 +190,7 @@ from messagefoundry.store.privilege import (
     postgres_excess,
 )
 from messagefoundry.store.queue_tag import (
+    CLAIM_ROW_SETTLED_ERRORS,
     LIVE_INLINE_ROW,
     PROGRAMMING_ERRORS,
     QUEUE_TAG_COLUMNS,
@@ -5545,8 +5546,8 @@ class PostgresStore(ServerCipherWalk):
         to drain others), marking them ``inflight`` and bumping ``attempts``, via a single
         ``FOR UPDATE SKIP LOCKED`` CTE so concurrent workers don't block or double-claim. An
         undecryptable payload is dead-lettered and dropped (poison-row containment), not raised. A
-        row whose open or its settling raises any other error is settled alone, as the base
-        protocol says (BACKLOG #5723)."""
+        row whose open or its settling raises an engine error or another ``CipherError`` is settled
+        alone, as the base protocol says (BACKLOG #5723)."""
         now = time.time() if now is None else now
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         claim_args: list[Any] = [
@@ -5590,39 +5591,42 @@ class PostgresStore(ServerCipherWalk):
         unsettled: Exception | None = None
         open_error: Exception | None = None
         failed: Exception | None = None
-        for row in rows:
-            open_error = failed = None
-            try:
-                try:
-                    items.append(await cipher_call(self._cipher, self._outbox_item, row))
-                except CipherError as exc:
-                    open_error = exc
-                    if await self._dead_letter_unopenable(row, exc) is not None:
-                        await self._set_aside_claimed([row], now)
-            except Exception as caught:  # noqa: BLE001 -- settled per row, raised below if nothing opened
-                failed = caught
-            if failed is not None:
-                # BACKLOG #5723: one row's failed handling must not throw away the rows already
-                # opened, nor leave the rest of the batch inflight. The SQLite twin is the same,
-                # settled outside the handler too.
-                await settle_unsettled_claim(
-                    self,
-                    self._cipher,
-                    row,
-                    failed,
-                    open_error=open_error,
-                    dead_letter=lambda rid, err: self.mark_failed(rid, err, no_retry()),
-                )
-                if unsettled is None:
-                    unsettled = failed
         try:
+            for row in rows:
+                open_error = failed = None
+                try:
+                    try:
+                        items.append(await cipher_call(self._cipher, self._outbox_item, row))
+                    except CipherError as exc:
+                        open_error = exc
+                        if await self._dead_letter_unopenable(row, exc) is not None:
+                            await self._set_aside_claimed([row], now)
+                except CLAIM_ROW_SETTLED_ERRORS as caught:
+                    failed = caught
+                if failed is not None:
+                    # BACKLOG #5723: one row's failed handling must not throw away the rows already
+                    # opened, nor leave the rest of the batch inflight. The SQLite twin is the same,
+                    # settled outside the handler too.
+                    await settle_unsettled_claim(
+                        self,
+                        self._cipher,
+                        row,
+                        failed,
+                        open_error=open_error,
+                        dead_letter=lambda rid, err: self.mark_failed(rid, err, no_retry()),
+                    )
+                    if unsettled is None:
+                        unsettled = failed
             if unsettled is not None and not items:
                 raise unsettled
             return items
         finally:
             # A held error's traceback reaches this frame, whose locals hold the opened bodies, so
-            # drop the references on every exit rather than leave the cycle to the GC.
+            # drop the references on every exit, a cancellation or an error that propagates
+            # included, rather than leave the cycle to the GC. Rebinding a local does not touch
+            # the list already returned.
             unsettled = open_error = failed = None
+            items = []
 
     def set_leader_epoch(self, epoch: int | None, *, lease_key: str | None = None) -> None:
         # H1: the engine pushes the held leader epoch + lease key here on promotion (read from the
@@ -6238,7 +6242,7 @@ class PostgresStore(ServerCipherWalk):
         (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim. If this write fails
         too, its error propagates out of the claim; the rows'
         lease and startup recovery re-pend them. ``claim_ready`` contains it to the one row and
-        returns the rest (BACKLOG #5723)."""
+        returns the rest only when it is an engine error or a ``CipherError`` (BACKLOG #5723)."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
             " dead-lettered, for a reason the claim could not settle",

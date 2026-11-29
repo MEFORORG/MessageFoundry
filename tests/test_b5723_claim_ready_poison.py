@@ -10,8 +10,10 @@ PostgreSQL and SQL Server suites run it on a live server where their leg sets on
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import pathlib
+import traceback
 from types import SimpleNamespace
 from typing import Any
 
@@ -155,10 +157,11 @@ async def test_sqlite_a_tag_failure_whose_alert_raises_writes_one_audit_row(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """On real SQLite, the claim's dead-letter commits and its tag-failure report's alert step
-    raises, after the audit row. That report lets it propagate, as on origin/main, and
-    claim_ready settles the row alone: exactly one audit row, exactly one ERROR line naming the row
-    id and the alert error's type and none of its text, the row DEAD, and the claim returns the
-    healthy row."""
+    raises an engine error, after the audit row. That report lets it propagate, as on
+    origin/main, and claim_ready settles the row alone: exactly one audit row, exactly one ERROR
+    line naming the row id and the alert error's type and none of its text, the row DEAD, and the
+    claim returns the healthy row. An error of another type in a row's settling propagates
+    instead (``test_sqlite_claim_ready_lets_an_unexpected_error_propagate``)."""
     store = await MessageStore.open(
         tmp_path / "report.db", cipher=make_cipher(generate_key(), write_v2=True)
     )
@@ -178,7 +181,7 @@ async def test_sqlite_a_tag_failure_whose_alert_raises_writes_one_audit_row(
             return await opener(row)
 
         def _broken_alert(*_a: Any, **_kw: Any) -> None:
-            raise OSError("SYNTH-ALERT-TEXT")
+            raise KeyError("SYNTH-ALERT-TEXT")
 
         audited: list[str] = []
         record_audit = store.record_audit
@@ -200,7 +203,7 @@ async def test_sqlite_a_tag_failure_whose_alert_raises_writes_one_audit_row(
         errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
         assert len(errors) == 1, [r.getMessage() for r in errors]
         message = errors[0].getMessage()
-        assert str(rows[0]["id"]) in message and "OSError" in message
+        assert str(rows[0]["id"]) in message and "KeyError" in message
         assert "SYNTH" not in message and errors[0].exc_info is None
     finally:
         await store.close()
@@ -706,3 +709,151 @@ def test_textless_ignores_a_class_that_claims_the_builtins_module() -> None:
     out = queue_tag._textless(spoof)
     assert type(out) is KeyError and out.args == ()
     assert ran == []
+
+
+# --- the narrow catch and the cancel unwind (Lander hold on engine PR 3462) -----------------
+
+
+async def _two_row_store(tmp_path: pathlib.Path, name: str) -> tuple[MessageStore, str, str, str]:
+    store = await MessageStore.open(
+        tmp_path / f"{name}.db", cipher=make_cipher(generate_key(), write_v2=True)
+    )
+    dest = f"OB_{name.upper()}_5723"
+    healthy = await store.enqueue_message(
+        channel_id="IB", raw="MSH|h", deliveries=[(dest, "H")], now=1.0
+    )
+    bad = await store.enqueue_message(
+        channel_id="IB", raw="MSH|b", deliveries=[(dest, "B")], now=2.0
+    )
+    return store, dest, healthy, bad
+
+
+@pytest.mark.parametrize("kind", [OSError, RuntimeError, ValueError], ids=lambda k: k.__name__)
+async def test_sqlite_claim_ready_lets_an_unexpected_error_propagate(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, kind: type[Exception]
+) -> None:
+    """The owner's ruling of 2026-11-29 ("Accept, narrow catch") lets claim_ready log, rather than
+    raise, an engine error or a cipher fault when healthy rows come back. An error of any other
+    type in a row's settling propagates out of the claim even then, and leaves the batch
+    ``inflight``, as on origin/main."""
+    store, dest, healthy, bad = await _two_row_store(tmp_path, f"unexpected-{kind.__name__}")
+    try:
+        opener = store._outbox_item_from_row
+
+        async def _open(row: Any) -> Any:
+            if row["message_id"] == bad:
+                raise CipherError("bad cell")
+            return await opener(row)
+
+        async def _dead_letter_unopenable(*_a: Any) -> None:
+            raise kind("SYNTH")
+
+        monkeypatch.setattr(store, "_outbox_item_from_row", _open)
+        monkeypatch.setattr(store, "_dead_letter_unopenable", _dead_letter_unopenable)
+        with pytest.raises(kind):
+            await store.claim_ready(10, now=10.0, destination_name=dest)
+        for mid in (healthy, bad):
+            rows = list(await store.outbox_for(mid))
+            assert [str(r["status"]) for r in rows] == [OutboxStatus.INFLIGHT.value]
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("backend", ["postgres", "sqlserver"])
+@pytest.mark.parametrize("where", ["open", "settle"])
+async def test_the_server_claim_lets_an_unexpected_error_propagate(
+    backend: str, where: str
+) -> None:
+    """As on SQLite: with a healthy row ahead of it, a row whose open or settling raises an error
+    that is neither an engine error nor a ``CipherError`` still fails the claim, and nothing is
+    dead-lettered."""
+    stub = _server_stub(
+        backend,
+        _rows(["h0", "p0"]),
+        {"p0"},
+        open_error=ConnectionError("SYNTH") if where == "open" else None,
+    )
+    if where == "settle":
+
+        async def _dead_letter_unopenable(*_a: Any) -> None:
+            raise ConnectionError("SYNTH")
+
+        stub._dead_letter_unopenable = _dead_letter_unopenable
+    with pytest.raises(ConnectionError):
+        await _server_claim(backend, stub)
+    assert stub.marked == []
+
+
+def _claim_frame_locals(error: BaseException) -> dict[str, Any]:
+    """The final locals of the ``claim_ready`` frame ``error`` propagated through."""
+    for frame, _lineno in traceback.walk_tb(error.__traceback__):
+        if frame.f_code.co_name == "claim_ready":
+            return dict(frame.f_locals)
+    raise AssertionError("no claim_ready frame on the traceback")
+
+
+def _assert_cleared(found: dict[str, Any]) -> None:
+    assert found["items"] == []
+    assert found["unsettled"] is None
+    assert found["open_error"] is None
+    assert found["failed"] is None
+
+
+async def test_sqlite_claim_ready_clears_its_locals_on_a_cancel_mid_loop(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancellation after a row opened and a poison row was settled still clears the frame's
+    references to the opened bodies and the held error (#6706): the traceback a cancellation
+    carries reaches the claim's frame, so a skipped clear keeps them alive."""
+    store, dest, _healthy, _bad = await _two_row_store(tmp_path, "cancel")
+    try:
+        await store.enqueue_message(channel_id="IB", raw="MSH|c", deliveries=[(dest, "C")], now=3.0)
+        opener = store._outbox_item_from_row
+        seen: list[str] = []
+
+        async def _open(row: Any) -> Any:
+            # By call order, not by row, since the unordered claim fixes no order: the first row
+            # opens, the second is poison, and the cancel lands on the third.
+            seen.append(row["message_id"])
+            if len(seen) == 2:
+                raise CipherError("bad cell")
+            if len(seen) == 3:
+                raise asyncio.CancelledError
+            return await opener(row)
+
+        async def _dead_letter_unopenable(*_a: Any) -> None:
+            raise TypeError("SYNTH")
+
+        monkeypatch.setattr(store, "_outbox_item_from_row", _open)
+        monkeypatch.setattr(store, "_dead_letter_unopenable", _dead_letter_unopenable)
+        with pytest.raises(asyncio.CancelledError) as raised:
+            await store.claim_ready(10, now=10.0, destination_name=dest)
+        _assert_cleared(_claim_frame_locals(raised.value))
+        assert len(seen) == 3
+        rows = list(await store.outbox_for(seen[1]))
+        assert [str(r["status"]) for r in rows] == [OutboxStatus.DEAD.value]
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("backend", ["postgres", "sqlserver"])
+async def test_the_server_claim_clears_its_locals_on_a_cancel_mid_loop(backend: str) -> None:
+    stub = _server_stub(backend, _rows(["h0", "p0", "c0"]), {"p0"})
+    open_row = stub._outbox_item if backend == "postgres" else stub._open_claimed
+
+    def _open(row: dict[str, Any], *a: Any) -> Any:
+        if row["id"] == "c0":
+            raise asyncio.CancelledError
+        return open_row(row, *a)
+
+    if backend == "postgres":
+        stub._outbox_item = _open
+    else:
+        stub._open_claimed = _open
+    with pytest.raises(asyncio.CancelledError) as raised:
+        await _server_claim(backend, stub)
+    assert stub.marked == ["p0"]  # the poison row was settled before the cancel landed
+    found = _claim_frame_locals(raised.value)
+    _assert_cleared(found)
+    if backend == "sqlserver":
+        assert found["payload"] == ""
