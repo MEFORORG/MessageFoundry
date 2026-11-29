@@ -205,7 +205,10 @@ Facts the labels leave out:
   after the merge blocks the tag even if the merge-queue run passed, and a green from another
   workflow or trigger does not clear it. To clear it, re-run the failed jobs of the workflow run the
   refusal names, or run that workflow on the same trigger again, then re-run the release. GitHub
-  re-runs a workflow run only within 30 days of it. A check still running is waited for. A check
+  re-runs a workflow run only within 30 days of it. Re-running an older run of that workflow and
+  trigger does not clear a newer run's red. A check still running is waited for, and so is one
+  whose job has not started yet in a workflow run still going, when its workflow ran that check
+  elsewhere on the commit. A check
   the server requires that never ran on the commit also blocks it; tag a newer commit that ran it.
 
 ## What we publish, per release
