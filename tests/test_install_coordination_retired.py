@@ -11,10 +11,10 @@ in a config root in place, and invisible to ``-Status``, which also walks only `
 So the row must still be stripped and still be reported, and it must never be added. Each test below
 runs the real installer against a fixture settings file, never a real config root.
 
-The owner revived the tier on 2026-11-29 ("Revive it, measure first"; ADR 0161). The Stop row stays
-retired; a second row arms the watcher on UserPromptSubmit and is OPT-IN until the wake measurement
-in ``scripts/coord/mail-wake-probe.ps1`` passes. The installer's header states which runs add, keep
-and strip it; the tests after the retired ones pin that.
+The owner revived the tier on 2026-11-29 ("Revive it, measure first"; ADR 0161). The old Stop row stays
+retired; two new rows arm the watcher on UserPromptSubmit and on Stop, under their own marker, and are
+OPT-IN until the wake measurement in ``scripts/coord/mail-wake-probe.ps1`` passes. The installer's
+header states which runs add, keep and strip them; the tests after the retired ones pin that.
 """
 
 from __future__ import annotations
@@ -52,7 +52,9 @@ def _marker(name: str) -> str:
 
 
 WAKE_MARKER = _marker("WAKE_MARKER")
+URGENT_MARKER = _marker("URGENT_MARKER")
 MAIL_MARKER = _marker("MAIL_MARKER")
+OPT_IN_EVENTS = ("UserPromptSubmit", "Stop")
 
 # The shape a previous install wrote: the wake shim on Stop, async and rewake both set. Only the
 # marker line matters to the installer's strip predicate; the rest mirrors a real entry.
@@ -124,44 +126,81 @@ def installed(tmp_path: Path) -> Path:
     return p
 
 
-def _status_line(out: str, event: str = "Stop") -> str:
-    lines = [ln for ln in out.splitlines() if WATCH_REL in ln and ln.split()[0] == event]
+def _status_line(out: str, event: str = "Stop", kind: str = "RETIRED") -> str:
+    """The one -Status line for the watcher's ``kind`` row (RETIRED or OPT-IN) on ``event``."""
+    lines = [
+        ln for ln in out.splitlines() if WATCH_REL in ln and ln.split()[0] == event and kind in ln
+    ]
     assert len(lines) == 1, (
-        f"expected one {event} -Status line for {WATCH_REL}, got {lines}:\n{out}"
+        f"expected one {event} {kind} -Status line for {WATCH_REL}, got {lines}:\n{out}"
     )
     return lines[0]
 
 
-def _wake_entries(d: dict[str, Any], event: str) -> list[dict[str, Any]]:
+def _entries(d: dict[str, Any], event: str, marker: str) -> list[dict[str, Any]]:
     return [
         h
         for g in (d.get("hooks") or {}).get(event) or []
         for h in g.get("hooks") or []
-        if WAKE_MARKER in str(h.get("command") or "")
+        if marker in str(h.get("command") or "")
     ]
 
 
-def _watch_rows() -> dict[str, str]:
-    """The $WIRING rows for the watcher, by event, after checking no other row is retired or opt-in."""
+def _wake_entries(d: dict[str, Any], event: str) -> list[dict[str, Any]]:
+    """Entries under the RETIRED row's marker: a legacy install."""
+    return _entries(d, event, WAKE_MARKER)
+
+
+def _urgent_entries(d: dict[str, Any], event: str) -> list[dict[str, Any]]:
+    """Entries under the OPT-IN rows' marker: the revival."""
+    return _entries(d, event, URGENT_MARKER)
+
+
+def _urgent_count(d: dict[str, Any]) -> int:
+    return sum(URGENT_MARKER in c for c in _commands(d))
+
+
+def _watch_rows() -> list[tuple[str, str]]:
+    """(event, row) for the watcher's $WIRING rows, after checking no other row is retired or opt-in."""
     rows = [ln for ln in _SRC.splitlines() if re.search(r"^\s*@\{.*Script\s*=", ln)]
-    watch = [ln for ln in rows if WATCH_REL in ln]
-    by_event: dict[str, str] = {}
-    for ln in watch:
+    watch: list[tuple[str, str]] = []
+    for ln in rows:
+        if WATCH_REL not in ln:
+            continue
         m = re.search(r'Event\s*=\s*"([^"]+)"', ln)
         assert m, ln
-        by_event[m.group(1)] = ln
-    assert sorted(by_event) == ["Stop", "UserPromptSubmit"] and len(watch) == 2, watch
+        watch.append((m.group(1), ln))
     others = [ln for ln in rows if WATCH_REL not in ln]
     assert others, "parsed no other $WIRING rows -- the row regex has drifted from the source"
     assert not [ln for ln in others if "Retired" in ln or "OptIn" in ln], "only the urgent tier is"
-    return by_event
+    return watch
+
+
+def _retired_rows() -> list[tuple[str, str]]:
+    return [(e, ln) for e, ln in _watch_rows() if "Retired" in ln]
+
+
+def _opt_in_rows() -> list[tuple[str, str]]:
+    return [(e, ln) for e, ln in _watch_rows() if "OptIn" in ln]
 
 
 def test_the_watch_row_is_kept_and_marked_retired() -> None:
     """Kept, so strip and -Status still find it; retired, so install never adds it."""
-    stop = _watch_rows()["Stop"]
+    (retired,) = _retired_rows()
+    event, stop = retired
+    assert event == "Stop", retired
     assert re.search(r"Retired\s*=\s*\$true", stop), stop
-    assert "OptIn" not in stop, stop
+    assert "OptIn" not in stop and "$WAKE_MARKER" in stop, stop
+    assert len(_watch_rows()) == 3, _watch_rows()
+
+
+def test_the_urgent_marker_is_pairwise_non_containing() -> None:
+    """Test-IsOurs is a substring match: a marker that contains another strips its rows."""
+    markers = re.findall(r"^\$\w*MARKER\s*=\s*\"([^\"]+)\"", _SRC, re.MULTILINE)
+    assert URGENT_MARKER in markers and WAKE_MARKER in markers, markers
+    for other in markers:
+        if other != URGENT_MARKER:
+            assert other not in URGENT_MARKER and URGENT_MARKER not in other, other
 
 
 def test_the_fixture_really_carries_an_installed_wake_row(installed: Path) -> None:
@@ -224,40 +263,49 @@ def test_status_names_a_retired_row_once_it_is_stripped(installed: Path) -> None
 
 
 # --------------------------------------------------------------------------------------------------
-# The 2026-11-29 revival: an OPT-IN UserPromptSubmit row.
+# The 2026-11-29 revival: OPT-IN rows on UserPromptSubmit and on Stop, under their own marker.
 # --------------------------------------------------------------------------------------------------
 
 
-def test_the_revived_row_is_opt_in_on_user_prompt_submit_with_the_wake_shim() -> None:
-    ups = _watch_rows()["UserPromptSubmit"]
-    for field in (r"OptIn\s*=\s*\$true", r"Async\s*=\s*\$true", r'Shim\s*=\s*"wake"'):
-        assert re.search(field, ups), f"{field} missing from {ups}"
-    assert "Retired" not in ups, ups
+def test_the_revived_rows_are_opt_in_on_both_boundaries_with_the_wake_shim() -> None:
+    rows = _opt_in_rows()
+    assert sorted(e for e, _ in rows) == sorted(OPT_IN_EVENTS), rows
+    for _, row in rows:
+        for field in (
+            r"OptIn\s*=\s*\$true",
+            r"Async\s*=\s*\$true",
+            r'Shim\s*=\s*"wake"',
+            r"Marker\s*=\s*\$URGENT_MARKER",
+        ):
+            assert re.search(field, row), f"{field} missing from {row}"
+        assert "Retired" not in row, row
 
 
-def test_a_default_install_does_not_add_the_opt_in_row(tmp_path: Path) -> None:
+def test_a_default_install_does_not_add_the_opt_in_rows(tmp_path: Path) -> None:
     settings = tmp_path / "settings.json"
     rc, out = _run(settings)
     assert rc == 0, out
     d = _load(settings)
-    assert _wake_entries(d, "UserPromptSubmit") == []
+    assert _urgent_count(d) == 0
     assert [c for c in _commands(d) if MAIL_MARKER in c], (
         "positive control: the drain was installed"
     )
 
 
-def test_naming_it_adds_exactly_one_user_prompt_submit_row(installed: Path) -> None:
-    """One row, both async flags, the exit-code suffix; the old Stop row stripped, nothing else added."""
+def test_naming_it_adds_exactly_one_row_on_each_boundary(installed: Path) -> None:
+    """One row per event, both async flags, the exit-code suffix; the legacy Stop entry stripped."""
     rc, out = _run(installed, "-Script", "mail-watch")
     assert rc == 0, out
     d = _load(installed)
-    entries = _wake_entries(d, "UserPromptSubmit")
-    assert len(entries) == 1, entries
-    (h,) = entries
-    assert h.get("async") is True and h.get("asyncRewake") is True, h
-    assert "exit $LASTEXITCODE" in str(h["command"]), h["command"]
-    assert WATCH_REL in str(h["command"]), h["command"]
-    assert _wake_count(d) == 1, "a wake row other than the UserPromptSubmit one survived"
+    for event in OPT_IN_EVENTS:
+        entries = _urgent_entries(d, event)
+        assert len(entries) == 1, (event, entries)
+        (h,) = entries
+        assert h.get("async") is True and h.get("asyncRewake") is True, h
+        assert "exit $LASTEXITCODE" in str(h["command"]), h["command"]
+        assert WATCH_REL in str(h["command"]), h["command"]
+    assert _wake_count(d) == 0, "the legacy Stop entry survived beside the revival"
+    assert _urgent_count(d) == 2
     assert "echo foreign-stop" in _commands(d)
     assert set(d["hooks"]) == {"Stop", "UserPromptSubmit"}, "-Script mail-watch installed a sibling"
     assert not [c for c in _commands(d) if MAIL_MARKER in c], (
@@ -274,7 +322,7 @@ def test_a_broader_substring_does_not_opt_in(tmp_path: Path) -> None:
     assert [c for c in _commands(d) if MAIL_MARKER in c], (
         "positive control: the drain was installed"
     )
-    assert _wake_count(d) == 0
+    assert _wake_count(d) == 0 and _urgent_count(d) == 0
 
 
 def test_naming_it_again_is_idempotent(tmp_path: Path) -> None:
@@ -285,16 +333,37 @@ def test_naming_it_again_is_idempotent(tmp_path: Path) -> None:
     rc, out = _run(settings, "-Script", "mail-watch")
     assert rc == 0, out
     assert settings.read_bytes() == first
-    assert len(_wake_entries(_load(settings), "UserPromptSubmit")) == 1
+    d = _load(settings)
+    assert [len(_urgent_entries(d, e)) for e in OPT_IN_EVENTS] == [1, 1]
 
 
-def test_a_default_reinstall_leaves_an_opted_in_row_as_found(tmp_path: Path) -> None:
+def test_a_default_reinstall_leaves_the_opted_in_rows_as_found(tmp_path: Path) -> None:
     """An ordinary re-install, as after a hook change, must not silently end a running measurement."""
     settings = tmp_path / "settings.json"
     assert _run(settings, "-Script", "mail-watch")[0] == 0
     rc, out = _run(settings)
     assert rc == 0, out
-    assert len(_wake_entries(_load(settings), "UserPromptSubmit")) == 1, out
+    d = _load(settings)
+    assert [len(_urgent_entries(d, e)) for e in OPT_IN_EVENTS] == [1, 1], out
+
+
+def test_a_reinstall_converges_a_root_holding_legacy_and_revived_stop_entries(
+    installed: Path,
+) -> None:
+    """The retired row strips the legacy Stop entry and only it, whichever kind of run comes next."""
+    assert _run(installed, "-Script", "mail-watch")[0] == 0
+    d = _load(installed)
+    d["hooks"]["Stop"].append(_INSTALLED_WAKE_ENTRY)  # a legacy entry beside the revival
+    installed.write_text(json.dumps(d), encoding="utf-8")
+    assert _wake_count(_load(installed)) == 1, "positive control"
+    for args in ((), ("-Script", "mail-watch")):
+        rc, out = _run(installed, *args)
+        assert rc == 0, out
+        d = _load(installed)
+        assert _wake_count(d) == 0, (args, out)
+        assert [len(_urgent_entries(d, e)) for e in OPT_IN_EVENTS] == [1, 1], (args, out)
+        d["hooks"]["Stop"].append(_INSTALLED_WAKE_ENTRY)
+        installed.write_text(json.dumps(d), encoding="utf-8")
 
 
 def test_uninstall_naming_it_removes_it_alone(tmp_path: Path) -> None:
@@ -302,7 +371,7 @@ def test_uninstall_naming_it_removes_it_alone(tmp_path: Path) -> None:
     assert _run(settings)[0] == 0
     before = _load(settings)
     assert _run(settings, "-Script", "mail-watch")[0] == 0
-    assert len(_wake_entries(_load(settings), "UserPromptSubmit")) == 1, "positive control"
+    assert _urgent_count(_load(settings)) == 2, "positive control"
     rc, out = _run(settings, "-Script", "mail-watch", "-Uninstall")
     assert rc == 0, out
     assert _load(settings) == before, "removing the watcher changed a sibling row"
@@ -311,20 +380,22 @@ def test_uninstall_naming_it_removes_it_alone(tmp_path: Path) -> None:
 def test_a_full_uninstall_removes_it_too(tmp_path: Path) -> None:
     settings = tmp_path / "settings.json"
     assert _run(settings, "-Script", "mail-watch")[0] == 0
-    assert _wake_count(_load(settings)) == 1, "positive control"
+    assert _urgent_count(_load(settings)) == 2, "positive control"
     rc, out = _run(settings, "-Uninstall")
     assert rc == 0, out
-    assert _wake_count(_load(settings)) == 0
+    assert _urgent_count(_load(settings)) == 0
 
 
-def test_status_reports_the_opt_in_row_both_ways(tmp_path: Path) -> None:
+def test_status_reports_the_opt_in_rows_both_ways(tmp_path: Path) -> None:
     settings = tmp_path / "settings.json"
     assert _run(settings)[0] == 0
     rc, out = _run(settings, "-Status")
     assert rc == 0, out
-    line = _status_line(out, "UserPromptSubmit")
-    assert "OPT-IN, absent" in line and "MISSING" not in line, line
+    for event in OPT_IN_EVENTS:
+        line = _status_line(out, event, "OPT-IN")
+        assert "OPT-IN, absent" in line and "MISSING" not in line, line
     assert _run(settings, "-Script", "mail-watch")[0] == 0
     rc, out = _run(settings, "-Status")
     assert rc == 0, out
-    assert "OPT-IN, INSTALLED" in _status_line(out, "UserPromptSubmit")
+    for event in OPT_IN_EVENTS:
+        assert "OPT-IN, INSTALLED" in _status_line(out, event, "OPT-IN")

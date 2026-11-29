@@ -106,11 +106,47 @@ def _inbox(repo_path: Path) -> list[str]:
     return box_files(repo_path, boxes[0].name, "inbox")
 
 
-def test_mail_waiting_at_a_prompt_arming_does_not_wake(repo: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize("event", ["UserPromptSubmit", "Stop"])
+def test_mail_waiting_at_a_turn_boundary_arming_does_not_wake(
+    repo: Path, tmp_path: Path, event: str
+) -> None:
     seed(repo, tmp_path, [{"body": "already waiting"}])
-    rc, err = _finish(_start(repo, "UserPromptSubmit", max_wait=5))
+    rc, err = _finish(_start(repo, event, max_wait=5))
     assert rc == 0, err
     assert "already waiting" not in err
+
+
+def _wait_owned_by(repo_path: Path, proc: subprocess.Popen[str]) -> None:
+    """Until the session's claim names ``proc``: that watcher has armed and taken the session."""
+    owner = mail_root(repo_path) / "watch" / f"{SELF_ID}.owner"
+    deadline = time.monotonic() + 30
+    while not (owner.exists() and owner.read_text(encoding="utf-8").startswith(f"{proc.pid} ")):
+        assert proc.poll() is None, "the watcher exited before it armed"
+        assert time.monotonic() < deadline, "the watcher never armed"
+        time.sleep(0.2)
+
+
+def test_a_stop_then_a_prompt_leaves_one_watcher_and_the_newest_wakes(
+    repo: Path, tmp_path: Path
+) -> None:
+    """Arming at both boundaries must not hold two watchers for one session."""
+    at_stop = _start(repo, "Stop", max_wait=40)
+    at_prompt: subprocess.Popen[str] | None = None
+    try:
+        _wait_owned_by(repo, at_stop)
+        at_prompt = _start(repo, "UserPromptSubmit", max_wait=40)
+        _wait_owned_by(repo, at_prompt)
+        rc_stop, err_stop = _finish(at_stop, timeout=15)
+        assert rc_stop == 0 and not err_stop.strip(), (rc_stop, err_stop)
+        assert at_prompt.poll() is None, "the newest watcher stood down too"
+        time.sleep(2)
+        seed(repo, tmp_path, [{"body": "after the prompt"}])
+    finally:
+        if at_stop.poll() is None:
+            _finish(at_stop, timeout=1)
+        rc, err = _finish(at_prompt) if at_prompt else (None, "")
+    assert rc == 2, err
+    assert "after the prompt" in err, err
 
 
 def test_control_the_same_waiting_mail_wakes_with_no_event(repo: Path, tmp_path: Path) -> None:
