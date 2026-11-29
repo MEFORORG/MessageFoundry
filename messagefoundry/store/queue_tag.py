@@ -849,7 +849,7 @@ async def report_queue_tag_failure(
     An error the alert step raises propagates, unless ``contain_alert`` is set. Only
     :func:`settle_unsettled_claim` sets it. The owner ruled on 2026-11-29 for claim_ready ("Accept,
     narrow catch"); limiting ``contain_alert`` to :func:`settle_unsettled_claim` is the Manager's
-    reading of that ruling's scope (BACKLOG #5723). Then an error
+    reading of that ruling's scope (BACKLOG #5723). When it is set, an error
     of a type in :data:`PROGRAMMING_ERRORS` is raised again as a new instance, with no text, of the
     nearest built-in type it derives from, and any other is logged at ERROR by its type, with no
     exception text, and swallowed."""

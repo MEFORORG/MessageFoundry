@@ -243,8 +243,8 @@ def test_only_the_settle_path_contains_the_alert() -> None:
     """Every call of the report in the engine passes no ``contain_alert``, except the one in
     ``settle_unsettled_claim``, so those callers behave as on origin/main. A ``**kwargs`` call
     counts as containing, and so does any other mention of the name that is not a plain call (a
-    ``functools.partial`` or an attribute access). An import alias (``import ... as``) is not
-    seen: the alias is a different name, and a call through it is not matched."""
+    ``functools.partial`` or an attribute access). It does not see a call through a
+    ``from ... import report_queue_tag_failure as other`` alias, nor a ``getattr`` by string."""
     import ast
 
     import messagefoundry
