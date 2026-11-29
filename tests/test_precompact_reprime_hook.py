@@ -1031,6 +1031,7 @@ def test_a_newer_unreadable_seat_record_is_named_beside_the_declaration(
 
     assert "GOAL: an older good goal" in out, out
     assert f"1 {_NEWER_UNATTRIBUTED_SEAT}" in out, out
+    assert "torn.json" in out, f"the line does not name the file to read: {out!r}"
 
 
 @pytest.mark.parametrize(
@@ -1190,21 +1191,28 @@ def test_records_passed_over_are_named_when_only_damage_remains(repo: Worktree) 
 
 def test_the_restore_reaches_stdout_as_utf8(repo: Worktree) -> None:
     """The console code page wrote e-acute as 0x82 and CJK as '?' (measured 2026-11-29)."""
-    goal = "café 中文 goal"
+    goal = "caf\u00e9 \u4e2d\u6587 goal"
     _declaration(repo, goal=goal)
 
     assert f"GOAL: {goal}\n" in run_hook(repo, _COMPACT_RESTART)
 
 
-def test_a_non_ascii_worktree_path_is_restored(tmp_path: Path) -> None:
-    """git prints the path in UTF-8, and decoding it in the code page named a different directory."""
-    root = tmp_path / "café-wt"
-    root.mkdir()
-    wt = _make_repo(root)
-    assert "é" in wt.top, f"the fixture path lost its non-ASCII character: {wt.top!r}"
-    _declaration(wt, goal="a goal in a non-ASCII tree")
+def test_a_non_ascii_branch_reaches_stdout_as_git_wrote_it(repo: Worktree) -> None:
+    """git's UTF-8 bytes decode in the console's page, so they are re-encoded before the UTF-8 write.
 
-    assert "GOAL: a goal in a non-ASCII tree" in run_hook(wt, _COMPACT_RESTART)
+    Without that, the branch would be written twice-encoded, where the old console write happened to
+    emit git's own bytes. This is a CONTROL: it passes on origin/main too, and fails only if the UTF-8
+    write starts printing a git-derived string worse than the console write did. The declaration's
+    own branch is ASCII so that no record text, which origin/main did mangle, is in the output.
+    """
+    branch = "caf\u00e9-branch"
+    _git(repo.path, "switch", "-q", "-c", branch)
+    _declaration(repo)
+
+    out = run_hook(repo, _COMPACT_RESTART)
+
+    assert f"BRANCH: {branch} --" in out, out
+    assert f"this session is on '{branch}'" in out, out
 
 
 class _Denied:
@@ -1302,4 +1310,6 @@ def test_a_folder_probe_that_throws_does_not_cost_the_restore(repo: Worktree) ->
 
     assert "SEAT RECORDS NOT ALL LISTED" in out, out
     assert "RESTORE INCOMPLETE" not in out, f"the probe's throw still ended the restore: {out!r}"
-    assert "#4242" in out or "LEDGER RECORDS NOT ALL LISTED" in out, out
+    # alloc/ itself lists cleanly, so its number shows and no fault is claimed over it.
+    assert "#4242" in out, out
+    assert "LEDGER RECORDS NOT ALL LISTED" not in out, out

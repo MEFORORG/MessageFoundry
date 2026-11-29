@@ -168,17 +168,21 @@ function Get-ListingFault {
     return "$($all.Count) listing error(s), first: $(ConvertTo-OneLine $what)"
 }
 
-function Test-ListableFolder {
-    # Test-Path THROWS under -EA Stop when the folder's parent denies listing (measured 2026-11-29),
-    # and that throw used to cost the whole block. Returns @{ Present; Fault }. A throw is a fault
-    # AND an attempt to list anyway: the listing records its own errors if the folder is absent.
-    param([string]$Path)
-    if (-not $Path) { return @{ Present = $false; Fault = '' } }
-    try {
-        return @{ Present = [bool](Test-Path -LiteralPath $Path); Fault = '' }
-    } catch {
-        return @{ Present = $true; Fault = "the folder could not be checked: $(ConvertTo-OneLine ([string]$_.Exception.Message))" }
-    }
+function Get-RegistryFiles {
+    # Every *.json under one registry folder, and a one-line fault when any part could not be listed.
+    # Returns @{ Files; Fault }. Test-Path THROWS under -EA Stop when the folder's PARENT denies listing
+    # (measured 2026-11-29), and that throw used to cost the whole block, so a throw means "list it and
+    # see": a folder that is really absent then shows up as a listing error, and one that lists cleanly
+    # is not reported as damaged.
+    param([string]$Dir)
+    $none = @{ Files = @(); Fault = '' }
+    if (-not $Dir) { return $none }
+    $present = $true
+    try { $present = [bool](Test-Path -LiteralPath $Dir) } catch { }
+    if (-not $present) { return $none }
+    $listErrors = @()
+    $files = @(Get-ChildItem -LiteralPath $Dir -Recurse -Filter '*.json' -File -EA SilentlyContinue -ErrorVariable listErrors)
+    return @{ Files = $files; Fault = (Get-ListingFault $listErrors) }
 }
 
 function Test-RecordHostUnreadable {
@@ -188,10 +192,23 @@ function Test-RecordHostUnreadable {
     return (Get-CoordRecordHost $Record) -ceq $script:CoordUnreadableHost
 }
 
+function ConvertFrom-ConsoleDecoded {
+    # git prints UTF-8, and PowerShell decoded it in the console's code page. Re-encoding in that page
+    # gives git's bytes back, read here as UTF-8, so a git-derived string written by Write-Restore is
+    # byte for byte what the old console write emitted. Only for display: every comparison against a
+    # record keeps the console decoding, because seat.ps1 stored its fields that way (BACKLOG #5865).
+    param([string]$Text)
+    if (-not $Text) { return $Text }
+    try {
+        return [System.Text.UTF8Encoding]::new($false).GetString([Console]::OutputEncoding.GetBytes($Text))
+    } catch { return $Text }
+}
+
 function Write-Restore {
     # UTF-8 bytes straight to stdout, whatever the console's encoding. [Console]::Out encodes in the
-    # console's OEM code page unless the setter near the main try succeeded, and that page turned a
-    # non-ASCII goal into invalid UTF-8 and '?' (measured 2026-11-29: 'caf' + e-acute as b'caf\x82').
+    # console's OEM code page when redirected, and that page turned a non-ASCII goal into invalid
+    # UTF-8 and '?' (measured 2026-11-29: 'caf' + e-acute as b'caf\x82'). Text this process read from
+    # git goes through ConvertFrom-ConsoleDecoded first, so it reaches stdout as git's own bytes.
     param([string]$Text)
     $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($Text)
     $stdout = [Console]::OpenStandardOutput()
@@ -200,17 +217,19 @@ function Write-Restore {
 }
 
 function Get-PassedOverLines {
-    # The seat records the restore read past without restoring, as lines. $Qualifier is 'NEWER ' beside
-    # a restored declaration, where the loop stopped at it, so every record counted here is newer.
-    param([int]$Unattributed, [int]$Goalless, [string]$GoallessFile, [string]$GoallessSeat, [string]$Qualifier)
+    # The seat records the restore read past without restoring, as lines. -Newer is set beside a
+    # restored declaration, where the loop stopped at it, so every record counted then is newer.
+    param([int]$Unattributed, [string]$UnattributedFile, [int]$Goalless, [string]$GoallessFile, [string]$GoallessSeat, [switch]$Newer)
+    $q = if ($Newer) { 'NEWER ' } else { '' }
     if ($Unattributed -gt 0) {
-        "$Unattributed $($Qualifier)seat record(s) cannot be read or name no worktree, and any of them could be"
-        'this tree''s and hold a goal that supersedes what is shown here.'
+        "$Unattributed $($q)seat record(s) cannot be read or name no worktree (newest: $UnattributedFile), and any"
+        'of them could be this tree''s and hold a goal that supersedes what is shown here.'
     }
     if ($Goalless -gt 0) {
         $bySeat = if ($GoallessSeat) { ", seat '$GoallessSeat'" } else { '' }
-        "$Goalless $($Qualifier)record(s) for this worktree carry no goal (newest: $GoallessFile$bySeat)."
-        'A later session or a later declaration may be here, so a goal shown may no longer be current.'
+        "$Goalless $($q)record(s) for this worktree carry no goal (newest: $GoallessFile$bySeat)."
+        if ($Newer) { 'A later session or a later declaration may be here, so this goal may no longer be current.' }
+        else { 'A session may be here that never declared, or declared a seat with no goal.' }
     }
 }
 
@@ -254,7 +273,7 @@ function Get-WorkLines {
     $dirty = @(& git status --porcelain 2>$null | Where-Object { $_ }).Count
     $unpushed = (& git rev-list --count HEAD --not --remotes --tags 2>$null)
     ''
-    "BRANCH: $Branch -- $dirty uncommitted file(s), $unpushed commit(s) on no remote or tag."
+    "BRANCH: $(ConvertFrom-ConsoleDecoded $Branch) -- $dirty uncommitted file(s), $unpushed commit(s) on no remote or tag."
     if ([int]($unpushed | ForEach-Object { $_ }) -gt 0 -or $dirty -gt 0) {
         'Commit and push before the context gets any tighter. An unpushed branch is lost work.'
     }
@@ -333,16 +352,6 @@ $allocDir = ''
 $branchNow = ''
 $banner = "[precompact] Restoring what this compaction is about to drop.`n"
 $declareCmd = '    pwsh -NoProfile -File scripts\coord\seat.ps1 -Declare -Seat <role> -Goal "<one line>"'
-# GIT PRINTS UTF-8, and PowerShell decodes a native command's output in [Console]::OutputEncoding,
-# which is the OEM code page here. A non-ASCII worktree path then decoded to a different path, and
-# the restore read the coordination state of a directory that does not exist (BACKLOG #5865).
-# The setting is the CONSOLE's, which this process may share with a terminal, so the finally below
-# puts it back. Write-Restore does not rely on it, so a setter that fails costs only the git reads.
-$priorOutputEncoding = $null
-try {
-    $priorOutputEncoding = [Console]::OutputEncoding
-    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-} catch { }
 try {
     $common = (& git rev-parse --path-format=absolute --git-common-dir 2>$null)
     if ($LASTEXITCODE -ne 0 -or -not $common) { exit 0 }
@@ -392,6 +401,7 @@ try {
     $damagedCount = 0
     $damagedFile = ''
     $damagedGoal = ''
+    $damagedGoalFile = ''
     $damagedBranch = ''
     $seatUnattributed = 0
     # Records for this tree NEWER than the declaration that carry no goal: a later session that never
@@ -400,18 +410,24 @@ try {
     $goallessCount = 0
     $goallessFile = ''
     $goallessSeat = ''
-    $seatProbe = Test-ListableFolder $seatsDir
-    $seatListFault = $seatProbe.Fault
-    if ($seatProbe.Present) {
-        $seatListErrors = @()
-        $cands = Get-ChildItem -LiteralPath $seatsDir -Recurse -Filter '*.json' -File -EA SilentlyContinue -ErrorVariable seatListErrors |
-                 Sort-Object LastWriteTimeUtc -Descending
-        $seatListFault = @($seatListFault, (Get-ListingFault $seatListErrors)) -ne '' -join '; '
+    $seatUnattributedFile = ''
+    $seatListing = Get-RegistryFiles $seatsDir
+    $seatListFault = $seatListing.Fault
+    if ($seatListing.Files.Count -gt 0) {
+        $cands = $seatListing.Files | Sort-Object LastWriteTimeUtc -Descending
         foreach ($f in $cands) {
             # A record that does not parse or names no worktree could be this tree's, so it is counted.
-            try { $j = Read-CoordText $f.FullName | ConvertFrom-Json -EA Stop } catch { $seatUnattributed++; continue }
+            try { $j = Read-CoordText $f.FullName | ConvertFrom-Json -EA Stop } catch {
+                $seatUnattributed++
+                if (-not $seatUnattributedFile) { $seatUnattributedFile = ConvertTo-OneLine $f.FullName }
+                continue
+            }
             $wt = Get-RecordWorktree $j
-            if (-not $wt) { $seatUnattributed++; continue }
+            if (-not $wt) {
+                $seatUnattributed++
+                if (-not $seatUnattributedFile) { $seatUnattributedFile = ConvertTo-OneLine $f.FullName }
+                continue
+            }
             if (-not (Test-SameWorktree $wt $top)) { continue }
             # A host that is not text cannot be checked here, so the record could be this PC's. It is
             # DAMAGE, named with its file and goal below, never a declaration and never skipped.
@@ -446,7 +462,10 @@ try {
             if (-not $damagedFile) { $damagedFile = ConvertTo-OneLine $f.FullName }
             if (-not $damagedGoal) {
                 $damagedGoal = if ($goalText) { $goalText } else { (Get-RecordText $j 'goal').Trim() }
-                if ($damagedGoal) { $damagedBranch = Get-RecordText $j 'branch' }
+                if ($damagedGoal) {
+                    $damagedBranch = Get-RecordText $j 'branch'
+                    $damagedGoalFile = ConvertTo-OneLine $f.FullName
+                }
             }
         }
     }
@@ -455,6 +474,8 @@ try {
     if ($damagedGoal) {
         $onBranch = if ($damagedBranch) { " (recorded on branch '$damagedBranch')" } else { '' }
         $damagedGoalLine = "    goal in a damaged record, UNVERIFIED$onBranch`: $damagedGoal"
+        # The newest damaged record may hold no goal, so the goal can come from an older one.
+        if ($damagedGoalFile -ne $damagedFile) { $damagedGoalLine += "`n    that goal is in: $damagedGoalFile" }
     }
 
     if ($declared) {
@@ -492,7 +513,7 @@ try {
 
         if ($stale) {
             $lines += "SEAT: a declaration exists for this DIRECTORY but it is probably NOT YOURS."
-            $lines += "It was declared on branch '$declBranch'$age; this session is on '$branchNow'."
+            $lines += "It was declared on branch '$declBranch'$age; this session is on '$(ConvertFrom-ConsoleDecoded $branchNow)'."
             $lines += "Worktrees get re-used, so treat the following as a previous occupant's intent"
             $lines += "and re-declare rather than adopting it:"
             $lines += "    seat: $declSeat"
@@ -512,12 +533,12 @@ try {
             if ($damagedGoalLine) { $lines += $damagedGoalLine }
         }
         # The loop stops at the declaration, so the counts below hold only records NEWER than it.
-        $lines += @(Get-PassedOverLines $seatUnattributed $goallessCount $goallessFile $goallessSeat 'NEWER ')
+        $lines += @(Get-PassedOverLines $seatUnattributed $seatUnattributedFile $goallessCount $goallessFile $goallessSeat -Newer)
     } elseif ($damagedCount -gt 0) {
         $lines += "SEAT: not restored. $damagedCount DAMAGED record(s) name this worktree, so a declaration may"
         $lines += "have been lost. This is not known to be the never-declared case. Newest: $damagedFile"
         if ($damagedGoalLine) { $lines += $damagedGoalLine }
-        $lines += @(Get-PassedOverLines $seatUnattributed $goallessCount $goallessFile $goallessSeat '')
+        $lines += @(Get-PassedOverLines $seatUnattributed $seatUnattributedFile $goallessCount $goallessFile $goallessSeat)
         $lines += 'Check it, then declare again:'
         $lines += $declareCmd
     } elseif ($sharedError -and -not $seatsDir) {
@@ -546,13 +567,10 @@ try {
     # worktree is removed, and after a compaction nobody in the session remembers holding one.
     $allocDir = if ($sharedRoot) { Join-Path $sharedRoot 'alloc' } else { '' }
     if ($sharedError) { $lines += ''; $lines += "LEDGER NUMBERS: not checked, the shared root did not answer." }
-    $allocProbe = Test-ListableFolder $allocDir
-    $allocListFault = $allocProbe.Fault
-    if ($allocProbe.Present) {
-        $allocListErrors = @()
-        $allocFiles = @(Get-ChildItem -LiteralPath $allocDir -Recurse -Filter '*.json' -File -EA SilentlyContinue -ErrorVariable allocListErrors)
-        $allocListFault = @($allocListFault, (Get-ListingFault $allocListErrors)) -ne '' -join '; '
-        foreach ($f in $allocFiles) {
+    $allocListing = Get-RegistryFiles $allocDir
+    $allocListFault = $allocListing.Fault
+    if ($allocListing.Files.Count -gt 0) {
+        foreach ($f in $allocListing.Files) {
             # A record that does not parse or names no worktree could be this tree's. They are counted
             # rather than listed, because the registry is shared and this text costs context.
             # -NoEnumerate and the object test are how remove.ps1 reads this record: without them a
@@ -635,7 +653,4 @@ try {
         try { Write-Restore $text } catch { [Console]::Out.Write($text) }
     } catch { }
     exit 0
-} finally {
-    # Runs on every exit above too, so the terminal is never left at a code page it did not choose.
-    if ($null -ne $priorOutputEncoding) { try { [Console]::OutputEncoding = $priorOutputEncoding } catch { } }
 }
