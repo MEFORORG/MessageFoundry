@@ -58,10 +58,11 @@ byte-identical behaviour (no preflight runs, no audit rows, no new settings effe
    replace the anchor, so ``enforce`` refuses to load it. A configured SHA-256 pin that matches the
    bytes read lets it load anyway, with a warning and the audit row: since item 5 those bytes are the
    bytes the context loads, so the pin already defeats a substitution. ``warn`` warns and loads.
-   A Windows path the walk cannot open as the object the context reads is not such a read: the
-   causes in :data:`~messagefoundry.auth.anchor_path.DEFINITE_CAUSE_KINDS`, at least a DOS
-   device name the walk would open as the device and a reserved name after a device prefix, are
-   definite findings, which no pin escapes (vault BACKLOG #5197).
+   A Windows path whose spelling the walk does not read as the object the open reaches is not
+   such a read: the causes in :data:`~messagefoundry.auth.anchor_path.DEFINITE_CAUSE_KINDS`, at
+   least a device prefix the walk does not read, a DOS device name it would open as the device,
+   and a reserved name after a device prefix, are definite findings, which no pin escapes (vault
+   BACKLOG #5197). A share and a name the host could not read stay indeterminate.
    The refusal names both fixes: move the anchor, or set the pin. Under a mount the check cannot
    vouch for, it names no move, and offers the pin only where the path is not also replaceable and
    the anchor's consumer loads the verified bytes.
@@ -1755,8 +1756,10 @@ def _path_fix(spec: AnchorSpec, verdict: AnchorVerdict) -> list[str]:
             # spelling or another folder does (vault BACKLOG #5197).
             return [
                 move + "can change, such as the engine's data folder under C:\\ProgramData, and "
-                "name it by a plain drive path with no device prefix and no DOS device name, "
-                "such as NUL or COM1, in any folder or file name."
+                "name it by a plain drive path with no device prefix. Keep every folder and file "
+                "name on the way, a link's or subst drive's target included, free of DOS device "
+                "names such as NUL or COM1, of a trailing dot or space, of a colon, and of a "
+                "drive with no separator after it, such as C:ca.pem."
             ]
         lines = [
             move + "can change, such as the engine's data folder under C:\\ProgramData. Or, "
@@ -1820,23 +1823,24 @@ def _path_fix(spec: AnchorSpec, verdict: AnchorVerdict) -> list[str]:
 def _path_message(spec: AnchorSpec, verdict: AnchorVerdict) -> str:
     bad = _findings(verdict, insecure=True)
     replaceable = [f for f in bad if f.kind != PATH]
+    unwalkable = [f for f in bad if f.kind == PATH]
     lines: list[str] = []
-    if replaceable:
+    if replaceable or not unwalkable:
         lines.append(
             f"{spec.setting}: the trust anchor {spec.path!r} can be replaced through its path, and "
             "anyone who replaces it can substitute the anchor and defeat the TLS check that "
             "trusts it:"
         )
         lines += [f"  {f.kind} {f.path!r}: {f.reason}" for f in replaceable]
-    unwalkable = [f for f in bad if f.kind == PATH]
     if unwalkable:
         # A definite path-wide finding (anchor_path.DEFINITE_CAUSE_KINDS): the walk cannot open
         # an object the way the open reads it, so no pin stands in for the read (vault BACKLOG
         # #5197).
         lines.append(
-            f"{spec.setting}: the trust anchor {spec.path!r} is named through a name the check "
-            "cannot open as the object the TLS context reads, so it cannot say who can replace "
-            "it, and a pin does not stand in for that:"
+            f"{spec.setting}: the trust anchor {spec.path!r} is reached through a spelling, in "
+            "the path or in a link or subst drive on it, that the check does not read as the "
+            "object the TLS context reads, so it cannot say who can replace it, and a pin does "
+            "not stand in for that:"
         )
         lines += [f"  {f.kind} {f.path!r}: {f.reason}" for f in unwalkable]
     check = verdict.path_check
