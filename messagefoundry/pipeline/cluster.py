@@ -1375,7 +1375,8 @@ _logged_cluster_enabled = False
 class DbCoordinator:
     """Postgres-backed cluster membership + **leader election** (Track B Steps 3-7).
 
-    On :meth:`start` it idempotently creates the ``nodes`` + ``leader_lease`` tables (under
+    On :meth:`start` it idempotently creates the ``nodes``, ``leader_lease`` and ``cluster_config``
+    tables (under
     ``[store].schema_management = auto`` only; under ``external`` the store batch that
     ``provision-schema`` ran created them, #305), upserts this node's row, and spawns two cooperatively-cancellable tasks: a **maintenance** task that each tick
     (a) refreshes ``last_seen`` and (b) maintains leadership via a **self-fencing lease** (the single
@@ -1820,9 +1821,11 @@ class DbCoordinator:
         )
 
     async def _ensure_nodes_table(self) -> None:
-        """Create the ``nodes``, ``leader_lease`` and ``cluster_config`` tables IF NOT EXISTS, serialized across concurrent
-        opens by a transaction-scoped advisory lock (auto-released at commit) — the same guard the store
-        uses for its own schema DDL, so two nodes opening at once can't race the CREATE. The lock key is
+        """Create the ``nodes``, ``leader_lease`` and ``cluster_config`` tables IF NOT EXISTS,
+        serialized across concurrent coordinator starts by a transaction-scoped advisory lock
+        (auto-released at commit), so two coordinators starting at once can't race the CREATE. It is
+        the same kind of guard the store's schema DDL takes, but not the same lock, so it does not
+        serialize against a store batch running at that moment. The lock key is
         schema-namespaced (see :attr:`_lock_key`), matching :meth:`PostgresStore._lock_key`, so two
         deployments sharing one database via different schemas don't contend on it."""
         # Lazy: the store module defers its driver import, but a module-level import here would tie

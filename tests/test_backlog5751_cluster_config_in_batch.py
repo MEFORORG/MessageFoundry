@@ -36,12 +36,10 @@ def test_the_cluster_schema_creates_cluster_config_and_its_digest_columns(backen
     cluster = _flat(module.CLUSTER_SCHEMA)
     assert any(s.startswith(_GUARDED_CREATE[backend]) for s in cluster), backend
     for column in ("config_digest", "config_digest_version"):
-        # A gated add for an existing table, on Postgres; SQL Server's COL_LENGTH guard.
-        assert any("cluster_config" in s and column in s and "ADD" in s for s in cluster), column
-    # The batch still carries the whole tuple, so the store open creates the table as before.
-    batch = _flat(module._SCHEMA)
-    start = batch.index(cluster[0])
-    assert batch[start : start + len(cluster)] == cluster, backend
+        # The quoted name, so config_digest is not matched by config_digest_version's add. That the
+        # batch carries the whole tuple is test_both_batches_carry_the_cluster_tables's.
+        token = f"'{column}'"
+        assert any("cluster_config" in s and token in s and "ADD" in s for s in cluster), column
 
 
 async def test_the_postgres_coordinator_ddl_creates_cluster_config() -> None:

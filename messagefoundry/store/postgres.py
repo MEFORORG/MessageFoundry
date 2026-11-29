@@ -1286,11 +1286,13 @@ def _gated_add_column(table: str, column: str, decl: str) -> str:
     )
 
 
-#: The cluster coordinator's own tables (``nodes``, ``leader_lease``, ``cluster_config``), stated ONCE here and run from
-#: two places: the store's ``_SCHEMA`` batch below, and ``DbCoordinator._ensure_nodes_table`` under
-#: ``auto``. BACKLOG #305 moved them into the batch because under ``[store].schema_management =
-#: external`` the runtime role runs no DDL at all, so a clustered node could not start unless
-#: ``provision-schema`` had created them. The gated ``ADD COLUMN`` statements are the in-place
+#: The cluster coordinator's own tables (``nodes``, ``leader_lease``, ``cluster_config``), stated
+#: ONCE here and run from two places: the store's ``_SCHEMA`` batch below, and
+#: ``DbCoordinator._ensure_nodes_table`` under ``auto``. BACKLOG #305 moved ``nodes`` and
+#: ``leader_lease`` into the batch because under ``[store].schema_management = external`` the
+#: runtime role runs no DDL at all, so a clustered node could not start unless ``provision-schema``
+#: had created them. ``cluster_config`` was always in the batch (Track B Step 6); BACKLOG #5751
+#: moved it here so the coordinator's own DDL creates it too. The gated ``ADD COLUMN`` statements are the in-place
 #: migrations for a pre-existing table; each is a lock-free no-op on a fresh one.
 CLUSTER_SCHEMA: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS nodes ("
