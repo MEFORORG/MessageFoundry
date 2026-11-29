@@ -3334,11 +3334,10 @@ POWERSHELL_OPERATION_INVENTORY: dict[str, frozenset[str]] = {
     # session id or a notice key.
     "scripts/hooks/_hookinput.ps1": frozenset({"hash:SHA256"}),
     # SHA-256 of the -WakeOut delivery file, compared by mail-watch.ps1 before it forwards the
-    # file. Not a secret and not a signature; what it does and does not protect is in
-    # mail-drain.ps1's -Wake block.
+    # file. Not a secret and not a signature.
     "scripts/hooks/mail-drain.ps1": frozenset({"hash:SHA256"}),
-    # The other half of the same check: the SHA-256 of the wake file it read back, compared with the
-    # one the drain printed.
+    # The other half of the mail-drain.ps1 row's check: the SHA-256 of the wake file it read back,
+    # compared with the one the drain printed.
     "scripts/hooks/mail-watch.ps1": frozenset({"hash:SHA256"}),
     # Three CSPRNG bytes as the suffix of a decision record id, after its millisecond UTC stamp, so
     # two records written in the same millisecond are unlikely to collide (24 bits, so not
