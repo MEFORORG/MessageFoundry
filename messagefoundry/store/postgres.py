@@ -5526,7 +5526,17 @@ class PostgresStore(ServerCipherWalk):
         """Atomically claim up to ``limit`` due rows at ``stage`` (UNORDERED — skips a backing-off row
         to drain others), marking them ``inflight`` and bumping ``attempts``, via a single
         ``FOR UPDATE SKIP LOCKED`` CTE so concurrent workers don't block or double-claim. An
-        undecryptable payload is dead-lettered and dropped (poison-row containment), not raised."""
+        undecryptable payload is dead-lettered and dropped (poison-row containment), not raised.
+        The items come back in ``next_attempt_at`` order, and a negative ``limit`` is refused with
+        :class:`ValueError`, as on SQLite (BACKLOG #5723 item 1). If opening a claimed row raises an
+        ``Exception`` other than a :class:`CipherError`, or a dead-letter or set-aside raises, the
+        claimed rows this node still owns ``inflight`` are set aside before the error propagates
+        (BACKLOG #5723). A cancellation is not caught, and leaves them ``inflight``, as does a
+        failure of that write. Single-node, the next start's ``reset_stale_inflight`` re-pends
+        them. In clustered mode that start-time reset is skipped, and the leader's expired-lease
+        reclaim re-pends them instead, once their lease runs out."""
+        if limit < 0:
+            raise ValueError(f"claim_ready limit must not be negative, got {limit}")
         now = time.time() if now is None else now
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         claim_args: list[Any] = [
@@ -5565,14 +5575,48 @@ class PostgresStore(ServerCipherWalk):
             " owner=$8, lease_expires_at=$9"
             f" FROM due WHERE q.id=due.id{epoch_guard} RETURNING q.*"
         )
-        rows = await self._fetchall(sql, *claim_args)
+        # RETURNING follows no ORDER BY, so the claim's own order is put back (BACKLOG #5723 item 1).
+        rows = sorted(
+            await self._fetchall(sql, *claim_args), key=lambda r: (r["next_attempt_at"], r["seq"])
+        )
         items: list[OutboxItem] = []
-        for row in rows:
+        try:
+            for row in rows:
+                try:
+                    items.append(await cipher_call(self._cipher, self._outbox_item, row))
+                except CipherError as exc:
+                    if await self._dead_letter_unopenable(row, exc) is not None:
+                        await self._set_aside_claimed([row], now)
+        except Exception:
+            # BACKLOG #5723, as on SQLite: a failed set-aside or an engine fault must not leave the
+            # rest of the batch inflight. The write is guarded on inflight and on this node's
+            # owner, so a row already dead-lettered or set aside keeps its state, and a row an
+            # expired-lease reclaim handed to another claimer is not re-pended under it. The
+            # opened bodies are dropped first, so the raised error's traceback does not hold them
+            # (BACKLOG #5884).
+            items.clear()
             try:
-                items.append(await cipher_call(self._cipher, self._outbox_item, row))
-            except CipherError as exc:
-                if await self._dead_letter_unopenable(row, exc) is not None:
-                    await self._set_aside_claimed([row], now)
+                async with self._timed_acquire() as conn, conn.transaction():
+                    await conn.execute(
+                        "UPDATE queue SET status=$1, attempts=GREATEST(attempts - 1, 0),"
+                        " next_attempt_at=$2, updated_at=$3, owner=NULL, lease_expires_at=NULL"
+                        " WHERE id = ANY($4::text[]) AND status=$5 AND owner=$6",
+                        OutboxStatus.PENDING.value,
+                        set_aside_deadline(now),
+                        now,
+                        [r["id"] for r in rows],
+                        OutboxStatus.INFLIGHT.value,
+                        self._owner,
+                    )
+            except Exception as failed:  # noqa: BLE001 -- the claim's own error is the one raised
+                log.error(
+                    "could not set aside %d claimed queue row(s) after a failed claim (%s);"
+                    " they stay inflight until the next start (single-node) or the leader's"
+                    " expired-lease reclaim (clustered mode, where the start-time reset is skipped)",
+                    len(rows),
+                    type(failed).__name__,
+                )
+            raise
         return items
 
     def set_leader_epoch(self, epoch: int | None, *, lease_key: str | None = None) -> None:
@@ -6187,8 +6231,11 @@ class PostgresStore(ServerCipherWalk):
     async def _set_aside_claimed(self, tail: Sequence[Any], now: float | None) -> None:
         """Re-pend claimed rows :data:`TRANSIENT_OPEN_BACKOFF_SECONDS` past the fault
         (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim. If this write fails
-        too, its error propagates out of the claim; the rows'
-        lease and startup recovery re-pend them."""
+        too, its error propagates out of the claim. ``claim_ready`` first tries once more to set
+        aside the claimed rows this node still owns ``inflight`` (BACKLOG #5723); in the other
+        per-lane claims, and in ``claim_ready`` when that write fails as well, the next start's
+        ``reset_stale_inflight`` re-pends them single-node. In clustered mode that start-time
+        reset is skipped, and the leader's expired-lease reclaim re-pends them instead."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
             " dead-lettered, for a reason the claim could not settle",
@@ -9514,19 +9561,25 @@ class PostgresStore(ServerCipherWalk):
         # plaintext columns with its cells withheld; drift is alerted and audited (the SQLite twin).
         failures: list[CellTagError] = []
         out: list[dict[str, Any]] = []
-        for r in rows:
-            d = dict(r)
-            await cipher_call(
-                self._cipher,
-                withhold_message_cells,
-                self._cipher,
-                d,
-                ("error", "summary", "metadata"),
-                message_id=d["id"],
-                channel_id=d["channel_id"],
-                failures=failures,
-            )
-            out.append(d)
+        try:
+            for r in rows:
+                d = dict(r)
+                await cipher_call(
+                    self._cipher,
+                    withhold_message_cells,
+                    self._cipher,
+                    d,
+                    ("error", "summary", "metadata"),
+                    message_id=d["id"],
+                    channel_id=d["channel_id"],
+                    failures=failures,
+                )
+                out.append(d)
+        except Exception:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694
+            # item 2). Not on a cancellation: an off-loop open may still be appending.
+            await report_cell_tag_failures(self, failures)
+            raise
         await report_cell_tag_failures(self, failures)
         return out
 
@@ -9584,7 +9637,15 @@ class PostgresStore(ServerCipherWalk):
             spec.fetch_limit,
         )
         failures: list[CellTagError] = []
-        result = await asyncio.to_thread(self._scan_rows, spec, newest_first(rows), limit, failures)
+        try:
+            result = await asyncio.to_thread(
+                self._scan_rows, spec, newest_first(rows), limit, failures
+            )
+        except Exception:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694
+            # item 2). Not on a cancellation: an off-loop open may still be appending.
+            await report_cell_tag_failures(self, failures)
+            raise
         await report_cell_tag_failures(self, failures)
         return result
 
@@ -9802,12 +9863,11 @@ class PostgresStore(ServerCipherWalk):
         # and a dead row whose tag fails is left out, since its claim already reported it.
         out: list[dict[str, Any]] = []
         for r in rows:
-            d = await cipher_call(
-                self._cipher, self._decode_record, r, "queue", (r["id"],), "last_error"
-            )
             dead = r["status"] == OutboxStatus.DEAD.value
+            # The payload opens first, as on SQL Server (BACKLOG #5736 item 1): a dead row whose
+            # tag fails is left out before its last_error cell is decrypted.
             try:
-                d["payload"] = (
+                payload = (
                     ""
                     if r["payload"] == "" and r["body_ref"] is None
                     else await self._open_queue_body(None, r, alert=not dead)
@@ -9816,6 +9876,17 @@ class PostgresStore(ServerCipherWalk):
                 if not dead:
                     raise
                 continue
+            try:
+                d = await cipher_call(
+                    self._cipher, self._decode_record, r, "queue", (r["id"],), "last_error"
+                )
+            except BaseException:
+                # The opened bodies leave the frame before the error does, so its traceback
+                # holds none of them (BACKLOG #5884).
+                payload, d = "", {}
+                out.clear()
+                raise
+            d["payload"] = payload
             out.append(d)
         return out
 

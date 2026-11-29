@@ -16056,7 +16056,19 @@ class MessageStore:
         ``channel_id`` / ``destination_name`` scope the claim so a per-lane worker only takes its own
         rows; omitting both claims across all lanes at the stage (tests / single-dispatcher). This is
         the UNORDERED claim — it skips a backing-off row to drain others; :meth:`claim_next_fifo` is
-        the strict-order variant."""
+        the strict-order variant.
+
+        A negative ``limit`` is refused with :class:`ValueError`: SQLite reads ``LIMIT -1`` as no
+        limit, which would claim every due row at the stage (BACKLOG #5723 item 1). The items come
+        back in ``next_attempt_at`` order, the order the claim picked them in. A row that does not
+        open is dead-lettered or set aside and the claim goes on; when that handling itself raises
+        an ``Exception`` (a failed set-aside write, or an engine fault it does not contain), the
+        claimed rows still ``inflight`` are set aside before the error propagates (BACKLOG #5723),
+        so rows already opened are not left ``inflight``. A cancellation is not caught, and leaves
+        them ``inflight``, as does a failure of that write, until ``reset_stale_inflight`` at the
+        next start."""
+        if limit < 0:
+            raise ValueError(f"claim_ready limit must not be negative, got {limit}")
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", "next_attempt_at<=?"]
         params: list[object] = [stage, OutboxStatus.PENDING.value, now]
@@ -16081,7 +16093,10 @@ class MessageStore:
                 f" WHERE id IN ({placeholders})",
                 (OutboxStatus.INFLIGHT.value, now, *ids),
             )
-            cur = await self._db.execute(f"SELECT * FROM queue WHERE id IN ({placeholders})", ids)
+            cur = await self._db.execute(
+                f"SELECT * FROM queue WHERE id IN ({placeholders}) ORDER BY next_attempt_at, rowid",
+                ids,
+            )
             rows = await cur.fetchall()
             await self._commit()
         # Decrypt per row (outside the lock): a single undecryptable payload (corrupt blob, or a
@@ -16089,14 +16104,33 @@ class MessageStore:
         # the batch INFLIGHT and, with the worker re-raising, silently stop the destination from
         # draining (review H-1). Dead-letter the bad row and deliver the rest.
         items: list[OutboxItem] = []
-        for row in rows:
+        try:
+            for row in rows:
+                try:
+                    items.append(await self._outbox_item_from_row(row))
+                except Exception as exc:
+                    # STANDALONE: this runs post-claim-commit; force an immediate inline commit so
+                    # it never tries to join a group batch (Hazard A — a claim's dead-letter must
+                    # not group).
+                    if await self._dead_letter_unopenable(row, exc) is not None:
+                        await self._set_aside_claimed([row], now)
+        except Exception:
+            # BACKLOG #5723: a failed set-aside or an engine fault must not strand the rest of the
+            # batch inflight. The write is inflight-guarded, so a row already dead-lettered or set
+            # aside keeps its state. A failure here is logged and the claim's own error raised. The
+            # opened bodies are dropped first, so that error's traceback does not hold them
+            # (BACKLOG #5884).
+            items.clear()
             try:
-                items.append(await self._outbox_item_from_row(row))
-            except Exception as exc:
-                # STANDALONE: this runs post-claim-commit; force an immediate inline commit so it never
-                # tries to join a group batch (Hazard A — a claim's dead-letter must not group).
-                if await self._dead_letter_unopenable(row, exc) is not None:
-                    await self._set_aside_claimed([row], now)
+                await self.reschedule_claimed(ids, set_aside_deadline(now), now)
+            except Exception as failed:  # noqa: BLE001 -- the claim's own error is the one raised
+                log.error(
+                    "could not set aside %d claimed queue row(s) after a failed claim (%s);"
+                    " they stay inflight until the next start",
+                    len(ids),
+                    type(failed).__name__,
+                )
+            raise
         return items
 
     async def _outbox_item_from_row(self, row: aiosqlite.Row) -> OutboxItem:
@@ -16198,8 +16232,10 @@ class MessageStore:
         mode: under ``"pooled"`` at least an unordered lane and a batch window's extra members
         are claimed through them. None of their callers binds ``infra_fault_policy``, so such a
         row is retried for as long as the fault lasts, with no cap or alert; only
-        ``claim_fifo_heads`` hands a fault to T17. If this write fails too,
-        its error propagates out of the claim and the rows stay ``inflight`` until
+        ``claim_fifo_heads`` hands a fault to T17. If this write fails too, its error propagates
+        out of the claim. ``claim_ready`` first tries once more to set aside every claimed row
+        still ``inflight`` (BACKLOG #5723); in ``claim_next_fifo`` and ``claim_next_fifo_batch``,
+        and in ``claim_ready`` when that write fails as well, the rows stay ``inflight`` until
         ``reset_stale_inflight`` at the next start."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
@@ -19110,19 +19146,25 @@ class MessageStore:
         or writer block: the audit write takes the writer lock."""
         failures: list[CellTagError] = []
         out: list[dict[str, Any]] = []
-        for r in rows:
-            d = dict(r)
-            await cipher_call(
-                self._cipher,
-                withhold_message_cells,
-                self._cipher,
-                d,
-                ("error", "summary", "metadata"),
-                message_id=d["id"],
-                channel_id=d["channel_id"],
-                failures=failures,
-            )
-            out.append(d)
+        try:
+            for r in rows:
+                d = dict(r)
+                await cipher_call(
+                    self._cipher,
+                    withhold_message_cells,
+                    self._cipher,
+                    d,
+                    ("error", "summary", "metadata"),
+                    message_id=d["id"],
+                    channel_id=d["channel_id"],
+                    failures=failures,
+                )
+                out.append(d)
+        except Exception:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694
+            # item 2). Not on a cancellation: an off-loop open may still be appending.
+            await report_cell_tag_failures(self, failures)
+            raise
         await report_cell_tag_failures(self, failures)
         return out
 
@@ -19194,7 +19236,13 @@ class MessageStore:
             )
             candidates = newest_first(await cur.fetchall())
         failures: list[CellTagError] = []
-        result = await asyncio.to_thread(self._scan_rows, spec, candidates, limit, failures)
+        try:
+            result = await asyncio.to_thread(self._scan_rows, spec, candidates, limit, failures)
+        except Exception:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694
+            # item 2). Not on a cancellation: an off-loop open may still be appending.
+            await report_cell_tag_failures(self, failures)
+            raise
         await report_cell_tag_failures(self, failures)
         return result
 
@@ -19433,12 +19481,11 @@ class MessageStore:
             )
             out: list[dict[str, Any]] = []
             for r in await cur.fetchall():
-                d = await cipher_call(
-                    self._cipher, self._decode_row, r, "queue", (r["id"],), "last_error"
-                )
                 dead = r["status"] == OutboxStatus.DEAD.value
+                # The payload opens first, as on SQL Server (BACKLOG #5736 item 1): a dead row
+                # whose tag fails is left out before its last_error cell is decrypted.
                 try:
-                    d["payload"] = (
+                    payload = (
                         ""
                         if r["payload"] == "" and r["body_ref"] is None
                         else await self._open_queue_body(db, r, alert=not dead)
@@ -19447,6 +19494,17 @@ class MessageStore:
                     if not dead:
                         raise
                     continue
+                try:
+                    d = await cipher_call(
+                        self._cipher, self._decode_row, r, "queue", (r["id"],), "last_error"
+                    )
+                except BaseException:
+                    # The opened bodies leave the frame before the error does, so its traceback
+                    # holds none of them (BACKLOG #5884).
+                    payload, d = "", {}
+                    out.clear()
+                    raise
+                d["payload"] = payload
                 out.append(d)
             return out
 

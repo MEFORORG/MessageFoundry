@@ -11814,7 +11814,15 @@ class SqlServerStore(ServerCipherWalk):
         to drain others), flipping them to ``inflight`` and bumping ``attempts``. ``READPAST, UPDLOCK,
         ROWLOCK`` is the T-SQL ``FOR UPDATE SKIP LOCKED`` analog so concurrent workers skip rather than
         block or double-claim. An undecryptable payload is dead-lettered and dropped (poison-row
-        containment), not raised."""
+        containment), not raised. A negative ``limit`` is refused with :class:`ValueError`, as on
+        SQLite (BACKLOG #5723 item 1). If opening a claimed row raises an ``Exception`` other than a
+        :class:`CipherError`, or a dead-letter or set-aside raises, the claimed rows still
+        ``inflight`` are set aside before the error propagates (BACKLOG #5723); a cancellation is
+        not caught, and leaves them ``inflight``, as does a failure of that write, until
+        ``reset_stale_inflight`` at the next start. The items come back in ``OUTPUT`` order, which
+        SQL Server does not promise is ``next_attempt_at`` order."""
+        if limit < 0:
+            raise ValueError(f"claim_ready limit must not be negative, got {limit}")
         now = time.time() if now is None else now
         where = ["stage=?", "status=?", "next_attempt_at<=?"]
         filters: list[Any] = [stage, OutboxStatus.PENDING.value, now]
@@ -11855,26 +11863,46 @@ class SqlServerStore(ServerCipherWalk):
                 await conn.rollback()
                 raise
         items = []
-        for row in rows:
-            d = dict(zip(columns, row))  # noqa: B905
-            try:
-                payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
-            except CipherError as exc:
-                if await self._dead_letter_unopenable(d, stage, exc) is not None:
-                    await self._set_aside_claimed([d], now)
-                continue
-            items.append(
-                OutboxItem(
-                    id=d["id"],
-                    message_id=d["message_id"],
-                    channel_id=d["channel_id"],
-                    destination_name=d["destination_name"],
-                    handler_name=d["handler_name"],
-                    payload=payload,
-                    attempts=d["attempts"],
-                    stage=stage,
+        try:
+            for row in rows:
+                d = dict(zip(columns, row))  # noqa: B905
+                try:
+                    payload = await cipher_call(self._cipher, self._open_claimed, d, stage)
+                except CipherError as exc:
+                    if await self._dead_letter_unopenable(d, stage, exc) is not None:
+                        await self._set_aside_claimed([d], now)
+                    continue
+                items.append(
+                    OutboxItem(
+                        id=d["id"],
+                        message_id=d["message_id"],
+                        channel_id=d["channel_id"],
+                        destination_name=d["destination_name"],
+                        handler_name=d["handler_name"],
+                        payload=payload,
+                        attempts=d["attempts"],
+                        stage=stage,
+                    )
                 )
-            )
+        except Exception:
+            # BACKLOG #5723, as on SQLite: a failed set-aside or an engine fault must not leave the
+            # rest of the batch inflight; a claim here sets no lease. The write is inflight-guarded,
+            # so a row already dead-lettered or set aside keeps its state. The opened bodies are
+            # dropped first, so the raised error's traceback does not hold them (BACKLOG #5884).
+            items.clear()
+            payload = ""
+            id_at = columns.index("id")
+            ids = [row[id_at] for row in rows]
+            try:
+                await self.reschedule_claimed(ids, set_aside_deadline(now), now)
+            except Exception as failed:  # noqa: BLE001 -- the claim's own error is the one raised
+                log.error(
+                    "could not set aside %d claimed queue row(s) after a failed claim (%s);"
+                    " they stay inflight until the next start",
+                    len(ids),
+                    type(failed).__name__,
+                )
+            raise
         return items
 
     def _open_claimed(self, d: dict[str, Any], stage: str) -> str:
@@ -11931,9 +11959,10 @@ class SqlServerStore(ServerCipherWalk):
     async def _set_aside_claimed(self, tail: Sequence[dict[str, Any]], now: float | None) -> None:
         """Re-pend claimed rows :data:`TRANSIENT_OPEN_BACKOFF_SECONDS` past the fault
         (:func:`set_aside_deadline`, BACKLOG #5735), for a per-lane claim. If this write fails
-        too, its error propagates out of the claim, and on
-        this backend only ``reset_stale_inflight`` at the next start re-pends the rows: a claim
-        here sets no lease."""
+        too, its error propagates out of the claim. ``claim_ready`` first tries once more to set
+        aside every claimed row still ``inflight`` (BACKLOG #5723); in the other per-lane claims,
+        and in ``claim_ready`` when that write fails as well, only ``reset_stale_inflight`` at the
+        next start re-pends the rows: a claim here sets no lease."""
         log.warning(
             "setting aside %d claimed queue row(s) for %.0fs: the first could not be opened or"
             " dead-lettered, for a reason the claim could not settle",
@@ -14688,17 +14717,23 @@ class SqlServerStore(ServerCipherWalk):
         # error (H4) and summary/metadata (EF-3) open under the row's tag (BACKLOG #2593). A row that
         # fails still lists by its plaintext columns with its cells withheld; drift is alerted and audited.
         failures: list[CellTagError] = []
-        for r in rows:
-            await cipher_call(
-                self._cipher,
-                withhold_message_cells,
-                self._cipher,
-                r,
-                ("error", "summary", "metadata"),
-                message_id=r["id"],
-                channel_id=r["channel_id"],
-                failures=failures,
-            )
+        try:
+            for r in rows:
+                await cipher_call(
+                    self._cipher,
+                    withhold_message_cells,
+                    self._cipher,
+                    r,
+                    ("error", "summary", "metadata"),
+                    message_id=r["id"],
+                    channel_id=r["channel_id"],
+                    failures=failures,
+                )
+        except Exception:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694
+            # item 2). Not on a cancellation: an off-loop open may still be appending.
+            await report_cell_tag_failures(self, failures)
+            raise
         await report_cell_tag_failures(self, failures)
         return rows
 
@@ -14755,7 +14790,15 @@ class SqlServerStore(ServerCipherWalk):
             (*params, spec.fetch_limit),
         )
         failures: list[CellTagError] = []
-        result = await asyncio.to_thread(self._scan_rows, spec, newest_first(rows), limit, failures)
+        try:
+            result = await asyncio.to_thread(
+                self._scan_rows, spec, newest_first(rows), limit, failures
+            )
+        except Exception:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694
+            # item 2). Not on a cancellation: an off-loop open may still be appending.
+            await report_cell_tag_failures(self, failures)
+            raise
         await report_cell_tag_failures(self, failures)
         return result
 
@@ -14924,20 +14967,37 @@ class SqlServerStore(ServerCipherWalk):
         # row ('') reads as an empty body, a live row whose tag fails refuses the read and alerts,
         # and a dead row whose tag fails is left out, since its claim already reported it.
         out: list[dict[str, Any]] = []
-        async with self._acquire() as conn, self._cursor(conn) as cur:
-            for r in rows:
-                dead = r["status"] == OutboxStatus.DEAD.value
-                try:
-                    if r["payload"] != "" or r["body_ref"] is not None:
-                        r["payload"] = await self._open_queue_body(cur, r, alert=not dead)
-                except QueueTagError:
-                    if not dead:
-                        raise
-                    continue
-                r["last_error"] = await self._adec(
-                    r["last_error"], aad=cell_aad("queue", "last_error", r["id"])
-                )  # H4: null/legacy-plaintext-safe decrypt
-                out.append(r)
+        # BACKLOG #5736 item 1: a store-once row's shared-body SELECT runs on this connection, and
+        # with autocommit off it opens a transaction. It is ended on both exits, as _fetch_rows does,
+        # so the connection goes back to the pool clean.
+        async with self._acquire() as conn:
+            try:
+                async with self._cursor(conn) as cur:
+                    for r in rows:
+                        dead = r["status"] == OutboxStatus.DEAD.value
+                        try:
+                            if r["payload"] != "" or r["body_ref"] is not None:
+                                r["payload"] = await self._open_queue_body(cur, r, alert=not dead)
+                        except QueueTagError:
+                            if not dead:
+                                raise
+                            continue
+                        try:
+                            r["last_error"] = await self._adec(
+                                r["last_error"], aad=cell_aad("queue", "last_error", r["id"])
+                            )  # H4: null/legacy-plaintext-safe decrypt
+                        except BaseException:
+                            # The opened bodies leave the frame before the error does, so its
+                            # traceback holds none of them (BACKLOG #5884).
+                            r["payload"] = ""
+                            rows.clear()
+                            out.clear()
+                            raise
+                        out.append(r)
+                await self._commit_read(conn)
+            except Exception:
+                await self._rollback_or_discard(conn)
+                raise
         return out
 
     async def events_for(self, message_id: str) -> list[dict[str, Any]]:
