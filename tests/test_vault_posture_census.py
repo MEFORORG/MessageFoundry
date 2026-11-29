@@ -486,6 +486,10 @@ _POSTURES_BUILT = sorted(
         # passed or stamped: fail_closed(enforcing=None), which is enforcing. It cannot relax
         # (BACKLOG #2193, ADR 0173 section 12).
         ("pipeline/alert_sinks.py", "_alert_hop_posture"),
+        # A generic DATABASE pool's connect-time sslca check, for a connector built with no
+        # posture stamped: fail_closed(enforcing=None), which is enforcing. It cannot relax
+        # (vault BACKLOG #3090, step 7).
+        ("transports/database.py", "_sslca_connect_check"),
         # The synthetic load rigs, which declare a warn posture for their own rig stores. Only
         # the `open_store` one reaches a link of this chain; `_NOT_HANDED_DOWN` argues it.
         ("harness/load/connscale/runner.py", "_reset_server_store"),

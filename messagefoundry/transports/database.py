@@ -3935,7 +3935,9 @@ class _CaGatedExecutor(ThreadPoolExecutor):
     this executor to its connects, dialled off it, or wrapped the connect in another callable
     would dial with no check. ``tests/test_database_sslca_per_connect.py`` drives the installed
     aioodbc's own ``create_pool`` over a stub ``pyodbc.connect`` where the ``sqlserver`` extra is
-    installed, and fails if the connect is not checked."""
+    installed, and fails if the connect is not checked. No CI leg runs it yet: the one leg with
+    that extra runs named files, and adding this one widens that leg's path gate. The store
+    pin's canary in that leg pins the same aioodbc shape."""
 
     def __init__(self, check: Callable[[], None], **kwargs: Any) -> None:
         super().__init__(**kwargs)
