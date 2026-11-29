@@ -167,6 +167,24 @@ def test_a_touched_path_git_would_quote_is_recorded_as_its_real_name(repo: Path)
     assert sorted(declare(repo)["touchedPaths"]) == ["alpha.txt", name]
 
 
+def test_a_touched_path_with_a_leading_space_keeps_it(repo: Path) -> None:
+    """It sorts first, so a trimmed read would drop its space and name a file that does not exist."""
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(repo, "switch", "-qc", "feature")
+    (repo / " lead.txt").write_text("new\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "touch")
+    assert declare(repo)["touchedPaths"] == [" lead.txt"]
+
+
+def test_a_touched_rename_records_both_of_its_paths(repo: Path) -> None:
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(repo, "switch", "-qc", "feature")
+    git(repo, "mv", "beta.txt", "renamed.txt")
+    git(repo, "commit", "-qm", "rename")
+    assert sorted(declare(repo)["touchedPaths"]) == ["beta.txt", "renamed.txt"]
+
+
 def test_tracked_and_untracked_stay_separated(repo: Path) -> None:
     (repo / "alpha.txt").write_text("changed\n", encoding="utf-8")
     (repo / "new.txt").write_text("new\n", encoding="utf-8")

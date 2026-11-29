@@ -593,7 +593,6 @@ function Read-GitRaw {
         # directory, so a git.exe in the worktree being recorded could run.
         $gitExe = (Get-Command git -CommandType Application -EA Stop | Select-Object -First 1).Source
         $psi = [System.Diagnostics.ProcessStartInfo]::new($gitExe)
-        # --no-optional-locks: this runs on every Stop, beside a seat that may be committing here.
         foreach ($a in @('-C', $Dir) + $GitArgs) { $psi.ArgumentList.Add($a) }
         $psi.UseShellExecute = $false
         $psi.RedirectStandardOutput = $true
@@ -612,6 +611,7 @@ function Read-GitRaw {
 
 function Read-GitStatusZ {
     # `git status --porcelain -z`, verbatim, or $null when git failed.
+    # --no-optional-locks: this runs on every Stop, beside a seat that may be committing here.
     param([string]$Dir)
     return Read-GitRaw -Dir $Dir -GitArgs @('--no-optional-locks', 'status', '--porcelain', '-z')
 }
@@ -647,12 +647,13 @@ function Get-GitFacts {
     # diff against origin/main is non-empty for branches that ARE landed by content -- measured up to
     # 583 files -- so a probe without a pathspec answers a different question than the one asked.
     #
-    # -z for the reason the status read below gives: without it git quotes a name holding a space or
-    # a non-ASCII letter, and Invoke-Git's Trim eats a name's leading or trailing space, so the
-    # record named a path that does not exist and the probe scoped to it found nothing (BACKLOG #5874).
+    # -z because without it git quotes and octal-escapes a name holding a non-ASCII letter, and
+    # Invoke-Git's Trim eats a leading space of the first name, so the record named a path that does
+    # not exist and the probe scoped to it found nothing (BACKLOG #5874). --no-renames so a rename
+    # records the path it deletes as well as the one it adds, whatever diff.renames says.
     $touched = @()
     if ($mergeBase) {
-        $t = Read-GitRaw -Dir $Wt -GitArgs @('diff', '--name-only', '-z', $mergeBase, 'HEAD')
+        $t = Read-GitRaw -Dir $Wt -GitArgs @('diff', '--name-only', '--no-renames', '-z', $mergeBase, 'HEAD')
         if ($t) { $touched = @(Split-GitZ $t) }
     }
 
@@ -678,13 +679,11 @@ function Get-GitFacts {
     # and statusKnown false (BACKLOG #5875).
     $statusKnown = $null -ne $st
     if ($st) {
-        $entries = $st.Split([char]0)
+        $entries = @(Split-GitZ $st)
         for ($i = 0; $i -lt $entries.Count; $i++) {
             $entry = $entries[$i]
             if ($entry.Length -lt 4) { continue }
-            # -z stops git escaping control characters, and these names are printed into a
-            # successor's briefing, so a newline in one must not become a line of its own.
-            $p = $entry.Substring(3) -replace '\p{Cc}', '?'
+            $p = $entry.Substring(3)
             if ($entry.StartsWith('??')) { $untrackedPaths += $p } else { $trackedPaths += $p }
             # A rename or copy is `XY new`, then its source as a token of its own. One change, so
             # one path: the new name, which is where the content now is.
