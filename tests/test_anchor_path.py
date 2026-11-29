@@ -561,11 +561,122 @@ def test_a_device_path_holding_a_dos_device_name_is_not_walked(path: str) -> Non
     """Vault BACKLOG #5515 remainder. A device prefix skips Win32's DOS device-name rule, so the
     open reads a file named ``NUL`` where the walk's stripped ``C:\\certs\\NUL`` opens the device.
     Measured on Windows 10.0.26300: ``\\\\?\\`` and ``\\\\.\\`` paths ending in ``NUL`` read the
-    file, the stripped path read ``\\Device\\Null`` and the verdict judged the device's DACL. Red
-    under origin/main, which walked each device name as a drive path and refused the last three
-    only later, as a name ending in a space or a dot or as a stream."""
+    file, the stripped path read ``\\Device\\Null`` and the verdict judged the device's DACL. The
+    walk stops before the reserved name with the definite cause, and the folders before it, which
+    Win32 opens as the same objects, are still in the chain (vault BACKLOG #5197)."""
     chain, cause = windows_chain(path, "C:\\cwd", _probe())
-    assert (chain, cause) == ([], "the path is a device path this check does not read")
+    assert cause is not None and cause.kind == _RESERVED_KIND
+    folders = [("C:\\", DIRECTORY)] + ([] if "\\NUL\\" in path else [("C:\\certs", DIRECTORY)])
+    assert chain == folders
+
+
+_RESERVED_KIND = (
+    "a name after the path's device prefix is a DOS device name, ends in a space or a dot, or "
+    "holds a colon or a wildcard, which the open reads as written and the walk cannot"
+)
+_EVERYONE = "S-1-1-0"
+
+
+def _writable_dir() -> WinSecurity:
+    return _dir((0, 0x03, 0x001F01FF, _EVERYONE))
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        r"\\?\C:\writable\NUL\ca.pem",
+        r"\\.\C:\writable\NUL\ca.pem",
+        r"\??\C:\writable\NUL\ca.pem",
+        r"\\?\C:\writable\x\COM1.pem",
+        r"\\?\C:\writable\ca.pem.",
+        r"\\?\C:\writable\NUL",
+        r"\\?\Volume{0000}\writable\NUL\ca.pem",
+    ],
+)
+def test_a_reserved_name_after_a_prefix_still_judges_the_folders_above_it(path: str) -> None:
+    """Vault BACKLOG #5197, on engine PR 3392. The reserved name refuses definitely, and a folder
+    above it that anyone can write is still judged, so neither can pass on a pin. Red under
+    origin/main, which answered ``ok=None`` with an empty chain, where its parent judged the
+    writable folder and refused."""
+    volume = "\\\\?\\Volume{0000}\\" if "Volume{" in path else "C:\\"
+    objects = {volume: (DIRECTORY, CLEAN_DIR), volume + "writable": (DIRECTORY, _writable_dir())}
+    objects[volume + "writable\\x"] = (DIRECTORY, CLEAN_DIR)
+    v = _win_chain_verdict(objects, path)
+    assert v.ok is False
+    assert any(f.path == volume + "writable" and f.insecure for f in v.findings), v.findings
+    assert any(f.kind == ap.PATH and f.insecure for f in v.findings), v.findings
+    # Nothing at or past the reserved name was probed or judged as the object it would open.
+    assert all(
+        "NUL" not in f.path and "COM1" not in f.path for f in v.findings if f.kind != ap.PATH
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "links", "subst"),
+    [
+        (r"C:\certs\NUL\ca.pem", {}, None),
+        (r"C:\certs\WRITAB~1\NUL\ca.pem", {}, None),
+        (r"C:\certs\lnk", {"C:\\certs\\lnk": r"C:\real\NUL"}, None),
+        (r"S:\NUL\ca.pem", {}, r"\??\C:\keys"),
+        (r"\\?\C:\certs\NUL\ca.pem", {}, None),
+        (r"\\?\UNC\files.test\share\NUL\ca.pem", {}, None),
+        # A link spliced in under a verbatim path: the kernel reads the names after it as written.
+        (r"\\?\C:\certs\lnk\ca.pem.", {"C:\\certs\\lnk": r"C:\real"}, None),
+        # A verbatim link or subst target holding a reserved name, under a plain path.
+        (r"C:\certs\lnk\ca.pem", {"C:\\certs\\lnk": r"\??\C:\real\NUL"}, None),
+        (r"C:\certs\lnk", {"C:\\certs\\lnk": r"\??\C:\real\ca.pem."}, None),
+        (r"S:\ca.pem", {}, r"\??\C:\real\NUL"),
+    ],
+)
+def test_a_name_the_walk_cannot_open_refuses_definitely(
+    path: str, links: dict[str, str], subst: str | None
+) -> None:
+    """Vault BACKLOG #5197, on engine PR 3392. A DOS device name the walk would open as the device,
+    and a reserved name after a device prefix, give a definite finding, so a matching pin cannot
+    load the anchor past them at ``enforce``. Red under origin/main, which answered ``ok=None``."""
+    lower_links = {k.lower(): v for k, v in links.items()}
+
+    def probe(p: str) -> tuple[str, str | None]:
+        if p.lower() in lower_links:
+            return LINK, lower_links[p.lower()]
+        return (FILE if p.lower().endswith(".pem") else DIRECTORY), None
+
+    v = windows_path_verdict(
+        path,
+        cwd="C:\\cwd",
+        probe=probe,
+        read_security=lambda _p, _k: CLEAN_DIR,
+        volume_cause=lambda _r: None,
+        trust=_trust(),
+        drive_target=lambda drive: subst if drive == "S:" else None,
+    )
+    assert v.ok is False, v.findings
+    assert [f.kind for f in v.findings if f.insecure] == [ap.PATH]
+
+
+def test_a_reserved_link_target_still_judges_the_folders_it_names() -> None:
+    """A verbatim link target holding a reserved name is read up to that name, so a folder in it
+    that anyone can write is judged, and the name refuses definitely. Red under origin/main,
+    which stopped at the link with an indeterminate cause."""
+    objects = {
+        "C:\\": (DIRECTORY, CLEAN_DIR),
+        "C:\\certs": (DIRECTORY, CLEAN_DIR),
+        "C:\\writable": (DIRECTORY, _writable_dir()),
+        "C:\\certs\\lnk": (LINK, CLEAN_DIR),
+    }
+    v = _win_chain_verdict(
+        objects, r"C:\certs\lnk\ca.pem", links={"C:\\certs\\lnk": r"\??\C:\writable\NUL"}
+    )
+    assert v.ok is False
+    assert any(f.path == "C:\\writable" and f.insecure for f in v.findings), v.findings
+    assert any(f.kind == ap.PATH and f.insecure for f in v.findings), v.findings
+
+
+def test_an_indeterminate_walk_cause_stays_pin_escapable() -> None:
+    """The must-not-trip twin: a cause the host could settle another way, such as a share or a name
+    the probe could not read, is still indeterminate, as item 6 of trust_anchors says."""
+    assert _win_chain_verdict({}, r"\\files.test\share\ca.pem").ok is None
+    assert _win_chain_verdict({"C:\\": (DIRECTORY, CLEAN_DIR)}, r"C:\gone\ca.pem").ok is None
 
 
 @pytest.mark.parametrize(
@@ -656,10 +767,12 @@ def test_walk_name_cause_is_the_walks_name_rule() -> None:
 
 @pytest.mark.parametrize("target", [r"\??\C:\real\NUL", r"\\?\C:\real\com1.pem"])
 def test_a_link_to_a_prefixed_dos_device_name_is_not_walked(target: str) -> None:
-    """A prefixed link target holding a device name is refused as the device path it is."""
+    """A prefixed link target holding a device name is walked up to that name, which it is
+    refused at definitely (vault BACKLOG #5197), never probed as the device."""
     links = {"C:\\certs\\lnk": target}
-    _chain, cause = windows_chain("C:\\certs\\lnk", "C:\\cwd", _probe(links))
-    assert cause is not None and cause.kind == "a link points at a path this check does not read"
+    chain, cause = windows_chain("C:\\certs\\lnk", "C:\\cwd", _probe(links))
+    assert cause is not None and cause.kind == _RESERVED_KIND
+    assert chain[-1] == ("C:\\real", DIRECTORY)
 
 
 @pytest.mark.parametrize("target", [r"\??\C:\real\NULL.pem", r"\\?\C:\real\COM10", r"..\console.d"])
@@ -971,6 +1084,35 @@ def test_an_overlay_anchor_refuses_at_enforce_unless_a_pin_matches(
     with pytest.raises(TrustAnchorError, match="at enforce it is refused") as err:
         ta.enforce_anchor(by_path, enforcing=True)
     assert "set [x].pin to" not in str(err.value).lower()
+
+
+@pytest.mark.parametrize(
+    "anchor", [r"C:\certs\NUL\ca.pem", r"\\?\C:\writable\NUL\ca.pem", r"\\?\C:\certs\ca.pem."]
+)
+def test_a_matching_pin_does_not_load_past_a_name_the_walk_cannot_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, anchor: str
+) -> None:
+    """Vault BACKLOG #5197, on engine PR 3392: at ``enforce``, a DOS device name the walk would
+    open as the device, or a reserved name after a device prefix, refuses even with a matching
+    pin. Red under origin/main, where each verdict was indeterminate and the pin loaded it."""
+    p = _pem(tmp_path)
+    objects = {
+        "C:\\": (DIRECTORY, CLEAN_DIR),
+        "C:\\certs": (DIRECTORY, CLEAN_DIR),
+        "C:\\writable": (DIRECTORY, _writable_dir()),
+    }
+    verdict = _win_chain_verdict(objects, anchor)
+    monkeypatch.setattr(ta, "dacl_is_owner_only", lambda _p: True)
+    monkeypatch.setattr(ta, "anchor_path_verdict", lambda _p: verdict)
+    digest = hashlib.sha256(p.read_bytes()).hexdigest()
+    with pytest.raises(TrustAnchorError, match="enforce refuses it") as err:
+        ta.enforce_anchor(AnchorSpec("t", "[x]", str(p), digest, "[x].pin"), enforcing=True)
+    text = str(err.value)
+    assert "a pin does not stand in for that" in text
+    # A replaceable folder is named as one. No command on an object clears the path-wide finding,
+    # so the fix is to move and respell the anchor, with no icacls commands.
+    assert ("can be replaced through its path" in text) is ("writable" in anchor)
+    assert "icacls" not in text and "no device prefix and no DOS device name" in text
 
 
 _FOLDER = "/etc/messagefoundry/"
@@ -1716,8 +1858,9 @@ def test_windows_a_prefixed_anchor_named_nul_is_not_judged_as_the_device(
     programdata_dir: Path, prefix: str
 ) -> None:
     """Vault BACKLOG #5515 remainder, on the real host. The prefixed open reads the file named
-    ``NUL``; the walk, judging ``C:\\...\\NUL``, read ``\\Device\\Null``'s DACL instead. Red under
-    origin/main: no device-path cause, and findings naming the device's Everyone write."""
+    ``NUL``; the walk, judging ``C:\\...\\NUL``, read ``\\Device\\Null``'s DACL instead. The walk
+    judges the folders above it and refuses the name definitely (vault BACKLOG #5197), with no
+    finding naming the device's Everyone write."""
     anchor = prefix + str(programdata_dir) + "\\NUL"
     # Only a verbatim spelling reaches the file: the fixture's plain rmtree would aim at the device
     # and leave the folder behind.
@@ -1728,8 +1871,9 @@ def test_windows_a_prefixed_anchor_named_nul_is_not_judged_as_the_device(
         v = ap.anchor_path_verdict(anchor)
     finally:
         verbatim.unlink()
-    assert v.ok is None
-    assert [f.reason for f in v.findings] == ["the path is a device path this check does not read"]
+    assert v.ok is False
+    assert [(f.kind, f.insecure) for f in v.findings] == [(ap.PATH, True)], v.findings
+    assert v.findings[0].reason.endswith(_RESERVED_KIND)
 
 
 @_windows_only
