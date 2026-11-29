@@ -4952,11 +4952,12 @@ Facts that are easy to get wrong, stated plainly first:
   connection but refuses the ODBC query timeout on a cursor refuses every cursor; a send and the
   connection test read `HYC00` or `HY092` there as the same configuration fault, while a poll,
   mark or lookup reports it as an ordinary failure whose error names `statement_timeout`. It is
-  read so only where the connection's driver handle holds a non-zero query timeout. With none on
-  the handle, on a pool that set a non-zero value, no query timeout reached the cursor, and the
-  refusal is a distinct permanent configuration fault that stops the lane and does not name
-  `statement_timeout`; at `0` it is classified as any other. Such a
-  connection needs `0`. Both
+  read so only where the connection's driver handle holds a non-zero query timeout. Such a
+  connection needs `0`. With none on
+  the handle, on a pool that set a non-zero value, no query timeout reached the cursor: a send and
+  the connection test read the refusal as a distinct permanent configuration fault that does not
+  name `statement_timeout`, and a send stops the lane; a poll, mark or lookup reports an ordinary
+  failure. At `0` it is classified as any other. Both
   refusals are readings of pyodbc's documentation and source, not measurements. A `DatabaseRef` reference sync
   takes `statement_timeout` too, 30 s unset, by the SQL Server preset's rule (*A `DatabaseRef`
   statement passes the same gate, and a row ceiling*). The connector also exposes `connect_timeout` (default 15 s, a
