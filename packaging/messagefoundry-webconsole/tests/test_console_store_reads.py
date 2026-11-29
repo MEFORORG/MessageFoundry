@@ -17,16 +17,18 @@ site-packages cannot hide an edit.
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from pathlib import Path
 
 _CONSOLE = Path(__file__).resolve().parents[3] / "messagefoundry_webconsole"
 
-#: (module, store method) pairs the console reads today. Neither is a user or role-grant record:
-#: the caller's own passkey list and the session row a WebSocket gate re-reads.
-_ALLOWED: frozenset[tuple[str, str]] = frozenset(
+#: (module, store method) pairs the console reads today, each with how many times. Neither is a
+#: user or role-grant record: the caller's own passkey list and the session row a WebSocket gate
+#: re-reads. Counted, so a second read of an allowed method fails too.
+_ALLOWED: Counter[tuple[str, str]] = Counter(
     {
-        ("routes/account.py", "list_webauthn_credentials"),
-        ("routes/core.py", "get_session"),
+        ("routes/account.py", "list_webauthn_credentials"): 1,
+        ("routes/core.py", "get_session"): 1,
     }
 )
 
@@ -35,12 +37,12 @@ _ALLOWED: frozenset[tuple[str, str]] = frozenset(
 _STORE_NAMES = frozenset({"store", "_store"})
 
 
-def _store_reads(source: str, module: str) -> set[tuple[str, str]]:
+def _store_reads(source: str, module: str) -> Counter[tuple[str, str]]:
     """Every ``<x>.store`` access in ``source``, as (module, the attribute read off it), or
     (module, "") for a bare ``<x>.store`` that is passed on or bound."""
     tree = ast.parse(source)
     inner: set[int] = set()
-    found: set[tuple[str, str]] = set()
+    found: Counter[tuple[str, str]] = Counter()
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Attribute)
@@ -48,15 +50,15 @@ def _store_reads(source: str, module: str) -> set[tuple[str, str]]:
             and node.value.attr in _STORE_NAMES
         ):
             inner.add(id(node.value))
-            found.add((module, node.attr))
+            found[(module, node.attr)] += 1
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and node.attr in _STORE_NAMES and id(node) not in inner:
-            found.add((module, ""))
+            found[(module, "")] += 1
     return found
 
 
-def _console_store_reads() -> set[tuple[str, str]]:
-    found: set[tuple[str, str]] = set()
+def _console_store_reads() -> Counter[tuple[str, str]]:
+    found: Counter[tuple[str, str]] = Counter()
     for path in sorted(_CONSOLE.rglob("*.py")):
         module = path.relative_to(_CONSOLE).as_posix()
         found |= _store_reads(path.read_text(encoding="utf-8"), module)
@@ -66,9 +68,8 @@ def _console_store_reads() -> set[tuple[str, str]]:
 def test_the_console_reads_the_store_only_where_named() -> None:
     assert _CONSOLE.is_dir(), _CONSOLE
     reads = _console_store_reads()
-    assert reads - _ALLOWED == set(), "a console store read not in _ALLOWED"
-    # Each allowed entry is still there, so the list cannot outlive the calls it names.
-    assert _ALLOWED - reads == set(), "an _ALLOWED entry the console no longer makes"
+    # Equal, both ways: a new read fails, and so does an entry the console no longer makes.
+    assert reads == _ALLOWED, reads
 
 
 def test_the_guard_sees_a_raw_user_read() -> None:
@@ -80,8 +81,6 @@ def test_the_guard_sees_a_raw_user_read() -> None:
         "    s = service.store\n"
         "    c = await service._store.get_user(uid)\n"
     )
-    assert _store_reads(snippet, "m.py") == {
-        ("m.py", "get_user"),
-        ("m.py", "get_user_role_ids"),
-        ("m.py", ""),
-    }
+    assert _store_reads(snippet, "m.py") == Counter(
+        {("m.py", "get_user"): 2, ("m.py", "get_user_role_ids"): 1, ("m.py", ""): 1}
+    )

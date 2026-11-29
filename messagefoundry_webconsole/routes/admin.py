@@ -261,6 +261,7 @@ def _refused_page(
     *,
     action_error: str | None = None,
     action_status: int = status.HTTP_400_BAD_REQUEST,
+    reason: str | None = None,
 ) -> HTMLResponse:
     """A console page in place of a user page whose checked read of the account was refused other
     than with a 404 (BACKLOG #5559 added items 4 and 7), so a browser gets HTML, not a JSON body.
@@ -269,26 +270,28 @@ def _refused_page(
     ``Retry-After`` included. With one, the page was being re-rendered for an action the handler
     refused, and that refusal stays the answer, with its own status: the read only failed to show
     the account beside it, so a 423 or a 503 from the read does not replace it. The read's
-    headers are then left off, since they describe the read, not the refusal answered. The page
-    says the account's page and its form are not shown, since the action's text can point at
-    them. A read refused with the action's own text is shown once."""
+    headers are then left off, since they describe the read, not the refusal answered, unless
+    the two refused with the same text and status, which is then shown once. The page says the
+    account's page and its form are not shown, since the action's text can point at them.
+    ``reason`` is what the log says the read did, for a read that answered no status."""
     refusal = str(read.detail)
     if action_error is None:
         code = read.status_code
     else:
         code = action_status
         _log.warning(
-            "the page for a refused action on account %s was not shown: its read answered %s; "
+            "the page for a refused action on account %s was not shown: its read %s; "
             "the action's own refusal is answered",
             scrub_log_argument(user_id),
-            read.status_code,
+            reason or f"answered {read.status_code}",
         )
+    same = action_error is None or (action_error == refusal and code == read.status_code)
     return HTMLResponse(
         pages.user_refused_page(
             user_id, refusal, action_error=None if action_error == refusal else action_error
         ),
         status_code=code,
-        headers=dict(read.headers or {}) if action_error is None else None,
+        headers=dict(read.headers or {}) if same else None,
     )
 
 
@@ -314,16 +317,13 @@ async def _read_or_refused[T](
     except Exception as exc:
         if action_error is None or not is_account_read_refusal(exc):
             raise
-        _log.warning(
-            "the checked read of account %s for a re-render failed (%s)",
-            scrub_log_argument(user_id),
-            type(exc).__name__,
-        )
+        # The read answered no status; only its text is shown, beside the action's own status.
         return _refused_page(
             user_id,
             HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, _READ_FAILED),
             action_error=action_error,
             action_status=action_status,
+            reason=f"failed ({type(exc).__name__})",
         )
 
 
@@ -986,8 +986,20 @@ def register(app: FastAPI, deps: UiDeps) -> None:
     # costs its grant, and trying again goes through /ui/reauth first. The JSON twin behaves the
     # same, and the page says so beside the form.
 
-    async def _federated_view(user_id: str, service: AuthService) -> FederatedIdentityView:
-        user = await _checked(user_id, service)
+    async def _federated_view(
+        user_id: str,
+        service: AuthService,
+        *,
+        error: str | None = None,
+        status_code: int = status.HTTP_400_BAD_REQUEST,
+    ) -> FederatedIdentityView | HTMLResponse:
+        # Only the read is wrapped: a defect in the projection below stays a defect, never a
+        # refused read's page (BACKLOG #5559 added items 4 and 7).
+        user = await _read_or_refused(
+            _checked(user_id, service), user_id, action_error=error, action_status=status_code
+        )
+        if isinstance(user, HTMLResponse):
+            return user
         view: FederatedIdentityView = admin.federated_identity_view(user, service)
         return view
 
@@ -1001,12 +1013,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         subject: str = "",
         status_code: int = 200,
     ) -> HTMLResponse:
-        view = await _read_or_refused(
-            _federated_view(user_id, service),
-            user_id,
-            action_error=error,
-            action_status=status_code,
-        )
+        view = await _federated_view(user_id, service, error=error, status_code=status_code)
         if isinstance(view, HTMLResponse):
             return view
         return HTMLResponse(
@@ -1130,7 +1137,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
         service: AuthService = Depends(_service),
         identity: Identity = Depends(require_ui_step_up(Permission.USERS_MANAGE)),
     ) -> HTMLResponse:
-        view = await _read_or_refused(_federated_view(user_id, service), user_id)
+        view = await _federated_view(user_id, service)
         if isinstance(view, HTMLResponse):
             return view
         return HTMLResponse(

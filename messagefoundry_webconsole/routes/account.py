@@ -569,16 +569,19 @@ def register(app: FastAPI, deps: UiDeps) -> None:
 
         With the code form the answer places the field, so a failed read raises, as it did. With
         the Continue in the form's place it only chooses the notice (BACKLOG #5931 step 3), on a
-        page that may hold a secret just staged, so a refused read logs a WARNING and states no
-        notice rather than losing the page; the confirm form reads it again."""
-        if code_form:
-            return await service.enrolment_code_required(session_token(request), identity)
+        page that may hold a secret just staged, so no ``Exception`` from it loses the page: a
+        refusal (``is_account_read_refusal``) logs a WARNING, anything else, a Vault Transit
+        outage included, an ERROR, each naming the exception's type alone, and the page states
+        no notice. The confirm form reads it again."""
         try:
             return await service.enrolment_code_required(session_token(request), identity)
         except Exception as exc:
-            if not is_account_read_refusal(exc):
+            # Broad on purpose off the code form: the docstring says why.
+            if code_form:
                 raise
-            _log.warning(
+            level = logging.WARNING if is_account_read_refusal(exc) else logging.ERROR
+            _log.log(
+                level,
                 "the enrolment code notice for account %s was not shown: its read failed (%s)",
                 scrub_log_argument(identity.user_id),
                 type(exc).__name__,

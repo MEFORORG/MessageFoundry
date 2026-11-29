@@ -316,8 +316,8 @@ def user_refused_page(user_id: str, refusal: str, *, action_error: str | None = 
     # The action's text can point at the form ("your edits are below"), so the page says the form
     # is not here.
     shown = (
-        "The account's page and its form could not be shown, so anything that message says is "
-        f"below is not here: {refusal}"
+        "The account's page and its form could not be shown, so nothing that message says this "
+        f"page shows is here: {refusal}"
         if action_error
         else refusal
     )

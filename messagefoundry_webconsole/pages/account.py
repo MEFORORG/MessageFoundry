@@ -1275,8 +1275,8 @@ def mfa_confirm_page(
     puts the Continue button to a fresh re-auth in the form's place (:func:`_mfa_code_form`).
     Except under the require_action_step_up opt-out, the routes pass it whenever no confirm proof
     is held: for example after a refused code spent the proof, or on a visit that arrives without
-    one (BACKLOG #5931). With ``enrolment_code`` and the Continue, the page states the notice, so
-    the code is asked for before the re-auth rather than first after it (step 3)."""
+    one (BACKLOG #5931). With ``enrolment_code`` the page states the notice beside the field, or,
+    with the Continue, before the re-auth rather than first after it (step 3)."""
     banner = el("p", error, class_="banner") if error else Markup("")
     prompt = (
         "To try a code again, first confirm it's you again."
@@ -1284,11 +1284,7 @@ def mfa_confirm_page(
         else "To enter a code, first confirm it's you again."
     )
     form = _mfa_code_form(enrolment_code, None if code_form else prompt)
-    notice = (
-        el("p", ENROLMENT_CODE_NOTICE, class_="muted")
-        if enrolment_code and not code_form
-        else Markup("")
-    )
+    notice = el("p", ENROLMENT_CODE_NOTICE, class_="muted") if enrolment_code else Markup("")
     body = el(
         "div",
         el("h1", "Confirm enrollment"),

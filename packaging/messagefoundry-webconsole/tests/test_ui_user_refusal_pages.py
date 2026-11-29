@@ -207,8 +207,8 @@ async def test_a_refused_delete_answers_its_refusal_as_a_page(
 
 def test_a_read_refused_with_the_actions_own_text_shows_it_once() -> None:
     """When the action and the page read refuse with the same text, the page states it once. The
-    read's headers ride only on the read's own answer, never beside an action's refusal, which
-    they do not describe."""
+    read's headers ride on the read's own answer, and on one the action refused with the same
+    text and status; never beside a different refusal, which they do not describe."""
     from messagefoundry_webconsole.routes.admin import _refused_page
 
     read = HTTPException(503, "busy", headers={"Retry-After": "5"})
@@ -216,6 +216,6 @@ def test_a_read_refused_with_the_actions_own_text_shows_it_once() -> None:
     other = _refused_page("u1", read, action_error="nope", action_status=400)
     plain = _refused_page("u1", read)
     assert bytes(same.body).decode().count("busy") == 1
-    assert same.status_code == 503 and "retry-after" not in same.headers
+    assert same.status_code == 503 and same.headers.get("retry-after") == "5"
     assert other.status_code == 400 and "retry-after" not in other.headers
     assert plain.status_code == 503 and plain.headers.get("retry-after") == "5"
