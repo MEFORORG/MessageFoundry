@@ -47,6 +47,15 @@ from messagefoundry.restricted_file import (
     write_restricted_file,
 )
 from messagefoundry.store.crypto import generate_key
+from tests._crafted_dacl import (
+    DACL_OFFSET,
+    OWNER_OFFSET,
+    SYSTEM_SID_BYTES,
+    allow_entry,
+    crafted_acl,
+    forged_size,
+    local_descriptor,
+)
 from tests._phi_gate_provisions import PHI_GATE_PROVISIONS_TOML
 
 # The two serve gates every enforcing start meets (tests/_phi_gate_provisions.py says why a module
@@ -3726,3 +3735,82 @@ def test_supervise_exits_cleanly_when_the_tls_key_cannot_be_created_restricted(
     err = capsys.readouterr().err
     assert rc == 2 and spawned == []
     assert "could not be created restricted" in err and "refusing to start the fleet" in err
+
+
+def _read_crafted_handle_dacl(monkeypatch: pytest.MonkeyPatch, dacl: bytes, slack: bytes) -> Any:
+    """What the real handle reader returns for an owner of SYSTEM and the DACL ``dacl``, in a
+    descriptor from ``LocalAlloc`` with ``slack`` straight after the DACL and nothing after that
+    (BACKLOG #5622 added item 1). Only ``GetSecurityInfo`` is replaced; every other call is the
+    real advapi32's, so the reader's control read and its LocalFree act on that descriptor."""
+    import ctypes
+
+    if sys.platform != "win32":  # also what narrows the ctypes names below for mypy
+        raise RuntimeError("the handle reader runs only on Windows")
+    real_windll = ctypes.WinDLL
+
+    class _GetSecurityInfo:
+        restype: object = None
+        argtypes: object = None
+
+        def __init__(self, real: Any) -> None:
+            self._real = real
+
+        def __call__(self, *args: Any) -> int:
+            descriptor = local_descriptor(dacl, slack)
+            # ppsidOwner, ppDacl and ppSecurityDescriptor are the 4th, 6th and 8th arguments.
+            args[3]._obj.value = descriptor + OWNER_OFFSET
+            args[5]._obj.value = descriptor + DACL_OFFSET
+            args[7]._obj.value = descriptor
+            return 0
+
+    class _Advapi32:
+        def __init__(self, real: Any) -> None:
+            self._real = real
+            self.GetSecurityInfo = _GetSecurityInfo(real)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._real, name)
+
+    def windll(name: str, *args: Any, **kwargs: Any) -> Any:
+        real = real_windll(name, *args, **kwargs)
+        return _Advapi32(real) if name == "advapi32" else real
+
+    monkeypatch.setattr(ctypes, "WinDLL", windll)
+    return restricted_file._read_handle_security(0)
+
+
+@windows_only
+def test_windows_handle_reader_reads_no_rights_past_a_short_granting_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The handle reader took a 4-byte mask from every entry without checking its AceSize, so an
+    object allow entry (type 0x05) of AceSize 4, the DACL's last, took its rights from the 4 bytes
+    after the DACL. It is now a list that could not be read."""
+    security = _read_crafted_handle_dacl(monkeypatch, crafted_acl(bytes([0x05, 0, 4, 0])), bytes(4))
+    assert security.error is not None and "too short to hold its rights" in security.error
+
+
+@windows_only
+def test_windows_handle_reader_takes_no_mask_from_past_an_undefined_entry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An entry of an undefined type that is its 4-byte header alone, the DACL's last, gets mask 0,
+    not the 4 bytes after the DACL. The allow entry for SYSTEM before it is the control: the same
+    seam reads it whole."""
+    dacl = crafted_acl(allow_entry(0x1F01FF, SYSTEM_SID_BYTES), bytes([0x20, 0, 4, 0]))
+    security = _read_crafted_handle_dacl(monkeypatch, dacl, bytes([0xFF] * 4))
+    assert security.error is None and security.owner_sid == "S-1-5-18"
+    assert security.aces == ((0x00, 0, 0x1F01FF, "S-1-5-18"), (0x20, 0, 0, ""))
+
+
+@windows_only
+def test_windows_handle_reader_refuses_a_dacl_whose_size_runs_past_its_descriptor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A DACL whose header claims more bytes than its descriptor's allocation holds is refused,
+    not copied from past the allocation (BACKLOG #5622). Its one entry is a well-formed allow for
+    SYSTEM, so a reader that trusted AclSize would read it and report no error."""
+    dacl = crafted_acl(allow_entry(0x1F01FF, SYSTEM_SID_BYTES))
+    security = _read_crafted_handle_dacl(monkeypatch, forged_size(dacl, len(dacl) + 64), b"")
+    assert security.error is not None
+    assert "runs past the end of its security descriptor" in security.error
