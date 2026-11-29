@@ -1016,7 +1016,8 @@ async def test_a_held_document_whose_chunks_are_gone_is_never_sent_empty(
 
     assert col.deliveries == []  # never an empty OBX-5.5 on the wire
     assert [str(r["status"]) for r in rows] != [OutboxStatus.DONE.value]
-    assert "document re-attach failed" in str(rows[0]["last_error"])
+    # Store corruption, so the internal-error arm, not a re-attach refusal (BACKLOG #5728).
+    assert str(rows[0]["last_error"]).startswith("internal error: AttachmentIntegrityError")
 
 
 async def test_a_handle_free_payload_whose_msh2_names_a_marker_char_is_delivered_unchanged(

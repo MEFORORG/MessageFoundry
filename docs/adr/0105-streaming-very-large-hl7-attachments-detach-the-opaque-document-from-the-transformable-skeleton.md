@@ -253,8 +253,9 @@ and (B) a Handler that picks up a PDF, base64-encodes it, and builds a large MDM
   **byte-identical** passthrough with **no store read**. A payload the gate opens on is judged by
   the re-attach, and can be refused even when it holds no handle (below). When a handle is present it hydrates via `reattach_documents_in_hl7` with an
   async reader over `store.read_attachment` (off the event loop, chunk-by-chunk). **Fail-loud:** a missing
-  attachment the message holds whose read then fails (`KeyError`, or `StreamingAttachmentsUnsupported`
-  at read time) is turned into a retryable `DeliveryError` — exactly like the
+  attachment the message holds whose read then fails (a `KeyError` other than the
+  `AttachmentIntegrityError` below, or `StreamingAttachmentsUnsupported` at read time) is turned into
+  a retryable `DeliveryError` — exactly like the
   pre-send `encoding_characters` / `hl7_raw_separators` failures — so the row takes the normal
   ERROR/retry/dead-letter path and **the connector never receives an un-hydrated handle** (which would
   deliver `mfdoc:v1:ref:…` into the partner's `OBX-5.5` = silent corruption).
@@ -273,8 +274,9 @@ and (B) a Handler that picks up a PDF, base64-encodes it, and builds a large MDM
   document that holds a CR or LF is **not** the payload's: the ingress detach refuses an escaped
   `OBX-5.5` (`EscapedDocumentError`) and a raw LF ends the segment,
   so no payload can leave one, and one there points at the store or the engine. The re-attach raises
-  it as a plain `ValueError`, so the outbound's [`internal_error`](../CONFIGURATION.md#delivery)
-  policy judges it, as it judges a parser fault: `continue` dead-letters, and `stop` stops the
+  it as a plain `ValueError`. A read whose stored chunks do not make up their document raises
+  `AttachmentIntegrityError` (BACKLOG #5728), which is store corruption too. The outbound's
+  [`internal_error`](../CONFIGURATION.md#delivery) policy judges both, as it judges a parser fault: `continue` dead-letters, and `stop` stops the
   connection with a `connection_stopped` alert. On a batched outbound that policy applies to the
   whole batch, so under `continue` every member of the batch still open is dead-lettered with it
   (decided again 2026-11-09, vault BACKLOG #5100: a corrupt store is not a fault one member can be
@@ -283,7 +285,7 @@ and (B) a Handler that picks up a PDF, base64-encodes it, and builds a large MDM
   re-attach failed by its outbox id, never its content. A member's re-attach refusal that is not
   permanent, or that must stop the connection, is the whole batch's, as the frame check treats one,
   and the members refused alone are logged in the order they were claimed.
-  A held attachment whose read fails stays the retryable `DeliveryError` above; on a batched
+  A held attachment whose read fails otherwise stays the retryable `DeliveryError` above; on a batched
   outbound the whole batch re-pends, and its stored error names the member whose re-attach was
   running. A stored error names the member first, so the store's 200-character bound, which keeps
   the head, keeps the id. One GC'd with its

@@ -153,6 +153,7 @@ from messagefoundry.store.crypto import (
     allows_unmarked,
     audit_key_id,
     cell_aad,
+    cipher_blocks_on_io,
     cipher_info,
     cipher_meta_key,
     decrypt_json_cell,
@@ -1363,6 +1364,93 @@ def inheriting_children(children: Iterable[tuple[str, str]]) -> list[tuple[str, 
     of the parent's documents, so a pass-through of a body with no handle costs no extra round
     trip in the write transaction (BACKLOG #5099)."""
     return [(child_id, body) for child_id, body in children if _may_hold_doc_ref(body)]
+
+
+#: How many chunk rows one page of :func:`read_attachment_pages` reads. A chunk holds at most
+#: :data:`~messagefoundry.parsing.binary.DETACH_CHUNK_BYTES` of plaintext, so a page bounds the
+#: ciphertext a read holds at once, where a single read of every row held the whole document.
+ATTACHMENT_READ_PAGE = 4
+
+
+class AttachmentIntegrityError(KeyError):
+    """:func:`read_attachment_pages` found an attachment's stored chunks do not make up the
+    document its header and content address name (BACKLOG #5728). A :class:`KeyError`, so a caller
+    that catches one still catches this."""
+
+
+async def read_attachment_pages(
+    cipher: Cipher,
+    ref: str,
+    total_bytes: int,
+    fetch_page: Callable[[int], Awaitable[Sequence[tuple[int, str]]]],
+) -> AsyncIterator[str]:
+    """Yield attachment ``ref``'s chunks as plaintext, a page at a time, for every backend's
+    ``read_attachment`` (BACKLOG #5728). ``fetch_page(seq)`` returns up to
+    :data:`ATTACHMENT_READ_PAGE` ``(seq, ciphertext)`` rows from ``seq`` on, in ``seq`` order, and
+    holds no connection once it returns. Each page decrypts off the event loop and outside any
+    read, so neither the loop nor a pooled connection waits on it: on a Transit pool when the
+    cipher makes a network round trip per call, as :func:`cipher_bulk_call` routes it, otherwise on
+    a worker thread.
+
+    Each page is its own read, so a garbage collection can land between two of them, or between
+    the header read that gave ``total_bytes`` and the first. Raises
+    :class:`AttachmentIntegrityError` on a missing ``seq``, as soon as the chunks pass
+    ``total_bytes``, and, after the last chunk, when their UTF-8 byte count falls short of it or
+    their SHA-256 is not ``ref``, the content address the put gave them. A consumer must not act on
+    the content before iteration ends."""
+
+    hasher = hashlib.sha256()
+
+    def _open(page: Sequence[tuple[int, str]]) -> list[tuple[str, int]]:
+        # Bound to (attachment_id, seq): a chunk relocated to another attachment/seq fails closed.
+        # Encoded and hashed here, off the loop, as the put hashed it. Pages run one at a time, in
+        # seq order, so the hasher sees the chunks in order.
+        opened = []
+        for seq, ct in page:
+            plain = cipher.decrypt(ct, aad=cell_aad("attachment_chunk", "ciphertext", ref, seq))
+            data = plain.encode("utf-8")
+            hasher.update(data)
+            opened.append((plain, len(data)))
+        return opened
+
+    expected = 0
+    seen = 0
+    while True:
+        page = await fetch_page(expected)
+        for offset, (seq, _) in enumerate(page):
+            if seq != expected + offset:
+                raise AttachmentIntegrityError(
+                    f"attachment {ref!r} incomplete: chunk {expected + offset} missing"
+                )
+        if page:
+            # A Transit call off the bounded Transit pools would hold a default-executor thread
+            # for its round trip, with no drain at stop (BACKLOG #3929).
+            if cipher_blocks_on_io(cipher):
+                opened = await cipher_bulk_call(cipher, _open, page)
+            else:
+                opened = await asyncio.to_thread(_open, page)
+            for plain, size in opened:
+                seen += size
+                if seen > total_bytes:
+                    # Refused here, so rows past the header's length are not all read and held.
+                    raise AttachmentIntegrityError(
+                        f"attachment {ref!r} damaged: its chunks pass its {total_bytes} bytes"
+                    )
+                yield plain
+            expected += len(page)
+        # A short page is the last; a full one that reaches the header's length needs no
+        # further, empty, read. Rows past that length are left unread, and the hash below still
+        # refuses a header whose length was cut short.
+        if len(page) < ATTACHMENT_READ_PAGE or seen == total_bytes:
+            break
+    if seen != total_bytes:
+        raise AttachmentIntegrityError(
+            f"attachment {ref!r} incomplete: {seen} of {total_bytes} bytes"
+        )
+    if hasher.hexdigest() != ref.lower():
+        raise AttachmentIntegrityError(
+            f"attachment {ref!r} damaged: its content does not match its address"
+        )
 
 
 @dataclass(frozen=True)
@@ -15032,25 +15120,33 @@ class MessageStore:
         """Yield the detached document's chunks back as **decrypted plaintext**, in ``seq`` order — the
         exact VERBATIM slices that were put (Approach B: no decode/encode, so concatenating them
         reconstructs the exact OBX-5.5 value byte-for-byte). Raises :class:`KeyError` if the attachment
-        does not exist (corruption, or already GC'd at ``refcount=0``). Streams one chunk at a time (the
-        whole document is never held in one buffer); the pooled read runs on one consistent WAL snapshot."""
+        does not exist (corruption, or already GC'd at ``refcount=0``), or as
+        :func:`read_attachment_pages` says, which reads the chunks a page at a time.
+
+        Each page is its own read, and no read is held across a yield or a decrypt (BACKLOG #5728,
+        S04-53): on ``:memory:`` a read holds the writer lock, so a consumer that touched the store
+        mid-stream would wait on itself, and on the pool a slow consumer held one of its few
+        connections and a WAL snapshot for the whole document."""
         self._require_streaming_attachments()
         async with self._read() as conn:
-            cur = await conn.execute("SELECT 1 FROM attachment WHERE id=?", (ref,))
-            if await cur.fetchone() is None:
-                raise KeyError(f"attachment {ref!r} not found")
-            cur = await conn.execute(
-                "SELECT seq, ciphertext FROM attachment_chunk WHERE attachment_id=? ORDER BY seq",
-                (ref,),
-            )
-            async for row in cur:
-                # Bound to (attachment_id, seq) — a chunk relocated to another attachment/seq fails closed.
-                yield (
-                    await self._adecrypt(
-                        row["ciphertext"],
-                        aad=cell_aad("attachment_chunk", "ciphertext", ref, row["seq"]),
-                    )
+            cur = await conn.execute("SELECT total_bytes FROM attachment WHERE id=?", (ref,))
+            header = await cur.fetchone()
+        if header is None:
+            raise KeyError(f"attachment {ref!r} not found")
+
+        async def _page(seq: int) -> list[tuple[int, str]]:
+            async with self._read() as conn:
+                cur = await conn.execute(
+                    "SELECT seq, ciphertext FROM attachment_chunk WHERE attachment_id=? AND seq>=?"
+                    " ORDER BY seq LIMIT ?",
+                    (ref, seq, ATTACHMENT_READ_PAGE),
                 )
+                return [(int(r["seq"]), str(r["ciphertext"])) for r in await cur.fetchall()]
+
+        async for chunk in read_attachment_pages(
+            self._cipher, ref, int(header["total_bytes"]), _page
+        ):
+            yield chunk
 
     async def attachments_for(
         self, message_id: str, *, include_inherited: bool = False

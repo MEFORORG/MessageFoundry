@@ -255,6 +255,7 @@ from messagefoundry.store.store import (
     AD_ROLE_MAP,
     AD_SCOPE_MAP,
     ANY_CLAIM_OWNER,
+    ATTACHMENT_READ_PAGE,
     AUDIT_KEY_EPOCH_ACTION,
     GLOBAL_SESSION_EPOCH_SQL,
     LOGIN_ADDRESS_RESET_MARKER,
@@ -422,6 +423,7 @@ from messagefoundry.store.store import (
     passkey_set_matches,
     password_change,
     raise_account_epoch,
+    read_attachment_pages,
     read_newest_keyed_audit_row,
     read_transit_bound_attestation_rows,
     reauth_stamp,
@@ -13639,32 +13641,40 @@ class SqlServerStore(ServerCipherWalk):
     async def read_attachment(self, ref: str) -> AsyncIterator[str]:
         """Yield the detached document's chunks back as decrypted plaintext, in ``seq`` order — the exact
         verbatim slices that were put (Approach B: concatenating them reconstructs OBX-5.5 byte-for-byte).
-        Raises :class:`KeyError` if the attachment does not exist (corruption or already GC'd)."""
-        exists = False
-        rows: list[dict[str, Any]] = []
+        Raises :class:`KeyError` if the attachment does not exist (corruption or already GC'd), or as
+        :func:`~messagefoundry.store.store.read_attachment_pages` says. Its reads are separate
+        statements, so a GC between two of them must not read as an empty or short document, and
+        a page at a time, so the whole document's ciphertext is not held at once (BACKLOG #5728)."""
+        total: int | None = None
         async with self._acquire() as conn, self._cursor(conn) as cur:
             try:
-                await cur.execute("SELECT 1 FROM attachment WHERE id=?", (ref,))
-                exists = await cur.fetchone() is not None
-                if exists:
-                    await cur.execute(
-                        "SELECT seq, ciphertext FROM attachment_chunk WHERE attachment_id=? ORDER BY seq",
-                        (ref,),
-                    )
-                    cols = [c[0] for c in cur.description]
-                    rows = [dict(zip(cols, r)) for r in await cur.fetchall()]  # noqa: B905
+                await cur.execute("SELECT total_bytes FROM attachment WHERE id=?", (ref,))
+                header = await cur.fetchone()
+                total = None if header is None else int(header[0])
                 await self._commit_read(conn)
             except Exception:
                 await conn.rollback()
                 raise
-        if not exists:
+        if total is None:
             raise KeyError(f"attachment {ref!r} not found")
-        for r in rows:
-            yield (
-                await self._adecrypt(
-                    r["ciphertext"], aad=cell_aad("attachment_chunk", "ciphertext", ref, r["seq"])
-                )
-            )
+
+        async def _page(seq: int) -> list[tuple[int, str]]:
+            async with self._acquire() as conn, self._cursor(conn) as cur:
+                try:
+                    await cur.execute(
+                        "SELECT TOP (?) seq, ciphertext FROM attachment_chunk"
+                        " WHERE attachment_id=? AND seq>=? ORDER BY seq",
+                        (ATTACHMENT_READ_PAGE, ref, seq),
+                    )
+                    rows = [(int(r[0]), str(r[1])) for r in await cur.fetchall()]
+                    await self._commit_read(conn)
+                except Exception:
+                    await conn.rollback()
+                    raise
+            return rows
+
+        async for chunk in read_attachment_pages(self._cipher, ref, total, _page):
+            yield chunk
 
     async def attachments_for(
         self, message_id: str, *, include_inherited: bool = False
@@ -13837,37 +13847,61 @@ class SqlServerStore(ServerCipherWalk):
         aged = "" if older_than is None else " AND created_at<?"
         # No params argument at all on the unaged sweep, as before this parameter.
         aged_args: tuple[tuple[float], ...] = () if older_than is None else ((older_than,),)
-        async with self._acquire() as conn, self._cursor(conn) as cur:
+        async with self._acquire() as conn:
             try:
-                # Count header-less chunk groups BEFORE any delete (while refcount-0 headers still exist,
-                # so their chunks don't miscount as orphans — those are reclaimed as the refcount-0 class).
-                await cur.execute(
-                    "SELECT COUNT(DISTINCT attachment_id) AS n FROM attachment_chunk"
-                    " WHERE attachment_id NOT IN (SELECT id FROM attachment)"
-                )
-                row = await cur.fetchone()
-                incomplete = int(row[0]) if row is not None else 0
-                # Reclaim refcount-0 headers first; their chunks are then header-less and go below. One
-                # statement per class, so an incref landing between them finds no header and fails
-                # loud, rather than keeping a live header whose chunks are gone (BACKLOG #5615).
-                await cur.execute(f"DELETE FROM attachment WHERE refcount<=0{aged}", *aged_args)
-                headers = cur.rowcount or 0
-                if headers < 0:
-                    headers = 0
-                # Reclaim any header-less orphan chunks (incomplete writes).
-                await cur.execute(
-                    "DELETE FROM attachment_chunk WHERE attachment_id NOT IN (SELECT id FROM attachment)"
-                )
+                async with self._cursor(conn) as cur:
+                    # Reclaim refcount-0 headers first; their chunks are then header-less and go
+                    # below. One statement per class, so an incref landing between them finds no
+                    # header and fails loud, rather than keeping a live header whose chunks are gone
+                    # (BACKLOG #5615). OUTPUT, not rowcount, reports what went (see _exec_terminal
+                    # on SET NOCOUNT ON): there rowcount is -1 and the sweep reported nothing
+                    # reclaimed (BACKLOG #5696, S05-46).
+                    await cur.execute(
+                        f"DELETE FROM attachment OUTPUT deleted.id WHERE refcount<=0{aged}",
+                        *aged_args,
+                    )
+                    headers = {str(r[0]) for r in await cur.fetchall()}
+                    # Reclaim every header-less chunk group: those of the headers just deleted, and
+                    # any left by an incomplete write. A plain read names the candidates; it sees
+                    # this transaction's own deletes. Each is then deleted with a locking probe of
+                    # its own header. Under RCSI a plain subquery reads a statement snapshot,
+                    # while a DELETE's scan of attachment_chunk reads the latest committed rows, so
+                    # one statement over every group deleted the chunks of a put that committed
+                    # during it, under a header the snapshot could not see: a stored document that
+                    # reads back empty (BACKLOG #5696). HOLDLOCK on one key waits on a put's
+                    # uncommitted header and holds off its insert until this commits. A sibling
+                    # ingress that holds a header's lock and increfs a header deleted above can
+                    # still deadlock with a probe; SQL Server then rolls one of the two back, and
+                    # either failure is raised to its caller.
+                    await cur.execute(
+                        "SELECT DISTINCT attachment_id FROM attachment_chunk"
+                        " WHERE attachment_id NOT IN (SELECT id FROM attachment)"
+                    )
+                    candidates = sorted(str(r[0]) for r in await cur.fetchall())
+                    groups: set[str] = set()
+                    for ref in candidates:
+                        await cur.execute(
+                            "DELETE FROM attachment_chunk OUTPUT deleted.attachment_id"
+                            " WHERE attachment_id=? AND NOT EXISTS"
+                            " (SELECT 1 FROM attachment WITH (HOLDLOCK) WHERE id=?)",
+                            (ref, ref),
+                        )
+                        if await cur.fetchall():
+                            groups.add(ref)
                 await self._commit(conn)
             except Exception:
-                await conn.rollback()
+                # The transaction may hold the probes' HOLDLOCK locks. After the cursor closes, as
+                # put_attachment does, so a discarded connection cannot race its close.
+                await self._rollback_or_discard(conn)
                 raise
-        reclaimed = headers + incomplete
+        # A group reclaimed that is not among the headers deleted above is an incomplete write.
+        incomplete = len(groups - headers)
+        reclaimed = len(headers) + incomplete
         if reclaimed:
             log.info(
                 "reclaimed %d orphaned attachment(s) at startup (%d refcount-0, %d incomplete-write)",
                 reclaimed,
-                headers,
+                len(headers),
                 incomplete,
             )
         return reclaimed

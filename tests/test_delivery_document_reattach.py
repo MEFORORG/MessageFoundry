@@ -30,7 +30,7 @@ import hashlib
 import logging
 import re
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 
 import pytest
@@ -51,6 +51,7 @@ from messagefoundry.config.wiring import (
     Send,
 )
 from messagefoundry.parsing.binary import (
+    DETACH_CHUNK_BYTES,
     DOC_REF_MARKER,
     DocRefError,
     chunk_b64,
@@ -476,6 +477,105 @@ async def test_a_reattach_the_payload_breaks_dead_letters_the_row(
     assert last_error.startswith("NegativeAckError: document re-attach failed:")
 
 
+async def _lose_a_chunk(store: MessageStore, ref: str) -> None:
+    await store._db.execute("DELETE FROM attachment_chunk WHERE attachment_id=? AND seq=1", (ref,))
+    await store._db.commit()
+
+
+async def _lengthen_the_header(store: MessageStore, ref: str) -> None:
+    await store._db.execute("UPDATE attachment SET total_bytes=total_bytes+1 WHERE id=?", (ref,))
+    await store._db.commit()
+
+
+_DAMAGES = pytest.mark.parametrize(
+    ("damage", "cause"),
+    [(_lose_a_chunk, "chunk 1 missing"), (_lengthen_the_header, "incomplete")],
+    ids=["seq", "total"],
+)
+
+
+async def _store_damaged_doc(
+    store: MessageStore, damage: Callable[[MessageStore, str], Awaitable[None]]
+) -> str:
+    # Three chunks, so losing the middle one is a seq gap rather than a short total.
+    ref = await _store_doc(store, "Q" * (2 * DETACH_CHUNK_BYTES + 100))
+    await damage(store, ref)
+    return ref
+
+
+@_DAMAGES
+@pytest.mark.parametrize("policy", [InternalErrorPolicy.STOP, InternalErrorPolicy.CONTINUE])
+async def test_an_attachment_that_fails_its_integrity_check_takes_the_internal_error_policy(
+    store: MessageStore,
+    damage: Callable[[MessageStore, str], Awaitable[None]],
+    cause: str,
+    policy: InternalErrorPolicy,
+) -> None:
+    # BACKLOG #5728: stored chunks that fail the read's integrity check are store corruption, as a
+    # stored CR is (ADR 0105), so the outbound's internal-error policy judges them: STOP stops the
+    # lane and keeps the row, CONTINUE dead-letters it on the internal-error arm. Neither the
+    # retryable DeliveryError nor the permanent refusal.
+    ref = await _store_damaged_doc(store, damage)
+    skeleton = _hl7_with_value(make_doc_ref(ref, "application/pdf"))
+    mid = await store.enqueue_message(
+        channel_id="c1", raw=skeleton, deliveries=[(DEST, skeleton)], now=100.0
+    )
+    runner, sink = _stop_runner(store)
+    col = _Collector()
+    runner._destinations[DEST] = col
+    runner._retry[DEST] = RetryPolicy(max_attempts=None, backoff_seconds=0.01)
+    runner._internal_error[DEST] = policy
+
+    item = await store.claim_next_fifo(DEST)
+    assert item is not None
+    outcome, _ = await runner._process_delivery_item(DEST, item)
+
+    assert col.deliveries == []
+    ((status, last_error),) = await _outbox_rows(store, mid)
+    assert cause in last_error
+    if policy is InternalErrorPolicy.STOP:
+        assert outcome is _ItemOutcome.STOPPED
+        assert [name for name, _ in sink.stopped] == [DEST]
+        assert status == OutboxStatus.PENDING.value
+        assert last_error.startswith("internal error (connection stopped): AttachmentIntegrity")
+    else:
+        assert outcome is not _ItemOutcome.STOPPED
+        assert sink.stopped == []
+        assert status == OutboxStatus.DEAD.value
+        assert last_error.startswith("internal error: AttachmentIntegrityError")
+
+
+async def test_a_held_attachment_read_keyerror_still_retries(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The control: any other KeyError from the read is still the retryable DeliveryError, so the
+    # row re-pends rather than dead-letters.
+    ref = await _store_doc(store, _big_b64(600))
+    skeleton = _hl7_with_value(make_doc_ref(ref, "application/pdf"))
+    mid = await store.enqueue_message(
+        channel_id="c1", raw=skeleton, deliveries=[(DEST, skeleton)], now=100.0
+    )
+
+    async def _gone(ref: str):  # type: ignore[no-untyped-def]
+        raise KeyError(f"attachment {ref!r} not found")
+        yield ""  # pragma: no cover - makes this an async generator
+
+    monkeypatch.setattr(store, "read_attachment", _gone)
+    runner = RegistryRunner(Registry(), store, egress=EgressSettings(deny_by_default=False))
+    col = _Collector()
+    runner._destinations[DEST] = col
+    runner._retry[DEST] = RetryPolicy(max_attempts=None, backoff_seconds=0.01)
+
+    item = await store.claim_next_fifo(DEST)
+    assert item is not None
+    _outcome, retry_until = await runner._process_delivery_item(DEST, item)
+
+    assert retry_until is not None
+    assert col.deliveries == []
+    ((status, _last_error),) = await _outbox_rows(store, mid)
+    assert status != OutboxStatus.DEAD.value
+
+
 @pytest.mark.parametrize("policy", [InternalErrorPolicy.STOP, InternalErrorPolicy.CONTINUE])
 async def test_a_stored_cr_takes_the_outbound_internal_error_policy(
     store: MessageStore, policy: InternalErrorPolicy
@@ -789,6 +889,42 @@ async def test_a_batch_member_with_a_stored_cr_takes_the_whole_batch_to_the_poli
         assert sink.stopped == []
         assert [status for status, _ in rows] == [OutboxStatus.DEAD.value] * 2
         assert all(err.startswith(f"{stored}internal error: ValueError") for _, err in rows)
+
+
+@pytest.mark.parametrize("damage", [_lose_a_chunk, _lengthen_the_header], ids=["seq", "total"])
+@pytest.mark.parametrize("policy", [InternalErrorPolicy.STOP, InternalErrorPolicy.CONTINUE])
+async def test_a_batch_member_that_fails_its_integrity_check_takes_the_whole_batch_to_the_policy(
+    store: MessageStore,
+    damage: Callable[[MessageStore, str], Awaitable[None]],
+    policy: InternalErrorPolicy,
+) -> None:
+    # The cause is not asserted: the store's 200-character bound on a stored error cuts it off.
+    # BACKLOG #5728, vault BACKLOG #5100: a corrupt store is not a fault one member owns, so the
+    # middle member's integrity failure is not refused alone with its siblings sent. The whole batch
+    # takes the internal-error policy, as for a stored CR: STOP stops the lane and re-pends all
+    # three, CONTINUE dead-letters all three on the internal-error arm.
+    ref = await _store_damaged_doc(store, damage)
+    mids, ids = await _enqueue(store, _three(make_doc_ref(ref, "application/pdf")))
+    col = _Collector()
+    runner, sink = _batch_runner(store, col)
+    runner._internal_error[DEST] = policy
+
+    outcome = await _run_batch(runner, store)
+
+    assert col.deliveries == []
+    rows = await _rows(store, mids)
+    if policy is InternalErrorPolicy.STOP:
+        assert outcome is _ItemOutcome.STOPPED
+        assert [status for status, _ in rows] == [OutboxStatus.PENDING.value] * 3
+        assert [name for name, _ in sink.stopped] == [DEST]
+        arm = "internal error (connection stopped)"
+    else:
+        assert outcome is not _ItemOutcome.STOPPED
+        assert sink.stopped == []
+        assert [status for status, _ in rows] == [OutboxStatus.DEAD.value] * 3
+        arm = "internal error"
+    prefix = f"batch member {ids[1]}: {arm}: AttachmentIntegrity"
+    assert all(err.startswith(prefix) for _, err in rows)
 
 
 async def test_a_stored_cr_in_the_middle_member_names_the_middle_member(
