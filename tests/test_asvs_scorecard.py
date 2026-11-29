@@ -2774,8 +2774,8 @@ def _accessor_refused(mutation: str, target_source: str, tmp_path: Path) -> bool
 def test_prove_absences_screen_refuses_an_accessor_of_a_binding_that_is_not_a_property(
     tmp_path: Path,
 ) -> None:
-    """``@C.x.setter`` where the live ``C.x`` is a plain method or a nested class reads ``setter``
-    from something with none, so building the class raises before any call runs. Accepted on main,
+    """``@C.x.setter`` where the live ``C.x`` is a plain method reads ``setter`` from something
+    with none, so building the class raises before any call runs. Accepted on main,
     which took any ``@C.x.setter`` as an accessor, as PR 3144 finding 2 found. BACKLOG #5590.
 
     The refusal does not rest on the signature or on a live definition to compare: it holds for a
@@ -2789,7 +2789,7 @@ def test_prove_absences_screen_refuses_an_accessor_of_a_binding_that_is_not_a_pr
         "class C(C):\n    @C.x.getter\n    def x(self): ...\n", plain, tmp_path
     )
     nested = "class C:\n    class x:\n        pass\n"
-    assert _accessor_refused(
+    assert _refused(  # a nested class is not read as either, so it is compared as a class
         "class C(C):\n    @C.x.deleter\n    def x(self): ...\n", nested, tmp_path
     )
     shadowed = "class C(C):\n    @C.x.setter\n    def x(self, v): ...\n    def x(self): ...\n"
@@ -2816,7 +2816,7 @@ def test_prove_absences_screen_reads_an_inherited_accessor_as_binding_a_property
     )
     assert _screen(override, base + "class C(B):\n    pass\n", tmp_path) == []
     problems = _screen(override, base + "class C(B):\n    def x(self): ...\n", tmp_path)
-    assert len(problems) == 1 and "shape decorator builtins.property" in problems[0], problems
+    assert len(problems) == 1 and "binds a property where" in problems[0], problems
     # A live inherited accessor still accepts a property over it, and refuses a plain method.
     live = base + "class C(B):\n    @B.x.setter\n    def x(self, v): ...\n"
     assert _screen("class C(C):\n    @property\n    def x(self): ...\n", live, tmp_path) == []
@@ -2837,6 +2837,8 @@ def test_prove_absences_screen_accepts_an_accessor_it_cannot_read_as_not_a_prope
         "class C:\n    def x(self): ...\n\nsetattr(C, 'x', property(C.x))\n",
         "@props\nclass C:\n    def x(self): ...\n",
         "class C(metaclass=Props):\n    def x(self): ...\n",
+        "class C:\n    def x(self): ...\n\nK = C\nK.x = property(K.x)\n",
+        "class C:\n    def x(self): ...\n\ntype.__setattr__(C, 'x', property(C.x))\n",
         "class B:\n    @property\n    def x(self): ...\n\nclass C(B):\n    pass\n",
     ]
     for target in targets:
