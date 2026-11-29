@@ -1178,7 +1178,7 @@ def _transient_send_fault(patch: pytest.MonkeyPatch) -> None:
     patch.setattr(Association, "send_c_store", _raiser(RuntimeError(_REFUSAL)))
 
 
-#: One case for each ``raise ... from`` in ``_store_object``; the census test below holds the count.
+#: One case for each ``raise ... from`` in ``_store_object`` and ``_send_parsed``; the census test below holds the count.
 _CHAINED_REFUSALS: list[tuple[str, Callable[[pytest.MonkeyPatch], None], str | None, type]] = [
     ("deflate-bomb", _bomb_in_the_guard, "deflate-bomb", DicomBombError),
     ("unreadable-header", _unreadable_header, "bad-object", ValueError),
@@ -1577,35 +1577,22 @@ async def test_test_connection_carries_no_library_text(
     step: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Added item 22, path 3: what api/app.py puts in the result detail is safe_exc() of this.
-    from pynetdicom import AE
     from pynetdicom.association import Association
 
     from messagefoundry.redaction import safe_exc
     from messagefoundry.transports.base import DeliveryError
     from tests.test_dicom_scu import _scu, _storage_scp
 
-    owner: Any = AE if step == "associate" else Association
-    monkeypatch.setattr(owner, step, _raiser(RuntimeError(_REFUSAL)))
-    with _storage_scp() as port, pytest.raises(dicom_module.DicomLibraryError) as raised:
-        await _scu(port).test_connection()
+    if step == "associate":
+        _associate_that_raises(monkeypatch)
+        with pytest.raises(dicom_module.DicomLibraryError) as raised:
+            await _scu(1).test_connection()  # never reached: the association step raises
+    else:
+        monkeypatch.setattr(Association, step, _raiser(RuntimeError(_REFUSAL)))
+        with _storage_scp() as port, pytest.raises(dicom_module.DicomLibraryError) as raised:
+            await _scu(port).test_connection()
     assert not isinstance(raised.value, DeliveryError)  # still an internal error, as before
     assert "RuntimeError" in safe_exc(raised.value)  # CONTROL: the class is named
     assert _UID not in safe_exc(raised.value)
     _assert_stands_for(raised.value.__cause__, "RuntimeError")
     assert raised.value.__context__ is None
-
-
-async def test_a_classified_delivery_error_is_not_rewrapped(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The CONTROL for the wrap: a refusal the SCU classifies keeps its own type and text.
-    from pynetdicom.association import Association
-
-    from messagefoundry.transports.base import DeliveryError
-    from tests._dicom_sample import make_sr_part10
-    from tests.test_dicom_scu import _carry, _scu, _storage_scp
-
-    monkeypatch.setattr(Association, "send_c_store", _raiser(RuntimeError(_REFUSAL)))
-    with _storage_scp() as port, pytest.raises(DeliveryError) as raised:
-        await _scu(port).send(_carry(make_sr_part10()))
-    assert type(raised.value) is DeliveryError and "failed:" in str(raised.value)

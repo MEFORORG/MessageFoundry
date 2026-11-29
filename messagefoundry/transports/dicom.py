@@ -3185,10 +3185,9 @@ class DicomScuDestination(DestinationConnector):
                 code="bad-object",
                 permanent=True,
             ) from exc
-        logged_class = _loggable_uid(sop_class)
         _call_screened(
             lambda: self._send_parsed(
-                dataset, object_bytes, sop_class, transfer_syntax, logged_class, sop_instance
+                dataset, object_bytes, sop_class, transfer_syntax, sop_instance
             )
         )
 
@@ -3198,12 +3197,12 @@ class DicomScuDestination(DestinationConnector):
         object_bytes: bytes,
         sop_class: str,
         transfer_syntax: Any,
-        logged_class: str,
         sop_instance: str,
     ) -> None:
         """Blocking: associate, C-STORE and classify an object :meth:`_store_object` has read. Runs
         under :func:`_call_screened`, so a library failure no arm here classifies leaves as a
         :class:`DicomLibraryError`."""
+        logged_class = _loggable_uid(sop_class)
         ae = self._build_ae()
         try:
             ae.add_requested_context(sop_class, transfer_syntax)
