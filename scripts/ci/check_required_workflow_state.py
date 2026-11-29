@@ -165,13 +165,15 @@ def _direct_workflow_file(path: str) -> str | None:
 class _Read(NamedTuple):
     """What ``_workflow_states`` read: the states, and the entry faults that may hide a state."""
 
-    #: ``{filename: state}`` of the direct workflow files.
+    #: ``{filename: state}`` of the direct workflow files, each from its first record.
     states: dict[str, str]
-    #: Each entry fault, in payload order. A page shift's repeat of one entry is held once.
+    #: Each entry fault, in payload order. A page shift's repeat of one is held once.
     faults: list[RuntimeError]
-    #: Required files listed with conflicting states, so their state is unknown.
-    conflicted: set[str]
-    #: A malformed entry or a refused path was seen, and either may be a required file.
+    #: ``{filename: every state listed}`` for each required file listed with conflicting states.
+    conflicted: dict[str, set[str]]
+    #: Files a malformed entry names by a canonical path, so a record of theirs is unread.
+    suspects: set[str]
+    #: A refused path, or a malformed entry with no canonical path, was seen: either may be any file.
     unnamed_fault: bool
 
 
@@ -183,9 +185,10 @@ def _workflow_states(
     An ENTRY FAULT is an entry that cannot be read safely: a malformed one, a path
     ``_direct_workflow_file`` refuses (even one directly in ``.github/workflows``), or a repeat that
     disagrees on a required file. Faults are RETURNED rather than raised so that one stray workflow
-    cannot stop the sweep and hide a real finding on the required files (BACKLOG #5869); the caller
-    exits 2 on any. A conflicting required file is left out of the decision, since either record may
-    be the true one; a conflicting non-required file keeps its first record, which nothing reads.
+    cannot stop the sweep (BACKLOG #5869): a file read as non-active is still a finding, a file a
+    fault may stand for is named as not checked, and the caller exits 2 on any fault. A conflicting
+    required file is a finding only when none of its records is ``active``; otherwise any record may
+    be the true one. A conflicting non-required file keeps its first record, which nothing reads.
     Raises at least ``RuntimeError`` on a payload of the wrong shape or a failed ``gh`` read, and
     ``ValueError`` or ``OSError`` on an unreadable ``--states-json`` file.
 
@@ -202,27 +205,56 @@ def _workflow_states(
         route = f"repos/{repo or '{owner}/{repo}'}/actions/workflows"
         payload = gh_api(["--paginate", "--slurp", route])
     states: dict[str, str] = {}
-    # Keyed on the message AND the entry, so two different malformed entries are both counted.
     faults: dict[str, RuntimeError] = {}
-    conflicted: set[str] = set()
+    conflicted: dict[str, set[str]] = {}
+    suspects: set[str] = set()
     unnamed_fault = False
     for entry in _workflow_entries(payload):
         try:
             path, state = _workflow_state(entry)
+        except RuntimeError as exc:
+            _entry_fault_only(exc)
+            # The message names no entry, so the entry joins the key: two different ones count twice.
+            faults.setdefault(f"{exc!r} {entry!r}", exc)
+            named = _canonical_path_name(entry)
+            if named is None:
+                unnamed_fault = True
+            elif named:
+                suspects.add(named)
+            continue
+        try:
             name = _direct_workflow_file(path)
         except RuntimeError as exc:
-            if type(exc) is not RuntimeError:
-                raise  # a RecursionError or the like is a broken read, not one bad entry
-            faults.setdefault(f"{exc!r} {entry!r}", exc)
+            _entry_fault_only(exc)
+            # The message names the path, so a page shift's repeat with another state prints once.
+            faults.setdefault(repr(exc), exc)
             unnamed_fault = True
             continue
         if name is None:
             continue
         known = states.setdefault(name, state)
-        if known != state and name in required and name not in conflicted:
-            conflicted.add(name)
+        if known != state and name in required:
+            conflicted.setdefault(name, {known}).add(state)
             faults[name] = RuntimeError(f"workflow {name} is listed with conflicting states")
-    return _Read(states, list(faults.values()), conflicted, unnamed_fault)
+    return _Read(states, list(faults.values()), conflicted, suspects, unnamed_fault)
+
+
+def _entry_fault_only(exc: RuntimeError) -> None:
+    """Re-raise a ``RuntimeError`` subclass: a RecursionError or the like is a broken read."""
+    if type(exc) is not RuntimeError:
+        raise exc
+
+
+def _canonical_path_name(entry: object) -> str | None:
+    """The direct filename a malformed entry's canonical path names, ``""`` for a canonical other.
+
+    ``None`` where it has no canonical path, so it may be any file.
+    """
+    path = entry.get("path") if isinstance(entry, dict) else None
+    match = _WORKFLOW_PATH.fullmatch(path) if isinstance(path, str) else None
+    if match is None:
+        return None
+    return match[1] or ""
 
 
 def _print_unread(exc: BaseException) -> None:
@@ -236,12 +268,13 @@ def _print_unread(exc: BaseException) -> None:
 def _report(contexts: list[str], resolved: dict[str, tuple[str, str] | None], read: _Read) -> int:
     """Print every finding, then the entry faults, then what they left unchecked; the exit code.
 
-    In that order because GitHub caps a step's error annotations: a real finding comes first, and
-    with none, the faults do, so the true cause stays inside the cap.
+    Findings first, then faults, because GitHub caps a step's error annotations: with no finding,
+    the first annotation is a fault, the true cause.
     """
     unreachable: list[str] = []
     unresolved: list[str] = []
-    unchecked: list[str] = []
+    #: ``{workflow: [context, ...]}``, one annotation per file rather than per context.
+    unchecked: dict[str, list[str]] = {}
     checked = 0
     for ctx in contexts:
         where = resolved[ctx]
@@ -250,9 +283,14 @@ def _report(contexts: list[str], resolved: dict[str, tuple[str, str] | None], re
             continue
         workflow = where[0]
         state = read.states.get(workflow)
-        if workflow in read.conflicted or (state is None and read.unnamed_fault):
-            # Not "absent": a faulty entry may be this file, so its state is unknown, not missing.
-            unchecked.append(f"{ctx} (workflow {workflow})")
+        listed = read.conflicted.get(workflow, set())
+        if (
+            _RUNNABLE in listed
+            or workflow in read.suspects
+            or (state is None and read.unnamed_fault)
+        ):
+            # Not "absent", and not a state: a faulty entry may be this file, so it is unknown.
+            unchecked.setdefault(workflow, []).append(ctx)
             continue
         if state is None:
             unresolved.append(f"{ctx} (workflow {workflow} not present on the server)")
@@ -295,10 +333,10 @@ def _report(contexts: list[str], resolved: dict[str, tuple[str, str] | None], re
 
     for exc in read.faults:
         _print_unread(exc)
-    for item in unchecked:
+    for workflow, names in unchecked.items():
         print(
-            "::error::required context not checked, because a workflow entry fault may hide its "
-            f"state: {item}",
+            "::error::required contexts not checked, because a workflow entry fault may hide the "
+            f"state of workflow {workflow}: {'; '.join(names)}",
             file=sys.stderr,
         )
 

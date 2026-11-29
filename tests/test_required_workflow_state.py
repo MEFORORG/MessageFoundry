@@ -434,10 +434,13 @@ def test_a_path_off_the_allowlist_exits_2(monkeypatch: pytest.MonkeyPatch, templ
     assert main(["--repo", "owner/name"]) == 2
 
 
+#: The not-checked line, up to the workflow's filename.
+_UNCHECKED = (
+    "required contexts not checked, because a workflow entry fault may hide the state of workflow"
+)
+
 #: Each spelling the allowlist refuses although nothing about it is a required file: an unrelated
 #: workflow a branch could add, such as one whose name holds a space or an ampersand.
-_UNCHECKED = "required context not checked, because a workflow entry fault may hide its state"
-
 _STRAY = [
     pytest.param(".github/workflows/Build & Test.yml", id="ampersand-and-spaces"),
     pytest.param(".github/workflows/build test.yml", id="space"),
@@ -480,7 +483,7 @@ def test_a_stray_path_still_reports_an_absent_required_workflow(
     _stub_gh(monkeypatch, json.dumps([{"workflows": [odd, *entries[1:]]}]))
     assert main(["--repo", "owner/name"]) == 2
     err = capsys.readouterr().err
-    assert f"{_UNCHECKED}: " in err and f"(workflow {name})" in err, err
+    assert f"{_UNCHECKED} {name}: " in err, err
     assert "not present on the server" not in err, err
     assert f"workflow path {stray!r} is not canonical" in err, err
 
@@ -584,7 +587,7 @@ def test_a_faulty_required_entry_does_not_hide_a_disabled_one(
     assert main(["--repo", "owner/name"]) == 2
     err = capsys.readouterr().err
     assert f"{disabled}  [state='disabled_manually']" in err, err
-    assert f"(workflow {faulty})" in err and _UNCHECKED in err, err
+    assert f"{_UNCHECKED} {faulty}: " in err, err
 
 
 def test_a_disguised_required_entry_is_not_called_absent(
@@ -601,7 +604,7 @@ def test_a_disguised_required_entry_is_not_called_absent(
     assert main(["--repo", "owner/name"]) == 2
     err = capsys.readouterr().err
     assert "not present on the server" not in err, err
-    assert f"{_UNCHECKED}: " in err and f"(workflow {name})" in err, err
+    assert f"{_UNCHECKED} {name}: " in err, err
 
 
 def _error_lines(err: str) -> list[str]:
@@ -680,8 +683,115 @@ def test_a_conflict_listed_active_first_is_named_not_passed(
     _stub_gh(monkeypatch, json.dumps([{"workflows": entries}, {"workflows": [later]}]))
     assert main(["--repo", "owner/name"]) == 2
     err = capsys.readouterr().err
-    assert f"{_UNCHECKED}: " in err and f"(workflow {name})" in err, err
+    assert f"{_UNCHECKED} {name}: " in err, err
     assert f"workflow {name} is listed with conflicting states" in err, err
+
+
+def test_a_conflict_between_non_active_records_is_still_a_finding(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Review round-fcbbf11565 finding 1: no record says the file can run, so it cannot."""
+    entries = _active_entries()
+    name = Path(str(entries[0]["path"])).name
+    first = {**entries[0], "state": "disabled_inactivity"}
+    later = {**entries[0], "state": "disabled_manually"}
+    _stub_gh(
+        monkeypatch, json.dumps([{"workflows": [first, *entries[1:]]}, {"workflows": [later]}])
+    )
+    assert main(["--repo", "owner/name"]) == 2
+    err = capsys.readouterr().err
+    assert f"{name}  [state='disabled_inactivity']" in err, err
+    assert f"workflow {name} is listed with conflicting states" in err, err
+    assert _UNCHECKED not in err, err
+
+
+def test_a_malformed_entry_with_a_canonical_path_marks_only_its_file(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A bad state on a named file leaves that file unchecked, and another absent one is absent."""
+    entries = _active_entries()
+    files = sorted({Path(str(entry["path"])).name for entry in entries})
+    assert len(files) >= 2, files
+    suspect, absent = files[0], files[1]
+    kept = [entry for entry in entries if Path(str(entry["path"])).name != absent]
+    bad = {"path": f".github/workflows/{suspect}", "state": "active "}
+    _stub_gh(monkeypatch, json.dumps([{"workflows": [*kept, bad]}]))
+    assert main(["--repo", "owner/name"]) == 2
+    err = capsys.readouterr().err
+    assert f"{_UNCHECKED} {suspect}: " in err, err
+    assert f"workflow {absent} not present on the server" in err, err
+
+
+def test_both_finding_kinds_print_in_one_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An absent required file does not hide a disabled one until the next run (#8308 item 2)."""
+    files = sorted(_required_workflow_files())
+    states = dict.fromkeys(files[1:], "active")
+    states[files[1]] = "disabled_manually"
+    assert main(["--states-json", str(_write(tmp_path, states))]) == 1
+    err = capsys.readouterr().err
+    assert f"workflow {files[0]} not present on the server" in err, err
+    assert f"{files[1]}  [state='disabled_manually']" in err, err
+
+
+def test_one_unchecked_file_beside_disabled_ones_is_not_the_vault_shape(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """One file's state unknown, every other disabled: the EVERY banner would be a false claim."""
+    entries = [{**entry, "state": "disabled_manually"} for entry in _active_entries()]
+    active = {**entries[0], "state": "active"}
+    _stub_gh(monkeypatch, json.dumps([{"workflows": entries}, {"workflows": [active]}]))
+    assert main(["--repo", "owner/name"]) == 2
+    err = capsys.readouterr().err
+    assert "[state='disabled_manually']" in err, err
+    assert "EVERY required context" not in err, err
+
+
+def test_the_vault_shape_banner_still_fires_beside_a_stray(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Control for the test above: every file read and disabled is the vault shape, stray or not."""
+    entries = [{**entry, "state": "disabled_manually"} for entry in _active_entries()]
+    stray = {"path": ".github/workflows/a b.yml", "state": "active"}
+    _stub_gh(monkeypatch, json.dumps([{"workflows": [*entries, stray]}]))
+    assert main(["--repo", "owner/name"]) == 2
+    assert "EVERY required context" in capsys.readouterr().err
+
+
+def test_one_unchecked_line_per_workflow_file(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A file owning several contexts spends one annotation, not one per context."""
+    entries = _active_entries()
+    owners = [resolve(ctx) for ctx in required_contexts()]
+    counts: dict[str, int] = {}
+    for where in owners:
+        assert where is not None
+        counts[where[0]] = counts.get(where[0], 0) + 1
+    busiest = max(counts, key=lambda name: counts[name])
+    assert counts[busiest] >= 2, counts
+    later = [
+        {**entry, "state": "disabled_manually"}
+        for entry in entries
+        if Path(str(entry["path"])).name == busiest
+    ]
+    _stub_gh(monkeypatch, json.dumps([{"workflows": entries}, {"workflows": later}]))
+    assert main(["--repo", "owner/name"]) == 2
+    assert capsys.readouterr().err.count(f"{_UNCHECKED} {busiest}: ") == 1
+
+
+def test_a_stray_repeated_with_another_state_is_named_once(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The refusal names the path, so a page shift's repeat with a new state adds no annotation."""
+    odd = {"path": ".github/workflows/a b.yml", "state": "active"}
+    moved = {**odd, "state": "disabled_manually"}
+    _stub_gh(
+        monkeypatch, json.dumps([{"workflows": [odd]}, {"workflows": [moved, *_active_entries()]}])
+    )
+    assert main(["--repo", "owner/name"]) == 2
+    assert capsys.readouterr().err.count("is not canonical") == 1
 
 
 def test_a_stray_path_with_no_finding_prints_no_success_line(
