@@ -10,6 +10,7 @@ and an infinity on the SMART settings reader."""
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -25,8 +26,8 @@ from messagefoundry.transports.smart import (
 
 _TOKEN_URL = "https://auth.example.com/token"
 
-#: Zero and a negative make urllib's socket non-blocking or refuse it; nan and an infinity are a
-#: wait that ends at once or never.
+#: Each would build a provider whose every token request then failed; positive_seconds and
+#: float_setting in messagefoundry/transports/base.py say why.
 _BAD = [
     pytest.param(0, id="zero"),
     pytest.param(-1.5, id="negative"),
@@ -82,15 +83,17 @@ def test_a_token_hop_built_directly_refuses_a_bad_timeout(
     bad: float,
 ) -> None:
     match = rf"^{label} token endpoint timeout_seconds .*\(value withheld"
-    with pytest.raises(error, match=match):
+    with pytest.raises(error, match=match) as ei:
         build(ec_pem, bad)
+    # Withheld, and raised outside the except block, so no chained exception carries it either.
+    assert not re.search(rf"(?<![\w-]){re.escape(repr(bad))}(?!\w)", str(ei.value))
+    assert ei.value.__cause__ is None and ei.value.__context__ is None
 
 
-@pytest.mark.parametrize(("build", "error", "label"), _HOPS)
+@pytest.mark.parametrize("build", [_smart, _oauth2], ids=["smart", "oauth2"])
 def test_control_a_positive_timeout_builds_each_token_hop(
-    ec_pem: str, build: Callable[[str, float], Any], error: type[Exception], label: str
+    ec_pem: str, build: Callable[[str, float], Any]
 ) -> None:
-    del error, label
     assert build(ec_pem, 0.5).timeout_seconds == 0.5
 
 
@@ -101,9 +104,18 @@ _SMART_SETTINGS = {
 }
 
 
-@pytest.mark.parametrize("bad", [math.inf, "inf", "-inf", 0, "-1"])
-def test_the_smart_settings_reader_refuses_an_infinite_or_non_positive_timeout(bad: Any) -> None:
-    # The reader checks the timeout before it loads the key, so no real key is needed here.
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param(math.inf, id="float-inf"),
+        pytest.param("inf", id="text-inf"),
+        pytest.param("-inf", id="text-neg-inf"),
+    ],
+)
+def test_the_smart_settings_reader_refuses_an_infinite_timeout(bad: Any) -> None:
+    # A pin rather than a red: float_setting refused these before #5959 (BACKLOG #3432). Zero and
+    # negatives on this reader are pinned in tests/test_cap_setting_spellings.py. The reader checks
+    # the timeout before it loads the key, so no real key is needed here.
     settings = {**_SMART_SETTINGS, "smart_private_key": "unused", "smart_timeout_seconds": bad}
     with pytest.raises(ValueError, match=r"^SMART smart_timeout_seconds .*\(value withheld"):
         token_provider_from_settings(settings)
