@@ -30,6 +30,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from typing import BinaryIO
 
 import pytest
 
@@ -260,7 +261,10 @@ def linked(repo: Path, tmp_path: Path) -> Path:
     return wt
 
 
-def _prompt_in_primary(repo: Path, payload: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def _prompt_in_primary(
+    repo: Path, payload: dict[str, str] | None = None, stdin: BinaryIO | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run the hook in ``repo`` with ``payload`` as its input, or with ``stdin`` as the handle."""
     proc = subprocess.run(
         ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(HOOK)],
         cwd=str(repo),
@@ -268,7 +272,8 @@ def _prompt_in_primary(repo: Path, payload: dict[str, str]) -> subprocess.Comple
         text=True,
         timeout=TIMEOUT,
         check=False,
-        input=json.dumps(payload),
+        stdin=stdin,
+        input=None if stdin is not None else json.dumps(payload),
     )
     assert proc.returncode == 0, proc.stderr
     return proc
@@ -317,6 +322,22 @@ class TestThePromptLandsOnTheSessionsWorktree:
         common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
         seats = Path(common) / "mefor-coord" / "seats"
         assert not list(seats.rglob("s1.json")), "a record was stamped for a checkout nobody named"
+
+    def test_a_stdin_read_that_throws_stamps_nothing_and_says_so(
+        self, repo: Path, tmp_path: Path
+    ) -> None:
+        """BACKLOG #5586. A read that threw left no input, and the hook resolved only non-empty
+        input, so it stamped the checkout it runs in: the primary under the desktop app. A
+        write-only handle as stdin makes the read throw."""
+        sink = tmp_path / "write-only.bin"
+        with sink.open("wb") as handle:
+            proc = _prompt_in_primary(repo, stdin=handle)
+        assert "the hook input could not be read" in proc.stdout, (proc.stdout, proc.stderr)
+        assert "No record was stamped" in proc.stdout, proc.stdout
+        assert "-Declare" in proc.stdout, "the declaration prompt is still printed"
+        common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+        stamped = list((Path(common) / "mefor-coord" / "seats").rglob("*.json"))
+        assert not stamped, f"a record was stamped for the checkout the hook runs in: {stamped}"
 
 
 class TestNotesCapReadsTheCollapsedLength:
