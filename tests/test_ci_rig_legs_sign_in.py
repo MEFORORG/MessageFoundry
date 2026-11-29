@@ -193,7 +193,12 @@ def test_the_windows_service_smoke_provisions_before_its_first_start_and_reads_s
         "the install step now starts the service; provisioning must still come first"
     )
     assert names.index("Install the service") < names.index("Start and verify /health")
-    read = scripts["Send an MLLP message and confirm it was recorded"]
+    assert "Send an MLLP message and confirm it was recorded" in scripts, names
+    # BACKLOG #5473: the step runs scripts/ci/windows_smoke_mllp.ps1, so the read is that file's.
+    # tests/test_ci_windows_smoke_mllp_read.py pins that the step runs only that script.
+    from tests._workflow_contexts import SMOKE_MLLP_SCRIPT, ps1_code
+
+    read = ps1_code(SMOKE_MLLP_SCRIPT)
     assert "-m harness.load.rigadmin get" in read and "/messages" in read, (
         "the /messages read no longer signs in as the rig Administrator"
     )

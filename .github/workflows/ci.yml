@@ -5558,6 +5558,14 @@ jobs:
             & icacls $d /grant "${grantee}:(OI)(CI)M" | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "could not grant the service account on '$d' (icacls exit $LASTEXITCODE)" }
           }
+          # BACKLOG #5473: the ADT archive gets an absolute folder the service can write, named below
+          # as the sample's adt_archive_dir value; scripts/ci/windows_smoke_mllp.ps1 says why.
+          $archive = "C:\ProgramData\MessageFoundry-smoke-out"
+          New-Item -ItemType Directory -Force -Path "$archive\adt" | Out-Null
+          $archiveGrants = @("*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F")
+          if ($env:SMOKE_ACCOUNT -ne "localsystem") { $archiveGrants += "${grantee}:(OI)(CI)M" }
+          & icacls $archive /inheritance:r /grant:r $archiveGrants | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "could not grant the service account on '$archive' (icacls exit $LASTEXITCODE)" }
           # The shipped samples graph includes a mutual-TLS WS-* SOAP feed (IB_IMMUNIZATION_VXU) whose
           # connector LOADS its client cert at wiring time, so the engine refuses to start the graph
           # without a readable cert+key. Mint a throwaway pair for the smoke — the smoke sends only an
@@ -5631,8 +5639,8 @@ jobs:
           if ($provisioned -ne 0) { throw "could not provision the rig Administrator (exit $provisioned)" }
           if ($protected -ne 0 -or -not (Test-Path $storeKeyFile)) { throw "protect-key could not write the store key file (exit $protected)" }
           # Vault BACKLOG #8212 item 7: the service refuses any MEFOR_VALUE_* variable in its NSSM
-          # environment, so the registry endpoint's values (placeholders, never used, see below)
-          # reach it as files in the secrets directory install-service.ps1 made and named to the
+          # environment, so the registry endpoint's values (placeholders, never used, see below) and
+          # the ADT archive folder above (used) reach it as files in the secrets directory install-service.ps1 made and named to the
           # service as MEFOR_SECRETS_DIRECTORY. The path is read back from the service's list here,
           # because `nssm set` below replaces that list and must name it again. WriteAllText creates
           # each file, so it takes the directory's restricted access list; a moved file would keep
@@ -5644,25 +5652,26 @@ jobs:
           if ($secretsEntry.Count -ne 1) { throw "the installer named $($secretsEntry.Count) secrets directories to the service, not one" }
           $secretsDir = $secretsEntry[0].Substring("MEFOR_SECRETS_DIRECTORY=".Length)
           if (-not (Test-Path -LiteralPath $secretsDir -PathType Container)) { throw "the secrets directory '$secretsDir' the installer named is not there" }
-          $registryValues = [ordered]@{
+          $secretValues = [ordered]@{
             "MEFOR_VALUE_REGISTRY_CLIENT_CERT" = $cert
             "MEFOR_VALUE_REGISTRY_CLIENT_KEY" = $key
             "MEFOR_VALUE_REGISTRY_KEY_PASSWORD" = "smoke-key-pass"
             "MEFOR_VALUE_REGISTRY_USER" = "smoke-user"
             "MEFOR_VALUE_REGISTRY_PASSWORD" = "smoke-pass"
+            "MEFOR_VALUE_ADT_ARCHIVE_DIR" = "$archive\adt"
           }
-          foreach ($name in $registryValues.Keys) {
-            [System.IO.File]::WriteAllText((Join-Path $secretsDir $name), $registryValues[$name])
+          foreach ($name in $secretValues.Keys) {
+            [System.IO.File]::WriteAllText((Join-Path $secretsDir $name), $secretValues[$name])
           }
-          python -c "import sys; from messagefoundry.engine_secrets import open_secrets_directory as o; d = o({'MEFOR_SECRETS_DIRECTORY': sys.argv[1]}); got = sorted(d.read_values()) if d else []; print(got); sys.exit(0 if got == sorted(sys.argv[2:]) else 3)" $secretsDir @($registryValues.Keys)
-          if ($LASTEXITCODE -ne 0) { throw "the engine refuses the secrets directory '$secretsDir', or did not read the registry values from it (exit $LASTEXITCODE)" }
+          python -c "import sys; from messagefoundry.engine_secrets import open_secrets_directory as o; d = o({'MEFOR_SECRETS_DIRECTORY': sys.argv[1]}); got = sorted(d.read_values()) if d else []; print(got); sys.exit(0 if got == sorted(sys.argv[2:]) else 3)" $secretsDir @($secretValues.Keys)
+          if ($LASTEXITCODE -ne 0) { throw "the engine refuses the secrets directory '$secretsDir', or did not read the values written to it (exit $LASTEXITCODE)" }
           # The service's own environment. With sign-in on it carries two things for the rig account:
           # require_mfa off (provision-admin enrols an authenticator app at a terminal and offers no
           # other way, so the account has none; the bind is loopback), and an [alerts] channel (an
           # enforcing start refuses without a way to send account-security notices; the gate reads
           # configuration only, and nothing listens there). It names the secrets directory above, which
           # supplies the registry endpoint's secrets (cert/key/password + WS-Security creds) so the SOAP
-          # feed wires — placeholders, never used since no VXU is sent; the non-secret endpoints live in
+          # feed wires — placeholders, never used since no VXU is sent — and the ADT archive folder; the non-secret endpoints live in
           # environments/prod.toml (selected by the -Environment prod passed to install-service.ps1 above).
           # `prod` also FAIL-CLOSES on unrestricted egress (a transform could send PHI anywhere): lock it
           # down (deny_by_default) AND allowlist the samples/config graph's 8 outbound destinations, or the
@@ -5701,7 +5710,7 @@ jobs:
             "MEFOR_EGRESS_ALLOWED_MLLP=receiver-prod.example.org:6661,powerscribe-prod.example.org:6665" `
             "MEFOR_EGRESS_ALLOWED_TCP=payer-prod.example.org:6662,rte-prod.example.org:6663,rte-result-prod.example.org:6664" `
             "MEFOR_EGRESS_ALLOWED_HTTP=iis-prod.example.org:8443,fhir-prod.example.org" `
-            "MEFOR_EGRESS_ALLOWED_FILE_DIRS=out" `
+            "MEFOR_EGRESS_ALLOWED_FILE_DIRS=$archive" `
             "MEFOR_SECRETS_DIRECTORY=$secretsDir"
 
       # BACKLOG #2504: cache the copy the installer checked. !cancelled(), so a failure later in the
@@ -5870,31 +5879,8 @@ jobs:
         env:
           MEFOR_RIG_ADMIN_PASSWORD: ${{ steps.rig.outputs.password }}
         run: |
-          # send_mllp.py is a raw MLLP socket send to the inbound listener -- it makes no HTTP call, so
-          # the always-TLS change does not touch it. The /messages read below IS an API call and does;
-          # it pins the same minted certificate as the previous step.
-          #
-          # THE READ IS SIGNED IN (vault BACKLOG #2719). #5473: tests/test_ci_windows_smoke_mllp_read.py
-          $PSNativeCommandUseErrorActionPreference = $false
-          $cert = "C:\ProgramData\MessageFoundry\api-generated-cert.pem"
-          $ack = @(& python samples\send_mllp.py samples\messages\adt_a01.hl7)
-          $sent = $LASTEXITCODE
-          $ack
-          if ($sent -ne 0) { throw "send_mllp.py exited $sent" }
-          if (-not @($ack | Where-Object { $_ -match '^MSA\|AA\|' })) { throw "no MSA|AA in the ACK" }
-          $base = "/messages?channel_id=IB_Test_ADT"
-          if ($env:SMOKE_ACCOUNT -eq "localsystem") { $reads = @(, @("processed", 30)) } else { $reads = @(@("processed", 10), @("routed", 10), @("processed", 0)) }
-          foreach ($read in $reads) {
-            $count = & python -m harness.load.rigadmin get --engine https://127.0.0.1:8765 --cacert $cert --field total --at-least 1 --timeout $read[1] "$base&status=$($read[0])"
-            $rc = $LASTEXITCODE
-            if ($rc -eq 0) { $found = $read[0]; break }
-            if ($rc -ne 1 -or "$count" -notmatch '^\d+$') { throw "rigadmin exited $rc with no count (4: could not sign in)" }
-          }
-          if (-not $found) {
-            & python -m harness.load.rigadmin get --engine https://127.0.0.1:8765 --cacert $cert $base
-            throw "no IB_Test_ADT message at the expected status"
-          }
-          "IB_Test_ADT messages $found = $count"
+          # BACKLOG #5473: the send, the ACK and PROCESSED on every leg; the script's header says why.
+          & .\scripts\ci\windows_smoke_mllp.ps1
 
       # vault BACKLOG #2701, #2700: install-service.ps1 registers the engine as the Python
       # interpreter with `-I -X disable-remote-debug -m messagefoundry serve ...`, and no longer as

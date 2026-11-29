@@ -724,11 +724,28 @@ def _smoke_step_script(name_starts: str) -> str:
     return step_script("ci.yml", "windows-service-smoke", name_starts)[1]
 
 
-def _sample_file_directories() -> set[str]:
+def _env_default(node: ast.expr) -> tuple[str, ast.expr] | None:
+    """``(key, default)`` for an ``env("key", default=<literal>)`` call, else ``None``."""
+    from tests._ast_sites import callee_name, keyword_value
+
+    if not (isinstance(node, ast.Call) and callee_name(node) == "env"):
+        return None
+    if not (node.args and isinstance(node.args[0], ast.Constant)):
+        return None
+    default = keyword_value(node, "default")
+    if not isinstance(default, ast.Constant):
+        return None
+    return str(node.args[0].value), default
+
+
+def _sample_file_directories() -> tuple[set[str], set[str]]:
     """The top-level directory of every File connection in samples/config, read from the syntax
-    tree so a call split over lines is still found. A directory that is not a literal fails here,
-    by name, and not later as a write refusal on a hosted runner."""
-    found = set()
+    tree so a call split over lines is still found, and the ``env()`` keys that name one. A
+    directory spelled ``env("key", default="./dir")`` counts its default's directory and its key
+    (BACKLOG #5473). Any other directory that is not a literal fails here, by name, and not later
+    as a write refusal on a hosted runner."""
+    found: set[str] = set()
+    keys: set[str] = set()
     for module in sorted((_ROOT / "samples" / "config").glob("*.py")):
         for node in ast.walk(ast.parse(module.read_text(encoding="utf-8"))):
             if not (isinstance(node, ast.Call) and getattr(node.func, "id", "") == "File"):
@@ -736,19 +753,24 @@ def _sample_file_directories() -> set[str]:
             for keyword in node.keywords:
                 if keyword.arg != "directory":
                     continue
-                assert isinstance(keyword.value, ast.Constant), (
+                value = keyword.value
+                keyed = _env_default(value)
+                if keyed is not None:
+                    keys.add(keyed[0])
+                    value = keyed[1]
+                assert isinstance(value, ast.Constant), (
                     f"{module.name}: a File directory that is not a literal; add its directory to "
                     "the smoke leg's grant list by hand and teach this test to read it"
                 )
-                found.add(str(keyword.value.value).removeprefix("./").split("/")[0])
-    return found
+                found.add(str(value.value).removeprefix("./").split("/")[0])
+    return found, keys
 
 
 def test_the_smoke_leg_grants_every_directory_the_samples_graph_writes() -> None:
     """The leg grants the service by name on the directories the samples graph's File connections
     use, because a restricted token does not count a grant to Users. The list in ci.yml is a hand
     copy of those connections, so a new one would fail far from its cause. This ties the two."""
-    found = _sample_file_directories()
+    found, keys = _sample_file_directories()
     assert found, "CONTROL FAILED: no File connection was found in samples/config"
     toml = (_ROOT / "samples" / "config" / "connections.toml").read_text(encoding="utf-8")
     assert not [line for line in toml.splitlines() if line.lstrip().startswith("directory")], (
@@ -760,6 +782,25 @@ def test_the_smoke_leg_grants_every_directory_the_samples_graph_writes() -> None
     assert {d.strip().strip('"') for d in listed.split(",")} == found, (
         f"the smoke leg grants [{listed}], and the samples graph's File connections use {sorted(found)}"
     )
+    # A keyed directory resolves against the service's working folder, the install root, unless the
+    # leg names it: each key gets a value, and the folder it names a grant (BACKLOG #5473).
+    for key in sorted(keys):
+        assert f'"MEFOR_VALUE_{key.upper()}" = "$archive\\' in script, (
+            f"the smoke leg names no folder for the samples graph's File directory env({key!r})"
+        )
+    if keys:
+        lines = [line.strip() for line in script.splitlines()]
+        assert "& icacls $archive /inheritance:r /grant:r $archiveGrants | Out-Null" in lines, (
+            "the smoke leg does not grant the archive folder"
+        )
+        assert (
+            'if ($env:SMOKE_ACCOUNT -ne "localsystem") '
+            '{ $archiveGrants += "${grantee}:(OI)(CI)M" }' in lines
+        ), "the archive folder's grant does not name the service account"
+        # prod denies a File directory the egress list does not cover, and the engine then
+        # refuses the graph at start, far from this cause.
+        egress = next(line for line in lines if "MEFOR_EGRESS_ALLOWED_FILE_DIRS=" in line)
+        assert "$archive" in egress.split("=", 1)[1].split('"', 1)[0].split(","), egress
 
 
 def test_the_smoke_leg_locks_each_key_file_the_engine_judges_in_the_samples_graph() -> None:
