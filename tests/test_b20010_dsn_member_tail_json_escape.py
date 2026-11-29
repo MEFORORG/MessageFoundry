@@ -81,7 +81,9 @@ def test_a_json_line_with_an_escape_in_a_member_tail_still_parses(
 ) -> None:
     line = _line(text, ascii_only)
     assert _parses(line)
-    unparsed = {name: out for name, out in _readings(line).items() if not _parses(out)}
+    readings = _readings(line)
+    assert len(readings) >= 7
+    unparsed = {name: out for name, out in readings.items() if not _parses(out)}
     assert not unparsed
 
 
