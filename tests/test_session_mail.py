@@ -2,7 +2,7 @@
 # Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
 """Tests for the async session-mail channel (``scripts/coord/mail*.ps1``, ``scripts/hooks/mail-drain.ps1``).
 
-The channel WAS a prototype and is now WIRED -- ``mail-drain.ps1`` runs at ``SessionStart`` and
+The channel WAS a prototype and is now WIRED -- ``mail-drain.ps1`` runs at ``SessionStart``, ``UserPromptSubmit`` and
 ``Stop`` (BACKLOG #1215; this docstring said "deliberately NOT wired" until then). These tests exist
 to close the red-team findings, which they did before wiring, so every one of them drives the REAL
 script as a subprocess against a throwaway ``git init`` repo under ``tmp_path``. The live checkout is never touched: sibling sessions
