@@ -555,7 +555,7 @@ together on 2026-11-04, in session: *"Sign R1-R9"*. The signature covers R1-R9 a
 is not on vault `main`, so fetch the ref.
 The copy on vault `main` is `docs/LEDGER-INFLOW-RULINGS.md`, from vault PR 2818 (`a03b25550`). At
 `a03b25550` it keeps R1-R9 as signed, edits the sections around them, and adds, as its last
-section, the drafting Manager's unsigned reading of R5.
+section, the drafting Manager's unsigned reading of the signed text.
 The owner's R5 exemption for the minimal T4 empower widening, read by the drafting seat as
 covering the narrowing clauses that bound it, is recorded in
 [`docs/AUTONOMY-PLAN.md`](docs/AUTONOMY-PLAN.md) section 12. R5 there is ledger ruling R5,
@@ -748,19 +748,19 @@ Builder, a subagent included, still never waits and puts its question in its rep
   in wave 3*.
   **Two kinds of behaviour change are the Lander's own, as class B: empower added classes 2 and 3
   (owner instruction and delegation of 2026-11-28, in the Lander's chat; record
-  d20261129T014004322-8bc82b).** One is a head strictly safer than `origin/main`: a measured
-  differential, not an argument, shows it never worse on correctness, with no wrong value written,
-  nothing lost or dropped, and nothing `origin/main` records or counts left unrecorded; every
-  residual is visible to the user or operator when it happens; and visible refusals and errors are
-  no more frequent than on `origin/main`. The other is a fail-closed tightening that refuses what
+  d20261129T014004322-8bc82b).** One is a finding whose only change is a visible
+  refusal or error, where a measured differential against `origin/main` shows the head never worse
+  on correctness, with no wrong value written, nothing lost or dropped, and nothing `origin/main`
+  records or counts left unrecorded, and visible refusals and errors no more frequent than on
+  `origin/main`. The other is a fail-closed tightening that refuses what
   `origin/main` allowed, to protect a control: the refusal names its cause and remedy, the refused
   input stays where an operator can retry it, no stored data changes, and the docs a deploying site
   reads state the refusal and remedy. Neither covers a finding that weakens a security control, a
   gate, an alert, an audit record or a PHI rule, false program output, a false control claim in the
   unsafe direction, a false score, a false anchor, or a PR that touches register text. The Lander
   decides each after an adversarial review, logs it with `scripts/coord/decision.ps1`, posts the
-  record id on the PR, names and files each residual under ledger ruling R2, and may then merge
-  with it open. A proposal to relax a tightening is filed with an open owner line. A failed
+  record id on the PR, names each residual there, merges with it open, and then files it under
+  ledger ruling R2. A proposal to relax a tightening is filed with an open owner line. A failed
   or unclear guard, or a split review, sends the finding to the owner.
   **A delegated decision counts as the owner's ruling (owner ruling 2026-10-22).** In the owner's words:
   *"when I answer a specific question with /driver or /empower, that delegates that question to the
@@ -799,7 +799,8 @@ Builder, a subagent included, still never waits and puts its question in its rep
   written, including the owner routes in that exception's own list. Decided by the Lander under the owner's delegation of
   2026-11-26: asked *"Should the safe-direction carve-out exclude register text the owner signs?
   Reply A or B"*, the owner answered *"/driver"* (record d20261127T025715932-3a52ad). The case is
-  empower added class 4, the Lander's own as class B under the same instruction and record. A PR
+  empower added class 4, the Lander's own as class B under the owner's instruction of 2026-11-28
+  and record d20261129T014004322-8bc82b. A PR
   whose code makes a signed line false only in the safe direction, by the test above, may merge
   before the owner re-signs, decided and logged as for the two kinds above, if the PR does not
   edit, record or put up for signature any register text, and the falsehood is not a false score

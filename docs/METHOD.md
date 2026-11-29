@@ -1147,8 +1147,9 @@ fleet, so never take them*.
 
 These blocks moved out of `CLAUDE.md` section 5 on 2026-11-28, word for word, to offset the text
 the same change added for the empower added classes 2 to 4: the owner ruled on 2026-11-25 that section
-5 has no net growth (fleet wiki note 20261125T205648099Z-vstih0). Each is a correction notice, an earlier wording, a list item naming a retired
-rule, or evidence for a rule; every rule it sat beside stays in `CLAUDE.md`.
+5 has no net growth (fleet wiki note 20261125T205648099Z-vstih0). Each is at least one of a correction notice, an earlier wording, a list item
+naming a retired rule, evidence for a rule, or a reading of a ruling that no longer binds; every
+rule it sat beside stays in `CLAUDE.md`.
 Only the line breaks and indent were joined.
 
 Read each as `CLAUDE.md` at `7a5b150de6d`. There, *this rule*, *this paragraph*, *this read*, *this
