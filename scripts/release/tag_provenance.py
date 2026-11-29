@@ -481,7 +481,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         in_run = [c for c in running if c not in unfinished_now]
         print(
             f"waiting for {len(running)} required context(s): with a check not finished: "
-            f"{checking}; with no check unfinished, held for a workflow run still going: {in_run}"
+            f"{checking}; with no latest report unfinished, held for a workflow run still going: "
+            f"{in_run}"
         )
         time.sleep(min(args.poll_seconds, left))
 
@@ -500,8 +501,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         in_run = [c for c in running if c not in unfinished_now]
         print(
             f"::error::gave up after {args.wait_seconds}s waiting for {len(running)} required "
-            f"context(s): with a check not finished: {checking}; with no check unfinished, held "
-            f"for a workflow run still going: {in_run}. Re-run the release once they finish."
+            f"context(s): with a check not finished: {checking}; with no latest report "
+            f"unfinished, held for a workflow run still going: {in_run}. Re-run the release once "
+            "they finish."
         )
     if problems:
         print(

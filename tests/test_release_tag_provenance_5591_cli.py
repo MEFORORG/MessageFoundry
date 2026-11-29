@@ -195,6 +195,7 @@ def test_the_wait_line_does_not_call_a_context_with_no_check_run_running(
     b_clause = next(c for c in clauses if "'B'" in c)
     assert a_clause is not b_clause, line
     assert "running" not in b_clause, line
+    assert "with no latest report unfinished" in b_clause, line
     assert "workflow run still going" in b_clause, line
 
 
@@ -247,4 +248,5 @@ def test_the_give_up_line_does_not_call_a_context_with_no_check_run_still_runnin
     b_clause = next(c for c in clauses if "'B'" in c)
     assert a_clause is not b_clause, line
     assert "running" not in b_clause, line
+    assert "with no latest report unfinished" in b_clause, line
     assert "workflow run still going" in b_clause, line
