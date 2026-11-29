@@ -32,6 +32,8 @@ from messagefoundry.framing import (
 from messagefoundry.parsing._builtin_hl7 import HEADER_IDS, _extract_separators
 from messagefoundry.parsing.sniff import _LEADING_WS_STR
 from messagefoundry.parsing.split import _sends_more_than_one_message
+from messagefoundry.parsing.x12.delimiters import _SEGMENT_WHITESPACE, discover_delimiters, isa_end
+from messagefoundry.parsing.x12.errors import X12PeekError
 from messagefoundry.transports.base import NegativeAckError, encode_wire_body
 
 __all__ = [
@@ -278,8 +280,9 @@ def _encode_replacing(reply: str, encoding: str, connection: str) -> bytes:
     would become structure (ADR 0206). Where :func:`_reply_delimiters` reads that delimiter, the
     reply is refused with the same fixed error instead. So is one with a delimiter it reads that the
     charset cannot hold: the delimiter itself would become ``?`` beside replaced data characters,
-    and both would read as one delimiter. That function says which headers and fields are read, and
-    which replies declare nothing."""
+    and both would read as one delimiter. An X12 reply's ISA declares its delimiters by offset, and
+    the same refusal holds for the ones read there. That function says which headers and fields are
+    read, and which replies declare nothing."""
     delimiters = _reply_delimiters(reply)
     if _REPLACEMENT in delimiters or not all(_encodes(d, encoding) for d in delimiters):
         raise UnicodeError(
@@ -337,11 +340,14 @@ def _reply_delimiters(reply: str) -> frozenset[str]:
     well, so where its first line is shorter than the span ``_extract_separators`` reads, the
     characters after that line's LF are declared too.
 
+    An X12 reply led by ``ISA`` is read by :func:`_isa_reply_delimiters`, which says when it
+    declares the ISA's delimiters and when it declares nothing.
+
     Not read, in at least these shapes, so a delimiter there that is ``?``, or that the charset
     cannot encode, is not refused, and a ``?`` written for a data character can land on a
     delimiter a receiver reads:
 
-    - an X12 reply led by ``ISA``, which declares nothing here;
+    - an ``ISA``-led reply :func:`_isa_reply_delimiters` declares nothing for;
     - in a CR reply, a header that follows a lone LF rather than a CR, such as a member header
       after an LF-only blank line, or a later header in a reply whose header lines end at LF,
       though a receiver that reads every LF as a segment break, as ``parsing.peek.normalize``
@@ -357,6 +363,8 @@ def _reply_delimiters(reply: str) -> frozenset[str]:
     line, a header line of ``MSH`` alone has no field separator to read and declares nothing,
     rather than indexing past its end."""
     body = reply.lstrip(_LEADING_WS_STR)
+    if body.startswith("ISA"):
+        return _isa_reply_delimiters(body)
     if not body.startswith(HEADER_IDS):
         return frozenset()
     terminator = "\r" if "\r" in body else "\n"
@@ -371,4 +379,50 @@ def _reply_delimiters(reply: str) -> frozenset[str]:
         # A receiver splitting only at CR reads this whole reply as one MSH line, so a first
         # line shorter than the MSH-1 and MSH-2 span has that span declared past its LF.
         found.update(_extract_separators(body))
+    return frozenset(found)
+
+
+def _isa_reply_delimiters(body: str) -> frozenset[str]:
+    """The delimiters an ``ISA``-led X12 ``body`` declares, for :func:`_reply_delimiters`: the
+    element separator, the component separator (ISA16), the segment terminator (both characters of
+    a CR+LF one) and, from version 00501, the repetition separator (ISA11), read by offset as
+    :func:`~messagefoundry.parsing.x12.delimiters.discover_delimiters` reads them (BACKLOG #5799
+    added item 2, its X12 half). Read only.
+
+    The offsets are right only for an ISA padded to its fixed widths with a one-character ISA16,
+    and an ISA that is not reads other characters there: an unpadded one, or an empty or two
+    character ISA16, which makes a data character or a line break read as the terminator. Refusing
+    such a reply for a "delimiter" that is not one would leave the sender with no reply where
+    replacing still answers it, so this declares the delimiters only where the reply bears the
+    offsets out, and nothing otherwise. Nothing is declared, at least, where:
+
+    - ``discover_delimiters`` refuses the ISA (truncated, a separator out of place, delimiters not
+      distinct, or the element separator or terminator inside an ISA element);
+    - the terminator is a character ``str.isspace`` reads as whitespace, other than CR or LF, such
+      as NEL or U+2028: an empty ISA16 followed by a line break reads as that just as well;
+    - what follows the ISA, past cosmetic whitespace, is not a segment id of two or three upper-case
+      letters or digits followed by the element separator;
+    - the reply, past trailing cosmetic whitespace that is not part of the terminator, does not end
+      with the terminator.
+
+    So a reply whose ISA is well formed but whose last segment is cut short, or that pads with a
+    character outside that whitespace, declares nothing and is sent with its characters replaced,
+    as before this read."""
+    try:
+        delims = discover_delimiters(body, 0)
+    except X12PeekError:
+        return frozenset()
+    terminator = delims.segment
+    if terminator[0].isspace() and terminator[0] not in "\r\n":
+        return frozenset()
+    cosmetic = "".join(c for c in _SEGMENT_WHITESPACE if c not in terminator)
+    rest = body[isa_end(0, delims) :].lstrip(cosmetic)
+    tag = len(rest) - len(rest.lstrip("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"))
+    if not 2 <= tag <= 3 or rest[tag : tag + 1] != delims.element:
+        return frozenset()
+    if not body.rstrip(cosmetic).endswith(terminator):
+        return frozenset()
+    found = {delims.element, delims.component, *terminator}
+    if delims.repetition is not None:
+        found.add(delims.repetition)
     return frozenset(found)
