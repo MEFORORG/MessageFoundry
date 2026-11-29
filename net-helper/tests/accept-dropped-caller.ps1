@@ -65,9 +65,18 @@ try {
 }
 
 # A whole turn of Run's loop, which is where the unfixed helper stopped: it accepted before its try, so the
-# early close escaped Run. ServeOne is driven on this thread, and it does not block here: the early caller is
-# already gone, so its accept fails at once, whether or not anything catches the failure. A null config is
-# enough, since a turn that accepts nobody never reads it.
+# early close escaped Run. ServeOne runs on the thread pool, bounded as Accept is, through a compiled delegate,
+# since a script block has no runspace there. A null config is enough, since a turn that accepts nobody never
+# reads it.
+$configType = $assembly.GetType('MessageFoundry.NetHelper.HelperConfig', $true)
+function Invoke-ServeOne($pipe) {
+    $call = [System.Linq.Expressions.Expression]::Call($serveOne,
+        [System.Linq.Expressions.Expression]::Constant($pipe, [System.IO.Pipes.NamedPipeServerStream]),
+        [System.Linq.Expressions.Expression]::Constant($null, $configType))
+    $turn = [System.Linq.Expressions.Expression]::Lambda([Action], $call).Compile()
+    $serving = [System.Threading.Tasks.Task]::Run($turn)
+    if (-not $serving.Wait(10000)) { throw 'a turn of the loop did not return within 10 seconds' }
+}
 $pipe = [System.IO.Pipes.NamedPipeServerStream]::new($name + '-turn', [System.IO.Pipes.PipeDirection]::InOut, 1,
     [System.IO.Pipes.PipeTransmissionMode]::Byte, [System.IO.Pipes.PipeOptions]'Asynchronous, FirstPipeInstance')
 try {
@@ -78,9 +87,9 @@ try {
     $logged = [System.IO.StringWriter]::new()
     [Console]::SetOut($logged)
     try {
-        $null = $serveOne.Invoke($null, @($pipe, $null))
+        Invoke-ServeOne $pipe
     } catch {
-        throw "a turn of Run's loop threw after an early close, which would stop the helper: $($_.Exception.InnerException.Message)"
+        throw "a turn of Run's loop threw after an early close, which would stop the helper: $($_.Exception.GetBaseException().Message)"
     } finally {
         [Console]::SetOut($stdout)
     }
@@ -91,7 +100,10 @@ try {
     $next = [System.IO.Pipes.NamedPipeClientStream]::new('.', $name + '-turn', [System.IO.Pipes.PipeDirection]::InOut)
     try {
         $connecting = $next.ConnectAsync(5000)
-        if ((Invoke-Accept $pipe) -ne $true) { throw 'after the turn, the same instance did not accept the next caller' }
+        $accepted = Invoke-Accept $pipe
+        if ($accepted -ne $true -or -not $pipe.IsConnected) {
+            throw "after the turn, the same instance did not accept the next caller: Accept returned '$accepted', IsConnected is $($pipe.IsConnected)"
+        }
         if (-not $connecting.Wait(5000)) { throw 'the next caller did not finish connecting' }
     } finally {
         $next.Dispose()

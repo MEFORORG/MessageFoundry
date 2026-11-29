@@ -114,11 +114,12 @@ export function committedRelativePath(ws: string, value: string): string | undef
   return below.length === 0 ? "." : below.join("/");
 }
 
-/** `name` without its trailing spaces, in linear time. A `/ +$/` replace backtracks quadratically on
- *  a long run of spaces followed by another character, and a path setting is workspace-supplied. */
-function dropTrailingSpaces(name: string): string {
+/** `name` without its trailing spaces, and without its trailing dots too when `dots`, in linear
+ *  time. A `/ +$/` replace backtracks quadratically on a long run of spaces followed by another
+ *  character, and a path setting is workspace-supplied. */
+function dropTrailingSpaces(name: string, dots: boolean = false): string {
   let end = name.length;
-  while (end > 0 && name.charCodeAt(end - 1) === 0x20) {
+  while (end > 0 && (name.charCodeAt(end - 1) === 0x20 || (dots && name.charCodeAt(end - 1) === 0x2e))) {
     end--;
   }
   return name.slice(0, end);
@@ -208,10 +209,13 @@ export type PathSettingKey = "configDir" | "serviceConfig" | "messageSetsDir";
  * only be the operator's own user value, theirs to point anywhere, so it is not checked, and the
  * spelling test runs first, with no I/O. A value spelled outside only by a case outside A-Z that a
  * file system may fold is the exception: the file system is asked whether it names the workspace
- * folder, and if so it is checked (escapesUnderCaseVariant, BACKLOG #5832). On Windows, so is a value
- * spelled outside only as an alias a Win32 open maps into the folder, at least a `\\?\` or `\\.\`
- * prefix or a folder name ending in a dot or a space: it is checked as the path that open reaches
- * (win32OpenedSpelling), and a device path naming no drive or share is refused (#8339 item 1).
+ * folder, and if so it is checked (escapesUnderCaseVariant, BACKLOG #5832). On a Windows host, so is
+ * a value spelled outside only as a Win32 alias that may reach the folder (win32Alias, #8339 item 1).
+ * A `\\?\` or `\??\` prefix, which an open takes as written, is dropped and the rest checked as
+ * spelled. A value that Win32 path normalization may map into the folder, through another device
+ * prefix or a name ending in a dot or a space, is refused, never normalised and accepted, as
+ * securityEditorModel.ts securityConfigTarget refuses it. A device path naming no drive or share is
+ * refused. At least an 8.3 short name of the folder or an ancestor is not mapped.
  *
  * For a value spelled inside the folder, at least these spellings are refused outright, before any
  * I/O; for a variant value the real-path and file-id reads that place it as the workspace come
@@ -235,28 +239,23 @@ export function escapesByLink(ws: string | undefined, value: string, win32: bool
     return false;
   }
   const rel = committedRelativePath(ws, value);
-  if (win32 && rel === undefined) {
-    const opened = win32OpenedSpelling(ws, value);
-    if (opened === null) {
+  // The alias is placed with the host's path module, so the step runs on a Windows host only: on
+  // POSIX a Win32 spelling reads as one name inside the folder.
+  if (win32 && rel === undefined && path.sep === "\\") {
+    const alias = win32Alias(ws, value);
+    if (alias === null) {
       return true;
     }
-    if (opened !== undefined) {
-      // A `..` is checked on the value as written: a `\\?\` open does not collapse it, though the
-      // spelling resolved here has.
-      return climbs(value, win32) || escapesAsSpelled(ws, opened, win32);
+    if (alias !== undefined) {
+      return escapesAsSpelled(ws, alias, win32, committedRelativePath(ws, alias));
     }
   }
   return escapesAsSpelled(ws, value, win32, rel);
 }
 
 /** {@link escapesByLink} for `value` read as spelled, with no Win32 alias mapping. `rel` is
- *  `committedRelativePath(ws, value)` where the caller already has it. */
-function escapesAsSpelled(
-  ws: string,
-  value: string,
-  win32: boolean,
-  rel: string | undefined = committedRelativePath(ws, value),
-): boolean {
+ *  `committedRelativePath(ws, value)`. */
+function escapesAsSpelled(ws: string, value: string, win32: boolean, rel: string | undefined): boolean {
   if (rel === undefined) {
     return escapesUnderCaseVariant(ws, value, win32);
   }
@@ -275,55 +274,51 @@ function climbs(value: string, win32: boolean): boolean {
   return value.split(win32 ? /[\\/]/ : /[/]/).includes("..");
 }
 
-/** A folder or file name with its trailing dots and spaces dropped, in linear time. */
-function dropTrailingDotsAndSpaces(name: string): string {
-  let end = name.length;
-  while (end > 0 && (name.charCodeAt(end - 1) === 0x20 || name.charCodeAt(end - 1) === 0x2e)) {
-    end--;
-  }
-  return name.slice(0, end);
-}
-
 /**
- * The path a Win32 open of `value`, resolved against `ws`, reaches, when that is spelled differently
- * from `value` (BACKLOG #5404, #8339 item 1); undefined when it is not, and null when it cannot be
- * told. Two spellings are mapped. A `\\?\` prefix before a drive or `UNC\` is dropped, and the names
- * after it are kept as written, since such an open skips Win32 path normalization. Otherwise, a
- * `\\.\` prefix before a drive or `UNC\` included, each folder or file name loses its trailing dots
- * and spaces, as that normalization drops them: `C:\ws.\cfg` reaches `C:\ws\cfg`. A device path
- * naming anything else, such as `\\?\Volume{...}` or `\\?\GLOBALROOT`, and a name that would be left
- * empty, give null, so the caller refuses. Spelling only, with no I/O; it reads `path.win32` whatever
- * the host.
+ * For a value spelled outside `ws`, how a Win32 open may reach the folder another way (BACKLOG
+ * #5404, #8339 item 1): undefined when no alias into the folder is found, a path to check as
+ * spelled, or null to refuse. Read on the value as written, since resolving it first turns `/` into
+ * `\`. A `\\?\` or `\??\` prefix before a drive or `UNC\` gives the path after it, kept as written,
+ * since such an open skips Win32 path normalization: a `..` in it stays for the caller's check. Any
+ * other prefix of two separators and a `?` or `.`, as `\\.\` or `//?/`, goes through that
+ * normalization, as does a value with no prefix. It drops at least one trailing dot of a folder name
+ * and every trailing dot and space of a file name, and which entry it then reaches is not modelled:
+ * if the value with every trailing dot and space dropped from every name lands inside the folder,
+ * or differs from it only by a case outside A-Z, it gives null. So does a device path naming
+ * anything but a drive or share, such as `\\?\Volume{...}`, since where it leads cannot be told by
+ * spelling. Spelling only, with no I/O; it reads the host's path module, so the caller runs it on a
+ * Windows host only.
  */
-function win32OpenedSpelling(ws: string, value: string): string | null | undefined {
-  const resolved = path.win32.resolve(ws, value);
-  let spelled = resolved;
-  let normalized = true;
-  const device = /^\\\\([?.])\\/.exec(resolved);
+function win32Alias(ws: string, value: string): string | null | undefined {
+  let spelled = value;
+  const device = /^(\\\\\?\\|\\\?\?\\)|^[\\/][\\/][?.][\\/]/.exec(value);
   if (device !== null) {
-    normalized = device[1] === ".";
-    const tail = resolved.slice(device[0].length);
-    if (/^[A-Za-z]:(\\|$)/.test(tail)) {
+    const tail = value.slice(device[0].length);
+    if (/^[A-Za-z]:([\\/]|$)/.test(tail)) {
       spelled = tail.length === 2 ? `${tail}\\` : tail;
-    } else if (/^UNC\\/i.test(tail)) {
+    } else if (/^UNC[\\/]/i.test(tail)) {
       spelled = `\\\\${tail.slice(4)}`;
     } else {
       return null;
     }
-  }
-  if (normalized) {
-    const root = path.win32.parse(spelled).root;
-    const kept: string[] = [];
-    for (const name of spelled.slice(root.length).split("\\")) {
-      const trimmed = dropTrailingDotsAndSpaces(name);
-      if (trimmed === "" && name !== "") {
-        return null;
-      }
-      kept.push(trimmed);
+    if (device[1] !== undefined) {
+      return spelled;
     }
-    spelled = root + kept.join("\\");
   }
-  return spelled === resolved ? undefined : spelled;
+  const resolved = path.win32.resolve(ws, spelled);
+  const root = path.win32.parse(resolved).root;
+  const names = resolved
+    .slice(root.length)
+    .split("\\")
+    .map((name) => dropTrailingSpaces(name, true) || name);
+  const normalized = path.win32.resolve(root, ...names);
+  if (device === null && normalized === resolved) {
+    return undefined;
+  }
+  const inside =
+    committedRelativePath(ws, normalized) !== undefined ||
+    nonAsciiCaseVariant(path.resolve(ws), normalized, true) !== undefined;
+  return inside ? null : undefined;
 }
 
 /**
@@ -363,13 +358,15 @@ function escapesUnderCaseVariant(ws: string, value: string, win32: boolean): boo
   }
   // The workspace, spelled another way. A `..` is checked on the value as written, since the path
   // rebuilt below has it collapsed.
-  return climbs(value, win32) || escapesAsSpelled(ws, path.join(root, ...variant.rest), win32);
+  const rebuilt = path.join(root, ...variant.rest);
+  return climbs(value, win32) || escapesAsSpelled(ws, rebuilt, win32, committedRelativePath(ws, rebuilt));
 }
 
 /**
  * The refusal a writer shows when {@link escapesByLink} holds. It names the setting, never the value
  * or the link's target (docs/REVIEW-STANDARDS.md R12). Its first remedy works for every writer. The
- * second, an absolute path in user settings, which {@link escapesByLink} does not check, is named
+ * second, an absolute path in user settings, which {@link escapesByLink} does not check unless it is
+ * spelled as a Windows device path or an alias of the workspace folder, is named
  * with the two writers that decline one: the New Route wizard writes only inside the workspace
  * folder, and version-control setup commits no hook for a folder outside it. It also says to remove
  * the workspace value, since a value the workspace sets inside the folder wins over the user's. `fallback` names the
@@ -390,7 +387,8 @@ function linkEscapeCause(subject: string): string {
     "lead out of it, or that Windows may open as another name or a device. At least one of these holds: " +
     "a symbolic link or junction on the path leads out, the path climbs with '..', a folder or file name " +
     "on it is a Windows device name such as nul or com1, a folder or file name on it " +
-    "ends in a dot or a space or holds a colon, or its real path cannot be read. Remove the link, the " +
+    "ends in a dot or a space or holds a colon, or its real path cannot be read. A Windows device path, " +
+    "or a spelling Windows may open as the workspace folder, is refused too. Remove the link, the " +
     "'..' or the colon, rename the folder or file, correct the setting value, or make the workspace " +
     "folder readable, so the path is a plain " +
     "folder or file inside the workspace folder. Commands other than New Route and the commit hook " +

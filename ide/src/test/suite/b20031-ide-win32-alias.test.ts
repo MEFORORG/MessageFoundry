@@ -3,8 +3,9 @@
 // Batch 20031 (BACKLOG #5404, #8339 item 1, its trailing-dot and `\\?\` halves): on Windows a value
 // spelled outside the workspace folder only as a Win32 alias of a path inside it skipped the
 // writer's link check, so a junction inside the folder that leads out of it was followed. A
-// `\\?\` prefix opens the same path, and a folder name ending in a dot or a space opens the name
-// without it. Each alias is now checked as the path a Win32 open reaches.
+// `\\?\` or `\??\` prefix opens the same path as written, and is checked as that path. A spelling
+// Win32 normalization may map into the folder, through another device prefix or a name ending in
+// a dot or a space, is refused, since which entry that normalization reaches is not modelled.
 import * as assert from "assert";
 import * as fs from "fs";
 import * as os from "os";
@@ -44,20 +45,35 @@ suite("b20031: a Win32 alias of the workspace folder is checked by link (BACKLOG
     assert.strictEqual(escapesByLink(ws, path.join(ws, "plain")), false);
   });
 
-  test("a \\\\?\\ or \\\\.\\ prefix on the junction's path is refused", () => {
-    for (const prefix of ["\\\\?\\", "\\\\.\\", "//?/"]) {
+  test("a \\\\?\\ or \\??\\ prefix is checked as the path after it", () => {
+    for (const prefix of ["\\\\?\\", "\\??\\"]) {
       assert.strictEqual(escapesByLink(ws, prefix + path.join(ws, "out")), true, prefix);
       assert.strictEqual(escapesByLink(ws, prefix + path.join(ws, "plain")), false, `${prefix} plain`);
     }
   });
 
-  test("the workspace folder's name with a trailing dot or space, then the junction, is refused", () => {
-    for (const ending of [".", " ", ". .", ".."]) {
-      const alias = path.join(tmp, `ws${ending}`, "out");
-      assert.strictEqual(escapesByLink(ws, alias), true, JSON.stringify(ending));
-      const plain = path.join(tmp, `ws${ending}`, "plain");
-      assert.strictEqual(escapesByLink(ws, plain), false, `${JSON.stringify(ending)} plain`);
+  test("a normalizing device prefix into the folder is refused, the junction or not", () => {
+    for (const prefix of ["\\\\.\\", "//?/", "\\\\?/", "//./"]) {
+      assert.strictEqual(escapesByLink(ws, prefix + path.join(ws, "out")), true, prefix);
+      assert.strictEqual(escapesByLink(ws, prefix + path.join(ws, "plain")), true, `${prefix} plain`);
     }
+    // A name below the folder ending in a space, which Win32 keeps: refused, not read as `a`.
+    assert.strictEqual(escapesByLink(ws, `\\\\.\\${path.join(ws, "plain ", "f.txt")}`), true);
+  });
+
+  test("the workspace folder's name with a trailing dot or space is refused", () => {
+    for (const ending of [".", " ", ". .", ".."]) {
+      for (const below of ["out", "plain", "plain "]) {
+        const alias = path.join(tmp, `ws${ending}`, below);
+        assert.strictEqual(escapesByLink(ws, alias), true, JSON.stringify([ending, below]));
+      }
+    }
+    assert.strictEqual(escapesByLink(ws, `//?/${tmp.replace(/\\/g, "/")}/ws./out`), true);
+  });
+
+  test("a device prefix that leads elsewhere, a '..' included, is the operator's own and not checked", () => {
+    assert.strictEqual(escapesByLink(ws, `\\\\.\\${path.join(tmp, "outside", "..", "elsewhere")}`), false);
+    assert.strictEqual(escapesByLink(ws, `\\\\.\\${path.join(tmp, "outside.")}`), false);
   });
 
   test("a \\\\?\\ path keeps a trailing dot as written, so it names another folder and is not checked", () => {
