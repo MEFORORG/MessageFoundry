@@ -5527,9 +5527,14 @@ class PostgresStore(ServerCipherWalk):
         to drain others), marking them ``inflight`` and bumping ``attempts``, via a single
         ``FOR UPDATE SKIP LOCKED`` CTE so concurrent workers don't block or double-claim. An
         undecryptable payload is dead-lettered and dropped (poison-row containment), not raised.
-        The items come back in ``next_attempt_at`` order. If opening the claimed rows raises, the
-        claimed rows still ``inflight`` are set aside before the error propagates (BACKLOG #5723);
-        if that write fails too, their lease and startup recovery re-pend them."""
+        The items come back in ``next_attempt_at`` order, and a negative ``limit`` is refused with
+        :class:`ValueError`, as on SQLite (BACKLOG #5723 item 1). If opening the claimed rows raises
+        an ``Exception``, the claimed rows still ``inflight`` are set aside before it propagates
+        (BACKLOG #5723). A cancellation is not caught, and leaves them ``inflight``, as does a
+        failure of that write, until an expired-lease reclaim, which runs in clustered mode only,
+        or the next start re-pends them."""
+        if limit < 0:
+            raise ValueError(f"claim_ready limit must not be negative, got {limit}")
         now = time.time() if now is None else now
         lease_until = now + self._settings.lease_ttl_seconds  # Track B Step 2: stamp the lease
         claim_args: list[Any] = [
@@ -5582,14 +5587,17 @@ class PostgresStore(ServerCipherWalk):
                         await self._set_aside_claimed([row], now)
         except Exception:
             # BACKLOG #5723, as on SQLite: a failed set-aside or an engine fault must not leave the
-            # rest of the batch inflight until its lease runs out. The write is inflight-guarded, so
-            # a row already dead-lettered or set aside keeps its state.
+            # rest of the batch inflight. The write is inflight-guarded, so a row already
+            # dead-lettered or set aside keeps its state. The opened bodies are dropped first, so
+            # the raised error's traceback does not hold them (BACKLOG #5884).
+            items.clear()
             try:
                 await self.reschedule_claimed([r["id"] for r in rows], set_aside_deadline(now), now)
             except Exception as failed:  # noqa: BLE001 -- the claim's own error is the one raised
-                log.warning(
+                log.error(
                     "could not set aside %d claimed queue row(s) after a failed claim (%s);"
-                    " their lease and startup recovery re-pend them",
+                    " they stay inflight until an expired-lease reclaim (clustered mode only)"
+                    " or the next start",
                     len(rows),
                     type(failed).__name__,
                 )
@@ -9535,20 +9543,23 @@ class PostgresStore(ServerCipherWalk):
         # plaintext columns with its cells withheld; drift is alerted and audited (the SQLite twin).
         failures: list[CellTagError] = []
         out: list[dict[str, Any]] = []
-        for r in rows:
-            d = dict(r)
-            await cipher_call(
-                self._cipher,
-                withhold_message_cells,
-                self._cipher,
-                d,
-                ("error", "summary", "metadata"),
-                message_id=d["id"],
-                channel_id=d["channel_id"],
-                failures=failures,
-            )
-            out.append(d)
-        await report_cell_tag_failures(self, failures)
+        try:
+            for r in rows:
+                d = dict(r)
+                await cipher_call(
+                    self._cipher,
+                    withhold_message_cells,
+                    self._cipher,
+                    d,
+                    ("error", "summary", "metadata"),
+                    message_id=d["id"],
+                    channel_id=d["channel_id"],
+                    failures=failures,
+                )
+                out.append(d)
+        finally:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694 item 2).
+            await report_cell_tag_failures(self, failures)
         return out
 
     async def count_messages(
@@ -9605,8 +9616,13 @@ class PostgresStore(ServerCipherWalk):
             spec.fetch_limit,
         )
         failures: list[CellTagError] = []
-        result = await asyncio.to_thread(self._scan_rows, spec, newest_first(rows), limit, failures)
-        await report_cell_tag_failures(self, failures)
+        try:
+            result = await asyncio.to_thread(
+                self._scan_rows, spec, newest_first(rows), limit, failures
+            )
+        finally:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694 item 2).
+            await report_cell_tag_failures(self, failures)
         return result
 
     def _scan_rows(

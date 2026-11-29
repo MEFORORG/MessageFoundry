@@ -246,3 +246,92 @@ async def test_sqlserver_payloads_for_rolls_back_a_refused_read() -> None:
     with pytest.raises(QueueTagError):
         await SqlServerStore.outbox_payloads_for(stub, "m1")  # type: ignore[arg-type]
     assert conn.ended == ["rollback"]
+
+
+async def test_postgres_payloads_for_leaves_out_a_dead_tag_failed_row_before_its_last_error() -> (
+    None
+):
+    decoded: list[str] = []
+
+    async def _fetchall(_sql: str, *_args: Any) -> list[dict[str, Any]]:
+        return [
+            {"id": "q1", "status": OutboxStatus.DEAD.value, "payload": "sealed", "body_ref": None}
+        ]
+
+    async def _open_queue_body(_conn: Any, _row: Any, *, alert: bool) -> str:
+        raise QueueTagError("tag failed")
+
+    def _decode_record(row: dict[str, Any], *_a: Any) -> dict[str, Any]:
+        decoded.append(row["id"])
+        raise CipherError("last_error does not open")
+
+    stub = SimpleNamespace(
+        _fetchall=_fetchall,
+        _cipher=None,
+        _open_queue_body=_open_queue_body,
+        _decode_record=_decode_record,
+    )
+    assert await PostgresStore.outbox_payloads_for(stub, "m1") == []  # type: ignore[arg-type]
+    assert decoded == []
+
+
+async def test_sqlserver_claim_ready_releases_the_batch_when_the_set_aside_fails() -> None:
+    columns = ["id", "message_id", "channel_id", "destination_name", "handler_name"]
+    columns += ["payload", "attempts"]
+    rows = [(f"r{i}", "m", "IB", _DEST, None, "sealed", 1) for i in (1, 2, 3)]
+    released: list[list[str]] = []
+
+    class _Cur:
+        description = [(c,) for c in columns]
+
+        async def execute(self, *_a: Any) -> None:
+            return None
+
+        async def fetchall(self) -> list[tuple[Any, ...]]:
+            return rows
+
+    @asynccontextmanager
+    async def _acquire() -> AsyncIterator[object]:
+        yield object()
+
+    @asynccontextmanager
+    async def _cursor(_conn: Any) -> AsyncIterator[_Cur]:
+        yield _Cur()
+
+    async def _commit(_conn: Any) -> None:
+        return None
+
+    def _open_claimed(d: dict[str, Any], _stage: str) -> str:
+        if d["id"] == "r2":
+            raise CipherError("bad cell")
+        return "BODY"
+
+    async def _dead_letter_unopenable(_d: Any, _stage: str, exc: CipherError) -> Any:
+        return queue_open_fault(exc)
+
+    async def _set_aside_claimed(_tail: Any, _now: Any) -> None:
+        raise OSError("connection reset")
+
+    async def reschedule_claimed(ids: list[str], _at: float, _now: float | None = None) -> None:
+        released.append(list(ids))
+
+    stub = SimpleNamespace(
+        _leader_epoch=None,
+        _cipher=None,
+        _acquire=_acquire,
+        _cursor=_cursor,
+        _commit=_commit,
+        _open_claimed=_open_claimed,
+        _dead_letter_unopenable=_dead_letter_unopenable,
+        _set_aside_claimed=_set_aside_claimed,
+        reschedule_claimed=reschedule_claimed,
+    )
+    with pytest.raises(OSError):
+        await SqlServerStore.claim_ready(stub, 10, now=10.0)  # type: ignore[arg-type]
+    assert released == [["r1", "r2", "r3"]]
+
+
+@pytest.mark.parametrize("cls", [PostgresStore, SqlServerStore], ids=["postgres", "sqlserver"])
+async def test_server_claim_ready_refuses_a_negative_limit(cls: type[Any]) -> None:
+    with pytest.raises(ValueError, match="negative"):
+        await cls.claim_ready(SimpleNamespace(), -1)

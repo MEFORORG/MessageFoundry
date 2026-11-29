@@ -16061,9 +16061,10 @@ class MessageStore:
         A negative ``limit`` is refused with :class:`ValueError`: SQLite reads ``LIMIT -1`` as no
         limit, which would claim every due row at the stage (BACKLOG #5723 item 1). The items come
         back in ``next_attempt_at`` order, the order the claim picked them in. If opening the
-        claimed rows raises, the claimed rows still ``inflight`` are set aside before the error
-        propagates (BACKLOG #5723), so rows already opened are not left ``inflight`` until the next
-        start; if that write fails too, they are."""
+        claimed rows raises an ``Exception``, the claimed rows still ``inflight`` are set aside
+        before it propagates (BACKLOG #5723), so rows already opened are not left ``inflight``. A
+        cancellation is not caught, and leaves them ``inflight``, as does a failure of that write,
+        until ``reset_stale_inflight`` at the next start."""
         if limit < 0:
             raise ValueError(f"claim_ready limit must not be negative, got {limit}")
         now = time.time() if now is None else now
@@ -16114,11 +16115,14 @@ class MessageStore:
         except Exception:
             # BACKLOG #5723: a failed set-aside or an engine fault must not strand the rest of the
             # batch inflight. The write is inflight-guarded, so a row already dead-lettered or set
-            # aside keeps its state. A failure here is logged and the claim's own error raised.
+            # aside keeps its state. A failure here is logged and the claim's own error raised. The
+            # opened bodies are dropped first, so that error's traceback does not hold them
+            # (BACKLOG #5884).
+            items.clear()
             try:
                 await self.reschedule_claimed(ids, set_aside_deadline(now), now)
             except Exception as failed:  # noqa: BLE001 -- the claim's own error is the one raised
-                log.warning(
+                log.error(
                     "could not set aside %d claimed queue row(s) after a failed claim (%s);"
                     " they stay inflight until the next start",
                     len(ids),
@@ -19138,20 +19142,23 @@ class MessageStore:
         or writer block: the audit write takes the writer lock."""
         failures: list[CellTagError] = []
         out: list[dict[str, Any]] = []
-        for r in rows:
-            d = dict(r)
-            await cipher_call(
-                self._cipher,
-                withhold_message_cells,
-                self._cipher,
-                d,
-                ("error", "summary", "metadata"),
-                message_id=d["id"],
-                channel_id=d["channel_id"],
-                failures=failures,
-            )
-            out.append(d)
-        await report_cell_tag_failures(self, failures)
+        try:
+            for r in rows:
+                d = dict(r)
+                await cipher_call(
+                    self._cipher,
+                    withhold_message_cells,
+                    self._cipher,
+                    d,
+                    ("error", "summary", "metadata"),
+                    message_id=d["id"],
+                    channel_id=d["channel_id"],
+                    failures=failures,
+                )
+                out.append(d)
+        finally:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694 item 2).
+            await report_cell_tag_failures(self, failures)
         return out
 
     async def count_messages(
@@ -19222,8 +19229,11 @@ class MessageStore:
             )
             candidates = newest_first(await cur.fetchall())
         failures: list[CellTagError] = []
-        result = await asyncio.to_thread(self._scan_rows, spec, candidates, limit, failures)
-        await report_cell_tag_failures(self, failures)
+        try:
+            result = await asyncio.to_thread(self._scan_rows, spec, candidates, limit, failures)
+        finally:
+            # A later row's refusal still audits the earlier rows' tag failures (BACKLOG #5694 item 2).
+            await report_cell_tag_failures(self, failures)
         return result
 
     def _scan_rows(
