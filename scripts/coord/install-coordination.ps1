@@ -401,7 +401,9 @@ $WIRING = @(
     # leaves no watcher for the idle window after it; an arrival DURING the turn spends the one-shot
     # watcher on mail the turn's Stop drain would have shown anyway, leaving none for the idle window;
     # and a turn started by a wake is not a submitted prompt, so it may arm no new watcher. A synchronous run of this hook would hold the prompt, and
-    # its exit 2 would block it; the async pair is what is meant to prevent that.
+    # its exit 2 would block it; the async pair is what is meant to prevent that. And each wake costs
+    # an extra model turn, whose Stop drain then re-renders the same mail as it consumes it, because a
+    # wake shows and holds rather than consuming.
     #
     # OPT-IN UNTIL THE WAKE MEASUREMENT PASSES. Nothing has yet shown that a rewake reaches a session
     # sitting IDLE at a prompt; scripts/coord/mail-wake-probe.ps1 states the procedure that would. So
