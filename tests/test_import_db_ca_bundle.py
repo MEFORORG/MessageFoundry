@@ -583,7 +583,7 @@ def test_roots_are_offered_before_the_other_cas_whatever_the_file_order(
     assert proc.returncode == 0, out
     want = [_thumb(chain[k][0]) for k in ("root", "intermediate")]
     offered = [ln for ln in out.splitlines() if "What if" in ln]
-    assert [next(t for t in want if t in ln) for ln in offered] == want, offered
+    assert [next((t for t in want if t in ln), ln) for ln in offered] == want, offered
     # The listing keeps the file's order; only the offer and the adds put the root first.
     shown = [ln.split(": ", 1)[1] for ln in proc.stdout.splitlines() if "Thumbprint :" in ln]
     assert shown == want[::-1], shown

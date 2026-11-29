@@ -543,7 +543,21 @@ def test_a_rerun_attempt_still_going_is_waited_for_though_its_run_reported_green
         _run(10, 100, "completed", "success"), _run(11, 200, "completed", "success"), owners=owners
     )
     assert tp.unfinished(["CI gate"], reports, runs) == ["CI gate"]
-    assert verdict("behind", ["CI gate"], reports, runs=runs)
+    problems = verdict("behind", ["CI gate"], reports, runs=runs)
+    assert len(problems) == 1 and "may still report in workflow run 8" in problems[0], problems
+    assert verdict("behind", ["CI gate"], reports, still_running=["CI gate"], runs=runs) == []
+
+
+def test_a_rerun_of_the_newest_runs_red_is_waited_for_not_refused_at_once() -> None:
+    """The documented remedy: re-run the failed jobs of the run the refusal names. The earlier
+    attempt's red keeps the run's id, so the wait must not settle on it."""
+    owners = {200: ("1", "push", 8, "in_progress")}
+    reports, runs = _owned(_run(11, 200, "completed", "failure"), owners=owners)
+    assert tp.unfinished(["CI gate"], reports, runs) == ["CI gate"]
+    assert verdict("behind", ["CI gate"], reports, still_running=["CI gate"], runs=runs) == []
+    # Judged in full, at the deadline, the red still refuses.
+    final = verdict("behind", ["CI gate"], reports, runs=runs)
+    assert any("workflow run 8)" in p and "completed/failure" in p for p in final), final
 
 
 def test_only_the_newest_run_of_a_lineage_is_judged_for_a_missing_report() -> None:

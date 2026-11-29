@@ -156,7 +156,8 @@ class Report:
             suite = self.suite if self.suite is not None else "unnamed"
             return (
                 f"check run {self.state}/{self.conclusion or 'none'} (run {self.id}, suite "
-                f"{suite}, event {self.event or 'unknown'})"
+                f"{suite}, event {self.event or 'unknown'}, workflow run "
+                f"{self.run if self.run is not None else 'unknown'})"
             )
         return f"commit status {self.state}"
 
@@ -256,7 +257,8 @@ def verdict(
 
     ``still_running`` names contexts whose unfinished reports are not judged yet, so a caller that
     is waiting can ask whether anything ELSE already refuses. A finished red report of such a
-    context still refuses: waiting on another suite cannot supersede it. ``runs`` are the commit's
+    context still refuses, since waiting on another suite cannot supersede it, unless the newest
+    run of its own lineage is still going: that run, or its re-run attempt, may. ``runs`` are the commit's
     workflow runs, read for a run that has not reported a context yet (:func:`unreported`).
     """
     skip = set(still_running)
@@ -285,7 +287,7 @@ def verdict(
         for last in lasts:
             if context in skip and (
                 last.is_unfinished()
-                or (last.run is not None and going.get((last.workflow, last.event), 0) > last.run)
+                or (last.run is not None and going.get((last.workflow, last.event), 0) >= last.run)
             ):
                 continue
             if not last.passed():
@@ -295,8 +297,8 @@ def verdict(
                 )
     waiting, missing = unreported(wanted, reports, runs)
     problems.extend(
-        f"required context {context!r} has not reported yet in workflow run {run.id} (suite "
-        f"{run.suite}, event {run.event}), which is still running"
+        f"required context {context!r} may still report in workflow run {run.id} (suite "
+        f"{run.suite}, event {run.event}), which is still running, so it is not settled"
         for context, run in waiting
         if context not in skip
     )
