@@ -335,6 +335,70 @@ async def test_the_api_backstop_reports_and_answers_every_seal_refusal_type(
             assert pages == [AUTHORITY_SEAL_FAILED_SUBJECT]
 
 
+def test_the_api_backstop_reports_a_seal_refusal_on_a_websocket_route(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Vault BACKLOG #8202, the round-fa5ae8c7f3 regression: Starlette hands the backstop a
+    ``WebSocket`` for a refusal on ``/ws/stats``, which has no ``method``. The backstop still logs,
+    pages and audits it, and the handshake is refused with the 403 denial response origin/main
+    answered (measured there). The control is the same socket opening before the refusal is
+    planted."""
+    import functools
+
+    from starlette.testclient import TestClient, WebSocketDenialResponse
+
+    from messagefoundry.api import create_managed_app
+    from messagefoundry.auth.service import AUTHORITY_SEAL_FAILED_ACTION
+    from messagefoundry.store.row_seal import AUTHORITY_SEAL_FAILED_SUBJECT, RowSealError
+
+    app = create_managed_app(
+        db_path=tmp_path / "ws-seal.db",
+        poll_interval=0.05,
+        auth_settings=AuthSettings(
+            require_mfa=False, notify_security_events=False, login_rate_limit_enabled=False
+        ),
+        egress_settings=EgressSettings(deny_by_default=False),
+    )
+    with TestClient(app) as tc:
+        assert tc.portal is not None
+        auth = app.state.auth
+        tc.portal.call(functools.partial(_add, auth, "root", Role.ADMINISTRATOR))
+        login = tc.post(
+            "/auth/login", json={"username": "root", "password": PW, "provider": "local"}
+        )
+        assert login.status_code == 200, login.text
+        bearer = {"Authorization": f"Bearer {login.json()['token']}"}
+        with tc.websocket_connect("/ws/stats", headers=bearer) as ws:  # the control
+            assert "outbox_by_status" in ws.receive_json()
+
+        pages: list[str] = []
+        auth.store.seal_pager().arm(lambda subject, _reason: pages.append(subject))
+
+        async def refused(_token: str) -> Any:
+            raise RowSealError("user", "u-synthetic")
+
+        auth.identity_for_token = refused
+        caplog.set_level(logging.WARNING, logger="messagefoundry.api.auth_routes")
+        with (
+            pytest.raises(WebSocketDenialResponse) as denied,
+            tc.websocket_connect("/ws/stats", headers=bearer),
+        ):
+            pass
+        rows = tc.portal.call(
+            functools.partial(auth.store.list_audit, action=AUTHORITY_SEAL_FAILED_ACTION, limit=50)
+        )
+    assert denied.value.status_code == 403
+    (line,) = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == "messagefoundry.api.auth_routes" and "/ws/stats" in r.getMessage()
+    ]
+    assert "WEBSOCKET /ws/stats, raised at " in line
+    assert pages == [AUTHORITY_SEAL_FAILED_SUBJECT]
+    (row,) = rows
+    assert json.loads(str(row["detail"]))["route"] == "/ws/stats"
+
+
 async def test_security_events_feed_lists_callers_auth_events(engine: Engine) -> None:
     # WP-L3-05 (ASVS 6.3.5/6.3.7): /me/security-events surfaces the caller's own audited auth.* events.
     service = await _service(engine)

@@ -827,14 +827,20 @@ def add_auth_routes(app: FastAPI) -> AdminHandlers:
         # _seal_report_key. An Outage's row is TRANSIT_OUTAGE_REFUSED_AUDIT_ACTION, never a seal
         # failure. The code that raised may have reported the same refusal already, so a refusal
         # can be reported twice.
+        #
+        # Starlette calls this for a WebSocket route too, with a WebSocket, which has no
+        # ``method`` (vault BACKLOG #8202, the round-fa5ae8c7f3 regression). So it reads only what
+        # both planes' HTTPConnection carries: ``scope``, ``app`` and, through client_ip, the
+        # client. A WebSocket's "method" is its scope type.
         assert isinstance(exc, _SEAL_BACKSTOP_TYPES)
         route = str(getattr(request.scope.get("route"), "path", "") or "an API route")
+        method = str(request.scope.get("method") or request.scope.get("type", "")).upper()
         refusal = _seal_backstop(exc, route)
         _log.log(
             logging.WARNING if refusal.cause == "forged" else logging.ERROR,
             "%s (%s %s, raised at %s; BACKLOG #2592, #5505)",
             refusal.reason,
-            scrub_log_argument(request.method),
+            scrub_log_argument(method),
             route,
             _raising_site(exc),
         )
