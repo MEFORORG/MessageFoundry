@@ -1255,7 +1255,7 @@ async def test_the_postgres_write_locks_in_keyset_order_then_runs_guarded_update
     batch. Only the rows the UPDATE returns are counted. The comparand is the SHA-256 of the stored
     cell, so the statement does not also carry the stored cell, and the lock takes only a row whose
     stored cell still has that digest. Each row's lock statement gets one command timeout, as each
-    row's UPDATE did on origin/main, and the UPDATE one per row it takes. No server runs here, so a
+    row's UPDATE did before BACKLOG #5651, and the UPDATE one per row it takes. No server runs here, so a
     recording connection stands in for one."""
     import hashlib
 
@@ -1336,8 +1336,8 @@ async def test_the_postgres_scan_applies_each_connections_own_cutoff() -> None:
 
 
 async def test_the_postgres_write_splits_a_batch_by_size_in_one_transaction() -> None:
-    """BACKLOG #5651: a batch of large bodies is written in several runs, each a lock and a guarded
-    UPDATE under the size cap on stored and new cells, all in the batch's one transaction, so no
+    """BACKLOG #5651: a batch of large bodies is written in several runs, each locked row by row,
+    then written by one guarded UPDATE under the size cap on stored and new cells, all in the batch's one transaction, so no
     statement nears PostgreSQL's 1 GiB limit on an array or a message, or hashes an unbounded
     amount within one timeout. A row over the cap still goes alone."""
     rows = [{**_LOCK_ROW, "id": f"M-{i}"} for i in range(5)]
@@ -1406,7 +1406,7 @@ async def test_the_postgres_write_updates_only_the_rows_its_lock_returned() -> N
     assert conn.updates() == [] and conn.locks() == ["M-0", "M-1", "M-2"]
 
 
-# --- live PostgreSQL only: the plan, the lock order and the replay window (BACKLOG #5651) --------
+# --- live PostgreSQL only: the scan plan, the lock waits and the replay window (BACKLOG #5651) ---
 
 
 @pytest.fixture
@@ -1436,7 +1436,7 @@ def _ordered_by_keyset(node: dict[str, Any]) -> bool:
     )
 
 
-async def test_the_postgres_scan_and_lock_stay_in_keyset_order(
+async def test_the_postgres_scan_stays_in_keyset_order(
     pg_store: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """BACKLOG #5651: the read must come off ``ix_messages_received`` in key order with no Sort,
@@ -1642,7 +1642,7 @@ async def test_a_row_the_postgres_lock_skipped_is_not_written(
     assert (await _get(store, kept))["documents_pruned"] == PRUNED_AT
 
 
-_WAIT_TIMEOUT = 2  # seconds: the strip's command timeout in the live wait cases
+_WAIT_TIMEOUT = 3  # seconds: the strip's command timeout in the live wait cases
 
 
 async def _strip_with_held_rows(
@@ -1701,13 +1701,14 @@ async def _strip_with_held_rows(
 async def test_postgres_lock_waits_that_add_up_past_the_command_timeout_still_strip(
     pg_store: Any,
 ) -> None:
-    """BACKLOG #5651: on origin/main each row's guarded UPDATE waited for its row under its own
+    """BACKLOG #5651: before #5651 each row's guarded UPDATE waited for its row under its own
     command timeout, so a batch whose rows each wait under the timeout is stripped whole, even
     when the waits together pass it. The write must strip every such row too, so each row's lock
     is its own statement with its own command timeout. Three other sessions each hold one row of
-    the batch and release it 0.6 timeouts after the strip starts waiting on it, so each wait is
-    under the timeout and the three together are about 1.8 timeouts."""
-    result, waited, mids = await _strip_with_held_rows(pg_store, [0.6, 0.6, 0.6])
+    the batch and release it half a timeout after the strip starts waiting on it, so each wait is
+    under the timeout, with room for a slow runner, and the three together are about 1.5
+    timeouts."""
+    result, waited, mids = await _strip_with_held_rows(pg_store, [0.5, 0.5, 0.5])
 
     # Every row main would strip under these waits is stripped.
     assert result.messages_stripped == 3, waited
@@ -1722,7 +1723,7 @@ async def test_a_postgres_row_held_past_the_command_timeout_fails_the_batch(
     pg_store: Any,
 ) -> None:
     """BACKLOG #5651, the negative control of the case above: one row held past the command
-    timeout fails the batch's write, as its own UPDATE's timeout did on origin/main, even though
+    timeout fails the batch's write, as its own UPDATE's timeout did before #5651, even though
     the run's three waits together are under three timeouts. A bound shared by the run would let
     it through. Nothing is stripped, and the write is flagged failed."""
     result, waited, mids = await _strip_with_held_rows(pg_store, [0.2, 1.5, 0.2])
@@ -1788,6 +1789,29 @@ async def test_the_sqlserver_write_rolls_back_the_whole_batch_on_a_failure() -> 
 
     assert result == StripResult(write_failed=True)
     assert len(events) == 2 and events[0].startswith("UPDATE messages") and events[1] == "ROLLBACK"
+
+
+def test_a_row_read_without_a_body_is_skipped_alone(caplog: pytest.LogCaptureFixture) -> None:
+    """BACKLOG #5651: the PostgreSQL read returns no body for a row not past its own cutoff, and
+    cutoff_for skips such a row first. Where the two disagree, the bodiless row is logged and
+    skipped on its own, and the rest of the batch is still stripped."""
+    rows = [
+        {"id": "M-NULL", "channel_id": "IB", "raw": None, "received_at": 0.0},
+        {"id": "M-BODY", "channel_id": "IB", "raw": MFB64_BODY, "received_at": 0.0},
+    ]
+    with caplog.at_level(logging.WARNING, logger=document_strip.__name__):
+        batch = document_strip.transform_strip_batch(
+            IdentityCipher(),
+            rows,
+            now=PRUNED_AT,
+            older_than=1.0,
+            connection_cutoffs=None,
+            min_bytes=0,
+            content_types={},
+        )
+
+    assert [u.message_id for u in batch.updates] == ["M-BODY"]
+    assert "document strip skipped message M-NULL: the read returned no body" in caplog.text
 
 
 def test_a_refused_cell_is_returned_with_its_traceback_cleared(

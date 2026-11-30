@@ -42,15 +42,17 @@ committed when that statement ran. On PostgreSQL and SQL Server, a replay that r
 message's queue rows after that statement and before the batch commits can still have the message
 stripped, and the replay then re-processes the stripped body. On PostgreSQL the UPDATE runs after
 its run's row locks are held, so a replay that held the message row when the lock reached it
-is seen once it commits. A replay that has re-pended the queue row and has not taken the message
-row lock is not, at least when it takes that lock later and when it never takes it. The lock
+is seen once it commits. A replay that has re-pended the queue row, does not hold the message row
+when the lock reaches it, and has not committed when the run's UPDATE takes its snapshot is not
+seen, whether or not it takes the message row lock later. The lock
 applies the UPDATE's guard, so it skips a row that was pruned, whose ``raw`` no longer matches the
 stored cell, or that had a queue row ``pending``/``inflight`` when its statement ran. The UPDATE
 takes only the rows the locks returned, so a skipped row is not written in that pass even if it
 could be written by the time the UPDATE runs, and no row outside the locked set can make the UPDATE
 wait. Each row's lock is its own statement, run after the earlier rows' locks, as each row's own
-UPDATE was before the lock, so each row's wait and guard get that statement's own timeouts and
-snapshot. SQLite's single writer cannot interleave them.
+UPDATE was before BACKLOG #5651, so each row's wait and guard get that statement's own timeouts
+and snapshot. The run's UPDATE is one statement, so a server ``statement_timeout`` covers the
+whole run's hashing and writing. SQLite's single writer cannot interleave them.
 
 A row that fails on its own, in its decrypt or its strip, is logged and skipped, and so is a row
 whose encrypt the key service gives no verdict on (a :class:`~messagefoundry.store.crypto.CipherError`
@@ -521,6 +523,10 @@ def transform_strip_batch(
         if row["received_at"] >= cutoff_for(channel_id, older_than, connection_cutoffs):
             continue  # not past its own (per-connection) window
         stored = row["raw"]
+        if stored is None:
+            # A read and cutoff_for that disagree on whether the row is due; skip only this row.
+            log.warning("document strip skipped message %s: the read returned no body", message_id)
+            continue
         asked += 1
         try:
             raw = open_message_cell(
