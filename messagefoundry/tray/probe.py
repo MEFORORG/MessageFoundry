@@ -199,14 +199,18 @@ def _names_a_coding(response: httpx.Response) -> bool:
 #: few seconds, so a warning per probe would soon rotate the first one out of the small
 #: ``tray.log``; it warns on the 1st, 2nd, 4th, 8th ... discard instead
 #: (:func:`~messagefoundry.log_backoff.is_emission`), with the count, so the first record is never
-#: pushed out by its own repeats. A reply on the same path that names no coding ends that path's
-#: run with one line, so a quiet log does not read as both "recovered" and "still failing".
+#: pushed out by its own repeats. A reply on the same path that names no coding, read whole within
+#: the ceiling, ends that path's run with one line, so a quiet log does not read as both
+#: "recovered" and "still failing". The count is of discards in the run, not consecutive replies:
+#: a reply that neither ends the run nor is discarded falls between two it counts.
 #:
 #: Keyed by path because ``/health`` and ``/ui`` take different routes through a proxy: one that
 #: compresses ``/health``'s JSON passes ``/ui``'s bodiless 303 plain, and a shared run would end
 #: and restart on every tick, warning twice per poll. A bodiless reply that still names a coding
-#: ends nothing, because nothing has shown the proxy stopped encoding. Unlocked: the poller is the
-#: one caller, and a race would cost at most one record.
+#: ends nothing, because nothing has shown the proxy stopped encoding; nor does a plain reply whose
+#: read fails or passes the ceiling, because nothing was read. A single path whose replies
+#: alternate between encoded and plain still ends and restarts its run each time. Unlocked: the
+#: poller is the one caller, and a race would cost at most one record.
 _encoded_reply_runs: dict[str, int] = {}
 
 
@@ -217,7 +221,7 @@ def _log_encoded_reply(path: str) -> None:
     _encoded_reply_runs[path] = run
     if is_emission(run):
         log.warning(
-            "tray probe GET %s: discarded a content-encoded reply unread (%d in a row); the "
+            "tray probe GET %s: discarded a content-encoded reply unread (%d in this run); the "
             "engine compresses nothing, so look for a proxy in front of it that ignores "
             "Accept-Encoding: identity",
             path,
@@ -226,7 +230,8 @@ def _log_encoded_reply(path: str) -> None:
 
 
 def _end_encoded_run(path: str) -> None:
-    """Close ``path``'s run of encoded discards with one line, once a reply on it names no coding."""
+    """Close ``path``'s run of encoded discards with one line, once a reply on it that names no
+    coding has been read whole."""
     run = _encoded_reply_runs.pop(path, 0)
     if run:
         log.warning(
@@ -272,8 +277,6 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
             # Discarded unread, as an oversized body is: the engine compresses nothing.
             _log_encoded_reply(path)
             return response.status_code, None
-        if not _names_a_coding(response):
-            _end_encoded_run(path)
         chunks: list[bytes] = []
         total = 0
         for chunk in response.iter_bytes():
@@ -281,6 +284,8 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
             if total > MAX_PROBE_RESPONSE_BYTES:
                 return response.status_code, None
             chunks.append(chunk)
+        if not _names_a_coding(response):
+            _end_encoded_run(path)
         return response.status_code, b"".join(chunks)
     finally:
         response.close()

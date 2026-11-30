@@ -270,7 +270,7 @@ def test_tray_probe_discards_a_compressed_chunked_reply_that_says_content_length
     # The 1st, 2nd and 4th discard, at WARNING: the 3rd is held back.
     assert [r.levelno for r in records] == [logging.WARNING] * 3
     counts = [r.getMessage().split("reply unread ")[1].split(";")[0] for r in records]
-    assert counts == ["(1 in a row)", "(2 in a row)", "(4 in a row)"]
+    assert counts == ["(1 in this run)", "(2 in this run)", "(4 in this run)"]
     # A reply read with no coding ends the run with one line, and the next discard warns again.
     caplog.clear()
     plain = _Transport(_CountingStream(json.dumps(_HEALTH).encode()), None)
@@ -280,7 +280,7 @@ def test_tray_probe_discards_a_compressed_chunked_reply_that_says_content_length
     ):
         assert probe_health(c) is HealthProbe.OK
         assert probe_health(c) is HealthProbe.OK
-    assert [r.getMessage() for r in caplog.records] == [
+    assert _discard_lines(caplog) == [
         "tray probe GET /health: replies read without a content coding again, after 4 discarded"
     ]
     assert "/health" not in probe_module._encoded_reply_runs
@@ -312,6 +312,7 @@ class _ByPath(httpx.BaseTransport):
 _GZIPPED_HEALTH = (200, {"content-type": "application/json", "content-encoding": "gzip"}, _BOMB)
 _PLAIN_HEALTH = (200, {"content-type": "application/json"}, json.dumps(_HEALTH).encode())
 _PLAIN_UI_303 = (303, {"location": "/ui/login", "content-length": "0"}, b"")
+_GZIPPED_UI = (200, {"content-type": "text/html", "content-encoding": "gzip"}, _BOMB)
 
 
 def _discard_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -322,44 +323,77 @@ def _run_counts(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [line.split("unread ")[1].split(";")[0] for line in _discard_lines(caplog)]
 
 
-def test_a_plain_ui_probe_does_not_end_the_health_discard_run(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("encoded", ["/health", "/ui"])
+def test_a_plain_reply_on_one_path_does_not_end_the_other_paths_run(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, encoded: str
 ) -> None:
-    """The #1577 review's U1: a proxy that gzips ``/health`` passes ``/ui``'s bodiless 303 plain.
-    The poller probes both on every tick, so a run shared across paths ended and restarted each
-    tick: two WARNINGs per poll, and a false recovery line. Each path keeps its own run, so eight
-    ticks warn on the 1st, 2nd, 4th and 8th discard only. Then a genuine ``/health`` recovery ends
-    the run with one line, and the next discard warns again from one (U3)."""
+    """The #1577 review's U1: a proxy that gzips ``/health`` passes ``/ui``'s bodiless 303 plain,
+    or one that gzips only HTML does the reverse. The poller probes both on every tick, so a run
+    shared across paths ended and restarted each tick: two WARNINGs per poll, and a false recovery
+    line. Each path keeps its own run, so eight ticks warn on the 1st, 2nd, 4th and 8th discard
+    only, under the encoded path's name. Then a genuine recovery on that path ends its run with
+    one line, and the next discard warns again from one (U3)."""
     monkeypatch.setattr(probe_module, "MAX_PROBE_RESPONSE_BYTES", _CEILING)
     monkeypatch.setattr(probe_module, "_encoded_reply_runs", {}, raising=False)
-    transport = _ByPath({"/health": _GZIPPED_HEALTH, "/ui": _PLAIN_UI_303})
+    plain = {"/health": _PLAIN_HEALTH, "/ui": _PLAIN_UI_303}
+    gzipped = {"/health": _GZIPPED_HEALTH, "/ui": _GZIPPED_UI}
+    transport = _ByPath({**plain, encoded: gzipped[encoded]})
+    health = HealthProbe.FOREIGN if encoded == "/health" else HealthProbe.OK
     with (
         caplog.at_level(logging.DEBUG, logger="messagefoundry.tray.probe"),
         httpx.Client(base_url="http://127.0.0.1:8765", transport=transport) as c,
     ):
         for _ in range(8):
-            assert probe_health(c) is HealthProbe.FOREIGN
+            assert probe_health(c) is health
             assert probe_ui(c) is UiProbe.ENABLED
         recoveries = [line for line in _discard_lines(caplog) if "again" in line]
-        assert recoveries == [], "a plain /ui reply ended the /health discard run"
+        assert recoveries == [], "a plain reply on one path ended the other path's discard run"
+        assert all(f"GET {encoded}:" in line for line in _discard_lines(caplog))
         assert _run_counts(caplog) == [
-            "(1 in a row)",
-            "(2 in a row)",
-            "(4 in a row)",
-            "(8 in a row)",
+            "(1 in this run)",
+            "(2 in this run)",
+            "(4 in this run)",
+            "(8 in this run)",
         ]
         caplog.clear()
-        transport.replies["/health"] = _PLAIN_HEALTH
+        transport.replies[encoded] = plain[encoded]
         assert probe_health(c) is HealthProbe.OK
         assert probe_ui(c) is UiProbe.ENABLED
         assert _discard_lines(caplog) == [
-            "tray probe GET /health: replies read without a content coding again, after 8 discarded"
+            f"tray probe GET {encoded}: replies read without a content coding again, after 8 "
+            "discarded"
         ]
         caplog.clear()
-        transport.replies["/health"] = _GZIPPED_HEALTH
+        transport.replies[encoded] = gzipped[encoded]
+        probe_health(c)
+        probe_ui(c)
+        assert [r.levelno for r in caplog.records if r.name == "messagefoundry.tray.probe"] == [
+            logging.WARNING
+        ]
+        assert _run_counts(caplog) == ["(1 in this run)"]
+
+
+def test_a_plain_reply_too_large_to_read_does_not_end_the_run(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A plain reply past the ceiling is discarded unread too, so it shows nothing recovered and
+    writes no recovery line; the run goes on counting from where it was."""
+    monkeypatch.setattr(probe_module, "MAX_PROBE_RESPONSE_BYTES", _CEILING)
+    monkeypatch.setattr(probe_module, "_encoded_reply_runs", {}, raising=False)
+    oversized = (200, {"content-type": "application/json"}, b" " * (_CEILING + 1))
+    transport = _ByPath({"/health": _GZIPPED_HEALTH})
+    with (
+        caplog.at_level(logging.DEBUG, logger="messagefoundry.tray.probe"),
+        httpx.Client(base_url="http://127.0.0.1:8765", transport=transport) as c,
+    ):
+        probe_health(c)
+        caplog.clear()
+        transport.replies["/health"] = oversized
         assert probe_health(c) is HealthProbe.FOREIGN
-        assert [r.levelno for r in caplog.records] == [logging.WARNING]
-        assert _run_counts(caplog) == ["(1 in a row)"]
+        assert _discard_lines(caplog) == []
+        transport.replies["/health"] = _GZIPPED_HEALTH
+        probe_health(c)
+    assert _run_counts(caplog) == ["(2 in this run)"]
 
 
 def test_a_bodiless_reply_that_names_a_coding_does_not_end_the_run(
@@ -386,4 +420,4 @@ def test_a_bodiless_reply_that_names_a_coding_does_not_end_the_run(
         probe_health(c)
         assert _discard_lines(caplog) == []
         probe_health(c)
-    assert _run_counts(caplog) == ["(4 in a row)"]
+    assert _run_counts(caplog) == ["(4 in this run)"]
