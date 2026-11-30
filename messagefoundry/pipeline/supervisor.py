@@ -275,6 +275,29 @@ def discover_shard_specs(
 #: The module the pre-flight child runs, and how long (seconds) it may take to load the config.
 _PREFLIGHT_MODULE = _config_preflight.__name__
 PREFLIGHT_SECONDS = 120.0
+#: How long ending the pre-flight child waits for it to exit after the kill.
+_PREFLIGHT_EXIT_WAIT = 5.0
+
+
+async def _end_preflight_child(process: asyncio.subprocess.Process) -> None:
+    """Kill the pre-flight child if it is still running, and reap it.
+
+    The wait is shielded, so a second cancellation arriving during the reap interrupts only this
+    await, not the wait itself. It is bounded, so a refused kill cannot hang the caller."""
+    if process.returncode is None:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass  # it exited between the check and the kill
+        except OSError as exc:  # a refusal, or a handle already gone
+            logger.warning("config pre-flight: could not kill its child process (%s)", exc)
+    try:
+        await asyncio.wait_for(asyncio.shield(process.wait()), timeout=_PREFLIGHT_EXIT_WAIT)
+    except TimeoutError:
+        logger.warning(
+            "config pre-flight: its child process did not exit within %gs of being killed",
+            _PREFLIGHT_EXIT_WAIT,
+        )
 
 
 async def preflight_shard_config(config: str) -> str | None:
@@ -296,12 +319,16 @@ async def preflight_shard_config(config: str) -> str | None:
     try:
         _out, err = await asyncio.wait_for(process.communicate(), timeout=PREFLIGHT_SECONDS)
     except TimeoutError:
-        process.kill()
-        await process.wait()
+        await _end_preflight_child(process)
         return (
             f"config {config!r} did not finish loading under an engine shard's import path "
             f"within {PREFLIGHT_SECONDS:g}s; no engine shard was started"
         )
+    except BaseException:
+        # A cancelled supervise (a stop during start-up) would otherwise leave the child loading
+        # the config on its own, unreaped, after the supervisor has gone (vault BACKLOG #6835).
+        await _end_preflight_child(process)
+        raise
     if process.returncode == 0:
         return None
     lines = [line for line in err.decode("utf-8", "replace").splitlines() if line.strip()]

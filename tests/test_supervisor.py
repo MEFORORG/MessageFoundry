@@ -1588,3 +1588,40 @@ async def test_a_config_whose_helper_sits_beside_it_passes_the_preflight(tmp_pat
     config = _shard_config(tmp_path, "_helper")
     (config / "_helper.py").write_text('NAME = "IB_PREFLIGHT"\n', encoding="utf-8")
     assert await preflight_shard_config(str(config)) is None
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_preflight_kills_and_reaps_its_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Vault BACKLOG #6835: a supervise cancelled while the pre-flight child loads the config must
+    not leave that child running, or unreaped, behind it."""
+    started: list[asyncio.subprocess.Process] = []
+    real_exec = asyncio.create_subprocess_exec
+
+    async def _capture(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        process = await real_exec(*args, **kwargs)
+        started.append(process)
+        return process
+
+    # A child that would outlive the test by far if nothing ended it; `-c` ignores the trailing
+    # config argument the pre-flight appends.
+    monkeypatch.setattr(
+        supervisor_mod,
+        "python_child_argv",
+        lambda _module: [sys.executable, "-c", "import time; time.sleep(120)"],
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _capture)
+    task = asyncio.create_task(preflight_shard_config("unused-config"))
+    try:
+        await until(lambda: bool(started), "the pre-flight child started", timeout=30.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(started) == 1
+        assert started[0].returncode is not None  # killed AND reaped before the cancel propagated
+    finally:
+        for process in started:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
