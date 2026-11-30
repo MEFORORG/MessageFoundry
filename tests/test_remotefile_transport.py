@@ -1477,6 +1477,15 @@ def test_ftps_connect_passes_context(monkeypatch: pytest.MonkeyPatch) -> None:
 # exchange) and ``FTP.voidcmd`` (the PBSZ and PROT replies) are replaced; the TLS wrap is the code
 # under test.
 
+#: Every socket wait in these loopback tests, on both ends, and the server thread's join. It only
+#: bounds a hang, so it is sized for the runner, not for the handshake, which takes about 30 ms.
+#: At 5 seconds the control handshake timed out on Windows CI runners while tests on the other
+#: xdist workers, normally under 0.1 s, took 2.5 to 4.5 s at the same moment: a runner-wide stall,
+#: not a fault in the session reuse, which only the data handshake reaches. The failing runs took
+#: 5.3 to 8.8 s in all (vault BACKLOG #8687). A real hang costs at most one wait then the join,
+#: 2 x 20 = 40 s, so it still fails inside the 60 s pytest-timeout of the Linux legs.
+_LOOPBACK_IO_TIMEOUT = 20.0
+
 
 class _LoopbackTlsServer:
     """Accepts ``count`` connections on loopback, completes a TLS handshake on each (on a fresh
@@ -1516,7 +1525,7 @@ class _LoopbackTlsServer:
         self.error: Exception | None = None
         self.finished = False
         self._listener = socket.create_server(("127.0.0.1", 0))
-        self._listener.settimeout(5)
+        self._listener.settimeout(_LOOPBACK_IO_TIMEOUT)
         self.address = self._listener.getsockname()[:2]
         self._thread = threading.Thread(target=self._serve, daemon=True)
 
@@ -1528,7 +1537,7 @@ class _LoopbackTlsServer:
         for sock in self.clients:
             sock.close()
         self._listener.close()
-        self._thread.join(5)
+        self._thread.join(_LOOPBACK_IO_TIMEOUT)
         self.finished = not self._thread.is_alive()
 
     def _serve(self) -> None:
@@ -1536,7 +1545,7 @@ class _LoopbackTlsServer:
         try:
             for _ in range(self._count):
                 raw, _peer = self._listener.accept()
-                raw.settimeout(5)
+                raw.settimeout(_LOOPBACK_IO_TIMEOUT)
                 held.append(raw)
                 if self._garbage:
                     raw.sendall(b"421 not a TLS server\r\n" * 4)
@@ -1569,7 +1578,8 @@ def _ftps_over_loopback(
     to ``server.clients``."""
     context = _ftps_ssl_context({"host": "localhost", "tls_ca_file": str(server.ca_file)})
     control = context.wrap_socket(
-        socket.create_connection(server.address, timeout=5), server_hostname="localhost"
+        socket.create_connection(server.address, timeout=_LOOPBACK_IO_TIMEOUT),
+        server_hostname="localhost",
     )
     server.clients.append(control)
     assert control.recv(1) == b"x"  # a reply on the control channel, as the login's would be
@@ -1577,12 +1587,14 @@ def _ftps_over_loopback(
     def _raw_transfer(
         self: ftplib.FTP, cmd: str, rest: int | str | None = None
     ) -> tuple[Any, None]:
-        server.clients.append(socket.create_connection(data_address or server.address, timeout=5))
+        server.clients.append(
+            socket.create_connection(data_address or server.address, timeout=_LOOPBACK_IO_TIMEOUT)
+        )
         return server.clients[-1], None
 
     monkeypatch.setattr(ftplib.FTP, "voidcmd", lambda self, cmd: "200 ok")
     monkeypatch.setattr(ftplib.FTP, "ntransfercmd", _raw_transfer)
-    ftp = cls(context=context, timeout=5)
+    ftp = cls(context=context, timeout=_LOOPBACK_IO_TIMEOUT)
     ftp.sock = control
     ftp.host = "localhost"
     ftp.prot_p()
