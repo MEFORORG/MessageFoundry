@@ -762,8 +762,9 @@ class CipherError(Exception):
     #: The non-secret id of the key the refused value's marker names, when the cipher read one of
     #: the shape it writes, else ``None`` (BACKLOG #5523 items 6 and 15). In-process, the key
     #: fingerprint; under Vault Transit, the key name and the ``vault:v<N>`` version. A caller that
-    #: logs only the class name can log this too, so a key not supplied, a retired version and a
-    #: corrupt value read apart. Never ciphertext or plaintext. A planted value of that shape can
+    #: logs only the class name can log this too. It names the key, not why the open failed: under
+    #: Vault Transit a policy denial, a deleted key, a key-version refusal and a corrupt value can
+    #: share a class and key id. Never ciphertext or plaintext. A planted value of that shape can
     #: name a key that does not exist.
     key_id: str | None = None
 

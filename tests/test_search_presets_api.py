@@ -829,6 +829,113 @@ async def test_a_transit_key_version_refusal_on_the_criteria_still_alerts(
     assert _refusal_alerts(caplog) == [f"the layered search refused preset {pid[:12]}: CipherError"]
 
 
+async def test_a_decrypt_only_transit_refusal_reads_like_a_key_version_one_and_a_re_save_replaces(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """BACKLOG #5523, Lander hold H4: this pins a documented limit, so it passes before the change
+    that added it too; it is not a red. It proves what docs/SECURITY.md says under "What clears a
+    423". The real ``TransitCipher`` takes real hvac errors from a fake Vault client that refuses
+    only to decrypt. A 403, the key service's refusal, and a 400 key-version refusal give the same
+    log line and 423 text, ids apart. A re-save during that 403 answers 200 and replaces the good
+    sealed criteria, so they do not open again. Controls: each preset recalls with 200 first, the
+    refusals themselves change no stored cell, and the preset not re-saved opens again as it was."""
+    pytest.importorskip("psutil")
+    pytest.importorskip("hvac", reason="the Transit cipher needs the [vault] extra")
+    from messagefoundry.api import create_app
+    from messagefoundry.store.crypto_transit import TransitCipher
+    from tests.test_crypto_transit import _KEY_NAME, _FakeClient, _FakeTransit
+
+    class _DecryptRefusing(_FakeTransit):
+        refusal: BaseException | None = None
+
+        def decrypt_data(self, **kw: Any) -> dict[str, Any]:
+            if self.refusal is not None:
+                raise self.refusal
+            return super().decrypt_data(**kw)
+
+    transit = _DecryptRefusing()
+    cipher = TransitCipher(_FakeClient(transit), _KEY_NAME)
+    store = await MessageStore.open(
+        tmp_path / "t.db", cipher=cipher, audit_mac_fn=cipher.audit_mac_fn()
+    )
+    sealed = Engine(
+        store, poll_interval=0.02, egress_settings=EgressSettings(deny_by_default=False)
+    )
+
+    async def _cells() -> dict[str, str]:
+        cur = await store._db.execute("SELECT id, criteria FROM search_presets")
+        return {str(row["id"]): str(row["criteria"]) for row in await cur.fetchall()}
+
+    async def _content(pid: str, owner_user_id: str) -> object:
+        preset = await store.get_search_preset(preset_id=pid, owner_user_id=owner_user_id)
+        assert preset is not None
+        return json.loads(preset["criteria"])["content"]
+
+    try:
+        service = await _user(sealed, Role.OPERATOR, "op")
+        me = await service.store.get_user_by_username("op")
+        assert me is not None
+        transport = httpx.ASGITransport(app=create_app(sealed, auth=service))
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+            h = await _login(c, "op")
+
+            async def _save(name: str, content: str) -> dict[str, Any]:
+                r = await c.post(
+                    "/search/presets",
+                    json={"name": name, "criteria": {"content": content}},
+                    headers=h,
+                )
+                assert r.status_code == 200, r.text
+                return dict(r.json())
+
+            # One preset for each reply: the route logs a preset's refusal once per interval.
+            replies = ("403", "400-key-version")
+            pids = {reply: str((await _save(reply, "SYNTH-OLD"))["id"]) for reply in replies}
+            caplog.set_level(logging.WARNING)
+            answers: dict[str, tuple[str, list[tuple[int, str]]]] = {}
+            before = await _cells()
+            for reply, pid in pids.items():
+                transit.refusal = None
+                r = await c.get("/search/layered", params={"presets": pid}, headers=h)
+                assert r.status_code == 200, r.text  # control: it recalls while Vault decrypts
+                caplog.clear()
+                transit.refusal = _transit_decrypt_failure(reply).__cause__
+                r = await c.get("/search/layered", params={"presets": pid}, headers=h)
+                assert r.status_code == 423, r.text
+                assert pid in r.json()["detail"]
+                logged = [
+                    (rec.levelno, rec.getMessage().replace(pid, "<id>"))
+                    for rec in _layered_refusal_log(caplog)
+                ]
+                answers[reply] = (r.json()["detail"].replace(pid, "<id>"), logged)
+            assert answers["403"] == answers["400-key-version"]
+            assert answers["403"][1] == [
+                (
+                    logging.ERROR,
+                    f"layered search refused preset <id>: CipherError (key {_KEY_NAME}:vault:v1)",
+                )
+            ]
+            assert await _cells() == before  # control: the refusals changed no stored cell
+
+            denied, untouched = pids["403"], pids["400-key-version"]
+            assert all(cell.startswith("mfenc:v3:vault:v1:") for cell in before.values())
+            transit.refusal = _transit_decrypt_failure("403").__cause__
+            r = await c.get("/search/layered", params={"presets": denied}, headers=h)
+            assert r.status_code == 423, r.text  # the key service still refuses to decrypt
+            replaced = await _save("403", "SYNTH-NEW")
+            assert replaced == {"id": denied, "name": "403", "status": "replaced"}
+        after = await _cells()
+        assert after.keys() == before.keys()
+        assert after[denied].startswith("mfenc:v3:vault:v1:")  # sealed by the Vault that denied
+        assert before[denied] not in after.values()  # the good sealed cell is gone
+        assert after[untouched] == before[untouched]
+        transit.refusal = None  # the key service answers again
+        assert await _content(denied, me.id) == "SYNTH-NEW"
+        assert await _content(untouched, me.id) == "SYNTH-OLD"  # left as it was, it opens again
+    finally:
+        await sealed.stop()
+
+
 async def test_a_transit_tag_refusal_on_the_criteria_is_an_audited_integrity_refusal(
     engine: Engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

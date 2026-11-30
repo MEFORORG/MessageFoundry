@@ -5152,20 +5152,26 @@ in its detail. A refusal of the composed layers writes no such row. The write is
 failed write does not change the answer, and it is logged at ERROR. The route's refusal log lines
 name the preset id as sent too, and so does the 423 or 503 answer.
 
-What clears a 423 on a stored preset depends on its cause, which the log line names:
+What clears a 423 on a stored preset depends on its cause. The log line names an error class, and a
+key id where the cipher read one, which does not always tell these causes apart. Under Vault
+Transit, a key-service refusal and a Vault 400 that refuses the value, such as a key-version
+refusal, can write the same `CipherError` line and the same 423 text. Find out from the key service
+which one it was, for example from Vault's audit log, before you re-save or delete the preset:
 
 - **A missing key**, where the log says the store opened with no key or names a key the store does
   not hold: configure that key in `[store]` first. Do not re-save the preset while the store has
   no key. With `[security].audit_all_authorization_decisions = false`, that re-save answers 500 but stores the new
   criteria unsealed, and once the key is back the store refuses that cell.
 - **A key-service refusal**, such as a Vault 403 or 504: restore the engine's access to the key
-  service, and do not delete the preset. The preset opens again once the key service answers.
-  Re-saving it meanwhile answers 500.
+  service, and do not re-save or delete the preset. Left as it is, the preset opens again once the
+  key service answers. A re-save meanwhile can succeed: where the key service refuses only to
+  decrypt, as a Vault policy can, it answers 200 and replaces the stored criteria.
 - **Anything else**: investigate the cause first, then re-save the preset under the same name
   (`POST /search/presets`), which rewrites its criteria under the same id, or delete it.
 
-`DELETE /search/presets/{id}` takes only an id of the shape the store writes, so a preset with any
-other id is cleared by re-saving it.
+`DELETE /search/presets/{id}` takes only an id of the shape the store writes, so it cannot delete a
+preset with any other id. Re-save such a preset only under **Anything else** above, after you
+investigate the cause.
 
 The store refuses criteria it never writes: a NULL, empty or non-text cell, a sealed one that opens
 to an empty string, and text that is not a JSON object naming `target` and `limit`. Each is drift.
@@ -5198,9 +5204,12 @@ answers. The route's own alert, under either subject, names a
 12-character prefix of a preset id of the shape the store writes, else the fixed token
 `<non-conforming id>`, and no key. The route's audit row and log lines, listed above, name the id unmasked. On
 a store a key wrote and that is reopened with no key, the keyed audit chain refuses the route's
-row. With `[security].audit_all_authorization_decisions = false`, the only records are then the route's ERROR
-lines and the alert. With the default, `true`, the grant's own audit write fails first: the
-request answers 500, with no refusal line and no alert.
+row. With `[security].audit_all_authorization_decisions = false`, the only records are then the
+route's ERROR lines and the alert. With the default, `true`, the grant's own audit write fails
+first: the request answers 500, with no refusal line and no alert. Under Vault Transit with the
+default `[security].audit_all_authorization_decisions = true`, a failure that also stops the audit
+MAC, at least a Vault outage or a refused token, fails the grant's own audit write first: the
+request answers 500, with no refusal line, row or alert.
 
 At least these are rate-limited, best effort, in memory per engine process: the store's WARNING,
 alert and `integrity.preset_tag_failed` row, and the route's refusal logs and alert. The route

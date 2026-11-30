@@ -15,13 +15,23 @@
   the cipher read from the value; the alert does not. A muted repeat of a refusal log line
   is counted in the next one. Only a key-service failure the cipher reads as unavailable answers
   503; other key-service failures, at least a Vault 401, 403, 404 or 504, answer 423. A failure
-  that `gave_no_verdict()` recognises as the key service's raises no alert. What clears a 423
-  depends on its cause. A missing key: configure it first, and do not re-save the preset while the
-  store has no key. A key-service refusal: restore access to the key service, and do not delete the
-  preset; it opens again once the service answers. Anything else: investigate, then re-save the
-  preset under the same name, or delete it. `DELETE /search/presets/{id}` takes only an id of the
-  shape the store writes, so a preset with any other id is cleared by re-saving it.
-  (`BACKLOG #5523`)
+  that `gave_no_verdict()` recognises as the key service's raises no alert. Under Vault Transit
+  with the default `[security].audit_all_authorization_decisions = true`, a failure that also stops
+  the audit MAC, at least a Vault outage or a refused token, fails the grant's own audit write
+  first: the request answers 500, with no refusal line, row or alert. What clears a 423 on a stored
+  preset depends on its cause. The log line names an error class, and a key id where the cipher
+  read one, which does not always tell these causes apart. Under Vault Transit, a key-service
+  refusal and a Vault 400 that refuses the value, such as a key-version refusal, can write the same
+  `CipherError` line and the same 423 text. Find out from the key service which one it was, for
+  example from Vault's audit log, before you re-save or delete the preset. A missing key: configure
+  it first, and do not re-save the preset while the store has no key. A key-service refusal:
+  restore access to the key service, and do not re-save or delete the preset. Left as it is, the
+  preset opens again once the key service answers. A re-save meanwhile can succeed: where the key
+  service refuses only to decrypt, as a Vault policy can, it answers 200 and replaces the stored
+  criteria. Anything else: investigate, then re-save the preset under the same name, or delete it.
+  `DELETE /search/presets/{id}` takes only an id of the shape the store writes, so it cannot
+  delete a preset with any other id. Re-save such a preset only in the "Anything else" case above,
+  after you investigate the cause. (`BACKLOG #5523`)
 - **A tag-failed row names a store-shaped row id whole.** The store's `integrity.*_tag_failed`
   rows, for messages and presets, name a row id of the shape the store writes (32 lowercase hex
   characters) whole rather than by a 12-character prefix, so a preset's row links to the route's

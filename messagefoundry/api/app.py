@@ -10904,14 +10904,14 @@ def create_app(
                 # preset, cause and failure class per interval. Transit's AEAD refusal of
                 # a cell planted across owners is a CellTagError above (BACKLOG #5650). The outage
                 # above is a WARNING: it says nothing about the cell. The record names the key id
-                # the cipher read from the value, where it did (items 6 and 15), so a key not
-                # supplied, a retired version and a corrupt value read apart; it is alerted too
-                # (items 2 and 14), since the store raises no alert for it, unless it is an AAD
-                # the code built wrong: a defect, not a cell, so it is logged and not paged. Nor
-                # is a failure gave_no_verdict() reads as the key service's, at least a Vault 401,
-                # 403, 404 or 504: it still answers 423, logs and audits, but says nothing about
-                # the cell, so it raises no integrity alert. Only a failure the cipher raises as
-                # CipherUnavailableError answers the 503 above.
+                # the cipher read from the value, where it did (items 6 and 15), not why the open
+                # failed: under Vault Transit a 403 and a 400 on the value can log the same line;
+                # it is alerted too (items 2 and 14), since the store raises no alert for it,
+                # unless it is an AAD the code built wrong: a defect, not a cell, so it is logged
+                # and not paged. Nor is a failure gave_no_verdict() reads as the key service's, at
+                # least a Vault 401, 403, 404 or 504: it still answers 423, logs and audits, but
+                # says nothing about the cell, so it raises no integrity alert. Only a failure the
+                # cipher raises as CipherUnavailableError answers the 503 above.
                 cause, key_id = type(exc).__name__, exc.key_id
                 keyless = isinstance(exc, KeylessSealedCellError)
                 if not isinstance(exc, AADComponentError) and not gave_no_verdict(exc):
