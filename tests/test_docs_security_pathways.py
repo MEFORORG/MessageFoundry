@@ -2236,14 +2236,21 @@ def test_the_sixth_sweep_states_both_adr_0197_locks_in_the_lock_prose() -> None:
         "Only a callback whose cookie names no live step-up flow charges limiter 2",
         "Only the second-step lock refuses the code leg.",
         "Three of the four can end a lock that is still live",
-        "The successful-login write can end a live **sign-in** lock only",
         "it clears only its own counter's lock, and only once that lock has lapsed",
-        "a sign-in reaches the successful-login write under a live sign-in lock only as a combined",
         "the sign-in lock on any account except a local one with TOTP enrolled",
         "Only the second-step lock refuses those last two legs",
         "turns it into a **429** that re-renders the step-up page",
     ):
         assert token in text, f"docs/SECURITY.md must state {token!r} (BACKLOG #1133, #2293)."
+    # BACKLOG #8242: both sentences were false, since the local sign-in's no-compare clear can end a
+    # live second-step lock and a password-only sign-in also reaches it; they were deleted.
+    for retired in (
+        "The successful-login write can end a live **sign-in** lock only",
+        "a sign-in reaches the successful-login write under a live sign-in lock only as a combined",
+    ):
+        assert retired not in text, (
+            f"docs/SECURITY.md says {retired!r} again; the code contradicts it."
+        )
 
     # BACKLOG #2293 item a: POST /ui/reauth/oidc among the routes that send no Retry-After.
     none_clause = text.split("`POST /ui/mfa` (control 3);", 1)[1].split("carry none.", 1)[0]

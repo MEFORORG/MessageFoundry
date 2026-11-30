@@ -7842,20 +7842,18 @@ attacker otherwise: across all three store backends **at least** four writes cle
 atomic failed-attempt write (`increment_login_failure`, one counter's **already lapsed** lock), and
 `clear_lockout`, the offline unlock's write below (both locks). The login-time rehash writes the
 hash alone and clears nothing. Three of the four can end a lock that is still live. `set_password`
-and that offline unlock can end either lock. The successful-login write can end a live **sign-in**
-lock only. The failed-attempt write runs under a live lock too, but it clears only its own counter's
-lock, and only once that lock has lapsed. Control 1 refuses a password-only sign-in before any
-credential is verified, so a sign-in reaches the successful-login write under a live sign-in lock
-only as a combined sign-in with both factors right. A session holder reaches it too, with a good
+and that offline unlock can end either lock. The failed-attempt write runs under a live lock too, but
+it clears only its own counter's lock, and only once that lock has lapsed. A session holder reaches
+the successful-login write with a good
 TOTP or recovery code (`verify_mfa`) or a good passkey assertion (`finish_webauthn_assertion`),
 because the sign-in lock refuses neither leg. Each success makes that write only while the row
 still holds what its re-read saw before the stamp, so a lock or failure committed since is kept:
 the code leg's from `_mfa_verified_after_rotation` (BACKLOG #5782), the passkey leg's since
 BACKLOG #8289 item 28. A live second-step lock refuses every sign-in and both of those legs
 before their proof; one committed after either leg's re-read is kept by that compare, and that
-leg's success still completes. This holds for those two second-factor legs only. A combined local
-sign-in's clear (`_login_local`) still clears both locks with no compare, so a second-step lock
-committed after its lock check, at least by another engine shard, can be erased. A good
+leg's success still completes. At least the local sign-in path's clear (`_login_local`) clears both
+locks with no compare, so a second-step lock committed after its read, for example by another
+engine shard, can be erased. A good
 password re-proof or IdP step-up clears neither lock: the re-auth leg's clear is
 decided only with neither lock live and written only while the row still holds what the proof
 read, so a lock set after the proof is kept (BACKLOG #5900, under
