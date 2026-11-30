@@ -448,7 +448,17 @@ def _check_mfa_gate(
 ) -> tuple[tuple[str, ...], str | None]:
     """Enforce the amr/acr MFA gate (BACKLOG #99(g)); return the observed ``(amr, acr)``."""
     raw_amr = claims.get("amr")
-    amr = tuple(v for v in raw_amr if isinstance(v, str)) if isinstance(raw_amr, list) else ()
+    # OIDC Core 2 gives ``amr`` as a JSON array of strings. One of any other shape, or an array
+    # carrying a non-string element, is read as no ``amr`` at all, rather than as the strings left
+    # once the stray part is dropped (BACKLOG #8370). So it satisfies no gate arm, grants no
+    # callback-floor exemption, and the audit row records none, gate on or off. It is not refused
+    # outright: with the gate off the engine requires no ``amr``, and with the gate on a token whose
+    # only MFA indication sat in it meets the gate's own refusal below.
+    amr: tuple[str, ...] = (
+        tuple(raw_amr)
+        if isinstance(raw_amr, list) and all(isinstance(v, str) for v in raw_amr)
+        else ()
+    )
     acr = claims.get("acr")
     acr_str = acr if isinstance(acr, str) else None
 

@@ -529,6 +529,92 @@ def test_a_malformed_aud_is_refused_even_when_it_names_our_client(
     assert str(exc.value) == "aud is malformed"
 
 
+@pytest.mark.parametrize(
+    "aud",
+    [
+        pytest.param(5, id="number"),
+        pytest.param(None, id="null"),
+        pytest.param({"aud": "mefor-console"}, id="dict"),
+        pytest.param([], id="empty-array"),
+        pytest.param(_ABSENT, id="absent"),
+    ],
+)
+def test_an_aud_of_another_type_empty_or_absent_gets_the_membership_detail(
+    rsa_key: rsa.RSAPrivateKey, aud: Any
+) -> None:
+    """BACKLOG #8370 item 6: a PIN of the shipped detail text, which is program output, so that
+    changing it is a decision rather than a side effect. It does not say the text is right: these
+    shapes are refused as claim_aud with the membership detail, not the "aud is malformed" detail the
+    array-element check gives. The reason slug is what the browser layer and the audit row carry."""
+    claims = _good_claims()
+    if aud is _ABSENT:
+        del claims["aud"]
+    else:
+        claims["aud"] = aud
+    jws = _mint(rsa_key, "k1", claims)
+    with pytest.raises(oidc.ClaimsError) as exc:
+        oidc.validate_id_token(jws, _policy(), _cache_for(rsa_key), clock=lambda: 1_000_100)
+    assert exc.value.reason == "claim_aud"
+    assert str(exc.value) == "aud does not contain the client_id"
+
+
+# --- claims: a malformed amr is read as none, not as its string elements (BACKLOG #8370 item 7) ----
+
+_MALFORMED_AMRS = [
+    pytest.param(["mfa", 5], id="number-element"),
+    pytest.param(["mfa", None], id="null-element"),
+    pytest.param(["mfa", True], id="bool-element"),
+    pytest.param(["mfa", ["x"]], id="nested-array-element"),
+    pytest.param(["mfa", {"a": 1}], id="object-element"),
+    pytest.param("mfa", id="bare-string"),
+    pytest.param(None, id="null"),
+    pytest.param({"mfa": True}, id="object"),
+    pytest.param(7, id="number"),
+]
+
+
+@pytest.mark.parametrize("amr", _MALFORMED_AMRS)
+def test_a_malformed_amr_does_not_satisfy_the_mfa_gate(
+    rsa_key: rsa.RSAPrivateKey, amr: Any
+) -> None:
+    """Each array also carries ``mfa``, the default accepted value, so only the malformed part tells
+    it from a passing token. Before BACKLOG #8370 the stray element was dropped and the token signed
+    in as MFA-verified; the non-array shapes were already read as none and refused here."""
+    jws = _mint(rsa_key, "k1", _good_claims(amr=amr))
+    with pytest.raises(oidc.ClaimsError) as exc:
+        oidc.validate_id_token(jws, _policy(), _cache_for(rsa_key), clock=lambda: 1_000_100)
+    assert exc.value.reason == "mfa_claim_missing"
+
+
+@pytest.mark.parametrize("amr", _MALFORMED_AMRS)
+def test_a_malformed_amr_is_observed_as_none_with_the_gate_off_or_met_by_acr(
+    rsa_key: rsa.RSAPrivateKey, amr: Any
+) -> None:
+    """Where the token signs in without its amr, the principal carries no amr, so the audit row and
+    the callback-floor exemption read none of the malformed claim's strings. Before BACKLOG #8370
+    they read ``("mfa",)`` from the element cases."""
+    claims = _good_claims(amr=amr, acr="phr")
+    jws = _mint(rsa_key, "k1", claims)
+    gate_off = _policy(require_mfa_claim=False)
+    met_by_acr = _policy(required_acr_values=["phr"])
+    for policy in (gate_off, met_by_acr):
+        principal = oidc.validate_id_token(
+            jws, policy, _cache_for(rsa_key), clock=lambda: 1_000_100
+        )
+        assert principal.amr == ()
+
+
+def test_a_well_formed_amr_is_still_observed_whole(rsa_key: rsa.RSAPrivateKey) -> None:
+    """Negative control: an array of strings passes the gate and is carried as sent, a blank
+    element included, so the shape test does not read a good amr as none."""
+    for amr in (["pwd", "mfa"], ["mfa", ""]):
+        jws = _mint(rsa_key, "k1", _good_claims(amr=amr))
+        principal = oidc.validate_id_token(
+            jws, _policy(), _cache_for(rsa_key), clock=lambda: 1_000_100
+        )
+        assert principal.amr == tuple(amr)
+
+
 # --- claims: a malformed nonce rejects as an audited ClaimsError, not a 500 (BACKLOG #1016) ---------
 #
 # The malformed-aud half of #1016 is test_a_malformed_aud_is_refused_even_when_it_names_our_client
