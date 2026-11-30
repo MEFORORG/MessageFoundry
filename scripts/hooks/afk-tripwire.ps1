@@ -54,12 +54,15 @@
     readings this hook made before the newer rule came in, and what it finds is written as before.
     Only if it finds nothing, and the command holds both `$` and `'`, does a second search run with
     the newer rule. So a command that has both an act the first search finds and one only the newer
-    rule sees may list only the first; and neither search sees an act that needs one rule outside a
-    nested body and the other inside it. The order is there for the hook's time limit: hits are
-    written only once all parsing ends, so reading the newer rule too could lose an act the first
-    search found. A timeout can still stop either search. Stopping the first loses what it would
-    have found, as it always did. Stopping the second loses what the newer rule would have found,
-    on a command where the older readings had found nothing to record.
+    rule sees may list only the first. Any hit stops the second search, even a mention misread as an
+    act, so the list can hold only that mention. And neither search sees an act that needs one rule
+    outside a nested body and the other inside it. The order is there for the hook's time limit:
+    hits are written only once all parsing ends, so reading the newer rule too could lose an act the
+    first search found. A timeout can still stop either search. Stopping the first loses what it
+    would have found, as it always did. Stopping the second loses what the newer rule would have
+    found, on a command where the older readings had found nothing to record. Stopping either also
+    loses what the dispatcher writes only after its last guard: a kept ask or allow, other guards'
+    contexts, and the failure notice or exit code for a guard that failed open.
 
     WHAT IT DOES NOT SEE (SAIDS section 9: a rule is not a control until something enforces it).
     A script file that runs one of these acts, an alias or variable that spells the command, git
