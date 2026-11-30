@@ -100,7 +100,6 @@ from tests._log_absence import assert_capture_sees
 from tests.test_ad_user_account_control import _InverseSink
 from tests.test_alert_sinks import _drain, _RecordingTransport
 from tests.test_approval_requester_recheck import _Sink
-from tests.test_shape_error_callers_6720 import _sqlite_error
 from tests.test_user_seal import _raw_for
 
 PW = "Sup3rSecret!!"
@@ -6490,18 +6489,24 @@ def _refuse_first(
 
 
 def _refuse_every_append(
-    monkeypatch: pytest.MonkeyPatch, store: MessageStore, action: str
+    monkeypatch: pytest.MonkeyPatch,
+    store: MessageStore,
+    action: str,
+    *,
+    refusal: Callable[[], Exception] = lambda: sqlite3.OperationalError(
+        "synthetic: disk I/O error"
+    ),
 ) -> list[str]:
     """Make the store refuse every ``action`` row, in a write's transaction and through
-    ``record_audit`` alike, since both append through ``_append_audit_row``. Returns the actor of
-    each refused append, in order."""
+    ``record_audit`` alike, since both append through ``_append_audit_row``, raising what
+    ``refusal`` builds. Returns the actor of each refused append, in order."""
     real = store._append_audit_row
     refused: list[str] = []
 
     async def failing(name: str, **kwargs: Any) -> Any:
         if name == action:
             refused.append(kwargs["actor"])
-            raise sqlite3.OperationalError("synthetic: disk I/O error")
+            raise refusal()
         return await real(name, **kwargs)
 
     monkeypatch.setattr(store, "_append_audit_row", failing)
@@ -6631,9 +6636,23 @@ async def test_a_revocation_row_refused_twice_still_ends_the_sessions_and_pages(
 def _shape_error() -> sqlite3.OperationalError:
     """A real SQLite store-shape error: the generic ``SQLITE_ERROR`` code with a missing-table
     message, which ``is_store_shape_error`` counts."""
-    exc = _sqlite_error("SELECT 1 FROM no_such_audit_table")
+    conn = sqlite3.connect(":memory:")
+    try:
+        with pytest.raises(sqlite3.OperationalError) as info:
+            conn.execute("SELECT 1 FROM no_such_audit_table")
+    finally:
+        conn.close()
+    exc = info.value
     assert is_store_shape_error(exc), str(exc)  # control: it is a shape error
     return exc
+
+
+class _PermissionDenied(RuntimeError):
+    """A server driver's permission denial on ``audit_log``: SQLSTATE 42501, which
+    ``is_store_shape_error`` counts through its SQLSTATE arm. A ``RuntimeError``, so a refusal
+    ``audit_write_errors`` names, as a server driver's own error is."""
+
+    sqlstate = "42501"
 
 
 def test_a_store_shape_error_is_a_refusal_not_a_held_write_error() -> None:
@@ -6643,19 +6662,27 @@ def test_a_store_shape_error_is_a_refusal_not_a_held_write_error() -> None:
     engine role lacks INSERT on ``audit_log``, it would end the reconcile pass at its first
     revocation. RED if ``or is_store_shape_error(exc)`` is added to ``_is_held_write_error``. The
     controls: a defect and an unnamed class are held, a plain refusal is not, and the same shape
-    error is a revoke defect."""
-    exc = _shape_error()
-    assert service_module._is_revoke_defect(exc)  # control: the other classifier differs
-    assert not service_module._is_held_write_error(exc), (
-        "a store-shape error is held, so a refused audit row would end the reconcile pass"
-    )
+    error is a revoke defect. Both arms of ``is_store_shape_error``: SQLite's schema-step error,
+    and a server's SQLSTATE 42501 permission denial, the case the ruling named."""
+    for exc in (_shape_error(), _PermissionDenied("synthetic: permission denied for audit_log")):
+        assert is_store_shape_error(exc), exc  # control: it is a shape error
+        assert service_module._is_revoke_defect(exc)  # control: the other classifier differs
+        assert not service_module._is_held_write_error(exc), (
+            f"a store-shape error ({type(exc).__name__}) is held, so a refused audit row would "
+            "end the reconcile pass"
+        )
     assert service_module._is_held_write_error(sqlite3.ProgrammingError("synthetic"))
     assert service_module._is_held_write_error(TypeError("synthetic"))
     assert not service_module._is_held_write_error(sqlite3.OperationalError("synthetic: disk I/O"))
 
 
+@pytest.mark.parametrize(
+    "refusal",
+    [_shape_error, lambda: _PermissionDenied("synthetic: permission denied for audit_log")],
+    ids=["sqlite-schema", "sqlstate-42501"],
+)
 async def test_a_revocation_row_refused_with_a_shape_error_still_revokes_every_account(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, refusal: Callable[[], Exception]
 ) -> None:
     """Vault BACKLOG #8221 item 22, closing step 3. Every ``auth.ad_session_revoked`` append raises
     a store-shape error, as a store whose engine role cannot insert into ``audit_log`` would. The
@@ -6673,16 +6700,9 @@ async def test_a_revocation_row_refused_with_a_shape_error_still_revokes_every_a
         await service.initialize()
         tokens = [await _signed_in_ad_user(service, store, n) for n in ("jdoe", "asmith")]
         notifier.sent.clear()
-        real = store._append_audit_row
-        refused: list[str] = []
-
-        async def shape_refused(name: str, **kwargs: Any) -> Any:
-            if name == "auth.ad_session_revoked":
-                refused.append(kwargs["actor"])
-                raise _shape_error()
-            return await real(name, **kwargs)
-
-        monkeypatch.setattr(store, "_append_audit_row", shape_refused)
+        refused = _refuse_every_append(
+            monkeypatch, store, "auth.ad_session_revoked", refusal=refusal
+        )
         ldap.present.clear()
         plan = await service.reconcile_directory_sessions()
         assert sorted(refused) == ["asmith", "asmith", "jdoe", "jdoe"]
@@ -6691,6 +6711,19 @@ async def test_a_revocation_row_refused_with_a_shape_error_still_revokes_every_a
         assert sorted(e.username for e in notifier.sent) == ["asmith", "jdoe"]
         assert sorted(r.username for r in plan.revocations) == ["asmith", "jdoe"]
         assert plan.audit_refused == ("auth.ad_session_revoked",) * 2
+        sink = _Sink()
+        _alert_reconcile_plan(plan, service, sink)
+        assert sorted(e[1] for e in sink.events if e[0] == "ad_session_revoked") == [
+            "asmith",
+            "jdoe",
+        ]
+        assert [e for e in sink.events if e[0] == "audit_write_failed"] == [
+            (
+                "audit_write_failed",
+                "directory-reconciler:auth.ad_session_revoked",
+                {"action": "auth.ad_session_revoked"},
+            )
+        ]
     finally:
         await store.close()
 

@@ -729,9 +729,10 @@ class AlertSink(Protocol):
         step-up return's audit budget uses ``step_up_return:audit_budget:<action>`` when its
         all-callers backstop stops a row, at most once a window per action (BACKLOG #3965); that
         row was shed by the budget, not refused by the store. The directory reconciler uses
-        ``directory-reconciler:<action>`` for a row a completed pass could not write and noted,
-        once per action per pass (BACKLOG #3018 step 2); at least some of a pass's rows are
-        written softly and never noted (``ReconcilePlan.audit_refused``). A directory sign-in uses
+        ``directory-reconciler:<action>`` for a row a completed pass could not write and that the
+        pass noted, once per action per pass (BACKLOG #3018 step 2). At least some of a pass's
+        rows are written softly and never noted, so their loss does not page; the comment on
+        ``ReconcilePlan.audit_refused`` names some. A directory sign-in uses
         ``directory-sign-in:<action>`` for a role-sync row the store refused twice, or a role write
         that raised again without its row (BACKLOG #2221). ``action`` is
         the audit action of the lost row, such as ``approval.approved``. The row's detail is NOT

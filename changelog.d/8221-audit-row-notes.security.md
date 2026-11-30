@@ -7,4 +7,7 @@
   with the second, its roles, so a refused row there can leave an account with no role holding
   its username. And a refused `auth.ad_username_refreshed` row on a
   reconciler pass is logged at ERROR and the pass goes on, as the earlier entry says, and it also
-  pages `audit_write_failed` once the pass completes. (`BACKLOG #8221`)
+  pages `audit_write_failed` once the pass completes. A completed reconciler pass pages
+  `audit_write_failed` only for the refused rows it notes. At least the administrator-loss row
+  and a revoke's seal-report rows are not noted, so the loss of one is logged and does not page
+  `audit_write_failed`, which the earlier entry did not say. (`BACKLOG #8221`)
