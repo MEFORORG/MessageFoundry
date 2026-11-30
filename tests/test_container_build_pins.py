@@ -63,7 +63,8 @@ _LEADING_FLAG = re.compile(r"--\S+\s+")
 
 
 def _after_flags(body: str) -> str:
-    """``body`` without the ``--flag`` words that start it. One flag a match, so it stays linear."""
+    """``body`` without the ``--flag`` words that start it. One flag a match. Each copies the rest
+    of the text, so a very long run of flags takes quadratic time."""
     while (flag := _LEADING_FLAG.match(body)) is not None:
         body = body[flag.end() :]
     return body
@@ -289,7 +290,8 @@ _APT_READ_VERBS = frozenset(
         "satisfy",
     ]
 )
-#: The apt options whose value can be the next word.
+#: The only options this check lets take the next word as their value. apt has others, so a read
+#: after one of those can be missed.
 _APT_VALUED_OPTIONS = frozenset({"-o", "-c", "-t"})
 _RM = re.compile(r"rm\s")
 #: A Dockerfile heredoc ends its instruction's first line, so what this parser sees after it is not
@@ -298,7 +300,10 @@ _HEREDOC = re.compile(r"<<-?\s*['\"]?\w")
 
 
 def _reads_apt_repos(command: str) -> bool:
-    """Whether a command runs an apt verb that reads the configured repos, options skipped."""
+    """Whether a listed read verb follows an apt call, past the option words this check knows. A
+    False is not proof that nothing is read: it misses at least ``--target-release stable
+    install``, ``--option A=b install``, ``-yt stable install`` and quoted values with spaces.
+    """
     for call in _APT_CALL.finditer(command):
         previous = ""
         for word in command[call.end() :].split():
@@ -465,7 +470,8 @@ def test_no_image_keeps_a_configured_third_party_apt_repo() -> None:
 def test_which_apt_commands_count_as_reads() -> None:
     """The old expression's matches grew exponentially on repeated ``-c`` (CodeQL ``py/redos``).
 
-    These cases pin which commands count as reads.
+    These cases pin only the commands listed here, and that the long call returns. They do not
+    cover every verb or option.
     """
     assert not _reads_apt_repos("apt " + "-c " * 5000 + "x")
     for read in (
