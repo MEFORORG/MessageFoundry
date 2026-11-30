@@ -135,6 +135,12 @@ param(
     # OFF because it writes HKLM keys by IMAGE NAME (which affects every process of that name on the
     # box, not just this service) - an explicit operator decision, not a side effect of installing.
     [switch]$SuppressCrashDumps,
+    # A rerun over an existing service REFUSES while the service carries environment variables this
+    # installer did not write, in NSSM's AppEnvironment or AppEnvironmentExtra or the SCM's
+    # Environment value, because a reinstall leaves them in place (vault BACKLOG #6310). Pass this to
+    # keep them as they are; the installer then names each one it kept. docs/SERVICE.md "Re-running
+    # over an existing service" says how to remove them instead.
+    [switch]$KeepServiceEnvironment,
     [ValidateSet("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")]
     [string]$LogLevel = "INFO",
     # Active environment NAME (ADR 0017): selects environments/<name>.toml + the instance's PHI
@@ -1081,12 +1087,14 @@ function ConvertTo-EngineStripped {
 
 function Get-OtherServiceNamingPath {
     <#
-      The names of the services, other than $ServiceName, whose NSSM environment names as $Name the
+      The names of the services, other than $ServiceName, whose environment, NSSM's two lists or the
+      SCM's Environment value, names as $Name the
       directory $Path, a folder inside it, or a folder it sits inside, compared by ConvertTo-NormalPath
       and ignoring case, or names an absolute value ConvertTo-NormalPath cannot read, which cannot
       be compared. Empty when none does. A spelling ConvertTo-NormalPath leaves apart is not
-      recognised, and a service whose Parameters key cannot be read is skipped: at least some
-      protected Windows services deny administrators that read, and none of them is an NSSM service.
+      recognised, and the NSSM lists of a service whose Parameters key cannot be read are skipped: at
+      least some protected Windows services deny administrators that read, and none of them is an
+      NSSM service.
 
       A SECOND SERVICE ON THE SAME -DataDir GETS THE SAME DEFAULT secrets directory, and
       Set-SecretsDirAcl tries to remove every Allow entry Get-Acl lists but its own service's and
@@ -1101,25 +1109,75 @@ function Get-OtherServiceNamingPath {
     $found = @()
     foreach ($svc in @(Get-ChildItem -LiteralPath $ServicesKey -ErrorAction Stop)) {
         if ($svc.PSChildName -eq $ServiceName) { continue }
+        # ALL THREE PLACES A SERVICE'S ENVIRONMENT COMES FROM (vault BACKLOG #8198 item 26), as
+        # messagefoundry/serviceenv.py reads them: NSSM's AppEnvironment and AppEnvironmentExtra
+        # under Parameters, and the SCM's own Environment value on the service key. Reading only
+        # AppEnvironmentExtra missed a sibling whose value came from either of the other two.
+        $lists = @(, $svc.GetValue('Environment', $null))
         $params = Get-Item -LiteralPath (Join-Path $svc.PSPath "Parameters") -ErrorAction SilentlyContinue
-        if (-not $params) { continue }
-        $named = Get-EnvironmentListValue -List $params.GetValue('AppEnvironmentExtra', $null) -Name $Name
-        # Trimmed because the engine strips the value before reading it, so a leading space still
-        # names a directory. The engine refuses a relative value, so only an absolute one names one.
-        if ($named) { $named = ConvertTo-EngineStripped $named }
-        if (-not $named -or ($named -notmatch '^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])')) { continue }
-        # The same directory, or one inside the other: the lockdown of either reaches the other.
-        # A value .NET cannot read here, such as a path over 260 characters on Windows PowerShell
-        # 5.1, may still name a directory that overlaps, so it counts as one rather than a miss.
-        $theirs = ConvertTo-NormalPath $named
-        if (-not $theirs) { $found += $svc.PSChildName; continue }
-        $theirs = $theirs.TrimEnd('\') + '\'
-        if ($theirs.StartsWith($want, [StringComparison]::OrdinalIgnoreCase) -or
-                $want.StartsWith($theirs, [StringComparison]::OrdinalIgnoreCase)) {
-            $found += $svc.PSChildName
+        if ($params) {
+            $lists += , $params.GetValue('AppEnvironment', $null)
+            $lists += , $params.GetValue('AppEnvironmentExtra', $null)
+        }
+        foreach ($list in $lists) {
+            $named = Get-EnvironmentListValue -List $list -Name $Name
+            # Trimmed because the engine strips the value before reading it, so a leading space still
+            # names a directory. The engine refuses a relative value, so only an absolute one names one.
+            if ($named) { $named = ConvertTo-EngineStripped $named }
+            if (-not $named -or ($named -notmatch '^([A-Za-z]:[\\/]|[\\/]{2}[^\\/])')) { continue }
+            # The same directory, or one inside the other: the lockdown of either reaches the other.
+            # A value .NET cannot read here, such as a path over 260 characters on Windows PowerShell
+            # 5.1, may still name a directory that overlaps, so it counts as one rather than a miss.
+            $theirs = ConvertTo-NormalPath $named
+            if (-not $theirs) { $found += $svc.PSChildName; continue }
+            $theirs = $theirs.TrimEnd('\') + '\'
+            if ($theirs.StartsWith($want, [StringComparison]::OrdinalIgnoreCase) -or
+                    $want.StartsWith($theirs, [StringComparison]::OrdinalIgnoreCase)) {
+                $found += $svc.PSChildName
+            }
         }
     }
-    return $found
+    return @($found | Select-Object -Unique)
+}
+
+function Get-StaleServiceEnvironment {
+    <#
+      The environment variables the service $ServiceName already carries that this installer does
+      not write, one "<where>: <NAME>" string each, or nothing (vault BACKLOG #6310). Where is NSSM's
+      AppEnvironment or AppEnvironmentExtra under Parameters, or the SCM's Environment value on the
+      service key, the three messagefoundry/serviceenv.py reads. The only entries the installer owns
+      are MEFOR_SECRETS_DIRECTORY and MEFOR_CUSTODY_DIRECTORY in AppEnvironmentExtra.
+
+      NAMES ONLY, NEVER VALUES: a value there may be a secret, and this text reaches the console.
+
+      WHY A REINSTALL MUST NOT PASS OVER THEM. The reconfigure path rewrites Application,
+      AppParameters and the paths, and leaves these three as they were, so a MEFOR_* override or a
+      secret set there before would still reach the engine after an install that reported a clean
+      posture. The caller refuses, or keeps them only when the operator says so.
+    #>
+    param([Parameter(Mandatory)][string]$ServiceName,
+        [string]$ServicesKey = "HKLM:\SYSTEM\CurrentControlSet\Services")
+    $svc = Get-Item -LiteralPath (Join-Path $ServicesKey $ServiceName) -ErrorAction SilentlyContinue
+    if (-not $svc) { return @() }
+    $params = Get-Item -LiteralPath (Join-Path $svc.PSPath "Parameters") -ErrorAction SilentlyContinue
+    $owned = @("MEFOR_SECRETS_DIRECTORY", "MEFOR_CUSTODY_DIRECTORY")
+    $sources = @(
+        @{ where = "NSSM AppEnvironment"; list = $(if ($params) { $params.GetValue('AppEnvironment', $null) }); mine = $false },
+        @{ where = "NSSM AppEnvironmentExtra"; list = $(if ($params) { $params.GetValue('AppEnvironmentExtra', $null) }); mine = $true },
+        @{ where = "SCM Environment"; list = $svc.GetValue('Environment', $null); mine = $false })
+    $found = @()
+    foreach ($source in $sources) {
+        foreach ($entry in @($source.list)) {
+            if (-not $entry) { continue }
+            $name = "$entry".Split('=')[0]
+            if (-not $name.Trim()) { $name = "(an entry with no name)" }
+            if ($source.mine -and ($owned | Where-Object { Test-EnvironmentEntryNames -Entry "$entry" -Name $_ })) {
+                continue
+            }
+            $found += "$($source.where): $name"
+        }
+    }
+    return @($found | Select-Object -Unique)
 }
 
 function New-RestrictedDirectory {
@@ -3201,6 +3259,21 @@ else { $DbPath = Resolve-AbsolutePath $DbPath }
 # the one an earlier install named, so files already moved there are not left behind. The default
 # sits beside the data directory, not in it: its files are plain, and ADR 0214 keeps them out of
 # what a data-directory backup copies.
+# A REINSTALL DOES NOT PASS SILENTLY OVER AN EARLIER ENVIRONMENT (vault BACKLOG #6310).
+# Get-StaleServiceEnvironment says why. Checked here, before anything acts on the service or the disk.
+$StaleServiceEnvironment = @(Get-StaleServiceEnvironment -ServiceName $ServiceName)
+if ($StaleServiceEnvironment.Count -gt 0) {
+    $staleNames = $StaleServiceEnvironment -join '; '
+    if (-not $KeepServiceEnvironment) {
+        throw ("The service '$ServiceName' already carries environment variables this installer did " +
+            "not write: $staleNames. A reinstall leaves them in place, so each would still reach the " +
+            "engine, a MEFOR_* override or a secret included (names only are shown; a value may be " +
+            "a secret). Remove each one as docs/SERVICE.md 'Re-running over an existing service' " +
+            "shows and re-run, or re-run with -KeepServiceEnvironment to keep them all as they are.")
+    }
+    Write-Warning ("Keeping, as -KeepServiceEnvironment asks, the environment variables '$ServiceName' " +
+        "already carries that this installer did not write: $staleNames. Each still reaches the engine.")
+}
 $RegisteredSecretsDir = Get-RegisteredEnvironmentValue -ServiceName $ServiceName -Name "MEFOR_SECRETS_DIRECTORY"
 # Trimmed because the engine strips it, so a value the engine reads as absolute is not refused as relative.
 if ($RegisteredSecretsDir) { $RegisteredSecretsDir = ConvertTo-EngineStripped $RegisteredSecretsDir }

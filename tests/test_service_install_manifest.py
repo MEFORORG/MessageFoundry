@@ -4827,3 +4827,104 @@ def test_the_secrets_directory_removes_by_sid_and_refuses_a_read_deny(tmp_path: 
     assert "deny entry" not in got["deny-write"]["refusal"], (
         f"CONTROL FAILED: a deny that takes no read was refused: {got['deny-write']}"
     )
+
+
+# --- vault BACKLOG #6310 and #8198 item 26: the three sources of a service's environment ------------
+
+
+@_windows_only
+def test_a_reinstall_names_every_environment_entry_it_did_not_write(tmp_path: Path) -> None:
+    """Get-StaleServiceEnvironment, against a services key built under HKCU, names each entry in
+    NSSM's AppEnvironment and AppEnvironmentExtra and the SCM's Environment value that the installer
+    does not own, by NAME only, never by value. Controls: a service carrying only the installer's own
+    two entries, in either case, and a service that does not exist, read empty."""
+    assert _SCRIPT is not None
+    root = f"HKCU:\\Software\\MeforTest-{uuid.uuid4().hex[:8]}"
+    body = rf"""
+  $root = {_psq(root)}
+  try {{
+    $svc = New-Item -Path (Join-Path $root 'Svc') -Force
+    Set-ItemProperty -LiteralPath $svc.PSPath -Name Environment -Type MultiString -Value @('MEFOR_SCM_SET=synthetic-scm-value')
+    $p = New-Item -Path (Join-Path $root 'Svc\Parameters') -Force
+    Set-ItemProperty -LiteralPath $p.PSPath -Name AppEnvironment -Type MultiString -Value @('MEFOR_NSSM_SET=synthetic-env-value')
+    Set-ItemProperty -LiteralPath $p.PSPath -Name AppEnvironmentExtra -Type MultiString -Value @(
+      'MEFOR_SECRETS_DIRECTORY=C:\PD\MF-secrets', 'MEFOR_EXTRA_SET=synthetic-extra-value')
+    $own = New-Item -Path (Join-Path $root 'Own\Parameters') -Force
+    Set-ItemProperty -LiteralPath $own.PSPath -Name AppEnvironmentExtra -Type MultiString -Value @(
+      'MEFOR_SECRETS_DIRECTORY=C:\PD\a', 'mefor_custody_directory=C:\PD\b')
+    [pscustomobject]@{{
+      stale = @(Get-StaleServiceEnvironment -ServiceName 'Svc' -ServicesKey $root)
+      own = @(Get-StaleServiceEnvironment -ServiceName 'Own' -ServicesKey $root)
+      missing = @(Get-StaleServiceEnvironment -ServiceName 'Nope' -ServicesKey $root)
+    }} | ConvertTo-Json -Compress
+  }} finally {{ Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }}
+"""
+    got = json.loads(
+        _ok(
+            _extract(_SCRIPT, ["Get-StaleServiceEnvironment", "Test-EnvironmentEntryNames"], body),
+            tmp_path,
+        )
+        .strip()
+        .splitlines()[-1]
+    )
+
+    def items(key: str) -> list[str]:
+        value = got.get(key)
+        if value is None:
+            return []
+        return [value] if isinstance(value, str) else [str(v) for v in value]
+
+    assert items("own") == [] and items("missing") == [], f"CONTROL FAILED: {got}"
+    assert sorted(items("stale")) == [
+        "NSSM AppEnvironment: MEFOR_NSSM_SET",
+        "NSSM AppEnvironmentExtra: MEFOR_EXTRA_SET",
+        "SCM Environment: MEFOR_SCM_SET",
+    ], got
+    assert "synthetic" not in json.dumps(got), f"a value was named, not only a name: {got}"
+
+
+def test_a_reinstall_refuses_an_earlier_environment_before_anything_acts() -> None:
+    """Read from the script's text: the stale-environment check runs before nssm.exe is resolved
+    and before the data directory is made, refuses unless -KeepServiceEnvironment is passed, and
+    the switch is declared (vault BACKLOG #6310)."""
+    text = _script_text()
+    check = text.index(
+        "$StaleServiceEnvironment = @(Get-StaleServiceEnvironment -ServiceName $ServiceName)"
+    )
+    assert check < text.index("$NssmPath = Resolve-Nssm -Provided $NssmPath -NssmDir $NssmDir")
+    assert check < text.index("New-Item -ItemType Directory -Force -Path $DataDir")
+    block = text[check : text.index("$RegisteredSecretsDir = Get-RegisteredEnvironmentValue")]
+    assert "if (-not $KeepServiceEnvironment) {" in block and "throw (" in block, block
+    assert "Write-Warning" in block, "a kept environment must be named, never kept silently"
+    assert "[switch]$KeepServiceEnvironment," in text
+
+
+@_windows_only
+def test_a_sibling_naming_the_directory_through_any_source_is_a_sharer(tmp_path: Path) -> None:
+    """Get-OtherServiceNamingPath reads a sibling's NSSM AppEnvironment and the SCM's Environment
+    value too, not only AppEnvironmentExtra (vault BACKLOG #8198 item 26). Control: a sibling naming
+    another directory through each source is not a sharer."""
+    assert _SCRIPT is not None
+    root = f"HKCU:\\Software\\MeforTest-{uuid.uuid4().hex[:8]}"
+    body = rf"""
+  $root = {_psq(root)}
+  try {{
+    $scm = New-Item -Path (Join-Path $root 'ViaScm') -Force
+    Set-ItemProperty -LiteralPath $scm.PSPath -Name Environment -Type MultiString -Value @('MEFOR_SECRETS_DIRECTORY=C:\PD\MF-secrets')
+    $env1 = New-Item -Path (Join-Path $root 'ViaEnv\Parameters') -Force
+    Set-ItemProperty -LiteralPath $env1.PSPath -Name AppEnvironment -Type MultiString -Value @('MEFOR_SECRETS_DIRECTORY=C:\PD\MF-secrets\inner')
+    $other = New-Item -Path (Join-Path $root 'Other') -Force
+    Set-ItemProperty -LiteralPath $other.PSPath -Name Environment -Type MultiString -Value @('MEFOR_SECRETS_DIRECTORY=C:\PD\elsewhere')
+    $op = New-Item -Path (Join-Path $root 'Other\Parameters') -Force
+    Set-ItemProperty -LiteralPath $op.PSPath -Name AppEnvironment -Type MultiString -Value @('MEFOR_SECRETS_DIRECTORY=C:\PD\elsewhere2')
+    $hits = @(Get-OtherServiceNamingPath -ServiceName 'Mine' -Name 'MEFOR_SECRETS_DIRECTORY' `
+      -Path 'C:\PD\MF-secrets' -ServicesKey $root)
+    [pscustomobject]@{{ hits = $hits }} | ConvertTo-Json -Compress
+  }} finally {{ Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }}
+"""
+    got = json.loads(
+        _ok(_extract(_SCRIPT, _SHARER_FUNCTIONS, body), tmp_path).strip().splitlines()[-1]
+    )
+    hits = got["hits"]
+    hits = [hits] if isinstance(hits, str) else list(hits or [])
+    assert sorted(hits) == ["ViaEnv", "ViaScm"], got

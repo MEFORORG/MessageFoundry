@@ -615,6 +615,26 @@ Set-ItemProperty -LiteralPath $key -Name AppEnvironmentExtra -Value $extra -Type
 install-service.ps1's `Set-ServiceEnvironmentValue` writes `AppEnvironmentExtra` back the same
 way, with `Set-ItemProperty -Type MultiString`.
 
+#### Re-running over an existing service
+
+A rerun rewrites the service's command line and paths, and leaves its environment as it was. So
+**the install script refuses, before it changes anything, when the service already carries an
+environment variable it did not write** (vault BACKLOG #6310): any entry in NSSM's
+`AppEnvironment`, any in `AppEnvironmentExtra` other than its own `MEFOR_SECRETS_DIRECTORY` and
+`MEFOR_CUSTODY_DIRECTORY`, and any in the service's own `Environment` value. The refusal names
+each variable and where it is, and never its value, since a value there may be a secret. Then
+either:
+
+- **remove them**, editing each list as the block above shows, printing nothing; the service's own
+  `Environment` value goes with
+  `Remove-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$service" -Name Environment`;
+  and re-run; or
+- **keep them all as they are**, re-running with `-KeepServiceEnvironment`. The script then names
+  each one it kept, in a warning, and each still reaches the engine.
+
+When it checks whether another service names the secrets or custody directory, the script reads
+that service's three places too, not only its `AppEnvironmentExtra` (vault BACKLOG #8198 item 26).
+
 **A `PYTHON*` variable in that list does nothing for the engine.** The service starts the
 interpreter in isolated mode, which ignores every one of them
 ([The service launch](#the-service-launch)). The engine's own `MEFOR_*` variables work as before.
