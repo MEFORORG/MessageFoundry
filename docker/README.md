@@ -43,7 +43,7 @@ requirements (`docker/locks/*.lock`, kept in sync with `uv.lock` by the DEP-1 st
 `.github/workflows/security.yml`), and is based on `python:3.14-slim-bookworm`, pinned by digest
 (see the [`Dockerfile`](Dockerfile) header). The pin freezes the base's OS packages, so rebuilding
 an old checkout does not pick up newer Debian fixes; build from a current release. The slim default omits
-PySide6, dev tools, and ODBC; the SQL Server layer (a Microsoft-EULA apt repo) is only in the `-sqlserver` variant.
+PySide6, dev tools, and ODBC; the SQL Server layer (the ODBC driver, installed from a Microsoft-EULA apt repo that the build removes again) is only in the `-sqlserver` variant.
 
 ## How the image starts the engine
 
