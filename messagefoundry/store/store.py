@@ -20993,9 +20993,10 @@ class MessageStore:
             )
 
     async def _add_cipher_invocations_unwinding(self, key_id: str, count: int) -> int:
-        """:meth:`_add_cipher_invocations_locked`, rolling the writer back on any failure, so a
-        gcm_bound pass run inside :func:`_writer_guard` leaves no transaction open for the guard to
-        refuse; the bound's own contract then decides what the failure means."""
+        """:meth:`_add_cipher_invocations_locked` (``self._lock`` ALREADY HELD), rolling the writer
+        back on any failure, so a gcm_bound pass run inside :func:`_writer_guard` leaves no
+        transaction open for the guard to refuse; the bound's own contract then decides what the
+        failure means."""
         try:
             return await self._add_cipher_invocations_locked(key_id, count)
         except BaseException as exc:

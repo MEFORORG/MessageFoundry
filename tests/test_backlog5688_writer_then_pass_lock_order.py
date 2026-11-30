@@ -25,6 +25,7 @@ import pytest
 
 from messagefoundry.store import MessageStore, crypto
 from messagefoundry.store.crypto import AesGcmCipher, generate_key, make_cipher
+from messagefoundry.store.gcm_bound import _pass_lock, reserve_ahead_is_idle
 
 _WAIT = 10.0  # seconds; far above a healthy run, far below a CI job's timeout
 
@@ -50,9 +51,8 @@ def _spend_reserve(cipher: AesGcmCipher) -> None:
 
 
 def _writer_waiters(store: MessageStore) -> int:
-    # CPython's private asyncio.Lock._waiters; if it ever goes, this reads 0 and _until fails at
-    # _WAIT rather than hanging.
-    return len(getattr(store._lock, "_waiters", None) or ())
+    # CPython's private asyncio.Lock._waiters, which holds a deque once a waiter has queued.
+    return len(store._lock._waiters or ())
 
 
 async def _until(predicate: Callable[[], bool], what: str, *watched: asyncio.Task[object]) -> None:
@@ -73,7 +73,9 @@ async def test_an_attachment_put_and_a_checkpoint_never_deadlock(
     store, cipher = await _open(tmp_path, monkeypatch)
     before = asyncio.all_tasks()
     try:
+        assert hasattr(store._lock, "_waiters"), "asyncio.Lock no longer exposes _waiters"
         _spend_reserve(cipher)
+        persisted = await store.cipher_invocations(cipher.invocation_key_id)
         # A third writer holds the writer lock, so both paths queue behind it: the checkpoint ahead.
         await store._lock.acquire()
         released = False
@@ -95,6 +97,9 @@ async def test_an_attachment_put_and_a_checkpoint_never_deadlock(
                 )
             ahead.result()
             put.result()
+            # Two refills: the checkpoint's, then the put's own reservation ahead of its seals.
+            grown = await store.cipher_invocations(cipher.invocation_key_id) - persisted
+            assert grown == 2 * crypto._GCM_RESERVE_BLOCK, grown
         finally:
             if not released:
                 store._lock.release()
@@ -109,9 +114,33 @@ async def test_an_attachment_put_and_a_checkpoint_never_deadlock(
 
 
 def test_no_sqlite_path_hands_a_pass_the_lock_taking_add() -> None:
-    """The LOCK ORDER rule, pinned at its source: nothing in the SQLite store reaches the public
-    ``add_cipher_invocations``, which takes the writer lock, so no gcm_bound pass can be handed it,
-    by name, alias or closure. Its outside callers, such as the DR backup codec, run in no pass."""
+    """The LOCK ORDER rule, pinned at its source: no attribute access in the SQLite store's own
+    source names the public ``add_cipher_invocations``, which takes the writer lock, so none of
+    its passes is handed it that way. It does not see a ``getattr`` by string, or a closure that
+    takes the writer lock itself. Its outside callers, such as the DR backup codec, run in no
+    pass."""
     src = inspect.getsource(MessageStore)
-    assert "_add_cipher_invocations_unwinding" in src, "the source read is blind"
-    assert "self.add_cipher_invocations" not in src
+    assert "._add_cipher_invocations_unwinding" in src, "the source read is blind"
+    assert ".add_cipher_invocations" not in src
+
+
+async def test_the_idle_reservation_read_skips_only_a_covered_quiet_hydrated_bound(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert reserve_ahead_is_idle(None, 5)
+    store, cipher = await _open(tmp_path, monkeypatch)
+    try:
+        assert cipher.invocation_bound_hydrated
+        assert reserve_ahead_is_idle(cipher, 0)
+        assert reserve_ahead_is_idle(cipher, 1), "a covered burst should skip the locks"
+        assert not reserve_ahead_is_idle(cipher, 5), "a burst past the reserve must reserve"
+        async with _pass_lock(cipher):
+            assert not reserve_ahead_is_idle(cipher, 1), "a running pass must not be skipped past"
+        assert reserve_ahead_is_idle(cipher, 1)
+    finally:
+        await store.close()
+    fresh = make_cipher(generate_key())
+    assert isinstance(fresh, AesGcmCipher)
+    fresh.enable_invocation_bound()
+    assert not fresh.invocation_bound_hydrated
+    assert not reserve_ahead_is_idle(fresh, 1), "an unhydrated bound must run its pass"

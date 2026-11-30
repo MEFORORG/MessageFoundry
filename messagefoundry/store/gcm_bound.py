@@ -187,14 +187,24 @@ def reserve_ahead_is_idle(cipher: Cipher | None, count: int) -> bool:
 
     The lock-free twin of :func:`idle_checkpoint_total` for a reservation, so a backend can skip its
     locks when the reserve already covers the burst. Like it, only a hydrated cipher qualifies. A
-    pass still running on this loop is never skipped past, since it may be about to change the
-    reserve, a settlement's refund above all; the burst waits for it instead."""
+    pass that holds this loop's pass lock at the moment of the read is not skipped past, since it
+    may be about to change the reserve, a settlement's refund above all; the burst queues behind it.
+    A pass that has not taken the pass lock yet is not seen. Call it on the event loop."""
     bound = bounded_cipher(cipher)
     if bound is None or count <= 0:
         return True
-    if not bound.invocation_bound_hydrated or _pass_lock(bound).locked():
+    if not bound.invocation_bound_hydrated or _pass_running(bound):
         return False
     return not bound.invocation_reserve_shortfall(ahead=count)
+
+
+def _pass_running(bound: AesGcmCipher) -> bool:
+    """Whether a pass holds ``bound``'s pass lock on the running loop; a peek that creates no lock."""
+    loop = asyncio.get_running_loop()
+    with _PASS_LOCKS_GUARD:
+        per_loop = _PASS_LOCKS.get(bound)
+        lock = per_loop.get(loop) if per_loop is not None else None
+    return lock is not None and lock.locked()
 
 
 async def _add_then_grant(

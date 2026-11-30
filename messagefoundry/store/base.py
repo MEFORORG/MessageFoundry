@@ -1824,8 +1824,11 @@ class QueueStore(StoreLifecycle, Protocol):
         """Atomically add ``count`` invocations to ``key_id``'s persisted total; return the new total.
 
         The one accounting primitive behind the persisted per-key AES-GCM invocation bound: block
-        reservations, the close-time settlement, and the DR backup codec's post-run aggregate all go
-        through it. Atomic, so every process sharing this one unified store — engine shards,
+        reservations, the close-time settlement, and the DR backup codec's post-run aggregate all
+        charge it. On SQLite this public method takes the store's writer lock, so it must never be
+        handed to a gcm_bound pass, which holds the pass lock while it awaits its add; the SQLite
+        store's own passes charge through a lock-held variant (its LOCK ORDER comment, BACKLOG
+        #5688). Atomic, so every process sharing this one unified store — engine shards,
         ``[cluster]`` HA nodes, an offline ``rotate-key`` — charges the same row. See
         :mod:`messagefoundry.store.gcm_bound`."""
         ...
