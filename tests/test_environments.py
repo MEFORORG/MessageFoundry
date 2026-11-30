@@ -13,15 +13,25 @@ from pathlib import Path
 
 import pytest
 
+from messagefoundry.checks import run_checks
+from messagefoundry.config.ai_policy import SecurityEnforcement
 from messagefoundry.config.environments import (
     environment_values_from_bytes,
     load_environment_values,
     resolve_values_base_dir,
     values_file_path,
 )
-from messagefoundry.config.settings import EgressSettings
+from messagefoundry.config.settings import (
+    AiSettings,
+    EgressSettings,
+    SecuritySettings,
+    hop_posture_from_ai,
+)
+from messagefoundry.config.tls_policy import InsecureHopRefused
 from messagefoundry.config.wiring import (
     EnvRef,
+    OutboundConnection,
+    Registry,
     WiringError,
     display_settings,
     env,
@@ -30,7 +40,13 @@ from messagefoundry.config.wiring import (
     referenced_env_keys,
     resolve_env_settings,
 )
-from messagefoundry.pipeline.wiring_runner import RegistryRunner, _dest_config
+from messagefoundry.pipeline.wiring_runner import (
+    RegistryRunner,
+    _dest_config,
+    build_check_registry,
+)
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _write(directory: Path, body: str) -> Path:
@@ -561,6 +577,84 @@ def test_committed_environment_files_define_the_same_keys() -> None:
     assert not missing, (
         f"environment value files disagree on keys (each must define all of {sorted(union)}): {missing}"
     )
+
+
+def _build_outbound(
+    outbound: OutboundConnection, environment: str, *, enforcement: SecurityEnforcement
+) -> None:
+    """Build ``outbound`` against the committed ``environments/<environment>.toml`` under the hop
+    posture ``enforcement`` derives, through ``build_check_registry``, the build check ``messagefoundry
+    check`` calls. The egress allowlist is opened so the hop posture is the only gate this build can
+    meet; the command itself, on stock settings, stops at the allowlist first."""
+    registry = Registry()
+    registry.add_outbound(outbound)
+    values = load_environment_values(
+        base_dir=_REPO_ROOT, dir_name="environments", environment=environment, environ={}
+    )
+    build_check_registry(
+        registry,
+        inbound_bind_host="127.0.0.1",
+        env_values=values,
+        egress=EgressSettings(deny_by_default=False),
+        posture=hop_posture_from_ai(AiSettings(environment=environment), enforcement=enforcement),
+    )
+
+
+def test_prod_values_alone_do_not_promote_the_sample_graph_under_the_default_posture() -> None:
+    """BACKLOG #6837: prod.toml's header said swapping it in for dev.toml was the only change
+    between environments. Under the default ``[security].enforcement`` the same OB_ACME_ADT that
+    builds with dev.toml's loopback host is refused with prod.toml's off-loopback host, so the header
+    now names the hop posture. This pins that refusal, and that the header no longer states the old
+    claim and names the setting."""
+    default = SecuritySettings().enforcement
+    assert default is SecurityEnforcement.ENFORCE  # the header names "enforce" as the default
+    acme = load_config(_REPO_ROOT / "samples" / "config").outbound["OB_ACME_ADT"]
+    # The header calls this hop plain. With TLS on, a refusal here could be the revocation gate's.
+    assert acme.spec.settings["tls"] is False
+
+    _build_outbound(acme, "dev", enforcement=default)  # loopback: builds
+    with pytest.raises(WiringError, match=r"OB_ACME_ADT") as caught:
+        _build_outbound(acme, "prod", enforcement=default)
+    assert isinstance(caught.value.__cause__, InsecureHopRefused)
+    # The refusal is the hop posture's, not the values': the same build under warn crosses.
+    _build_outbound(acme, "prod", enforcement=SecurityEnforcement.WARN)
+
+    prod_toml = _REPO_ROOT / "environments" / "prod.toml"
+    header = prod_toml.read_text(encoding="utf-8").split("\n\n", 1)[0]
+    assert "only thing that changes" not in header.lower()
+    assert "[security].enforcement" in header
+    assert "OB_ACME_ADT" in header
+
+
+def test_check_command_refuses_the_prod_sample_hop_under_the_default_posture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BACKLOG #6837, through the command the header names: ``messagefoundry check --env prod`` on
+    samples/config, rooted at this repository, fails its build check at OB_ACME_ADT under
+    ``enforce``, and does not under ``warn``. The service settings are synthetic; they open the
+    egress allowlist, which on stock settings refuses first in both environments."""
+
+    def build_check(enforcement: str) -> str:
+        service = tmp_path / f"{enforcement}.toml"
+        service.write_text(
+            f'[security]\nenforcement = "{enforcement}"\nblock_unlisted_outbound = false\n',
+            encoding="utf-8",
+        )
+        report = run_checks(
+            _REPO_ROOT / "samples" / "config",
+            run_lint=False,
+            service_config=service,
+            suppress_service_toml_search=True,
+            project_root=_REPO_ROOT,
+            env="prod",
+        )
+        (leg,) = [r for r in report.results if r.name == "build-check"]
+        assert not leg.skipped
+        return "" if leg.ok else leg.detail
+
+    monkeypatch.chdir(tmp_path)  # a messagefoundry.toml in the working directory must not count
+    assert "OB_ACME_ADT" in build_check("enforce")
+    assert "OB_ACME_ADT" not in build_check("warn")
 
 
 # --- BACKLOG #5322: the value file stays under its base directory ---------------------------------
