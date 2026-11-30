@@ -29,9 +29,11 @@ five only NUL can reach :func:`_whole_field`. Under a rule other than a ``keep``
 (BACKLOG #5533 item 14), so there a NUL reaches :func:`_whole_field` only when the message
 declares it. A ``keep`` rule passed straight to this adapter skips that shared C0 refusal, and
 the kept value is written back, so an undeclared NUL in it reaches :func:`_whole_field`, which
-refuses it. The C0 refusals the engine adapter makes beyond those, it makes here too:
-:func:`_refuse_c0_escape_character`, :func:`_refuse_control` and
-:func:`_refuse_rewritten_escapes` (BACKLOG #5540). The shared site-code pass that runs after the
+refuses it. Like the engine adapter, it also refuses a message whose first line names other
+delimiters than its MSH (:func:`_refuse_other_first_line_delimiters`), and runs the same C0
+checks, :func:`_refuse_c0_escape_character`, :func:`_refuse_control` and
+:func:`_refuse_rewritten_escapes` (BACKLOG #5540); ``docs/PHI.md`` section 9 states what they
+check and their limits. The shared site-code pass that runs after the
 rules writes no digit the message declares as a separator.
 """
 
@@ -94,6 +96,7 @@ def anonymize_message(
         raise AnonError("message has no parseable MSH / encoding characters — refusing to emit")
     seps, field_sep = parsed
     _refuse_c0_escape_character(text)
+    _refuse_other_first_line_delimiters(text, seps)
     # None when the caller asked for no record, so the date check is not run for nothing.
     found: list[str] | None = [] if blanked is not None else None
     segments = [seg.split(field_sep) for seg in text.split("\r")]
@@ -148,6 +151,31 @@ def _whole_field(path: str, value: str, field_sep: str) -> str:
     raise SurrogateSeparatorRefused(path, cause)
 
 
+#: The header ids the engine's parser takes as a first line (``_builtin_hl7.HEADER_IDS``).
+_FIRST_LINE_HEADERS = ("MSH", "BHS", "FHS")
+
+
+def _refuse_other_first_line_delimiters(text: str, seps: Seps) -> None:
+    """Refuse, body-free, a message whose first line is an MSH, BHS or FHS header naming other
+    delimiters than the MSH ``read_message_seps`` read, as the engine adapter refuses it (vault
+    BACKLOG #5540). The engine's parser splits and decodes every line under the first line's
+    delimiters (BACKLOG #5972), so checking under the MSH's would let an escape written with the
+    first line's escape character through. The first line's delimiters are read as that parser
+    reads them (``_builtin_hl7._extract_separators``): the field separator and up to four
+    encoding characters, defaults filling the rest. A first line that is no such header is left
+    as before."""
+    first = text.strip().split("\r", 1)[0]
+    if first[:3] not in _FIRST_LINE_HEADERS or len(first) < 5:
+        return
+    end = first.find(first[3], 4, 8)
+    head = first[3 : end if end != -1 else 8]
+    named = tuple(head[at] if len(head) > at else default for at, default in enumerate("|^~\\&"))
+    if named != (seps.field, seps.component, seps.repetition, seps.escape, seps.subcomponent):
+        raise AnonError(
+            "message's first line names other delimiters than its MSH; refusing to emit"
+        )
+
+
 def _refuse_c0_escape_character(text: str) -> None:
     """Refuse, body-free, a message any of whose ``MSH``, ``BHS`` or ``FHS`` lines declares a C0
     control character as its escape character, or as its truncation character or anything after
@@ -172,8 +200,10 @@ def _refuse_control(path: str, value: str, seps: Seps) -> None:
     subcomponent separator, or an escape sequence that decodes to a C0 control character
     (:func:`_escape_to_c0`) (vault BACKLOG #5540). It runs on what a rule other than a ``keep``
     writes and on an OBX-5 value the free-text rule preserves, which ``surrogates._no_control``
-    never sees. For the limit on batch input, see ``docs/PHI.md`` section 9. The same check is
-    in ``messagefoundry_toolkit/anon/hl7.py``."""
+    never sees. ``seps`` is the MSH's that ``read_message_seps`` read, which
+    :func:`anonymize_message` has already matched against the first line's delimiters
+    (:func:`_refuse_other_first_line_delimiters`); what that leaves unchecked is in
+    ``docs/PHI.md`` section 9. The same check is in ``messagefoundry_toolkit/anon/hl7.py``."""
     structure = (seps.field + seps.component + seps.repetition + seps.subcomponent).replace(
         "\x00", ""
     )
@@ -195,8 +225,8 @@ def _escape_to_c0(value: str, seps: Seps) -> bool:
     engine's parser: a hex escape (``\\X07\\``, ``\\X09\\``; an ``x`` in lower case counts too),
     its body read pair by pair by ``surrogates._decode_hex``, which reads a pair as that parser
     does, or a ``.br``, ``.sp`` or ``.ce`` command, which it decodes to a CR. A sequence is the
-    text between one ``seps.escape`` and the next, paired at each level ``seps`` splits ``value``
-    into. For the limit on batch input, see ``docs/PHI.md`` section 9. Not refused, at least: a
+    text between one ``seps.escape`` and the next, paired in the whole of ``value`` and in each
+    repetition, component and subcomponent it splits into under ``seps``. Not refused, at least: a
     delimiter escape such as ``\\T\\``, which decodes to a separator the message declares, even a
     C0 one."""
     escape = seps.escape

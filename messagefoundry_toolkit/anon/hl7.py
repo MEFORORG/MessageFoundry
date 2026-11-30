@@ -152,8 +152,9 @@ def _refuse_control(path: str, value: str, seps: Seps) -> None:
     subcomponent separator, or an escape sequence that decodes to a C0 control character
     (:func:`_escape_to_c0`) (vault BACKLOG #5540). It runs on what a rule other than a ``keep``
     writes and on an OBX-5 value the free-text rule preserves, which ``surrogates._no_control``
-    never sees. For the limit on batch input, see ``docs/PHI.md`` section 9. The same check is
-    in ``tee/anon/hl7.py``."""
+    never sees. ``seps`` is the MSH's that ``read_message_seps`` read, which
+    :func:`anonymize_message` has already matched against the first line's delimiters; what that
+    leaves unchecked is in ``docs/PHI.md`` section 9. The same check is in ``tee/anon/hl7.py``."""
     structure = (seps.field + seps.component + seps.repetition + seps.subcomponent).replace(
         "\x00", ""
     )
@@ -175,8 +176,8 @@ def _escape_to_c0(value: str, seps: Seps) -> bool:
     engine's parser: a hex escape (``\\X07\\``, ``\\X09\\``; an ``x`` in lower case counts too),
     its body read pair by pair by ``surrogates._decode_hex``, which reads a pair as that parser
     does, or a ``.br``, ``.sp`` or ``.ce`` command, which it decodes to a CR. A sequence is the
-    text between one ``seps.escape`` and the next, paired at each level ``seps`` splits ``value``
-    into. For the limit on batch input, see ``docs/PHI.md`` section 9. Not refused, at least: a
+    text between one ``seps.escape`` and the next, paired in the whole of ``value`` and in each
+    repetition, component and subcomponent it splits into under ``seps``. Not refused, at least: a
     delimiter escape such as ``\\T\\``, which decodes to a separator the message declares, even a
     C0 one."""
     escape = seps.escape

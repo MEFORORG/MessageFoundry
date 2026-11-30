@@ -362,3 +362,29 @@ def test_no_hex_escape_the_site_code_pass_rewrites_decodes_to_a_c0_byte(
                 continue
             assert not _has_c0(Message.parse(out).field("PID-3.4"))
     assert refused
+
+
+_FIRST_LINE_REFUSAL = "first line names other delimiters than its MSH"
+
+
+@pytest.mark.parametrize("anon", [engine_anon, tee_anon], ids=["engine", "tee"])
+@pytest.mark.parametrize("header", ["BHS", "FHS"])
+def test_a_first_line_naming_another_escape_character_is_refused(
+    anon: ModuleType, header: str
+) -> None:
+    """The engine's parser decodes every line under the first line's delimiters, so under a
+    leading BHS or FHS that declares ``#`` as its escape character, ``#X07#`` in a preserved
+    OBX-5 decodes to a BEL. The checks read the MSH's escape character and would not see it. The
+    toolkit refused such a message already; the tee emitted it, and now refuses it too."""
+    message = f"{header}|^~#&|A\r{_header()}\rOBX|1|ID|X||hi#X07#there|||||F|{_MARK}"
+    assert _has_c0(Message.parse(message).field("OBX-5.1"))
+    with pytest.raises(anon.AnonError, match=_FIRST_LINE_REFUSAL) as caught:
+        anon.anonymize(message, salt=_SALT)
+    assert _MARK not in str(caught.value)
+
+
+@pytest.mark.parametrize("first", ["BHS|^~\\&|A", "FHS|^~\\&|A"], ids=["BHS", "FHS"])
+def test_a_first_line_naming_the_msh_delimiters_is_not_refused(first: str) -> None:
+    """Control: a leading BHS or FHS that names the MSH's delimiters is emitted, alike on both
+    adapters."""
+    assert _MARK in _same_on_both(f"{first}\r{_pid('HOSP')}")
