@@ -442,12 +442,19 @@ def compute(
     )
 
     # 3. KEV-exposure-age — oldest OPEN security PR whose CVE is on KEV (0 if none open).
-    kev_ages = [
-        (now - c).total_seconds() / 86400
-        for p in sec_open
-        if _cves_in(p) & kev and (c := _parse_dt(p.get("createdAt")))
+    kev_open = [p for p in sec_open if _cves_in(p) & kev]
+    kev_opened = [_parse_dt(p.get("createdAt")) for p in kev_open]
+    # An open KEV PR with no open date is exposure of unknown age, not none (BACKLOG #5447).
+    undated = [
+        f"#{p.get('number', '?')}" for p, c in zip(kev_open, kev_opened, strict=True) if not c
     ]
-    m["kev_exposure_max_age_days"] = f"{max(kev_ages):.1f}" if kev_ages else "0"
+    if undated:
+        why = f"gh gave open KEV PR(s) {', '.join(undated)} no createdAt"
+        failed.append(f"{why}; re-run once gh reports it")
+        m["kev_exposure_max_age_days"] = f"n/a: {why}"
+    else:
+        kev_ages = [(now - c).total_seconds() / 86400 for c in kev_opened if c]
+        m["kev_exposure_max_age_days"] = f"{max(kev_ages):.1f}" if kev_ages else "0"
 
     # 4. EPSS coverage — share of seen CVEs scored + count at the >=0.7 imminent bar.
     if seen_cves:

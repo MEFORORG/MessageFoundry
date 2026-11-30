@@ -704,3 +704,39 @@ def test_control_a_read_adopter_pin_exits_clean(
     code, row = _main_with_adopter(monkeypatch, mod, tmp_path, _contents("messagefoundry==1.1.0\n"))
     assert code == 0, row
     assert row["adopter_patch_lag_days"] == "6.0", row
+
+
+def _with_first_pr(monkeypatch: pytest.MonkeyPatch, mod, **fields: Any) -> None:
+    def run(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        prs = _prs()
+        prs[0].update(fields)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(prs), "")
+
+    monkeypatch.setattr(mod.subprocess, "run", run)
+
+
+def test_an_open_kev_pr_with_no_created_at_is_not_zero_exposure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Added closing step 1: an OPEN security PR whose CVE is on KEV is exposure of unknown age when
+    gh gives it no ``createdAt``. It was dropped from the ages and the metric read 0, exit 0."""
+    mod = _load()
+    _stub(monkeypatch, mod)
+    _with_first_pr(monkeypatch, mod, createdAt=None)
+    code, row = _main(mod, tmp_path)
+    assert code == 2, row
+    assert row["kev_exposure_max_age_days"].startswith("n/a"), row
+    assert "#1" in row["kev_exposure_max_age_days"], row
+    assert row["dependabot_prs_window"] == "2", "one undated PR must not blank the PR metrics"
+
+
+def test_control_an_undated_open_pr_off_kev_changes_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Control: an undated OPEN PR whose CVE is not on KEV feeds no KEV age, so the run is clean."""
+    mod = _load()
+    _stub(monkeypatch, mod)
+    _with_first_pr(monkeypatch, mod, createdAt=None, title=f"Bump libx for {_CVE_OTHER}")
+    code, row = _main(mod, tmp_path)
+    assert code == 0, row
+    assert row["kev_exposure_max_age_days"] == "0", row
