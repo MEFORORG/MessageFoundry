@@ -451,15 +451,10 @@ def _check_mfa_gate(
 ) -> tuple[tuple[str, ...], str | None]:
     """Enforce the amr/acr MFA gate (BACKLOG #99(g)); return the observed ``(amr, acr)``."""
     raw_amr = claims.get("amr")
-    # OIDC Core 2 gives ``amr`` as a JSON array of strings. One of any other shape, or an array
-    # carrying a non-string element, is read as no ``amr`` at all, rather than as the strings left
-    # once the stray part is dropped (BACKLOG #8370). So it satisfies no gate arm, grants no
-    # callback-floor exemption, and the audit row records none, gate on or off. It is not refused
-    # outright: with the gate off the engine requires no ``amr``, and with the gate on a token whose
-    # only MFA indication sat in it is refused by the gate's own check below. The WARNING says the
-    # amr was malformed, and so does the refusal's detail, which is set on the exception only: at
-    # least today, the audit row and the verifier record the reason slug alone, so the detail does
-    # not tell an operator the cause. Neither carries a claim value.
+    # OIDC Core 2 gives ``amr`` as a JSON array of strings. This reads one of any other shape, or an
+    # array carrying a non-string element, as no ``amr`` at all, rather than as the strings left once
+    # the stray part is dropped (BACKLOG #8370). It logs a WARNING carrying no claim value, and with
+    # the gate on, a refusal for want of MFA evidence gets a detail naming the malformed ``amr``.
     malformed_amr = "amr" in claims and not (
         isinstance(raw_amr, list) and all(isinstance(v, str) for v in raw_amr)
     )
