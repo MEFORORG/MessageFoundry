@@ -511,14 +511,39 @@ def test_a_tag_that_would_be_dropped_is_refused(
         ("-BuildsOn", "d20261026T101500123-a1b2c3", "-Tag", "other-tag", "refusal-affected-work"),
     ],
 )
-def test_the_binder_refuses_what_would_leave_a_record_untagged(
+def test_an_argument_that_would_leave_a_record_untagged_is_refused(
     sb: Sandbox, extra: tuple[str, ...]
 ) -> None:
     proc = sb.run(DECISION, *C_DECISION, *extra)
-    assert proc.returncode == 1, (proc.stdout, proc.stderr)
-    # Both binder refusals, the unknown name and the extra positional value, say this.
-    assert "cannot be found" in proc.stderr
+    # The script's own refusal, exit 2 and its own words, not a localized binder message.
+    assert proc.returncode == 2, (proc.stdout, proc.stderr)
+    assert "decision.ps1: unknown argument(s)" in proc.stderr
     assert "LOGGED" not in proc.stdout and sb.spool() == [] and sb.calls == []
+
+
+@pytest.mark.parametrize("extra", ["-Tags x", "-BuildsOn d20261026T101500123-a1b2c3 -Tag a b"])
+def test_an_in_process_refusal_never_leaves_an_earlier_no_review_code(
+    sb: Sandbox, extra: str
+) -> None:
+    """The review probe: an in-process -Gate call right after a command that exited 10 (NO-REVIEW)
+    must not leave 10 in $LASTEXITCODE. A binder refusal would set none, so the 10 would stand."""
+    local = sb.argv(DECISION)[4].replace("'", "''")
+    command = (
+        "pwsh -NoProfile -Command 'exit 10'; "
+        f"& '{local}' -Gate -Item 1 {extra} 2>$null; "
+        '"rc=$LASTEXITCODE"'
+    )
+    proc = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command],
+        cwd=str(sb.repo),
+        env=sb.env(),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+        check=False,
+    )
+    assert proc.stdout.strip().splitlines()[-1] == "rc=2", (proc.stdout, proc.stderr)
 
 
 def test_a_common_parameter_still_binds(sb: Sandbox) -> None:

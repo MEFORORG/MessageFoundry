@@ -41,7 +41,7 @@
     no decision on the item was reversed in the 60 days read; the reversal budget is open (plan 4.5:
     3 reversals fleet-wide or 2 of the seat's own decisions inside 24 hours close it for 24 hours);
     the chain is no deeper than two (plan 4.6, below); and the cost rung is not hit (plan 4.7).
-    IT FAILS CLOSED. No exit code but 10 is NO-REVIEW, so a crash or binder refusal (1), a usage error (2) or anything
+    IT FAILS CLOSED. No exit code but 10 is NO-REVIEW, so a crash (1), a usage error (2) or anything
     else reads as no permission. A read that fails, a seat that cannot be named, and a cost reading
     that is UNKNOWN all answer REVIEW. HALT comes from the cost rung only, and is checked first; the
     Lander is exempt from it (korus roles/COMMON.md, The three usage states). The gate stops at the
@@ -89,15 +89,18 @@
     Its rule is the owner ruling of 2026-11-30, record d20261130T212032740-ab4069; condition 5 as
     numbered in korus roles/LANDER.md, section "Work a refusal touched", which is on a pushed korus
     branch and not yet on korus main as of 2026-11-30. digest.ps1's section "Refusal-affected work"
-    lists the records carrying the tag, in `tags` or as a whole word in `note`, where that text
+    lists the records carrying the tag, in `tags` or as a bare word in `note`, where that text
     told seats to put it until this field existed. It reads only the -Window days ending its -Day,
     60 by default, and says so when a read was incomplete.
 
-    AN UNKNOWN PARAMETER OR AN EXTRA VALUE IS REFUSED by PowerShell's binder: the script takes
-    named parameters only, so a misspelt -Tags, or a second value after -Tag, cannot bind to
-    another parameter and leave the record untagged. Under `pwsh -File` that refusal exits 1,
-    as a crash does, and writes nothing. Common parameters bind, but the script sets its own
-    $ErrorActionPreference, so an -ErrorAction a caller passes changes nothing.
+    AN UNKNOWN PARAMETER OR AN EXTRA VALUE IS REFUSED, exit 2, before anything is read or written.
+    The script takes named parameters only, so a misspelt -Tags, or a second value after -Tag,
+    cannot bind to another parameter and leave the record untagged; both land in -Unbound, which
+    the script refuses itself rather than leaving to PowerShell's binder. A binder refusal sets no
+    exit code for an in-process caller, whose $LASTEXITCODE would keep an earlier command's value,
+    10 included, which is NO-REVIEW. A value a parameter's own validation rejects, such as -Class X,
+    still fails in the binder, as it did before this paragraph. Common parameters bind, but the
+    script sets its own $ErrorActionPreference, so an -ErrorAction a caller passes changes nothing.
 
     The seat defaults to the one this session declared in the seat registry, found by its session
     id; the session id defaults to $env:CLAUDE_CODE_SESSION_ID. Only this worktree's two boxes and
@@ -155,7 +158,9 @@ param(
     [string]$Day = '',
     [ValidateRange(1, 100)][int]$Days = 1,
     [switch]$Json,
-    [string]$Repo = 'MEFORORG/MessageFoundry-vault'
+    [string]$Repo = 'MEFORORG/MessageFoundry-vault',
+    # Every argument nothing else binds; refused below (header, AN UNKNOWN PARAMETER).
+    [Parameter(ValueFromRemainingArguments = $true)][string[]]$Unbound = @()
 )
 
 Set-StrictMode -Version Latest
@@ -168,6 +173,11 @@ $ErrorActionPreference = 'Stop'
 if ($env:CLAUDE_CODE_REMOTE -eq 'true') {
     [Console]::Error.WriteLine('decision.ps1: refused in a Claude Code cloud session (CLAUDE_CODE_REMOTE=true). This VM''s .git/mefor-coord reaches no other session, so nothing was read or recorded.')
     exit 3
+}
+
+if ($Unbound.Count) {
+    [Console]::Error.WriteLine("decision.ps1: unknown argument(s): $($Unbound -join ' '). Nothing was read or written.")
+    exit 2
 }
 
 $modes = @($Log, $List, $Flush, $Gate | Where-Object { $_ })

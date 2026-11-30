@@ -469,7 +469,11 @@ def test_end_to_end_a_logged_decision_is_sampled_and_rated(sb: Sandbox) -> None:
 REFUSAL = "## Refusal-affected work"
 REFUSAL_NONE = "None: no record read in the window carries the tag `refusal-affected-work`."
 REFUSAL_UNREAD = "The log was not fully read (INCOMPLETE above), so a tagged record may be missing from this list."
-HIDDEN = "an unrated Class B decision, or about one, so its outcome and undo are not shown here"
+HIDDEN = (
+    "may still be blind, or is about a decision that may be, so its outcome and undo are not "
+    "shown here"
+)
+NOT_C = "[Class B, not C as the ruling requires]"
 TAG = "refusal-affected-work"
 C: dict[str, Any] = {"class": "C"}
 
@@ -504,15 +508,31 @@ def test_refusal_affected_work_lists_each_tagged_record_and_no_other(sb: Sandbox
 
 
 def test_refusal_affected_work_reads_hand_posted_and_interim_forms(sb: Sandbox) -> None:
-    """Another case, a bare string, and the tag as a whole word in the note (the interim form
-    decision.ps1's header names) are all listed; the tag inside a longer word is not."""
+    """Another case, a bare string, and the tag as a bare word in the note (the interim form
+    decision.ps1's header names) are all listed; the tag joined to other characters is not."""
     upper = rec(item="1", tags=["Refusal-Affected-Work"], **C)
     bare = rec(item="2", tags=TAG, **C)
     noted = rec(item="3", note=f"{TAG}: the push was refused", **C)
-    longer = rec(item="4", note=f"not-{TAG}-x", **C)
-    seed_vault(sb, [upper, bare, noted, longer])
+    mid = rec(item="4", note=f"logged as {TAG}.", **C)
+    joined = [
+        rec(item=str(n), note=note, **C)
+        for n, note in enumerate((f"not-{TAG}-x", f"{TAG}_followup", f"x_{TAG}", f"({TAG})"), 5)
+    ]
+    seed_vault(sb, [upper, bare, noted, mid, *joined])
     lines = refusal_section(digest(sb, "-Sample", "0"))
-    assert [ln.split("`")[1] for ln in lines] == [upper["id"], bare["id"], noted["id"]], lines
+    listed = [ln.split("`")[1] for ln in lines]
+    assert listed == [upper["id"], bare["id"], noted["id"], mid["id"]], lines
+
+
+def test_refusal_affected_work_flags_a_tagged_decision_that_is_not_class_c(sb: Sandbox) -> None:
+    """A note, or a hand-posted record, does not pass decision.ps1's Class C check, so the digest
+    names the breach. The decision is rated, so its outcome and undo show beside the flag."""
+    noted = rec(item="9", note=TAG, undo="u")
+    rating = rec("rating", item="9", ref=noted["id"], rating="agree", seat="owner")
+    seed_vault(sb, [noted, rating])
+    assert refusal_section(digest(sb, "-Sample", "0")) == [
+        f"- `{noted['id']}` decision, seat manager, item 9 {NOT_C}: outcome pending; undo: u"
+    ]
 
 
 def test_refusal_affected_work_prints_none_when_nothing_is_tagged(sb: Sandbox) -> None:
@@ -542,7 +562,7 @@ def test_refusal_affected_work_hides_an_unrated_class_b_decisions_give_aways(
     seed_vault(sb, [tagged, reversal])
     out = digest(sb, "-Sample", sample)
     assert refusal_section(out) == [
-        f"- `{tagged['id']}` decision, seat manager, item 8: {HIDDEN}",
+        f"- `{tagged['id']}` decision, seat manager, item 8 {NOT_C}: {HIDDEN}",
         f"- `{reversal['id']}` outcome, seat manager, item 8: {HIDDEN}",
     ]
     # The day's decision list shows an undrawn decision's outcome, as it did before this section,
@@ -560,8 +580,28 @@ def test_refusal_affected_work_shows_a_rated_class_b_decisions_outcome_and_undo(
     rating = rec("rating", item="8", ref=tagged["id"], rating="agree", seat="owner")
     seed_vault(sb, [tagged, rating])
     assert refusal_section(digest(sb, "-Sample", "0")) == [
-        f"- `{tagged['id']}` decision, seat manager, item 8: outcome pending; undo: shown undo"
+        f"- `{tagged['id']}` decision, seat manager, item 8 {NOT_C}: outcome pending; "
+        "undo: shown undo"
     ]
+
+
+@pytest.mark.parametrize("drawn", [False, True])
+def test_refusal_affected_work_hides_a_record_about_a_decision_it_did_not_read(
+    sb: Sandbox, drawn: bool
+) -> None:
+    """The review probe's shape: the decision a tagged record refers to was not read (its day's
+    read failed, it sits in another machine's spool, or it is older than the window), and may be
+    in a saved blind draw. Either way the record's outcome stays hidden."""
+    unread = f"d{days_before(3).replace('-', '')}T120000000-abcdef"
+    if drawn:
+        digests = sb.coord / "digests"
+        digests.mkdir(parents=True, exist_ok=True)
+        (digests / f"{days_before(3)}.sample.json").write_text(json.dumps([unread]))
+    about = rec("outcome", item="8", ref=unread, outcome="answered-secret", tags=[TAG], **C)
+    seed_vault(sb, [about])
+    out = digest(sb, "-Sample", "0")
+    assert refusal_section(out) == [f"- `{about['id']}` outcome, seat manager, item 8: {HIDDEN}"]
+    assert "answered-secret" not in out
 
 
 def test_refusal_affected_work_shows_a_hand_posted_other_kind_as_itself(sb: Sandbox) -> None:

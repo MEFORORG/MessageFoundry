@@ -177,11 +177,14 @@ function Test-DecisionTagged($Record, [string]$Tag, [switch]$AlsoNote) {
     # True when the record carries $Tag, ignoring case, so a hand-posted record in another case is
     # still listed rather than missed. Complete-DecisionRecord gives a record from before the field
     # an empty list; a hand-posted one may hold a bare string or null, which @() reads as well.
-    # -AlsoNote also counts the tag as a whole word in the note, for a tag some text told seats to put
+    # -AlsoNote also counts the tag as a bare word in the note, for a tag some text told seats to put
     # there before the field existed; only the caller knows which tag that is (decision.ps1, TAGS).
-    if (@(@($Record.tags) | ForEach-Object { ([string]$_).Trim() }) -contains $Tag) { return $true }
+    # Bare means space or the note's edge before it, and space, the edge or one of .,;: after it, so
+    # `x_refusal-affected-work` or `refusal-affected-work_followup` does not count. A sentence that
+    # mentions the bare word still does, and is listed: an extra line, not a missed record.
+    foreach ($t in @($Record.tags)) { if (([string]$t).Trim() -eq $Tag) { return $true } }
     if (-not $AlsoNote) { return $false }
-    return [string]$Record.note -match "(?<![A-Za-z0-9-])$([regex]::Escape($Tag))(?![A-Za-z0-9-])"
+    return [string]$Record.note -match "(?<!\S)$([regex]::Escape($Tag))(?=[\s.,;:]|\z)"
 }
 
 function Complete-DecisionRecord($Record) {

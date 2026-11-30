@@ -247,17 +247,25 @@ $md.Add('')
 # REFUSAL-AFFECTED WORK: every record tagged refusal-affected-work, under the rule decision.ps1's
 # header (TAGS) states. Unconditional, so it shows with the kill switch on, and it reads the whole
 # window, so a record from an earlier day is not missed by a day with no digest. A record in, or
-# referring to, an unrated Class B decision keeps its outcome and undo out of this section whatever
-# today's sample holds (Manager decision, 2026-11-30): a later run may draw it blind. One that can
-# never be drawn stays hidden here too, and the day's decision list shows what it shows. Every
-# printed field goes through Get-Short, so a newline in a hand-posted record cannot forge a line.
+# referring to, a decision that may still be blind keeps its outcome and undo out of this section
+# (Manager decisions, 2026-11-30): an unrated Class B decision whatever today's sample holds, since
+# a later run may draw it; any id in a saved blind draw of the window; and, for a record about
+# another, a decision this digest did not read, which may be either. One that can never be drawn
+# stays hidden here too, and the day's decision list shows what it shows. This check is this
+# section's; the sections above keep their own. Every printed field goes through Get-Short, so a
+# newline in a hand-posted record cannot forge a line.
 $md.Add('## Refusal-affected work')
 $md.Add('')
-$md.Add("Every record tagged ``$script:DecisionRefusalTag``, in its tags or as a word in its note, in the $Window days ending $Day (the rule is cited in ``scripts/coord/decision.ps1``, TAGS).")
+$md.Add("Every record tagged ``$script:DecisionRefusalTag``, in its tags or as a bare word in its note, in the $Window days ending $Day (the rule is cited in ``scripts/coord/decision.ps1``, TAGS).")
 $md.Add('')
 $refusal = @($all | Where-Object { Test-DecisionTagged $_ $script:DecisionRefusalTag -AlsoNote })
-$unratedB = @($joined | Where-Object { $_.kind -eq 'decision' -and [string]$_.class -eq 'B' -and -not $ratings.ContainsKey([string]$_.id) } |
-        ForEach-Object { [string]$_.id })
+$stillBlind = [System.Collections.Generic.HashSet[string]]::new([string[]]@($hiddenAnyDay))
+$readDecisions = [System.Collections.Generic.HashSet[string]]::new()
+foreach ($d in $joined) {
+    if ($d.kind -ne 'decision') { continue }
+    $null = $readDecisions.Add([string]$d.id)
+    if ([string]$d.class -eq 'B' -and -not $ratings.ContainsKey([string]$d.id)) { $null = $stillBlind.Add([string]$d.id) }
+}
 if (-not $res.Complete) {
     $md.Add('The log was not fully read (INCOMPLETE above), so a tagged record may be missing from this list.')
 }
@@ -269,8 +277,12 @@ foreach ($r in $refusal) {
     $item = if ($r.item) { Get-Short ([string]$r.item) 40 } else { '(none)' }
     $flag = if ($r.posted) { '' } else { ' (spooled, not yet posted)' }
     $head = "- ``$(Get-Short ([string]$r.id) 40)`` $(Get-Short ([string]$r.kind) 20), $who, item $item"
-    if ($unratedB -contains [string]$r.id -or ($r.ref -and $unratedB -contains [string]$r.ref)) {
-        $md.Add("${head}: an unrated Class B decision, or about one, so its outcome and undo are not shown here$flag")
+    # The ruling puts the tag on Class C decisions only; decision.ps1 -Tag enforces it, but a note
+    # or a hand-posted record does not pass through that check, so a breach is named here.
+    if ($r.kind -eq 'decision' -and [string]$r.class -ne 'C') { $head += " [Class $(Get-Short ([string]$r.class) 4), not C as the ruling requires]" }
+    $ref = [string]$r.ref
+    if ($stillBlind.Contains([string]$r.id) -or ($ref -and ($stillBlind.Contains($ref) -or -not $readDecisions.Contains($ref)))) {
+        $md.Add("${head}: may still be blind, or is about a decision that may be, so its outcome and undo are not shown here$flag")
         continue
     }
     if ($r.kind -ne 'decision') {

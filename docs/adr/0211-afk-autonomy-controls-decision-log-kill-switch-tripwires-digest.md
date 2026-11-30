@@ -166,7 +166,7 @@ reversals and tripwire hits; the bundled open Class C questions; spend (not in t
 section says so and points at `scripts/coord/usage.ps1`: designed, not built); collisions; Class D
 commands; and a calibration table. Added 2026-11-30: a section "Refusal-affected work" lists
 every record in the `-Window` days ending the digest's day tagged `refusal-affected-work`, in its
-`tags` or as a whole word in its `note`; `decision.ps1`'s header, TAGS, cites the rule it serves.
+`tags` or as a bare word in its `note`; `decision.ps1`'s header, TAGS, cites the rule it serves.
 
 **The blind sample.** Class B decisions from the day, drawn at random and saved locally, so a
 rerun shows the same sample. The target is 5 or 10 percent of the day's Class B decisions,
@@ -297,7 +297,7 @@ owner's 2026-10-21 approval of the plan, and the owner may overrule it at review
 
 `scripts/coord/decision.ps1 -Gate -Item <item> [-Seat <seat>] [-BuildsOn <id>]` answers which path
 a Class B act may take, as one word: **NO-REVIEW** (exit 10), **REVIEW** (exit 11) or **HALT**
-(exit 12). None is 0 or 4, so a crash or a binder refusal (1), a usage error (2), the cloud refusal (3) or "spooled"
+(exit 12). None is 0 or 4, so a crash (1), a usage error (2), the cloud refusal (3) or "spooled"
 (4) never reads as permission. NO-REVIEW is necessary, not sufficient: plan R4 also needs a single
 revert or PR close to undo the act, no Class C path touched, and live state read this turn, which
 the gate cannot see, so the session still checks those. The script's header lists the gate's own
