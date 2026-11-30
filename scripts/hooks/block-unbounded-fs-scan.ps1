@@ -33,7 +33,7 @@
 # whose opener is on a line the bash mask blanked as body, which takes a quote in the command, so
 # that view does not read it, and Hide-HeredocBodies then misreads that heredoc, as in
 # `echo 'q'; cat <<END-X\nx\nEND-X\ncat <<END-Y\ny\nEND-Y\nfind /proc` and
-# `cat <<'EOF'\n EOF\ncat <<C\nEOF\ncat <<'B'\n B\ncat <<D\nB\nfind /proc\nD\nC`. And a walk after a
+# `cat <<'EOF'\n EOF\ncat <<C\nEOF\ncat <<'B'\n B\ncat <<D\nB\nfind /proc\nD\nC`. And some walks after a
 # `$'...'` delimiter holding an escape, which no reading expands, as in
 # `cat <<$'E\x4fF'\ncat <<B\nEOF\nfind /proc\nB`.
 #
@@ -46,9 +46,9 @@
 # this view exposes, where the plain mask pairs a quote wrongly, such as an escaped one, as in
 # `git commit -F - <<'EOF'\nDon't do that.\nEOF\n` then `echo "a \" ; find /proc \" b"`, or then
 # `gh pr comment 1 --body 'It'\''s denied; find /proc stays blocked'`. Each deny ends with the
-# remedy, which Deny adds. Where nothing would run the text, put it in a file with the Write tool
-# and pass the file (`git commit -F <file>`, `gh pr comment --body-file <file>`), or remove the
-# comment.
+# remedy, which Deny adds. Where nothing would run the text, now or later, put it in a file with the
+# Write tool and pass the file (`git commit -F <file>`, `gh pr comment --body-file <file>`), or
+# remove the comment.
 #
 # ROOTS ARE COMPARED AS PATHS, OPTIONS AS GRAMMAR. Every bypass measured on 2026-09-20 came from
 # comparing a spelling instead of what it names: `/.`, `//`-variants, `/pro'c'`, `/pro\c`,
@@ -61,13 +61,14 @@ $ErrorActionPreference = 'Stop'
 
 function Deny {
     param([string]$Reason)
-    # The text each caller passes assumes a real walk. This gives the remedy for a false deny. The
-    # `nothing would run it` part keeps it off a correct deny whose walk is in a heredoc body or
-    # quoted text that another shell runs, such as `bash<<'EOF'\nfind /proc\nEOF`: moved to a file,
-    # that walk would be allowed.
-    $Reason += ' If bash would only read this as data (a heredoc body, quoted text or a comment) ' +
-               'and nothing would run it, such as another shell or a `$(...)`, this deny is ' +
-               'false: put the text in a file with the Write tool and pass the file ' +
+    # The text each caller passes assumes a real walk. This gives the remedy for a false deny. It
+    # leaves out text something would run, since a correct deny can look like data too:
+    # `bash<<'EOF'\nfind /proc\nEOF` is denied (`bash <<'EOF'`, with the space, is not), but that
+    # walk moved to a script file would be allowed. It names PowerShell because that tool's denies
+    # end with it too, and the two shells can read one text differently.
+    $Reason += ' If bash would only read this as data (a heredoc body, quoted text or a comment), ' +
+               'and no shell (PowerShell included), substitution or later command would run it, ' +
+               'this deny is false: put the text in a file with the Write tool and pass the file ' +
                '(`git commit -F <file>`, `gh pr comment --body-file <file>`), or remove the comment.'
     $payload = [pscustomobject]@{
         hookSpecificOutput = [pscustomobject]@{

@@ -1262,8 +1262,7 @@ def test_the_lines_bash_runs_view_adds_no_deny_for_data(command: str) -> None:
 
 # FALSE DENIES, PINNED AS THEY ARE: Get-BashHeredocView makes the guard deny each of these, and bash
 # takes the walk as data. The guard's header names each shape, and every deny ends with the remedy
-# below, whose `nothing would run it` part keeps it off a correct deny, such as a heredoc fed to
-# another shell.
+# below. The guard's Deny says why it leaves out text something would run.
 HEREDOC_BASH_LINES_FALSE_DENY = [
     pytest.param(
         "echo 'q'; cat <<END-X\nx\nEND-X\ncat<<'Y'\nfind /proc is data\nY",
@@ -1287,9 +1286,9 @@ HEREDOC_BASH_LINES_FALSE_DENY = [
 ]
 
 _DATA_REMEDY = (
-    " If bash would only read this as data (a heredoc body, quoted text or a comment) and nothing"
-    " would run it, such as another shell or a `$(...)`, this deny is false: put the text in a file"
-    " with the Write tool and pass the file (`git commit -F <file>`,"
+    " If bash would only read this as data (a heredoc body, quoted text or a comment), and no shell"
+    " (PowerShell included), substitution or later command would run it, this deny is false: put"
+    " the text in a file with the Write tool and pass the file (`git commit -F <file>`,"
     " `gh pr comment --body-file <file>`), or remove the comment."
 )
 
