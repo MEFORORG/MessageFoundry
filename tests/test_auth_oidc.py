@@ -612,7 +612,7 @@ def test_a_malformed_amr_is_observed_as_none_where_the_token_signs_in(
 ) -> None:
     """Where the token signs in without its amr, the principal carries no amr, so the audit row and
     the callback-floor exemption read none of the malformed claim's strings. Before BACKLOG #8370
-    they read ``("mfa",)`` from the element cases."""
+    they read the element cases' strings, such as ``("mfa",)``."""
     jws = _mint(rsa_key, "k1", _good_claims(amr=amr, acr="phr"))
     principal = oidc.validate_id_token(
         jws, _policy(**policy_over), _cache_for(rsa_key), clock=lambda: 1_000_100
@@ -635,12 +635,17 @@ def test_a_well_formed_amr_is_still_observed_whole(
     assert caplog.records == []
 
 
-def test_an_absent_amr_keeps_the_gate_detail_and_logs_nothing(
-    rsa_key: rsa.RSAPrivateKey, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("amr", [_ABSENT, []], ids=["absent", "empty-array"])
+def test_an_absent_or_empty_amr_keeps_the_gate_detail_and_logs_nothing(
+    rsa_key: rsa.RSAPrivateKey, amr: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Negative control for the new detail: a token that sent no amr is not reported as malformed."""
+    """Negative control for the new detail: a token that sent no amr, or an empty array, is not
+    reported as malformed."""
     claims = _good_claims()
-    del claims["amr"]
+    if amr is _ABSENT:
+        del claims["amr"]
+    else:
+        claims["amr"] = amr
     jws = _mint(rsa_key, "k1", claims)
     with (
         caplog.at_level("WARNING", logger="messagefoundry.auth.oidc.claims"),
