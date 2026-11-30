@@ -91,6 +91,7 @@ __all__ = [
     "checkpoint_invocations",
     "counts_under_dek",
     "idle_checkpoint_total",
+    "reserve_ahead_is_idle",
     "reserve_invocations_ahead",
 ]
 
@@ -179,6 +180,18 @@ def idle_checkpoint_total(cipher: Cipher | None, *, settle: bool = False) -> int
     if _pass_need(bound, settle=settle):
         return None
     return bound.cumulative_invocations()
+
+
+def reserve_ahead_is_idle(cipher: Cipher | None, count: int) -> bool:
+    """True when :func:`reserve_invocations_ahead` for ``count`` would add nothing.
+
+    The lock-free twin of :func:`idle_checkpoint_total` for a reservation, with the same test the
+    reservation makes under its lock, so a backend can skip its locks when the reserve already
+    covers the burst."""
+    bound = bounded_cipher(cipher)
+    if bound is None or count <= 0:
+        return True
+    return bound.invocation_bound_enabled and not bound.invocation_reserve_shortfall(ahead=count)
 
 
 async def _add_then_grant(
