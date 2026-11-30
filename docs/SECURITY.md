@@ -3715,8 +3715,8 @@ with no page.
     fails. An error there that is not a store refusal, such as a defect, also fails the sign-in,
     even when its row then lands on its own, and so does an error from writing the roles again.
     That last error pages `audit_write_failed` under the same key too, whether or not anything was
-    written. In each of these cases the engine first tries to revoke the account's other sessions and sends
-    the notice. The sign-in route raises `administrator_granted`, keyed `user:<username>`, with
+    written. In each of these cases the engine first tries to revoke the account's other sessions
+    and sends the notice. The sign-in route raises `administrator_granted`, keyed `user:<username>`, with
     `granted_by` set to `<directory>` and `via` naming the route: `directory_sign_in_negotiate`
     for `POST /auth/negotiate`, `directory_sign_in_sso` for `GET /ui/sso`, and
     `directory_sign_in_oidc` for the `/ui/oidc` callback. A sign-in the engine refuses after the
@@ -6451,7 +6451,8 @@ write them counts the change too, as does a store refusal of that read, and such
 reconciler then reports too. Any other error from the retry or that read counts the change as
 well: any `no_enabled_administrator` or `administrator_granted` alert the change is due is raised,
 the revoke is still tried and the user told, and then the error is raised, which ends the pass
-with no `ad_session_revoked` alert for that account. A write that finds the roles moved to another set since
+with no `ad_session_revoked` alert for that account or for any account the pass already revoked,
+as for any pass that fails part-way, below. A write that finds the roles moved to another set since
 the apply read them writes nothing. A sign-in that wrote between the pass's plan and its apply is
 still overwritten, as is a newer write of the same set the apply read. The second still reports when
 it ends a session the first had not yet ended; `AuthService._apply_reconcile_revocation` names that

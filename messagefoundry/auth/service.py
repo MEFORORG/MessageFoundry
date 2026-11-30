@@ -4834,8 +4834,9 @@ class AuthService:
         #: account per state change: `_record_paging_refusals` sets it, `_note_paging_refusals`
         #: re-arms it, and the prune drops an account that left.
         self._reconcile_paging_refused: dict[str, str] = {}
-        #: The action of each row the running reconcile pass could not write, in order (BACKLOG
-        #: #3018 step 2). Emptied as a pass starts and copied onto the plan it returns, as
+        #: The action of each row the running reconcile pass could not write and noted, in order
+        #: (BACKLOG #3018 step 2); ``ReconcilePlan.audit_refused`` names rows it does not note.
+        #: Emptied as a pass starts and copied onto the plan it returns, as
         #: ``ReconcilePlan.audit_refused``, so the lifespan task pages ``audit_write_failed``.
         self._reconcile_refused_rows: list[str] = []
         #: user_id -> that account's last ``2K - 1`` probes, oldest first, True where one read it
@@ -5031,7 +5032,8 @@ class AuthService:
 
     def _page_sign_in_audit_refused(self, action: str) -> None:
         """Page ``audit_write_failed`` for a directory sign-in's role-sync row the store refused
-        twice (BACKLOG #2221), through the injected alert. Never raises."""
+        twice, or whose role write raised again without it (BACKLOG #2221), through the injected
+        alert. Never raises."""
         if self._sign_in_audit_alert is None:
             return
         try:
@@ -10605,8 +10607,9 @@ class AuthService:
         The pass is **planned in full before anything is written**, so an abort leaves the store
         byte-identical — including the role re-diff.
 
-        Every plan it returns carries the actions of the rows the pass could not write
-        (``audit_refused``, BACKLOG #3018 step 2), whichever return it took.
+        Every plan it returns carries the actions of the rows the pass could not write and noted
+        (``audit_refused``, BACKLOG #3018 step 2), whichever return it took; that field names
+        rows it does not note. A pass that raises returns no plan.
         """
         self._reconcile_refused_rows = []
         plan = await self._reconcile_directory_pass()
@@ -12452,12 +12455,15 @@ class AuthService:
         ``on_refused``, which reports its action for a page, and returned. A row that lands on its
         own is logged at WARNING. A held error, the first or one from the row written on its own,
         is returned for the caller to raise once its own steps have run: the revoke, the user's
-        notice and the pages it raises itself. On the reconciler that raise still ends the pass,
-        which then returns no plan, so the alerts and the ``audit_refused`` notes that plan would
-        have carried are lost (vault BACKLOG #8221 item 4). Every ``Exception`` is caught at those
-        two points, so an error
-        :func:`~messagefoundry.store.base.audit_write_errors` does not name still gets the retry
-        without the row; :func:`_is_held_write_error` decides only how it is logged and paged.
+        notice and the pages it raises itself. Every ``Exception`` is caught at those two points,
+        so an error :func:`~messagefoundry.store.base.audit_write_errors` does not name still gets
+        the retry without the row; :func:`_is_held_write_error` decides only how it is logged and
+        paged.
+
+        **On the reconciler, a raise here or of a held error ends the pass** (vault BACKLOG #8221
+        item 4). The pass then returns no plan, so the alerts and the ``audit_refused`` notes that
+        plan would have carried are lost, this call's ``on_refused`` note among them. Pages a step
+        raises itself, such as ``administrator_granted``, still go.
 
         **An error from the retry raises out of here.** The retry may have committed with no row,
         so it is logged at ERROR, ``on_refused`` reports the action, and the first error is raised
@@ -12837,8 +12843,7 @@ class AuthService:
             # so it carries its own row: a crash or a refused revoke after it cannot leave the new
             # roles unrecorded. The login sync's action, marked with this path. A defect in that
             # write comes back as `pending`, raised only once the revoke has been tried and any
-            # notice sent. The raise still ends the pass, so the plan's alerts and its
-            # ``audit_refused`` notes are lost (vault BACKLOG #8221 item 4).
+            # notice sent; :meth:`_write_with_row` says what that raise costs the pass.
             try:
                 roles = await self._write_reconciled_roles(
                     revocation, revocation.role_ids, user.role_ids
@@ -12991,9 +12996,8 @@ class AuthService:
             )
         if pending is not None:
             # A held error of the role write or the revoke, raised only once the sessions ended
-            # and any notice was sent (BACKLOG #3018 step 4). Raising it ends the pass, which then
-            # returns no plan, so this revocation's alert and the pass's other alerts and
-            # ``audit_refused`` notes are lost (vault BACKLOG #8221 item 4).
+            # and any notice was sent (BACKLOG #3018 step 4); :meth:`_write_with_row` says what
+            # that raise costs the pass.
             raise pending
         return "reported"
 

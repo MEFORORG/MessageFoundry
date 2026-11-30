@@ -14383,8 +14383,8 @@ def create_managed_app(
                         # BACKLOG #3965: the step-up return audit budget's all-callers backstop
                         # pages audit_write_failed here when it stops a row, at most once a window.
                         step_up_return_audit_alert=step_up_return_audit_alert(alert_sink),
-                        # BACKLOG #2221: a directory sign-in's role-sync row refused twice pages
-                        # audit_write_failed here.
+                        # BACKLOG #2221: a directory sign-in's role-sync row refused twice, or a
+                        # role write that raised again without it, pages audit_write_failed here.
                         sign_in_audit_alert=directory_sign_in_audit_alert(alert_sink),
                         # BACKLOG #3937: the relying party a passkey must be under to count as a way
                         # past the sign-in lock at the factor-drop gates; None counts none.

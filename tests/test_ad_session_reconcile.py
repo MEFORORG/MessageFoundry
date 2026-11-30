@@ -100,6 +100,7 @@ from tests._log_absence import assert_capture_sees
 from tests.test_ad_user_account_control import _InverseSink
 from tests.test_alert_sinks import _drain, _RecordingTransport
 from tests.test_approval_requester_recheck import _Sink
+from tests.test_shape_error_callers_6720 import _sqlite_error
 from tests.test_user_seal import _raw_for
 
 PW = "Sup3rSecret!!"
@@ -6630,13 +6631,7 @@ async def test_a_revocation_row_refused_twice_still_ends_the_sessions_and_pages(
 def _shape_error() -> sqlite3.OperationalError:
     """A real SQLite store-shape error: the generic ``SQLITE_ERROR`` code with a missing-table
     message, which ``is_store_shape_error`` counts."""
-    conn = sqlite3.connect(":memory:")
-    try:
-        with pytest.raises(sqlite3.OperationalError) as info:
-            conn.execute("SELECT 1 FROM no_such_audit_table")
-    finally:
-        conn.close()
-    exc = info.value
+    exc = _sqlite_error("SELECT 1 FROM no_such_audit_table")
     assert is_store_shape_error(exc), str(exc)  # control: it is a shape error
     return exc
 
@@ -8055,11 +8050,11 @@ async def test_a_shape_error_from_the_reconciler_revoke_is_raised_after_one_rowl
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Vault BACKLOG #8221 item 20: ``_revoke_with_row``, the reconciler's revoke, against a store
-    whose revoke raises a store-shape error every time. The try with the row is sorted as a
-    refusal, so it is applied again without the row; that retry goes through
-    ``_revoke_after_commit``, which reads the same error as a defect and raises it at once,
-    unretried, with no ``auth.sessions_revoke_failed`` row. The page is noted for the pass, and
-    the error is raised. This pins the behaviour on ``main``."""
+    whose revoke raises a store-shape error every time. Like any error from the try with the row,
+    it is applied again without the row; that retry goes through ``_revoke_after_commit``, which
+    reads the same error as a defect and raises it at once, unretried, with no
+    ``auth.sessions_revoke_failed`` row. The action is noted and the error raised. The note never
+    pages: the raise ends the pass, which returns no plan. This pins the behaviour on ``main``."""
     store, _, service, _ = await _scoped_service(_GRP_A)
     try:
         user = await _signed_out(store, "jdoe")

@@ -729,10 +729,11 @@ class AlertSink(Protocol):
         step-up return's audit budget uses ``step_up_return:audit_budget:<action>`` when its
         all-callers backstop stops a row, at most once a window per action (BACKLOG #3965); that
         row was shed by the budget, not refused by the store. The directory reconciler uses
-        ``directory-reconciler:<action>`` for a row a completed pass could not write, once per
-        action per pass (BACKLOG #3018 step 2), and a directory sign-in
-        ``directory-sign-in:<action>`` for a role-sync row the store refused twice (BACKLOG
-        #2221). ``action`` is
+        ``directory-reconciler:<action>`` for a row a completed pass could not write and noted,
+        once per action per pass (BACKLOG #3018 step 2); at least some of a pass's rows are
+        written softly and never noted (``ReconcilePlan.audit_refused``). A directory sign-in uses
+        ``directory-sign-in:<action>`` for a role-sync row the store refused twice, or a role write
+        that raised again without its row (BACKLOG #2221). ``action`` is
         the audit action of the lost row, such as ``approval.approved``. The row's detail is NOT
         carried. The ERROR log line written beside this alert carries the row's detail on some paths
         and only the exception on others; docs/SECURITY.md says which. It is raised whether the gate
@@ -1894,14 +1895,15 @@ def _keyed_audit_write_failed(sink: AlertSink, prefix: str, source: str) -> Call
 
 
 #: The prefix of the ``audit_write_failed`` key for a directory sign-in's role-sync row the store
-#: refused in the role write's transaction and on its own too (BACKLOG #2221). The action follows a
-#: colon, as for the other keys of that alert.
+#: refused in the role write's transaction and on its own too, or whose role write raised again
+#: without it (BACKLOG #2221). The action follows a colon, as for the other keys of that alert.
 DIRECTORY_SIGN_IN_AUDIT_KEY = "directory-sign-in"
 
 
 def directory_sign_in_audit_alert(sink: AlertSink) -> Callable[[str], None]:
     """An alert callable for :class:`~messagefoundry.auth.service.AuthService`: each call, with the
-    audit action of a directory sign-in's role-sync row the store refused twice, raises
+    audit action of a directory sign-in's role-sync row the store refused twice, or whose role
+    write raised again without it, raises
     :meth:`AlertSink.audit_write_failed` keyed ``<DIRECTORY_SIGN_IN_AUDIT_KEY>:<action>`` (BACKLOG
     #2221). Carries the key and the action name only. Never raises."""
     return _keyed_audit_write_failed(sink, DIRECTORY_SIGN_IN_AUDIT_KEY, "directory sign-in")
