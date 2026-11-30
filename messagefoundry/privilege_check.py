@@ -302,7 +302,8 @@ def vault_consumers(settings: ServiceSettings) -> list[VaultConsumer]:
                 "store Transit cipher (token in MEFOR_STORE_VAULT_TOKEN)",
                 "read on transit/keys/<data key> and transit/keys/<audit key>; update on "
                 "transit/encrypt/<data key>, transit/decrypt/<data key>, transit/hmac/<audit key> "
-                "and transit/verify/<audit key>; " + _SELF_READ_GRANT,
+                "and transit/verify/<audit key>; update on auth/token/renew-self, for the token's "
+                "renewal; " + _SELF_READ_GRANT,
             )
         )
     elif store.key_provider == "vault":
@@ -381,6 +382,26 @@ _VAULT_CAPABILITIES = frozenset(
 
 def _caps(caps: Iterable[str]) -> str:
     return ", ".join(sorted(c if c in _VAULT_CAPABILITIES else _quoted(c) for c in caps)) or "none"
+
+
+def _transit_lapse_notes(reading: VaultTokenReading) -> list[str]:
+    """What the Transit cipher's renewal cannot do for this token (BACKLOG #5609): a TTL token that
+    is not renewable lapses at its TTL, and an ``explicit_max_ttl`` caps a renewable one. Each is a
+    note, like a missing capability, so it changes neither the hop's state nor what refuses a start
+    under ``enforce``; ``serve`` logs a WARNING naming the lapse time when the store opens."""
+    if not reading.ttl:
+        return []  # no expiry, or a TTL lookup-self did not report
+    if reading.renewable is False:
+        return [
+            f"the token has a ttl of {reading.ttl}s and is not renewable, so the Transit cipher "
+            "cannot renew it and every Transit call fails once it lapses"
+        ]
+    if reading.explicit_max_ttl:
+        return [
+            f"the token's explicit_max_ttl of {reading.explicit_max_ttl}s caps it, so every "
+            "Transit call fails once it reaches that cap, whatever renewal does"
+        ]
+    return []
 
 
 def vault_hop(
@@ -463,6 +484,8 @@ def vault_hop(
         # read as two policies, or end the list and append a verdict of its own (BACKLOG #2891).
         names = ", ".join(_quoted(p) for p in reading.policies)
         seen.append(f"token policies [{names}], {ttl}, {renew[reading.renewable]}")
+        if consumer.kind == "transit":
+            notes.extend(_transit_lapse_notes(reading))
     checked = [p for p in reading.required if p in reading.capabilities]
     if checked:
         seen.append("; ".join(f"{p}: {_caps(reading.capabilities[p])}" for p in checked))

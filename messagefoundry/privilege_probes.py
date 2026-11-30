@@ -90,6 +90,9 @@ class VaultTokenReading:
     policies: tuple[str, ...] = ()
     ttl: int | None = None
     renewable: bool | None = None
+    #: The token's ``explicit_max_ttl`` in seconds, a cap no renewal passes; ``0`` for none, and
+    #: ``None`` when lookup-self did not report it (BACKLOG #5609).
+    explicit_max_ttl: int | None = None
     required: Mapping[str, frozenset[str]] = field(default_factory=dict)
     admin_paths: tuple[str, ...] = ()
     capabilities: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
@@ -343,6 +346,7 @@ def read_vault_token(
     policies: tuple[str, ...] = ()
     ttl: int | None = None
     renewable: bool | None = None
+    explicit_max_ttl: int | None = None
     try:
         response: Any = client.auth.token.lookup_self()
         data = response.get("data") if isinstance(response, Mapping) else None
@@ -357,6 +361,8 @@ def read_vault_token(
         ttl = raw_ttl if isinstance(raw_ttl, int) and not isinstance(raw_ttl, bool) else None
         raw_renewable = data.get("renewable")
         renewable = raw_renewable if isinstance(raw_renewable, bool) else None
+        raw_cap = data.get("explicit_max_ttl")
+        explicit_max_ttl = raw_cap if type(raw_cap) is int and raw_cap >= 0 else None
     except (OSError, InsecureHopRefused) as exc:
         # A transport failure (requests' errors are OSErrors): the capabilities read would wait out
         # the same timeout against the same server, so it is not sent. A refusal of the hop itself,
@@ -402,6 +408,7 @@ def read_vault_token(
         policies=policies,
         ttl=ttl,
         renewable=renewable,
+        explicit_max_ttl=explicit_max_ttl,
         required=needed,
         admin_paths=admin,
         capabilities=capabilities,
