@@ -248,7 +248,8 @@ def test_tray_probe_discards_a_compressed_chunked_reply_that_says_content_length
     """The review's bypass on the tray copy, and finding 3: the discard is logged, by cause and
     path, with nothing of the reply in the record."""
     monkeypatch.setattr(probe_module, "MAX_PROBE_RESPONSE_BYTES", _CEILING)
-    monkeypatch.setattr(probe_module, "_encoded_reply_warned", False)
+    # raising=False, so on a tree without the log the inflation assertion is what fails.
+    monkeypatch.setattr(probe_module, "_encoded_reply_warned", False, raising=False)
     stream = _CountingStream(_BOMB)
     transport = _Transport(stream, "gzip", extra=_ZERO_BUT_CHUNKED)
     with (
