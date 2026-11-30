@@ -6,6 +6,9 @@ the version comparator, that the alert fires only on drift, and the [update_chec
 from __future__ import annotations
 
 import asyncio
+import logging
+import threading
+from collections.abc import Callable
 
 import pytest
 
@@ -39,7 +42,7 @@ def test_compare_versions() -> None:
     assert compare_versions("0.2.9", "0.3.0.dev1") == -1
 
 
-def test_diff_update_available_fires_alert() -> None:
+async def test_diff_update_available_fires_alert() -> None:
     sink = _RecordingSink()
     runner = UpdateCheckRunner(
         UpdateCheckSettings(),
@@ -47,7 +50,8 @@ def test_diff_update_available_fires_alert() -> None:
         current_version="0.2.9",
         pinned_source=lambda: "0.3.0",
     )
-    result = runner.run_once()
+    result = await runner.run_once()
+    assert result is not None
     assert result.update_available is True
     assert result.current_version == "0.2.9"
     assert result.pinned_version == "0.3.0"
@@ -55,7 +59,7 @@ def test_diff_update_available_fires_alert() -> None:
     assert runner.latest == result
 
 
-def test_diff_up_to_date_no_alert() -> None:
+async def test_diff_up_to_date_no_alert() -> None:
     sink = _RecordingSink()
     runner = UpdateCheckRunner(
         UpdateCheckSettings(),
@@ -63,12 +67,13 @@ def test_diff_up_to_date_no_alert() -> None:
         current_version="0.3.0",
         pinned_source=lambda: "0.3.0",
     )
-    result = runner.run_once()
+    result = await runner.run_once()
+    assert result is not None
     assert result.update_available is False
     assert sink.calls == []
 
 
-def test_diff_running_newer_no_alert() -> None:
+async def test_diff_running_newer_no_alert() -> None:
     # A source/dev build running ahead of the installed pin is NOT "an update available".
     sink = _RecordingSink()
     runner = UpdateCheckRunner(
@@ -77,12 +82,13 @@ def test_diff_running_newer_no_alert() -> None:
         current_version="0.4.0",
         pinned_source=lambda: "0.3.0",
     )
-    result = runner.run_once()
+    result = await runner.run_once()
+    assert result is not None
     assert result.update_available is False
     assert sink.calls == []
 
 
-def test_no_pinned_metadata_no_alert() -> None:
+async def test_no_pinned_metadata_no_alert() -> None:
     # A checkout with no installed distribution metadata -> pinned None -> no diff, no alert.
     sink = _RecordingSink()
     runner = UpdateCheckRunner(
@@ -91,7 +97,8 @@ def test_no_pinned_metadata_no_alert() -> None:
         current_version="0.2.9",
         pinned_source=lambda: None,
     )
-    result = runner.run_once()
+    result = await runner.run_once()
+    assert result is not None
     assert result.update_available is False
     assert result.pinned_version is None
     assert sink.calls == []
@@ -126,8 +133,15 @@ def test_settings_bad_mode_rejected() -> None:
 
 
 def test_settings_bad_interval_rejected() -> None:
-    with pytest.raises(ValueError, match="must be > 0"):
+    with pytest.raises(ValueError, match="must be a finite number > 0"):
         UpdateCheckSettings(check_interval_seconds=0)
+
+
+@pytest.mark.parametrize("interval", [float("nan"), float("inf"), float("-inf")])
+def test_settings_non_finite_interval_rejected(interval: float) -> None:
+    # BACKLOG #6836: NaN passed the old `v <= 0` test; [cert_monitor]'s validator refuses it too.
+    with pytest.raises(ValueError, match="must be a finite number > 0"):
+        UpdateCheckSettings(check_interval_seconds=interval)
 
 
 def test_update_available_in_alert_event_types() -> None:
@@ -192,9 +206,128 @@ async def test_start_runs_immediate_pass_then_stops() -> None:
     )
     runner.start()
     try:
-        # start() runs one immediate pass so /status has a result without waiting the interval.
+        # The loop's first pass runs at once, so /status has a result without waiting the interval.
+        await asyncio.wait_for(_until(lambda: runner.latest is not None), timeout=5)
         assert runner.latest is not None
         assert runner.latest.update_available is True
         assert sink.calls == [("messagefoundry", "0.2.9", "0.3.0")]
     finally:
         await runner.stop()
+
+
+async def _until(condition: Callable[[], bool]) -> None:
+    while not condition():
+        await asyncio.sleep(0.01)
+
+
+def _undecodable() -> str | None:
+    # What importlib.metadata.version raised for an undecodable METADATA, measured on Python 3.14.
+    raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+
+async def test_start_survives_an_unreadable_metadata_read(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """BACKLOG #6836: Engine.start calls start() on the event loop. A metadata read that raises must
+    not escape start(), and the pass that met it logs it and leaves no result."""
+    runner = UpdateCheckRunner(
+        UpdateCheckSettings(check_interval_seconds=3600.0),
+        current_version="0.2.9",
+        pinned_source=_undecodable,
+    )
+    with caplog.at_level(logging.WARNING, logger="messagefoundry.pipeline.update_check"):
+        runner.start()  # raised UnicodeDecodeError before the fix
+        try:
+            await asyncio.wait_for(
+                _until(lambda: "could not read the installed version metadata" in caplog.text),
+                timeout=5,
+            )
+        finally:
+            await runner.stop()
+    assert runner.latest is None
+
+
+async def test_the_metadata_read_runs_off_the_event_loop() -> None:
+    """BACKLOG #6836: the read is file I/O, so neither the loop nor a direct caller runs it on the
+    event loop's thread."""
+    readers: list[int] = []
+
+    def source() -> str | None:
+        readers.append(threading.get_ident())
+        return "0.3.0"
+
+    runner = UpdateCheckRunner(
+        UpdateCheckSettings(check_interval_seconds=3600.0),
+        current_version="0.2.9",
+        pinned_source=source,
+    )
+    try:
+        await runner.run_once()
+        runner.start()
+        await asyncio.wait_for(_until(lambda: len(readers) == 2), timeout=5)
+    finally:
+        await runner.stop()
+    assert len(readers) == 2
+    assert threading.get_ident() not in readers
+
+
+async def test_a_failed_read_keeps_the_known_update(caplog: pytest.LogCaptureFixture) -> None:
+    """BACKLOG #6836: a read that fails for a moment keeps the previous result rather than replace a
+    known update with ``update_available=False`` until the next pass."""
+    sink = _RecordingSink()
+    reads: list[str | None | BaseException] = ["0.3.0", OSError(5, "I/O error")]
+
+    def source() -> str | None:
+        value = reads.pop(0)
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    runner = UpdateCheckRunner(
+        UpdateCheckSettings(), alert_sink=sink, current_version="0.2.9", pinned_source=source
+    )
+    first = await runner.run_once()
+    assert first is not None and first.update_available is True
+    with caplog.at_level(logging.WARNING, logger="messagefoundry.pipeline.update_check"):
+        second = await runner.run_once()
+    assert reads == []  # both reads ran
+    assert second == first
+    assert runner.latest == first
+    assert "keeping the previous result" in caplog.text
+    assert sink.calls == [("messagefoundry", "0.2.9", "0.3.0")]  # no second alert
+
+
+async def test_stop_returns_while_a_read_is_hung(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A read blocked on a stalled share holds the runner's own thread, not a shared one, and stop()
+    returns within its bounded wait and says so."""
+    from messagefoundry.pipeline import update_check
+
+    monkeypatch.setattr(update_check, "_STOP_WAIT_SECONDS", 0.05)
+    entered = threading.Event()
+    release = threading.Event()
+    reader_names: list[str] = []
+
+    def hung() -> str | None:
+        reader_names.append(threading.current_thread().name)
+        entered.set()
+        release.wait(30)
+        return "0.3.0"
+
+    runner = UpdateCheckRunner(
+        UpdateCheckSettings(check_interval_seconds=3600.0),
+        current_version="0.2.9",
+        pinned_source=hung,
+    )
+    runner.start()
+    try:
+        await asyncio.wait_for(asyncio.to_thread(entered.wait, 5), timeout=10)
+        assert entered.is_set()
+        with caplog.at_level(logging.WARNING, logger="messagefoundry.pipeline.update_check"):
+            await asyncio.wait_for(runner.stop(), timeout=5)
+    finally:
+        release.set()
+    assert "still reading the installed version metadata" in caplog.text
+    assert reader_names and reader_names[0].startswith("update-check")
+    assert runner.latest is None  # the abandoned read stored nothing

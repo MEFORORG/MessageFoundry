@@ -7632,8 +7632,10 @@ class UpdateCheckSettings(_Section):
     @field_validator("check_interval_seconds")
     @classmethod
     def _check_interval(cls, v: float) -> float:
-        if v <= 0:
-            raise ValueError("update_check.check_interval_seconds must be > 0")
+        # Finite as well as positive, for the reason [cert_monitor]'s validator gives: NaN passed
+        # `v <= 0`, and a NaN timer breaks asyncio's timer-heap order (BACKLOG #6836).
+        if not (v > 0 and math.isfinite(v)):
+            raise ValueError("update_check.check_interval_seconds must be a finite number > 0")
         return v
 
     @field_validator("mode")
