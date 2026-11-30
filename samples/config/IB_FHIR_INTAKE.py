@@ -41,7 +41,9 @@ def route(msg):
     # content_type="fhir" → msg is a RawMessage. A body that isn't a FHIR JSON object at all (e.g. a
     # mis-dropped file) is UNROUTED — still counted + logged, never an error. A body that looks like
     # JSON but is malformed lets FhirPeek.parse raise below → ERROR/dead-letter (count-and-log).
-    if not msg.raw.lstrip().startswith("{"):
+    # A non-HL7 body is decoded verbatim, so a file saved with a UTF-8 BOM keeps its leading U+FEFF,
+    # which str.lstrip() does not remove. Drop it first, as FhirPeek and FhirResource do (BACKLOG #7166).
+    if not msg.raw.lstrip("﻿").lstrip().startswith("{"):
         return []
     peek = FhirPeek.parse(msg.raw)  # cheap shallow read, no [fhir] extra
     if peek.resource_type in ("Patient", "Observation"):
