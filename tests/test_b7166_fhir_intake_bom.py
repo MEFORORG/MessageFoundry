@@ -18,12 +18,10 @@ from messagefoundry.config.wiring import Registry, load_config
 from messagefoundry.pipeline.dryrun import dry_run
 from messagefoundry.store.store import MessageStatus
 
-# The Handler validates with the optional [fhir] extra; without it the dry-run ERRORs after routing and
-# lists no handler, which would read as a routing failure (mirrors tests/test_fhir_resource.py).
-pytest.importorskip("fhir.resources")
-
 SAMPLES = Path(__file__).resolve().parents[1] / "samples" / "config"
 _PATIENT = b'{"resourceType": "Patient", "id": "synth-1"}'
+_BOM = b"\xef\xbb\xbf"
+_NBSP = b"\xc2\xa0"  # U+00A0 in UTF-8: Unicode whitespace, but not JSON whitespace
 
 
 @pytest.fixture(scope="module")
@@ -31,22 +29,22 @@ def registry() -> Registry:
     return load_config(SAMPLES)
 
 
-def _routed(registry: Registry, raw: bytes) -> list[str]:
-    return list(dry_run(registry, raw, inbound="IB_FHIR_INTAKE").handlers)
-
-
 @pytest.mark.parametrize(
     "raw",
-    [_PATIENT, b"\xef\xbb\xbf" + _PATIENT, b"\xef\xbb\xbf  \n" + _PATIENT],
+    [_PATIENT, _BOM + _PATIENT, _BOM + b"  \n" + _PATIENT],
     ids=["plain", "bom", "bom-then-whitespace"],
 )
 def test_a_fhir_patient_routes_with_or_without_a_bom(registry: Registry, raw: bytes) -> None:
-    assert _routed(registry, raw) == ["fhir_handler"]
+    # The Handler validates with the optional [fhir] extra; without it the dry-run ERRORs after
+    # routing and lists no handler, which would read as a routing failure (as test_fhir_resource.py).
+    pytest.importorskip("fhir.resources")
+    result = dry_run(registry, raw, inbound="IB_FHIR_INTAKE")
+    assert list(result.handlers) == ["fhir_handler"], result.error
 
 
 @pytest.mark.parametrize(
     "raw",
-    [b"\xef\xbb\xbfnot json", " ".encode() + _PATIENT],
+    [_BOM + b"not json", _NBSP + _PATIENT],
     ids=["bom-then-text", "non-json-whitespace"],
 )
 def test_a_body_fhirpeek_would_refuse_stays_unrouted(registry: Registry, raw: bytes) -> None:

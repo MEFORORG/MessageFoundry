@@ -15,7 +15,7 @@ import importlib.util
 import time
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 
@@ -33,16 +33,27 @@ def _helper() -> ModuleType:
 
 def _without_clock(monkeypatch: pytest.MonkeyPatch, module: ModuleType) -> None:
     # Replace only the helper's own `time` binding, so no other code in the worker loses the clock.
-    def no_clock() -> float:
+    # gmtime() and gmtime(None) read the clock in C, as does a one-argument strftime, so those refuse too.
+    def no_clock() -> NoReturn:
         raise AssertionError("build_mdm_from_pdf read the wall clock")
 
-    fake = SimpleNamespace(strftime=time.strftime, gmtime=time.gmtime, time=no_clock)
+    def gmtime(secs: float | None = None) -> time.struct_time:
+        if secs is None:
+            no_clock()
+        return time.gmtime(secs)
+
+    def strftime(fmt: str, t: time.struct_time | None = None) -> str:
+        if t is None:
+            no_clock()
+        return time.strftime(fmt, t)
+
+    fake = SimpleNamespace(strftime=strftime, gmtime=gmtime, time=no_clock)
     monkeypatch.setattr(module, "time", fake)
 
 
 def test_ingest_time_is_a_required_keyword() -> None:
     build: Any = _helper().build_mdm_from_pdf
-    with pytest.raises(TypeError):
+    with pytest.raises(TypeError, match="ingest_time"):
         build(_PDF)
 
 
