@@ -25,7 +25,7 @@ from typing import Any
 import pytest
 
 from messagefoundry.redaction import (
-    _MESSAGE_IN_ARGS_DRIVERS,
+    _SQLSTATE_IN_ARGS_DRIVERS,
     UNDER_A_DRIVER_ERROR,
     driver_sqlstate_of,
     safe_exc,
@@ -813,37 +813,103 @@ async def test_a_shaped_hyt00_setter_failure_discards_and_retries(
     assert _VALUE not in caplog.text
 
 
-# --- vault BACKLOG #8353 item 2 (#1661's harm): every driver whose args[0] is its message -------
+# --- vault BACKLOG #8353 item 2 (#1661's harm): only a listed driver's args[0] names a state -----
 
 
 def _driver_class(
     monkeypatch: pytest.MonkeyPatch, module: str, attrs: dict[str, object]
 ) -> type[Exception]:
-    """An error class from ``module``, a driver's, faked: neither psycopg, psycopg2 nor duckdb is
-    installed here, so the package is a stand-in declaring the DB-API ``apilevel`` each declares."""
+    """An error class from ``module``, a driver's, faked: none of these drivers is installed here,
+    so the package is a stand-in declaring the DB-API ``apilevel`` each declares."""
     package = types.ModuleType(module.split(".")[0])
     package.apilevel = "2.0"  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, package.__name__, package)
     return type("_MessageInArgs", (Exception,), {"__module__": module, **attrs})
 
 
-#: Each driver's error shape when it names no state, from its source or reference: psycopg (3)
-#: sets ``sqlstate`` None on an error with no code, psycopg2 holds its code in ``pgcode`` and has
-#: no ``sqlstate``, and duckdb's errors carry no state. The message is ``args[0]`` in each.
+#: Drivers NOT in ``_SQLSTATE_IN_ARGS_DRIVERS``, each with its error shape when it names no state:
+#: psycopg (3) sets ``sqlstate`` None on an error with no code, psycopg2 holds its code in
+#: ``pgcode`` and has no ``sqlstate``, and duckdb's errors carry no state, each from its source or
+#: reference. The rest stand for any driver never read here, whose ``args[0]`` may be its message:
+#: a lookalike of a listed name is one too. asyncpg's shapes are above.
 _MESSAGE_IN_ARGS_SHAPES = [
     pytest.param("psycopg.errors", {"sqlstate": None}, id="psycopg"),
     pytest.param("psycopg2.errors", {"pgcode": None}, id="psycopg2.errors"),
     pytest.param("psycopg2", {"pgcode": None}, id="psycopg2"),
     pytest.param("duckdb", {}, id="duckdb"),
     pytest.param("_duckdb", {}, id="_duckdb"),
+    pytest.param("mariadb", {}, id="mariadb"),
+    pytest.param("snowflake.connector.errors", {}, id="snowflake"),
+    pytest.param("synthetic_unlisted_driver", {}, id="unknown driver"),
+    pytest.param("pyodbcx", {}, id="lookalike of pyodbc"),
 ]
+
+#: The drivers in ``_SQLSTATE_IN_ARGS_DRIVERS``, each as the module its error class names.
+#: pyodbc builds every error with the arguments ``(sqlstate, message)``; the test stand-in
+#: (``tests._fake_dbapi_driver``) copies that shape.
+_SQLSTATE_IN_ARGS_MODULES = ["pyodbc", "tests._fake_dbapi_driver"]
 
 
 def test_every_listed_driver_has_a_shape_here() -> None:
-    """The driver list and these tests stay one fact: a package added to
-    ``_MESSAGE_IN_ARGS_DRIVERS`` with no shape here fails, asyncpg's shapes being above."""
-    tested = {str(param.values[0]).split(".")[0] for param in _MESSAGE_IN_ARGS_SHAPES} | {"asyncpg"}
-    assert tested == _MESSAGE_IN_ARGS_DRIVERS
+    """The allow-list and these tests stay one fact: a module added to
+    ``_SQLSTATE_IN_ARGS_DRIVERS`` with no test here fails, and so does one dropped from it."""
+    assert set(_SQLSTATE_IN_ARGS_MODULES) == _SQLSTATE_IN_ARGS_DRIVERS
+    assert DriverError.__module__ == "tests._fake_dbapi_driver"
+
+
+@pytest.mark.parametrize("module", ["pyodbc", "pyodbc.errors"])
+def test_a_listed_driver_still_names_its_args_sqlstate(
+    monkeypatch: pytest.MonkeyPatch, module: str
+) -> None:
+    """Control: pyodbc's error, and one from a module under it, names the SQLSTATE in its
+    ``args[0]`` on both lines, and its message stays withheld."""
+    exc = _raised(_driver_class(monkeypatch, module, {})("23505", f"duplicate key ({_VALUE})"))
+    assert driver_sqlstate_of(exc) == "23505"
+    assert "[23505] [driver message withheld]" in safe_traceback((type(exc), exc, None))
+    assert database._shown_state("23505", exc) == "23505"
+    assert database._safe_db_error(exc) == "_MessageInArgs [23505]"
+
+
+def test_the_test_stand_in_still_names_its_args_sqlstate() -> None:
+    """Control: the engine's test stand-in for pyodbc's error names its ``args[0]`` SQLSTATE."""
+    exc = _raised(DriverError("23505", f"duplicate key ({_VALUE})"))
+    assert driver_sqlstate_of(exc) == "23505"
+    assert "[23505] [driver message withheld]" in safe_traceback((type(exc), exc, None))
+    assert database._shown_state("23505", exc) == "23505"
+    assert database._safe_db_error(exc) == "DriverError [23505]"
+
+
+def test_an_unknown_driver_names_no_sqlstate_from_its_args(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Red on 7ccc112115c, where the list named the drivers whose ``args[0]`` is a message, so a
+    driver not on it had ``args[0]`` of five characters printed as its SQLSTATE: an identifier
+    such as ``MRN42`` reached the traceback line and the connector's log line as a state. Only a
+    listed driver's ``args[0]`` names one now. Classification by shape is unchanged."""
+    make = _driver_class(monkeypatch, "synthetic_unlisted_driver", {})
+    for exc in (_raised(make(_VALUE)), _raised(make(_VALUE, "synthetic message"))):
+        assert driver_sqlstate_of(exc) is None
+        assert _VALUE not in safe_traceback((type(exc), exc, None))
+        assert database._shown_state(_VALUE, exc) is None
+        assert database._safe_db_error(exc) == "_MessageInArgs [driver message withheld]"
+        assert database._log_sqlstate(exc) == _VALUE  # still classified by shape
+        assert database._sqlstate(exc) == _VALUE
+
+
+@pytest.mark.parametrize("module", ["psycopg.errors", "synthetic_unlisted_driver"])
+def test_an_unlisted_drivers_sqlstate_attribute_is_still_read(
+    monkeypatch: pytest.MonkeyPatch, module: str
+) -> None:
+    """Control: a driver off the list names a state from its own ``sqlstate`` attribute, on the
+    traceback line, the connector's log line and a send's error text."""
+    exc = _raised(
+        _driver_class(monkeypatch, module, {"sqlstate": "23505"})(f"duplicate key ({_VALUE})")
+    )
+    assert driver_sqlstate_of(exc) == "23505"
+    assert "[23505] [driver message withheld]" in safe_traceback((type(exc), exc, None))
+    assert database._shown_state(database._log_sqlstate(exc), exc) == "23505"
+    assert database._safe_db_error(exc) == "_MessageInArgs [23505]"
+    assert str(database._send_refusal("23505", exc)) == "database rejected the statement [23505]"
 
 
 @pytest.mark.parametrize(("module", "attrs"), _MESSAGE_IN_ARGS_SHAPES)

@@ -2030,6 +2030,16 @@ deadlock, timeout — SQLSTATE class `08`/`40` or `HYTxx`) → `DeliveryError`, 
 **permanent** failure (constraint / data / syntax) **and a payload that doesn't match the statement** →
 `NegativeAckError` → **dead-letter** (a retry can't fix it).
 
+**Which errors name their SQLSTATE (BACKLOG #1661).** An error's text, its log line and its
+traceback line name a SQLSTATE only for a database driver's own error, and never quote the driver's
+message. For pyodbc's errors, which this connector raises, the state is the error's first argument.
+For any other driver's error, at least asyncpg's, psycopg's and any driver the engine was never
+checked against, the state is named only from the error's own `sqlstate` attribute. Without one
+the state is withheld: the text reads `[SQLSTATE withheld]` or `[driver message withheld]`,
+because such a driver's first argument can be its message, and five letters or digits there,
+such as an identifier, would print as a state. The state still decides retry or dead-letter as
+above. To find a withheld state, read the database server's own error log.
+
 **Connection faults (BACKLOG #5713).** Some permanent failures are the connection's, not the
 message's. These stop the lane and keep the queue under the default `credential_fault_policy`
 (ADR 0095), so the queued rows are not dead-lettered one by one.

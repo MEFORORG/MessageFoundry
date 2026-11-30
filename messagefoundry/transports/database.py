@@ -137,7 +137,7 @@ from messagefoundry.odbc_env import disable_driver_manager_pooling, is_odbc_conn
 from messagefoundry.path_reach import UNREACHABLE_WINERRORS
 from messagefoundry.redaction import (
     UNDER_A_DRIVER_ERROR,
-    args_hold_a_message,
+    args_hold_a_sqlstate,
     is_a_sqlite_error,
     known_driver_error,
     prints_a_codec_error,
@@ -2937,9 +2937,9 @@ def _sqlstate(exc: BaseException) -> str | None:
     way, but its state may be a value, so only a driver's own error names it in text
     (:func:`_shown_state`; vault BACKLOG #1661, engine PR 3150 finding 1). Never for a
     ``UnicodeError``, whose first argument is the codec name, nor for a SQLite error, whose
-    ``args[0]`` is its message. An error from a driver whose ``args[0]`` is its message
-    (:func:`~messagefoundry.redaction.args_hold_a_message`) is classified by the same shape;
-    for one, :func:`_shown_state` names a state only from the error's
+    ``args[0]`` is its message. An error from any driver whose ``args[0]`` is not listed as its
+    SQLSTATE (:func:`~messagefoundry.redaction.args_hold_a_sqlstate`) is classified by the same
+    shape; for one, :func:`_shown_state` names a state only from the error's
     own ``sqlstate`` attribute, and only when that equals the state read. What this returns is an
     exact ``str`` copy (:func:`~messagefoundry.redaction.sqlstate_text`). It reads no attribute but
     ``args``, with ``getattr`` and a default, and reads the class with ``type()``, since
@@ -2956,10 +2956,10 @@ def _log_sqlstate(exc: BaseException) -> str | None:
     """:func:`_sqlstate`, read first from a driver's ``sqlstate`` attribute when that is a
     SQLSTATE, for the arms that classify an error a PostgreSQL driver may raise.
     Past an attribute that is absent, None or no SQLSTATE it reads ``args[0]`` by shape, as
-    :func:`_sqlstate` does, that of an error whose ``args[0]`` is its message included
-    (:func:`~messagefoundry.redaction.args_hold_a_message`); for one, :func:`_shown_state`
-    names a state only from the error's own ``sqlstate`` attribute, and only when that equals the
-    state read. What this returns is an exact ``str`` copy
+    :func:`_sqlstate` does, that of a driver whose ``args[0]`` is not listed as its SQLSTATE
+    included (:func:`~messagefoundry.redaction.args_hold_a_sqlstate`); for one,
+    :func:`_shown_state` names a state only from the error's own ``sqlstate`` attribute, and only
+    when that equals the state read. What this returns is an exact ``str`` copy
     (:func:`~messagefoundry.redaction.sqlstate_text`), the attribute's or ``args[0]``'s. Never
     for a ``UnicodeError`` or an exception that holds one, whose text a codec name can make read
     like a SQLSTATE. Like :func:`_sqlstate`, it classifies, and reads the class with ``type()``;
@@ -2981,19 +2981,21 @@ def _shown_state(state: str | None, exc: BaseException) -> str | None:
     error's, whose first argument may be a value such as ``KeyError('MRN42')``'s (engine PR 3150,
     finding 1). The failure is still classified by ``state``; only its text is withheld. A class
     whose driver test raises names nothing (:func:`~messagefoundry.redaction.known_driver_error`).
-    Nor does an error whose ``args[0]`` is its message
-    (:func:`~messagefoundry.redaction.args_hold_a_message`), when ``state`` is not its ``sqlstate``
-    attribute: that state was read from its message, such as ``MRN42``. An attribute that raises
-    when read or compared names nothing.
+    Only a driver listed as holding its SQLSTATE in ``args[0]``
+    (:func:`~messagefoundry.redaction.args_hold_a_sqlstate`), at least pyodbc, has ``state``
+    named whatever it was read from. Any other driver's error, asyncpg's or one never read here,
+    has it named only when ``state`` is its ``sqlstate`` attribute: otherwise that state may have
+    been read from its message, such as ``MRN42``, so an unknown driver's state is withheld. An
+    attribute that raises when read or compared names nothing.
 
     What it returns is an exact ``str`` copy of a SQLSTATE's data
     (:func:`~messagefoundry.redaction.sqlstate_text`), never a ``str`` subclass, whose
-    ``__str__`` could print a value however its data reads (engine PR 3163): for an error whose
-    ``args[0]`` is its message, a copy of the ``sqlstate`` attribute it vetted, and for any other
-    driver's, a copy of ``state``."""
+    ``__str__`` could print a value however its data reads (engine PR 3163): for a listed
+    driver's error, a copy of ``state``, and for any other driver's, a copy of the ``sqlstate``
+    attribute it vetted."""
     if state is None or not known_driver_error(exc):
         return None
-    if not args_hold_a_message(exc):
+    if args_hold_a_sqlstate(exc):
         return sqlstate_text(state)
     try:
         attribute = sqlstate_text(getattr(exc, "sqlstate", None))
@@ -3070,8 +3072,9 @@ def _safe_db_error(
     its text a driver's (vault BACKLOG #8153, item 21). ``driver`` is
     :func:`_raised_by_a_driver`'s answer for ``exc`` where the caller already holds it.
     Otherwise, a driver error whose state :func:`_shown_state` does not name renders as one with
-    no SQLSTATE does (:func:`_withheld`), at least one whose state was read from its message
-    (:func:`~messagefoundry.redaction.args_hold_a_message`) and a class whose driver test raises,
+    no SQLSTATE does (:func:`_withheld`), at least one whose state was read from ``args[0]`` of a
+    driver not listed as holding its SQLSTATE there
+    (:func:`~messagefoundry.redaction.args_hold_a_sqlstate`) and a class whose driver test raises,
     so the line does not show that the withheld message read like a SQLSTATE (vault BACKLOG
     #8353, item 4). An error that is no driver's and whose ``args[0]`` reads like a SQLSTATE
     renders as ``<type> [message withheld]``; one that is no driver's with no such state keeps

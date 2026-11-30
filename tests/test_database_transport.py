@@ -2366,7 +2366,8 @@ def test_a_link_under_a_driver_error_names_no_sqlstate_shaped_value() -> None:
         _safe_db_error(KeyError("A4242"), withhold=True)
         == "KeyError [message withheld under a driver error]"
     )
-    assert _safe_db_error(_DbApiError("23505"), withhold=True) == "_DbApiError [23505]"
+    # A driver listed as holding its SQLSTATE in args[0] (pyodbc's stand-in) still names it.
+    assert _safe_db_error(DriverError("23505"), withhold=True) == "DriverError [23505]"
 
 
 def test_a_sqlite_error_keeps_its_result_code_name() -> None:
