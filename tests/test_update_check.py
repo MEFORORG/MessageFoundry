@@ -20,6 +20,7 @@ from messagefoundry.config.settings import UpdateCheckSettings
 from messagefoundry.pipeline import update_check as update_check_mod
 from messagefoundry.pipeline.alerts import LoggingAlertSink
 from messagefoundry.pipeline.update_check import (
+    PinnedVersionUnreadable,
     UpdateCheckRunner,
     compare_versions,
     installed_pinned_version,
@@ -49,7 +50,7 @@ def test_compare_versions() -> None:
     assert compare_versions("0.2.9", "0.3.0.dev1") == -1
 
 
-def test_diff_update_available_fires_alert() -> None:
+async def test_diff_update_available_fires_alert() -> None:
     sink = _RecordingSink()
     runner = UpdateCheckRunner(
         UpdateCheckSettings(),
@@ -57,7 +58,8 @@ def test_diff_update_available_fires_alert() -> None:
         current_version="0.2.9",
         pinned_source=lambda: "0.3.0",
     )
-    result = runner.run_once()
+    result = await runner.run_once()
+    await runner.stop()
     assert result.update_available is True
     assert result.current_version == "0.2.9"
     assert result.pinned_version == "0.3.0"
@@ -65,7 +67,7 @@ def test_diff_update_available_fires_alert() -> None:
     assert runner.latest == result
 
 
-def test_diff_up_to_date_no_alert() -> None:
+async def test_diff_up_to_date_no_alert() -> None:
     sink = _RecordingSink()
     runner = UpdateCheckRunner(
         UpdateCheckSettings(),
@@ -73,12 +75,13 @@ def test_diff_up_to_date_no_alert() -> None:
         current_version="0.3.0",
         pinned_source=lambda: "0.3.0",
     )
-    result = runner.run_once()
+    result = await runner.run_once()
+    await runner.stop()
     assert result.update_available is False
     assert sink.calls == []
 
 
-def test_diff_running_newer_no_alert() -> None:
+async def test_diff_running_newer_no_alert() -> None:
     # A source/dev build running ahead of the installed pin is NOT "an update available".
     sink = _RecordingSink()
     runner = UpdateCheckRunner(
@@ -87,12 +90,13 @@ def test_diff_running_newer_no_alert() -> None:
         current_version="0.4.0",
         pinned_source=lambda: "0.3.0",
     )
-    result = runner.run_once()
+    result = await runner.run_once()
+    await runner.stop()
     assert result.update_available is False
     assert sink.calls == []
 
 
-def test_no_pinned_metadata_no_alert() -> None:
+async def test_no_pinned_metadata_no_alert() -> None:
     # A checkout with no installed distribution metadata -> pinned None -> no diff, no alert.
     sink = _RecordingSink()
     runner = UpdateCheckRunner(
@@ -101,7 +105,8 @@ def test_no_pinned_metadata_no_alert() -> None:
         current_version="0.2.9",
         pinned_source=lambda: None,
     )
-    result = runner.run_once()
+    result = await runner.run_once()
+    await runner.stop()
     assert result.update_available is False
     assert result.pinned_version is None
     assert sink.calls == []
@@ -229,8 +234,8 @@ def _install_probe_distribution(root: Path, metadata_body: bytes) -> None:
     (dist_info / "METADATA").write_bytes(metadata_body)
 
 
-def test_metadata_that_is_not_utf8_reads_as_no_pinned_version(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_metadata_that_is_not_utf8_is_an_unreadable_pinned_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Measured on 3.14: importlib.metadata raises UnicodeDecodeError for a METADATA file that is
     not UTF-8, because its read suppresses only some errors."""
@@ -239,9 +244,10 @@ def test_metadata_that_is_not_utf8_reads_as_no_pinned_version(
     )
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setattr(update_check_mod, "PACKAGE_NAME", "mefor-probe-6836")
-    with caplog.at_level(logging.WARNING, logger=update_check_mod.__name__):
-        assert installed_pinned_version() is None
-    assert "could not read the installed version metadata" in caplog.text
+    with pytest.raises(
+        PinnedVersionUnreadable, match="could not read the installed version metadata"
+    ):
+        installed_pinned_version()
 
 
 def test_readable_probe_metadata_reads_its_version(
@@ -256,8 +262,8 @@ def test_readable_probe_metadata_reads_its_version(
     assert installed_pinned_version() == "1.0"
 
 
-def test_metadata_with_no_version_reads_as_no_pinned_version(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_metadata_with_no_version_is_an_unreadable_pinned_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Measured on 3.14: metadata.version returns None for a METADATA with no Version, with a
     DeprecationWarning that it will become a KeyError, so a run with warnings as errors raised it."""
@@ -266,21 +272,21 @@ def test_metadata_with_no_version_reads_as_no_pinned_version(
     monkeypatch.setattr(update_check_mod, "PACKAGE_NAME", "mefor-probe-6836")
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        with caplog.at_level(logging.WARNING, logger=update_check_mod.__name__):
-            assert installed_pinned_version() is None
-    assert "names no version" in caplog.text
+        with pytest.raises(PinnedVersionUnreadable, match="names no version"):
+            installed_pinned_version()
 
 
-def test_an_os_error_reading_metadata_reads_as_no_pinned_version(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+def test_an_os_error_reading_metadata_is_an_unreadable_pinned_version(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def _unreadable(_name: str) -> metadata.PackageMetadata:
         raise OSError(errno.EIO, "I/O error")
 
     monkeypatch.setattr(metadata, "metadata", _unreadable)
-    with caplog.at_level(logging.WARNING, logger=update_check_mod.__name__):
-        assert installed_pinned_version() is None
-    assert "could not read the installed version metadata" in caplog.text
+    with pytest.raises(
+        PinnedVersionUnreadable, match="could not read the installed version metadata"
+    ):
+        installed_pinned_version()
 
 
 async def test_a_failing_pinned_source_does_not_fail_start(
@@ -323,4 +329,155 @@ async def test_the_metadata_read_runs_off_the_event_loop_thread() -> None:
         await until(lambda: runner.latest is not None, "the first pass")
         assert read_on and all(ident != loop_thread for ident in read_on)
     finally:
+        await runner.stop()
+
+
+# --- vault BACKLOG #6836 repair round: keep a known update, own pool, one awaited pass ----------
+
+
+class _Probe:
+    """A ``metadata.metadata`` stand-in naming ``version``, or raising ``OSError`` once failed."""
+
+    def __init__(self, version: str) -> None:
+        self.version = version
+        self.failing = False
+
+    def __call__(self, _name: str) -> dict[str, str]:
+        if self.failing:
+            raise OSError(errno.EIO, "I/O error")
+        return {"Version": self.version}
+
+
+async def test_a_failed_read_keeps_a_known_update(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A metadata read that fails for a moment must not replace a known update_available=True with
+    False until the next pass; the default reader is used, so the real failure path is driven."""
+    probe = _Probe("0.3.0")
+    monkeypatch.setattr(metadata, "metadata", probe)
+    sink = _RecordingSink()
+    runner = UpdateCheckRunner(UpdateCheckSettings(), alert_sink=sink, current_version="0.2.9")
+    try:
+        first = await runner.run_once()
+        assert first.update_available is True and first.pinned_version == "0.3.0"
+        probe.failing = True
+        with caplog.at_level(logging.WARNING, logger=update_check_mod.__name__):
+            second = await runner.run_once()
+        assert second == first
+        assert runner.latest == first
+        assert "could not read the installed version metadata" in caplog.text
+        assert "keeping the previous result" in caplog.text
+        assert sink.calls == [("messagefoundry", "0.2.9", "0.3.0")]  # no alert from the failed pass
+    finally:
+        await runner.stop()
+
+
+async def test_a_failed_first_read_records_no_pinned_version(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """With no previous result to keep, a failed read records pinned_version=None, as before."""
+    probe = _Probe("0.3.0")
+    probe.failing = True
+    monkeypatch.setattr(metadata, "metadata", probe)
+    runner = UpdateCheckRunner(UpdateCheckSettings(), current_version="0.2.9")
+    try:
+        with caplog.at_level(logging.WARNING, logger=update_check_mod.__name__):
+            result = await runner.run_once()
+        assert result.pinned_version is None and result.update_available is False
+        assert runner.latest == result
+        assert "could not read the installed version metadata" in caplog.text
+        # The control: once the read recovers, the next pass reads the version again.
+        probe.failing = False
+        assert (await runner.run_once()).update_available is True
+    finally:
+        await runner.stop()
+
+
+async def test_run_once_reads_in_the_runners_own_thread_off_the_loop() -> None:
+    """run_once is the one awaited pass: a caller on the loop never reads the metadata there, and
+    the read holds none of the default executor's workers."""
+    loop_thread = threading.get_ident()
+    read_on: list[tuple[int, str]] = []
+
+    def _pinned() -> str | None:
+        current = threading.current_thread()
+        read_on.append((threading.get_ident(), current.name))
+        return "0.3.0"
+
+    runner = UpdateCheckRunner(
+        UpdateCheckSettings(), current_version="0.2.9", pinned_source=_pinned
+    )
+    try:
+        result = await runner.run_once()
+        assert result.update_available is True
+        assert len(read_on) == 1
+        ident, name = read_on[0]
+        assert ident != loop_thread
+        assert name.startswith("update-check")
+    finally:
+        await runner.stop()
+
+
+async def test_stop_returns_within_its_bound_while_a_read_is_hung(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A read hung on a stalled share must not hold stop() past its bounded wait, and the read runs
+    in the runner's own pool, which stop() shuts down."""
+    monkeypatch.setattr(update_check_mod, "_STOP_WAIT_SECONDS", 0.2)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _hung() -> str | None:
+        entered.set()
+        release.wait(30.0)
+        return "0.3.0"
+
+    runner = UpdateCheckRunner(
+        UpdateCheckSettings(check_interval_seconds=3600.0),
+        current_version="0.2.9",
+        pinned_source=_hung,
+    )
+    runner.start()
+    try:
+        await until(entered.is_set, "the read started")
+        executor = runner._executor
+        assert executor is not None  # the runner's own pool, not the default executor
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        with caplog.at_level(logging.WARNING, logger=update_check_mod.__name__):
+            await runner.stop()
+        assert loop.time() - started < 5.0
+        assert "still reading the installed version metadata" in caplog.text
+        assert runner.latest is None  # the hung read's result is discarded
+    finally:
+        release.set()
+        await runner.stop()
+
+
+async def test_stop_waits_for_a_read_that_ends_within_its_bound() -> None:
+    """The control for the bounded wait: a read that ends inside the bound is waited for."""
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def _slow() -> str | None:
+        entered.set()
+        release.wait(30.0)
+        finished.set()
+        return "0.3.0"
+
+    runner = UpdateCheckRunner(
+        UpdateCheckSettings(check_interval_seconds=3600.0),
+        current_version="0.2.9",
+        pinned_source=_slow,
+    )
+    runner.start()
+    try:
+        await until(entered.is_set, "the read started")
+        loop = asyncio.get_running_loop()
+        loop.call_later(0.05, release.set)
+        await runner.stop()
+        assert finished.is_set()
+    finally:
+        release.set()
         await runner.stop()

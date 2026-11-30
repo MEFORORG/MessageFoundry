@@ -962,7 +962,7 @@ async def test_status_update_field_surfaces_diff(engine: Engine, client: httpx.A
         current_version="0.0.1",
         pinned_source=lambda: "9.9.9",
     )
-    runner.run_once()
+    await runner.run_once()
     engine._update_check_runner = runner  # the engine would wire this in start()
     body = (await client.get("/status")).json()
     assert body["update"] == {

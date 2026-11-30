@@ -12,9 +12,9 @@ content, no dependency list, no host data.
 :class:`UpdateCheckRunner` clones the established background-monitor pattern of
 :class:`~messagefoundry.pipeline.cert_expiry.CertExpiryRunner` /
 :class:`~messagefoundry.pipeline.retention.RetentionRunner`: a small, engine-owned, cooperatively-
-cancellable task whose ``run_once`` is a deterministic test seam (the loop only governs cadence). The
-loop itself reads the metadata in a thread, since the read scans the import path's directories, and
-hands the result to the same diff (vault BACKLOG #6836). On a
+cancellable task whose ``run_once`` is the one pass, which the loop and any caller await (the loop only
+governs cadence). The pass reads the metadata in the runner's own one-thread pool, since the read scans
+the import path's directories, and diffs the result on the loop (vault BACKLOG #6836). On a
 diff it raises one advisory ``update_available`` AlertSink event and stores the latest result so the
 ``/status`` field can read it. The live-egress path (ADR 0026 §2) is **not** built here.
 
@@ -25,6 +25,8 @@ console into the engine and adds no new dependency.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextvars
 import logging
 import time
 from collections.abc import Callable
@@ -36,12 +38,25 @@ from messagefoundry.config.settings import UpdateCheckSettings
 from messagefoundry.pipeline.alerts import AlertSink, LoggingAlertSink
 from messagefoundry.redaction import safe_exc
 
-__all__ = ["UpdateCheckResult", "UpdateCheckRunner", "compare_versions"]
+__all__ = [
+    "PinnedVersionUnreadable",
+    "UpdateCheckResult",
+    "UpdateCheckRunner",
+    "compare_versions",
+]
 
 log = logging.getLogger(__name__)
 
 #: The package whose version is compared (the running engine), used as the alert/"connection" label.
 PACKAGE_NAME = "messagefoundry"
+#: How long :meth:`UpdateCheckRunner.stop` waits for a metadata read still running in the runner's
+#: thread. A read blocked on a stalled file system can outlast it; stop then logs that and returns.
+_STOP_WAIT_SECONDS = 1.0
+
+
+class PinnedVersionUnreadable(Exception):
+    """The installed distribution metadata exists but no version could be read from it (vault
+    BACKLOG #6836). The message names the cause through ``safe_exc`` and carries no file content."""
 
 
 @dataclass(frozen=True)
@@ -104,11 +119,12 @@ def installed_pinned_version() -> str | None:
     Returns ``None`` in a source/checkout run where ``messagefoundry`` isn't installed as a distribution
     (no metadata) — the diff then reports ``update_available=False`` (nothing to compare against).
 
-    Also ``None``, with a warning, at least when the metadata cannot be read: ``importlib.metadata``
-    suppresses some read errors, at least ``PermissionError``, and reads such a file as empty, so it
-    then names no version; others escape it, at least another ``OSError`` and, for a METADATA file
-    that is not UTF-8, ``UnicodeDecodeError``, a ``ValueError`` (vault BACKLOG #6836). An error of
-    any other kind still propagates; the supervised loop logs it. The ``Version`` is read with
+    Raises :class:`PinnedVersionUnreadable` at least when the metadata cannot be read, so the runner
+    can keep its previous result rather than clear a known update (vault BACKLOG #6836):
+    ``importlib.metadata`` suppresses some read errors, at least ``PermissionError``, and reads such a
+    file as empty, so it then names no version; others escape it, at least another ``OSError`` and,
+    for a METADATA file that is not UTF-8, ``UnicodeDecodeError``, a ``ValueError``. An error of any
+    other kind still propagates; the supervised loop logs it. The ``Version`` is read with
     ``.get`` rather than through ``metadata.version``, which for a METADATA file with no
     ``Version`` returns ``None`` with a DeprecationWarning that it will become a ``KeyError``, and
     raises that warning where warnings are errors."""
@@ -117,24 +133,28 @@ def installed_pinned_version() -> str | None:
     except metadata.PackageNotFoundError:
         return None
     except (OSError, ValueError) as exc:
-        log.warning(
-            "update check: could not read the installed version metadata (%s)", safe_exc(exc)
-        )
-        return None
+        raise PinnedVersionUnreadable(
+            f"could not read the installed version metadata ({safe_exc(exc)})"
+        ) from None
     pinned = package.get("Version")
     if not isinstance(pinned, str):
-        log.warning(
-            "update check: the installed version metadata names no version, or could not be read"
+        raise PinnedVersionUnreadable(
+            "the installed version metadata names no version, or could not be read"
         )
-        return None
     return pinned
+
+
+def _log_abandoned_failure(work: asyncio.Future[str | None]) -> None:
+    """Log the error an abandoned read's thread ended with, which nothing else reads."""
+    if not work.cancelled() and (exc := work.exception()) is not None:
+        log.warning("update check: a metadata read abandoned at stop failed (%s)", safe_exc(exc))
 
 
 class UpdateCheckRunner:
     """Periodically runs the no-network version diff and raises an ``update_available`` alert when the
     running build is older than the installed/pinned one. Construct with the ``[update_check]`` settings;
-    call :meth:`start`/:meth:`stop` for the supervised loop, or :meth:`run_once` for a single
-    deterministic pass (tests). :attr:`latest` exposes the most recent result for the ``/status`` field."""
+    call :meth:`start`/:meth:`stop` for the supervised loop, or await :meth:`run_once` for a single
+    pass (tests); :meth:`stop` also shuts down the pool a lone :meth:`run_once` made. :attr:`latest` exposes the most recent result for the ``/status`` field."""
 
     def __init__(
         self,
@@ -156,6 +176,12 @@ class UpdateCheckRunner:
         self._latest: UpdateCheckResult | None = None
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        # Vault BACKLOG #6836: the read's own one-thread pool, as CertExpiryRunner keeps, so a read
+        # blocked on a stalled share holds none of the default executor's workers, which the rest of
+        # the engine shares. Made on first use and shut down by stop().
+        self._executor: concurrent.futures.ThreadPoolExecutor | None = None
+        # The running read, so stop() can wait a bounded time for it.
+        self._work: asyncio.Future[str | None] | None = None
 
     @property
     def enabled(self) -> bool:
@@ -189,16 +215,37 @@ class UpdateCheckRunner:
         )
 
     async def stop(self) -> None:
-        """Signal the loop and await its exit (idempotent)."""
+        """Signal the loop, await its exit, then wait for a running read to end (idempotent).
+
+        A read still running in the runner's thread is waited for up to :data:`_STOP_WAIT_SECONDS`
+        (vault BACKLOG #6836). A read blocked on a stalled file system outlasts that wait: stop logs
+        it and returns, and its result is discarded. That thread is a pool worker, which the
+        interpreter joins at exit, so a read that never returns holds the process's exit, not this
+        stop."""
         self._stop.set()
-        task = self._task
-        self._task = None
-        if task is not None:
-            task.cancel()
-            try:  # noqa: SIM105
-                await task
-            except asyncio.CancelledError:
-                pass
+        task, self._task = self._task, None
+        work, self._work = self._work, None
+        # Taken now, so a start() during the wait below makes a fresh pool rather than queue behind
+        # this one, and a cancelled stop still shuts it down.
+        executor, self._executor = self._executor, None
+        try:
+            if task is not None:
+                task.cancel()
+                try:  # noqa: SIM105
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            if work is not None and not work.done():
+                await asyncio.wait({work}, timeout=_STOP_WAIT_SECONDS)
+                if not work.done():
+                    log.warning(
+                        "update check still reading the installed version metadata %gs after "
+                        "stop; its result is discarded",
+                        _STOP_WAIT_SECONDS,
+                    )
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=False, cancel_futures=True)
 
     async def _run(self) -> None:
         # One isolated pass at once, then one per interval; an error in a pass is logged and the loop
@@ -206,9 +253,7 @@ class UpdateCheckRunner:
         # _stop.
         while not self._stop.is_set():
             try:
-                # The metadata read scans the import path's directories, so it runs in a thread; the
-                # result and the alert are handled back on the loop.
-                self._apply(await asyncio.to_thread(self._pinned_source))
+                await self.run_once()
             except Exception:
                 log.exception("update check failed; will retry next interval")
             await self._sleep(self._settings.check_interval_seconds)
@@ -222,13 +267,54 @@ class UpdateCheckRunner:
 
     # --- one pass ------------------------------------------------------------
 
-    def run_once(self) -> UpdateCheckResult:
+    async def run_once(self) -> UpdateCheckResult:
         """Run the no-network diff once: compare the running version against the installed/pinned one,
         store the result for ``/status``, and emit a single ``update_available`` alert when the running
-        build is older. Synchronous, so it reads the metadata on the calling thread: the supervised loop
-        does not call it, and reads in a thread instead. Pure of side effects beyond the (best-effort)
-        alert + the stored result. Never raises on a sink error."""
-        return self._apply(self._pinned_source())
+        build is older. The one pass the supervised loop and every caller await: the metadata read runs
+        in the runner's own thread, never on the event loop, and the diff and alert run back on the
+        loop (vault BACKLOG #6836). A read that raises :class:`PinnedVersionUnreadable` is logged and
+        keeps the previous result, so a transient failure never clears a known update; with no
+        previous result it records ``pinned_version=None``. Pure of side effects beyond the
+        (best-effort) alert + the stored result. Never raises on a sink error."""
+        try:
+            pinned = await self._read_pinned()
+        except PinnedVersionUnreadable as exc:
+            previous = self._latest
+            if previous is not None:
+                log.warning("update check: %s; keeping the previous result", exc)
+                return previous
+            log.warning("update check: %s", exc)
+            pinned = None
+        return self._apply(pinned)
+
+    async def _read_pinned(self) -> str | None:
+        """Read the pinned version in the runner's own thread, as CertExpiryRunner reads its files.
+
+        A cancel while the thread runs leaves the read to end on its own; :meth:`stop` waits a
+        bounded time for it, and its failure, which nothing else reads, is logged."""
+        loop = asyncio.get_running_loop()
+        # As asyncio.to_thread does, so the thread logs under the pass's context.
+        context = contextvars.copy_context()
+        work = loop.run_in_executor(self._pool(), context.run, self._pinned_source)
+        self._work = work
+        try:
+            await asyncio.wait({work})
+        except asyncio.CancelledError:
+            work.add_done_callback(_log_abandoned_failure)
+            raise
+        finally:
+            # A read that ended needs no waiting for, so it is not kept until the next.
+            if work.done() and self._work is work:
+                self._work = None
+        return work.result()
+
+    def _pool(self) -> concurrent.futures.ThreadPoolExecutor:
+        """The runner's one-thread pool, made on first use (vault BACKLOG #6836)."""
+        if self._executor is None:
+            self._executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="update-check"
+            )
+        return self._executor
 
     def _apply(self, pinned: str | None) -> UpdateCheckResult:
         """Diff the running version against ``pinned``, store the result, and alert on drift."""
