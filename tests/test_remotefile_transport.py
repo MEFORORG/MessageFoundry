@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import errno
 import ftplib
 import inspect
 import ipaddress
@@ -1477,13 +1478,12 @@ def test_ftps_connect_passes_context(monkeypatch: pytest.MonkeyPatch) -> None:
 # exchange) and ``FTP.voidcmd`` (the PBSZ and PROT replies) are replaced; the TLS wrap is the code
 # under test.
 
-#: Every socket wait in these loopback tests, on both ends, and each server thread's join. It only
-#: bounds a hang, so it is sized for a stalled runner, not for the handshake: at 5 s a runner-wide
-#: stall timed out the control handshake, before any session reuse ran (vault BACKLOG #8687, which
-#: holds the measurements). A stall longer than this still fails. A hang costs the client's wait,
-#: then a join: leaving a server closes every socket dialled to it and wakes its accept, so its join
-#: waits only on a thread held outside a socket wait. A server thread held 25 s failed in 40 s, inside
-#: the 60 s pytest-timeout of the Linux legs.
+#: The bound on the socket waits in these loopback tests, on both ends, and on each server thread's
+#: join. It only bounds a hang, so it is sized for a stalled runner, not for the ~30 ms handshake.
+#: At 5 s a runner-wide stall timed out the control handshake, before any session reuse ran (vault
+#: BACKLOG #8687 holds the CI sightings). Measured on Windows: a 6 s stall injected before either
+#: end's wrap reproduced both CI errors at 5 s; at 20 s stalls up to 15 s pass, and a longer one
+#: still fails. A server thread held 25 s failed in 40 s, inside the 60 s Linux pytest-timeout.
 _LOOPBACK_IO_TIMEOUT = 20.0
 
 
@@ -1495,8 +1495,9 @@ class _LoopbackTlsServer:
     the client closes it, so it never resets one with unread data.
 
     Used as a context manager. Leaving it closes every client socket the test appended to
-    ``clients`` and shuts the listener, so a failing assert does not leave the thread waiting. ``error`` holds whatever the
-    serving thread raised, and ``finished`` whether it ended."""
+    ``clients`` and wakes a blocked ``accept``, so a failing assert does not leave the thread
+    waiting. ``error`` holds whatever the serving thread raised, and ``finished`` whether it
+    ended."""
 
     def __init__(
         self,
@@ -1537,9 +1538,13 @@ class _LoopbackTlsServer:
         for sock in self.clients:
             sock.close()
         # On Linux, close() alone does not wake an accept() blocked in another thread; shutdown()
-        # does. Windows refuses shutdown() on a listener, and its close() wakes the accept.
-        with contextlib.suppress(OSError):
+        # does. Windows refuses shutdown() on a listener as not connected, and its close() wakes
+        # the accept. Any other refusal is raised rather than read as that one.
+        try:
             self._listener.shutdown(socket.SHUT_RDWR)
+        except OSError as exc:
+            if exc.errno != errno.ENOTCONN:
+                raise
         self._listener.close()
         self._thread.join(_LOOPBACK_IO_TIMEOUT)
         self.finished = not self._thread.is_alive()
@@ -1579,7 +1584,8 @@ def _ftps_over_loopback(
     """A session object of ``cls`` whose control channel is a real TLS connection to ``server``,
     built from the connector's own verifying context and secured with the real ``prot_p``, and whose
     data connections are raw loopback connects to ``data_server`` (default: ``server``), appended
-    to that server's ``clients``, so leaving the server they dialled closes them."""
+    to that server's ``clients``. A PROT P wrap detaches each raw socket, so the caller appends the
+    wrapped socket it keeps; one a failed wrap left attached is closed by leaving that server."""
     context = _ftps_ssl_context({"host": "localhost", "tls_ca_file": str(server.ca_file)})
     control = context.wrap_socket(
         socket.create_connection(server.address, timeout=_LOOPBACK_IO_TIMEOUT),
@@ -1588,14 +1594,14 @@ def _ftps_over_loopback(
     server.clients.append(control)
     assert control.recv(1) == b"x"  # a reply on the control channel, as the login's would be
 
+    dialled = server if data_server is None else data_server
+
     def _raw_transfer(
         self: ftplib.FTP, cmd: str, rest: int | str | None = None
     ) -> tuple[Any, None]:
-        dialled = data_server or server
-        dialled.clients.append(
-            socket.create_connection(dialled.address, timeout=_LOOPBACK_IO_TIMEOUT)
-        )
-        return dialled.clients[-1], None
+        sock = socket.create_connection(dialled.address, timeout=_LOOPBACK_IO_TIMEOUT)
+        dialled.clients.append(sock)
+        return sock, None
 
     monkeypatch.setattr(ftplib.FTP, "voidcmd", lambda self, cmd: "200 ok")
     monkeypatch.setattr(ftplib.FTP, "ntransfercmd", _raw_transfer)
