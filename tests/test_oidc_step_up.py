@@ -52,7 +52,7 @@ from messagefoundry.auth.tokens import hash_token, mint_token
 from messagefoundry.config.settings import AuthSettings
 from messagefoundry.store.crypto import CipherError
 from messagefoundry.store.row_seal import TransitSealUnavailableError
-from messagefoundry.store.store import MessageStore
+from messagefoundry.store.store import MessageStore, SessionRecord
 from tests._admin_account import ADMIN_USERNAME, login_admin
 from tests._ast_sites import call_sites, find_funcs, parse_source
 from tests._enrolment_code import enrolment_code_for
@@ -1802,53 +1802,72 @@ async def test_a_raised_hard_row_drops_the_grant_and_ends_the_rotated_session(
     not checked, so a row that committed before the raise ends the session too."""
     store = await MessageStore.open(":memory:")
     try:
-        service = await _service(store, rsa_key)
-        token = await _oidc_session(service, monkeypatch, rsa_key)
-        session = await store.get_session(hash_token(token))
-        assert session is not None
-        flow_id, _url = await _begin(service, token, purpose=STEP_UP_ACTION_SESSION_TERMINATE)
-        record_audit = store.record_audit
-        refused: list[str] = []
-
-        async def refuse_reauth_row(action: str, **kwargs: Any) -> Any:
-            if action == "auth.reauth":
-                refused.append(action)
-                if committed:
-                    await record_audit(action, **kwargs)
-                raise exc
-            return await record_audit(action, **kwargs)
-
-        monkeypatch.setattr(store, "record_audit", refuse_reauth_row)
-        grant = service._grant_action_step_up
-        minted: list[str] = []
-
-        def minting(token_hash: str, action: str) -> None:
-            minted.append(action)
-            grant(token_hash, action)
-
-        monkeypatch.setattr(service, "_grant_action_step_up", minting)
-        with pytest.raises(type(exc)):
-            await _return_from_idp(service, monkeypatch, rsa_key, flow_id)
-        assert refused == ["auth.reauth"]
-        assert minted == [STEP_UP_ACTION_SESSION_TERMINATE]  # control: a grant was minted first
-        assert await service.identity_for_token(token) is None
+        session = await _step_up_whose_hard_row_raises(
+            store, rsa_key, monkeypatch, exc, committed=committed
+        )
         assert await store.list_sessions(session.user_id, now=0.0) == [], (
             "the rotated session was left live after its hard row raised"
         )
-        assert service._action_step_up_grants == {}, "the rotated token's grant was kept"
         rows = await _audit_rows(store, "auth.reauth")
         assert len(rows) == (1 if committed else 0), rows
     finally:
         await store.close()
 
 
+async def _step_up_whose_hard_row_raises(
+    store: MessageStore,
+    rsa_key: rsa.RSAPrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
+    exc: BaseException,
+    *,
+    committed: bool = False,
+) -> SessionRecord:
+    """Run a federated step-up whose hard ``auth.reauth`` row raises ``exc``, after committing the
+    row when ``committed``, and return the session it started from. Asserts what every arm of
+    BACKLOG #8289 item 66 shares: the raise propagates, a grant was minted and then dropped, and
+    the old token is dead."""
+    service = await _service(store, rsa_key)
+    token = await _oidc_session(service, monkeypatch, rsa_key)
+    session = await store.get_session(hash_token(token))
+    assert session is not None
+    flow_id, _url = await _begin(service, token, purpose=STEP_UP_ACTION_SESSION_TERMINATE)
+    record_audit = store.record_audit
+    refused: list[str] = []
+
+    async def refuse_reauth_row(action: str, **kwargs: Any) -> Any:
+        if action == "auth.reauth":
+            refused.append(action)
+            if committed:
+                await record_audit(action, **kwargs)
+            raise exc
+        return await record_audit(action, **kwargs)
+
+    monkeypatch.setattr(store, "record_audit", refuse_reauth_row)
+    grant = service._grant_action_step_up
+    minted: list[str] = []
+
+    def minting(token_hash: str, action: str) -> None:
+        minted.append(action)
+        grant(token_hash, action)
+
+    monkeypatch.setattr(service, "_grant_action_step_up", minting)
+    with pytest.raises(type(exc)):
+        await _return_from_idp(service, monkeypatch, rsa_key, flow_id)
+    assert refused == ["auth.reauth"]
+    assert minted == [STEP_UP_ACTION_SESSION_TERMINATE]  # control: a grant was minted first
+    assert service._action_step_up_grants == {}, "the rotated token's grant was kept"
+    assert await service.identity_for_token(token) is None, "the old token still works"
+    return session
+
+
 def test_the_outage_walk_follows_both_links_and_ends_on_a_loop() -> None:
-    """The item 66 Outage test reads ``__cause__`` and ``__context__`` and stops on a chain that
-    loops, answering False when no Outage type is on it (BACKLOG #8289)."""
+    """The item 66 Outage test reads ``__cause__``, ``__context__`` and a group's members, and
+    stops on a chain that loops, answering False when no Outage type is on it (BACKLOG #8289)."""
     caused = RuntimeError("synthetic: wrapped")
     caused.__cause__ = TransitSealUnavailableError()
     assert _raised_in_an_outage(caused)
     assert _raised_in_an_outage(_os_error_over(CipherError("synthetic")))
+    assert _raised_in_an_outage(ExceptionGroup("synthetic", [CipherError("synthetic: member")]))
     first, second = OSError("synthetic: first"), OSError("synthetic: second")
     first.__context__, second.__context__ = second, first
     assert not _raised_in_an_outage(first)
@@ -1884,35 +1903,7 @@ async def test_an_outage_at_the_hard_row_drops_the_grant_and_ends_no_session(
     call waits on one. Each error is the test's own instance; no product code is changed."""
     store = await MessageStore.open(":memory:")
     try:
-        service = await _service(store, rsa_key)
-        token = await _oidc_session(service, monkeypatch, rsa_key)
-        session = await store.get_session(hash_token(token))
-        assert session is not None
-        flow_id, _url = await _begin(service, token, purpose=STEP_UP_ACTION_SESSION_TERMINATE)
-        record_audit = store.record_audit
-        refused: list[str] = []
-
-        async def refuse_reauth_row(action: str, **kwargs: Any) -> Any:
-            if action == "auth.reauth":
-                refused.append(action)
-                raise exc
-            return await record_audit(action, **kwargs)
-
-        monkeypatch.setattr(store, "record_audit", refuse_reauth_row)
-        grant = service._grant_action_step_up
-        minted: list[str] = []
-
-        def minting(token_hash: str, action: str) -> None:
-            minted.append(action)
-            grant(token_hash, action)
-
-        monkeypatch.setattr(service, "_grant_action_step_up", minting)
-        with pytest.raises(type(exc)):
-            await _return_from_idp(service, monkeypatch, rsa_key, flow_id)
-        assert refused == ["auth.reauth"]
-        assert minted == [STEP_UP_ACTION_SESSION_TERMINATE]  # control: a grant was minted first
-        assert service._action_step_up_grants == {}, "the rotated token's grant was kept"
-        assert await service.identity_for_token(token) is None, "the old token still works"
+        session = await _step_up_whose_hard_row_raises(store, rsa_key, monkeypatch, exc)
         live = await store.list_sessions(session.user_id, now=0.0)
         assert [row.token_hash != session.token_hash for row in live] == [True], (
             "an Outage at the hard row ended the rotated session, which main leaves live"

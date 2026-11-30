@@ -169,6 +169,7 @@ from messagefoundry.config.tls_policy import (
 )
 from messagefoundry.controlchars import scrub_log_argument
 from messagefoundry.credential import constant_time_equal
+from messagefoundry.exception_origin import ExceptionChainTooLong, exception_chain
 from messagefoundry.keyed_lock import KeyedLock as _KeyedLock
 from messagefoundry.keyed_lock import hold_keyed_lock as _hold_keyed_lock
 from messagefoundry.logging_setup import redacted_log_field
@@ -386,31 +387,23 @@ def _rotation_failure_reason(exc: BaseException) -> str:
     return "transit_unavailable" if isinstance(exc, TransitSealUnavailableError) else "store_error"
 
 
-#: The most exceptions :func:`_raised_in_an_outage` visits on one chain. Far past any real chain;
-#: it bounds a chain that loops through ``__cause__`` and ``__context__``.
-_OUTAGE_CHAIN_LIMIT: Final = 64
-
-
 def _raised_in_an_outage(exc: BaseException) -> bool:
     """Whether the federated step-up's hard ``auth.reauth`` row read ``exc`` as a Transit Outage
-    (BACKLOG #8289 item 66): ``exc``, or an exception on its ``__cause__`` or ``__context__`` chain,
-    is a :class:`CipherError` or a :class:`TransitSealUnavailableError`. Every ``CipherError``
-    counts, so a guess that is wrong keeps the result of leaving the session live. The chain is
-    walked because PostgreSQL and SQL Server append the row inside a transaction: a rollback or
-    release that fails after the ``CipherError`` replaces it, and leaves it only as
-    ``__context__``. Each exception is visited once, and at most :data:`_OUTAGE_CHAIN_LIMIT` of
-    them, so a chain that loops cannot hang the walk."""
-    pending: list[BaseException] = [exc]
-    seen: set[int] = set()
-    while pending and len(seen) < _OUTAGE_CHAIN_LIMIT:
-        link = pending.pop()
-        if id(link) in seen:
-            continue
-        seen.add(id(link))
-        if isinstance(link, (CipherError, TransitSealUnavailableError)):
-            return True
-        pending.extend(e for e in (link.__cause__, link.__context__) if e is not None)
-    return False
+    (BACKLOG #8289 item 66): ``exc``, or an exception :func:`exception_chain` reaches from it, at
+    least through ``__cause__`` and ``__context__``, is a :class:`CipherError` or a
+    :class:`TransitSealUnavailableError`. Every ``CipherError`` counts, so a guess that is wrong
+    keeps the result of leaving the session live. The chain is walked because PostgreSQL and SQL
+    Server append the row inside a transaction: a rollback or release that fails after the
+    ``CipherError`` replaces it, and leaves it only as ``__context__``. The walk visits each
+    exception once and is bounded, so a chain that loops cannot hang it; a chain past its bound
+    reads as an Outage, the side that keeps that result."""
+    try:
+        return any(
+            isinstance(link, (CipherError, TransitSealUnavailableError))
+            for link in exception_chain(exc)
+        )
+    except ExceptionChainTooLong:
+        return True
 
 
 @cache
