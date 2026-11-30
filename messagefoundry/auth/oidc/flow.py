@@ -167,7 +167,7 @@ class PendingFlow:
     #: no store read or exchange after the consume counts as the person's time, though the route's
     #: work before it still does (BACKLOG #3221). ``None`` on a flow not consumed, which
     #: :meth:`FlowCache.age` reads up to now.
-    redeemed: float | None = None
+    redeemed_at: float | None = None
 
     def __post_init__(self) -> None:
         # A step-up flow names both its session and its user, or neither, so every reader may ask
@@ -236,7 +236,9 @@ class FlowCache:
         """Stage ``flow`` under ``sha256(flow_id)``, enforcing the global and per-IP caps, and return
         the staged copy, stamped with the instant it was staged and a deadline of that instant
         plus this cache's TTL. Both read this cache's clock, and any deadline ``flow`` carried is
-        replaced, so no caller can set one on another clock.
+        replaced, so no caller can set one on another clock. Any ``redeemed_at`` it carried is
+        cleared, so :meth:`age` of the staged copy runs from this staging, not from an earlier
+        consume (vault BACKLOG #8161 item 42).
 
         A cap of ``0`` or below refuses every flow, an empty cache included: ``0`` does not mean
         unlimited."""
@@ -253,14 +255,14 @@ class FlowCache:
                 f"OIDC login refused: too many pending flows from {flow.client_ip} "
                 f"({self._per_ip_cap})."
             )
-        staged = replace(flow, started=now, deadline=now + self._ttl)
+        staged = replace(flow, started=now, deadline=now + self._ttl, redeemed_at=None)
         self._entries[self._key(flow_id)] = staged
         return staged
 
     def age(self, flow: PendingFlow) -> float:
         """Seconds from ``flow``'s staging to its consumption, on this cache's clock (BACKLOG #2301,
         #3221), or to now for a flow not consumed."""
-        end = flow.redeemed if flow.redeemed is not None else self._clock()
+        end = flow.redeemed_at if flow.redeemed_at is not None else self._clock()
         return end - flow.started
 
     def peek(self, flow_id: str) -> PendingFlow | None:
@@ -285,7 +287,7 @@ class FlowCache:
         once it is consumed. The flow cookie is SameSite=Lax, so any page can send the browser to
         the callback with it. Comparing first means such a forged callback cannot spend the flow
         the real IdP return needs. Nothing here awaits, so two matching callbacks still spend it
-        once. A consumed flow comes back stamped with ``redeemed``, the instant it was consumed.
+        once. A consumed flow comes back stamped with ``redeemed_at``, the instant it was consumed.
         """
         key = self._key(flow_id)
         flow = self._entries.get(key)
@@ -297,7 +299,7 @@ class FlowCache:
         if flow is None or state is None or not state_matches(flow.state, state):
             return flow, False
         del self._entries[key]
-        return replace(flow, redeemed=now), True
+        return replace(flow, redeemed_at=now), True
 
 
 def new_flow_id() -> str:
