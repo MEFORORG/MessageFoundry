@@ -129,7 +129,7 @@ def test_a_registered_service_is_refused_by_name(tmp_path: Path, host: str) -> N
     # EventLog is registered on every Windows host; nothing here changes it.
     refusal = _preflight(host, tmp_path, "EventLog", tmp_path / "absent-data")
     assert "refuses to run and changed nothing" in refusal
-    assert "a service named 'EventLog' is still registered" in refusal
+    assert "a service named 'EventLog' is registered" in refusal
     # The remedy is named.
     assert "Pass a -ServiceName no service uses" in refusal
 
@@ -171,6 +171,8 @@ def test_the_preflight_runs_before_anything_is_created_or_deleted() -> None:
     assert "throw $preexisting" in src[call : call + 400]
     # Nothing in the setup before the preflight creates, writes, deletes or installs.
     before = src[src.index("# --- setup") : call]
+    # A floor: the slice holds the elevation check, so it cannot be empty.
+    assert "IsInRole" in before
     for act in (
         "Remove-Item",
         "New-Item",
@@ -370,9 +372,10 @@ def test_the_probe_ignores_a_configured_proxy(
         monkeypatch.setenv(name, dead)
     for name in ("NO_PROXY", "no_proxy", "REQUEST_METHOD"):
         monkeypatch.delenv(name, raising=False)
-    # Control: urllib's default opener does use that proxy here, so the case below is not vacuous.
+    # Control: a default opener, built now, does use that proxy, so the case below is not vacuous.
+    # Not urlopen(): it caches one opener per process, with the proxies read when it was built.
     with pytest.raises(urllib.error.URLError):
-        urllib.request.urlopen(loopback + "/direct", timeout=10)
+        urllib.request.build_opener().open(loopback + "/direct", timeout=10)
     assert probe._call("GET", loopback + "/direct", None) == (200, "direct")
 
 

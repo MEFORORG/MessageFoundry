@@ -81,9 +81,10 @@
     when a service named -ServiceName is still registered after a short wait (one pending deletion
     can take a few seconds to clear), or when -DataDir or any of its "-settings", "-secrets" and
     "-custody" siblings already exists. It deletes none of those directories, and its cleanup
-    uninstalls the service only when this run registered it. It still empties and rewrites its own
-    work folders under %TEMP% (at least "w0-store-access-<Order>" and "w0-store-access-config"),
-    whatever -DataDir is, so do not run two arms side by side on one host.
+    uninstalls the service only when this run registered it. It still deletes and remakes its work
+    folder "w0-store-access-<Order>", and writes its config module into "w0-store-access-config"
+    without emptying it, both under $env:RUNNER_TEMP when set and $env:TEMP otherwise, whatever
+    -DataDir is. So do not run two arms side by side on one host, and keep nothing else in either.
 
 .PARAMETER Order
     ProvisionFirst, StartFirst or StartFirstEndToEnd.
@@ -93,8 +94,6 @@
     siblings may exist yet. The run creates -DataDir and "-settings", the installer makes
     "-secrets" (and "-custody" under host key custody), and all of them are left behind afterwards
     so the logs can be read. Delete each of them yourself before the next run with the same path.
-    The run keeps the installer's MEFOR_SECRETS_DIRECTORY in the service's environment (BACKLOG
-    #8198 item 12).
 
 .PARAMETER ServiceName
     The service this run registers and removes. No service of that name may be registered when the
@@ -463,16 +462,6 @@ function Get-PreexistingRefusal {
     param([Parameter(Mandatory)][string]$ServiceName, [Parameter(Mandatory)][string]$DataDir,
         [Parameter(Mandatory)][string[]]$Siblings, [int]$GraceSeconds = 30)
     $problems = @()
-    $deadline = (Get-Date).AddSeconds($GraceSeconds)
-    while ((Test-ServiceRegistered $ServiceName) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-    if (Test-ServiceRegistered $ServiceName) {
-        $problems += ("a service named '$ServiceName' is still registered after $GraceSeconds s, and " +
-            "this run would reconfigure it and then uninstall it. Pass a -ServiceName no service uses. " +
-            "If it is left over from an earlier run of this script, remove it with " +
-            "uninstall-service.ps1 -ServiceName '$ServiceName'; if that reports it is marked for " +
-            "deletion, or finds nothing while HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName " +
-            "remains, close services.msc and anything else holding it open, or restart, and run again")
-    }
     foreach ($dir in @(@($DataDir) + @($Siblings))) {
         if (Test-Path -LiteralPath $dir) {
             $problems += ("'$dir' already exists, and this run or its installer would write into it, " +
@@ -480,6 +469,20 @@ function Get-PreexistingRefusal {
                 "nor has a '-settings', '-secrets' or '-custody' sibling, or delete '$dir' yourself " +
                 "once you have checked it holds nothing you need")
         }
+    }
+    # The wait is worth it only when nothing else refuses. A Stopwatch, so a clock change cannot
+    # stretch it.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while ($problems.Count -eq 0 -and (Test-ServiceRegistered $ServiceName) -and
+        $clock.Elapsed.TotalSeconds -lt $GraceSeconds) { Start-Sleep -Milliseconds 500 }
+    if (Test-ServiceRegistered $ServiceName) {
+        $problems += ("a service named '$ServiceName' is registered, and this run would reconfigure " +
+            "it and then uninstall it. Pass a -ServiceName no service uses. If it is left over from " +
+            "an earlier run of this script, remove it with uninstall-service.ps1 -ServiceName " +
+            "'$ServiceName'. If that reports it is marked for deletion, close services.msc and " +
+            "anything else holding it open, or restart. If the SCM lists no such service but the " +
+            "key HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName stays after a restart, delete " +
+            "that key yourself once you have checked it is this script's")
     }
     if ($problems.Count -eq 0) { return "" }
     return ("measure-store-access.ps1 refuses to run and changed nothing: " + ($problems -join "; ") + ".")
@@ -966,9 +969,16 @@ def _call(method, url, cafile, body=None, token=None):
         req.add_header("Authorization", "Bearer " + token)
     try:
         with _opener(cafile).open(req, timeout=10) as resp:
-            return resp.status, resp.read(_MAX_READ).decode("utf-8", "replace")
+            return resp.status, _read_capped(resp)
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.read(_MAX_READ).decode("utf-8", "replace")
+        return exc.code, _read_capped(exc)
+
+
+def _read_capped(resp):
+    raw = resp.read(_MAX_READ + 1)
+    if len(raw) > _MAX_READ:
+        raise OSError(f"the reply exceeded {_MAX_READ} bytes, so the probe did not read it")
+    return raw.decode("utf-8", "replace")
 
 
 def _health(base, cafile, seconds):
@@ -1336,7 +1346,10 @@ try {
             & (Join-Path $PSScriptRoot "uninstall-service.ps1") -ServiceName $ServiceName -DataDir $DataDir
         }
     } catch {
-        Write-Host "::warning title=ADR 0183 Wave 0 ($Order)::$(Format-Annotation "uninstall after the arm failed, so the next arm with this -ServiceName will refuse to run while the registration stays: $($_.Exception.Message)")"
+        # A red of THIS arm, since the next arm with this -ServiceName refuses to run while the
+        # registration stays, and the cause is here.
+        Add-Failure ("the uninstall after the arm failed, so the next arm with service name " +
+            "'$ServiceName' will refuse to run while the registration stays: $($_.Exception.Message)")
     }
     Remove-Item -LiteralPath $Probe -Force -ErrorAction SilentlyContinue
 }
