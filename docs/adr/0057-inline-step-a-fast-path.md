@@ -184,7 +184,10 @@ Ordered; default-OFF; byte-identical when OFF.
      - **G6** — before processing a re-claimed ingress item, if `delivery_defaults.max_attempts` is finite and `item.attempts >= max_attempts`, `dead_letter_now(item.id, "ingress attempts exhausted")` and `continue` (closes the hard-crash-loop ceiling on the ingress lane).
        *Amended 2026-11-30 (BACKLOG #4609): G6 judges only the head of a claim. Under `fifo_claim_batch` > 1 a claim charges
        every row it takes, so the rows behind a crashing head gain attempts by riding along; the crashing row heads the next
-       claim, so judging the head alone still bounds it. Both claim modes do this.*
+       claim, so judging the head alone still bounds it. Both claim modes do this. The ride-along attempts are not refunded,
+       so a co-claimed row that is re-pended unresolved in the claim where its head is dead-lettered heads the next claim
+       already charged, and G6 can dead-letter it early. In pooled mode a process crash also charges the in-flight head of
+       every other lane. Refunding at recovery is a store change, left open.*
    - **Else branch** = today's `route_handoff` path verbatim.
    - **`_transform_worker`** (`:1955`) unchanged (it simply never sees routed rows for eligible single-handler all-deliver messages).
 4. **Store layer** — **no new SQL.** `handoff` already exists in `sqlserver.py:1259`, `store.py:2132`, `postgres.py:1563`; `base.py:207` already declares it. Optionally tighten the `base.py` docstring to note it is now LIVE for the inline fast-path and **must not** be called with empty `deliveries` (the caller enforces G2).

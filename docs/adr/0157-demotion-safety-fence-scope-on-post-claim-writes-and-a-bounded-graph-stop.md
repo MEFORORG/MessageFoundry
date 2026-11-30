@@ -1327,8 +1327,8 @@ At least these, read 2026-10-26:
   `_stop_sources_demote` therefore stops waiting on its row step at once. The cut ends the task's
   awaits only: a store commit or a mark `UPDATE` already running on a driver thread still
   completes there. A DEMOTE stop still abandoned at engine shutdown is cancelled by
-  `_settle_pending_source_stops`, the only caller of which is the SHUTDOWN `stop()`; it gets the
-  grace only if the node leads then.
+  `_settle_pending_source_stops`, whose callers are the SHUTDOWN `stop()` and, since BACKLOG
+  #4684, `start()`; it gets the grace only if the node leads then.
 
   **Every wait after the cancel is bounded.** The cut task is joined for at most
   `_CUT_JOIN_TIMEOUT_S`, again through an `asyncio.wait`, so a further cancel is not forwarded into
@@ -1453,11 +1453,16 @@ for clearing it under a still-live listener.)
 
 *Amended 2026-11-30, BACKLOG #4684:* three of these are changed. `start()`'s teardown of residual
 state no longer ends at a failed stop: the rest of the teardown runs, the inbound whose stop failed
-stays registered, and the start records it failed (ADR 0031), binds nothing in its place, and builds
-the rest of the graph, so the drain side cleared there is rebuilt at once. `stop()` settles a prior
-demotion's abandoned stops before it re-raises a stop failure, and `start()` settles them before it
-binds. A stop failure in the failed-start unwind is logged, and the start error is the one raised.
-`stop()`'s own failed-stop path, which keeps the drain side, is unchanged.
+is set aside (`_unstopped_sources`, so it reads as not running), and `start()` builds the graph,
+rebuilding the drain side that teardown cleared. Nothing binds a set-aside inbound's name until its
+stop is retried and succeeds: the start's own bind, an operator start and a reload's bind each retry
+it first, and a retry that fails is isolated and recorded as a bind failure is (ADR 0031). A failed
+per-connection stop (`stop_inbound`, a reload, a schedule park) now sets its source aside too, where
+it used to forget it. A SHUTDOWN teardown stops the set-aside inbounds again. `stop()` settles a
+prior demotion's abandoned stops before it re-raises a stop failure, and `start()` settles them,
+for at most `_PENDING_STOP_SETTLE_SECONDS`, before it binds. A stop failure in the failed-start
+unwind is logged, and the start error is the one raised. `stop()`'s own failed-stop path, which
+keeps the drain side, is unchanged.
 
 Two findings from review of this amendment are closed in it, not left open: the cleared drain side
 under a still-live listener (fixed above, *Joined is not stopped*), and a third cancel leaving cut

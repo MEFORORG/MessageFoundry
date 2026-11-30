@@ -161,7 +161,9 @@ async def test_ingress_route_exc_continue_dead_letters(
     runner._fusion_active = True
     seen = _Spy()
 
-    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
+    async def fake(
+        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
+    ) -> Any:
         seen.calls.append((name, item.id))
         return _FusedRouteResult(
             names=[],
@@ -190,7 +192,9 @@ async def test_ingress_route_exc_stop(store: MessageStore, monkeypatch: pytest.M
     runner._fusion_active = True
     runner._internal_error_default = InternalErrorPolicy.STOP
 
-    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
+    async def fake(
+        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
+    ) -> Any:
         return _FusedRouteResult([], None, False, ValueError("router boom"), None, None)
 
     monkeypatch.setattr(runner, "_fused_route_and_handoff", fake)
@@ -214,7 +218,9 @@ async def test_ingress_handoff_exc_propagates(
     runner._fusion_active = True
     boom = RuntimeError("sync-pool acquire / handoff commit fault")
 
-    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
+    async def fake(
+        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
+    ) -> Any:
         return _FusedRouteResult(["h"], MessageStatus.ROUTED, False, None, boom, None)
 
     monkeypatch.setattr(runner, "_fused_route_and_handoff", fake)
@@ -233,7 +239,9 @@ async def test_ingress_wake_target_routed(
     runner = _runner(store)
     runner._fusion_active = True
 
-    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
+    async def fake(
+        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
+    ) -> Any:
         return _FusedRouteResult(["h"], MessageStatus.ROUTED, True, None, None, "IB")
 
     monkeypatch.setattr(runner, "_fused_route_and_handoff", fake)
@@ -251,7 +259,9 @@ async def test_ingress_wake_target_none(
     runner = _runner(store)
     runner._fusion_active = True
 
-    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
+    async def fake(
+        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
+    ) -> Any:
         return _FusedRouteResult([], MessageStatus.UNROUTED, True, None, None, None)
 
     monkeypatch.setattr(runner, "_fused_route_and_handoff", fake)
@@ -272,7 +282,9 @@ async def test_ingress_inline_skips_fusion(
     runner._inline_ok["IB"] = True
     called = _Spy()
 
-    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
+    async def fake(
+        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
+    ) -> Any:
         called.calls.append((name, item.id))
         return _FusedRouteResult([], None, False, None, None, None)
 
@@ -301,7 +313,9 @@ async def test_ingress_fusion_off_skips_fusion(
     assert runner._fusion_active is False
     called = _Spy()
 
-    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
+    async def fake(
+        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
+    ) -> Any:
         called.calls.append((name, item.id))
         return _FusedRouteResult([], None, False, None, None, None)
 
@@ -333,7 +347,9 @@ async def test_routed_xform_exc_continue_dead_letters(
     runner._fusion_active = True
     seen = _Spy()
 
-    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
+    async def fake(
+        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
+    ) -> Any:
         seen.calls.append((name, item.id))
         return _FusedTransformResult([], [], [], ValueError("handler boom"), None, (), ())
 
@@ -353,7 +369,9 @@ async def test_routed_xform_exc_stop(store: MessageStore, monkeypatch: pytest.Mo
     runner._fusion_active = True
     runner._internal_error_default = InternalErrorPolicy.STOP
 
-    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
+    async def fake(
+        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
+    ) -> Any:
         return _FusedTransformResult([], [], [], ValueError("handler boom"), None, (), ())
 
     monkeypatch.setattr(runner, "_fused_transform_and_handoff", fake)
@@ -376,7 +394,9 @@ async def test_routed_handoff_exc_propagates(
     runner._fusion_active = True
     boom = RuntimeError("transform handoff commit fault")
 
-    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
+    async def fake(
+        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
+    ) -> Any:
         return _FusedTransformResult([("OB1", "B")], [], [], None, boom, (), ())
 
     monkeypatch.setattr(runner, "_fused_transform_and_handoff", fake)
@@ -401,7 +421,9 @@ async def test_routed_success_publishes_and_wakes(
     runner._fusion_active = True
     applied = [(("ns", "k"), {"v": 7})]
 
-    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
+    async def fake(
+        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
+    ) -> Any:
         return _FusedTransformResult(
             deliveries=[("OB1", "B")],
             pt_deliveries=[("PTX", "B")],
@@ -434,7 +456,9 @@ async def test_routed_missing_handler_guard_before_fusion(
     runner._fusion_active = True
     called = _Spy()
 
-    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
+    async def fake(
+        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
+    ) -> Any:
         called.calls.append((name, item.id))
         return _FusedTransformResult([], [], [], None, None, (), ())
 
@@ -456,7 +480,9 @@ async def test_routed_fusion_off_skips_fusion(
     assert runner._fusion_active is False
     called = _Spy()
 
-    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
+    async def fake(
+        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
+    ) -> Any:
         called.calls.append((name, item.id))
         return _FusedTransformResult([], [], [], None, None, (), ())
 
