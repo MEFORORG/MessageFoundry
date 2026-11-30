@@ -1778,7 +1778,7 @@ async def _map_fails(*_: object) -> bool:
     return False
 
 
-# --- BACKLOG #8289 item 66: a raised hard row ends the rotated session -------------------------------
+# --- BACKLOG #8289 item 66: a raised hard row drops the grant; outside an Outage it ends the session --
 
 
 @pytest.mark.parametrize(
@@ -1872,6 +1872,41 @@ def test_the_outage_walk_follows_both_links_and_ends_on_a_loop() -> None:
     first.__context__, second.__context__ = second, first
     assert not _raised_in_an_outage(first)
     assert not _raised_in_an_outage(OSError("synthetic: plain"))
+
+
+def _long_chain(links: int) -> OSError:
+    """A plain error with ``links`` distinct errors behind it on ``__context__``, each kept alive by
+    the one before it, so a bounded walk passes its bound before it reaches the end."""
+    head = OSError("synthetic: link 0")
+    for index in range(1, links):
+        link = OSError(f"synthetic: link {index}")
+        link.__context__ = head
+        head = link
+    return head
+
+
+class _RaisingReason(OSError):
+    """A test-own error whose ``reason`` raises when read."""
+
+    @property
+    def reason(self) -> OSError:
+        raise KeyError("synthetic: reason")
+
+
+@pytest.mark.parametrize(
+    ("exc", "logged"),
+    [(_long_chain(1100), "passed its bound"), (_RaisingReason(), "raised")],
+    ids=["past-the-bound", "walk-raised"],
+)
+def test_a_walk_that_cannot_finish_reads_as_an_outage(
+    exc: BaseException, logged: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Inside the hard row's ``except``, a walk that passes its bound or raises must not replace the
+    caller's exception: it reads as an Outage, the side that keeps the session as before, and is
+    logged (BACKLOG #8289 item 66)."""
+    with caplog.at_level(logging.WARNING, logger="messagefoundry.auth.service"):
+        assert _raised_in_an_outage(exc)
+    assert [r.getMessage() for r in caplog.records if logged in r.getMessage()], caplog.text
 
 
 def _os_error_over(cause: BaseException) -> OSError:

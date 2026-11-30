@@ -395,14 +395,20 @@ def _raised_in_an_outage(exc: BaseException) -> bool:
     keeps the result of leaving the session live. The chain is walked because PostgreSQL and SQL
     Server append the row inside a transaction: a rollback or release that fails after the
     ``CipherError`` replaces it, and leaves it only as ``__context__``. The walk visits each
-    exception once and is bounded, so a chain that loops cannot hang it; a chain past its bound
-    reads as an Outage, the side that keeps that result."""
+    exception once and is bounded, so a chain that loops cannot hang it. It runs inside the caller's
+    ``except``, so a walk that passes its bound, or raises reading a link, must not replace the
+    caller's exception: either reads as an Outage, the side that keeps that result, and is logged."""
     try:
         return any(
             isinstance(link, (CipherError, TransitSealUnavailableError))
             for link in exception_chain(exc)
         )
-    except ExceptionChainTooLong:
+    except Exception as fault:  # noqa: BLE001 -- see the docstring; the caller's raise stands
+        _log.warning(
+            "the Outage test of a federated step-up's hard-row raise %s (%s); read as an Outage",
+            "passed its bound" if isinstance(fault, ExceptionChainTooLong) else "raised",
+            type(fault).__name__,
+        )
         return True
 
 
@@ -8505,11 +8511,12 @@ class AuthService:
         was lost at the rotation itself, the lapse check or the re-key (decision
         d20261110T004916856-814db8, Q1), and when the re-auth's deferred lockout clear could not
         establish the account and asked the store to end the rotated session, whether or not that
-        revoke landed, and when the password re-auth raised at any point after its proof, before
-        its stamp as well as after it (BACKLOG #5900): soft there too, so a store fault on the row
-        does not replace the exception propagating. Hard when that re-auth finished and its clear
-        was refused or kept, so its rotated token is never handed back without the row. Never
-        soft for a failed re-proof that finished."""
+        revoke landed, and when the password re-auth's ceremony raised after its proof and before
+        its row went in, the stamp window's opening included, not only from its stamp onward
+        (BACKLOG #5900): soft there too, so a store fault on the row does not replace the exception
+        propagating. Hard when that re-auth finished without its row going in with a clear, whether
+        no clear was due or the clear was refused or kept, so its rotated token is never handed
+        back without the row. Never soft for a failed re-proof that finished."""
 
         async def row() -> None:
             await self._audit("auth.reauth", actor=actor, detail=detail, client=client)

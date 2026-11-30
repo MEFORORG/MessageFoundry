@@ -360,9 +360,10 @@ point above, and on Q4, d20261110T004920629-fb8ff6. Outside an Outage, a store f
 writes reaches the window at the stamp write of a re-auth due a clear, and the window asks the store
 to revoke the session, best effort, though the route answers at least 401 or 500. Under a fault
 where that first write commits and then raises, and every later write, the revoke included, is
-refused, PR 3100 can leave the original token live, stamped and unrotated, where main leaves it
-unstamped because main's first write is the clear; main can reach the same state for a fault that
-begins one write later (d20261120T042802906-777260), and here the lockout counters stay uncleared.
+refused, PR 3100 can leave the original token live, stamped and unrotated, where the code before
+PR 3100 left it unstamped because its first write was the clear; that code could reach the same
+state for a fault that begins one write later (d20261120T042802906-777260), and here the lockout
+counters stay uncleared.
 The owner accepted this residual (see *Owner rulings*). Vault
 BACKLOG #8289 is the follow-up row: change the re-auth writes so that a fault where the stamp
 commits and then raises, and every later write, the revoke included, is refused, leaves no worse a
@@ -394,10 +395,12 @@ drops any purpose grant minted for that token: the drop ends no session, and the
 token nobody holds. What happens to the rotated session depends on the raise:
 
 - A Vault Transit Outage keeps the result from before this item: the rotated session is left live
-  with no holder, and a WARNING says so. The raise reads as an Outage when it, or an exception on
-  its `__cause__` or `__context__` chain, is a `CipherError` or a `TransitSealUnavailableError`.
-  Every `CipherError` counts, so a wrong guess keeps that result. The chain is walked, through a
-  bounded walk that cannot loop, because PostgreSQL and SQL Server append the row inside a
+  with no holder, and a WARNING says so. The raise reads as an Outage when it, or an exception
+  `exception_chain` reaches from it, is a `CipherError` or a `TransitSealUnavailableError`. That
+  walk follows at least `__cause__`, `__context__` and an exception group's members, visits each
+  exception once and is bounded, so it cannot loop. Every `CipherError` counts, its subclasses
+  included, so a wrong guess keeps that result, and so does a walk that passes its bound or raises,
+  which is logged. The chain is walked because PostgreSQL and SQL Server append the row inside a
   transaction, where a rollback or release that fails after the `CipherError` replaces it.
 - A cancel takes the same arm, because it can land while the row's MAC call waits on an Outage.
 - Any other raise asks the store to end the rotated session, through the shielded, best-effort

@@ -4150,15 +4150,12 @@ to the Outage row of
 That decision covers the password re-auth only.
 
 **The federated step-up drops the grant it minted when its hard `auth.reauth` row write raises or
-is cancelled, and, outside a Vault transit Outage, also asks the store to end the rotated session
-(BACKLOG #8289 item 66).** Either way it raises and never hands back the rotated token, so the user
-must sign in again. A raise that is a `CipherError` or a `TransitSealUnavailableError`, or carries
-one on its `__cause__` or `__context__` chain, reads as an Outage, and so does a cancel: the rotated
-session is then left live with no holder, as it was before this item, because an Outage ends
-nothing (ADR 0217). Any other raise ends it, whether or not the row committed, which is not
-checked. ADR 0217's BACKLOG #8289 paragraph states the cases and the Manager decision behind them.
-The password re-auth still stamps the old hash before it rotates; BACKLOG #8289's step 1, which
-would reverse that order, is not built.
+is cancelled, and, when the row raised outside a Vault transit Outage, also asks the store, best
+effort, to end the rotated session (BACKLOG #8289 item 66).** Either way it raises and never hands back the rotated token, so the user
+must sign in again. In an Outage, and on a cancel, the rotated session is left live with no holder,
+as it was before this item. Which raises read as an Outage, and the decision behind the arms, are
+stated once, in ADR 0217's BACKLOG #8289 item 66 paragraph. The password re-auth still stamps the
+old hash before it rotates; BACKLOG #8289's step 1, which would reverse that order, is not built.
 
 **A directory step-up or enrolment leg refuses a present account that lost a role in the directory
 (BACKLOG #2240).** At least the code and passkey legs above, the two enrolment legs, the IdP
