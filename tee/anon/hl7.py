@@ -65,10 +65,11 @@ from .surrogates import (
 class HeaderRefused(AnonError):
     """A header line's delimiters cannot be trusted, so the message is refused whole (vault
     BACKLOG #5540). Body-free. Raised when the first line, or a later MSH, BHS or FHS line, names
-    other delimiters than the first MSH, or when the MSH-2 of an MSH, BHS or FHS line declares a
-    C0 control character as its escape or truncation character, or a letter or a digit as an
-    encoding character. Neither a
-    rule nor a keep helps. Its text states :data:`HEADER_REMEDY`. No edit to the message is known
+    other delimiters than the first MSH, or when the MSH-2 of an MSH, BHS or FHS line holds a C0
+    control character as its escape character or anywhere from its fifth character on, or a letter
+    or a digit as an encoding character. A later header line naming another field separator is not
+    this refusal: it is refused earlier as a line no rule can reach, with that refusal's advice to
+    repair the line, and following that advice can emit a value. Neither a rule nor a keep helps. Its text states :data:`HEADER_REMEDY`. No edit to the message is known
     to be safe: splitting it, editing a header line or re-declaring a delimiter could each emit a
     value this refusal blocks."""
 
@@ -250,7 +251,7 @@ def _refuse_c0_escape_character(text: str) -> None:
         if any(char < " " for char in encoding[2:3] + encoding[4:]):
             raise HeaderRefused(
                 "message MSH-2 declares a C0 control character as its escape or truncation "
-                "character — refusing to emit. " + HEADER_REMEDY
+                "character, or holds one after it — refusing to emit. " + HEADER_REMEDY
             )
 
 
@@ -259,9 +260,10 @@ def _refuse_unsafe_encoding_characters(text: str) -> None:
     letter or a digit as one of its four encoding characters, the first four characters of MSH-2.
     The anonymizer reads the first MSH's encoding characters as the message's delimiters, and the
     leak-check does not read them, so a value written there, such as ``MSH|123-45-6789|``, would
-    be emitted as captured (vault BACKLOG #5540). What follows them in MSH-2 is left to the
-    leak-check, which reads it. A space or a control character there is left as before: it holds
-    no value, and a control escape character is refused by :func:`_refuse_c0_escape_character`.
+    be emitted as captured (vault BACKLOG #5540). What follows them in MSH-2 is not refused
+    here, and on the first MSH the leak-check reads it for the IPv6 shape only, so a value there
+    would be emitted. A space or a control character among the four is left as before, and a
+    control escape character is refused by :func:`_refuse_c0_escape_character`.
     The same check is in ``messagefoundry_toolkit/anon/hl7.py``."""
     for line in text.split("\r"):
         if line[:3].upper() not in HEADER_SEGMENTS or len(line) < 5:

@@ -896,10 +896,10 @@ async def _anonymize_captures(args: argparse.Namespace) -> int:
     # keep does not help: the site-code pass reads a kept field too.
     site_code_refused = 0
     # Messages refused for a header line (HeaderRefused, BACKLOG #5540): one naming other
-    # delimiters than the first MSH, or an MSH-2 declaring a C0 escape or truncation character,
-    # or a letter or a digit as an encoding character. Neither a rule nor a keep helps. A header
-    # line naming another field separator is refused earlier, as a line no rule can reach, and
-    # is not counted here.
+    # delimiters than the first MSH, or an MSH-2 holding a C0 control character as its escape
+    # character or from its fifth character on, or a letter or a digit as an encoding character.
+    # Neither a rule nor a keep helps. A header line naming another field separator is refused
+    # earlier, as a line no rule can reach, and is not counted here.
     header_refused = 0
 
     def _tally(report: LeakReport) -> None:
@@ -1021,10 +1021,11 @@ async def _anonymize_captures(args: argparse.Namespace) -> int:
             # Neither a rule nor a keep helps here: the header line is the cause.
             steps = [
                 f"{header_refused} of them were refused for a header line: one naming other "
-                "delimiters than the first MSH, or an MSH-2 declaring a C0 escape or truncation "
-                "character, or a letter or a digit as an encoding character. A header line naming "
-                "another field separator is not counted here but with the lines no rule can "
-                "reach, and this remedy, not that advice, applies to it. "
+                "delimiters than the first MSH, or an MSH-2 holding a C0 control character as "
+                "its escape character or from its fifth character on, or a letter or a digit as "
+                "an encoding character. A header line naming another field separator is not "
+                "counted here: it is refused as a line no rule can reach, with that advice, and "
+                "following that advice can emit a value. "
                 f"{HEADER_REMEDY}",
                 *(["For the others:", *steps] if header_refused < failed else []),
             ]
