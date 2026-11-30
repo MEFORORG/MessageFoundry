@@ -173,13 +173,14 @@ function Test-DecisionTag([string]$Tag) {
     return $Tag -cmatch '\A[a-z0-9]+(-[a-z0-9]+)*\z'
 }
 
-function Test-DecisionTagged($Record, [string]$Tag) {
+function Test-DecisionTagged($Record, [string]$Tag, [switch]$AlsoNote) {
     # True when the record carries $Tag, ignoring case, so a hand-posted record in another case is
     # still listed rather than missed. Complete-DecisionRecord gives a record from before the field
     # an empty list; a hand-posted one may hold a bare string or null, which @() reads as well.
-    # A record whose note carries the tag as a whole word counts too: decision.ps1's header (TAGS)
-    # names the text that told seats to put it there until the field existed.
+    # -AlsoNote also counts the tag as a whole word in the note, for a tag some text told seats to put
+    # there before the field existed; only the caller knows which tag that is (decision.ps1, TAGS).
     if (@(@($Record.tags) | ForEach-Object { ([string]$_).Trim() }) -contains $Tag) { return $true }
+    if (-not $AlsoNote) { return $false }
     return [string]$Record.note -match "(?<![A-Za-z0-9-])$([regex]::Escape($Tag))(?![A-Za-z0-9-])"
 }
 

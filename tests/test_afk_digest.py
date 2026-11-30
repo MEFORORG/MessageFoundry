@@ -469,7 +469,7 @@ def test_end_to_end_a_logged_decision_is_sampled_and_rated(sb: Sandbox) -> None:
 REFUSAL = "## Refusal-affected work"
 REFUSAL_NONE = "None: no record read in the window carries the tag `refusal-affected-work`."
 REFUSAL_UNREAD = "The log was not fully read (INCOMPLETE above), so a tagged record may be missing from this list."
-HIDDEN = "an unrated Class B decision, or about one, so its outcome and undo wait until you rate it"
+HIDDEN = "an unrated Class B decision, or about one, so its outcome and undo are not shown here"
 TAG = "refusal-affected-work"
 C: dict[str, Any] = {"class": "C"}
 
@@ -549,6 +549,19 @@ def test_refusal_affected_work_hides_an_unrated_class_b_decisions_give_aways(
     # so with no draw only the section is checked; with one, the whole digest is.
     shown = out if sample == "1" else "\n".join(refusal_section(out))
     assert "secret undo" not in shown and "outcome reversed" not in shown
+
+
+def test_refusal_affected_work_shows_a_rated_class_b_decisions_outcome_and_undo(
+    sb: Sandbox,
+) -> None:
+    """The negative control for the hiding above: once the owner has rated it, a Class B
+    decision is no longer blind, so its outcome and undo show."""
+    tagged = rec(item="8", recommendation="go", undo="shown undo", tags=[TAG])
+    rating = rec("rating", item="8", ref=tagged["id"], rating="agree", seat="owner")
+    seed_vault(sb, [tagged, rating])
+    assert refusal_section(digest(sb, "-Sample", "0")) == [
+        f"- `{tagged['id']}` decision, seat manager, item 8: outcome pending; undo: shown undo"
+    ]
 
 
 def test_refusal_affected_work_shows_a_hand_posted_other_kind_as_itself(sb: Sandbox) -> None:

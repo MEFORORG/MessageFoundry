@@ -247,16 +247,17 @@ $md.Add('')
 # REFUSAL-AFFECTED WORK: every record tagged refusal-affected-work, under the rule decision.ps1's
 # header (TAGS) states. Unconditional, so it shows with the kill switch on, and it reads the whole
 # window, so a record from an earlier day is not missed by a day with no digest. A record in, or
-# referring to, an unrated Class B decision keeps its outcome and undo hidden whatever today's
-# sample holds, since any later digest run may still draw it blind. Every printed field goes
-# through Get-Short, so a newline in a hand-posted record cannot forge a line of this list.
+# referring to, an unrated Class B decision keeps its outcome and undo out of this section whatever
+# today's sample holds (Manager decision, 2026-11-30): a later run may draw it blind. One that can
+# never be drawn stays hidden here too, and the day's decision list shows what it shows. Every
+# printed field goes through Get-Short, so a newline in a hand-posted record cannot forge a line.
 $md.Add('## Refusal-affected work')
 $md.Add('')
 $md.Add("Every record tagged ``$script:DecisionRefusalTag``, in its tags or as a word in its note, in the $Window days ending $Day (the rule is cited in ``scripts/coord/decision.ps1``, TAGS).")
 $md.Add('')
-$refusal = @($all | Where-Object { Test-DecisionTagged $_ $script:DecisionRefusalTag })
-$unratedB = @($joined | Where-Object { $_.kind -eq 'decision' -and $_.class -eq 'B' -and -not $ratings.ContainsKey([string]$_.id) } |
-        ForEach-Object { [string]$_.id }) + $hiddenAnyDay
+$refusal = @($all | Where-Object { Test-DecisionTagged $_ $script:DecisionRefusalTag -AlsoNote })
+$unratedB = @($joined | Where-Object { $_.kind -eq 'decision' -and [string]$_.class -eq 'B' -and -not $ratings.ContainsKey([string]$_.id) } |
+        ForEach-Object { [string]$_.id })
 if (-not $res.Complete) {
     $md.Add('The log was not fully read (INCOMPLETE above), so a tagged record may be missing from this list.')
 }
@@ -269,7 +270,7 @@ foreach ($r in $refusal) {
     $flag = if ($r.posted) { '' } else { ' (spooled, not yet posted)' }
     $head = "- ``$(Get-Short ([string]$r.id) 40)`` $(Get-Short ([string]$r.kind) 20), $who, item $item"
     if ($unratedB -contains [string]$r.id -or ($r.ref -and $unratedB -contains [string]$r.ref)) {
-        $md.Add("${head}: an unrated Class B decision, or about one, so its outcome and undo wait until you rate it$flag")
+        $md.Add("${head}: an unrated Class B decision, or about one, so its outcome and undo are not shown here$flag")
         continue
     }
     if ($r.kind -ne 'decision') {

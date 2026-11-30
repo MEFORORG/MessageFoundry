@@ -41,7 +41,7 @@
     no decision on the item was reversed in the 60 days read; the reversal budget is open (plan 4.5:
     3 reversals fleet-wide or 2 of the seat's own decisions inside 24 hours close it for 24 hours);
     the chain is no deeper than two (plan 4.6, below); and the cost rung is not hit (plan 4.7).
-    IT FAILS CLOSED. No exit code but 10 is NO-REVIEW, so a crash (1), a usage error (2) or anything
+    IT FAILS CLOSED. No exit code but 10 is NO-REVIEW, so a crash or binder refusal (1), a usage error (2) or anything
     else reads as no permission. A read that fails, a seat that cannot be named, and a cost reading
     that is UNKNOWN all answer REVIEW. HALT comes from the cost rung only, and is checked first; the
     Lander is exempt from it (korus roles/COMMON.md, The three usage states). The gate stops at the
@@ -89,13 +89,15 @@
     Its rule is the owner ruling of 2026-11-30, record d20261130T212032740-ab4069; condition 5 as
     numbered in korus roles/LANDER.md, section "Work a refusal touched", which is on a pushed korus
     branch and not yet on korus main as of 2026-11-30. digest.ps1's section "Refusal-affected work"
-    lists every record carrying the tag, in `tags` or as a whole word in `note`, where that text
-    told seats to put it until this field existed.
+    lists the records carrying the tag, in `tags` or as a whole word in `note`, where that text
+    told seats to put it until this field existed. It reads only the -Window days ending its -Day,
+    60 by default, and says so when a read was incomplete.
 
     AN UNKNOWN PARAMETER OR AN EXTRA VALUE IS REFUSED by PowerShell's binder: the script takes
     named parameters only, so a misspelt -Tags, or a second value after -Tag, cannot bind to
     another parameter and leave the record untagged. Under `pwsh -File` that refusal exits 1,
-    as a crash does, and writes nothing. Common parameters such as -ErrorAction bind as usual.
+    as a crash does, and writes nothing. Common parameters bind, but the script sets its own
+    $ErrorActionPreference, so an -ErrorAction a caller passes changes nothing.
 
     The seat defaults to the one this session declared in the seat registry, found by its session
     id; the session id defaults to $env:CLAUDE_CODE_SESSION_ID. Only this worktree's two boxes and

@@ -516,7 +516,8 @@ def test_the_binder_refuses_what_would_leave_a_record_untagged(
 ) -> None:
     proc = sb.run(DECISION, *C_DECISION, *extra)
     assert proc.returncode == 1, (proc.stdout, proc.stderr)
-    assert "parameter" in proc.stderr
+    # Both binder refusals, the unknown name and the extra positional value, say this.
+    assert "cannot be found" in proc.stderr
     assert "LOGGED" not in proc.stdout and sb.spool() == [] and sb.calls == []
 
 
