@@ -29,11 +29,12 @@ The ACK is the peer's text, printed to a terminal, so CR becomes a newline and t
 any other character past ASCII prints as a visible escape. That module states the rule. The reply
 is read under the engine's frame cap. ``--timeout`` bounds the connect, and then one overall
 deadline of the same length covers the send draining, the reply and the close, so a peer that never
-ends its frame, trickles it, or stops reading cannot hold the helper.
+ends its frame, trickles it, or stops reading cannot hold the helper. The whole transfer counts
+against that deadline, so a large file on a slow link may need a larger ``--timeout``.
 
-Any other failure, such as an unreadable file, a refused connection, a passed deadline, a peer
-that closes before its reply or a reply over the cap, is one line on stderr naming its kind, never
-the reply's content, and exit status 1.
+At least these failures end as one line on stderr naming their kind, never the reply's content,
+and exit status 1: an unreadable file, a refused or failed connection, a passed deadline, a peer
+that closes before its reply, and a reply over the cap.
 """
 
 from __future__ import annotations
@@ -83,6 +84,7 @@ async def _send(host: str, port: int, wire: bytes, timeout: float) -> bytes:
     that stops reading, trickles its reply or never lets the close finish cannot hold the helper."""
     reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
     deadline = asyncio.get_running_loop().time() + timeout
+    replied = False
     try:
         async with asyncio.timeout_at(deadline):
             writer.write(wire)
@@ -93,17 +95,30 @@ async def _send(host: str, port: int, wire: bytes, timeout: float) -> bytes:
                 if not chunk:
                     raise PeerClosedError("peer closed before sending an ACK")
                 for message in decoder.feed(chunk):
+                    replied = True
                     return message
+    except asyncio.CancelledError:
+        # Cancelled from outside, such as by Ctrl+C: drop the connection rather than wait on it.
+        writer.transport.abort()
+        raise
     finally:
-        writer.close()
-        try:
-            async with asyncio.timeout_at(deadline):
-                await writer.wait_closed()
-        except TimeoutError:
-            # A close that cannot flush, for a peer that stopped reading: drop it rather than wait.
-            writer.transport.abort()
-        except OSError:
-            pass  # the connection already failed; what main reports is the error that ended it
+        await _close(writer, deadline, replied=replied)
+
+
+async def _close(writer: asyncio.StreamWriter, deadline: float, *, replied: bool) -> None:
+    """Close ``writer`` by ``deadline``, aborting a close that cannot flush by then."""
+    writer.close()
+    try:
+        async with asyncio.timeout_at(deadline):
+            await writer.wait_closed()
+    except TimeoutError:
+        # A close that cannot flush, for a peer that stopped reading: drop it rather than wait.
+        writer.transport.abort()
+    except OSError as exc:
+        # Without a reply, main reports the error that ended the exchange, in its one line, and
+        # this one adds nothing. After a reply, the close's failure is the only report of it.
+        if replied:
+            _fail(f"the ACK arrived, then the close failed: {exc}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -133,8 +148,10 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(f"reply refused: {exc}")
     except PeerClosedError as exc:
         return _fail(str(exc))
-    except TimeoutError:  # before OSError, which it subclasses
-        return _fail(f"timed out after {args.timeout:g} s waiting on the peer")
+    except TimeoutError as exc:  # before OSError, which it subclasses
+        if exc.errno is None:  # this helper's own deadline, not the operating system's
+            return _fail(f"timed out waiting on the peer (--timeout {args.timeout:g} s)")
+        return _fail(f"connection failed: {exc}")
     except OSError as exc:
         return _fail(f"connection failed: {exc}")
     print("--- ACK ---")

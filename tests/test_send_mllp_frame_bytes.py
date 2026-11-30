@@ -31,6 +31,7 @@ import ast
 import asyncio
 import importlib.util
 import socket
+import sys
 import threading
 import time
 from collections.abc import Callable, Coroutine, Iterator
@@ -326,9 +327,10 @@ def test_a_trickled_ack_hits_one_overall_deadline(
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     module = _load()  # outside the timed window: loading the script is not the deadline
+    argv = [str(path), "--port", _port(listener), "--timeout", str(_TIMEOUT)]
     started = time.monotonic()
     try:
-        status = module.main([str(path), "--port", _port(listener), "--timeout", str(_TIMEOUT)])
+        status = _main_within(module, argv, _GAVE_UP_WITHIN)
     finally:
         done.set()
     elapsed = time.monotonic() - started
@@ -381,8 +383,15 @@ def _main_within(module: ModuleType, argv: list[str], bound: float) -> int:
 _LARGE_FILLER = 8 * 1024 * 1024
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="measured only on Linux; a Windows loopback takes the whole write, so nothing stalls",
+)
 def test_a_peer_that_never_reads_cannot_hold_the_send_or_the_close(
-    listener: socket.socket, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    listener: socket.socket,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The peer accepts and then reads nothing, so the write never drains and the close cannot
     # flush. Both waits must end by --timeout's deadline, and the failure is one line, exit 1.
@@ -390,12 +399,17 @@ def test_a_peer_that_never_reads_cannot_hold_the_send_or_the_close(
     path.write_bytes(_CLEAN.encode("utf-8") + b"NTE|1||" + b"x" * _LARGE_FILLER + b"\r")
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     release = threading.Event()
+    real_drain = asyncio.StreamWriter.drain
+    drained: list[bool] = []
+
+    async def drain(self: asyncio.StreamWriter) -> None:
+        await real_drain(self)
+        drained.append(True)
+
+    monkeypatch.setattr(asyncio.StreamWriter, "drain", drain)
 
     def serve() -> None:
-        try:
-            conn, _ = listener.accept()
-        except OSError:
-            return
+        conn, _ = listener.accept()
         with conn:
             release.wait(2 * _GAVE_UP_WITHIN)  # hold the connection open, unread
 
@@ -411,6 +425,7 @@ def test_a_peer_that_never_reads_cannot_hold_the_send_or_the_close(
     elapsed = time.monotonic() - started
     thread.join(5)
 
+    assert drained == []  # the control: the write never drained, so the stall was real
     assert _TIMEOUT - 0.1 <= elapsed < _GAVE_UP_WITHIN, elapsed
     assert status == 1
     _assert_one_line_naming(capsys, "timed out")
@@ -447,10 +462,7 @@ def _serve_once(
     listener: socket.socket, reply: bytes, release: threading.Event | None = None
 ) -> None:
     """Read one frame, send ``reply``, then hold the connection until ``release`` when given."""
-    try:
-        conn, _ = listener.accept()
-    except OSError:
-        return
+    conn, _ = listener.accept()
     with conn:
         conn.settimeout(5)
         received = b""
@@ -523,20 +535,18 @@ def test_a_close_that_never_completes_does_not_hold_a_received_ack(
     assert captured.err == ""
 
 
-def _closed_port() -> str:
-    """A loopback port nothing listens on: bound, read, then released."""
-    with socket.create_server(("127.0.0.1", 0)) as probe:
-        return str(probe.getsockname()[1])
-
-
 def test_a_refused_connection_exits_non_zero_with_one_line(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # scripts/ci/windows_smoke_mllp.ps1 fails its step on this exit, so it must stay non-zero.
     path = tmp_path / "clean.hl7"
     path.write_bytes(_CLEAN.encode("utf-8"))
-
-    status = _main_within(_load(), [str(path), "--port", _closed_port(), "--timeout", "10"], 30)
+    # Bound and never listening for the whole test, so no other listener can take the port and
+    # every connect to it is refused.
+    with socket.socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        argv = [str(path), "--port", _port(closed), "--timeout", "10"]
+        status = _main_within(_load(), argv, 30)
 
     assert status == 1
     _assert_one_line_naming(capsys, "connection failed")
