@@ -91,12 +91,14 @@ from messagefoundry.store.store import (
     UnknownRoleError,
     UserRecord,
     VerifiedUser,
+    _RevokeCarry,
     audit_row_hash,
     no_audit_row,
 )
 from tests import test_ad_user_account_control as uac
 from tests._admin_account import create_local_user_chosen
 from tests._log_absence import assert_capture_sees
+from tests._refusal_log_capture import record_texts
 from tests.test_ad_user_account_control import _InverseSink
 from tests.test_alert_sinks import _drain, _RecordingTransport
 from tests.test_approval_requester_recheck import _Sink
@@ -7976,6 +7978,257 @@ async def test_the_rowless_revoke_retry_shares_one_deferred_seal_report_scope(
         assert _REVOKE_CARRY.get() is None, "the scope outlived the revoke"
     finally:
         await store.close()
+
+
+@pytest.mark.parametrize(
+    ("reason", "signed_in", "told"),
+    [("directory_disabled", True, [ACCOUNT_DISABLED]), ("roles_changed", False, [])],
+    ids=["reported", "quiet"],
+)
+async def test_a_failed_report_after_a_retried_revoke_is_held_and_then_raised(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    reason: str,
+    signed_in: bool,
+    told: list[str],
+) -> None:
+    """Vault BACKLOG #8221 item 3. The revoke with the row is refused, the rowless retry returns,
+    and the ``deferred_revoke_reports`` scope's flush then hands back a failure, as it does when
+    the report of a held attempt fails; the flush is replaced, so no real report runs. The
+    failure is held: logged at ERROR naming the account, then raised after the caller's own
+    steps. A reported revocation ends the session, writes its row once and tells the user first,
+    with the retry's count; a quiet one, which ended nothing and changed no role, still sends no
+    notice. RED on ``main`` for the reported case, which sent none."""
+    store, _, service, tokens = await _scoped_service(_GRP_A)
+    try:
+        notifier = _CapturingNotifier()
+        service._security_notifier = notifier
+        user = await store.get_user_by_username("jdoe")
+        assert user is not None
+        if not signed_in:
+            await _signed_out(store, "jdoe")
+        real = store.revoke_user_sessions
+        calls = [0]
+
+        async def first_refused(user_id: str, **kwargs: Any) -> RevokeResult:
+            calls[0] += 1
+            if calls[0] == 1:
+                raise sqlite3.OperationalError("synthetic: disk I/O error")
+            return await real(user_id, **kwargs)
+
+        async def flush_fails(self: _RevokeCarry) -> tuple[bool, BaseException | None]:
+            self.closed = True
+            return False, RuntimeError("synthetic: the held attempt's report failed")
+
+        monkeypatch.setattr(store, "revoke_user_sessions", first_refused)
+        monkeypatch.setattr(_RevokeCarry, "flush", flush_fails)
+        revocation = reconcile.SessionRevocation(user.id, user.username, reason=reason)
+        with (
+            caplog.at_level(logging.ERROR, logger="messagefoundry.auth.service"),
+            pytest.raises(RuntimeError, match="held attempt's report failed"),
+        ):
+            await service._apply_reconcile_revocation(
+                revocation, watermark=await service._audit_watermark(), maps_held=True
+            )
+        assert calls[0] == 2, "the rowless retry did not run"
+        assert _logged_at_error(caplog, "report", "jdoe"), "the held failure was not logged"
+        assert await service.identity_for_token(tokens["jdoe"]) is None
+        ended = 1 if signed_in else 0
+        assert [r["sessions"] for r in _revoked_rows(await store.list_audit())] == [ended]
+        assert [e.event_type for e in notifier.sent] == told
+        if told:
+            assert notifier.sent[0].detail["sessions_revoked"] == ended
+    finally:
+        await store.close()
+
+
+#: Invented markers for the log-contents test: the report error's own text, and its cause's.
+_REPORT_MARKER = "synthetic-report-marker-q7v3"
+_REPORT_CAUSE_MARKER = "synthetic-report-cause-marker-k2w8"
+
+_REPORT_ERROR_PREFIX = "directory reconcile: the report of the revoke for "
+#: The ERROR line :meth:`AuthService._revoke_with_row` writes for jdoe's failed report.
+_REPORT_ERROR = (
+    f"{_REPORT_ERROR_PREFIX}jdoe raised RuntimeError after the revoke returned; it is held"
+)
+
+
+def _report_errors(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        r
+        for r in caplog.records
+        if r.levelno == logging.ERROR and r.getMessage().startswith(_REPORT_ERROR_PREFIX)
+    ]
+
+
+def _report_fails(monkeypatch: pytest.MonkeyPatch, failure: Exception) -> None:
+    """Make the ``deferred_revoke_reports`` scope's flush hand back ``failure``, as it does when
+    the report of a held attempt fails. No real report runs."""
+
+    async def flush_fails(self: _RevokeCarry) -> tuple[bool, BaseException | None]:
+        self.closed = True
+        return False, failure
+
+    monkeypatch.setattr(_RevokeCarry, "flush", flush_fails)
+
+
+async def test_a_failed_report_keeps_the_error_the_revoke_held_before_it(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Vault BACKLOG #8221. The revoke's own row meets a defect, which
+    :meth:`AuthService._write_with_row` holds; the rowless retry returns and the row lands on its
+    own; then the scope's report fails. The defect, held first, is the error raised, with the
+    report's failure named on it, as ``_hold`` defines, and the report's failure is logged at
+    ERROR. The notice due is still sent. Fails if the report's error replaces the defect."""
+    store, _, service, _ = await _scoped_service(_GRP_A)
+    try:
+        notifier = _CapturingNotifier()
+        service._security_notifier = notifier
+        user = await store.get_user_by_username("jdoe")
+        assert user is not None
+        defect = sqlite3.ProgrammingError("synthetic")
+        refused = _refuse_first(
+            monkeypatch, store, "auth.ad_session_revoked", defect, via="_append_audit_row"
+        )
+        _report_fails(monkeypatch, RuntimeError("synthetic: the held attempt's report failed"))
+        revocation = reconcile.SessionRevocation(
+            user.id, user.username, reason="directory_disabled"
+        )
+        with (
+            caplog.at_level(logging.ERROR, logger="messagefoundry.auth.service"),
+            pytest.raises(sqlite3.ProgrammingError) as caught,
+        ):
+            await service._apply_reconcile_revocation(
+                revocation, watermark=await service._audit_watermark(), maps_held=True
+            )
+        assert caught.value is defect, "the report's failure replaced the error held before it"
+        assert refused == ["jdoe"], "the revoke's own row was not the one refused"
+        assert "also raised, and logged where it was raised: RuntimeError" in (
+            caught.value.__notes__
+        )
+        assert [r.getMessage() for r in _report_errors(caplog)] == [_REPORT_ERROR]
+        assert [r["sessions"] for r in _revoked_rows(await store.list_audit())] == [1]
+        assert [e.event_type for e in notifier.sent] == [ACCOUNT_DISABLED]
+        assert notifier.sent[0].detail["sessions_revoked"] == 1
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("case", ["scope_change", "user_gone"])
+async def test_a_failed_report_on_a_revocation_with_no_notice_is_logged_and_raised(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str
+) -> None:
+    """Vault BACKLOG #8221. Two revocations that are reported but send no notice: a scope change,
+    which ended a live session, and an absent account whose user record is gone. Each reaches
+    the last ``raise pending`` of :meth:`AuthService._apply_reconcile_revocation`. A failed report
+    after the retried revoke sends no notice, is logged at ERROR with the text that says it is
+    held, and is the error raised. Fails if that ERROR line is missing or says the user is told."""
+    store, _, service, _ = await _scoped_service(_GRP_A)
+    try:
+        notifier = _CapturingNotifier()
+        service._security_notifier = notifier
+        user = await store.get_user_by_username("jdoe")
+        assert user is not None
+        if case == "scope_change":
+            assert user.channel_scope is not None, "the sign-in wrote no scope to withdraw"
+            revocation = reconcile.SessionRevocation(
+                user.id,
+                user.username,
+                reason=reconcile.SCOPE_CHANGED,
+                scope_changed=True,
+                scope_from=user.channel_scope,
+                scope_to=None,
+            )
+        else:
+            reason = reconcile.REVOKE_REASONS[reconcile.ProbeOutcome.ABSENT]
+            # Reported even when it ends nothing, so it is not the quiet return.
+            assert reason in service_module._ALWAYS_REPORTED_REASONS
+            await store.delete_user(user.id)
+            assert await service._load_user(user.id) is None
+            revocation = reconcile.SessionRevocation(user.id, user.username, reason=reason)
+        calls = _refusing_revokes(store, 1)
+        report = RuntimeError("synthetic: the held attempt's report failed")
+        _report_fails(monkeypatch, report)
+        with (
+            caplog.at_level(logging.ERROR, logger="messagefoundry.auth.service"),
+            pytest.raises(RuntimeError) as caught,
+        ):
+            await service._apply_reconcile_revocation(
+                revocation, watermark=await service._audit_watermark(), maps_held=True
+            )
+        assert caught.value is report
+        assert calls == [user.id, user.id], "the rowless retry did not run once"
+        assert [r.getMessage() for r in _report_errors(caplog)] == [_REPORT_ERROR]
+        rows = _revoked_rows(await store.list_audit())
+        assert len(rows) == 1, "the revocation's row was not written once"
+        if case == "scope_change":
+            # A live session ended, so the revocation is not quiet.
+            assert rows[0]["sessions"] == 1 and rows[0]["scope_changed"] is True
+        assert notifier.sent == [], "a revocation that sends no notice sent one"
+    finally:
+        await store.close()
+
+
+async def test_a_failed_report_logs_its_class_and_account_at_error_and_its_traceback_at_debug(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Vault BACKLOG #8221. The report's error text, and its cause's, can carry what a report
+    met, so the ERROR line names only the error's class and the account, and the traceback is
+    logged at DEBUG only. Neither invented marker reaches a record at INFO or above, and both
+    reach this failure's DEBUG traceback. The method is called directly, so no caller logs the
+    raised error. This checks what the service logs, not production redaction."""
+    store, _, service, _ = await _scoped_service(_GRP_A)
+    try:
+        user = await store.get_user_by_username("jdoe")
+        assert user is not None
+        _refusing_revokes(store, 1)
+        report = RuntimeError(_REPORT_MARKER)
+        report.__cause__ = ValueError(_REPORT_CAUSE_MARKER)
+        _report_fails(monkeypatch, report)
+        revocation = reconcile.SessionRevocation(
+            user.id, user.username, reason="directory_disabled"
+        )
+        with caplog.at_level(logging.DEBUG):
+            assert_capture_sees(caplog, "messagefoundry.auth.service", logging.DEBUG)
+            with pytest.raises(RuntimeError) as caught:
+                await service._apply_reconcile_revocation(
+                    revocation, watermark=await service._audit_watermark(), maps_held=True
+                )
+    finally:
+        await store.close()
+    # The checks below read only the captured records, so they run at the test's top level, where
+    # the guard on ``loud`` is sure to have run before the walk over it.
+    assert caught.value is report
+    errors = _report_errors(caplog)
+    assert [r.getMessage() for r in errors] == [_REPORT_ERROR]
+    # Read before any record is formatted, since formatting fills ``exc_text``.
+    assert errors[0].exc_info is None and errors[0].exc_text is None
+    formatter = logging.Formatter()
+    # CONTROL: the formatter renders the chain it is given, so a clean read is not a miss.
+    chain = formatter.formatException((type(report), report, report.__traceback__))
+    assert _REPORT_MARKER in chain and _REPORT_CAUSE_MARKER in chain
+    loud = [r for r in caplog.records if r.levelno >= logging.INFO]
+    assert loud, "no record at INFO or above was captured"
+    leaked = [
+        r.name
+        for r in loud
+        if any(
+            m in t
+            for t in (*record_texts(r), formatter.format(r))
+            for m in (_REPORT_MARKER, _REPORT_CAUSE_MARKER)
+        )
+    ]
+    assert not leaked, "a marker reached a record at INFO or above"
+    traced = [
+        r
+        for r in caplog.records
+        if r.levelno == logging.DEBUG
+        and r.getMessage() == "directory reconcile: the traceback of the revoke report for jdoe"
+    ]
+    assert len(traced) == 1, "the failure's traceback was not logged once at DEBUG"
+    assert traced[0].exc_info is not None and traced[0].exc_info[1] is report
+    rendered = formatter.format(traced[0])
+    assert _REPORT_MARKER in rendered and _REPORT_CAUSE_MARKER in rendered
 
 
 async def test_a_role_revocation_another_reconciler_applied_first_is_quiet() -> None:
