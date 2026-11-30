@@ -20,13 +20,13 @@ rulings 2026-09-21 and 2026-09-23). The row-status flip stays yours. History: `d
 
 - **Merge with no proof that code review ran** (owner, 2026-09-29). With a QA line or review tag
   you need not review the diff, but read what it found. None: send it to an `Agent` subagent that
-  runs the `code-review` skill at `xhigh`. Proof must cover the head you merge (CLAUDE.md section 5).
+  runs the `code-review` skill at `xhigh`. Proof must cover the head you merge (docs/roles/GOVERNANCE.md).
 - **Arm auto-merge outside two cases** (owner ruling 2026-10-07): a `main` that requires the
   queue, or a repo with no queue. **Or arm without the safeguards** (Manager decision, same day):
   every required context with a completed green result on the re-read head, `--match-head-commit`
   on it, its SHA posted on the PR, a `merged`/`mergeQueueEntry`/`autoMergeRequest` readback,
   and a `headRefOid` check after the merge. A write-access push keeps it armed. Steps:
-  CLAUDE.md section 5; korus `4c` still binds.
+  docs/roles/GOVERNANCE.md; korus `4c` still binds.
 - **Decide which of two deliberate changes to an item survives.** That belongs to the authors, and
   korus `4c-quinquies` says the same, so both documents agree here.
 

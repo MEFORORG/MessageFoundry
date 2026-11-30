@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 MessageFoundry Foundation, LLC and contributors
+"""The merge and repair paragraphs moved from CLAUDE.md section 5 to docs/roles/GOVERNANCE.md intact.
+
+On 2026-11-30 (record d20261130T205934217-adcecf) the Lander's merge rules, its auto-merge
+safeguards and the held-PR repair rules moved verbatim out of root ``CLAUDE.md`` section 5. Each
+place they left keeps an index stub listing every moved paragraph's lead, so an existing citation
+of section 5 resolves in one hop. Two ways this rots silently, each pinned here:
+
+  1. A stub and the moved text drift apart: a lead is renamed or dropped on one side, and a reader
+     following a citation lands on nothing. Both directions are checked, with a positive control.
+  2. The moved text is edited while claiming to be verbatim. Its bytes are pinned to the SHA-256 of
+     the original paragraphs as they stood at engine ``origin/main`` ``78963cedfe1``, so any edit to
+     them must change the pin in the same commit, deliberately. The one exception is a relative
+     link target rewritten to resolve from ``docs/roles/``; the check undoes it before hashing.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from pathlib import Path
+
+_REPO = Path(__file__).resolve().parents[1]
+CLAUDE_MD = _REPO / "CLAUDE.md"
+GOVERNANCE = _REPO / "docs" / "roles" / "GOVERNANCE.md"
+
+#: SHA-256 of the three moved blocks, concatenated in order, LF line endings, computed from
+#: ``git show 78963cedfe1:CLAUDE.md``. 21612 bytes.
+MOVED_SHA256 = "1be0e04f8c46e9fe9c6b5f99bb4ef6662247dd3540deff8aadc2fbd797085115"
+MOVED_BLOCKS = 3
+# The one byte change the move made, stated in GOVERNANCE.md's header: CLAUDE.md's relative link to
+# docs/METHOD.md would resolve to docs/roles/docs/METHOD.md from the new directory.
+_ORIGINAL_LINK = "[`docs/METHOD.md`](docs/METHOD.md)"
+_RELINKED = "[`docs/METHOD.md`](../METHOD.md)"
+
+_MARKER = "moved verbatim to [`docs/roles/GOVERNANCE.md`](docs/roles/GOVERNANCE.md)"
+_BLOCK = re.compile(
+    r"<!-- moved-verbatim:begin (\d+) -->\n(.*?)<!-- moved-verbatim:end \1 -->", re.DOTALL
+)
+_LIST_ITEM = re.compile(r"^(\s*)- (.+)$")
+# A stub's lead sentence may wrap; this many non-list lines may sit between it and its list.
+_STUB_GAP = 3
+
+
+def _read(path: Path) -> str:
+    # Text mode folds a Windows checkout's CRLF to LF, so the pin is checkout-independent.
+    return path.read_text(encoding="utf-8")
+
+
+def stub_entries(claude: str) -> list[str]:
+    """Every lead listed under a stub in CLAUDE.md, in file order."""
+    lines = claude.splitlines()
+    entries: list[str] = []
+    for i, line in enumerate(lines):
+        if _MARKER not in line:
+            continue
+        j, gap = i + 1, 0
+        while j < len(lines) and not _LIST_ITEM.match(lines[j]) and gap < _STUB_GAP:
+            j, gap = j + 1, gap + 1
+        first = _LIST_ITEM.match(lines[j]) if j < len(lines) else None
+        assert first, f"stub at line {i + 1} lists no leads"
+        # Only the stub's own list: a sibling bullet at another indent ends it.
+        indent = first.group(1)
+        while j < len(lines) and (m := _LIST_ITEM.match(lines[j])) and m.group(1) == indent:
+            entries.append(m.group(2).strip())
+            j += 1
+    return entries
+
+
+def moved_blocks(governance: str) -> list[str]:
+    return [m.group(2) for m in _BLOCK.finditer(governance)]
+
+
+def _line_starts(text: str) -> list[str]:
+    """Each line of ``text`` joined to the next two, list marker and whitespace folded.
+
+    A lead can wrap across lines, so a lead matches at a line where this string starts with it.
+    """
+    lines = text.splitlines()
+    out = []
+    for i in range(len(lines)):
+        if not lines[i].strip():
+            continue
+        joined = " ".join(lines[i : i + 3]).strip()
+        if joined.startswith("- "):
+            joined = joined[2:]
+        out.append(" ".join(joined.split()))
+    return out
+
+
+def _paragraph_leads(block: str) -> list[str]:
+    """The opening text of each paragraph in a moved block, list continuations and code skipped."""
+    leads = []
+    for para in re.split(r"\n\s*\n", block):
+        if not para.strip() or re.match(r"\d+\. ", para) or para.startswith("    "):
+            continue
+        leads.append(" ".join(" ".join(para.splitlines()[:3]).split()).removeprefix("- "))
+    return leads
+
+
+def mismatches(claude: str, governance: str) -> list[str]:
+    """Every way the stubs and the moved text fail to index each other. Empty means they agree."""
+    problems = []
+    entries = stub_entries(claude)
+    if not entries:
+        problems.append("CLAUDE.md carries no stub entries")
+    blocks = moved_blocks(governance)
+    starts = [s for b in blocks for s in _line_starts(b)]
+    for entry in entries:
+        hits = sum(s.startswith(entry) for s in starts)
+        if hits != 1:
+            problems.append(f"stub lead found {hits} times in GOVERNANCE.md, not once: {entry}")
+    for block in blocks:
+        for lead in _paragraph_leads(block):
+            if not any(lead.startswith(e) for e in entries):
+                problems.append(f"moved paragraph has no CLAUDE.md stub entry: {lead[:80]}")
+    return problems
+
+
+def test_governance_holds_every_moved_block() -> None:
+    assert len(moved_blocks(_read(GOVERNANCE))) == MOVED_BLOCKS
+
+
+def _as_originally_written(moved: str) -> str:
+    """Undo the one documented deviation: a link target rewritten to resolve from docs/roles/."""
+    assert moved.count(_RELINKED) == 1, "the rewritten METHOD.md link is missing or doubled"
+    return moved.replace(_RELINKED, _ORIGINAL_LINK)
+
+
+def test_moved_text_is_byte_identical_to_the_original() -> None:
+    moved = _as_originally_written("".join(moved_blocks(_read(GOVERNANCE))))
+    assert hashlib.sha256(moved.encode("utf-8")).hexdigest() == MOVED_SHA256, (
+        "the moved text in docs/roles/GOVERNANCE.md changed; it moved verbatim, so an edit must "
+        "change MOVED_SHA256 in the same commit, deliberately"
+    )
+
+
+def test_stubs_and_moved_text_index_each_other() -> None:
+    claude, governance = _read(CLAUDE_MD), _read(GOVERNANCE)
+    assert mismatches(claude, governance) == []
+
+
+def test_the_moved_text_left_claude_md() -> None:
+    claude = _read(CLAUDE_MD)
+    for block in moved_blocks(_read(GOVERNANCE)):
+        # The block's longest line: absent means the block is too, and a partial re-paste is caught.
+        body = max(block.splitlines(), key=len)
+        assert body not in claude, body
+
+
+def test_a_lead_removed_from_governance_fails_the_check() -> None:
+    """Positive control: the check above must fire when a moved lead disappears."""
+    claude, governance = _read(CLAUDE_MD), _read(GOVERNANCE)
+    entry = "**The Lander may arm auto-merge in two cases (owner ruling 2026-10-07).**"
+    assert entry in stub_entries(claude)
+    assert governance.count(entry) == 1
+    broken = governance.replace(entry, "**Auto-merge.**")
+    assert any(entry in p for p in mismatches(claude, broken))
+
+
+def test_a_moved_paragraph_with_no_stub_fails_the_check() -> None:
+    """Positive control for the reverse direction: a moved lead with no stub entry is reported."""
+    claude, governance = _read(CLAUDE_MD), _read(GOVERNANCE)
+    entry = "**A held PR whose author has not acknowledged the hold within 30 minutes transfers to the Repair Manager.**"
+    broken = claude.replace(f"- {entry}\n", "")
+    assert broken != claude
+    assert any("has no CLAUDE.md stub entry" in p for p in mismatches(broken, governance))

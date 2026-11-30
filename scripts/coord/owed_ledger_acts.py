@@ -70,7 +70,7 @@ precede the merge). Statuses printed: OWED, MISSING (the row is in neither ledge
 READ, ERROR (a failed read, or no ledger commit before a baseline: a shallow clone), and DONE with
 ``--all``.
 
-LEDGER RULING R2 (owner-signed 2026-11-04, in session: "Sign R1-R9"; ``CLAUDE.md`` section 5's
+LEDGER RULING R2 (owner-signed 2026-11-04, in session: "Sign R1-R9"; ``docs/roles/GOVERNANCE.md``'s
 merge bullet states it) changes what ``file`` should say, not how it is read. From that date a
 merged PR files at most one row, so an ask made since then should read ``file=1`` at most. A larger
 count, from an earlier ask or a mistaken one, is still read as written, and filing asks on one PR

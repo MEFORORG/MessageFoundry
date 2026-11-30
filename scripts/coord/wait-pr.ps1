@@ -183,7 +183,7 @@
     of it on one line is still allowed, because that line has no loop keyword and no `--watch`.
 
     WHAT checks-complete CANNOT SEE. A required context with no check run on the head yet is
-    invisible to a list of the runs that exist (CLAUDE.md section 5, the Lander's safeguard 1). So
+    invisible to a list of the runs that exist (docs/roles/GOVERNANCE.md, the Lander's safeguard 1). So
     the required set is read from classic protection and from rulesets, through the same two
     endpoints scripts/ci/required_contexts.py reads, and every name in it must have reported, matched
     ordinally, code unit by code unit, so a near-miss name never satisfies it, not even one that

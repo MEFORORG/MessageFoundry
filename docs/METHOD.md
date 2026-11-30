@@ -1104,7 +1104,7 @@ fleet, so never take them*.
   verbatim: *"Let me merge when the open findings are filed as rows and none changes behaviour or
   weakens a control. I would still bring you anything that does."* The owner replied, verbatim:
   *"approved"*, and then: *"make that persistent for future landers"*. That was at about 17:40
-  UTC. `CLAUDE.md` section 5 states the rule once, in its merge bullet, so read it there.
+  UTC. `docs/roles/GOVERNANCE.md` states the rule once, in its merge bullet, so read it there.
 
   The reason, as the Lander seat reported it: the same day, three pull requests passed code
   review but listed small known defects. Examples were code comments that a dependency bump had
@@ -1118,7 +1118,7 @@ fleet, so never take them*.
 
   **AMENDED 2026-11-04, added after the move (ledger ruling R2, owner-signed in session: *"Sign
   R1-R9"*).** R2 amends the rulings of 2026-10-12 and 2026-10-31 ("merge, file rows") in their
-  filing mechanics only: a merged PR now files at most one row. `CLAUDE.md` section 5 states the new
+  filing mechanics only: a merged PR now files at most one row. `docs/roles/GOVERNANCE.md` states the new
   mechanics once, at the end of its merge bullet, so read them there. The 2026-10-31 rulings are
   not recorded in this repository; the vault ledger's banners quote at least the owner's answers
   *"Merge, file rows (Recommended)"* on engine PRs 2675 and 2676, and *"Merge both, file rows"* on
@@ -1131,8 +1131,8 @@ fleet, so never take them*.
   delegation of 2026-11-11, reads that text as governing the order of filing and merging too, so
   filing a row no longer holds the merge. A finding that goes to the owner still does, by the
   owner's ruling of 2026-11-15. So the Lander's proposal quoted under 2026-10-12, which the owner
-  approved, stays as the record of that day, but no longer states when a row is filed. `CLAUDE.md`
-  section 5 states the order once, in its merge bullet, with the authority for the change, so read
+  approved, stays as the record of that day, but no longer states when a row is filed.
+  `docs/roles/GOVERNANCE.md` states the order once, in its merge bullet, with the authority for the change, so read
   it there.
 
 - **A PR's merge state is a join over clocks, and the join is the part you must not miss.**

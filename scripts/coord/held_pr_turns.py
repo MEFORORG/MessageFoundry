@@ -31,7 +31,7 @@ second check-run classifier here to drift. It is fed less than ``pr_state`` feed
 per-run ``isRequired`` needs a PR number argument, which a paginated PR list cannot pass, so here a
 same-named run from an app the rule does not count is read as speaking for the context, and a
 context GitHub requires but the list omits is not surfaced. GREEN is advisory: before arming a
-merge the Lander still reads the live list, as CLAUDE.md section 5 requires. The vault's and
+merge the Lander still reads the live list, as docs/roles/GOVERNANCE.md requires. The vault's and
 korus's lists are hard-coded below, by the commissioning brief's choice, so they too can lag the
 server. A required context whose newest run concluded NEUTRAL or SKIPPED counts as green, as
 ``_pr_checks.PASSING`` and branch protection both read it. A required context with no result on the
@@ -103,8 +103,8 @@ requires the head to start with the hold's SHA, which is how "no author commit s
 
 AN UNACKNOWLEDGED HOLD EXPIRES 30 MINUTES AFTER IT. A row that would read AUTHOR with ``held`` and
 without ``acked`` reads LANDER, flagged ``hold-expired`` after ``held``, when the hold is more than
-``HOLD_TTL`` (30 minutes) older than the run's ``now``. Nobody answered it, so CLAUDE.md section 5
-makes it the Lander's move: a repair, or a transfer to the Repair Manager.
+``HOLD_TTL`` (30 minutes) older than the run's ``now``. Nobody answered it, so
+docs/roles/GOVERNANCE.md makes it the Lander's move: a repair, or a transfer to the Repair Manager.
 
 AUTHOR's turn only when ALL of these hold: the newest Lander event is a marker hold (a same-second
 tie with a non-hold Lander event is no hold); the PR's ``headRefOid`` starts with the marker's SHA,
@@ -259,14 +259,14 @@ when ALL of these hold:
   or ``page-cut``, and the row otherwise reads as it would with the marker counted).
 
 The script cannot tell which session posted a marker, since every seat posts under one login;
-CLAUDE.md section 5 says only the original author session posts one. The session id is read for
+docs/roles/GOVERNANCE.md says only the original author session posts one. The session id is read for
 the shape only, and is not reported.
 
 A counting closed marker is set aside as neither a reply nor a Lander event, as an ack is. The PR
 then reads LANDER, flagged ``author-closed`` after ``held`` (and ``acked`` when an earlier ack
 stands): the hold stands and the Lander may transfer the PR to the Repair Manager now, with no
 30-minute window and no not-live test. It never substitutes for the hold, and it never makes a
-repair-owner marker or a REPAIR turn: the transfer steps in CLAUDE.md section 5 still run. Where
+repair-owner marker or a REPAIR turn: the transfer steps in docs/roles/GOVERNANCE.md still run. Where
 the PR is REPAIR's already (a repair-owner marker after the hold), it stays REPAIR's, and the
 closed marker is set aside. A marker that does not count in ``classify``, an invalid shape or a
 minimized one included, is an ordinary event, so one after the hold is a reply, except one that

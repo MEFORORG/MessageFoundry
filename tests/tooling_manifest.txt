@@ -82,6 +82,7 @@ tests/test_cla_action_patches.py
 tests/test_cla_action_provenance.py
 tests/test_claim_check.py
 tests/test_claim_shared_registry.py
+tests/test_claude_md_governance_move.py
 tests/test_claude_md_review_standards_from_main.py
 tests/test_claude_md_wiki_state_root.py
 tests/test_codex_bridge.py
