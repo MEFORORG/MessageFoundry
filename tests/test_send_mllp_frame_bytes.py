@@ -538,8 +538,8 @@ def test_a_close_that_never_completes_does_not_hold_a_received_ack(
     captured = capsys.readouterr()
     assert "--- ACK ---" in captured.out and "MSA|AA|CTRL1" in captured.out
     assert captured.err == (
-        "send_mllp: the ACK arrived, then the close did not finish by the deadline, so the "
-        "connection was dropped\n"
+        "send_mllp: a framed reply arrived, then the close did not finish by the deadline, so "
+        "the connection was dropped\n"
     )
 
 

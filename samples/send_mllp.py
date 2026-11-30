@@ -39,9 +39,12 @@ At least these failures end as one line on stderr naming their kind, never the r
 and exit status 1: an unreadable file, a refused or failed connection, a passed deadline, a peer
 that closes before its reply, and a reply over the cap. Except for an unreadable file or a refused
 connection, each of these kinds can also happen after the peer got the whole message, so check
-with the peer before you send it again. A close that fails after a framed reply arrived adds one
-line on stderr, and the exit status stays 0. After a send, exit status 0 means that a framed reply
-arrived, not that the peer accepted the message. Check MSA-1, because ``AE`` and ``AR`` also exit 0.
+with the peer before you send it again. If the helper reports a failed or unfinished close after
+reading a framed reply, that adds one line on stderr and does not change the exit status. These
+one-line reports are the helper's own: at least on Windows, if the peer resets the connection,
+asyncio may also log a traceback on stderr, even when the helper adds no line. After a send, exit
+status 0 means that a framed reply arrived, not that the peer accepted the message. Check MSA-1,
+because ``AE`` and ``AR`` also exit 0.
 """
 
 from __future__ import annotations
@@ -181,8 +184,8 @@ def main(argv: list[str] | None = None) -> int:
         return _fail(f"connection failed: {exc}")
     print("--- ACK ---")
     print(_printable(ack))
-    if close_fault is not None:  # after the ACK, which arrived: the send itself succeeded
-        _fail(f"the ACK arrived, then {close_fault}")
+    if close_fault is not None:  # a framed reply arrived, so the exit status stays 0
+        _fail(f"a framed reply arrived, then {close_fault}")
     return 0
 
 
