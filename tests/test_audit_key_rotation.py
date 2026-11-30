@@ -592,10 +592,11 @@ async def test_both_server_backends_verify_across_a_rotation_with_the_old_key_dr
     store = _bare(backend, mac_key=b_key)  # A dropped: only B is held
     store._audit_chain_keyed = True
 
-    async def _fetchall(_sql: str, *_a: Any, **_kw: Any) -> list[dict[str, Any]]:
-        return rows
+    # The shared fake answers each audit read as its SQL asks, the SQL Server verify's paged
+    # reads included (BACKLOG #5741).
+    from tests.test_asvs_transit_audit_mac_server_backends import serve_rows
 
-    store._fetchall = _fetchall
+    serve_rows(store, rows)
     ok, msg = await store.verify_audit_chain()
     assert ok, f"{backend}: {msg}"
 

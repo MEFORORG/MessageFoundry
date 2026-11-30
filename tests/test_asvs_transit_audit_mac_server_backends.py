@@ -119,6 +119,21 @@ def serve_rows(store: Any, rows: list[dict[str, Any]]) -> None:
             return [r for r in rows if r["action"] == AUDIT_KEY_EPOCH_ACTION and int(r["seq"]) > 1]
         if "WHERE seq = 1" in sql:
             return [r for r in rows if r["seq"] == 1]
+        # SQL Server's paged verify (BACKLOG #5741): its head read, its NULL-seq read, and pages
+        # bounded by the head and cut by its (seq, id) keyset. No TOP: these chains are short.
+        if "MAX(seq) AS head" in sql:
+            return [{"head": max((int(r["seq"]) for r in rows), default=None), "n": len(rows)}]
+        if "WHERE seq IS NULL" in sql:
+            return []
+        if "WHERE seq <= ?" in sql:
+            return [r for r in rows if r["seq"] <= args[0][0]]
+        if "WHERE seq >= ?" in sql:
+            seq, _, rid, through = args[0]
+            return [
+                r
+                for r in rows
+                if (r["seq"] > seq or (r["seq"] == seq and r["id"] > rid)) and r["seq"] <= through
+            ]
         return rows
 
     async def record_audit(

@@ -55,6 +55,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Collection,
+    Generator,
     Iterable,
     Mapping,
     MutableMapping,
@@ -8246,7 +8247,9 @@ def verify_audit_rows(
     expected_rows: Sequence[tuple[int, str]] | None = None,
 ) -> AuditVerdict:
     """Recompute the audit chain over ``rows`` (all of ``audit_log``, in ``seq`` order) -- the ONE
-    walk all three backends' ``verify_audit_chain`` run, so the rule cannot drift between them.
+    walk all three backends' ``verify_audit_chain`` run, so the rule cannot drift between them. The
+    SQL Server store feeds the same walk a page at a time through :class:`AuditChainWalk` (BACKLOG
+    #5741); the Postgres and SQLite stores call this.
 
     ``capable`` says whether this process holds a keying secret, and it decides the rule (vault
     BACKLOG #2594): **a process that holds a key requires every row keyed, from the first.** Row 1
@@ -8303,6 +8306,115 @@ def verify_audit_rows(
     # with a key in hand it would leave every row's MAC uncompared, and with none it would make a
     # keyed chain read as keyless.
     opening = next((r for r in rows if _strict_int(r["seq"]) == 1), None)
+    walk = AuditChainWalk(
+        opening,
+        mac_keys=mac_keys,
+        mac_fn=mac_fn,
+        capable=capable,
+        expected_anchor=expected_anchor,
+        expected_prefix=expected_prefix,
+        expected_rows=expected_rows,
+    )
+    walk.feed(rows)
+    return walk.verdict()
+
+
+class _FirstAuditBreak:
+    """The break :func:`verify_audit_rows` reports, kept as the walk finds breaks rather than as
+    a list of them all: a broken chain then costs the walk no memory per row (BACKLOG #5741). It is
+    the break ``min`` over the whole list would pick, the lowest position first, then a break with
+    no reason before one with a reason, then the one found first."""
+
+    def __init__(self) -> None:
+        self._first: tuple[int, Any, str | None] | None = None
+
+    def append(self, found: tuple[int, Any, str | None]) -> None:
+        if self._first is None or (found[0], found[2] is not None) < (
+            self._first[0],
+            self._first[2] is not None,
+        ):
+            self._first = found
+
+    def __bool__(self) -> bool:
+        return self._first is not None
+
+    def first(self) -> tuple[int, Any, str | None]:
+        if self._first is None:
+            raise RuntimeError("no audit chain break was found")
+        return self._first
+
+
+class AuditChainWalk:
+    """The :func:`verify_audit_rows` walk fed a page at a time, so a backend need not hold all of
+    ``audit_log`` at once (BACKLOG #5741). The verdict is the one :func:`verify_audit_rows` returns
+    over the same rows in the same order, however they are cut into pages.
+
+    ``opening`` is the row the walk reads as the chain's genesis row: the FIRST row, in the order
+    the pages will carry them, whose ``seq`` is 1, or ``None`` when there is none. Pages must
+    continue one another in ``seq`` order, with no row left out or given twice. Each page's MACs run
+    in the thread that feeds it, so a backend feeds one page at a time, never two at once."""
+
+    def __init__(
+        self,
+        opening: Mapping[str, Any] | None,
+        *,
+        mac_keys: Mapping[str, bytes],
+        mac_fn: AuditMacFn | None,
+        capable: bool,
+        expected_anchor: tuple[int, str] | None = None,
+        expected_prefix: tuple[int, str] | None = None,
+        expected_rows: Sequence[tuple[int, str]] | None = None,
+    ) -> None:
+        self._walk = _audit_chain_walk(
+            opening,
+            mac_keys=mac_keys,
+            mac_fn=mac_fn,
+            capable=capable,
+            expected_anchor=expected_anchor,
+            expected_prefix=expected_prefix,
+            expected_rows=expected_rows,
+        )
+        next(self._walk)  # the set-up, which refuses a bad expected row before any page
+        #: False once the walk has given its verdict or a page raised: it can then give no verdict.
+        self._open = True
+
+    def _ensure_open(self) -> None:
+        if not self._open:
+            raise RuntimeError(
+                "this audit chain walk has ended: it gave its verdict or a page failed"
+            )
+
+    def feed(self, rows: Iterable[Mapping[str, Any]]) -> None:
+        """Walk the next ``rows``, which continue the rows fed before them in ``seq`` order. An
+        error a MAC raises ends the walk, and :meth:`verdict` then refuses."""
+        self._ensure_open()
+        self._open = False
+        self._walk.send(rows)
+        self._open = True
+
+    def verdict(self) -> AuditVerdict:
+        """The verdict on every row fed. Once only, and never after a page that raised."""
+        self._ensure_open()
+        self._open = False
+        try:
+            self._walk.send(None)
+        except StopIteration as done:
+            return cast(AuditVerdict, done.value)
+        raise RuntimeError("the audit chain walk did not end")  # pragma: no cover
+
+
+def _audit_chain_walk(
+    opening: Mapping[str, Any] | None,
+    *,
+    mac_keys: Mapping[str, bytes],
+    mac_fn: AuditMacFn | None,
+    capable: bool,
+    expected_anchor: tuple[int, str] | None,
+    expected_prefix: tuple[int, str] | None,
+    expected_rows: Sequence[tuple[int, str]] | None,
+) -> Generator[None, Iterable[Mapping[str, Any]] | None, AuditVerdict]:
+    """The walk :func:`verify_audit_rows` documents, as a generator :class:`AuditChainWalk` drives:
+    each value sent is the next page of rows, and ``None`` ends the walk with its verdict."""
     genesis = _audit_genesis(opening) if opening is not None else None
     genesis_key = genesis[0] if genesis is not None else None
     # A keyed chain and no key/MAC in hand (opened without the DEK or the vault). No row MAC can be
@@ -8315,14 +8427,15 @@ def verify_audit_rows(
     # digest it carries, or renames the row, is not seen here: the MACs and handover tags that
     # would show it need the key.
     ranged = capable or key_unavailable
-    #: (walk position, row id, reason). The position is the sequence number that row should hold.
-    breaks: list[tuple[int, Any, str | None]] = []
+    #: The first break found, as (walk position, row id, reason). The position is the sequence
+    #: number that row should hold.
+    breaks = _FirstAuditBreak()
     prev: Any = ""
     # The prefix (BACKLOG #328) and the expected rows (vault BACKLOG #2612) are one mechanism: a set
-    # of (seq, head) witnesses, each head captured AT its position in this same walk. A repeated pair
-    # is checked once. A position the walk never reaches stays absent from `witness_heads`, which is
-    # the truncation case and must FAIL rather than pass vacuously.
-    # Unpacked into tuples, so a pair given as a list (a decoded JSON record) is hashable too.
+    # of (seq, head) witnesses, each head captured AT its position in this same walk. A repeated
+    # pair is checked once. A position the walk never reaches stays absent from `witness_heads`,
+    # which is the truncation case and must FAIL rather than pass vacuously. Unpacked into tuples,
+    # so a pair given as a list (a decoded JSON record) is hashable too.
     row_pairs = {(seq, head) for seq, head in expected_rows or ()}
     if any(seq < 1 for seq, _ in row_pairs):
         # A pair names a ROW. Below 1 it can name none, and would read as a truncation: refuse the
@@ -8342,99 +8455,105 @@ def verify_audit_rows(
     seen_keys: set[str] = set()
     #: (position, row id, outgoing key, the range row's record, what the walk saw)
     closings: list[tuple[int, Any, str | None, AuditEpoch, dict[str, Any]]] = []
-    for pos, r in enumerate(rows, start=1):
-        rid = r["id"]
-        seq_ok = _strict_int(r["seq"]) == pos
-        if not seq_ok:
-            breaks.append(
-                (
-                    pos,
-                    rid,
-                    f"sequence number {r['seq']!r} where {pos} was expected: a row is missing, "
-                    "repeated or renumbered",
-                )
-            )
-        if ranged and pos == 1:
-            range_from_id = rid
-            if genesis is None:
-                breaks.append((pos, rid, _AUDIT_NO_GENESIS))
-            else:
-                range_key = genesis[0]
-                seen_keys.add(range_key)
-                # BACKLOG #3420: a scheme this release does not hold is refused, the keyless mode
-                # included; the rows are still walked under the one it does.
-                refusal = audit_scheme_refusal(*genesis)
-                if refusal is not None:
-                    breaks.append((pos, rid, f"the genesis row {refusal}"))
-        elif ranged and r["action"] == AUDIT_KEY_EPOCH_ACTION:
-            parsed = parse_audit_epoch(r["detail"])
-            if parsed is None:
-                breaks.append((pos, rid, "malformed audit key-range row"))
-            else:
-                new_key = parsed.key_id
-                if new_key in seen_keys:
-                    breaks.append((pos, rid, f"audit key {new_key!r} opens a second range"))
-                refusal = audit_scheme_refusal(new_key, parsed.scheme)
-                if refusal is not None:
-                    breaks.append((pos, rid, f"audit key-range row {refusal}"))
-                closings.append(
+    #: Rows walked so far. Each row's position is its count; the closings loop below rebinds ``pos``.
+    count = 0
+    page: Iterable[Mapping[str, Any]] | None
+    while (page := (yield)) is not None:
+        for r in page:
+            count += 1
+            pos = count
+            rid = r["id"]
+            seq_ok = _strict_int(r["seq"]) == pos
+            if not seq_ok:
+                breaks.append(
                     (
                         pos,
                         rid,
-                        range_key,
-                        parsed,
-                        {
-                            "key_id": range_key,
-                            "from_seq": range_from,
-                            "to_seq": pos - 1,
-                            "rows": pos - range_from,
-                            "digest": range_digest.hexdigest(),
-                            "prev_hash": range_prev,
-                        },
+                        f"sequence number {r['seq']!r} where {pos} was expected: a row is missing, "
+                        "repeated or renumbered",
                     )
                 )
-                seen_keys.add(new_key)
-                range_key, range_from, range_from_id = new_key, pos, rid
-                range_digest = hashlib.sha256()
-                range_prev = prev  # the link below the range, which must outlive its key
-        key: bytes | None = None
-        mac: AuditMacFn | None = None
-        held = not key_unavailable
-        if capable:
-            secret = _audit_secret_for(range_key, mac_keys, mac_fn)
-            if secret is None:
-                held = False  # proved by the closing range row's digest instead (checked below)
+            if ranged and pos == 1:
+                range_from_id = rid
+                if genesis is None:
+                    breaks.append((pos, rid, _AUDIT_NO_GENESIS))
+                else:
+                    range_key = genesis[0]
+                    seen_keys.add(range_key)
+                    # BACKLOG #3420: a scheme this release does not hold is refused, the keyless
+                    # mode included; the rows are still walked under the one it does.
+                    refusal = audit_scheme_refusal(*genesis)
+                    if refusal is not None:
+                        breaks.append((pos, rid, f"the genesis row {refusal}"))
+            elif ranged and r["action"] == AUDIT_KEY_EPOCH_ACTION:
+                parsed = parse_audit_epoch(r["detail"])
+                if parsed is None:
+                    breaks.append((pos, rid, "malformed audit key-range row"))
+                else:
+                    new_key = parsed.key_id
+                    if new_key in seen_keys:
+                        breaks.append((pos, rid, f"audit key {new_key!r} opens a second range"))
+                    refusal = audit_scheme_refusal(new_key, parsed.scheme)
+                    if refusal is not None:
+                        breaks.append((pos, rid, f"audit key-range row {refusal}"))
+                    closings.append(
+                        (
+                            pos,
+                            rid,
+                            range_key,
+                            parsed,
+                            {
+                                "key_id": range_key,
+                                "from_seq": range_from,
+                                "to_seq": pos - 1,
+                                "rows": pos - range_from,
+                                "digest": range_digest.hexdigest(),
+                                "prev_hash": range_prev,
+                            },
+                        )
+                    )
+                    seen_keys.add(new_key)
+                    range_key, range_from, range_from_id = new_key, pos, rid
+                    range_digest = hashlib.sha256()
+                    range_prev = prev  # the link below the range, which must outlive its key
+            key: bytes | None = None
+            mac: AuditMacFn | None = None
+            held = not key_unavailable
+            if capable:
+                secret = _audit_secret_for(range_key, mac_keys, mac_fn)
+                if secret is None:
+                    held = False  # proved by the closing range row's digest instead (checked below)
+                else:
+                    key, mac = secret
+            stored = r["row_hash"]
+            # Not held: the stored hash is compared with itself. The only check left is that it is a
+            # non-empty text value; an empty or non-text one is never a MAC (#2725). Any other text
+            # passes, whether or not it is a real MAC: that needs the key.
+            refused: str | None = None
+            if held:
+                try:
+                    expected = _audit_row_mac(r, prev, key, mac, in_walk=True)
+                except AuditKeyVersionRefusedError as exc:  # a break at this row; the walk goes on
+                    expected, refused = None, str(exc)
             else:
-                key, mac = secret
-        stored = r["row_hash"]
-        # Not held: the stored hash is compared with itself. The only check left is that it is a
-        # non-empty text value; an empty or non-text one is never a MAC (#2725). Any other text
-        # passes, whether or not it is a real MAC: that needs the key.
-        refused: str | None = None
-        if held:
-            try:
-                expected = _audit_row_mac(r, prev, key, mac, in_walk=True)
-            except AuditKeyVersionRefusedError as exc:  # a break at this row; the walk goes on
-                expected, refused = None, str(exc)
-        else:
-            expected = stored if isinstance(stored, str) and stored else None
-        # Bind the compare first so it is ALWAYS evaluated: folding it behind a known-break test
-        # would short-circuit the comparator once a break is known.
-        mac_ok = hmac.compare_digest(audit_mac_bytes(r["row_hash"]), audit_mac_bytes(expected))
-        if seq_ok and not (mac_ok and expected is not None):
-            breaks.append((pos, rid, refused))
-        if ranged:
-            range_digest.update(_audit_digest_line(r))
-        # Chain from the STORED hash (not `expected`) so a divergence is reported once, at its own
-        # row, instead of cascading a false break onto every successor.
-        prev = r["row_hash"] or ""
-        # BACKLOG #328, vault #2612: remember the head AT each witness position, in this same pass.
-        # A POSITION test, not a data-dependent branch, so it does not reintroduce the early-return
-        # the walk deliberately avoids (ASVS 11.2.4) and costs one set lookup per row. On a chain
-        # with no break the position IS the row's sequence number, so the anchor's number, the tee's
-        # and the walk's are one coordinate.
-        if pos in witness_positions:
-            witness_heads[pos] = prev
+                expected = stored if isinstance(stored, str) and stored else None
+            # Bind the compare first so it is ALWAYS evaluated: folding it behind a known-break test
+            # would short-circuit the comparator once a break is known.
+            mac_ok = hmac.compare_digest(audit_mac_bytes(r["row_hash"]), audit_mac_bytes(expected))
+            if seq_ok and not (mac_ok and expected is not None):
+                breaks.append((pos, rid, refused))
+            if ranged:
+                range_digest.update(_audit_digest_line(r))
+            # Chain from the STORED hash (not `expected`) so a divergence is reported once, at its
+            # own row, instead of cascading a false break onto every successor.
+            prev = r["row_hash"] or ""
+            # BACKLOG #328, vault #2612: remember the head AT each witness position, in this same
+            # pass. A POSITION test, not a data-dependent branch, so it does not reintroduce the
+            # early-return the walk deliberately avoids (ASVS 11.2.4) and costs one set lookup per
+            # row. On a chain with no break the position IS the row's sequence number, so the
+            # anchor's number, the tee's and the walk's are one coordinate.
+            if pos in witness_positions:
+                witness_heads[pos] = prev
     if (
         capable
         and genesis_key is not None
@@ -8482,9 +8601,8 @@ def verify_audit_rows(
                     "audit key-range row is not authorised by the key of the range it closes",
                 )
             )
-    count = len(rows)
     if breaks:
-        first_pos, first_id, reason = min(breaks, key=lambda b: (b[0], b[2] is not None))
+        first_pos, first_id, reason = breaks.first()
         return AuditVerdict(
             False,
             f"audit chain broken at seq={first_pos}, row id={first_id}"
