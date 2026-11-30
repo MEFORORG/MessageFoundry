@@ -1688,7 +1688,7 @@ def test_rows_tab_census_counts_only_a_status_that_begins_closed() -> None:
 def test_a_repeated_row_refuses_the_rows_tab(tmp_path: Path) -> None:
     # Either line could be the current one, and the other can sit under a batch not counted from
     # this tab, so counting the first could drop the row, double it or take a stale Status.
-    queue = [*_CUT_QUEUE, ["20009", "EMPTY", "", "", ""]]
+    queue = [*map(list, _CUT_QUEUE), ["20009", "EMPTY", "", "", ""]]  # copied: edited below
     rows = [_CUT_ROWS[0], ["20009", "5502", "P1", "", "moved"], *_CUT_ROWS[1:]]
     said = "'Rows' tab could not be used: 1 row numbers are on more than one line.*: 5502"
     with pytest.raises(cm.CollectError, match=said):
