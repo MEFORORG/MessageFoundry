@@ -784,9 +784,9 @@ def scrub_site_codes(value: str, keyer: Keyer, seps: Seps) -> str:
     """Field-anchored site-code safety pass (ADR 0030 §5): replace any **whole component or
     subcomponent** that is a site code with a fabricated non-site code of the same width, leaving a
     coincidental site-code run inside a longer value with no escape character (timestamps, order
-    numbers) untouched. In a part that holds an escape character, a site-code run that whitespace
-    or an escaped delimiter sets apart counts, and the whole part, free text included, becomes
-    digits (:func:`_reads_as_site_code`). Applied
+    numbers) untouched. In a part that holds an escape character, a site-code run that whitespace,
+    punctuation or an escaped delimiter sets apart counts, and the whole part, free text
+    included, becomes digits (:func:`_reads_as_site_code`). Applied
     to every field as a net under the rule map, since a site code can lurk in an unexpected field.
     A no-op when no site-code prefix is configured (a token-less build; the rule map remains the
     primary control).

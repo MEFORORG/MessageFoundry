@@ -171,8 +171,9 @@
   `NK1-40` and `NK1-41` as `PHONE`; and the operator `EVN-5` and the verifier `IN1-30` as
   `PROVIDER`. Its ids take `FREETEXT`, not `ID` or `MRN`, and it maps no date, because those kinds
   keep part of the sender's value, the issuer components or the year, which
-  `require_full_coverage` refused while the field had no rule. `rules.py` lists the fields of
-  those segments left unmapped, on purpose or not yet. **This adds to the §3 field list; §3
+  `require_full_coverage` refused while the field had no rule. `rules.py` names at least some of
+  the fields of those segments left unmapped, on purpose or not yet; `IN1-10` is one, because a
+  committed test corpus writes an `id` surrogate there. **This adds to the §3 field list; §3
   named none of these fields.**
 - **Decision in one line:** ship a **pure-stdlib, dependency-free `anon` package** that turns real,
   messy HL7 v2 into structurally-faithful **PHI-free** datasets via a **two-layer rule model — a

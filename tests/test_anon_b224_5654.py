@@ -735,6 +735,10 @@ _DASHED = {
     "ssn-en-dash": "123\u201345\u20136789",
     "ssn-minus-sign": "123\u221245\u22126789",
     "phone-fullwidth-digits-em-dash": "\uff15\uff15\uff15-555\u20140199",
+    "ssn-modifier-minus": "123\u02d745\u02d76789",
+    "ssn-hyphen-bullet": "123\u204345\u20436789",
+    "ssn-swung-dash": "123\u205345\u20536789",
+    "ssn-heavy-minus": "123\u279645\u27966789",
 }
 
 
@@ -767,3 +771,30 @@ def test_a_header_field_names_each_reason_once(leak: ModuleType) -> None:
     """Two phone patterns share one reason, so a field holding both shapes is one hit."""
     text = _header_with(4, "555-555-0199 (555) 555-0199")
     assert leak._header_shape_hits(text, set()) == ["unmapped phone-shaped value in MSH-4"]
+
+
+@_NO_SCANNER
+@_SIDES
+@pytest.mark.parametrize(
+    "sep", ["\uff0d", "\u2013", "\u2212"], ids=["fullwidth", "en-dash", "minus"]
+)
+def test_a_shape_a_dash_like_field_separator_cuts_is_refused(anon: ModuleType, sep: str) -> None:
+    """A field separator a reader takes for a dash cuts a shape as ``-`` does, so the line is also
+    read with it written ``-`` (BACKLOG #5654)."""
+    lines = (
+        f"MSH{sep}^~\\&{sep}A{sep}B{sep}C{sep}D{sep}20260101{sep}{sep}ADT^A01{sep}M1{sep}P{sep}2.5.1",
+        f"PID{sep}1{sep}{sep}1^^^H^MR{sep}{sep}X^Y",
+        f"ZPD{sep}1{sep}123{sep}45{sep}6789",
+    )
+    with pytest.raises(anon.LeakError, match="SSN-shaped value across ZPD"):
+        anon.anonymize_checked("\r".join(lines), salt=_KEPT_SALT)
+
+
+@_NO_SCANNER
+@_SIDES
+def test_a_shape_in_msh_2_takes_the_msh_2_advice_alone(anon: ModuleType) -> None:
+    """No rule may rewrite MSH-2, so its refusal does not also advise extending the rule map."""
+    with pytest.raises(anon.LeakError) as caught:
+        anon.anonymize_checked(_header_with(2, "^~\\&123-45-6789"), salt=_KEPT_SALT)
+    assert "No rule can rewrite MSH-2" in str(caught.value)
+    assert "Extend the rule map" not in str(caught.value)

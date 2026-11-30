@@ -183,8 +183,12 @@ _SPLITTABLE_SHAPES: tuple[tuple[re.Pattern[str], str], ...] = (
 def _can_cut_a_shape(field_sep: str) -> bool:
     """True if ``field_sep`` is a character some :data:`_SPLITTABLE_SHAPES` match can hold: a
     digit, whitespace, ``-``, ``(`` or ``)``. Under any other, ``|`` among them, no line can hold
-    a cut shape, so the walk skips the line scan."""
-    return field_sep.isdigit() or field_sep.isspace() or field_sep in "-()"
+    a cut shape, so the walk skips the line scan. A separator :func:`_shown_plain` reads as one
+    of them, such as a fullwidth hyphen or an en dash, can too (BACKLOG #5654)."""
+    return any(
+        sep.isdigit() or sep.isspace() or (len(sep) == 1 and sep in "-()")
+        for sep in dict.fromkeys((field_sep, _shown_plain(field_sep)))
+    )
 
 
 #: A maximal run of hex digits, colons and dots: the text an IPv6 address can be written in. A run
@@ -842,8 +846,16 @@ def _split_shape_hits(
     runs on into a field no rule rewrites: the shape reached the output whole. What still passes
     is listed once, in docs/PHI.md section 9."""
     hits: list[str] = []
-    for reading in _line_readings(fields, seps, field_sep):
-        line = field_sep.join(reading)
+    # A separator a reader takes for a dash is also read as ``-``, so a shape it cuts is found.
+    plain_sep = _shown_plain(field_sep)
+    joins = (
+        (field_sep,) if plain_sep == field_sep or len(plain_sep) != 1 else (field_sep, plain_sep)
+    )
+    for reading, join in (
+        (reading, join) for reading in _line_readings(fields, seps, field_sep) for join in joins
+    ):
+        line = join.join(reading)
+        as_written = reading is fields and join is field_sep
         # Where each separator between two fields sits in ``line``, found once per reading, so a
         # long line costs a search per match, not a rescan.
         cuts: list[int] = []
@@ -865,7 +877,7 @@ def _split_shape_hits(
                     span = named[0] if len(named) == 1 else f"{named[0]} to {named[-1]}"
                     hit = f"{reason} across {span}, cut by the field separator"
                     # A decoded reading adds only what the reading as written did not find.
-                    if reading is fields or hit not in hits:
+                    if as_written or hit not in hits:
                         hits.append(hit)
     return hits
 
@@ -903,19 +915,24 @@ def _shape_forms(value: str, seps: Seps, field_sep: str) -> list[str]:
     return list(dict.fromkeys(forms))
 
 
-#: U+2212, a dash in what it shows but category Sm, not Pd.
-_MINUS_SIGN = chr(0x2212)
+#: Characters outside Unicode category Pd that a reader takes for a hyphen: the minus sign
+#: U+2212, the modifier letter minus U+02D7, the hyphen bullet U+2043, the swung dash U+2053,
+#: the superscript and subscript minus U+207B and U+208B and the heavy minus U+2796. At least
+#: these; another look-alike is read as written.
+_HYPHEN_LOOKALIKES = frozenset(map(chr, (0x2212, 0x02D7, 0x2043, 0x2053, 0x207B, 0x208B, 0x2796)))
 
 
 def _shown_plain(text: str) -> str:
     """``text`` folded to compatibility form (:func:`.surrogates.folded`), then with each dash a
     consumer shows as a hyphen written ``-``: Unicode category Pd, among them U+2010 to U+2015
-    and the fullwidth U+FF0D, and the minus sign U+2212. So a dashed SSN or phone written with
-    any of them reads as one written with ``-`` (BACKLOG #5654)."""
+    and the fullwidth U+FF0D, and :data:`_HYPHEN_LOOKALIKES`. So a dashed SSN or phone written
+    with any of them reads as one written with ``-`` (BACKLOG #5654)."""
     plain = folded(text)
     if plain.isascii():
         return plain
-    return "".join("-" if c == _MINUS_SIGN or unicodedata.category(c) == "Pd" else c for c in plain)
+    return "".join(
+        "-" if c in _HYPHEN_LOOKALIKES or unicodedata.category(c) == "Pd" else c for c in plain
+    )
 
 
 def _dropped_lines(text: str, keep: str) -> str:
@@ -1016,6 +1033,18 @@ def _is_mrn_type(comp: str, seps: Seps, field_sep: str, *, subcomponents: bool) 
     return False
 
 
+def _shape_reasons(forms: list[str]) -> list[str]:
+    """The reason of each :data:`_SPLITTABLE_SHAPES` pattern any of ``forms`` holds, each named
+    once: two patterns share the phone reason."""
+    return list(
+        dict.fromkeys(
+            reason
+            for pattern, reason in _SPLITTABLE_SHAPES
+            if any(pattern.search(form) for form in forms)
+        )
+    )
+
+
 def _structural_reasons(value: str, seps: Seps, field_sep: str) -> list[str]:
     """PHI-safe shape labels for one unmapped field value — the SHAPE only, never the value.
 
@@ -1025,11 +1054,8 @@ def _structural_reasons(value: str, seps: Seps, field_sep: str) -> list[str]:
     for the same way (:func:`_has_routable_ipv6`). It is read here, in a field no rule rewrote, and
     not over the whole message, so a surrogate the anonymizer wrote, such as an id whose letters
     came out as hex beside a ``::``, is never refused as one (BACKLOG #5654)."""
-    reasons: list[str] = []
     forms = _shape_forms(value, seps, field_sep)
-    for pattern, reason in _SPLITTABLE_SHAPES:
-        if reason not in reasons and any(pattern.search(form) for form in forms):
-            reasons.append(reason)
+    reasons = _shape_reasons(forms)
     if _has_mrn_typed_identifier(value, seps, field_sep):
         reasons.append("unmapped MRN-typed identifier")
     if any(_has_routable_ipv6(form, _ipv4_is_routable) for form in forms):
@@ -1080,13 +1106,7 @@ def _header_shape_hits(text: str, mapped_paths: set[str]) -> list[str]:
     for address, value in _header_values(found):
         if not value or address in mapped_paths:
             continue
-        forms = _shape_forms(value, seps, field_sep)
-        # Two patterns share the phone reason, so a reason is named once per field.
-        reasons = dict.fromkeys(
-            reason
-            for pattern, reason in _SPLITTABLE_SHAPES
-            if any(pattern.search(form) for form in forms)
-        )
+        reasons = _shape_reasons(_shape_forms(value, seps, field_sep))
         hits.extend(f"{reason} in {address}" for reason in reasons)
     return hits
 
@@ -1509,8 +1529,11 @@ def refusal_advice(
     (BACKLOG #2247). PHI-safe: fixed text, chosen by the kind of hit and never by a value."""
     steps: list[str] = []
     token_hit = len(report.hits) > len(report.structural_hits)
+    # A hit in MSH-2 is left out: no rule may rewrite it, so it takes the MSH-2 step below alone.
     shape_hit = any(
-        hit not in (MALFORMED_LINE_HIT, REPEATED_ENCODING_HIT) and mapped_field_label(hit) is None
+        hit not in (MALFORMED_LINE_HIT, REPEATED_ENCODING_HIT)
+        and mapped_field_label(hit) is None
+        and not hit.endswith(f" in {_MSH2}")
         for hit in report.structural_hits
     )
     if token_hit or shape_hit:
