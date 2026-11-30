@@ -42,13 +42,46 @@ _LIST_ITEM = re.compile(r"^(\s*)- (.+)$")
 # A stub that is itself a bullet names its own lead: "- **<lead>** This bullet ...", on the
 # marker's line or the one before it, however the rest of the sentence wraps.
 _OUTER_LEAD = re.compile(r"^- (\*\*(?:(?!\*\*).)+\*\*) This bullet")
-# A bold span, which may hold a single-asterisk italic such as *"Sign R1-R9"*.
-_BOLD = re.compile(r"\*\*(?:(?!\*\*).)+\*\*")
 # How far past the marker a stub's wrapped prose may run before its list must start.
 _STUB_SPAN = 12
 # A moved line shorter than this may be ordinary prose CLAUDE.md legitimately repeats.
 _MIN_LINE = 60
 _GOV = "docs/roles/GOVERNANCE.md"
+
+#: Every lead each moved block's stub must list, exactly: each bold span, wherever it sits, and the
+#: opening clause of the one paragraph that does not open in bold. A literal, not a parse: the SHA
+#: pin above freezes the blocks, so these cannot change unless the pin does too.
+REQUIRED_LEADS: tuple[tuple[str, ...], ...] = (
+    (
+        "**THE LANDER MAY RESOLVE A CONFLICT THAT TOUCHES CODE. OWNER RULING 2026-09-29, IN SESSION.**",
+        "**The Lander may arm auto-merge in two cases (owner ruling 2026-10-07).**",
+        "**Safeguards for both cases (Manager decision 2026-10-07; the owner was told).**",
+        "**A required context with no check run on the head yet is pending**",
+        "Where *4c* tells an author to push again",
+    ),
+    (
+        "**The Lander may send a repair Builder subagent to a held PR as soon as the hold is posted**",
+        "**Repairing at once, and the shorter windows in the next paragraph, raise at least this risk:**",
+        "**A held PR whose author has not acknowledged the hold within 30 minutes transfers to the "
+        "Repair Manager.**",
+    ),
+    (
+        "**The merge is the Lander's, and NO LABEL BLOCKS IT.**",
+        "**The Lander checks for PROOF THAT CODE REVIEW RAN on the change (owner ruling 2026-09-29, "
+        "in session).**",
+        "**The Lander may merge when none of the open findings changes behaviour or weakens a "
+        "control, or the owner has ruled that each one that does may merge, once it has named each "
+        "open finding on the PR.**",
+        "**Two kinds of behaviour change are the Lander's own, as class B: empower added classes 2 "
+        "and 3 (owner instruction and delegation of 2026-11-28, in the Lander's chat; record "
+        "d20261129T014004322-8bc82b).**",
+        "**A delegated decision counts as the owner's ruling (owner ruling 2026-10-22).**",
+        '**Ledger ruling R2 (owner-signed 2026-11-04, in session: *"Sign R1-R9"*) changes how the '
+        "findings are filed, and the Lander reads it as setting when.**",
+        "**Filing an open finding never holds the merge. A finding that goes to the owner holds the "
+        "merge until the owner rules.**",
+    ),
+)
 
 
 def _read(path: Path) -> str:
@@ -94,22 +127,6 @@ def moved_blocks(governance: str) -> list[str]:
     return [m.group(2) for m in _BLOCK.finditer(governance)]
 
 
-def required_leads(block: str) -> list[str]:
-    """Every lead a stub must list, exactly: each bold span, wherever it sits, and the opening
-    clause, up to its first comma, of each paragraph that does not open in bold.
-
-    Numbered-list continuations and indented code are not paragraphs of their own.
-    """
-    leads = _BOLD.findall(_fold(block))
-    for para in re.split(r"\n\s*\n", block):
-        if not para.strip() or re.match(r"\d+\. ", para) or para.startswith("    "):
-            continue
-        opening = _fold(para).removeprefix("- ")
-        if not opening.startswith("**"):
-            leads.append(opening.split(",", 1)[0])
-    return leads
-
-
 def mismatches(claude: str, governance: str) -> list[str]:
     """Every way the stubs and the moved text fail to index each other. Empty means they agree.
 
@@ -120,19 +137,22 @@ def mismatches(claude: str, governance: str) -> list[str]:
     blocks = moved_blocks(governance)
     if len(listed) != len(blocks):
         problems.append(f"CLAUDE.md has {len(listed)} stubs for {len(blocks)} moved blocks")
-    for n, (entries, block) in enumerate(zip(listed, blocks, strict=False), 1):
-        required = required_leads(block)
+    for n, (entries, block, required) in enumerate(
+        zip(listed, blocks, REQUIRED_LEADS, strict=False), 1
+    ):
         folded = _fold(block)
+        for lead in required:
+            if folded.count(lead) != 1:
+                problems.append(
+                    f"lead found {folded.count(lead)} times in block {n}, not once: {lead}"
+                )
+            if entries.count(lead) != 1:
+                problems.append(f"moved lead has no single CLAUDE.md stub entry: {lead[:80]}")
         for entry in entries:
             if entry not in required:
                 problems.append(
                     f"stub {n} entry is not an exact lead of block {n} in {_GOV}: {entry}"
                 )
-            elif (hits := folded.count(entry)) != 1:
-                problems.append(f"stub {n} lead found {hits} times in block {n}, not once: {entry}")
-        for lead in required:
-            if entries.count(lead) != 1:
-                problems.append(f"moved lead has no single CLAUDE.md stub entry: {lead[:80]}")
     return problems
 
 

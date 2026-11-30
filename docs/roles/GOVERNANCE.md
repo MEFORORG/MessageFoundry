@@ -8,8 +8,11 @@ d20261130T205934217-adcecf (vault decision log). It was decided by the Manager u
 delegation of 2026-11-29, whose message reads *"I want you to decide on everything the classifier
 will let you decide using /driver rules"*. The question was *"should CLAUDE.md section 5 seat
 governance move out of the always-loaded file to cut Builder context cost?"*. An adversarial review
-returned AFFIRM-WITH-CHANGES, and the narrower move it asked for was adopted. The text moved byte
-for byte, but for the one link target noted below. Nothing in it was reworded or corrected.
+returned AFFIRM-WITH-CHANGES, and the narrower move it asked for was adopted. The empower skill's
+standing delegation (Owner instruction 2026-11-29) is the authority; its section 'Where written
+rules disagree' names the conflict with the per-question delegation rule in this file and says the
+standing delegation governs who decides. The text moved byte for byte, but for the one link target
+noted below. Nothing in it was reworded or corrected.
 
 **These paragraphs bind exactly as `CLAUDE.md` section 5 does.** Moving them changed where they are
 read, never what they require or whom they bind. `CLAUDE.md` section 5 keeps an index stub at each
@@ -295,4 +298,6 @@ own independent review the paragraph above requires, before the merge. The proce
 
 Refusal-affected work: owner ruling 2026-11-30 (AskUserQuestion in a Manager's chat, answer
 'Adopt revised rule (Recommended)', record d20261130T212032740-ab4069). Its text is in the empower
-skill, section 'Refusal-affected work', and in korus roles/LANDER.md.
+skill, section 'Refusal-affected work', and in korus `roles/COMMON.md`, section *A refusal stops
+the act: Q1 and Q3*, and `roles/LANDER.md`, section *Work a refusal touched*, on a korus branch
+not yet merged to korus main.
