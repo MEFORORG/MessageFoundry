@@ -131,8 +131,8 @@ Fix by cause, not in sequence.
   only the file. If the reason names a private document, the fix is taking the file out of this tree;
   never rename it past the pattern. A line-`0` **content** hit, such as `routable IP address` in a
   DLL's version number, comes from a file holding a NUL byte, read as raw bytes rather than lines,
-  which no line entry can reach either: once you have vetted the file, a `sha256:` line in the
-  allowlist below excuses it while its bytes stay unchanged.
+  which no line entry can reach either; the header of the allowlist below says how to vet such a
+  file whole.
 
 Only for a genuine false positive you cannot rewrite, add a vetted regex with a written reason to
 [`scripts/security/scan-allowlist.txt`](scripts/security/scan-allowlist.txt); its header says how

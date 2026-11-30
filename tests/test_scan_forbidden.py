@@ -3491,7 +3491,7 @@ def test_two_readings_with_different_values_on_one_line_stay_two(
     p.write_text("x\n", encoding="utf-8")
     first = ".".join(("8", "8", "8", "8"))
     monkeypatch.setattr(
-        sf, "_read_text", lambda _path: ([f"x\n{first}\n", f"x\n{second}\n"], [], False)
+        sf, "_read_text", lambda _path: ([f"x\n{first}\n", f"x\n{second}\n"], False, False, None)
     )
     assert sf.scan_file(p, "two.txt") == ["two.txt:2: routable IP address"] * count
 
@@ -4008,7 +4008,7 @@ def test_a_nul_file_over_the_bound_is_refused_with_its_cause_and_remedy(
     err = capsys.readouterr().err
     for name in ("blob.bin", "wide.txt"):
         assert f"{name}:0: too large to search (" in err, err
-    assert "keep it out of the tree" in err, err
+    assert "keep a file that size out of the paths scanned" in err, err
     monkeypatch.setattr(sf_main, "_BYTE_READING_LIMIT", 1 << 20)
     assert sf_main.main(["--path", str(root)]) == 0
 
@@ -4103,8 +4103,10 @@ def test_a_vetted_binary_passes_by_its_digest_and_only_while_its_bytes_hold(
     assert sf_main.main(["--path", str(root)]) == 1
     err = capsys.readouterr().err
     assert "lib/native.dll:0: routable IP address" in err, err
-    assert "sha256:<its SHA-256> <its path as the hit names it>" in err, err
     digest = hashlib.sha256(dll.read_bytes()).hexdigest()
+    # The digest to vet it with is printed beside its hits, and the advice points at it.
+    assert "lib/native.dll: its line-0 hits come from reading its bytes" in err, err
+    assert f"sha256:{digest}" in err and "the allowlist's header says how" in err, err
     monkeypatch.setattr(sf_main, "BINARY_ALLOWLIST", {"lib/native.dll": frozenset({digest})})
     assert sf_main.main(["--path", str(root)]) == 2  # nothing else was scanned: the control
     (root / "ok.md").write_text("fine\n", encoding="utf-8")
@@ -4146,21 +4148,22 @@ def test_the_scanner_source_carries_no_literal_byte_order_mark() -> None:
 def test_a_root_that_cannot_be_resolved_is_not_blamed_on_git(
     sf_main, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The walk's git-failure hit used to catch an OSError from resolving the root or looking for
-    its .git too, and named git as the cause. That is now the root's own unreadable hit."""
+    """The walk's git-failure hit used to catch an OSError from resolving the root too, and named
+    git as the cause, and main named a failure to resolve it before git ran a failure to list the
+    tracked files. Both are now the root's own unreadable hit."""
     root = _git_tree(tmp_path / "tree", {"ok.md": "fine\n", "build/note.md": "fine\n"}, {})
-    real = Path.resolve
+    real = os.path.realpath
 
-    def refuse(self: Path, *args: Any, **kwargs: Any) -> Path:
-        if self == root:
+    def refuse(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if os.fspath(path) == str(root):
             raise PermissionError(errno.EACCES, "denied")
-        return real(self, *args, **kwargs)
+        return real(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "resolve", refuse)
+    monkeypatch.setattr(os.path, "realpath", refuse)
     assert sf_main.main(["--path", str(root)]) == 2
     err = capsys.readouterr().err
     assert "unreadable (EACCES), so its files were not scanned (fail closed)" in err, err
-    assert "git could not list" not in err, err
+    assert "git could not list" not in err and "cannot list the tracked files" not in err, err
 
 
 @pytest.mark.parametrize(
@@ -4173,6 +4176,8 @@ def test_a_root_that_cannot_be_resolved_is_not_blamed_on_git(
         r"\AACME",
         r"ACME\Z",
         r"(?-m:^)ACME",
+        r"ACME\s*+$",
+        r"(?>ACME\s*)$",
     ],
 )
 def test_the_prefilter_keeps_every_run_a_detector_matches_in(
@@ -4183,6 +4188,7 @@ def test_the_prefilter_keeps_every_run_a_detector_matches_in(
     run at a time (``_edge_safe``)."""
     monkeypatch.setattr(sf, "FORBIDDEN", [(re.compile(pattern), "customer name (ACME)")])
     runs = ["ACME", "x ACME", "ACME y", "zz ACME zz", "plain words", "ACMEX", " ACME"]
+    runs += ["a much longer leading run ACME", "short run"]
     expected = {r for r in runs if re.search(pattern, r)}
     width, probes = sf._probes()
     assert probes is not None and width >= 1
@@ -4221,3 +4227,139 @@ def test_a_utf32_run_that_starts_in_a_skipped_chunk_is_still_whole(
     p = tmp_path / "split32.bin"
     p.write_bytes(head + "CME ".encode("utf-32-le") + filler * 12)
     assert sf.scan_file(p) == [f"{p.as_posix()}:0: customer name (ACME)"]
+
+
+def test_an_allowlisted_line_does_not_excuse_its_token_elsewhere_in_the_bytes(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An allowlisted line excuses a byte reading's finding only in a run that is part of that line,
+    so a UTF-16 tail behind a UTF-8 head that names the same token is still a hit."""
+    line = "vetted contact ACME sample"
+    monkeypatch.setattr(sf, "ALLOWLIST", [re.compile(re.escape(line))])
+    p = tmp_path / "mixed.txt"
+    p.write_bytes(
+        f"{line}\n".encode() + b"x" * 5000 + b"\x00\n" + "leaked ACME here\n".encode("utf-16-le")
+    )
+    assert sf.scan_file(p) == [f"{p.as_posix()}:0: customer name (ACME)"]
+    # The control: without the tail the vetted line is all there is, and the file is clean.
+    p.write_bytes(f"{line}\n".encode() + b"x" * 5000 + b"\x00\n")
+    assert sf.scan_file(p) == []
+
+
+def test_a_long_run_at_a_chunk_end_is_found_in_one_pass(sf, tmp_path: Path) -> None:
+    """The run still open at a chunk's end was found with a search that restarted at every
+    character of it, so a long line just before the chunk end cost its length squared."""
+    p = tmp_path / "long-line.dat"
+    p.write_bytes(
+        b"\x00\n" + b"y" * (sf._CHUNK_BYTES - 60_010) + b"\n" + b"z" * 60_000 + b"\nend\n"
+    )
+    started = time.perf_counter()
+    assert sf.scan_file(p) == []
+    assert time.perf_counter() - started < 10
+
+
+def test_a_dash_a_detector_binds_with_is_kept_in_a_wide_reading(sf, tmp_path: Path) -> None:
+    """A wide reading's runs end at a character it does not keep, and an em dash is one the record
+    detector binds an identifier to its verdict with, so it is kept and the pair stays one run."""
+    pair = ".".join(("1", "2", "3")) + f" {chr(0x2014)} " + "pass"
+    p = tmp_path / "record.dat"
+    p.write_bytes(b"x" * 5000 + b"\x00\n" + f"{pair}\n".encode("utf-16-le"))
+    assert sf.scan_file(p) == [
+        f"{p.as_posix()}:0: security-record content (requirement id beside a verdict)"
+    ]
+
+
+def test_every_character_a_structural_detector_names_is_kept_by_a_wide_reading(sf) -> None:
+    """A character a detector needs that a wide reading drops splits what the detector would have
+    matched into two runs, so no detector can see it in UTF-16 or UTF-32 bytes."""
+    keep = re.compile(f"[{sf._WIDE_RUN}]")
+    named: list[int] = []
+
+    def walk(seq: Any) -> None:
+        for op, arg in seq:
+            if op == sf._sre_constants.LITERAL:
+                named.append(arg)
+            elif op == sf._sre_constants.IN:
+                for item, value in arg:
+                    if item == sf._sre_constants.LITERAL:
+                        named.append(value)
+            for child in sf._children(op, arg) or ():
+                walk(child)
+
+    for pat in (sf._IPV4, sf._HOME_PATH, sf._ARTIFACT_URL, sf._ESTATE_ID_SHAPE, *sf._RECORD_PAIR):
+        walk(sf._sre_parser.parse(pat.pattern, pat.flags))
+    for slug in sf._WORKTREE_SLUG_DETECTORS:
+        walk(sf._sre_parser.parse(slug.pattern, slug.flags))
+    assert 0x2014 in named, "the positive control: the record detector names an em dash"
+    assert [hex(c) for c in named if c > 0x7E and not keep.match(chr(c))] == []
+
+
+def test_a_vetted_digest_reads_crlf_as_lf(sf) -> None:
+    """git can check a file with a NUL past its binary sniff out with either line ending, so the
+    digest a vetted entry holds reads every CRLF as LF, across a chunk's edge too."""
+    lf, crlf = sf._LfDigest(), sf._LfDigest()
+    lf.update(b"a\nb\n\x00c\rd\n")
+    for piece in (b"a\r", b"\nb\r\n\x00", b"c\rd\r", b"\n"):
+        crlf.update(piece)
+    assert lf.hexdigest() == crlf.hexdigest()
+    assert lf.hexdigest() == hashlib.sha256(b"a\nb\n\x00c\rd\n").hexdigest()
+
+
+def test_a_utf8_mark_does_not_stop_an_allowlisted_first_line_without_a_nul(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The mark is dropped whether or not a NUL is elsewhere in the file, so one entry excuses the
+    first line in both, rather than only in the file that happens to hold a NUL."""
+    line = "vetted contact ACME sample"
+    p = tmp_path / "marked.txt"
+    p.write_bytes(codecs.BOM_UTF8 + f"{line}\nfine\n".encode())
+    assert sf.scan_file(p) == [f"{p.as_posix()}:1: customer name (ACME)"]
+    monkeypatch.setattr(sf, "ALLOWLIST", [re.compile(re.escape(line))])
+    assert sf.scan_file(p) == []
+
+
+def test_a_vetted_entry_matches_a_file_named_alone_on_the_command_line(
+    sf_main, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An entry names a path from the top of the work tree. A file named alone after --path is named
+    by its bare name, so the entry is matched against the end of where it sits too."""
+    dll = tmp_path / "tree" / "lib" / "native.dll"
+    dll.parent.mkdir(parents=True)
+    dll.write_bytes(_pe_with_a_version())
+    digest = hashlib.sha256(dll.read_bytes()).hexdigest()
+    monkeypatch.setattr(sf_main, "BINARY_ALLOWLIST", {"lib/native.dll": frozenset({digest})})
+    hits, state = sf_main._scan_file(dll, "native.dll", where=sf_main._locations(dll))
+    assert hits == [] and state == "unread"
+    # The control: an entry for another path with the same digest does not vet it.
+    monkeypatch.setattr(sf_main, "BINARY_ALLOWLIST", {"other/native.dll": frozenset({digest})})
+    hits, _ = sf_main._scan_file(dll, "native.dll", where=sf_main._locations(dll))
+    assert hits == ["native.dll:0: routable IP address"]
+
+
+def test_the_probes_are_worked_out_once_per_set_of_detectors(
+    sf, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tree of binaries asks for the probes once a file; they depend only on the detectors."""
+    first = sf._probes()
+    assert sf._probes() is first
+    monkeypatch.setattr(sf, "FORBIDDEN", [*sf.FORBIDDEN, (re.compile(r"\bZORP\b"), "x (ZORP)")])
+    assert sf._probes() is not first
+
+
+def test_a_nul_file_is_read_in_one_pass_whatever_its_readings(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The byte readings, and the digest a vetted entry is matched with, share one pass over the
+    file, where each reading used to open and read it again."""
+    p = tmp_path / "blob.bin"
+    p.write_bytes(b"\x00\x01\x02 contact ACME 203.0.113.9 " * 50_000)
+    opened: list[str] = []
+    real = Path.open
+
+    def counted(self: Path, *args: Any, **kwargs: Any) -> Any:
+        opened.append(self.name)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counted)
+    assert sf.scan_file(p) == [f"{p.as_posix()}:0: customer name (ACME)"]
+    assert opened == ["blob.bin", "blob.bin"], opened
