@@ -151,9 +151,10 @@ RUN apt-get update \
 # keeps 0700. In the container, read that certificate as uid 10001, which `docker exec` uses by
 # default. ROOT IS NOT KEPT OUT: it can enter, or change the mode or owner, with any one of at least
 # CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_CHOWN or CAP_SETUID; the shipped compose
-# file and Kubernetes manifests drop all capabilities. An engine run as any uid but
-# 10001 can no longer reach anything below this directory, a volume mounted there included, such as
-# the log-spool emptyDir docker/k8s/ha-postgres.yaml mounts with nothing at this path itself.
+# file and Kubernetes manifests drop all capabilities. An engine run as any unprivileged uid other
+# than 10001 can no longer reach anything below this directory, a volume mounted there included,
+# such as the log-spool emptyDir docker/k8s/ha-postgres.yaml mounts with nothing at this path
+# itself.
 RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin mefor \
  && mkdir -p /var/lib/mefor /config \
  && chown -R 10001:10001 /var/lib/mefor \

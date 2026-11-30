@@ -6,9 +6,9 @@
 # ci/locks/release-tools.lock (the hash-pinned build frontend for the builder stage). This file is a
 # DENYLIST: only the patterns listed below are excluded (PHI, secrets, dev tooling, the GUI harness).
 # Any other file under a copied tree, such as messagefoundry/, still reaches the build context, and
-# other top-level files can reach the daemon, for example when a client sends the whole context. A
-# new secret or store file shape needs its own pattern here. A `COPY . .` would bake in every file
-# no pattern excludes, so COPY named paths only.
+# any other file no pattern excludes, at any depth, can reach the daemon, for example when a client
+# sends the whole context. A new secret or store file shape needs its own pattern here. A `COPY . .`
+# would bake in every file no pattern excludes, so COPY named paths only.
 
 # VCS / editor / caches
 **/.git
