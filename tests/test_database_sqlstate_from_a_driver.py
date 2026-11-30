@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import pathlib
 import sqlite3
 import sys
 import types
@@ -24,8 +25,8 @@ from typing import Any
 
 import pytest
 
+from messagefoundry import redaction
 from messagefoundry.redaction import (
-    _SQLSTATE_IN_ARGS_DRIVERS,
     UNDER_A_DRIVER_ERROR,
     driver_sqlstate_of,
     safe_exc,
@@ -33,7 +34,7 @@ from messagefoundry.redaction import (
 )
 from messagefoundry.transports import database
 from messagefoundry.transports.base import DeliveryError, NegativeAckError
-from tests._fake_dbapi_driver import DriverError
+from tests._fake_dbapi_driver import SQLSTATE_IN_ARGS_STAND_INS, DriverError
 from tests._odbc_cancel_fakes import RawConn, never
 from tests.test_backlog2394_database_gate import _aioodbc_serving, _destination, _Rig
 from tests.test_backlog5010_database_gate_discard import _WakingPool
@@ -819,9 +820,9 @@ async def test_a_shaped_hyt00_setter_failure_discards_and_retries(
 def _driver_class(
     monkeypatch: pytest.MonkeyPatch, module: str, attrs: dict[str, object]
 ) -> type[Exception]:
-    """An error class from ``module``, a driver's. A driver not installed here gets a stand-in
-    package declaring the DB-API ``apilevel`` each declares; an imported one, such as the test
-    stand-in's package or a real pyodbc, is left as it is."""
+    """An error class from ``module``, a driver's. A package not yet imported gets a stand-in
+    declaring the DB-API ``apilevel`` each driver declares; an imported one, such as the test
+    stand-in's or a real pyodbc, is left as it is."""
     top = module.split(".")[0]
     if top not in sys.modules:
         package = types.ModuleType(top)
@@ -847,22 +848,42 @@ _MESSAGE_IN_ARGS_SHAPES = [
     pytest.param("pyodbcx", {}, id="lookalike of pyodbc"),
 ]
 
-#: The drivers in ``_SQLSTATE_IN_ARGS_DRIVERS``, each as the module its error class names, and a
-#: module under each. pyodbc builds an error from an ODBC diagnostic with the arguments
-#: ``(sqlstate, message)``; the test stand-in (``tests._fake_dbapi_driver``) copies that shape.
-_SQLSTATE_IN_ARGS_MODULES = ["pyodbc", "tests._fake_dbapi_driver"]
+#: The real drivers in ``_SQLSTATE_IN_ARGS_DRIVERS`` as shipped, each as the module its error class
+#: names. pyodbc builds an error from an ODBC diagnostic with the arguments ``(sqlstate, message)``.
+_SQLSTATE_IN_ARGS_MODULES = ["pyodbc"]
 
 
 def test_every_listed_driver_has_a_shape_here() -> None:
     """The allow-list and :func:`test_a_listed_driver_still_names_its_args_sqlstate`, which runs
-    on every module here, stay one fact: a module added to ``_SQLSTATE_IN_ARGS_DRIVERS`` with no
-    run here fails, and so does one dropped from it."""
-    assert set(_SQLSTATE_IN_ARGS_MODULES) == _SQLSTATE_IN_ARGS_DRIVERS
-    assert DriverError.__module__ == "tests._fake_dbapi_driver"
+    on every module here and every test stand-in, stay one fact: a module added to
+    ``_SQLSTATE_IN_ARGS_DRIVERS`` with no run here fails, and so does one dropped from it. The
+    list a test sees holds the stand-ins too (``tests/conftest.py``)."""
+    assert (
+        set(_SQLSTATE_IN_ARGS_MODULES) | SQLSTATE_IN_ARGS_STAND_INS
+        == redaction._SQLSTATE_IN_ARGS_DRIVERS
+    )
+    assert DriverError.__module__ in SQLSTATE_IN_ARGS_STAND_INS
+
+
+def test_the_shipped_allow_list_names_only_real_drivers() -> None:
+    """The stand-ins are added by the test suite, never shipped: read the module's own source."""
+    source = pathlib.Path(redaction.__file__).read_text(encoding="utf-8")
+    assert '_SQLSTATE_IN_ARGS_DRIVERS = frozenset({"pyodbc"})' in source
+
+
+def test_a_real_pyodbc_error_is_on_the_allow_list() -> None:
+    """Control where pyodbc is installed: its errors' module is the one the list names. A pyodbc
+    whose errors named another module would have every SQL Server state withheld."""
+    pyodbc = pytest.importorskip("pyodbc")
+    exc = pyodbc.IntegrityError("23000", f"duplicate key ({_VALUE})")
+    assert redaction.args_hold_a_sqlstate(exc)
+    assert driver_sqlstate_of(exc) == "23000"
 
 
 @pytest.mark.parametrize("under", [False, True], ids=["module", "under it"])
-@pytest.mark.parametrize("module", _SQLSTATE_IN_ARGS_MODULES)
+@pytest.mark.parametrize(
+    "module", [*_SQLSTATE_IN_ARGS_MODULES, *sorted(SQLSTATE_IN_ARGS_STAND_INS)]
+)
 def test_a_listed_driver_still_names_its_args_sqlstate(
     monkeypatch: pytest.MonkeyPatch, module: str, under: bool
 ) -> None:
@@ -871,18 +892,31 @@ def test_a_listed_driver_still_names_its_args_sqlstate(
     make = _driver_class(monkeypatch, f"{module}.errors" if under else module, {})
     exc = _raised(make("23505", f"duplicate key ({_VALUE})"))
     assert driver_sqlstate_of(exc) == "23505"
-    assert "[23505] [driver message withheld]" in safe_traceback((type(exc), exc, None))
+    traceback_text = safe_traceback((type(exc), exc, None))
+    assert "[23505] [driver message withheld]" in traceback_text
+    assert _VALUE not in traceback_text
     assert database._shown_state("23505", exc) == "23505"
     assert database._safe_db_error(exc) == "_FakeDriverErr [23505]"
 
 
-def test_the_test_stand_in_still_names_its_args_sqlstate() -> None:
-    """Control: the engine's test stand-in for pyodbc's error names its ``args[0]`` SQLSTATE."""
-    exc = _raised(DriverError("23505", f"duplicate key ({_VALUE})"))
-    assert driver_sqlstate_of(exc) == "23505"
-    assert "[23505] [driver message withheld]" in safe_traceback((type(exc), exc, None))
-    assert database._shown_state("23505", exc) == "23505"
-    assert database._safe_db_error(exc) == "DriverError [23505]"
+def test_a_str_subclass_module_name_is_not_listed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A class whose ``__module__`` is a ``str`` subclass equal to anything is not taken as a
+    listed driver's: its name is compared by ``str``'s own methods on an exact ``str`` only."""
+
+    class _Agreeing(str):
+        def __eq__(self, other: object) -> bool:
+            return True
+
+        def startswith(self, *args: Any, **kwargs: Any) -> bool:
+            return True
+
+        __hash__ = str.__hash__
+
+    make = _driver_class(monkeypatch, "synthetic_unlisted_driver", {})
+    make.__module__ = _Agreeing("synthetic_unlisted_driver")
+    exc = _raised(make(_VALUE))
+    assert not redaction.args_hold_a_sqlstate(exc)
+    assert driver_sqlstate_of(exc) is None
 
 
 def test_an_unknown_driver_names_no_sqlstate_from_its_args(
@@ -927,7 +961,9 @@ def test_an_unlisted_drivers_sqlstate_attribute_is_still_read(
         _driver_class(monkeypatch, module, {"sqlstate": "23505"})(f"duplicate key ({_VALUE})")
     )
     assert driver_sqlstate_of(exc) == "23505"
-    assert "[23505] [driver message withheld]" in safe_traceback((type(exc), exc, None))
+    traceback_text = safe_traceback((type(exc), exc, None))
+    assert "[23505] [driver message withheld]" in traceback_text
+    assert _VALUE not in traceback_text
     assert database._shown_state(database._log_sqlstate(exc), exc) == "23505"
     assert database._safe_db_error(exc) == "_FakeDriverErr [23505]"
     assert str(database._send_refusal("23505", exc)) == "database rejected the statement [23505]"

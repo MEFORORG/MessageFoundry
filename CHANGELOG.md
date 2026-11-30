@@ -17,12 +17,13 @@ All notable changes to MessageFoundry are documented here. The format follows
   SQLSTATE when it had five letters or digits, unless the driver was asyncpg, known to put its
   message there. Any other such driver, at least one the engine was never checked against, would
   print an identifier from its message as a state. That is now the other way round: only an
-  error of pyodbc's is read that way, not one of another driver's class built on it. Any other driver's error names a state
-  only from its own `sqlstate` attribute. Otherwise it names none, in at least the connector's
-  error text and `code`, which reads `db`, the stored `last_error`, log lines and traceback lines,
-  which read, for example, `[SQLSTATE withheld]` or `[driver message withheld]`. Retry and
-  dead-letter decisions are unchanged. The server store's own SQLSTATE reader is unchanged. To
-  find a state withheld from another driver's error, read the database server's own error log.
+  error of pyodbc's is read that way, and not one of another driver's class built on it. A class
+  from a module that is no driver's, such as a wrapper library's, that inherits pyodbc's error is
+  still read as pyodbc's. Any other driver's error names a state only from its own `sqlstate`
+  attribute. Otherwise it names none, in at least the connector's error text and `code`, which
+  reads `db`, the stored `last_error`, log lines and traceback lines. Retry and dead-letter
+  decisions are unchanged. The server store's own SQLSTATE reader is unchanged. To find a state
+  withheld from another driver's error, read the database server's own error log.
   (`BACKLOG #1661`)
 
 ## [0.5.3] — 2026-11-27 — Early Access

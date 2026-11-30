@@ -3625,35 +3625,34 @@ def _a_driver_class(kind: type) -> bool:
 
 
 #: Driver modules whose error holds its SQLSTATE in ``args[0]`` whenever ``args[0]`` reads like
-#: one, the only errors whose ``args[0]`` :func:`driver_sqlstate_of` and the DATABASE connector's
-#: ``_shown_state`` name as a state (vault BACKLOG #1661, #8353 item 2). An ALLOW-list, so it
-#: fails closed: an error from any other driver, such as asyncpg, psycopg, psycopg2, duckdb or one
-#: never read here, names a state only from its own ``sqlstate`` attribute, and with none its line
-#: reads ``[driver message withheld]``, since its ``args[0]`` may be its message, and a message of
-#: five letters or digits, such as an identifier, would read as a state. The class matched is the
-#: first of the error's MRO that is a driver's (:func:`raised_by_a_driver`'s class test), by its
-#: module, a listed name or one under it. So another driver's class that inherits pyodbc's is not
-#: trusted with this shape. That is a bound: a subclass of a listed class from a module that is no
-#: driver's, such as a wrapper library's, is matched by the listed class it inherits.
+#: one, the only drivers whose ``args[0]`` :func:`driver_sqlstate_of` and the DATABASE connector's
+#: ``_shown_state`` may name as a state, each by its own further rules (vault BACKLOG #1661, #8353
+#: item 2). An ALLOW-list, so it fails closed: an error from any other driver, such as asyncpg,
+#: psycopg, psycopg2, duckdb or one never read here, names a state only from its own ``sqlstate``
+#: attribute, and with none its line reads ``[driver message withheld]``, since its ``args[0]``
+#: may be its message, and a message of five letters or digits, such as an identifier, would read
+#: as a state. :func:`args_hold_a_sqlstate` says which class of an error is matched.
 #:
 #: ``pyodbc``, read from its source: an error built from an ODBC diagnostic has the arguments
 #: ``(sqlstate, message)``, the shape ``store/sqlserver.py`` reads too. pyodbc's own errors, raised
 #: without a diagnostic, put a fixed pyodbc sentence first, as ``(message, sqlstate)`` or
-#: ``(message,)``. Such a sentence does not read as a SQLSTATE, so their state is not named. aioodbc
-#: is not listed: it defines no error class of its own, and re-raises pyodbc's.
-#: ``tests._fake_dbapi_driver`` is the engine's test stand-in for pyodbc's error, matched by its
-#: full name. The connector still CLASSIFIES any error by the shape of ``args[0]``, and the store's
-#: ``driver_sqlstate`` does not read this list, as :func:`args_hold_a_sqlstate` says. SQLite is
-#: tested apart (:func:`is_a_sqlite_error`).
-_SQLSTATE_IN_ARGS_DRIVERS = frozenset({"pyodbc", "tests._fake_dbapi_driver"})
-#: :data:`_SQLSTATE_IN_ARGS_DRIVERS` as the prefixes of the modules under each.
-_SQLSTATE_IN_ARGS_PREFIXES = tuple(f"{name}." for name in sorted(_SQLSTATE_IN_ARGS_DRIVERS))
+#: ``(message,)``. Such a sentence does not read as a SQLSTATE, so no state is named for them.
+#: aioodbc is not listed: it defines no error class of its own, and re-raises pyodbc's. The test
+#: suite adds its own stand-ins for pyodbc's error for each test (``tests/conftest.py``). The
+#: connector still CLASSIFIES any error by the shape of ``args[0]``, and the store's
+#: ``driver_sqlstate`` does not read this list. SQLite is tested apart
+#: (:func:`is_a_sqlite_error`).
+_SQLSTATE_IN_ARGS_DRIVERS = frozenset({"pyodbc"})
 
 
 def args_hold_a_sqlstate(exc: BaseException) -> bool:
-    """Whether the first driver's class of ``exc``'s MRO is from a module in
-    :data:`_SQLSTATE_IN_ARGS_DRIVERS`, or under one, so its ``args[0]`` is its SQLSTATE when it
-    reads like one; that list says which class that is. Only for such an error does
+    """Whether the first class of ``exc``'s MRO that is a driver's (:func:`raised_by_a_driver`'s
+    class test) is from a module in :data:`_SQLSTATE_IN_ARGS_DRIVERS`, or under one, so its
+    ``args[0]`` is its SQLSTATE when it reads like one. So another driver's class built on
+    pyodbc's is not trusted with that shape. That is a bound: a subclass of a listed class from a
+    module that is no driver's, such as a wrapper library's, is matched by the listed class it
+    inherits. The module's name is matched only when it is an exact ``str``, by ``str``'s own
+    methods, so a ``str`` subclass cannot say it is listed. Only for such an error does
     :func:`driver_sqlstate_of`, the traceback line's reader, read a state from ``args[0]``; for
     any other, the DATABASE connector's ``_shown_state`` names a state only from the error's own
     ``sqlstate`` attribute, as a copy of its data (:func:`sqlstate_text`), and only when that
@@ -3665,8 +3664,9 @@ def args_hold_a_sqlstate(exc: BaseException) -> bool:
         for kind in type(exc).__mro__:
             if _a_driver_class(kind):
                 name = kind.__module__
-                return name in _SQLSTATE_IN_ARGS_DRIVERS or name.startswith(
-                    _SQLSTATE_IN_ARGS_PREFIXES
+                return type(name) is str and any(
+                    str.__eq__(name, listed) is True or str.startswith(name, f"{listed}.")
+                    for listed in _SQLSTATE_IN_ARGS_DRIVERS
                 )
         return False
     except Exception:  # noqa: BLE001 - an unreadable class names no state, as the docstring says
