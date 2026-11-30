@@ -160,7 +160,7 @@ def _safe_json(body: bytes | None) -> object:
     reply that is the correct answer, not a fallback: the engine's ``/health`` is a few hundred
     bytes, so whatever sent a megabyte is some other server. An encoded reply is FOREIGN because
     the engine compresses nothing; a real engine behind a proxy that ignores ``Accept-Encoding:
-    identity`` would also read FOREIGN, and nothing is logged for it.
+    identity`` would also read FOREIGN, so :func:`_get_bounded` logs a line naming that cause.
     """
     if body is None:
         return None
@@ -174,13 +174,39 @@ def _has_encoded_body(response: httpx.Response) -> bool:
     """Whether ``response`` may carry a content-encoded body (BACKLOG #1577): a ``Content-Encoding``
     other than ``identity``, on a reply that can have a body at all. A copy of ``apiclient``'s
     ``_has_encoded_body``, kept so the tray does not import that module and its pydantic models;
-    a test pins the two together."""
+    a test pins the two together. ``Content-Length: 0`` is bodiless only with no
+    ``Transfer-Encoding`` beside it, for the reason the apiclient's copy gives."""
     if response.request.method == "HEAD" or response.status_code < 200:
         return False
-    if response.status_code in (204, 304) or response.headers.get("content-length") == "0":
+    if response.status_code in (204, 304):
+        return False
+    if (
+        response.headers.get("content-length") == "0"
+        and "transfer-encoding" not in response.headers
+    ):
         return False
     codings = response.headers.get_list("content-encoding", split_commas=True)
     return any(c.strip().lower() not in ("", "identity") for c in codings)
+
+
+#: Whether this process has already warned about an encoded reply. The poller probes every few
+#: seconds, so a warning per probe would rotate the earlier records out of the small ``tray.log``;
+#: the first goes at WARNING and the rest at DEBUG. Unlocked: a race costs one extra warning.
+_encoded_reply_warned = False
+
+
+def _log_encoded_reply(path: str) -> None:
+    """Log one line naming why a probe reply was discarded (BACKLOG #1577). ``path`` is the probe's
+    own fixed path; the reply's headers and body are the responder's text and are not logged."""
+    global _encoded_reply_warned
+    level = logging.DEBUG if _encoded_reply_warned else logging.WARNING
+    _encoded_reply_warned = True
+    log.log(
+        level,
+        "tray probe GET %s: discarded a content-encoded reply unread; the engine compresses "
+        "nothing, so look for a proxy in front of it that ignores Accept-Encoding: identity",
+        path,
+    )
 
 
 def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
@@ -217,6 +243,7 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
     try:
         if _has_encoded_body(response):
             # Discarded unread, as an oversized body is: the engine compresses nothing.
+            _log_encoded_reply(path)
             return response.status_code, None
         chunks: list[bytes] = []
         total = 0

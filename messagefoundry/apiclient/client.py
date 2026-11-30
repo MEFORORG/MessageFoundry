@@ -247,13 +247,37 @@ def _has_encoded_body(response: httpx.Response) -> bool:
     other than ``identity``, on a reply that can have a body at all. A ``HEAD`` reply, a 1xx, 204
     or 304 status and a ``Content-Length: 0`` reply have none, so a coding named on one inflates
     nothing, as ``transports/bounded_read`` also judges. ``tray/probe.py`` keeps its own copy, so
-    the tray does not import this module and its pydantic models; a test pins the two together."""
+    the tray does not import this module and its pydantic models; a test pins the two together.
+
+    ``Content-Length: 0`` counts as bodiless only with no ``Transfer-Encoding`` beside it. h11 frames
+    a reply by ``Transfer-Encoding`` first, so ``Content-Length: 0`` plus ``chunked`` still carries a
+    chunked body, and one small gzip chunk there would inflate past the ceiling unseen. HEAD, 1xx,
+    204 and 304 need no such test: h11 reads no body for them whatever the headers say."""
     if response.request.method == "HEAD" or response.status_code < 200:
         return False
-    if response.status_code in (204, 304) or response.headers.get("content-length") == "0":
+    if response.status_code in (204, 304):
+        return False
+    if (
+        response.headers.get("content-length") == "0"
+        and "transfer-encoding" not in response.headers
+    ):
         return False
     codings = response.headers.get_list("content-encoding", split_commas=True)
     return any(c.strip().lower() not in ("", "identity") for c in codings)
+
+
+def _asks_for_elevation(response: httpx.Response) -> bool:
+    """Whether ``response`` is a 403 that ``_request`` answers by prompting rather than raising: it
+    names MFA, a step-up, or a step-up at the identity provider. Read from headers alone, so an
+    encoded body need not be read to decide (BACKLOG #1577)."""
+    if response.status_code != 403:
+        return False
+    headers = response.headers
+    return bool(
+        headers.get("X-MFA-Required")
+        or headers.get("X-Step-Up-Required")
+        or headers.get(STEP_UP_VIA_HEADER) == STEP_UP_VIA_IDP
+    )
 
 
 def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
@@ -271,6 +295,9 @@ def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
     that encoding a network chunk at a time, so one small compressed chunk could inflate past the
     ceiling before the running total saw it. The engine's API compresses nothing, so the refusal
     costs it no reply. With no encoding, ``iter_bytes`` passes the wire bytes through unchanged.
+    One encoded reply is not refused: a 403 that asks for MFA or step-up (see
+    :func:`_asks_for_elevation`) comes back with its headers and an empty body, its own body left
+    unread, so ``_request`` can still prompt when a proxy compressed it.
 
     **Why a replacement object rather than the original.** httpx has no public way to hand a
     streaming response a body you read yourself, and reaching into ``_content`` would pin this client
@@ -282,26 +309,31 @@ def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
     body under the bound, body over it, read error mid-stream. Leaking it instead would exhaust the
     pool under the console's repeating background poll, which fails as a hang rather than as an error.
     """
+    chunks: list[bytes] = []
     try:
         if _has_encoded_body(streaming):
-            # The header's value is not echoed: it is the responder's text, not ours.
-            raise ApiError(
-                "engine reply is content-encoded; this client asks for identity and refuses an "
-                "encoded body, whose decoded size it could not bound. The engine compresses "
-                "nothing, so look for a proxy in front of it that ignores Accept-Encoding: identity",
-                status=streaming.status_code,
-            )
-        chunks: list[bytes] = []
-        total = 0
-        for chunk in streaming.iter_bytes():
-            total += len(chunk)
-            if total > limit:
+            if not _asks_for_elevation(streaming):
+                # The header's value is not echoed: it is the responder's text, not ours.
                 raise ApiError(
-                    f"engine reply is over the {limit}-byte response limit; "
-                    "refusing to buffer the rest",
+                    "engine reply is content-encoded; this client asks for identity and refuses an "
+                    "encoded body, whose decoded size it could not bound. The engine compresses "
+                    "nothing, so look for a proxy in front of it that ignores Accept-Encoding: "
+                    "identity",
                     status=streaming.status_code,
                 )
-            chunks.append(chunk)
+            # Left unread and returned with an empty body. Its headers are all `_request` reads to
+            # prompt for MFA or step-up, so a 403 a proxy compressed still prompts.
+        else:
+            total = 0
+            for chunk in streaming.iter_bytes():
+                total += len(chunk)
+                if total > limit:
+                    raise ApiError(
+                        f"engine reply is over the {limit}-byte response limit; "
+                        "refusing to buffer the rest",
+                        status=streaming.status_code,
+                    )
+                chunks.append(chunk)
     finally:
         streaming.close()
     headers = [
