@@ -893,7 +893,8 @@ async def test_a_key_move_with_a_lapse_ends_the_session(
     in-queue read then ended the lapsed session with ``auth.temp_password_expired``, so the lapse
     is asked before a key move is refused. RED when: the key move answers ``session_lost`` and
     leaves the lapsed session live. ``control`` has no lapse: the key move is refused as
-    ``session_lost`` and the session stays live."""
+    ``session_lost`` and, since BACKLOG #8242 item 1, ends the session too, with no
+    ``auth.temp_password_expired`` row."""
     e = await _enrolled_directory_session(store, monkeypatch)
     real_roles_lost = e.service._directory_roles_lost
     real_lapsed = e.service._credential_lapsed
@@ -922,8 +923,54 @@ async def test_a_key_move_with_a_lapse_ends_the_session(
         assert not await _live_session(store, e.token), "the lapsed session was not ended"
     else:
         assert expired == []
-        assert await _live_session(store, e.token)
+        assert not await _live_session(store, e.token), "the key move left the session live"
         assert await _audited_mfa_failures(store) == [{"reason": "session_lost"}]
+
+
+@pytest.mark.parametrize("revoke", ["lands", "refused"])
+async def test_a_key_move_refused_as_a_lost_session_ends_the_session(
+    store: MessageStore,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    revoke: str,
+) -> None:
+    """BACKLOG #8242 item 1. A key move after the directory check's role test answers
+    ``session_lost``, which the route answers with a 401 so the browser drops the cookie. The
+    server session is ended with it, so the token no longer authenticates. RED when: the session
+    is left live, as on main. ``refused`` is the store refusing that revoke: still ``session_lost``
+    with its row, the refusal logged by class, never raised."""
+    e = await _enrolled_directory_session(store, monkeypatch)
+    real_roles_lost = e.service._directory_roles_lost
+
+    async def _roles_lost(*args: Any, **kwargs: Any) -> str | None:
+        assert await store.set_user_username(
+            e.user_id, "jdoe-renamed", expected_username="jdoe", audits=()
+        )
+        return await real_roles_lost(*args, **kwargs)
+
+    monkeypatch.setattr(e.service, "_directory_roles_lost", _roles_lost)
+    if revoke == "refused":
+
+        async def _refused(token_hash: str, **kwargs: Any) -> None:
+            raise OSError("synthetic connection reset")
+
+        monkeypatch.setattr(store, "revoke_session", _refused)
+
+    with caplog.at_level("WARNING", logger="messagefoundry.auth.service"):
+        answer = await e.service.verify_mfa(e.token, totp.totp(e.secret, now=_T1))
+
+    assert answer.ok is False and answer.session_lost is True and answer.locked is False
+    assert await _audited_mfa_failures(store) == [{"reason": "session_lost"}]
+    assert await store.list_audit(action="auth.mfa_verified") == []
+    moved = [r for r in caplog.records if "moved account key" in r.getMessage()]
+    if revoke == "lands":
+        assert not await _live_session(store, e.token), "the key move left the session live"
+        assert await e.service.identity_for_token(e.token) is None
+        assert moved == []
+    else:
+        assert await _live_session(store, e.token)
+        assert len(moved) == 1 and "OSError" in moved[0].getMessage()
+        assert hash_token(e.token) not in moved[0].getMessage()
 
 
 async def test_a_local_rename_while_queued_rejoins_the_queue_under_the_new_name(

@@ -19008,9 +19008,12 @@ class AuthService:
                         return Elevation(locked=True)
                     if _lookup_keys(user) != _lookup_keys(vouched):
                         # The account's lookup keys moved after the role test read them (see the
-                        # comment above the lookup's call). The session may still be live, and the
-                        # token still authenticate; ``session_lost`` is the answer and the row the
-                        # dropped re-read gave when such a move raced its read.
+                        # comment above the lookup's call). ``session_lost`` is the answer and the
+                        # row the dropped re-read gave when such a move raced its read. The route
+                        # answers it with a 401 and the browser drops the cookie, so the session is
+                        # ended first (BACKLOG #8242 item 1): left live, its token would still
+                        # authenticate a request the caller was told needs a new sign-in.
+                        await self._end_key_moved_session(token)
                         await self._audit_session_lost(
                             "auth.mfa_failed", actor=user.username, client=client, phase=None
                         )
@@ -19643,6 +19646,26 @@ class AuthService:
         if phase is not None:
             lost["phase"] = phase
         await self._audit(event, actor=actor, detail=_json(lost), client=client)
+
+    async def _end_key_moved_session(self, token: str) -> None:
+        """End the session :meth:`verify_mfa` refuses as ``session_lost`` because the account's
+        lookup keys moved after the directory check's role test read them (BACKLOG #8242 item 1).
+        Best effort: a revoke the store refuses with one of :func:`_session_write_errors` is
+        logged by the error's class and the session's short ref, never a hash or a message, and
+        the answer is still ``session_lost``; that session then stays live until it lapses or is
+        revoked. Any other exception propagates."""
+        token_hash = hash_token(token)
+        try:
+            await self._store.revoke_session(token_hash)
+        except _session_write_errors() as exc:
+            _log.warning(
+                "auth: a session refused for a moved account key could not be revoked, on %s"
+                " (session %s)",
+                type(exc).__name__,
+                token_hash[:_SESSION_REF_LEN],
+            )
+            return
+        self._forget_reproof_counts((token_hash,))
 
     async def _directory_vouches_for_factor(
         self,
