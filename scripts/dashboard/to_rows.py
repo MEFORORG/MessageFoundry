@@ -229,10 +229,20 @@ def forecast_note(snap: Snapshot) -> str:
 
 
 def batch_note(snap: Snapshot) -> str:
-    saved = central(snap.detail("batch_progress").get("runbook_saved"))
-    return (
-        "Ledger rows closed across the runbook's batches, as the workbook's own last ledger sync "
-        "recorded them" + (f"; workbook saved {saved}." if saved else ".")
+    d = snap.detail("batch_progress")
+    saved = central(d.get("runbook_saved"))
+    from_rows = _whole(_dict(d.get("batches_by_source")).get("rows_tab"))
+    how = (
+        "as the workbook's own last ledger sync recorded them"
+        if not from_rows
+        else f"as the workbook's own last ledger sync recorded them, or, for {from_rows} batches "
+        f"it left blank, as the {cm.RUNBOOK_ROWS_SHEET} tab's Status records them. The seats "
+        "write that Status by hand; it is no ledger sync. A row counts closed only when its "
+        "Status begins with SHIPPED, closed, declined or superseded, so a row closed but "
+        "recorded in other words counts open"
+    )
+    return f"Ledger rows closed across the runbook's batches, {how}" + (
+        f"; workbook saved {saved}." if saved else "."
     )
 
 
@@ -307,7 +317,17 @@ def ledger_history(snap: Snapshot) -> list[dict[str, Any]]:
 
 
 #: The runbook's batch states, from not started to finished, as its Status board names them.
-BATCH_STATES = ("FREE", "IN PROGRESS", "QUIET", "NO BUILDER", "BUILT", "MERGED", "DONE")
+BATCH_STATES = (
+    "FREE",
+    "TAKEN",
+    "IN PROGRESS",
+    "QUIET",
+    "NO BUILDER",
+    "BUILT",
+    "PR OPEN",
+    "MERGED",
+    "DONE",
+)
 
 
 def _whole(value: Any) -> int | None:
@@ -426,7 +446,8 @@ def facts(weeks: int) -> list[Fact]:
             (
                 "batch_progress",
                 f"batches_{s.lower().replace(' ', '_')}",
-                s.capitalize(),
+                # "PR open", not "Pr open": the acronym keeps its case.
+                s.capitalize().replace("Pr ", "PR "),
                 _batches(s),
             )
             for s in BATCH_STATES

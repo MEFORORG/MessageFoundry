@@ -1466,6 +1466,115 @@ def test_default_runbook() -> None:
     assert cm.default_runbook({}) is None
 
 
+def _book(tabs: dict[str, list[list[str]]]) -> bytes:
+    """A workbook of inline-string tabs, in order, each given as rows of cell text."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        sheets = "".join(
+            f'<sheet name="{name}" sheetId="{i}" r:id="rId{i}"/>'
+            for i, name in enumerate(tabs, start=1)
+        )
+        z.writestr(
+            "xl/workbook.xml",
+            f'<workbook xmlns="{_MAIN}" xmlns:r="{_RELS}"><sheets>{sheets}</sheets></workbook>',
+        )
+        rels = "".join(
+            f'<Relationship Id="rId{i}" Type="x" Target="worksheets/sheet{i}.xml"/>'
+            for i in range(1, len(tabs) + 1)
+        )
+        z.writestr(
+            "xl/_rels/workbook.xml.rels", f'<Relationships xmlns="{_PKG}">{rels}</Relationships>'
+        )
+        for i, rows in enumerate(tabs.values(), start=1):
+            body = "".join(
+                f'<row r="{r}">'
+                + "".join(_inline(f"{chr(65 + c)}{r}", text) for c, text in enumerate(row) if text)
+                + "</row>"
+                for r, row in enumerate(rows, start=1)
+            )
+            z.writestr(
+                f"xl/worksheets/sheet{i}.xml",
+                f'<worksheet xmlns="{_MAIN}"><sheetData>{body}</sheetData></worksheet>',
+            )
+    return buf.getvalue()
+
+
+#: The layout of the 2026-11-26 cut: five-digit batch numbers, the ledger-sync column present but
+#: blank in every batch, and each ledger row on the Rows tab with a free-text Status.
+_CUT_QUEUE = [
+    ["Batch", "State", "Rows (hand over)", "Ledger closed / rows", "Status"],
+    ["20001", "PR OPEN", "3", "", "PR OPEN 2026-11-27"],
+    ["20002", "FREE", "2", "", "FREE -- fresh cut 2026-11-26"],
+    ["20003", "TAKEN", "1", "", "TAKEN"],
+]
+_CUT_ROWS = [
+    ["Batch", "Row", "Priority", "Value", "Status"],
+    ["20001", "5502", "P1", "", "SHIPPED (vault 3091); engine PR 3353"],
+    ["20001", "5605", "P1", "", "Built in PR 3467, proposed SHIPPED"],
+    ["20001", "1619", "P1", "", "closed in vault PR 3091"],
+    ["20002", "4063", "P2", "", "Not started"],
+    ["20002", "4064", "P2", "", "Not started (PARTIAL in the ledger)"],
+    ["20003", "4100", "P3", "", "In progress -- Manager 440d5903"],
+]
+
+
+def _progress(tmp_path: Path, data: bytes) -> Any:
+    book = tmp_path / "runbook.xlsx"
+    book.write_bytes(data)
+    ctx = _ctx(tmp_path, _failing)
+    ctx.runbook = book
+    m = cm.Metric("batch_progress", "", "", "", "")
+    cm.c_batch_progress(ctx, m)
+    return m
+
+
+def test_batch_progress_reads_the_rows_tab_when_the_ledger_sync_column_is_blank(
+    tmp_path: Path,
+) -> None:
+    # Before the fix this layout raised "the runbook's batches hold no ledger rows".
+    m = _progress(tmp_path, _book({"Batch queue": _CUT_QUEUE, "Rows": _CUT_ROWS}))
+    assert (m.detail["rows_closed"], m.detail["rows_total"]) == (2, 6)
+    assert m.detail["batches_total"] == 3
+    assert m.detail["batches_by_state"] == {"PR OPEN": 1, "FREE": 1, "TAKEN": 1}
+    assert m.detail["rows_closed_by_state"] == {"PR OPEN": 2, "FREE": 0, "TAKEN": 0}
+    assert m.detail["rows_by_state"] == {"PR OPEN": 3, "FREE": 2, "TAKEN": 1}
+    assert m.detail["batches_by_source"] == {"ledger_sync": 0, "rows_tab": 3}
+    assert (m.value, m.status) == (cm.floor_pct(2, 6), "info")
+    assert "partial_error" not in m.detail
+
+
+def test_a_ledger_sync_count_wins_over_the_rows_tab(tmp_path: Path) -> None:
+    queue = [list(r) for r in _CUT_QUEUE]
+    queue[2][3] = "2 / 2"  # batch 20002 synced: both rows closed, whatever the Rows tab says
+    m = _progress(tmp_path, _book({"Batch queue": queue, "Rows": _CUT_ROWS}))
+    assert (m.detail["rows_closed"], m.detail["rows_total"]) == (4, 6)
+    assert m.detail["batches_by_source"] == {"ledger_sync": 1, "rows_tab": 2}
+
+
+def test_a_batch_on_neither_source_is_named_partial(tmp_path: Path) -> None:
+    queue = [*_CUT_QUEUE, ["20004", "FREE", "1", "", ""]]
+    m = _progress(tmp_path, _book({"Batch queue": queue, "Rows": _CUT_ROWS}))
+    assert m.detail["rows_total"] == 6
+    assert "1 batches carry no" in m.detail["partial_error"]
+    assert "20004" in m.detail["partial_error"]
+
+
+def test_no_rows_anywhere_says_why(tmp_path: Path) -> None:
+    with pytest.raises(cm.CollectError, match="hold no ledger rows.*no 'Rows' tab"):
+        _progress(tmp_path, _book({"Batch queue": _CUT_QUEUE}))
+    with pytest.raises(cm.CollectError, match="no longer has the columns \\['Status'\\]"):
+        _progress(tmp_path, _book({"Batch queue": _CUT_QUEUE, "Rows": [["Batch", "Row"]]}))
+
+
+def test_rows_tab_census_counts_only_a_status_that_begins_closed() -> None:
+    got = cm.rows_tab_census(_CUT_ROWS)
+    assert got == {"20001": (2, 3), "20002": (0, 2), "20003": (0, 1)}
+    for status in ("DECLINED by owner", "superseded by #12", "Shipped"):
+        assert cm.rows_tab_census([["Batch", "Status"], ["1", status]]) == {"1": (1, 1)}
+    for status in ("SHIPPEDX", "not CLOSED", "", "PARTIAL"):
+        assert cm.rows_tab_census([["Batch", "Status"], ["1", status]]) == {"1": (0, 1)}
+
+
 @pytest.mark.parametrize(
     "part",
     [

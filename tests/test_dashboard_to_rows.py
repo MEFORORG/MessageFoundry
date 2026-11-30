@@ -480,6 +480,29 @@ def test_batch_facts_count_an_unlisted_state_as_other() -> None:
     assert rows["batch_progress.batches_other"]["value"] == 2
 
 
+def test_batch_facts_name_the_cut_states_and_the_rows_tab_source() -> None:
+    data = {
+        "metrics": [
+            {
+                "id": "batch_progress",
+                "value": 1.0,
+                "detail": {
+                    "batches_by_state": {"FREE": 1, "PR OPEN": 2, "TAKEN": 3},
+                    "batches_by_source": {"ledger_sync": 0, "rows_tab": 6},
+                },
+            }
+        ]
+    }
+    rows = {r["id"]: r for r in tr.metric_rows(tr.Snapshot(data))}
+    assert rows["batch_progress.batches_pr_open"]["value"] == 2
+    assert rows["batch_progress.batches_pr_open"]["label"] == "PR open"
+    assert rows["batch_progress.batches_taken"]["value"] == 3
+    assert rows["batch_progress.batches_other"]["value"] == 0
+    note = rows["batch_progress"]["note"]
+    assert "for 6 batches it left blank, as the Rows tab's Status records them" in note
+    assert "it is no ledger sync" in note
+
+
 def test_series_rows_carry_the_ledger_history() -> None:
     data = {
         "weeks": ["2026-W46", "2026-W47"],
