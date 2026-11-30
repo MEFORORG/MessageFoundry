@@ -1317,8 +1317,6 @@ _CLOSED_STATUS = re.compile(
 #: Anywhere in a Status, in any case, each of these makes its row count open, history included.
 RUNBOOK_OPEN_WORDS = ("PARTIAL", "PROPOSED", "UNMERGED")
 _OPEN_STATUS = re.compile("|".join(map(re.escape, RUNBOOK_OPEN_WORDS)), re.IGNORECASE)
-#: In a Row cell, what may be a damaged row number: a digit, or the "#" of "#13" or "#REF!".
-_ROW_MARK = re.compile(r"[\d#]")
 #: A batch or row number as the workbook stores it: "436", or "436.0" from a float-typed cell.
 _WHOLE_TEXT = re.compile(r"\s*(\d+)(?:\.0*)?\s*")
 
@@ -1467,10 +1465,9 @@ def _cell(row: Sequence[str], i: int) -> str:
 
 def rows_tab_census(rows: Sequence[Sequence[str]]) -> tuple[dict[str, tuple[int, int]], int]:
     """Per batch, (rows whose Status reads closed, rows), from the ``Rows`` tab's rows, header
-    first; and how many lines have a whole-number Batch, or a digit or "#" in Row, but not a
-    whole number in both. Those may be ledger rows with a blank, a cell error or a mistyped
-    number, so they are reported, not counted. Any other line without both whole numbers is read
-    as a note. A row number on two lines is refused, since which line is current cannot be known.
+    first; and how many lines are not blank but lack a whole number in Batch, Row or both. Each
+    may be a note or a damaged ledger row, so it is reported, not counted. A row number on two
+    lines is refused, since which line is current cannot be known.
 
     The seats write that Status by hand, so this is an estimate and no ledger sync: a row counts
     closed only when its Status BEGINS with one of :data:`RUNBOOK_CLOSED_WORDS` and holds none of
@@ -1484,7 +1481,7 @@ def rows_tab_census(rows: Sequence[Sequence[str]]) -> tuple[dict[str, tuple[int,
         cells = (_cell(row, at["Batch"]), _cell(row, at["Row"]))
         batch, number = map(_number, cells)
         if batch is None or number is None:
-            if batch is not None or _ROW_MARK.search(cells[1]):
+            if any(map(str.strip, row)):
                 unnumbered += 1
             continue
         if number in seen:
@@ -1640,8 +1637,8 @@ def c_batch_progress(ctx: Context, m: Metric) -> None:
         )
     if unnumbered:
         faults.append(
-            f"{unnumbered} lines on the {RUNBOOK_ROWS_SHEET!r} tab have a whole-number Batch, or "
-            "a digit or '#' in Row, but not a whole number in both, and are not counted"
+            f"{unnumbered} lines on the {RUNBOOK_ROWS_SHEET!r} tab are not blank but lack a whole "
+            "number in Batch, Row or both, so none is counted; each may be a note or a ledger row"
         )
 
     closed = sum(got["rows_closed"].values())
