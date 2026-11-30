@@ -246,7 +246,7 @@ if ($Fleet) {
         $problems += "a session record naming another repository appeared during the scan: $($late -join '; ')"
     }
     if ($unplaceable.Count -gt 0) {
-        $problems += "$($unplaceable.Count) session record(s) could not be placed, so the roster is incomplete: $($unplaceable -join '; ')"
+        $problems += "$($unplaceable.Count) fault(s) in session records that could not be placed or fenced, so the roster is incomplete: $($unplaceable -join '; ')"
     }
     # Failed scans and scans unavailable for a reason other than an unplaceable record.
     $problems += @($scans | Where-Object { -not $_.Available -and @($_.UnplaceableFiles).Count -eq 0 } |
