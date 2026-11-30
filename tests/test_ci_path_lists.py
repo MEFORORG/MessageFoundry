@@ -296,18 +296,26 @@ def _grep(
 #: docstring), as the path that must be newly admitted and the shape every newly admitted path must
 #: have. Each list admits its own file, as every arm admitted ci.yml, where it used to live. The
 #: tooling list's new line is unanchored at the end like its siblings, so `_ci_paths.pyx` rides too.
-_ADMITTED_SINCE_THE_PIN: dict[str, tuple[str, str]] = {
-    "serverdb": (".github/ci-paths/serverdb.txt", r"^\.github/ci-paths/serverdb\.txt$"),
-    "docker": (".github/ci-paths/docker.txt", r"^\.github/ci-paths/docker\.txt$"),
-    "packaging": (".github/ci-paths/packaging.txt", r"^\.github/ci-paths/packaging\.txt$"),
-    "ide": (".github/ci-paths/ide.txt", r"^\.github/ci-paths/ide\.txt$"),
-    "tooling": ("tests/_ci_paths.py", r"^tests/_ci_paths\.py"),
+#: A later deliberate widening is a further pair. The tooling arm's uv.toml pair is BACKLOG #5641:
+#: the new-dependency gate sweeps a uv.toml beside every swept pyproject (scan_uv_toml), so a
+#: uv.toml-only edit must run the tier that holds its tests; unanchored at the end like its siblings.
+_ADMITTED_SINCE_THE_PIN: dict[str, tuple[tuple[str, str], ...]] = {
+    "serverdb": ((".github/ci-paths/serverdb.txt", r"^\.github/ci-paths/serverdb\.txt$"),),
+    "docker": ((".github/ci-paths/docker.txt", r"^\.github/ci-paths/docker\.txt$"),),
+    "packaging": ((".github/ci-paths/packaging.txt", r"^\.github/ci-paths/packaging\.txt$"),),
+    "ide": ((".github/ci-paths/ide.txt", r"^\.github/ci-paths/ide\.txt$"),),
+    "tooling": (
+        ("tests/_ci_paths.py", r"^tests/_ci_paths\.py"),
+        ("uv.toml", r"^(packaging/[^/]+/)?uv\.toml"),
+    ),
 }
 
 
 def _added_as_expected(arm: str, added: set[str]) -> bool:
-    must, shape = _ADMITTED_SINCE_THE_PIN[arm]
-    return must in added and all(re.search(shape, path) for path in added)
+    pairs = _ADMITTED_SINCE_THE_PIN[arm]
+    return all(must in added for must, _ in pairs) and all(
+        any(re.search(shape, path) for _, shape in pairs) for path in added
+    )
 
 
 @pytest.mark.parametrize("arm", sorted(_INLINE_AT_60EB058))

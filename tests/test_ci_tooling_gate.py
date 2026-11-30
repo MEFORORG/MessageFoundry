@@ -100,6 +100,14 @@ _CASES = [
         True,
         "merged over a packaging pyproject's [tool.hatch] by the gate",
     ),
+    # And a uv.toml beside any swept pyproject (scan_uv_toml), so a uv.toml-only edit, such as an
+    # added index or source, must run the tier too (BACKLOG #5641).
+    (["uv.toml"], True, "swept beside the root pyproject by the gate"),
+    (
+        ["packaging/messagefoundry-toolkit/uv.toml"],
+        True,
+        "swept beside a packaging pyproject by the gate",
+    ),
     (
         ["packaging/messagefoundry-webconsole/README.md"],
         False,
