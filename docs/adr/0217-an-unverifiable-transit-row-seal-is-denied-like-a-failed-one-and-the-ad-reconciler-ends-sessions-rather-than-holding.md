@@ -333,7 +333,8 @@ revoke the rotated session through a shielded, best-effort revoke that ends noth
 federated step-up, `complete_oidc_step_up`, also raises and withholds its token when its hard row
 raises or is cancelled. Before BACKLOG #8289 item 66 it neither dropped its grant nor revoked its
 rotated session; since that item it drops the grant in every case, and asks for the revoke only
-outside an Outage (the BACKLOG #8289 paragraph below).
+when the raise does not read as an Outage and is not a cancel (the BACKLOG #8289 item 66 paragraph
+below).
 
 The user is signed out because the rotation already retired the caller's old token, not because
 of the revoke. If the revoke fails, the rotated session stays live, but no caller holds its token.
@@ -403,6 +404,8 @@ token nobody holds. What happens to the rotated session depends on the raise:
   which is logged. The chain is walked because PostgreSQL and SQL Server append the row inside a
   transaction, where a rollback or release that fails after the `CipherError` replaces it.
 - A cancel takes the same arm, because it can land while the row's MAC call waits on an Outage.
+  So a cancel with Vault healthy, such as one from a shutdown or a dropped client, also leaves the
+  rotated session live, where the password re-auth ends it.
 - Any other raise asks the store to end the rotated session, through the shielded, best-effort
   revoke of cases (a) and (b), whether or not the row committed, which is not checked. A WARNING
   says whether that revoke landed.

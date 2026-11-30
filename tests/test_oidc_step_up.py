@@ -1928,7 +1928,10 @@ def _os_error_over(cause: BaseException) -> OSError:
     ids=["cipher-error", "seal-unavailable", "oserror-over-cipher-error", "cancelled"],
 )
 async def test_an_outage_at_the_hard_row_drops_the_grant_and_ends_no_session(
-    rsa_key: rsa.RSAPrivateKey, monkeypatch: pytest.MonkeyPatch, exc: BaseException
+    rsa_key: rsa.RSAPrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
+    exc: BaseException,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A Transit Outage at the hard ``auth.reauth`` row keeps main's result: an Outage ends nothing
     (ADR 0217). The grant minted for the rotated token is still dropped, since nobody holds that
@@ -1938,10 +1941,15 @@ async def test_an_outage_at_the_hard_row_drops_the_grant_and_ends_no_session(
     call waits on one. Each error is the test's own instance; no product code is changed."""
     store = await MessageStore.open(":memory:")
     try:
-        session = await _step_up_whose_hard_row_raises(store, rsa_key, monkeypatch, exc)
+        with caplog.at_level(logging.WARNING, logger="messagefoundry.auth.service"):
+            session = await _step_up_whose_hard_row_raises(store, rsa_key, monkeypatch, exc)
         live = await store.list_sessions(session.user_id, now=0.0)
         assert [row.token_hash != session.token_hash for row in live] == [True], (
             "an Outage at the hard row ended the rotated session, which main leaves live"
         )
+        # Nothing in this arm writes a row, so the WARNING is the only record of the live session.
+        assert [
+            r for r in caplog.records if "left the session it rotated live" in r.getMessage()
+        ], caplog.text
     finally:
         await store.close()

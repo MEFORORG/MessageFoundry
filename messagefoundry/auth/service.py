@@ -8224,10 +8224,10 @@ class AuthService:
         directory object (BACKLOG #3174); the account still exists on a re-read; and
         :meth:`_directory_roles_lost` refuses nothing (BACKLOG #2154, #3082). Then it elevates
         through :meth:`_elevated_hash`, so rotation, the MFA carry and the single-use grant follow
-        the password leg's rules exactly. Its hard ``auth.reauth`` row does not, in one case: when
-        that row raises in a Transit Outage, or is cancelled, the grant is dropped but the rotated
-        session is left live, where :meth:`reauth` asks the store to end it (BACKLOG #8289 item
-        66).
+        the password leg's rules exactly. Its hard ``auth.reauth`` row does not: when that row's
+        raise reads as an Outage by :func:`_raised_in_an_outage`'s test, or the row is cancelled,
+        the grant is dropped but the rotated session is left live, where :meth:`reauth` asks the
+        store to end it (BACKLOG #8289 item 66).
 
         Refusals are audited under the staged session's account wherever the flow names one, so they
         appear in that person's security events rather than under an anonymous actor.
@@ -8512,8 +8512,7 @@ class AuthService:
         d20261110T004916856-814db8, Q1), and when the re-auth's deferred lockout clear could not
         establish the account and asked the store to end the rotated session, whether or not that
         revoke landed, and when the password re-auth's ceremony raised after its proof and before
-        its row went in, the stamp window's opening included, not only from its stamp onward
-        (BACKLOG #5900): soft there too, so a store fault on the row does not replace the exception
+        its row went in (BACKLOG #5900): soft there too, so a store fault on the row does not replace the exception
         propagating. Hard when that re-auth finished without its row going in with a clear, whether
         no clear was due or the clear was refused or kept, so its rotated token is never handed
         back without the row. Never soft for a failed re-proof that finished."""
