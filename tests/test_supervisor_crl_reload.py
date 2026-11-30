@@ -23,7 +23,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -260,34 +260,56 @@ def test_a_shutdown_signal_cuts_the_wait_on_a_blocked_crl_pass(
 
 
 class _StopsAtOnce:
+    def __init__(self) -> None:
+        self.stopped = False
+
     async def stop(self) -> None:
-        return None
+        self.stopped = True
 
 
 @pytest.mark.parametrize(
-    "refusal",
-    [RuntimeError("set_wakeup_fd only works in main thread"), ValueError("invalid signal number")],
-    ids=["off-the-main-thread", "refused"],
+    ("loop_refusal", "fallback_refusal"),
+    [
+        ((RuntimeError, "set_wakeup_fd only works in main thread"), None),
+        ((ValueError, "invalid signal number"), None),
+        ((NotImplementedError, ""), (ValueError, "signal only works in main thread")),
+    ],
+    ids=["loop-refuses-off-the-main-thread", "loop-refuses", "fallback-refuses"],
 )
 def test_a_signal_handler_the_loop_refuses_is_logged(
-    caplog: pytest.LogCaptureFixture, refusal: Exception
+    caplog: pytest.LogCaptureFixture,
+    loop_refusal: tuple[type[Exception], str],
+    fallback_refusal: tuple[type[Exception], str] | None,
 ) -> None:
     """BACKLOG #8190 item 9: a refused shutdown-signal handler was passed over with nothing
-    logged. Each refusal is now a WARNING naming the signal (the installer BACKLOG #5894 added;
-    a loop that takes no handler at all falls back to ``signal.signal`` instead)."""
+    logged. Each refusal is now a WARNING naming the signal, whether the loop refuses or, where
+    it takes no handler at all, the ``signal.signal`` fallback does (the installer BACKLOG #5894
+    added); the runner's stop still runs."""
+    runner = _StopsAtOnce()
 
     async def main() -> None:
         loop = asyncio.get_running_loop()
 
         def refuse(sig: int, callback: Callable[[], object], *args: object) -> None:
-            raise refusal
+            raise loop_refusal[0](loop_refusal[1])
+
+        def refuse_fallback(sig: int, handler: object) -> object:
+            assert fallback_refusal is not None
+            raise fallback_refusal[0](fallback_refusal[1])
 
         loop.add_signal_handler = refuse  # type: ignore[method-assign]
-        runner: Any = _StopsAtOnce()
-        await supervisor_module._stop_crl_reload(runner, True)
+        # Patched only around the call: asyncio.run's own SIGINT handling uses signal.signal too.
+        real_signal = signal.signal
+        if fallback_refusal is not None:
+            signal.signal = refuse_fallback  # type: ignore[assignment]
+        try:
+            await supervisor_module._stop_crl_reload(cast(Any, runner), True)
+        finally:
+            signal.signal = real_signal
 
     with caplog.at_level(logging.DEBUG, logger=supervisor_module.__name__):
         asyncio.run(main())
+    assert runner.stopped, "the CRL runner's stop did not run after the refusals"
     records = [r for r in caplog.records if "no shutdown handler" in r.getMessage()]
     assert records, "no refusal was logged"
     assert {r.levelno for r in records} == {logging.WARNING}
