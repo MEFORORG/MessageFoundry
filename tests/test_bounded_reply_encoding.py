@@ -22,8 +22,8 @@ import pytest
 from messagefoundry.apiclient import ApiError, EngineClient
 from messagefoundry.apiclient import client as client_module
 from messagefoundry.tray import probe as probe_module
-from messagefoundry.tray.probe import probe_health
-from messagefoundry.tray.state import HealthProbe
+from messagefoundry.tray.probe import probe_health, probe_ui
+from messagefoundry.tray.state import HealthProbe, UiProbe
 
 _CEILING = 4096
 #: One gzip chunk of a few kilobytes that inflates to 1 MiB, 256 times the patched ceiling.
@@ -204,6 +204,8 @@ def test_apiclient_still_reads_an_identity_reply(
         ("GET", 200, "gzip; empty but chunked", True),
         ("GET", 403, "gzip; empty but chunked", True),
         ("GET", 200, "gzip; zero spelled 00", False),
+        ("GET", 200, "gzip; zero past int's digit limit", False),
+        ("GET", 200, "gzip; nonzero past int's digit limit", True),
     ],
 )
 def test_the_two_encoded_body_tests_agree(
@@ -220,6 +222,11 @@ def test_the_two_encoded_body_tests_agree(
         headers = {"content-encoding": "gzip", **_ZERO_BUT_CHUNKED}
     elif encoding == "gzip; zero spelled 00":
         headers = {"content-encoding": "gzip", "content-length": "00"}
+    elif encoding == "gzip; zero past int's digit limit":
+        # int() refuses a digit string past 4300 digits with ValueError; the test must not raise.
+        headers = {"content-encoding": "gzip", "content-length": "0" * 5000}
+    elif encoding == "gzip; nonzero past int's digit limit":
+        headers = {"content-encoding": "gzip", "content-length": "0" * 4999 + "1"}
     elif encoding is not None:
         headers = {"content-encoding": encoding}
     reply = httpx.Response(
@@ -231,7 +238,7 @@ def test_the_two_encoded_body_tests_agree(
 
 def test_tray_probe_discards_a_compressed_reply_unread(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(probe_module, "MAX_PROBE_RESPONSE_BYTES", _CEILING)
-    monkeypatch.setattr(probe_module, "_encoded_reply_run", 0, raising=False)
+    monkeypatch.setattr(probe_module, "_encoded_reply_runs", {}, raising=False)
     stream = _CountingStream(_BOMB)
     transport = _Transport(stream, "gzip")
     with httpx.Client(base_url="http://127.0.0.1:8765", transport=transport) as c:
@@ -248,7 +255,7 @@ def test_tray_probe_discards_a_compressed_chunked_reply_that_says_content_length
     nothing of the reply in the record, backed off so a repeating poll keeps the cause in the log."""
     monkeypatch.setattr(probe_module, "MAX_PROBE_RESPONSE_BYTES", _CEILING)
     # raising=False, so on a tree without the log the inflation assertion is what fails.
-    monkeypatch.setattr(probe_module, "_encoded_reply_run", 0, raising=False)
+    monkeypatch.setattr(probe_module, "_encoded_reply_runs", {}, raising=False)
     stream = _CountingStream(_BOMB)
     transport = _Transport(stream, "gzip", extra=_ZERO_BUT_CHUNKED)
     with (
@@ -274,9 +281,9 @@ def test_tray_probe_discards_a_compressed_chunked_reply_that_says_content_length
         assert probe_health(c) is HealthProbe.OK
         assert probe_health(c) is HealthProbe.OK
     assert [r.getMessage() for r in caplog.records] == [
-        "tray probe: replies read without a content coding again, after 4 discarded"
+        "tray probe GET /health: replies read without a content coding again, after 4 discarded"
     ]
-    assert probe_module._encoded_reply_run == 0
+    assert "/health" not in probe_module._encoded_reply_runs
     assert "GET /health" in records[0].getMessage()
     assert "gzip" not in records[0].getMessage()
 
@@ -288,3 +295,95 @@ def test_tray_probe_still_reads_an_identity_reply(monkeypatch: pytest.MonkeyPatc
     with httpx.Client(base_url="http://127.0.0.1:8765", transport=_Transport(stream, None)) as c:
         assert probe_health(c) is HealthProbe.OK
     assert stream.closed
+
+
+class _ByPath(httpx.BaseTransport):
+    """Answers each path from ``replies``: ``(status, headers, body)``, which a test may change
+    between ticks. A fresh stream per request, as a real server sends."""
+
+    def __init__(self, replies: dict[str, tuple[int, dict[str, str], bytes]]) -> None:
+        self.replies = replies
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        status, headers, body = self.replies[request.url.path]
+        return httpx.Response(status, headers=headers, content=body)
+
+
+_GZIPPED_HEALTH = (200, {"content-type": "application/json", "content-encoding": "gzip"}, _BOMB)
+_PLAIN_HEALTH = (200, {"content-type": "application/json"}, json.dumps(_HEALTH).encode())
+_PLAIN_UI_303 = (303, {"location": "/ui/login", "content-length": "0"}, b"")
+
+
+def _discard_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "messagefoundry.tray.probe"]
+
+
+def _run_counts(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [line.split("unread ")[1].split(";")[0] for line in _discard_lines(caplog)]
+
+
+def test_a_plain_ui_probe_does_not_end_the_health_discard_run(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The #1577 review's U1: a proxy that gzips ``/health`` passes ``/ui``'s bodiless 303 plain.
+    The poller probes both on every tick, so a run shared across paths ended and restarted each
+    tick: two WARNINGs per poll, and a false recovery line. Each path keeps its own run, so eight
+    ticks warn on the 1st, 2nd, 4th and 8th discard only. Then a genuine ``/health`` recovery ends
+    the run with one line, and the next discard warns again from one (U3)."""
+    monkeypatch.setattr(probe_module, "MAX_PROBE_RESPONSE_BYTES", _CEILING)
+    monkeypatch.setattr(probe_module, "_encoded_reply_runs", {}, raising=False)
+    transport = _ByPath({"/health": _GZIPPED_HEALTH, "/ui": _PLAIN_UI_303})
+    with (
+        caplog.at_level(logging.DEBUG, logger="messagefoundry.tray.probe"),
+        httpx.Client(base_url="http://127.0.0.1:8765", transport=transport) as c,
+    ):
+        for _ in range(8):
+            assert probe_health(c) is HealthProbe.FOREIGN
+            assert probe_ui(c) is UiProbe.ENABLED
+        recoveries = [line for line in _discard_lines(caplog) if "again" in line]
+        assert recoveries == [], "a plain /ui reply ended the /health discard run"
+        assert _run_counts(caplog) == [
+            "(1 in a row)",
+            "(2 in a row)",
+            "(4 in a row)",
+            "(8 in a row)",
+        ]
+        caplog.clear()
+        transport.replies["/health"] = _PLAIN_HEALTH
+        assert probe_health(c) is HealthProbe.OK
+        assert probe_ui(c) is UiProbe.ENABLED
+        assert _discard_lines(caplog) == [
+            "tray probe GET /health: replies read without a content coding again, after 8 discarded"
+        ]
+        caplog.clear()
+        transport.replies["/health"] = _GZIPPED_HEALTH
+        assert probe_health(c) is HealthProbe.FOREIGN
+        assert [r.levelno for r in caplog.records] == [logging.WARNING]
+        assert _run_counts(caplog) == ["(1 in a row)"]
+
+
+def test_a_bodiless_reply_that_names_a_coding_does_not_end_the_run(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The #1577 review's U2: a bodiless reply that still carries a coding shows nothing about
+    whether the proxy stopped encoding, so it ends no run and writes no recovery line. The run
+    goes on counting: the next discard is the 3rd, which the backoff holds back."""
+    monkeypatch.setattr(probe_module, "MAX_PROBE_RESPONSE_BYTES", _CEILING)
+    monkeypatch.setattr(probe_module, "_encoded_reply_runs", {}, raising=False)
+    empty_gzip = (200, {"content-encoding": "gzip", "content-length": "0"}, b"")
+    transport = _ByPath({"/health": _GZIPPED_HEALTH})
+    with (
+        caplog.at_level(logging.DEBUG, logger="messagefoundry.tray.probe"),
+        httpx.Client(base_url="http://127.0.0.1:8765", transport=transport) as c,
+    ):
+        probe_health(c)
+        probe_health(c)
+        caplog.clear()
+        transport.replies["/health"] = empty_gzip
+        assert probe_health(c) is HealthProbe.FOREIGN
+        assert _discard_lines(caplog) == []
+        transport.replies["/health"] = _GZIPPED_HEALTH
+        probe_health(c)
+        assert _discard_lines(caplog) == []
+        probe_health(c)
+    assert _run_counts(caplog) == ["(4 in a row)"]

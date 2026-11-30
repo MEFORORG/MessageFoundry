@@ -176,53 +176,64 @@ def _has_encoded_body(response: httpx.Response) -> bool:
     other than ``identity``, on a reply that can have a body at all. A copy of ``apiclient``'s
     ``_has_encoded_body``, kept so the tray does not import that module and its pydantic models;
     a test pins the two together. A zero ``Content-Length`` is bodiless only with no
-    ``Transfer-Encoding`` beside it, for the reason the apiclient's copy gives."""
+    ``Transfer-Encoding`` beside it, for the reason the apiclient's copy gives, and is tested
+    without ``int()`` for the reason given there too."""
     if response.request.method == "HEAD" or response.status_code < 200:
         return False
     if response.status_code in (204, 304):
         return False
     length = response.headers.get("content-length", "").strip()
-    zero_length = length.isascii() and length.isdigit() and int(length) == 0
+    zero_length = length.isascii() and length.isdigit() and not length.strip("0")
     if zero_length and "transfer-encoding" not in response.headers:
         return False
+    return _names_a_coding(response)
+
+
+def _names_a_coding(response: httpx.Response) -> bool:
+    """Whether ``response`` names a ``Content-Encoding`` other than ``identity``, body or not."""
     codings = response.headers.get_list("content-encoding", split_commas=True)
     return any(c.strip().lower() not in ("", "identity") for c in codings)
 
 
-#: Encoded replies discarded in the current run, across both probe paths. The poller probes every
+#: Encoded replies discarded in the current run, one run per probe path. The poller probes every
 #: few seconds, so a warning per probe would soon rotate the first one out of the small
 #: ``tray.log``; it warns on the 1st, 2nd, 4th, 8th ... discard instead
 #: (:func:`~messagefoundry.log_backoff.is_emission`), with the count, so the first record is never
-#: pushed out by its own repeats. A reply read without a coding ends the run with one line, so a
-#: quiet log does not read as both "recovered" and "still failing". Unlocked: the poller is the one
-#: caller, and a race would cost at most one record.
-_encoded_reply_run = 0
+#: pushed out by its own repeats. A reply on the same path that names no coding ends that path's
+#: run with one line, so a quiet log does not read as both "recovered" and "still failing".
+#:
+#: Keyed by path because ``/health`` and ``/ui`` take different routes through a proxy: one that
+#: compresses ``/health``'s JSON passes ``/ui``'s bodiless 303 plain, and a shared run would end
+#: and restart on every tick, warning twice per poll. A bodiless reply that still names a coding
+#: ends nothing, because nothing has shown the proxy stopped encoding. Unlocked: the poller is the
+#: one caller, and a race would cost at most one record.
+_encoded_reply_runs: dict[str, int] = {}
 
 
 def _log_encoded_reply(path: str) -> None:
     """Log one line naming why a probe reply was discarded (BACKLOG #1577). ``path`` is the probe's
     own fixed path; the reply's headers and body are the responder's text and are not logged."""
-    global _encoded_reply_run
-    _encoded_reply_run += 1
-    if is_emission(_encoded_reply_run):
+    run = _encoded_reply_runs.get(path, 0) + 1
+    _encoded_reply_runs[path] = run
+    if is_emission(run):
         log.warning(
             "tray probe GET %s: discarded a content-encoded reply unread (%d in a row); the "
             "engine compresses nothing, so look for a proxy in front of it that ignores "
             "Accept-Encoding: identity",
             path,
-            _encoded_reply_run,
+            run,
         )
 
 
-def _end_encoded_run() -> None:
-    """Close a run of encoded discards with one line, once a reply reads without a coding."""
-    global _encoded_reply_run
-    if _encoded_reply_run:
+def _end_encoded_run(path: str) -> None:
+    """Close ``path``'s run of encoded discards with one line, once a reply on it names no coding."""
+    run = _encoded_reply_runs.pop(path, 0)
+    if run:
         log.warning(
-            "tray probe: replies read without a content coding again, after %d discarded",
-            _encoded_reply_run,
+            "tray probe GET %s: replies read without a content coding again, after %d discarded",
+            path,
+            run,
         )
-        _encoded_reply_run = 0
 
 
 def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
@@ -261,7 +272,8 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
             # Discarded unread, as an oversized body is: the engine compresses nothing.
             _log_encoded_reply(path)
             return response.status_code, None
-        _end_encoded_run()
+        if not _names_a_coding(response):
+            _end_encoded_run(path)
         chunks: list[bytes] = []
         total = 0
         for chunk in response.iter_bytes():

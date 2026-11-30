@@ -253,13 +253,14 @@ def _has_encoded_body(response: httpx.Response) -> bool:
     first, so ``Content-Length: 0`` plus ``chunked`` still carries a chunked body, and one small gzip
     chunk there would inflate past the ceiling unseen. HEAD, 1xx, 204 and 304 need no such test: h11
     reads no body for them whatever the headers say. The length is read as h11 reads it, digits
-    parsed as a number, so ``00`` is zero too; anything else is not taken as zero."""
+    parsed as a number, so ``00`` is zero too; anything else is not taken as zero. The digits are
+    tested for zero without ``int()``, which refuses a string past 4300 digits."""
     if response.request.method == "HEAD" or response.status_code < 200:
         return False
     if response.status_code in (204, 304):
         return False
     length = response.headers.get("content-length", "").strip()
-    zero_length = length.isascii() and length.isdigit() and int(length) == 0
+    zero_length = length.isascii() and length.isdigit() and not length.strip("0")
     if zero_length and "transfer-encoding" not in response.headers:
         return False
     codings = response.headers.get_list("content-encoding", split_commas=True)
@@ -300,7 +301,10 @@ def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
             # through to prompt would not help: the verify or reauth reply that follows crosses
             # the same proxy, and refusing that one comes after the engine has spent the code and
             # rotated the session, which signs the client out. Refusing first spends nothing, and
-            # keeps this message, the one that names the proxy.
+            # keeps this message, the one that names the proxy. That covers only an encoded 403.
+            # A proxy that passes the 403 plain and encodes the verify or reauth reply still gets
+            # the prompt, that reply is still refused after the engine spent the code, and the
+            # client is still signed out; nothing here prevents that case.
             raise ApiError(
                 "engine reply is content-encoded; this client asks for identity and refuses an "
                 "encoded body, whose decoded size it could not bound. The engine compresses "
