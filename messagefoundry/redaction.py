@@ -3625,10 +3625,12 @@ def _a_driver_class(kind: type) -> bool:
 
 
 #: Driver packages whose error holds its MESSAGE in ``args[0]``, never a SQLSTATE, so a message of
-#: five letters or digits, such as an identifier, is never read as one (vault BACKLOG #1661, #8353
-#: item 2). Read from each driver's source or reference, not from an installed copy: asyncpg and
-#: psycopg (3), which name a state in a ``sqlstate`` attribute when they name one; psycopg2, whose
-#: ``pgcode`` holds it and which has no ``sqlstate``; and duckdb, whose errors carry no state.
+#: five letters or digits, such as an identifier, is never NAMED as one in text (vault BACKLOG
+#: #1661, #8353 item 2); the DATABASE connector still classifies such an error by that shape, as
+#: :func:`args_hold_a_message` says. Read from each driver's source or reference, not from an
+#: installed copy: asyncpg and psycopg (3), which name a state in a ``sqlstate`` attribute when
+#: they name one; psycopg2, whose ``pgcode`` holds it, which nothing here reads, and which has no
+#: ``sqlstate``; and duckdb, whose errors carry no state.
 #: duckdb's classes come from its ``_duckdb`` extension, so both names are listed. Not a complete
 #: list of such drivers; SQLite is tested apart (:func:`is_a_sqlite_error`). What each reader does
 #: with such an error is in :func:`args_hold_a_message`.

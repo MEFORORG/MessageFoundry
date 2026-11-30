@@ -25,6 +25,7 @@ from typing import Any
 import pytest
 
 from messagefoundry.redaction import (
+    _MESSAGE_IN_ARGS_DRIVERS,
     UNDER_A_DRIVER_ERROR,
     driver_sqlstate_of,
     safe_exc,
@@ -838,6 +839,13 @@ _MESSAGE_IN_ARGS_SHAPES = [
 ]
 
 
+def test_every_listed_driver_has_a_shape_here() -> None:
+    """The driver list and these tests stay one fact: a package added to
+    ``_MESSAGE_IN_ARGS_DRIVERS`` with no shape here fails, asyncpg's shapes being above."""
+    tested = {str(param.values[0]).split(".")[0] for param in _MESSAGE_IN_ARGS_SHAPES} | {"asyncpg"}
+    assert tested == _MESSAGE_IN_ARGS_DRIVERS
+
+
 @pytest.mark.parametrize(("module", "attrs"), _MESSAGE_IN_ARGS_SHAPES)
 def test_a_message_in_args_is_never_printed_as_a_sqlstate(
     monkeypatch: pytest.MonkeyPatch, module: str, attrs: dict[str, object]
@@ -886,7 +894,32 @@ def test_a_withheld_driver_message_does_not_show_it_read_like_a_sqlstate(
     assert database._credential_free_detail(shaped) == make.__name__
 
 
+@pytest.mark.parametrize(("module", "attrs"), _MESSAGE_IN_ARGS_SHAPES)
+def test_every_message_in_args_driver_prints_one_withheld_line(
+    monkeypatch: pytest.MonkeyPatch, module: str, attrs: dict[str, object]
+) -> None:
+    """The same property for every other listed driver: shaped and unshaped messages print one
+    line on both renderings."""
+    make = _driver_class(monkeypatch, module, attrs)
+    shaped = _raised(make(_VALUE))
+    other = _raised(make(f"duplicate key ({_VALUE}0)"))
+    assert database._safe_db_error(shaped) == database._safe_db_error(other)
+    assert database._credential_free_detail(shaped) == database._credential_free_detail(other)
+    assert database._credential_free_detail(shaped) == "_MessageInArgs"
+
+
 def test_a_named_sqlstate_still_reaches_the_credential_free_detail() -> None:
     """Control: a driver error whose SQLSTATE is named keeps it in the detail."""
     exc = _raised(DriverError("08001", f"login failed ({_VALUE})"))
     assert database._credential_free_detail(exc) == "DriverError [08001]"
+
+
+def test_the_credential_free_detail_never_raises_on_an_unreadable_state() -> None:
+    """Red on main: ``_credential_free_detail`` read the state unguarded, so a ``sqlstate`` that
+    raises when read escaped ``_lookup_connect_failure`` as that error, not a ``DbLookupError``.
+    It now gives the fixed note `_safe_db_error` gives."""
+    exc = _UnreadableState("23000", f"synthetic ({_VALUE})")
+    assert database._credential_free_detail(exc) == (
+        "_UnreadableState [message withheld: RuntimeError while rendering it]"
+    )
+    assert _VALUE not in database._lookup_connect_failure("c", exc)
