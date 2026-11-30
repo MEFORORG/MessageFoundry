@@ -403,7 +403,7 @@ def scan(
     *,
     source: str = "pyproject.toml",
     hatch_toml_text: str | None = None,
-    hatch_source: str = "hatch.toml",
+    hatch_source: str | None = None,
 ) -> tuple[dict[str, str], list[Finding]]:
     """One pass over a pyproject: (``declared_distributions``, ``unnameable_entries``) for it.
 
@@ -416,8 +416,12 @@ def scan(
     iteration would walk character by character. The one non-string entry skipped without a finding
     is PEP 735's ``{include-group = "<group>"}``: it names another group in this same file, whose
     members are swept in their own right. Each finding names ``source`` and the entry's place in it,
-    or, for a hatch table the hatch.toml supplied, ``hatch_source`` and the table's place there.
+    or, for a hatch table the hatch.toml supplied, ``hatch_source`` (by default the hatch.toml
+    beside ``source``) and the table's place there. The pyproject's findings come first, then the
+    hatch.toml's.
     """
+    if hatch_source is None:
+        hatch_source = str(Path(source).with_name("hatch.toml"))
     declared: dict[str, str] = {}
     bad: list[Finding] = []
     for part in _scan_parts(
@@ -474,6 +478,9 @@ def _scan_parts(
     tool = table(data, "tool", "[tool]")
     found.uv_settings(table(tool, "uv", "[tool.uv]"), "[tool.uv]", "[tool.uv.pip]")
     hatch = dict(table(tool, "hatch", "[tool.hatch]"))
+    # Below, each hatch table is read through the scan of the file that supplied it (``part``), so
+    # the pyproject-bound shorthands go: a bare refuse() there would mislabel a hatch.toml entry.
+    del refuse, table, requirements
     from_hatch_toml = tomllib.loads(hatch_toml_text) if hatch_toml_text is not None else {}
     hatch.update(from_hatch_toml)
 
@@ -565,7 +572,7 @@ def declared_distributions(pyproject_text: str) -> dict[str, str]:
       ``[tool.hatch.build]`` list, and then each build hook's ``config.get("dependencies", [])``.
 
     An entry it cannot name is not here; ``unnameable_entries`` reports it, and ``main`` reads both
-    from one ``scan``.
+    from one pass, ``_scan_parts``, the pass ``scan`` merges.
     """
     return scan(pyproject_text)[0]
 
@@ -976,8 +983,11 @@ def main(argv: list[str] | None = None) -> int:
     declared_in: dict[str, Path] = {}
     unnameable: list[Finding] = []
     root_runtime: set[str] = set()
-    # Two --pyproject files in one directory share its uv.toml; it is swept once, not reported twice.
+    # Two --pyproject files in one directory share its uv.toml and hatch.toml; each is reported once,
+    # not twice. A hatch.toml is still merged into each pyproject's scan, since it replaces that
+    # pyproject's own hatch tables; only its part, which depends on the hatch.toml alone, is dropped.
     seen_uv_toml: set[Path] = set()
+    seen_hatch_toml: set[Path] = set()
     for index, path in enumerate(files):
         # A file that cannot be read or parsed is "could not see" (2), never "failed vetting" (1),
         # which is what a traceback would exit with.
@@ -993,10 +1003,13 @@ def main(argv: list[str] | None = None) -> int:
             if hatch_text is not None:
                 tomllib.loads(hatch_text)  # parsed here too, so a syntax error names this file
             reading = path
-            for part in _scan_parts(
+            own, from_hatch = _scan_parts(
                 text, source=str(path), hatch_toml_text=hatch_text, hatch_source=str(hatch_toml)
-            ):
-                swept.append((Path(part.source), (part.declared, part.bad)))
+            )
+            swept.append((path, (own.declared, own.bad)))
+            if hatch_text is not None and _same_file_key(hatch_toml) not in seen_hatch_toml:
+                seen_hatch_toml.add(_same_file_key(hatch_toml))
+                swept.append((hatch_toml, (from_hatch.declared, from_hatch.bad)))
             if not args.pyproject and index == 0:
                 root_runtime = _runtime_names(text)
             reading = uv_toml

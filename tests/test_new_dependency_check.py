@@ -1288,6 +1288,43 @@ def test_a_hatch_toml_finding_names_the_hatch_toml_and_its_own_table(
     assert "[tool.hatch.build" not in err, err
 
 
+def test_a_hatch_toml_metadata_table_is_named_by_the_hatch_toml() -> None:
+    """The metadata half of the same labelling, and the default ``hatch_source``: the hatch.toml
+    beside ``source``. A pyproject ``[tool.hatch.build]`` the hatch.toml does not replace keeps the
+    pyproject's label."""
+    source = str(Path("packaging") / "x" / "pyproject.toml")
+    _, findings = _gate.scan(
+        "[tool.hatch.build.hooks.custom]\n",
+        source=source,
+        hatch_toml_text="[metadata.hooks.custom]\n",
+    )
+    hatch_source = str(Path("packaging") / "x" / "hatch.toml")
+    assert [(f.distribution, f.problem) for f in findings] == [
+        (f"{source} [tool.hatch.build.hooks].custom", "in-tree build hook"),
+        (f"{hatch_source} [metadata.hooks].custom", "in-tree metadata hook"),
+    ], findings
+
+
+def test_a_hatch_toml_shared_by_two_pyprojects_is_reported_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Two --pyproject files in one directory share its hatch.toml. Each pyproject's scan still
+    merges it, but its own findings are reported once, as the shared uv.toml's are."""
+    first = tmp_path / "pyproject.toml"
+    second = tmp_path / "other.toml"
+    for project in (first, second):
+        project.write_text(
+            '[project]\nname = "x"\ndependencies = ["fastapi>=0.100"]\n', encoding="utf-8"
+        )
+    hatch_toml = tmp_path / "hatch.toml"
+    hatch_toml.write_text("[build.hooks.custom]\n", encoding="utf-8")
+    _stub_registry(monkeypatch)
+    assert main(["--pyproject", str(first), "--pyproject", str(second)]) == 1
+    err = capsys.readouterr().err
+    assert err.count(f"{hatch_toml} [build.hooks].custom: in-tree build hook") == 1, err
+    assert "1 finding(s)" in err, err
+
+
 def test_refusals_already_collected_print_before_a_later_parse_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
