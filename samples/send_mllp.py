@@ -27,7 +27,8 @@ The ACK is the peer's text, printed to a terminal, so CR becomes a newline and t
 :func:`messagefoundry.terminal_text.escape_for_terminal` (ASVS 1.1.2): an ordinary ACK,
 ``MSH|^~\\&|`` included, prints unchanged, and a control character, a bidirectional override or
 any other character past ASCII prints as a visible escape. That module states the rule. The reply
-is read under the engine's frame cap. ``--timeout`` bounds the connect, and then one overall
+is read under the engine's frame cap.
+A finite ``--timeout`` bounds the connect, and then one overall
 deadline of the same length covers the send draining, the reply and the close, so a peer that never
 ends its frame, trickles it, or stops reading cannot hold the helper. The whole transfer counts
 against that deadline, so a large file on a slow link may need a larger ``--timeout``. While the system
@@ -36,8 +37,11 @@ gives up.
 
 At least these failures end as one line on stderr naming their kind, never the reply's content,
 and exit status 1: an unreadable file, a refused or failed connection, a passed deadline, a peer
-that closes before its reply, and a reply over the cap. A close that fails after the ACK arrived
-adds one such line after the ACK, and the exit status stays 0, since the message was acknowledged.
+that closes before its reply, and a reply over the cap. Except for an unreadable file or a refused
+connection, each of these kinds can also happen after the peer got the whole message, so check
+with the peer before you send it again. A close that fails after a framed reply arrived adds one
+line on stderr, and the exit status stays 0. After a send, exit status 0 means that a framed reply
+arrived, not that the peer accepted the message. Check MSA-1, because ``AE`` and ``AR`` also exit 0.
 """
 
 from __future__ import annotations
