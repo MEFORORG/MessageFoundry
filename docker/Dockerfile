@@ -140,9 +140,18 @@ RUN apt-get update \
 # venv is NOT owned by the runtime uid either: the final stages copy it root-owned, so the engine's own
 # account cannot add a .pth file or a sitecustomize module to site-packages even where the root
 # file system is left writable (a plain `docker run` with no --read-only).
+#
+# OWNER-ONLY (BACKLOG #6181): at least the store and its WAL siblings live here, and by default the
+# minted TLS pair and the log spool too, so no other account in the container may list or enter it.
+# Docker gives a new named volume mounted here this mode. A Kubernetes volume with fsGroup takes the
+# kubelet's mode instead, so this line does not reach the shipped manifests' store volume. The
+# engine makes a MISSING state directory 0755 so another account can read the certificate it pins
+# (messagefoundry/api/tls.py, _make_state_dir); this one exists, so it keeps 0700, and in the
+# container that certificate is read as uid 10001, which `docker exec` uses by default, or as root.
 RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin mefor \
  && mkdir -p /var/lib/mefor /config \
- && chown -R 10001:10001 /var/lib/mefor
+ && chown -R 10001:10001 /var/lib/mefor \
+ && chmod 0700 /var/lib/mefor
 # The engine is started in isolated mode by the ENTRYPOINT below, which ignores every PYTHON*
 # variable, so it gets unbuffered output and no bytecode from -u and -B there. Its Python children
 # (an engine shard under `supervise`, the sandbox worker) repeat -I and -B, and take -u because
@@ -215,6 +224,12 @@ USER root
 # then can't verify the repo). $VERSION_ID resolves to the pinned Debian release (12).
 # curl comes from runtime-base; gnupg is only needed to dearmor the key, so purge it afterward to keep
 # it out of the final image.
+#
+# THE KEY AND THE LIST ARE REMOVED IN THIS SAME LAYER (BACKLOG #6181), so the image keeps no
+# configured Microsoft repo and no trusted Microsoft key: an `apt-get` run later in this image, or
+# in one built FROM it, reads only the base's Debian sources. NOT PINNED: the key is trusted as
+# fetched over HTTPS and is not checked against a fingerprint, because this repository records no
+# expected value for one. That check is still open.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends gnupg ca-certificates \
  && curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor -o /usr/share/keyrings/microsoft-prod.gpg \
@@ -223,6 +238,7 @@ RUN apt-get update \
  && apt-get update \
  && ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18 unixodbc \
  && apt-get purge -y gnupg && apt-get autoremove -y \
+ && rm -f /etc/apt/sources.list.d/mssql-release.list /usr/share/keyrings/microsoft-prod.gpg \
  && rm -rf /var/lib/apt/lists/*
 # Root-owned, like the slim stage below: see the note at the useradd step.
 COPY --from=builder-sqlserver --chown=0:0 /opt/venv /opt/venv
