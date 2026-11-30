@@ -2809,8 +2809,8 @@ of its components decoded whole and each of its subcomponents decoded on its own
 `\H\` and `\N\` dropped and with invisible characters removed. Some of those readings are also read
 folded to Unicode compatibility form with some dashes written `-`, so at least some shapes written
 with a fullwidth hyphen or an en dash are found; `_shown_plain` and `_HYPHEN_LOOKALIKES` in
-`leak.py` say which dashes, and `tests/test_anon_b224_5654.py` pins the cases. A dash a reading
-does not write as `-` lets the shape pass, at least a look-alike outside that set, a soft hyphen
+`leak.py` say which dashes, and `tests/test_anon_b224_5654.py` pins the cases. A dash no reading
+writes as `-` lets the shape pass, at least a look-alike outside that set, a soft hyphen
 and a dash written as a hex escape. (BACKLOG #5654) The MRN-typed check reads every
 component, its first subcomponent and each subcomponent of components 5, 7 and 13, as written,
 decoded, and with invisible characters removed, each trimmed, also folded to Unicode

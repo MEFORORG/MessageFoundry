@@ -8,5 +8,4 @@
   check now refuses some SSN and phone shapes written with dashes other than `-`; and the site-code
   check splits such a part at every character that is neither a letter nor a digit, then replaces
   the whole part. A header whose control id or application name has an SSN or phone shape is now
-  refused, and the refusal for a hit in MSH-2 no longer also advises extending the rule map, which
-  no rule there can follow. See docs/PHI.md section 9 for its limits. (vault `BACKLOG #5654`)
+  refused. See docs/PHI.md section 9 for its limits. (vault `BACKLOG #5654`)
