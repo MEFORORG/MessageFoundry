@@ -23,7 +23,7 @@ from messagefoundry.config.models import ConnectorType
 from messagefoundry.config.settings import EgressSettings
 from messagefoundry.config.wiring import ConnectionSpec, InboundConnection, Registry
 from messagefoundry.pipeline import wiring_runner
-from messagefoundry.pipeline.wiring_runner import RegistryRunner
+from messagefoundry.pipeline.wiring_runner import RegistryRunner, TeardownReason
 from messagefoundry.store import MessageStore
 
 
@@ -109,6 +109,7 @@ async def test_n1_an_operator_start_stops_the_set_aside_listener_first(
         assert runner._unstopped_sources == {}
         assert ("inbound", "IB_FILE") not in runner._failed
     finally:
+        stubborn.failing = False
         await runner.stop()
 
 
@@ -120,10 +121,10 @@ async def test_n1_a_failed_per_connection_stop_sets_the_source_aside(
     inbox = tmp_path / "in"
     inbox.mkdir()
     runner = _runner(store, inbox)
+    stubborn = _StubbornSource()
     await runner.start()
     try:
         await runner.stop_inbound("IB_FILE")  # the real listener, stopped cleanly
-        stubborn = _StubbornSource()
         runner._sources["IB_FILE"] = stubborn  # type: ignore[assignment]
         with pytest.raises(OSError, match="synthetic stop failure"):
             await runner.stop_inbound("IB_FILE")
@@ -132,8 +133,8 @@ async def test_n1_a_failed_per_connection_stop_sets_the_source_aside(
         with pytest.raises(RuntimeError, match="failed again"):
             await runner.start_inbound("IB_FILE")
         assert not runner.inbound_running("IB_FILE")
-        stubborn.failing = False
     finally:
+        stubborn.failing = False
         await runner.stop()
     assert runner._unstopped_sources == {}
 
@@ -216,3 +217,21 @@ async def test_n4_a_failed_unwind_does_not_replace_the_start_error(
     assert not runner.running
     stubborn.failing = False
     await runner.stop()
+
+
+async def test_n1_a_demotion_stops_a_set_aside_listener(
+    store: MessageStore, tmp_path: Path
+) -> None:
+    inbox = tmp_path / "in"
+    inbox.mkdir()
+    runner = _runner(store, inbox)
+    await runner.start()
+    stubborn = _StubbornSource()
+    stubborn.failing = False
+    runner._unstopped_sources["IB_OLD"] = stubborn  # type: ignore[assignment]
+    assert runner.has_residual_state
+
+    await runner.stop(reason=TeardownReason.DEMOTE, budget_seconds=1.0)
+
+    assert stubborn.stop_calls == 1
+    assert runner._unstopped_sources == {} and not runner.has_residual_state

@@ -1456,9 +1456,12 @@ state no longer ends at a failed stop: the rest of the teardown runs, the inboun
 is set aside (`_unstopped_sources`, so it reads as not running), and `start()` builds the graph,
 rebuilding the drain side that teardown cleared. Nothing binds a set-aside inbound's name until its
 stop is retried and succeeds: the start's own bind, an operator start and a reload's bind each retry
-it first, and a retry that fails is isolated and recorded as a bind failure is (ADR 0031). A failed
-per-connection stop (`stop_inbound`, a reload, a schedule park) now sets its source aside too, where
-it used to forget it. A SHUTDOWN teardown stops the set-aside inbounds again. `stop()` settles a
+it first. A retry that fails is what a bind failure is on that path: `start()` isolates and records
+it (ADR 0031), an operator start raises it, and a reload rolls back on it, so a reload that rebinds
+such an inbound fails until its stop succeeds. A set-aside inbound this start does not bind is
+logged and alerted, with no record. A failed or cancelled per-connection stop (`stop_inbound`, a
+reload, a schedule park) now sets its source aside too, where it used to forget it. Every teardown,
+SHUTDOWN or DEMOTE, stops the set-aside inbounds again, and they count as residual state. `stop()` settles a
 prior demotion's abandoned stops before it re-raises a stop failure, and `start()` settles them,
 for at most `_PENDING_STOP_SETTLE_SECONDS`, before it binds. A stop failure in the failed-start
 unwind is logged, and the start error is the one raised. `stop()`'s own failed-stop path, which

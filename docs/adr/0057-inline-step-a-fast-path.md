@@ -185,8 +185,8 @@ Ordered; default-OFF; byte-identical when OFF.
        *Amended 2026-11-30 (BACKLOG #4609): G6 judges only the head of a claim. Under `fifo_claim_batch` > 1 a claim charges
        every row it takes, so the rows behind a crashing head gain attempts by riding along; the crashing row heads the next
        claim, so judging the head alone still bounds it. Both claim modes do this. The ride-along attempts are not refunded,
-       so a co-claimed row that is re-pended unresolved in the claim where its head is dead-lettered heads the next claim
-       already charged, and G6 can dead-letter it early. In pooled mode a process crash also charges the in-flight head of
+       so a co-claimed row that is re-pended unresolved in the claim where its head is dead-lettered, by G6 or by the
+       worker-death count, heads the next claim already charged, and G6 can dead-letter it early. In pooled mode a process crash also charges the in-flight head of
        every other lane. Refunding at recovery is a store change, left open.*
    - **Else branch** = today's `route_handoff` path verbatim.
    - **`_transform_worker`** (`:1955`) unchanged (it simply never sees routed rows for eligible single-handler all-deliver messages).

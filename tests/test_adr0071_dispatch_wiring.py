@@ -347,9 +347,7 @@ async def test_routed_xform_exc_continue_dead_letters(
     runner._fusion_active = True
     seen = _Spy()
 
-    async def fake(
-        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
-    ) -> Any:
+    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
         seen.calls.append((name, item.id))
         return _FusedTransformResult([], [], [], ValueError("handler boom"), None, (), ())
 
@@ -369,9 +367,7 @@ async def test_routed_xform_exc_stop(store: MessageStore, monkeypatch: pytest.Mo
     runner._fusion_active = True
     runner._internal_error_default = InternalErrorPolicy.STOP
 
-    async def fake(
-        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
-    ) -> Any:
+    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
         return _FusedTransformResult([], [], [], ValueError("handler boom"), None, (), ())
 
     monkeypatch.setattr(runner, "_fused_transform_and_handoff", fake)
@@ -394,9 +390,7 @@ async def test_routed_handoff_exc_propagates(
     runner._fusion_active = True
     boom = RuntimeError("transform handoff commit fault")
 
-    async def fake(
-        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
-    ) -> Any:
+    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
         return _FusedTransformResult([("OB1", "B")], [], [], None, boom, (), ())
 
     monkeypatch.setattr(runner, "_fused_transform_and_handoff", fake)
@@ -421,9 +415,7 @@ async def test_routed_success_publishes_and_wakes(
     runner._fusion_active = True
     applied = [(("ns", "k"), {"v": 7})]
 
-    async def fake(
-        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
-    ) -> Any:
+    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
         return _FusedTransformResult(
             deliveries=[("OB1", "B")],
             pt_deliveries=[("PTX", "B")],
@@ -456,9 +448,7 @@ async def test_routed_missing_handler_guard_before_fusion(
     runner._fusion_active = True
     called = _Spy()
 
-    async def fake(
-        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
-    ) -> Any:
+    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
         called.calls.append((name, item.id))
         return _FusedTransformResult([], [], [], None, None, (), ())
 
@@ -480,9 +470,7 @@ async def test_routed_fusion_off_skips_fusion(
     assert runner._fusion_active is False
     called = _Spy()
 
-    async def fake(
-        name: str, ic: Any, item: OutboxItem, *, now: float | None = None, registry: Any = None
-    ) -> Any:
+    async def fake(name: str, ic: Any, item: OutboxItem, *, now: float | None = None) -> Any:
         called.calls.append((name, item.id))
         return _FusedTransformResult([], [], [], None, None, (), ())
 

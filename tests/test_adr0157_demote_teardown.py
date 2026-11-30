@@ -116,6 +116,7 @@ def _bare_runner(**attrs: object) -> RegistryRunner:
     runner._destinations = {}
     runner._dispatchers = {}
     runner._pending_source_stops = []
+    runner._unstopped_sources = {}
     for key, value in attrs.items():
         setattr(runner, key, value)
     return runner
