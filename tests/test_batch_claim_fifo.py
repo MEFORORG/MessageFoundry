@@ -385,7 +385,7 @@ async def test_batch_items_carry_the_rows_created_at(store: Any, stage: str) -> 
 
     The runner hands ``item.created_at`` to every router and transform run as the ingest time
     (``current_ingest_time()``, ADR 0009). SQL Server's batch claim left it out of its OUTPUT, so on that
-    backend a run under ``fifo_claim_batch`` above 1 read ``None`` (BACKLOG #7167). The rows get
+    backend a run under ``fifo_claim_batch`` above 1 would read ``None`` (BACKLOG #7167). The rows get
     distinct times, so an item carrying a neighbour's time, the claim time or ``None`` fails."""
     channel = "IB_INGEST_TIME"
     times = [100.0, 101.0, 102.0]

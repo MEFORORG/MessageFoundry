@@ -12249,8 +12249,8 @@ class SqlServerStore(ServerCipherWalk):
            the SAME fields as the single claim, ``inserted.created_at`` included, plus ``inserted.seq``
            (the plaintext FIFO tiebreak, never PHI). ``created_at`` is the row's re-run-stable enqueue
            time: the runner hands it to each router and transform run as the ingest time
-           (``current_ingest_time()``, ADR 0009), so leaving it out made that ``None`` inside a live run
-           on this claim alone (BACKLOG #7167).
+           (``current_ingest_time()``, ADR 0009), so leaving it out would make that ``None`` inside a
+           live run on this claim alone (BACKLOG #7167).
 
         Why NOT the earlier single-statement window-CTE: ``WITH locked AS (SELECT TOP(N) ..., SUM(...) OVER
         (...) FROM queue WITH(UPDLOCK,ROWLOCK)...), head AS (...) UPDATE q ... FROM queue q JOIN head``. The
@@ -12307,8 +12307,7 @@ class SqlServerStore(ServerCipherWalk):
                     return []
                 # STEP 3 — claim exactly the due prefix. The U-locks from STEP 1 are still held (same txn),
                 # so no other claimer can race these rows; `AND status=?` (PENDING) is a belt-and-suspenders
-                # guard. OUTPUT projects the single claim's fields, created_at included (the ingest time
-                # a router or transform run reads, BACKLOG #7167), + `seq` (the plaintext FIFO tiebreak).
+                # guard. OUTPUT projects the single claim's fields + `seq` (see the docstring's STEP 3).
                 qmarks = ",".join("?" * len(due_ids))
                 update_sql = (
                     "UPDATE queue SET status=?, attempts=attempts+1, updated_at=?"
@@ -12340,9 +12339,8 @@ class SqlServerStore(ServerCipherWalk):
         # `seq` (seq-only per-lane FIFO, ADR 0059). A single serial writer per lane assigns the IDENTITY
         # `seq` in insert-commit order, and failover preserves seq (recovery/replay never re-stamp it), so
         # `ORDER BY seq` IS the lane's receive order with zero wall-clock dependence. `seq` is the only
-        # extra OUTPUT field over the single claim; it is the plaintext FIFO key, never PHI, and orders
-        # the list only: the ingest time each item carries is its own created_at. The worker then
-        # iterates strictly oldest-first (it never re-sorts).
+        # extra OUTPUT field over the single claim; it is the plaintext FIFO key, never PHI, and is not
+        # read as created_at. The worker then iterates strictly oldest-first (it never re-sorts).
         decoded = sorted((dict(zip(columns, r)) for r in rows), key=lambda d: d["seq"])  # noqa: B905
         items: list[OutboxItem] = []
         for i, d in enumerate(decoded):
@@ -12363,9 +12361,7 @@ class SqlServerStore(ServerCipherWalk):
                     payload=payload,
                     attempts=d["attempts"],
                     stage=stage,
-                    # The ingest time the runner publishes to the router/transform run (ADR 0009),
-                    # decoded as the single claim and claim_fifo_heads decode it (BACKLOG #7167).
-                    created_at=d["created_at"],
+                    created_at=d["created_at"],  # STEP 3 in the docstring says why
                 )
             )
         return items
