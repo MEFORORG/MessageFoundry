@@ -100,6 +100,21 @@ _CASES = [
         True,
         "merged over a packaging pyproject's [tool.hatch] by the gate",
     ),
+    # And a uv.toml beside any swept pyproject (scan_uv_toml), so a uv.toml-only edit, such as an
+    # added index or source, must run the tier too (BACKLOG #5641).
+    (["uv.toml"], True, "swept beside the root pyproject by the gate"),
+    (
+        ["packaging/messagefoundry-toolkit/uv.toml"],
+        True,
+        "swept beside a packaging pyproject by the gate",
+    ),
+    # Negatives for the same two lines: on each, a lost `^` admits the first row, a lost `\.` the
+    # second; a `[^/]+` widened to `.*` admits the last.
+    (["sub/uv.toml"], False, "CI's default sweep reads no uv.toml outside root and packaging/<n>/"),
+    (["uvXtoml"], False, "not a path: matches only if `uv\\.toml` loses its escape"),
+    (["a/packaging/x/uv.toml"], False, "matches only if the packaging line loses its `^`"),
+    (["packaging/x/uvXtoml"], False, "matches only if the packaging line's `\\.` loses its escape"),
+    (["packaging/x/y/uv.toml"], False, "only a uv.toml directly beside a packaging pyproject"),
     (
         ["packaging/messagefoundry-webconsole/README.md"],
         False,
