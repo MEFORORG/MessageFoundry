@@ -4497,21 +4497,25 @@ async def _close_and_release(
 
 
 def _cancel_running_statement(conn: Any, cur: Any) -> bool:
-    """Cancel the statement running on ``cur``, with ``SQLCancel``, and say whether a cancel was
-    started (BACKLOG #5891). Never waits for the cancel. Raises no ``Exception``; a
-    ``BaseException`` that is not one, from starting the cancel's thread, is raised again, so a
-    caller runs its cleanup in a ``finally``. ``False`` does not mean nothing is running
+    """Cancel the statement running on ``cur``, with ``SQLCancel``, and say whether a cancel thread
+    was started (BACKLOG #5891); one that started may find the call returned and cancel nothing.
+    Never waits for the cancel. It can raise: a ``BaseException`` that is not an ``Exception``,
+    from starting the cancel's thread, is raised again, and an ``Exception`` such as a
+    ``MemoryError`` outside that start, in the reads before it or in its failure log, is not
+    caught. So a caller runs its cleanup in a ``finally``. ``False`` does not mean nothing is
+    running, nor that no cancel runs
     (:meth:`~messagefoundry.odbc_call_gate.CallGate.cancel_running`).
 
     pyodbc 5.3.0's ``Cursor.cancel`` calls ``SQLCancel`` and is made to be called from another
     thread while that cursor's call runs; aioodbc 0.5.0's ``Cursor`` has no ``cancel`` of its own,
     so it is reached on the raw pyodbc cursor (:func:`~messagefoundry.odbc_call_gate.raw_cursor`).
     It runs through ``conn``'s call gate (:meth:`~messagefoundry.odbc_call_gate.CallGate.cancel_running`),
-    only while a call is running there, on a thread of its own, and no close frees the statement
-    handle until it has ended. Call it only where the call running on ``conn`` is ``cur``'s.
+    on a thread of its own, only while a call aioodbc submitted, other than a close, is running
+    there and has not yet returned; no close frees the statement handle until a cancel that thread
+    claimed has ended. Call it only where the call running on ``conn`` is ``cur``'s.
 
     Nothing is cancelled with no gate, no cursor, or no ``cancel`` on the raw cursor (a test
-    double), and where nothing is running. A driver that ignores the cancel, or a call that
+    double), and where no such call is running. A driver that ignores the cancel, or a call that
     is not interruptible, still runs to its end, so a caller must not count on it: it shortens an
     abandoned call where the driver honours it, and bounds nothing."""
     gate = call_gate(conn)

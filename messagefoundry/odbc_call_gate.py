@@ -173,6 +173,7 @@ class CallGate:
     __slots__ = (
         "_abandoned",
         "_after",
+        "_call",
         "_cancelled",
         "_cancelling",
         "_deferred",
@@ -186,8 +187,15 @@ class CallGate:
         # Guards the fields below. Held only for a few bytecodes, so the event loop may take it.
         self._state = threading.Lock()
         self._running = False
-        # Cancels still running on their own threads (:meth:`cancel_running`), and the condition a
-        # returning call waits on until they end, before it frees anything (BACKLOG #5891).
+        # The running call a cancel may claim: a call aioodbc submitted that is not a close, from
+        # just before it enters the driver until its return path takes ``_state``. ``None`` while
+        # nothing is running, while the engine's own job (:meth:`run`) or a close runs, and while a
+        # returned call waits on its cancels. A cancel thread compares it, so a cancel issued
+        # against one call never reaches another, or a call freeing a handle (BACKLOG #5891).
+        self._call: _Call | None = None
+        # Cancels a live thread has claimed against the running call and not yet ended
+        # (:meth:`cancel_running`), and the condition a returning call waits on until they end,
+        # before it frees anything (BACKLOG #5891). Only the cancel thread itself adds to it.
         self._cancelling = 0
         self._cancelled = threading.Condition(self._state)
         self._deferred: Any = None  # a raw connection to close when the running call returns
@@ -228,17 +236,24 @@ class CallGate:
                     # Cancelled before it entered: nobody awaits it, so it never runs.
                     return None
                 self._running = True
+                # Only a call aioodbc submitted, and not a close, may be cancelled: the engine's own
+                # jobs and a close free handles, and no cancel may run beside that.
+                self._call = skip
             result = None
             try:
                 result = func(*args, **kwargs)
                 return result
             finally:
                 with self._state:
-                    # A cancel issued against this call may still be inside the driver on its own
-                    # thread. Nothing below may free a handle under it (BACKLOG #5891), and the
-                    # lock held here keeps the next call out until it ends. The call still reads
-                    # as running meanwhile, so a job or close handed over in the wait is run
-                    # below, in order, rather than raced for the lock on another thread.
+                    # The call has returned, so no cancel may claim it from here on.
+                    self._call = None
+                    # A cancel a live thread claimed against this call may still be inside the
+                    # driver. Nothing below may free a handle under it (BACKLOG #5891), and the
+                    # lock held here keeps the next call out until it ends. Only a claimed cancel
+                    # is counted, so this never waits on one whose thread never started or died
+                    # first. The call still reads as running meanwhile, so a job or close handed
+                    # over in the wait is run below, in order, rather than raced for the lock on
+                    # another thread.
                     while self._cancelling:
                         self._cancelled.wait()
                     self._running = False
@@ -267,66 +282,84 @@ class CallGate:
             return self._running
 
     def cancel_running(self, cancel: Callable[[], None]) -> bool:
-        """If a call is running, run ``cancel`` on a thread of its own, and say whether it started.
-        Never waits for ``cancel``; only starting its thread takes the caller's time. ``False``
-        means no cancel started: nothing was running, or no thread could start, so it says
-        nothing about whether a call is running now.
+        """If a call aioodbc submitted is running, run ``cancel`` on a thread of its own, and say
+        whether that thread started. Never waits for ``cancel``; only starting its thread takes
+        the caller's time.
 
         For ``pyodbc.Cursor.cancel`` (``SQLCancel``), which is made to be called from another thread
-        while that cursor's call runs (BACKLOG #5891). The running call, as it returns, waits for
-        ``cancel`` to end before it runs any job handed to it, or any close, and the next call
-        waits behind it, so no close frees the statement handle ``cancel`` is using. The caller
-        must pass a cancel for the cursor of the call that is running: the gate does not know
-        which cursor that is. A ``cancel`` that raises is logged by its error's class only. One
-        that never returns holds the connection, the worker thread of the call it cancelled, and
-        its call's handed-over jobs, for as long.
+        while that cursor's call runs (BACKLOG #5891). The caller must pass a cancel for the cursor
+        of the call that is running: the gate does not know which cursor that is. A ``cancel`` that
+        raises is logged by its error's class only. One that never returns holds the connection,
+        the worker thread of the call it cancelled, and its call's handed-over jobs, for as long.
 
-        **A thread that fails to start is logged, and leaves the count as it found it**, whatever
-        it raises: otherwise the returning call would wait for a cancel that never runs, and the
-        connection would wedge. Whichever of the thread and that failure path claims the cancel
-        first decides it, and the count drops once. Where the thread claimed first, it runs the
-        cancel and the answer is ``True``; where the failure path did, no cancel runs, even on a
-        thread that did start, and the answer is ``False``. Any ``BaseException`` that is not an
-        ``Exception`` is raised again instead, once the count is settled."""
+        **The cancel thread claims the cancel itself, under ``_state``, and only if the call this
+        read found running can still be claimed** (:meth:`_cancel_if_running`). A claimed cancel
+        is counted, and the running call, as it returns, waits for it to end before it runs any job
+        handed to it, or any close, and the next call waits behind it, so no close frees the
+        statement handle ``cancel`` is using. Nothing is counted before that claim, so a thread
+        that fails to start, or starts and dies before it claims, leaves nothing for the call to
+        wait on. A thread that runs once its call's return path has taken ``_state``, during that
+        call's wait or while a later call runs, cancels nothing. Nor is the engine's own job
+        (:meth:`run`), or a submitted ``close``, ever cancelled.
+
+        The claim window is a little wider than the driver call itself. A cancel that claims just
+        before ``func`` enters the driver finds nothing to cancel, and the statement then runs
+        uncancelled. One that claims after ``func`` has returned, before its return path takes
+        ``_state``, runs ``SQLCancel`` on a statement no longer executing, and the call waits for
+        it as for any claimed cancel.
+
+        ``True`` means the thread started; it says nothing about whether it claimed the cancel.
+        ``False`` means no call that may be cancelled was running when this read it, or starting
+        the thread raised. In the second case the thread may still have started and may still run
+        the cancel, so ``False`` does not mean that no cancel runs, nor whether a call is running
+        now. A start that raises is logged by its error's class; an ``Exception`` is answered
+        ``False``, and any other ``BaseException`` is raised again. This caller never takes
+        ``_state`` again after the read, so an interrupt it raises again cannot leave it waiting
+        on that lock.
+
+        **Not covered, at least:** a thread that dies before it sets the flag ``Thread.start()``
+        waits on leaves ``start()`` waiting for good, and this caller with it; asyncio's own
+        executor starts its threads the same way. An interrupt that lands while the read above
+        takes ``_state`` can leave that lock held, as in any ``with lock`` block. And a failure in
+        the claimed thread's own bookkeeping, a ``MemoryError`` in ``_end_cancel`` included, is not
+        handled."""
         with self._state:
-            if not self._running:
-                return False
-            self._cancelling += 1
-        claimed: str | None = None  # "thread" or "failed", set under ``_state``
-
-        def _cancel() -> None:
-            nonlocal claimed
-            with self._state:
-                if claimed is not None:
-                    return  # the start was reported failed and the count already restored
-                claimed = "thread"
-            try:
-                cancel()
-            except Exception as exc:  # noqa: BLE001 - a driver's own error class; nobody awaits it
-                # The class only: a driver's text can name the server or the DSN.
-                log.warning("odbc: cancelling a running call failed: %s", type(exc).__name__)
-            finally:
-                self._end_cancel()
-
+            call = self._call
+        if call is None:
+            return False
         try:
-            threading.Thread(target=_cancel, name="mefor-odbc-cancel", daemon=True).start()
+            threading.Thread(
+                target=self._cancel_if_running,
+                args=(call, cancel),
+                name="mefor-odbc-cancel",
+                daemon=True,
+            ).start()
         except BaseException as exc:
-            with self._state:
-                started = claimed == "thread"
-                if not started:
-                    # No cancel runs, so the call runs to its end, as it would with no cancel.
-                    claimed = "failed"
-                    self._cancelling -= 1
-                    self._cancelled.notify_all()
             log.warning(
-                "odbc: starting a thread to cancel a running call failed: %s%s",
-                type(exc).__name__,
-                "; the thread had started and runs the cancel" if started else "",
+                "odbc: starting a thread to cancel a running call failed: %s", type(exc).__name__
             )
             if not isinstance(exc, Exception):
                 raise
-            return started
+            return False
         return True
+
+    def _cancel_if_running(self, call: _Call, cancel: Callable[[], None]) -> None:
+        """The cancel thread: claim the cancel if ``call`` is still running, run it, and end it.
+        Only a claim adds to the count, and only the thread that claimed takes it off again."""
+        claimed = False
+        try:
+            with self._state:
+                if self._call is not call:
+                    return  # that call has returned: never cancel it, or another
+                self._cancelling += 1
+                claimed = True
+            cancel()
+        except Exception as exc:  # noqa: BLE001 - a driver's own error class; nobody awaits it
+            # The class only: a driver's text can name the server or the DSN.
+            log.warning("odbc: cancelling a running call failed: %s", type(exc).__name__)
+        finally:
+            if claimed:
+                self._end_cancel()
 
     def _end_cancel(self) -> None:
         """Count one cancel ended, and wake a returning call waiting on it."""

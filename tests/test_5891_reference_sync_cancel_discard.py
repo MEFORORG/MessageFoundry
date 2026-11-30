@@ -266,6 +266,21 @@ async def test_the_runner_refuses_a_second_abandoned_call_and_keeps_the_last_goo
         await store.close()
 
 
+def _submit_on_a_thread(gate: CallGate, func: Callable[[], None]) -> threading.Thread:
+    """Run ``func`` as aioodbc submits a call, on a thread of its own, and return that thread.
+
+    The gate cancels only a submitted call, never its own jobs (:meth:`CallGate.run`). The stand-in
+    future, the thread, has no ``cancelled``, so the call is never read as abandoned."""
+
+    def execute(run: Callable[..., Any], *args: Any) -> threading.Thread:
+        worker = threading.Thread(target=run, args=args, daemon=True)
+        worker.start()
+        return worker
+
+    worker: threading.Thread = gate.submit(execute, func)
+    return worker
+
+
 def test_cancel_running_is_refused_with_nothing_running() -> None:
     """The control: with no call running there is nothing to cancel, and no thread starts."""
     ran: list[str] = []
@@ -291,8 +306,7 @@ def test_a_returning_call_waits_for_its_cancel_before_any_job() -> None:
         threading.Event().wait(0.2)
         log.append("cancel:end")
 
-    worker = threading.Thread(target=gate.run, args=(statement,))
-    worker.start()
+    worker = _submit_on_a_thread(gate, statement)
     assert entered.wait(WAIT)
     assert gate.run_after_running_call(lambda: log.append("job"))
     assert gate.cancel_running(cancel) is True
@@ -338,12 +352,13 @@ async def test_the_refusal_says_what_clears_the_cap(
 
 
 @pytest.mark.parametrize("error", [RuntimeError, MemoryError, OSError, KeyboardInterrupt])
-def test_a_cancel_thread_that_fails_to_start_restores_the_count(
+def test_a_cancel_thread_that_fails_to_start_leaves_the_count_untouched(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, error: type[BaseException]
 ) -> None:
     """Red at 371cfe9f1bd for anything but RuntimeError: the count stayed raised, so the running
-    call, as it returned, waited for a cancel that never ran, and the connection wedged. Now every
-    failure restores it and is logged; a non-``Exception`` is raised again after that."""
+    call, as it returned, waited for a cancel that never ran, and the connection wedged. Since
+    hold 7264022779 the caller counts nothing, so a failed start leaves the count as it was; every
+    failure is logged, and a non-``Exception`` is raised again."""
     gate = CallGate()
     entered, leave = threading.Event(), threading.Event()
     log: list[str] = []
@@ -353,8 +368,7 @@ def test_a_cancel_thread_that_fails_to_start_restores_the_count(
         leave.wait(WAIT)
         log.append("statement:end")
 
-    worker = threading.Thread(target=gate.run, args=(statement,), daemon=True)
-    worker.start()
+    worker = _submit_on_a_thread(gate, statement)
     assert entered.wait(WAIT)
     assert gate.run_after_running_call(lambda: log.append("job"))
 
@@ -378,12 +392,406 @@ def test_a_cancel_thread_that_fails_to_start_restores_the_count(
             for r in caplog.records
         ), caplog.records
     finally:
-        # Unwedge a worker the failure left waiting, so a red arm does not hang the run.
-        with gate._state:
-            gate._cancelling = 0
-            gate._cancelled.notify_all()
+        _unwedge(gate)  # a worker the failure left waiting, so a red arm does not hang the run
         leave.set()
         worker.join(WAIT)
+
+
+_CANCEL_THREAD = "mefor-odbc-cancel"
+
+
+@dataclass
+class _Running:
+    """A call running in a gate on a worker thread, until ``leave`` is set."""
+
+    worker: threading.Thread
+    leave: threading.Event
+
+
+def _start_call(gate: CallGate, log: list[str], name: str = "statement") -> _Running:
+    entered, leave = threading.Event(), threading.Event()
+
+    def statement() -> None:
+        entered.set()
+        leave.wait(WAIT)
+        log.append(f"{name}:end")
+
+    worker = _submit_on_a_thread(gate, statement)
+    assert entered.wait(WAIT)
+    assert gate.run_after_running_call(lambda: log.append(f"{name}:job"))
+    return _Running(worker, leave)
+
+
+def _unwedge(gate: CallGate, *running: _Running) -> None:
+    """Free a worker a red arm left waiting on a count that never drops, so it never hangs."""
+    with gate._state:
+        gate._cancelling = 0
+        gate._cancelled.notify_all()
+    for r in running:
+        r.leave.set()
+        r.worker.join(WAIT)
+
+
+class _StateSpy:
+    """Stands in for ``CallGate._state`` around the real lock, which ``_cancelled`` still uses.
+
+    Records which thread takes it, and can make its next exit on one thread raise once, after the
+    real lock is released: the shape of an exception that lands just as a ``with`` block ends."""
+
+    def __init__(self, lock: Any) -> None:
+        self.lock = lock
+        self.takers: list[int] = []
+        self.raise_on: int | None = None
+
+    def __enter__(self) -> None:
+        self.lock.acquire()
+        self.takers.append(threading.get_ident())
+
+    def __exit__(self, *exc: object) -> None:
+        self.lock.release()
+        if self.raise_on == threading.get_ident():
+            self.raise_on = None
+            raise RuntimeError("injected as the read's with block ends")
+
+
+def _spy(gate: CallGate) -> _StateSpy:
+    spy = _StateSpy(gate._state)
+    gate._state = spy  # type: ignore[assignment]
+    return spy
+
+
+def test_a_cancel_thread_that_dies_before_it_claims_leaves_nothing_to_wait_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Red at 5c30693a177 (hold 7264022779, case A): ``start()`` returns once the new thread is
+    up, and the count was already raised, so a thread that died before it claimed the cancel left
+    the running call waiting for good. Now only a thread that claimed counts the cancel."""
+    gate = CallGate()
+    log: list[str] = []
+    running = _start_call(gate, log)
+    died: list[threading.Thread] = []
+    real_run = threading.Thread.run
+
+    def dying_run(self: threading.Thread) -> None:
+        if self.name != _CANCEL_THREAD:
+            real_run(self)
+            return
+        died.append(self)
+        raise RuntimeError("the cancel thread dies before its target runs")
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(threading.Thread, "run", dying_run)
+            m.setattr(threading, "excepthook", lambda _args: None)
+            assert gate.cancel_running(lambda: log.append("cancel")) is True
+            # ``start()`` returns before the new thread calls ``run``, so wait for it to.
+            assert _wait_for(lambda: bool(died)), "the cancel thread never ran"
+            died[0].join(WAIT)
+            assert not died[0].is_alive()
+        running.leave.set()
+        running.worker.join(WAIT)
+        assert not running.worker.is_alive(), "the call waited on a cancel nobody claimed"
+        assert log == ["statement:end", "statement:job"], log
+    finally:
+        _unwedge(gate, running)
+
+
+def test_an_exception_after_the_running_read_leaves_nothing_to_wait_for() -> None:
+    """Red at 5c30693a177 (hold 7263749208): the count was raised inside the read's ``with``
+    block, before the ``try`` that restores it, so an exception as that block ended left it
+    raised, and the running call never returned. Now the read counts nothing."""
+    gate = CallGate()
+    log: list[str] = []
+    running = _start_call(gate, log)
+    spy = _spy(gate)
+    try:
+        spy.raise_on = threading.get_ident()
+        with pytest.raises(RuntimeError, match="injected"):
+            gate.cancel_running(lambda: log.append("cancel"))
+        running.leave.set()
+        running.worker.join(WAIT)
+        assert not running.worker.is_alive(), "the call waited on a cancel that never started"
+        assert log == ["statement:end", "statement:job"], log
+    finally:
+        spy.raise_on = None
+        _unwedge(gate, running)
+
+
+def test_a_late_cancel_thread_never_cancels_the_next_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Red at 5c30693a177, by the first call never returning: the count was raised before the
+    thread ran, so the call waited for it. Now a cancel thread that runs only after its call has
+    returned, while the next call runs, finds another call, cancels nothing, and counts nothing."""
+    gate = CallGate()
+    log: list[str] = []
+    first = _start_call(gate, log, "first")
+    go = threading.Event()
+    held: list[threading.Thread] = []
+    real_run = threading.Thread.run
+
+    def late_run(self: threading.Thread) -> None:
+        if self.name == _CANCEL_THREAD:
+            held.append(self)
+            go.wait(2 * WAIT)  # past the first call's join, so a red arm reads one way
+        real_run(self)
+
+    second: _Running | None = None
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(threading.Thread, "run", late_run)
+            assert gate.cancel_running(lambda: log.append("cancel")) is True
+            # Until the thread is in the patched ``run``: it looks ``run`` up only once it starts.
+            assert _wait_for(lambda: bool(held)), "the cancel thread never ran"
+        first.leave.set()
+        first.worker.join(WAIT)
+        assert not first.worker.is_alive(), "the call waited on a cancel nobody had claimed"
+        second = _start_call(gate, log, "second")
+        go.set()
+        held[0].join(WAIT)
+        assert not held[0].is_alive()
+        assert "cancel" not in log, f"the late cancel reached the next call: {log}"
+        assert gate._cancelling == 0
+        second.leave.set()
+        second.worker.join(WAIT)
+        assert log == ["first:end", "first:job", "second:end", "second:job"], log
+    finally:
+        go.set()
+        _unwedge(gate, first, *([second] if second is not None else []))
+
+
+def test_a_failed_start_beside_a_claimed_cancel_never_wakes_the_call_early(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two cancels against one call: one claims and is still running, the other fails to start.
+    The call, as it returns, still waits for the claimed one before its job runs. A regression
+    control: green at 5c30693a177 too, where each cancel restored only its own count."""
+    gate = CallGate()
+    log: list[str] = []
+    running = _start_call(gate, log)
+    in_cancel, end_cancel = threading.Event(), threading.Event()
+
+    def slow_cancel() -> None:
+        in_cancel.set()
+        end_cancel.wait(WAIT)
+        log.append("cancel:end")
+
+    def refuse(_self: threading.Thread) -> None:
+        raise RuntimeError("no thread")
+
+    try:
+        assert gate.cancel_running(slow_cancel) is True
+        assert in_cancel.wait(WAIT)
+        with monkeypatch.context() as m:
+            m.setattr(threading.Thread, "start", refuse)
+            assert gate.cancel_running(lambda: log.append("refused")) is False
+        running.leave.set()
+        assert _wait_for(lambda: "statement:end" in log)
+        running.worker.join(0.3)
+        assert running.worker.is_alive(), "the call returned under a cancel still running"
+        assert log == ["statement:end"], log
+        end_cancel.set()
+        running.worker.join(WAIT)
+        assert not running.worker.is_alive()
+        assert log == ["statement:end", "cancel:end", "statement:job"], log
+    finally:
+        end_cancel.set()
+        _unwedge(gate, running)
+
+
+class _WaitSpy(threading.Condition):
+    """``CallGate._cancelled``, saying once a returning call is waiting on it."""
+
+    def __init__(self, lock: Any) -> None:
+        super().__init__(lock)
+        self.waiting = threading.Event()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self.waiting.set()
+        return super().wait(timeout)
+
+
+def test_a_cancel_issued_while_the_call_already_waits_cancels_nothing() -> None:
+    """Red at 5c30693a177: the call still read as running while it waited on its first cancel, so
+    a second cancel claimed it and ran ``SQLCancel`` on a statement that had already left the
+    driver, and the call waited for that one too. Now a call that has left the driver cannot be
+    claimed: the second cancel is refused, never runs, and the call returns once the first ends."""
+    gate = CallGate()
+    spy = _WaitSpy(gate._state)
+    gate._cancelled = spy
+    log: list[str] = []
+    running = _start_call(gate, log)
+    in_first, end_first = threading.Event(), threading.Event()
+
+    def first() -> None:
+        in_first.set()
+        end_first.wait(WAIT)
+        log.append("first:end")
+
+    try:
+        assert gate.cancel_running(first) is True
+        assert in_first.wait(WAIT)
+        running.leave.set()
+        assert spy.waiting.wait(WAIT), "the returning call never waited on its claimed cancel"
+        assert gate.cancel_running(lambda: log.append("second")) is False
+        end_first.set()
+        running.worker.join(WAIT)
+        assert not running.worker.is_alive()
+        assert log == ["statement:end", "first:end", "statement:job"], log
+    finally:
+        end_first.set()
+        _unwedge(gate, running)
+
+
+def test_two_claimed_cancels_are_both_waited_for() -> None:
+    """Two cancels that both claim one call: the call, as it returns, waits for both before its
+    job runs, not only for the first to end. A regression control: green at 5c30693a177 too, and
+    red on a gate that marked a cancel in flight with a flag instead of counting them."""
+    gate = CallGate()
+    log: list[str] = []
+    running = _start_call(gate, log)
+    entered = [threading.Event(), threading.Event()]
+    ends = [threading.Event(), threading.Event()]
+
+    def cancel(i: int) -> Callable[[], None]:
+        def run() -> None:
+            entered[i].set()
+            ends[i].wait(WAIT)
+            log.append(f"cancel{i}:end")
+
+        return run
+
+    try:
+        assert gate.cancel_running(cancel(0)) is True
+        assert gate.cancel_running(cancel(1)) is True
+        assert entered[0].wait(WAIT) and entered[1].wait(WAIT)
+        running.leave.set()
+        assert _wait_for(lambda: "statement:end" in log)
+        ends[0].set()
+        assert _wait_for(lambda: "cancel0:end" in log)
+        running.worker.join(0.3)
+        assert running.worker.is_alive(), "the call returned under its second cancel"
+        ends[1].set()
+        running.worker.join(WAIT)
+        assert not running.worker.is_alive()
+        assert log == ["statement:end", "cancel0:end", "cancel1:end", "statement:job"], log
+    finally:
+        for end in ends:
+            end.set()
+        _unwedge(gate, running)
+
+
+def test_a_submitted_close_is_never_cancelled() -> None:
+    """Red at 5c30693a177: a cancel claimed any running call, so one issued while a submitted
+    ``close`` freed its handle ran ``SQLCancel`` beside that free. Now a close is never claimed."""
+    gate = CallGate()
+    log: list[str] = []
+    entered, leave = threading.Event(), threading.Event()
+
+    def close() -> None:
+        entered.set()
+        leave.wait(WAIT)
+        log.append("close:end")
+
+    worker = _submit_on_a_thread(gate, close)
+    try:
+        assert entered.wait(WAIT)
+        assert gate.cancel_running(lambda: log.append("cancel")) is False
+        leave.set()
+        worker.join(WAIT)
+        assert not worker.is_alive()
+        assert log == ["close:end"], log
+    finally:
+        leave.set()
+        _unwedge(gate)
+        worker.join(WAIT)
+
+
+def test_the_engines_own_job_is_never_cancelled() -> None:
+    """Red at 5c30693a177: a cancel read any call as cancellable, so one issued while the gate ran
+    its own job, a close or a rollback through :meth:`CallGate.run`, ran beside that job as it
+    freed the handle. Now only a call aioodbc submitted can be cancelled."""
+    gate = CallGate()
+    log: list[str] = []
+    entered, leave = threading.Event(), threading.Event()
+
+    def job() -> None:
+        entered.set()
+        leave.wait(WAIT)
+        log.append("job:end")
+
+    worker = threading.Thread(target=gate.run, args=(job,), daemon=True)
+    worker.start()
+    try:
+        assert entered.wait(WAIT)
+        assert gate.cancel_running(lambda: log.append("cancel")) is False
+        leave.set()
+        worker.join(WAIT)
+        assert not worker.is_alive()
+        assert log == ["job:end"], log
+    finally:
+        leave.set()
+        _unwedge(gate)
+        worker.join(WAIT)
+
+
+def _wait_for(done: Callable[[], bool]) -> bool:
+    """Wait, up to :data:`WAIT`, until ``done()`` is true, and say whether it became true."""
+    pause = threading.Event()
+    for _ in range(int(WAIT / 0.01)):
+        if done():
+            return True
+        pause.wait(0.01)
+    return done()
+
+
+def test_an_interrupt_from_a_failed_start_never_hangs_the_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Red at 5c30693a177: the failure path took ``_state`` again to restore the count, so an
+    interrupt that also left that lock held would hang the caller (hold 7264022779, case C). Now
+    the caller never takes ``_state`` after its read, the interrupt gets out, and the call
+    returns with nothing to wait for."""
+    gate = CallGate()
+    log: list[str] = []
+    running = _start_call(gate, log)
+    spy = _spy(gate)
+    failed_at: list[int] = []
+    outcome: list[BaseException] = []
+
+    def interrupt(_self: threading.Thread) -> None:
+        failed_at.append(len(spy.takers))
+        raise KeyboardInterrupt
+
+    go = threading.Event()
+    me: list[int] = []
+
+    def caller() -> None:
+        me.append(threading.get_ident())
+        go.wait(WAIT)
+        try:
+            gate.cancel_running(lambda: log.append("cancel"))
+        except BaseException as exc:  # noqa: BLE001 - the outcome under test
+            outcome.append(exc)
+
+    calling = threading.Thread(target=caller, daemon=True)
+    calling.start()  # before the patch, which refuses every start
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(threading.Thread, "start", interrupt)
+            go.set()
+            calling.join(WAIT)
+        assert not calling.is_alive(), "the caller hung after the failed start"
+        assert outcome and isinstance(outcome[0], KeyboardInterrupt), outcome
+        assert failed_at, "the start was never reached"
+        again = [t for t in spy.takers[failed_at[0] :] if t == me[0]]
+        assert not again, "the caller took _state again after the failed start"
+        running.leave.set()
+        running.worker.join(WAIT)
+        assert not running.worker.is_alive(), "the call waited on a cancel that never started"
+        assert log == ["statement:end", "statement:job"], log
+    finally:
+        go.set()
+        _unwedge(gate, running)
+        calling.join(WAIT)
 
 
 class _Interrupt(BaseException):
