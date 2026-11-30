@@ -2242,8 +2242,7 @@ def test_the_sixth_sweep_states_both_adr_0197_locks_in_the_lock_prose() -> None:
         "turns it into a **429** that re-renders the step-up page",
     ):
         assert token in text, f"docs/SECURITY.md must state {token!r} (BACKLOG #1133, #2293)."
-    # BACKLOG #8242: both sentences were false, since the local sign-in's no-compare clear can end a
-    # live second-step lock and a password-only sign-in also reaches it; they were deleted.
+    # BACKLOG #8242: both sentences were deleted.
     for retired in (
         "The successful-login write can end a live **sign-in** lock only",
         "a sign-in reaches the successful-login write under a live sign-in lock only as a combined",
