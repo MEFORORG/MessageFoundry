@@ -8169,6 +8169,45 @@ async def test_a_failed_report_on_a_revocation_with_no_notice_is_logged_and_rais
         await store.close()
 
 
+async def test_a_failed_report_after_a_role_change_still_tells_the_user_with_the_count(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Vault BACKLOG #8221. A role change whose retried revoke ends a live session, then whose
+    report fails, sends ROLES_CHANGED with the roles written and the count of ended sessions, then
+    raises the report's failure. Fails if the notice loses ``sessions_revoked``, as a failed
+    revoke's notice does."""
+    store, _, service, _ = await _scoped_service(_GRP_A)
+    try:
+        notifier = _CapturingNotifier()
+        service._security_notifier = notifier
+        user = await store.get_user_by_username("jdoe")
+        assert user is not None
+        target = () if await store.get_user_role_ids(user.id) else (Role.OPERATOR.value,)
+        revocation = reconcile.SessionRevocation(
+            user.id, user.username, reason="roles_changed", role_ids=target
+        )
+        calls = _refusing_revokes(store, 1)
+        report = RuntimeError("synthetic: the held attempt's report failed")
+        _report_fails(monkeypatch, report)
+        with (
+            caplog.at_level(logging.ERROR, logger="messagefoundry.auth.service"),
+            pytest.raises(RuntimeError) as caught,
+        ):
+            await service._apply_reconcile_revocation(
+                revocation, watermark=await service._audit_watermark(), maps_held=True
+            )
+        assert caught.value is report
+        assert calls == [user.id, user.id], "the rowless retry did not run once"
+        assert sorted(await store.get_user_role_ids(user.id)) == sorted(target)
+        assert [r["sessions"] for r in _revoked_rows(await store.list_audit())] == [1]
+        assert [e.event_type for e in notifier.sent] == [ROLES_CHANGED]
+        assert notifier.sent[0].detail.get("sessions_revoked") == 1, "the count was not told"
+        assert notifier.sent[0].detail["roles_written"] is True
+        assert [r.getMessage() for r in _report_errors(caplog)] == [_REPORT_ERROR]
+    finally:
+        await store.close()
+
+
 async def test_a_failed_report_logs_its_class_and_account_at_error_and_its_traceback_at_debug(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
