@@ -238,18 +238,21 @@ def batch_note(snap: Snapshot) -> str:
     if not from_rows:
         how = "as the workbook's own last ledger sync recorded them"
     elif not from_sync:
-        how = f"as the {tab} tab's Status records them; no batch has a ledger sync count"
+        how = f"estimated from the {tab} tab's Status text; no batch was counted from a ledger sync"
     else:
         how = (
             f"as the workbook's own last ledger sync recorded them for {from_sync} of the "
-            f"batches, and as the {tab} tab's Status records them for {from_rows}"
+            f"batches, and estimated from the {tab} tab's Status text for {from_rows}"
         )
     caveat = (
         ""
         if not from_rows
         else " The seats write that Status by hand; it is no ledger sync. A row counts closed "
-        f"only when its Status begins with {', '.join(cm.RUNBOOK_CLOSED_WORDS)} in capitals and "
-        "names no PARTIAL remainder, so a row closed but recorded in other words counts open."
+        f"only when its Status begins with one of {', '.join(cm.RUNBOOK_CLOSED_WORDS)} in "
+        "capitals, not directly followed by a letter, digit, underscore, ?, / or -, and holds none "
+        f"of {', '.join(cm.RUNBOOK_OPEN_WORDS)} anywhere, in any case. The estimate can be wrong "
+        "either way: a closed row whose Status does not fit that rule counts open, and an open row "
+        "whose Status fits it counts closed."
     )
     stamp = f"; workbook saved {saved}." if saved else "."
     return f"Ledger rows closed across the runbook's batches, {how}{stamp}{caveat}"

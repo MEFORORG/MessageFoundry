@@ -1314,8 +1314,10 @@ RUNBOOK_CLOSED_WORDS = ("SHIPPED", "CLOSED", "DECLINED", "SUPERSEDED", "RETIRED"
 _CLOSED_STATUS = re.compile(
     r"\s*(?:" + "|".join(map(re.escape, RUNBOOK_CLOSED_WORDS)) + r")(?![\w?/-])"
 )
-#: Anywhere in a Status, an open remainder, as read_batch.py's R6 reads it: such a row is open.
-_OPEN_REMAINDER = re.compile(r"PARTIAL", re.IGNORECASE)
+#: Anywhere in a Status, in any case, each of these makes its row count open, history included.
+RUNBOOK_OPEN_WORDS = ("PARTIAL", "PROPOSED", "UNMERGED")
+_OPEN_STATUS = re.compile("|".join(map(re.escape, RUNBOOK_OPEN_WORDS)), re.IGNORECASE)
+_DIGIT = re.compile(r"\d")
 #: A batch or row number as the workbook stores it: "436", or "436.0" from a float-typed cell.
 _WHOLE_TEXT = re.compile(r"\s*(\d+)(?:\.0*)?\s*")
 
@@ -1463,32 +1465,39 @@ def _cell(row: Sequence[str], i: int) -> str:
 
 
 def rows_tab_census(rows: Sequence[Sequence[str]]) -> tuple[dict[str, tuple[int, int]], int]:
-    """Per batch, (rows whose Status records a closed ledger row, rows), from the ``Rows`` tab's
-    rows, header first; and how many lines repeat a row number already counted, which count once,
-    under the first batch that lists them. A line whose Batch or Row is no whole number is no
-    ledger row.
+    """Per batch, (rows whose Status reads closed, rows), from the ``Rows`` tab's rows, header
+    first; and how many lines hold a digit in both Batch and Row but no whole number in one of
+    them, which are not counted. Any other line without both whole numbers is no ledger row. A
+    row number on two lines is refused, since which line is current cannot be known.
 
-    The seats write that Status by hand, so it is no ledger sync: a row counts closed only when
-    its Status BEGINS with one of :data:`RUNBOOK_CLOSED_WORDS` and names no PARTIAL remainder, so
-    "proposed SHIPPED" or "SHIPPED; PARTIAL remainder" counts open."""
+    The seats write that Status by hand, so this is an estimate and no ledger sync: a row counts
+    closed only when its Status BEGINS with one of :data:`RUNBOOK_CLOSED_WORDS` and holds none of
+    :data:`RUNBOOK_OPEN_WORDS`. Free text can still mislead it either way."""
     at = _header_at(rows, RUNBOOK_ROWS_SHEET, ("Batch", "Row", "Status"))
     got: dict[str, tuple[int, int]] = {}
     seen: set[str] = set()
-    repeats = 0
+    repeated: list[str] = []
+    unnumbered = 0
     for row in rows[1:]:
-        batch = _number(_cell(row, at["Batch"]))
-        number = _number(_cell(row, at["Row"]))
+        cells = (_cell(row, at["Batch"]), _cell(row, at["Row"]))
+        batch, number = map(_number, cells)
         if batch is None or number is None:
+            unnumbered += all(map(_DIGIT.search, cells))
             continue
         if number in seen:
-            repeats += 1
+            repeated.append(number)
             continue
         seen.add(number)
         status = _cell(row, at["Status"])
-        shut = _CLOSED_STATUS.match(status) is not None and not _OPEN_REMAINDER.search(status)
+        shut = _CLOSED_STATUS.match(status) is not None and not _OPEN_STATUS.search(status)
         closed, total = got.get(batch, (0, 0))
         got[batch] = (closed + shut, total + 1)
-    return got, repeats
+    if repeated:
+        raise CollectError(
+            f"{len(set(repeated))} row numbers are on more than one line, and which line is "
+            f"current cannot be known: {_some(repeated)}"
+        )
+    return got, unnumbered
 
 
 def batch_census(
@@ -1581,14 +1590,14 @@ def c_batch_progress(ctx: Context, m: Metric) -> None:
     queue = xlsx_sheet_rows(data, RUNBOOK_SHEET)
     got = batch_census(queue)
     rows_tab_error: str | None = None
-    repeats = 0
+    unnumbered = 0
     if got["unsynced"]:
         # Read only when the ledger sync left a batch uncounted, so a fully synced workbook
         # needs no Rows tab.
         try:
-            by_batch, repeats = rows_tab_census(xlsx_sheet_rows(data, RUNBOOK_ROWS_SHEET))
+            by_batch, unnumbered = rows_tab_census(xlsx_sheet_rows(data, RUNBOOK_ROWS_SHEET))
         except CollectError as exc:
-            rows_tab_error = f"the {RUNBOOK_ROWS_SHEET!r} tab could not be read: {exc}"
+            rows_tab_error = f"the {RUNBOOK_ROWS_SHEET!r} tab could not be used: {exc}"
         else:
             got = batch_census(queue, by_batch)
 
@@ -1608,9 +1617,9 @@ def c_batch_progress(ctx: Context, m: Metric) -> None:
         faults.append(rows_tab_error)
     if got["unsynced"]:
         where = (
-            "and the Rows tab was not read"
+            f"and the {RUNBOOK_ROWS_SHEET!r} tab was not used"
             if rows_tab_error
-            else f"and no row on the {RUNBOOK_ROWS_SHEET!r} tab"
+            else f"and no row was counted for them from the {RUNBOOK_ROWS_SHEET!r} tab"
         )
         faults.append(
             f"{len(got['unsynced'])} batches carry no 'closed / rows' count {where}: "
@@ -1626,15 +1635,18 @@ def c_batch_progress(ctx: Context, m: Metric) -> None:
             f"{len(got['orphans'])} batches on the {RUNBOOK_ROWS_SHEET!r} tab are no live batch "
             f"on the {RUNBOOK_SHEET!r} tab, so their rows are not counted: " + _some(got["orphans"])
         )
-    if repeats:
+    if unnumbered:
         faults.append(
-            f"{repeats} lines on the {RUNBOOK_ROWS_SHEET!r} tab repeat a row number, counted once"
+            f"{unnumbered} lines on the {RUNBOOK_ROWS_SHEET!r} tab hold a Batch or Row that is "
+            "no whole number, so they are not counted"
         )
 
     closed = sum(got["rows_closed"].values())
     total = sum(got["rows"].values())
     if not total:
-        raise CollectError("; ".join(["the runbook's batches hold no ledger rows", *faults]))
+        raise CollectError(
+            "; ".join(["no ledger row was counted for the runbook's batches", *faults])
+        )
     m.value = floor_pct(closed, total)
     # Progress, not a health bar: no threshold says what share of the runbook should be closed.
     m.status = "info"

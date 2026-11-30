@@ -1556,8 +1556,8 @@ def test_a_batch_on_neither_source_is_named_partial(tmp_path: Path) -> None:
     m = _progress(tmp_path, _book({"Batch queue": queue, "Rows": _CUT_ROWS}))
     assert m.detail["rows_total"] == 6
     assert (
-        "1 batches carry no 'closed / rows' count and no row on the 'Rows' tab: 20004"
-        in (m.detail["partial_error"])
+        "1 batches carry no 'closed / rows' count and no row was counted for them from the "
+        "'Rows' tab: 20004" in (m.detail["partial_error"])
     )
 
 
@@ -1605,14 +1605,16 @@ def test_a_repeated_batch_counts_once_and_an_orphan_row_is_named(tmp_path: Path)
 
 
 def test_no_rows_anywhere_says_why(tmp_path: Path) -> None:
-    with pytest.raises(cm.CollectError, match="hold no ledger rows.*could not be read.*no 'Rows'"):
+    with pytest.raises(
+        cm.CollectError, match="no ledger row was counted.*could not be used.*no 'Rows'"
+    ):
         _progress(tmp_path, _book({"Batch queue": _CUT_QUEUE}))
     with pytest.raises(cm.CollectError, match=r"no longer has the columns \['Status'\]"):
         _progress(tmp_path, _book({"Batch queue": _CUT_QUEUE, "Rows": [["Batch", "Row"]]}))
     broken = [list(r) for r in _CUT_QUEUE]
     for r in broken[1:]:
         r[3] = "#REF!"
-    with pytest.raises(cm.CollectError, match="hold no ledger rows; 3 batches hold a 'Ledger"):
+    with pytest.raises(cm.CollectError, match="runbook's batches; 3 batches hold a 'Ledger"):
         _progress(tmp_path, _book({"Batch queue": broken, "Rows": _CUT_ROWS}))
 
 
@@ -1647,9 +1649,9 @@ def test_a_column_headed_twice_is_refused(tmp_path: Path) -> None:
 
 
 def test_rows_tab_census_counts_only_a_status_that_begins_closed() -> None:
-    got, repeats = cm.rows_tab_census(_CUT_ROWS)
+    got, unnumbered = cm.rows_tab_census(_CUT_ROWS)
     assert got == {"20001": (2, 3), "20002": (0, 2), "20003": (0, 1)}
-    assert repeats == 0
+    assert unnumbered == 0
 
     def one(status: str, row: str = "5") -> Any:
         return cm.rows_tab_census([["Batch", "Row", "Status"], ["1", row, status]])[0]
@@ -1669,6 +1671,9 @@ def test_rows_tab_census_counts_only_a_status_that_begins_closed() -> None:
         "SHIPPED-pending review",
         "SHIPPED/PARTIAL",
         "SHIPPED slice 1; PARTIAL remainder",
+        "SHIPPED in PR 5 (was: partially built)",
+        "SHIPPED (proposed)",
+        "CLOSED PR 3400 unmerged",
         "SHIPPEDX",
         "not CLOSED",
         "Built in PR 3467, proposed SHIPPED",
@@ -1680,11 +1685,36 @@ def test_rows_tab_census_counts_only_a_status_that_begins_closed() -> None:
         assert one("SHIPPED", row=row) == {}
 
 
-def test_a_repeated_row_counts_once_under_its_first_batch() -> None:
-    got, repeats = cm.rows_tab_census(
-        [["Batch", "Row", "Status"], ["5", "1", "SHIPPED"], ["5", "1", "SHIPPED"], ["6", "1", ""]]
+def test_a_repeated_row_refuses_the_rows_tab(tmp_path: Path) -> None:
+    # Either line could be the current one, and the other can sit under a batch not counted from
+    # this tab, so counting the first could drop the row, double it or take a stale Status.
+    queue = [*_CUT_QUEUE, ["20009", "EMPTY", "", "", ""]]
+    rows = [_CUT_ROWS[0], ["20009", "5502", "P1", "", "moved"], *_CUT_ROWS[1:]]
+    said = "'Rows' tab could not be used: 1 row numbers are on more than one line.*: 5502"
+    with pytest.raises(cm.CollectError, match=said):
+        _progress(tmp_path, _book({"Batch queue": queue, "Rows": rows}))
+    queue[2][3] = "1 / 2"  # a synced batch still counts, and the other two say why they do not
+    m = _progress(tmp_path, _book({"Batch queue": queue, "Rows": rows}))
+    assert (m.detail["rows_closed"], m.detail["rows_total"]) == (1, 2)
+    assert (
+        "2 batches carry no 'closed / rows' count and the 'Rows' tab was not used: 20001, 20003"
+        in (m.detail["partial_error"])
     )
-    assert (got, repeats) == ({"5": (1, 1)}, 2)
+
+
+def test_a_rows_line_with_an_unreadable_number_is_reported(tmp_path: Path) -> None:
+    rows = [*_CUT_ROWS, ["20003", "#4101", "P3", "", ""], ["20003", "4102, 4103", "P3", "", ""]]
+    rows += [
+        ["20003", "see above", "", "", ""],
+        ["20003", "", "", "", ""],
+        ["", "4104", "", "", ""],
+    ]
+    m = _progress(tmp_path, _book({"Batch queue": _CUT_QUEUE, "Rows": rows}))
+    assert m.detail["rows_total"] == 6
+    assert m.detail["partial_error"] == (
+        "2 lines on the 'Rows' tab hold a Batch or Row that is no whole number, so they are not "
+        "counted"
+    )
 
 
 @pytest.mark.parametrize(

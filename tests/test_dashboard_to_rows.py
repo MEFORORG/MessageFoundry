@@ -499,9 +499,11 @@ def test_batch_facts_name_the_cut_states_and_the_rows_tab_source() -> None:
     assert rows["batch_progress.batches_taken"]["value"] == 3
     assert rows["batch_progress.batches_other"]["value"] == 0
     note = rows["batch_progress"]["note"]
-    assert "as the Rows tab's Status records them; no batch has a ledger sync count" in note
+    assert "estimated from the Rows tab's Status text; no batch was counted from a ledger" in note
     assert "it is no ledger sync" in note
-    assert "begins with SHIPPED, CLOSED, DECLINED, SUPERSEDED, RETIRED in capitals" in note
+    assert "with one of SHIPPED, CLOSED, DECLINED, SUPERSEDED, RETIRED in capitals, not" in note
+    assert "holds none of PARTIAL, PROPOSED, UNMERGED anywhere, in any case" in note
+    assert "wrong either way" in note and "whose Status fits it counts closed" in note
 
 
 def test_the_batch_note_names_each_source_it_used() -> None:
@@ -514,11 +516,11 @@ def test_the_batch_note_names_each_source_it_used() -> None:
 
     synced = note({"ledger_sync": 4, "rows_tab": 0})
     assert "as the workbook's own last ledger sync recorded them." in synced
-    assert "by hand" not in synced
+    assert "by hand" not in synced and "estimate" not in synced
     assert "as the workbook's own last ledger sync recorded them" in note(None)
     mixed = note({"ledger_sync": 4, "rows_tab": 2})
-    assert "recorded them for 4 of the batches, and as the Rows tab's Status" in mixed
-    assert "for 2." in mixed
+    assert "recorded them for 4 of the batches, and estimated from the Rows tab's" in mixed
+    assert "Status text for 2." in mixed
 
 
 def test_series_rows_carry_the_ledger_history() -> None:
