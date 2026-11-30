@@ -253,32 +253,33 @@ _APT_READS = re.compile(r"\bapt(?:-get)?\s+(?:\S+\s+)*?(?:update|install|upgrade
 _RM = re.compile(r"rm\s")
 
 
-def _apt_paths_written(commands: list[str]) -> list[str]:
-    """Every apt source list or keyring path these commands name outside an rm."""
-    return [p for c in commands if not _RM.match(c) for p in _APT_CONFIG_PATH.findall(c)]
+def _apt_paths(commands: list[str], *, removed: bool) -> list[str]:
+    """Every apt source list or keyring path these commands name inside an rm, or outside one."""
+    return [
+        p for c in commands if bool(_RM.match(c)) is removed for p in _APT_CONFIG_PATH.findall(c)
+    ]
 
 
-def _apt_config_written(text: str) -> list[str]:
-    return [p for line in _instructions(text) for p in _apt_paths_written(_run_commands(line))]
-
-
-def _apt_config_left_behind(text: str) -> list[str]:
-    """Every apt source list or keyring a RUN writes and does not remove after its last apt read.
+def _apt_config(text: str) -> tuple[list[str], list[str]]:
+    """The apt source lists and keyrings the RUNs write, and those a RUN does not remove after its
+    last apt read.
 
     Per RUN: a removal in a LATER RUN still leaves the file in an earlier layer of the image.
     """
+    written: list[str] = []
     left: list[str] = []
     for line in _instructions(text):
         commands = _run_commands(line)
         last_read = max((i for i, c in enumerate(commands) if _APT_READS.search(c)), default=-1)
-        removed = {
-            path
-            for c in commands[last_read + 1 :]
-            if _RM.match(c)
-            for path in _APT_CONFIG_PATH.findall(c)
-        }
-        left += [p for p in _apt_paths_written(commands) if p not in removed]
-    return list(dict.fromkeys(left))
+        removed = set(_apt_paths(commands[last_read + 1 :], removed=True))
+        paths = _apt_paths(commands, removed=False)
+        written += paths
+        left += [p for p in paths if p not in removed]
+    return written, left
+
+
+def _apt_config_left_behind(text: str) -> list[str]:
+    return _apt_config(text)[1]
 
 
 _MS_KEY = "/usr/share/keyrings/microsoft-prod.gpg"
@@ -314,13 +315,11 @@ def test_the_apt_config_predicate_fires_on_the_pre_fix_shape_and_its_evasions() 
 
 
 def test_no_image_keeps_a_configured_third_party_apt_repo() -> None:
-    text = _DOCKERFILE.read_text(encoding="utf-8")
-    written = _apt_config_written(text)
+    written, left = _apt_config(_DOCKERFILE.read_text(encoding="utf-8"))
     assert {_MS_KEY, _MS_LIST} <= set(written), (
         f"the parser no longer sees the Microsoft key and list being written ({written}), so the "
         f"check below may be vacuous; update {_MS_KEY} / {_MS_LIST} here if they moved"
     )
-    left = _apt_config_left_behind(text)
     assert not left, (
         f"{left} outlive the RUN that writes them. Remove each with rm in the same RUN, after its "
         f"last apt-get update or install, so the image keeps no configured repo (BACKLOG #6181)."
@@ -331,14 +330,14 @@ _STORE_DIR = "/var/lib/mefor"
 _OWNER_ONLY = frozenset({"700", "0700"})
 
 
-def _names_store_dir(command: str) -> bool:
-    return any(arg.rstrip("/") == _STORE_DIR for arg in command.split()[1:])
+def _names_store_dir(words: list[str]) -> bool:
+    return any(arg.rstrip("/") == _STORE_DIR for arg in words[1:])
 
 
 def _store_dir_chmod_mode(command: str) -> str | None:
     """The mode a `chmod` command gives the store directory, or None if it is not one."""
     words = command.split()
-    if words[:1] != ["chmod"] or not _names_store_dir(command):
+    if words[:1] != ["chmod"] or not _names_store_dir(words):
         return None
     return next((w for w in words[1:] if not w.startswith("-")), "")
 
@@ -350,12 +349,12 @@ def _store_dir_mode_faults(text: str) -> list[str]:
     anywhere may give it another mode.
     """
     faults: list[str] = []
-    made = 0
+    made = False
     for line in _instructions(text):
         commands = _run_commands(line)
         for i, c in enumerate(commands):
-            if re.match(r"mkdir\s", c) and _names_store_dir(c):
-                made += 1
+            if re.match(r"mkdir\s", c) and _names_store_dir(c.split()):
+                made = True
                 if not any(_store_dir_chmod_mode(d) in _OWNER_ONLY for d in commands[i + 1 :]):
                     faults.append(f"{line!r} makes {_STORE_DIR} without `chmod 0700` after it")
             mode = _store_dir_chmod_mode(c)
@@ -366,21 +365,20 @@ def _store_dir_mode_faults(text: str) -> list[str]:
     return faults
 
 
-#: runtime-base's user step as it was before BACKLOG #6181: the directory keeps mkdir's 0755.
-_PRE_FIX_STORE = f"""\
+def _with_chmod(mode: str | None) -> str:
+    """runtime-base's user step, with `chmod <mode>` on the store directory after the chown."""
+    lock = "" if mode is None else f" \\\n && chmod {mode} {_STORE_DIR}"
+    return f"""\
 FROM python-base AS runtime-base
 RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin mefor \\
  && mkdir -p {_STORE_DIR} /config \\
- && chown -R 10001:10001 {_STORE_DIR}
+ && chown -R 10001:10001 {_STORE_DIR}{lock}
 WORKDIR {_STORE_DIR}
 """
 
 
-def _with_chmod(mode: str) -> str:
-    """:data:`_PRE_FIX_STORE` with `chmod <mode>` on the store directory after the chown."""
-    anchor = f"chown -R 10001:10001 {_STORE_DIR}\n"
-    assert anchor in _PRE_FIX_STORE
-    return _PRE_FIX_STORE.replace(anchor, f"{anchor[:-1]} \\\n && chmod {mode} {_STORE_DIR}\n")
+#: runtime-base's user step as it was before BACKLOG #6181: the directory keeps mkdir's 0755.
+_PRE_FIX_STORE = _with_chmod(None)
 
 
 def test_the_store_dir_predicate_fires_on_the_pre_fix_shape_and_its_evasions() -> None:
