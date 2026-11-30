@@ -34,6 +34,7 @@ from messagefoundry.controlchars import has_lone_surrogate
 from messagefoundry.logging_setup import build_stderr_handler, configure_logging
 from messagefoundry.store import MessageStore, audit_tee
 from messagefoundry.store.audit_tee import emit_audit_tee
+from tests._pem_fixture import b64_run, pem_block
 from tests._phi_gate_provisions import AT_REST_OPT_OUT_TOML
 from tests.test_logging import _decoded_from_the_log
 
@@ -907,8 +908,10 @@ def test_a_value_over_the_window_ends_with_its_bound_note_and_hides_the_name(cap
 
 
 def _raw_tee_lines(cases: list[dict[str, str | None]], monkeypatch, *, scrub: bool) -> list[str]:
-    """Each case's tee line as ``emit_audit_tee`` hands it to the logger, before any handler, with
-    the field scrub on or switched off, which is the code before #3045."""
+    """Each case's tee line as ``emit_audit_tee`` hands it to the logger, before any handler. With
+    ``scrub`` off, the line the code before #3045 built, which the handlers then rewrote; with it
+    on, the finished line, which the handlers do not rewrite (BACKLOG #5649), so every sink
+    receives it as it is (:func:`_sinks`)."""
     lines: list[str] = []
 
     class _Capture:
@@ -920,7 +923,12 @@ def _raw_tee_lines(cases: list[dict[str, str | None]], monkeypatch, *, scrub: bo
         patch.setattr(audit_tee, "audit_logger", _Capture())
         patch.setattr(audit_tee, "ensure_logger_sink", lambda _logger: None)
         if not scrub:
-            patch.setattr(audit_tee, "_scrub_field", lambda value, **_kw: value)
+            patch.setattr(
+                audit_tee,
+                "_finished_line",
+                lambda record, *_a: json.dumps(record, ensure_ascii=False),
+            )
+            patch.setattr(audit_tee, "_log_finished_audit_line", lambda logger, ln: logger.info(ln))
         for fields in cases:
             emit_audit_tee(
                 ts=1.0,
@@ -932,6 +940,14 @@ def _raw_tee_lines(cases: list[dict[str, str | None]], monkeypatch, *, scrub: bo
     return lines
 
 
+def _sinks(line: str, *, finished: bool) -> list[str]:
+    """What each modelled sink writes for ``line``: the line itself on every sink for a finished
+    line, which the handlers skip, and otherwise each sink's reading of it."""
+    from messagefoundry.logging_setup import SHIPPED_HANDLER_COUNT, sink_readings
+
+    return [line] * SHIPPED_HANDLER_COUNT if finished else sink_readings(line)
+
+
 def _unplaced(line: str) -> str:
     """``line`` without the two placeholders the passes write, which are not text of a value."""
     return line.replace("[redacted]", " ").replace("<redacted>", " ")
@@ -941,24 +957,29 @@ def _shown_per_sink_that_main_hid(
     cases: list[dict[str, str | None]], monkeypatch
 ) -> list[tuple[int, str, list[str]]]:
     """Each sink, case and word that this code's line shows on that sink, counted, more often
-    than the line before #3045 showed it on the same sink. The Nth sink runs the chain N times."""
+    than the line before #3045 showed it on the same sink. The Nth sink runs the chain N times.
+    The record's frame, its keys and anchors with each text field empty, is not counted: the
+    line before #3045 could lose it to a span, and keeping it is the fix (BACKLOG #5649)."""
     from collections import Counter
-
-    from messagefoundry.logging_setup import sink_readings
 
     before = _raw_tee_lines(cases, monkeypatch, scrub=False)
     after = _raw_tee_lines(cases, monkeypatch, scrub=True)
+    texts = ("action", "actor", "channel_id", "client", "detail")
     shown = []
     for case, old, new in zip(cases, before, after, strict=True):
+        frame = json.dumps(
+            {k: "" if k in texts and v is not None else v for k, v in json.loads(new).items()}
+        )
         for sink, (old_out, new_out) in enumerate(
-            zip(sink_readings(old), sink_readings(new), strict=True), start=1
+            zip(_sinks(old, finished=False), _sinks(new, finished=True), strict=True), start=1
         ):
             # Both readings: escapes as breaks however many backslashes spell them, and the line
             # as JSON text, where an escaped backslash is one break and what follows is text.
             for escape in (_ESCAPE_TEXT, _JSON_TEXT_ESCAPE):
                 old_words = Counter(_WORD.findall(escape.sub(" ", _unplaced(old_out))))
                 new_words = Counter(_WORD.findall(escape.sub(" ", _unplaced(new_out))))
-                if extra := sorted(new_words - old_words):
+                frame_words = Counter(_WORD.findall(escape.sub(" ", frame)))
+                if extra := sorted(new_words - old_words - frame_words):
                     shown.append((sink, ascii(case), extra))
     return shown
 
@@ -994,14 +1015,12 @@ def _unparsed_per_sink_where_main_parsed(
 ) -> list[tuple[int, str]]:
     """Each sink and case where the line before #3045, read on that sink, parsed as JSON and this
     code's line, read on the same sink, does not."""
-    from messagefoundry.logging_setup import sink_readings
-
     before = _raw_tee_lines(cases, monkeypatch, scrub=False)
     after = _raw_tee_lines(cases, monkeypatch, scrub=True)
     unparsed = []
     for case, old, new in zip(cases, before, after, strict=True):
         for sink, (old_out, new_out) in enumerate(
-            zip(sink_readings(old), sink_readings(new), strict=True), start=1
+            zip(_sinks(old, finished=False), _sinks(new, finished=True), strict=True), start=1
         ):
             if audit_tee._parses(old_out) and not audit_tee._parses(new_out):
                 unparsed.append((sink, ascii(case)))
@@ -1049,7 +1068,6 @@ def test_an_over_window_record_shows_no_text_past_mains_cut(monkeypatch) -> None
     """An over-window record, read by each modelled sink, shows no text past the sink clamp's cut
     that main's own line, read by the same sink, does not show. A marker word sits past the
     window in each case; the control first checks main's sinks drop it. Synthetic values."""
-    from messagefoundry.logging_setup import sink_readings
 
     tail = "PASTCUTTAIL"
     filler = "word " * 14000
@@ -1065,40 +1083,12 @@ def test_an_over_window_record_shows_no_text_past_mains_cut(monkeypatch) -> None
     before = _raw_tee_lines(cases, monkeypatch, scrub=False)
     after = _raw_tee_lines(cases, monkeypatch, scrub=True)
     for case, old, new in zip(cases, before, after, strict=True):
-        old_reads, new_reads = sink_readings(old), sink_readings(new)
+        old_reads, new_reads = _sinks(old, finished=False), _sinks(new, finished=True)
         # The control: the marker is past main's cut on every sink, so this test measures that cut.
         assert all(tail not in r for r in old_reads), ascii(case)[:80]
         assert all(tail not in r for r in new_reads), ascii(case)[:80]
     shown = _shown_per_sink_that_main_hid(cases, monkeypatch)
     assert not shown, [(sink, case[:80], words) for sink, case, words in shown[:10]]
-
-
-def test_a_fault_in_the_line_check_ships_the_line_before_3045(monkeypatch) -> None:
-    """The Lander's hold on engine PR 2864 (B2): a fault while reading the sinks ships the old
-    line, which meets the bar by definition, never an unchecked candidate. Synthetic values."""
-
-    def boom(_text: str) -> list[str]:
-        raise RuntimeError("synthetic")
-
-    monkeypatch.setattr(audit_tee, "sink_readings", boom)
-    monkeypatch.setattr(audit_tee, "_LINE_SCRUB_FAULT_LOGGED", True)
-    before: dict[str, object] = {"actor": "\x01DOE JANE ABC|x", "seq": 1}
-    after: dict[str, object] = {"actor": "\x01[redacted] ABC|[redacted]", "seq": 1}
-    assert audit_tee._tee_line(before, after) == json.dumps(before, ensure_ascii=False)
-
-
-def test_a_fault_while_bounding_the_detail_ships_the_line_before_3045(monkeypatch) -> None:
-    """Review of the B1 repair: a fault in ``_bounded_detail``, outside both scrub guards, dropped
-    the record. It ships the line before #3045 instead. Synthetic values."""
-
-    def boom(*_args: object) -> str:
-        raise RuntimeError("synthetic")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(audit_tee, "_bounded_detail", boom)
-        patch.setattr(audit_tee, "_LINE_SCRUB_FAULT_LOGGED", True)
-        scrubbed = _raw_tee_lines([{"detail": "\x01DOE JANE"}], monkeypatch, scrub=True)
-    assert scrubbed == _raw_tee_lines([{"detail": "\x01DOE JANE"}], monkeypatch, scrub=False)
 
 
 def test_a_detail_the_scrub_left_alone_never_builds_the_whole_field_detail(monkeypatch) -> None:
@@ -1168,119 +1158,21 @@ def test_a_detail_hidden_whole_is_the_bounded_placeholder(monkeypatch) -> None:
 #: Review of the PR 2864 repair: an ``actor`` the scrub hides whole, the only field it changes,
 #: beside a ``channel_id`` carrying ``Bearer %7C``, which it leaves alone. With the actor hidden,
 #: the line shows no word main's line hid on any sink, and parses on none where main's parsed. So
-#: the old line ships for the parse floor, not for a word.
+#: the old line is chosen for the parse floor, not for a word.
 _PARSE_FLOOR_FALLBACK: dict[str, str | None] = {
     "actor": "token=hunter2\t\\u1234secret",
     "channel_id": "&%7CBearer %7C",
 }
 
 
-def test_the_old_line_names_the_parse_floor_when_that_is_what_fired(monkeypatch, caplog) -> None:
-    """Review of the PR 2864 repair: the warning said the old line shipped because hiding the
-    changed fields would still show a word, which is false where only the parse floor fired. It
-    names the reason that fired, and no field value. Synthetic values."""
-    from messagefoundry.logging_setup import sink_readings
-
-    monkeypatch.setattr(audit_tee, "_OLD_LINE_REASONS_LOGGED", set())
-    # The control on the fixture: the scrub changes the actor alone.
-    assert audit_tee._scrub_field(_PARSE_FLOOR_FALLBACK["actor"]) == "[redacted]"
-    assert audit_tee._scrub_field(_PARSE_FLOOR_FALLBACK["channel_id"]) == "&%7CBearer %7C"
-    with caplog.at_level(logging.WARNING, logger=audit_tee.__name__):
-        (after,) = _raw_tee_lines([_PARSE_FLOOR_FALLBACK], monkeypatch, scrub=True)
-    (before,) = _raw_tee_lines([_PARSE_FLOOR_FALLBACK], monkeypatch, scrub=False)
-    assert after == before  # the old line shipped
-    # The control on the example: main's line parses on every sink.
-    assert all(audit_tee._parses(r) for r in sink_readings(before))
-    (warning,) = [r.getMessage() for r in caplog.records if "without the C0" in r.getMessage()]
-    assert "unparseable" in warning and "show a word" not in warning
-    assert "hunter2" not in warning and "Bearer" not in warning and "%7C" not in warning
-
-
-_SHOWS = "show a word the line before it hid"
-_UNPARSED = "leave a sink's reading unparseable where the line before it parsed"
-#: The old line hid every key after ``ABC|``; hiding the actor shows them. Main's line parses on
-#: no sink, so the parse floor cannot fire.
-_WORD_BEFORE: dict[str, object] = {"actor": "\x01DOE JANE ABC|x", "seq": 1}
-_WORD_AFTER: dict[str, object] = {"actor": "\x01[redacted] ABC|[redacted]", "seq": 1}
 #: :data:`_PARSE_FLOOR_FALLBACK` as a record, with a ``detail`` the scrub leaves alone, which a
 #: test can change in its ``after``.
 _FLOOR_BEFORE: dict[str, object] = {**_PARSE_FLOOR_FALLBACK, "detail": "ok", "seq": 1}
 
 
-def _old_line_warnings(caplog, before, after, whole_detail=lambda: "[redacted]") -> list[str]:
-    """The warnings ``_tee_line`` logs for one record, which must ship as the old line."""
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger=audit_tee.__name__):
-        assert audit_tee._tee_line(before, after, whole_detail) == json.dumps(
-            before, ensure_ascii=False
-        )
-    return [r.getMessage() for r in caplog.records if "without the C0" in r.getMessage()]
-
-
-def _worded(*reasons: str) -> str:
-    return (
-        "an off-box audit record shipped without the C0 field scrub, because hiding its changed "
-        f"fields whole would still {' and '.join(reasons)}; later cases are logged only where they "
-        "name a reason not yet logged in this process"
-    )
-
-
-def test_the_old_line_names_a_shown_word_alone(monkeypatch, caplog) -> None:
-    """Review of the PR 2864 repair: where only a shown word fired, the warning names that reason
-    alone. Synthetic values."""
-    from messagefoundry.logging_setup import sink_readings
-
-    monkeypatch.setattr(audit_tee, "_OLD_LINE_REASONS_LOGGED", set())
-    old_line = json.dumps(_WORD_BEFORE, ensure_ascii=False)
-    assert not any(audit_tee._parses(r) for r in sink_readings(old_line))
-    assert _old_line_warnings(caplog, _WORD_BEFORE, _WORD_AFTER) == [_worded(_SHOWS)]
-
-
-def test_the_old_line_names_both_reasons_joined(monkeypatch, caplog) -> None:
-    """Review of the PR 2864 repair: where the hidden-whole candidate both shows a word, here the
-    ``detail`` ``whole_detail`` gives, and fails the parse floor, the warning names both, joined.
-    Synthetic values."""
-    monkeypatch.setattr(audit_tee, "_OLD_LINE_REASONS_LOGGED", set())
-    after = {**_FLOOR_BEFORE, "actor": "[redacted]", "detail": "ko"}
-    warnings = _old_line_warnings(caplog, _FLOOR_BEFORE, after, lambda: "zebra")
-    assert warnings == [_worded(_SHOWS, _UNPARSED)]
-
-
-def test_the_old_line_names_the_last_candidates_reasons(monkeypatch, caplog) -> None:
-    """Review of the PR 2864 repair: the scrubbed line shows a word, ``zebra``, and the line with
-    the changed fields hidden whole fails only the parse floor. The warning names the last
-    candidate's reason, not the first's. Synthetic values."""
-    monkeypatch.setattr(audit_tee, "_OLD_LINE_REASONS_LOGGED", set())
-    after = {**_FLOOR_BEFORE, "actor": "zebra"}
-    assert _old_line_warnings(caplog, _FLOOR_BEFORE, after) == [_worded(_UNPARSED)]
-
-
-def test_a_second_old_line_reason_is_logged_after_the_first(monkeypatch, caplog) -> None:
-    """Review of the PR 2864 repair: one flag for both reasons meant a parse-floor fallback after
-    a shown-word one was never logged. Each reason is logged, and a warning naming only logged
-    reasons is not logged again. Synthetic values."""
-    monkeypatch.setattr(audit_tee, "_OLD_LINE_REASONS_LOGGED", set())
-    floor_after = {**_FLOOR_BEFORE, "actor": "[redacted]"}
-    assert _old_line_warnings(caplog, _WORD_BEFORE, _WORD_AFTER) == [_worded(_SHOWS)]
-    assert _old_line_warnings(caplog, _WORD_BEFORE, _WORD_AFTER) == []
-    assert _old_line_warnings(caplog, _FLOOR_BEFORE, floor_after) == [_worded(_UNPARSED)]
-    assert _old_line_warnings(caplog, _FLOOR_BEFORE, floor_after) == []
-
-
-def test_a_logged_reason_is_named_again_beside_a_new_one(monkeypatch, caplog) -> None:
-    """Review of the PR 2864 repair: the warning is logged where it names a reason not yet logged,
-    and it names every reason that fired, so a logged one can appear again. Synthetic values."""
-    monkeypatch.setattr(audit_tee, "_OLD_LINE_REASONS_LOGGED", set())
-    both_after = {**_FLOOR_BEFORE, "actor": "[redacted]", "detail": "ko"}
-    assert _old_line_warnings(caplog, _WORD_BEFORE, _WORD_AFTER) == [_worded(_SHOWS)]
-    warnings = _old_line_warnings(caplog, _FLOOR_BEFORE, both_after, lambda: "zebra")
-    assert warnings == [_worded(_SHOWS, _UNPARSED)]
-    assert _old_line_warnings(caplog, _FLOOR_BEFORE, both_after, lambda: "zebra") == []
-
-
 def test_an_earlier_candidate_that_shows_a_word_is_not_parsed(monkeypatch) -> None:
-    """Review of the PR 2864 repair: only the last candidate's reasons are reported, so the
-    scrubbed line, which shows ``zebra``, is rejected without parsing its readings. Synthetic."""
+    """Review of the PR 2864 repair: a candidate that shows a word is rejected without parsing
+    its readings, so the scrubbed line, which shows ``zebra``, is never parsed. Synthetic."""
     from messagefoundry.logging_setup import sink_readings
 
     parsed: list[str] = []
@@ -1291,52 +1183,10 @@ def test_an_earlier_candidate_that_shows_a_word_is_not_parsed(monkeypatch) -> No
         return real(text)
 
     monkeypatch.setattr(audit_tee, "_parses", counted)
-    monkeypatch.setattr(audit_tee, "_OLD_LINE_REASONS_LOGGED", {_SHOWS, _UNPARSED})
     after = {**_FLOOR_BEFORE, "actor": "zebra"}
     audit_tee._tee_line(_FLOOR_BEFORE, after)
     first = set(sink_readings(json.dumps(after, ensure_ascii=False)))
     assert parsed and not first & set(parsed)
-
-
-def test_a_fault_that_ships_the_old_line_says_so(monkeypatch, caplog) -> None:
-    """Review of the PR 2864 repair: a fault in the line check logged that the field ships
-    redacted, when the record ships as the line before #3045, and shared one flag with the field
-    fault, so whichever came second was never logged. Synthetic values."""
-
-    def boom(_text: str) -> list[str]:
-        raise RuntimeError("synthetic DOE JANE")
-
-    monkeypatch.setattr(audit_tee, "sink_readings", boom)
-    monkeypatch.setattr(audit_tee, "_FIELD_SCRUB_FAULT_LOGGED", True)
-    monkeypatch.setattr(audit_tee, "_LINE_SCRUB_FAULT_LOGGED", False)
-    with caplog.at_level(logging.WARNING, logger=audit_tee.__name__):
-        audit_tee._tee_line(_WORD_BEFORE, _WORD_AFTER)
-        audit_tee._tee_line(_WORD_BEFORE, _WORD_AFTER)
-    (fault,) = [r.getMessage() for r in caplog.records if "scrub failed" in r.getMessage()]
-    assert fault == _LINE_FAULT
-
-
-_LINE_FAULT = (
-    "the audit tee's C0 scrub failed (RuntimeError); the record ships without it, as the line "
-    "before the scrub, and further such faults in this process are not logged"
-)
-
-
-def test_a_fault_while_bounding_the_detail_says_the_old_line_ships(monkeypatch, caplog) -> None:
-    """Review of the PR 2864 repair: the fault in ``emit_audit_tee`` around ``_bounded_detail``
-    ships the line before #3045, and logs that, not the field fault. Synthetic values."""
-
-    def boom(*_args: object) -> str:
-        raise RuntimeError("synthetic DOE JANE")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(audit_tee, "_bounded_detail", boom)
-        patch.setattr(audit_tee, "_FIELD_SCRUB_FAULT_LOGGED", True)
-        patch.setattr(audit_tee, "_LINE_SCRUB_FAULT_LOGGED", False)
-        with caplog.at_level(logging.WARNING, logger=audit_tee.__name__):
-            _raw_tee_lines([{"detail": f"{chr(0x01)}DOE JANE"}], monkeypatch, scrub=True)
-    faults = [r.getMessage() for r in caplog.records if "scrub failed" in r.getMessage()]
-    assert faults == [_LINE_FAULT]
 
 
 def test_a_long_value_with_no_control_is_not_touched() -> None:
@@ -1346,21 +1196,13 @@ def test_a_long_value_with_no_control_is_not_touched() -> None:
     assert audit_tee._scrub_field(value) is value
 
 
-class _MixedReadingLeak(Exception):
-    """The one failure the xfail below expects."""
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=_MixedReadingLeak,
-    reason="KNOWN RESIDUAL of BACKLOG #3045: every control in a value is read the same way, so "
-    "text that needs one control as a space and another as nothing is missed by every reading. "
-    "See emit_audit_tee's docstring.",
-)
-def test_text_that_needs_two_controls_read_differently_is_redacted() -> None:
+def test_text_that_needs_two_controls_read_differently_is_redacted(capsys) -> None:
+    """A strict xfail until BACKLOG #5649: every control in a value was read the same way, so text
+    that needs one control as a space and another as nothing was missed by every reading. The
+    shipped field is now read with each control either way. Synthetic values."""
     value = f"on{chr(0x01)}05/05/19{chr(0x02)}80"
-    if "80" in audit_tee._scrub_field(value):
-        raise _MixedReadingLeak(ascii(value))
+    (line,) = _tee_lines([{"actor": value}], capsys)
+    assert "80" not in line.split("messagefoundry.audit: ", 1)[1], line
 
 
 def test_a_long_backslash_run_is_scanned_in_linear_time() -> None:
@@ -1393,18 +1235,6 @@ def test_a_long_backslash_run_is_scanned_in_linear_time() -> None:
 def test_the_line_escape_pattern_still_reads_each_escape_as_a_break() -> None:
     line = 'a\\nb \\\\u0001c \\"d e\\\\'
     assert audit_tee._LINE_ESCAPE.sub(" ", line).split() == ["a", "b", "c", "d", "e"]
-
-
-def test_a_fault_on_a_json_detail_ships_a_json_string(monkeypatch) -> None:
-    """Review round 3: every other whole-field path for a JSON detail ships the JSON string."""
-
-    def boom(_text: str) -> str:
-        raise RuntimeError("synthetic")
-
-    monkeypatch.setattr(audit_tee, "scrub_log_text", boom)
-    monkeypatch.setattr(audit_tee, "_FIELD_SCRUB_FAULT_LOGGED", False)
-    out = audit_tee._scrub_field(json.dumps({"error": "a\nb"}), detail=True)
-    assert json.loads(out) == "[redacted]"
 
 
 def test_a_control_with_nothing_to_redact_keeps_the_actor() -> None:
@@ -1442,41 +1272,17 @@ def test_scrub_log_text_is_the_handler_chain_without_the_control_scrub() -> None
         assert scrub_log_text(value) != value or value == "ok"
 
 
-def test_a_field_scrub_fault_returns_the_field_redacted(monkeypatch, caplog) -> None:
-    """Fail closed: a fault in the passes makes ``_scrub_field`` return the field as the
-    placeholder, logged once, by type and never with the value. What ships is still
-    ``_tee_line``'s choice, which can be the line before #3045, with the field unscrubbed."""
-
-    def boom(_text: str) -> str:
-        raise RuntimeError("synthetic DOE JANE")
-
-    monkeypatch.setattr(audit_tee, "scrub_log_text", boom)
-    monkeypatch.setattr(audit_tee, "_FIELD_SCRUB_FAULT_LOGGED", False)
-    with caplog.at_level(logging.WARNING, logger=audit_tee.__name__):
-        assert audit_tee._scrub_field(f"{chr(0x01)}DOE JANE") == "[redacted]"
-        assert audit_tee._scrub_field(f"{chr(0x01)}x") == "[redacted]"
-    faults = [r for r in caplog.records if "field scrub failed" in r.getMessage()]
-    assert len(faults) == 1
-    assert "DOE" not in faults[0].getMessage() and "RuntimeError" in faults[0].getMessage()
-
-
 def _tee_line(text: str) -> str:
     (line,) = (ln for ln in text.splitlines() if "auth.login_failed" in ln)
     return line.split("messagefoundry.audit: ", 1)[1]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=json.JSONDecodeError,
-    reason="KNOWN RESIDUAL, not built here: every handler re-filters the one shared LogRecord, so "
-    "the file handler and the forwarder re-run the chain over the first handler's escaped text, "
-    "and a field-run pass takes the closing quote. See emit_audit_tee's docstring.",
-)
 @pytest.mark.parametrize("separator", [chr(0x7F), chr(0x2028)])
 def test_a_later_handler_keeps_the_tee_json(separator: str, tmp_path: Path, capsys) -> None:
-    """The second sink must parse too. It does not yet; when it does, this flips to a failure
-    and the marker comes off. The first sink, stdout, parses, and that is asserted first, so the
-    expected failure can only come from the later sink."""
+    """The second sink must parse too. A strict xfail until BACKLOG #5649: every handler re-ran
+    the chain over the one shared record, so the file handler re-filtered the first handler's
+    escaped text and a field-run pass took the closing quote. The handlers no longer rewrite the
+    tee's finished line. The first sink, stdout, is asserted first."""
     from messagefoundry.logging_setup import LogFile
 
     log_path = tmp_path / "engine.log"
@@ -2050,3 +1856,241 @@ def test_the_fallback_sink_is_removed_once_the_process_configures_logging() -> N
 
         assert audit_tee.audit_logger.handlers == [late]
     assert [json.loads(m)["action"] for m in late.messages] == ["second"]
+
+
+# --- BACKLOG #5649: each field is scrubbed, then the record is serialized once -----------------
+
+
+def _tee_on_three_sinks(tmp_path: Path, capsys, monkeypatch, **fields: str | None) -> dict:
+    """The tee document stdout, the file and the off-box forwarder each receive for one record,
+    through the handlers ``configure_logging`` installs, the forwarder's socket handler replaced
+    by an in-memory collector. Not parsed, so a test can say which sink broke."""
+    from messagefoundry import logging_setup
+    from messagefoundry.logging_setup import LogFile, SyslogForward
+
+    collector = _Collector()
+    monkeypatch.setattr(logging_setup, "_build_syslog_handler", lambda *_a, **_k: collector)
+    for name in ("_forward_configured", "_forward_start_failure", "_forward_delivery_confirmed"):
+        monkeypatch.setattr(logging_setup, name, getattr(logging_setup, name))
+    log_path = tmp_path / "engine.log"
+    record = {
+        "action": "auth.login_failed",
+        "actor": "alice",
+        "channel_id": "IB_ACME_ADT",
+        "client": "192.0.2.7",
+        "detail": "ok",
+        **fields,
+    }
+    with _handlerless_process():
+        try:
+            configure_logging(
+                "INFO",
+                fmt="text",
+                log_file=LogFile(path=str(log_path)),
+                forward=SyslogForward(host="collector.invalid", port=6514, protocol="tcp"),
+            )
+            capsys.readouterr()
+            emit_audit_tee(ts=1.0, row_id=7, seq=5, row_hash=_HASH, **record)  # type: ignore[arg-type]
+        finally:
+            for handler in list(logging.getLogger().handlers):
+                handler.close()
+        stdout_text = capsys.readouterr().out
+        file_text = log_path.read_text(encoding="utf-8")
+    documents = {}
+    for sink, lines in (("stdout", stdout_text.splitlines()), ("file", file_text.splitlines())):
+        (line,) = [ln for ln in lines if "messagefoundry.audit: " in ln]
+        documents[sink] = line.split("messagefoundry.audit: ", 1)[1]
+    (forwarded,) = [ln for ln in collector.lines if "row_hash" in ln]
+    documents["forwarder"] = json.loads(forwarded)["message"]
+    return documents
+
+
+@pytest.mark.parametrize(
+    ("actor", "later_fields"),
+    [
+        ("password=", ("IB_ACME_ADT", "192.0.2.7")),
+        ('password="', ("IB_ACME_ADT", "192.0.2.7")),
+        ("a|b|c", ("IB_ACME_ADT", "192.0.2.7")),
+        # origin/main's segment pass hid the rest of its line, so the fields after the name ship
+        # hidden, held to that line, rather than as their text.
+        ("PID|1||X", ("[redacted]", "[redacted]")),
+        ("x%7Cy%7Cz" + chr(0x7F), ("IB_ACME_ADT", "192.0.2.7")),
+        ('q"uote\\', ("IB_ACME_ADT", "192.0.2.7")),
+        ("\\", ("IB_ACME_ADT", "192.0.2.7")),
+    ],
+)
+def test_a_typed_name_cannot_break_or_splice_the_record_on_any_sink(
+    actor: str, later_fields: tuple[str, str], tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """S01-01: the handlers' text passes rewrote the serialized line, and a span could take a
+    closing quote, so a typed sign-in name broke the record, or spliced it and lost the fields
+    after it, the anchors included. Each field is now scrubbed before the record is serialized,
+    and the handlers do not rewrite that line. Synthetic values."""
+    for sink, document in _tee_on_three_sinks(tmp_path, capsys, monkeypatch, actor=actor).items():
+        parsed = json.loads(document)
+        assert list(parsed) == [
+            "event",
+            "ts",
+            "action",
+            "actor",
+            "channel_id",
+            "client",
+            "row_id",
+            "seq",
+            "row_hash",
+            "detail",
+        ], (sink, document)
+        assert (parsed["row_id"], parsed["seq"], parsed["row_hash"]) == (7, 5, _HASH), sink
+        assert parsed["action"] == "auth.login_failed", sink
+        assert (parsed["channel_id"], parsed["client"]) == later_fields, sink
+
+
+#: A synthetic key-shaped block, built at run time by ``tests/_pem_fixture.py``, which says why.
+_SYNTHETIC_KEY_LINES = (b64_run(5649, 64), b64_run(5650, 64))
+_SYNTHETIC_KEY = pem_block("PRIVATE KEY", "\n", *_SYNTHETIC_KEY_LINES)
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        f"key load failed:\n{_SYNTHETIC_KEY}",
+        json.dumps({"error": f"key load failed: {_SYNTHETIC_KEY}"}),
+    ],
+    ids=["text", "json"],
+)
+def test_a_private_key_body_in_detail_ships_on_no_sink(
+    detail: str, tmp_path: Path, capsys, monkeypatch
+) -> None:
+    """A known residual of the dropped branch: a PRIVATE KEY body inside ``detail`` shipped,
+    because the PHI pass rewrote the block's markers before the key-block mask could find them.
+    The detail is now masked first. Synthetic key text."""
+    for sink, document in _tee_on_three_sinks(tmp_path, capsys, monkeypatch, detail=detail).items():
+        json.loads(document)
+        for body_line in _SYNTHETIC_KEY_LINES:
+            assert body_line[:16] not in document, (sink, document)
+
+
+def test_an_empty_detail_ships_as_an_empty_string(capsys) -> None:
+    """S01-91: an explicit empty ``detail`` shipped as null, though the audit chain's MAC encodes
+    ``""`` and ``None`` as distinct values."""
+    lines = _tee_lines([{"detail": ""}, {"detail": None}], capsys)
+    details = [json.loads(ln.split("messagefoundry.audit: ", 1)[1])["detail"] for ln in lines]
+    assert details == ["", None]
+
+
+def test_a_tee_failure_logs_its_type_and_no_traceback(monkeypatch, caplog) -> None:
+    """S01-20: the first tee failure logged a full traceback to the general log, whose text a
+    caller's exception chooses. It names the exception type only. Synthetic values."""
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise RuntimeError("synthetic DOE JANE password=hunter2")
+
+    monkeypatch.setattr(audit_tee.audit_logger, "info", boom)
+    monkeypatch.setattr(audit_tee, "_TEE_FAILURE_LOGGED", False)
+    with caplog.at_level(logging.WARNING, logger=audit_tee.__name__):
+        emit_audit_tee(
+            action="auth.login",
+            actor="z",
+            channel_id=None,
+            detail=None,
+            ts=1.0,
+            row_id=1,
+            seq=1,
+            row_hash=_HASH,
+        )
+    (failure,) = [r for r in caplog.records if "off-box audit tee failed" in r.getMessage()]
+    assert failure.exc_info is None and failure.exc_text is None
+    assert "RuntimeError" in failure.getMessage()
+    assert "DOE" not in failure.getMessage() and "hunter2" not in failure.getMessage()
+
+
+def test_a_fault_ships_the_anchors_and_action_only(monkeypatch, caplog) -> None:
+    """On a fault while finishing the line, the record still ships, with its anchors and action
+    and every other text field as ``[redacted]``, and the warning names the exception type only.
+    Before BACKLOG #5649 such a fault shipped the line before the C0 field scrub, the typed name
+    unscrubbed. Synthetic values."""
+
+    def boom(*_a: object, **_k: object) -> list[str]:
+        raise RuntimeError("synthetic DOE JANE")
+
+    monkeypatch.setattr(audit_tee, "sink_readings", boom)
+    with caplog.at_level(logging.WARNING, logger=audit_tee.__name__):
+        (line,) = _raw_tee_lines(
+            [{"actor": f"{chr(0x01)}DOE JANE", "channel_id": "IB_X", "client": "192.0.2.7"}],
+            monkeypatch,
+            scrub=True,
+        )
+    parsed = json.loads(line)
+    assert (parsed["action"], parsed["row_id"], parsed["seq"], parsed["row_hash"]) == (
+        "auth.login_failed",
+        1,
+        1,
+        _HASH,
+    )
+    for field in ("actor", "channel_id", "client", "detail"):
+        assert parsed[field] == "[redacted]", (field, line)
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("RuntimeError" in m for m in messages), messages
+    assert not any("DOE" in m for m in messages), messages
+
+
+def test_only_the_tee_line_skips_the_text_filters(capsys) -> None:
+    """The bypass must not be reachable by text: a plain string on the audit logger, the in-flight
+    line on another logger, and the in-flight line with arguments are all still redacted."""
+    from messagefoundry.logging_setup import _finished_line_in_flight
+
+    other_logger_line, with_args = "password=hunter3", "%s"
+    with _handlerless_process():
+        configure_logging("INFO", fmt="text")
+        capsys.readouterr()
+        audit_tee.audit_logger.info('{"actor": "password=hunter2"}')
+        token = _finished_line_in_flight.set(other_logger_line)
+        try:
+            logging.getLogger("messagefoundry.other").warning(other_logger_line)
+        finally:
+            _finished_line_in_flight.reset(token)
+        token = _finished_line_in_flight.set(with_args)
+        try:
+            audit_tee.audit_logger.info(with_args, "password=hunter4")
+        finally:
+            _finished_line_in_flight.reset(token)
+    out = capsys.readouterr().out
+    assert out.count("<redacted>") == 3, out
+    for leaked in ("hunter2", "hunter3", "hunter4"):
+        assert leaked not in out
+
+
+def test_a_forged_finished_line_is_redacted_by_the_real_filters(capsys) -> None:
+    """No type or attribute grants the skip. A str subclass, one carrying a copied marker
+    attribute, an equal copy logged while the real line is in flight, and the real object logged
+    again afterwards all reach the filters as text. The control is the tee's own call, which the
+    filters do skip, so the assertions can differ. Synthetic values."""
+    from messagefoundry.logging_setup import _finished_line_in_flight, _log_finished_audit_line
+
+    class Subclass(str):
+        __slots__ = ()
+
+    class CopiedAttribute(str):
+        in_flight = _finished_line_in_flight
+
+    genuine = '{"actor": "password=hunter5"}'
+    with _handlerless_process():
+        configure_logging("INFO", fmt="text")
+        capsys.readouterr()
+        _log_finished_audit_line(audit_tee.audit_logger, genuine)
+        control = capsys.readouterr().out
+        audit_tee.audit_logger.info(Subclass('{"actor": "password=hunter7"}'))
+        audit_tee.audit_logger.info(CopiedAttribute('{"actor": "password=hunter8"}'))
+        audit_tee.audit_logger.info(genuine)  # the real object, once its call has returned
+        token = _finished_line_in_flight.set(genuine)
+        try:
+            equal = genuine[:5] + genuine[5:]
+            assert equal == genuine and equal is not genuine
+            audit_tee.audit_logger.info(equal)
+        finally:
+            _finished_line_in_flight.reset(token)
+    forged = capsys.readouterr().out
+    assert "hunter5" in control
+    assert forged.count("<redacted>") == 4, forged
+    for leaked in ("hunter5", "hunter7", "hunter8"):
+        assert leaked not in forged

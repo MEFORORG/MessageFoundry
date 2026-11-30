@@ -42,6 +42,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, TextIO
 
@@ -178,6 +179,53 @@ def _scrub_block(text: str) -> str:
     )
 
 
+#: The one line the audit tee is logging in this context, for the length of that call. Module-private,
+#: and read by identity, so an equal string, a subclass or a copied attribute does not match it.
+_finished_line_in_flight: ContextVar[str | None] = ContextVar(
+    "messagefoundry_finished_audit_line", default=None
+)
+
+
+def _log_finished_audit_line(logger: logging.Logger, document: str) -> None:
+    """Log ``document``, a serialized audit tee record whose fields were each scrubbed BEFORE it
+    was serialized (BACKLOG #5649), at INFO with the handlers' message rewrites skipping it, for
+    this call only. Those rewrites could take a closing quote with a span, and every handler re-runs
+    them over the one shared record. The log alphabet is escaped here, in escapes valid inside a
+    JSON string, so the line is safe to frame without the control filter rewriting it.
+
+    Every handler's filters run synchronously inside ``logger.info``, on this thread, the
+    forwarder's included (:class:`_ForwardQueueHandler` filters on the near side of its queue), so
+    the mark does not need to outlive the call. Logging the same object again afterwards is
+    redacted like any other record.
+
+    **THIS STOPS A MISTAKE AND AN ORDINARY LOG CALL. IT IS NOT A SECURITY BOUNDARY.** A Router or
+    Handler runs in this process under the default ``[sandbox].mode = off``, and in-process Python
+    is not contained here. Code that sets out to can still import this private function and call
+    it, set the context variable, replace the filters, remove the handlers, or write to a sink
+    directly. Beyond that, the skip covers at least any call on the audit logger that passes
+    this very string object, with no ``args``, while this function's call is in flight, such as
+    one a handler or filter makes from inside it. No shipped code makes one."""
+    line = scrub_control_chars(document)
+    token = _finished_line_in_flight.set(line)
+    try:
+        logger.info(line)
+    finally:
+        _finished_line_in_flight.reset(token)
+
+
+def _is_finished_line(record: logging.LogRecord) -> bool:
+    """Whether ``record``'s message is the very line :func:`_log_finished_audit_line` is logging
+    now, with no ``args``, on :data:`AUDIT_LOGGER_NAME`. Only then do the message rewrites skip
+    it."""
+    in_flight = _finished_line_in_flight.get()
+    return (
+        in_flight is not None
+        and record.msg is in_flight
+        and not record.args
+        and _is_audit_record(record)
+    )
+
+
 def _rewrite_record(
     record: logging.LogRecord,
     scrub: Callable[[str], str],
@@ -200,12 +248,15 @@ def _rewrite_record(
 
     ``record.args`` is cleared whenever ``msg`` is rewritten, so the formatter cannot re-apply ``%``
     substitution to text that no longer carries the placeholders. A record that needed no change
-    keeps its lazy ``msg``/``args`` untouched."""
-    message = record.getMessage()
-    scrubbed = scrub(message)
-    if scrubbed != message:
-        record.msg = scrubbed
-        record.args = ()
+    keeps its lazy ``msg``/``args`` untouched. The audit tee's finished line
+    (:func:`_is_finished_line`) is not rewritten, because the tee scrubbed it field by field before
+    serializing it; the two blocks of its record still are."""
+    if not _is_finished_line(record):
+        message = record.getMessage()
+        scrubbed = scrub(message)
+        if scrubbed != message:
+            record.msg = scrubbed
+            record.args = ()
     scrub_block = block if block is not None else scrub
     if record.exc_text:
         record.exc_text = scrub_block(record.exc_text)
@@ -247,9 +298,11 @@ class _SafeExcFormatter(logging.Formatter):
 
 
 class RedactionFilter(logging.Filter):
-    """Scrub HL7-shaped PHI from every emitted record — the rendered **message** and the formatted
+    """Scrub HL7-shaped PHI from each emitted record — the rendered **message** and the formatted
     **exception traceback** (chained ``__cause__``/``__context__`` included) — via
-    :func:`~messagefoundry.redaction.redact` (PHI.md §7, Gate #1).
+    :func:`~messagefoundry.redaction.redact` (PHI.md §7, Gate #1). The one message it passes over
+    is the audit tee's finished line, which the tee scrubbed field by field through these same
+    filters before serializing it (:func:`_is_finished_line`, BACKLOG #5649).
 
     Inbound HL7 is PHI-bearing and a Router/Handler is user code that can ``raise ValueError(f"…{raw}")``;
     an outer-loop ``log.exception(...)`` / ``exc_info=`` (the delivery/router/transform catches, the
@@ -539,7 +592,7 @@ def sink_readings(text: str, *, sinks: int = SHIPPED_HANDLER_COUNT) -> list[str]
     """the Nth item is what N passes of the installed filters leave, since each handler runs the
     whole chain over the one shared record, as :func:`_settled_reading` models. For a
     caller that must hold a line to a bar on every sink, not just the first, as the audit tee
-    does (BACKLOG #3045)."""
+    does (BACKLOG #3045, #5649)."""
     filters = _shipped_filters()
     record = logging.LogRecord(__name__, logging.WARNING, __file__, 0, "%s", (text,), None)
     readings = []
@@ -1329,8 +1382,10 @@ def _install_phi_filters(handler: logging.Handler) -> None:
     PHI-safety, secret-safety and log-injection guarantees as stdout. Every handler re-runs the
     chain over the ONE shared record, so a later handler filters the earlier one's escaped output.
     That second pass is NOT idempotent for every input: it can redact more than the first did, and
-    that can break a JSON document logged as a message (the audit tee; vault BACKLOG #3012 measured
-    it on the file sink and the forwarder, and BACKLOG #1199 recorded the double-redacted path).
+    that can break a JSON document logged as a message (vault BACKLOG #3012 measured it on the
+    audit tee's line, on the file sink and the forwarder). So the audit tee scrubs each field first
+    (:func:`settled_message_reading`) and logs through :func:`_log_finished_audit_line`, and these
+    filters do not rewrite that message (BACKLOG #5649).
 
     For the forwarder this means the **queue** handler, on the near side of the hand-off, and the
     socket handler behind it carries no chain of its own — see :class:`_ForwardQueueHandler`, which is
@@ -1348,18 +1403,32 @@ def scrub_log_text(text: str) -> str:
     scrub, the credential scrub, then the binary-carriage pass. The control scrub, which runs last on a handler, is left out, so a control character stays
     as it is.
 
-    For a caller that must filter a value before it is encoded, as the audit tee does (BACKLOG
-    #3045). A handler still runs its chain over the encoded line afterwards.
+    For a caller that must filter a value before it is encoded, as the audit tee's C0 readings do
+    (BACKLOG #3045). What the tee ships is read through :func:`settled_message_reading` instead.
 
     It reads as those passes did before the masked tails and the PRIVATE KEY block mask (BACKLOG
     #5546 to #5550). The tee compares readings of a value with its controls read as spaces, where a
     tail can fire that the value itself refuses, and it hid the whole field where the two
-    differed. The chain a handler runs over the encoded line still takes the tails."""
+    differed."""
     return redact_binary_carriage(
         scrub_credentials_without_tails(
             _scrub_credential_query_without_tails(redact_untrusted(text))
         )
     )
+
+
+def settled_message_reading(text: str) -> str | None:
+    """``text`` through the message rewrites of the filters :func:`_install_phi_filters` installs,
+    as those filter objects make them, the masked tails and the PRIVATE KEY block mask included,
+    run again until a pass changes nothing; ``None`` when it is still changing after
+    :data:`_SHIPPED_READING_MAX_PASSES` passes (:func:`_settled_reading`). The control scrub is
+    left out, so a control character stays as it is.
+
+    For the audit tee, which scrubs each field through this before it serializes the record, and
+    whose finished line those filters then do not rewrite (BACKLOG #5649). Settling stands for the
+    later handlers, each of which re-runs the chain over the one shared record."""
+    filters = tuple(f for f in _shipped_filters() if not isinstance(f, ControlCharScrubFilter))
+    return _settled_reading(text, filters)
 
 
 def _build_syslog_handler(

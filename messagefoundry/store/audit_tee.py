@@ -39,13 +39,19 @@ import json
 import logging
 import re
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from functools import cache
+from itertools import product
 from typing import overload
 
+from messagefoundry.controlchars import scrub_control_chars
 from messagefoundry.logging_setup import (
     AUDIT_LOGGER_NAME,
+    _credential_passes,
+    _log_finished_audit_line,
     ensure_logger_sink,
     scrub_log_text,
+    settled_message_reading,
     sink_readings,
 )
 from messagefoundry.redaction import (
@@ -55,7 +61,10 @@ from messagefoundry.redaction import (
     safe_text,
     safe_text_bound,
 )
-from messagefoundry.secretscrub import dsn_readings_as_before_batch_20010
+from messagefoundry.secretscrub import (
+    dsn_readings_as_before_batch_20010,
+    mask_private_key_blocks_then,
+)
 
 __all__ = [
     "AuditObserver",
@@ -210,16 +219,19 @@ _LINE_ESCAPE = re.compile(r"(?<!\\)\\++(?:u[0-9a-fA-F]{4}|[^\\]|\Z)")
 _PLACEHOLDERS = re.compile(r"\[redacted\]|<redacted>")
 #: A run of letters or digits: a word.
 _WORD = re.compile(r"[^\W_]+")
-#: Whether this process has logged a field scrub fault; see :func:`_scrub_field`.
-_FIELD_SCRUB_FAULT_LOGGED = False
-#: Whether this process has logged a fault that ships the line before #3045; see
-#: :func:`_log_line_fault`.
-_LINE_SCRUB_FAULT_LOGGED = False
-#: The reasons for shipping a record as the line before #3045 that this process has logged, so
-#: a warning naming none but these is not logged again; see :func:`_tee_line`.
-_OLD_LINE_REASONS_LOGGED: set[str] = set()
-_SHOWS_A_WORD = "show a word the line before it hid"
-_UNPARSED = "leave a sink's reading unparseable where the line before it parsed"
+#: The longest ``action``, ``actor``, ``channel_id`` or ``client`` the tee reads; a longer one
+#: ships as ``[redacted]`` (BACKLOG #5649). It bounds what each field costs on the caller's thread.
+_FIELD_CAP = 1024
+#: The most C0 controls the passes do not read as whitespace that a shipped field may hold and
+#: still be read with each one either way (:func:`_a_reading_hides_more`); a field holding more
+#: ships as ``[redacted]``. The readings double with each one.
+_READING_CONTROLS_MAX = 4
+#: The record's text fields, which the tee scrubs one by one before it serializes the record.
+_TEXT_FIELDS = ("action", "actor", "channel_id", "client", "detail")
+#: An action a fault still ships: the shape of the engine's own action names.
+_ACTION_SHAPE = re.compile(r"[A-Za-z][A-Za-z_.]{0,127}")
+#: Whether this process has logged a fault while finishing a tee line; see :func:`emit_audit_tee`.
+_FINISH_FAULT_LOGGED = False
 
 
 def _read(text: str, stand_in: str) -> str:
@@ -317,7 +329,7 @@ def _bounded_detail(kept: str, note: str, old: str) -> str:
     then sees a word ``old`` hid, and :func:`_tee_line` rejects the scrubbed line: it ships the
     line with every field the C0 scrub changed as ``[redacted]``, the detail with its note, or,
     where that line does not parse on a sink where the old one did, the old line, without the C0
-    scrub. The safe direction for the value, at the cost of the diagnostic."""
+    scrub. That choice is now the ceiling's (:func:`_line_before_5649`), not what ships."""
     shipped = safe_text(kept, follows=note) + note
     if _parses(old) and not _parses(shipped):
         return json.dumps(_FIELD_REDACTED)
@@ -350,85 +362,55 @@ def _scrub_field(value: str | None, *, detail: bool = False) -> str | None:
 
     With ``detail``, a value that parses as JSON and holds no raw control has each JSON escape
     that spells a C0 control decoded first and encoded again after, and the whole field is then
-    the JSON string ``"[redacted]"``, as it is where the result no longer parses. On a fault the
-    whole field is returned. :func:`_tee_line` chooses what ships."""
+    the JSON string ``"[redacted]"``, as it is where the result no longer parses. It is
+    origin/main's field scrub, kept to compute the ceiling :func:`_line_before_5649` gives; what
+    ships is :func:`_shipped_field`'s (BACKLOG #5649). A fault raises."""
     if value is None:
         return None
-    as_json = False
-    try:
-        probe, note = _window(value, detail=detail)
-        as_json = (
-            detail
-            and _C0_ESCAPE.search(probe) is not None
-            and not _RAW_C0.search(probe)
-            and _parses(probe)
-        )
-        written = probe
-        if as_json:
-            probe = _decode_c0_escapes(probe)
-        if not _RAW_C0.search(probe):
-            return value
-        whole = json.dumps(_FIELD_REDACTED) if as_json else _FIELD_REDACTED
-        first = scrub_log_text(probe)
-        # A reading of the plain result keeps its placeholders, so it can only hide more, and a
-        # drop in the letters it shows says so whatever the word breaks. A reading of the value
-        # can also show what the plain result hid, so it is compared word for word.
-        for stand_in in (" ", ""):
-            shown = _words(first, stand_in)
-            if not _letters(shown) <= _letters(
-                _words(scrub_log_text(_read(first, stand_in)), stand_in)
-            ):
-                return whole
-        if first != probe and any(
-            not _words(first, stand_in) <= _words(scrub_log_text(_read(probe, stand_in)), stand_in)
-            for stand_in in (" ", "")
+    probe, note = _window(value, detail=detail)
+    as_json = (
+        detail
+        and _C0_ESCAPE.search(probe) is not None
+        and not _RAW_C0.search(probe)
+        and _parses(probe)
+    )
+    written = probe
+    if as_json:
+        probe = _decode_c0_escapes(probe)
+    if not _RAW_C0.search(probe):
+        return value
+    whole = json.dumps(_FIELD_REDACTED) if as_json else _FIELD_REDACTED
+    first = scrub_log_text(probe)
+    # A reading of the plain result keeps its placeholders, so it can only hide more, and a
+    # drop in the letters it shows says so whatever the word breaks. A reading of the value
+    # can also show what the plain result hid, so it is compared word for word.
+    for stand_in in (" ", ""):
+        shown = _words(first, stand_in)
+        if not _letters(shown) <= _letters(
+            _words(scrub_log_text(_read(first, stand_in)), stand_in)
         ):
             return whole
-        if first == probe:
-            return value
-        result = _encode_c0(first) if as_json else first
-        if as_json and not _parses(result):
-            return whole
-        # This result must hide every word the field scrub's passes alone hide over the encoded
-        # value. The plain pass can redact a span those passes read differently, a name run that
-        # takes a ``Bearer`` label with it, and leave the credential they would have caught. Those
-        # passes read without the masked tails and the key-block mask (``scrub_log_text`` says
-        # why), so this bar is the chain as it read before them; the chain itself is held on the
-        # whole line, by ``sink_readings`` in :func:`_tee_line`.
-        alone = scrub_log_text(json.dumps(written, ensure_ascii=False)[1:-1])
-        if not _shows_no_more(json.dumps(result, ensure_ascii=False)[1:-1], _line_words(alone)):
-            return whole
-        # A detail's note goes on after safe_text bounds it, in _bounded_detail.
-        return result if detail else result + note
-    except Exception as exc:  # noqa: BLE001 - fail closed; the tee must still ship the record
-        _log_scrub_fault(exc)
-        return json.dumps(_FIELD_REDACTED) if as_json else _FIELD_REDACTED
-
-
-def _log_scrub_fault(exc: Exception) -> None:
-    """Log a fault in the C0 field scrub once per process, by type and never with the value."""
-    global _FIELD_SCRUB_FAULT_LOGGED
-    if not _FIELD_SCRUB_FAULT_LOGGED:
-        _FIELD_SCRUB_FAULT_LOGGED = True
-        log.warning(
-            "the audit tee's field scrub failed (%s); the field is hidden whole, unless the "
-            "record then ships as the line before the scrub, and further faults in this process "
-            "are not logged",
-            type(exc).__name__,
-        )
-
-
-def _log_line_fault(exc: Exception) -> None:
-    """Log a fault that ships a record as the line before #3045, once per process, by type and
-    never with the value. Apart from :func:`_log_scrub_fault`, a fault in one field's scrub."""
-    global _LINE_SCRUB_FAULT_LOGGED
-    if not _LINE_SCRUB_FAULT_LOGGED:
-        _LINE_SCRUB_FAULT_LOGGED = True
-        log.warning(
-            "the audit tee's C0 scrub failed (%s); the record ships without it, as the line "
-            "before the scrub, and further such faults in this process are not logged",
-            type(exc).__name__,
-        )
+    if first != probe and any(
+        not _words(first, stand_in) <= _words(scrub_log_text(_read(probe, stand_in)), stand_in)
+        for stand_in in (" ", "")
+    ):
+        return whole
+    if first == probe:
+        return value
+    result = _encode_c0(first) if as_json else first
+    if as_json and not _parses(result):
+        return whole
+    # This result must hide every word the field scrub's passes alone hide over the encoded
+    # value. The plain pass can redact a span those passes read differently, a name run that
+    # takes a ``Bearer`` label with it, and leave the credential they would have caught. Those
+    # passes read without the masked tails and the key-block mask (``scrub_log_text`` says
+    # why), so this bar is the chain as it read before them; the chain itself is held on the
+    # whole line, by ``sink_readings`` in :func:`_tee_line`.
+    alone = scrub_log_text(json.dumps(written, ensure_ascii=False)[1:-1])
+    if not _shows_no_more(json.dumps(result, ensure_ascii=False)[1:-1], _line_words(alone)):
+        return whole
+    # A detail's note goes on after safe_text bounds it, in _bounded_detail.
+    return result if detail else result + note
 
 
 # Its sink readings of both lines read the DSN passes as before batch 20010, as _scrub_field's do.
@@ -438,56 +420,238 @@ def _tee_line(
     after: dict[str, object],
     whole_detail: Callable[[], str] = lambda: _FIELD_REDACTED,
 ) -> str:
-    """The line to log for a record whose fields the C0 scrub turned from ``before`` into
-    ``after`` (BACKLOG #3045). ``before`` is the record as the code before #3045 built it, the old
-    line. A scrubbed candidate ships only if its reading parses as JSON on each sink where the old
+    """The line origin/main's code logged for a record whose fields the C0 scrub turned from
+    ``before`` into ``after`` (BACKLOG #3045), kept as the ceiling :func:`_line_before_5649` gives
+    (BACKLOG #5649). ``before`` is the record as the code before #3045 built it, the old line. A
+    scrubbed candidate is chosen only if its reading parses as JSON on each sink where the old
     line's did.
 
     The candidates, in order: the line with every scrubbed field; the old line with each changed
     field as :data:`_FIELD_REDACTED` and a changed ``detail`` as what ``whole_detail`` returns;
     then the old line. A sink's reading is :func:`~messagefoundry.logging_setup.sink_readings`, a
-    model, not the formatter's output. Where the scrubbed candidates fail, a warning names why the
-    last one failed, unless this process has logged each of those reasons. On a fault the old
-    line ships."""
+    model, not the formatter's output. A fault raises."""
     old_line = json.dumps(before, ensure_ascii=False)
     if after == before:
         return old_line
-    try:
-        # Only a changed detail calls whole_detail; a fault building it ships the old line.
-        whole = {
-            k: v if after[k] == v else whole_detail() if k == "detail" else _FIELD_REDACTED
-            for k, v in before.items()
-        }
-        bars = [(_line_words(r), _parses(r)) for r in sink_readings(old_line)]
-        candidates = (after,) if whole == after else (after, whole)
-        reasons: list[str] = []
-        for candidate in candidates:
-            line = json.dumps(candidate, ensure_ascii=False)
-            paired = list(zip(sink_readings(line), bars, strict=True))
-            shows = not all(_shows_no_more(r, words) for r, (words, _) in paired)
-            # Only the last checked candidate's reasons are reported, so an earlier one that shows
-            # a word is rejected without its parses.
-            if shows and candidate is not candidates[-1]:
-                continue
-            unparsed = not all(not parsed or _parses(r) for r, (_, parsed) in paired)
-            if not (shows or unparsed):
-                return line
-            # The last checked candidate's reasons are the ones that ship the old line.
-            reasons = [_SHOWS_A_WORD] if shows else []
-            if unparsed:
-                reasons.append(_UNPARSED)
-    except Exception as exc:  # noqa: BLE001 - the tee must still ship the record
-        _log_line_fault(exc)
-        return old_line
-    if not _OLD_LINE_REASONS_LOGGED.issuperset(reasons):
-        _OLD_LINE_REASONS_LOGGED.update(reasons)
-        log.warning(
-            "an off-box audit record shipped without the C0 field scrub, because hiding its "
-            "changed fields whole would still %s; later cases are logged only where they name "
-            "a reason not yet logged in this process",
-            " and ".join(reasons),
-        )
+    # Only a changed detail calls whole_detail.
+    whole = {
+        k: v if after[k] == v else whole_detail() if k == "detail" else _FIELD_REDACTED
+        for k, v in before.items()
+    }
+    bars = [(_line_words(r), _parses(r)) for r in sink_readings(old_line)]
+    candidates = (after,) if whole == after else (after, whole)
+    for candidate in candidates:
+        line = json.dumps(candidate, ensure_ascii=False)
+        paired = list(zip(sink_readings(line), bars, strict=True))
+        # A candidate that shows a word is rejected without parsing its readings.
+        if not all(_shows_no_more(r, words) for r, (words, _) in paired):
+            continue
+        if all(not parsed or _parses(r) for r, (_, parsed) in paired):
+            return line
     return old_line
+
+
+def _line_before_5649(
+    record: dict[str, object],
+    texts: dict[str, str | None],
+    tee_detail: str | None,
+    note: str,
+    old_detail: str,
+    hidden_detail: Callable[[], str],
+) -> str:
+    """The line origin/main (``f65514f8273``) logged for this record, before any handler read it:
+    each field through :func:`_scrub_field`, then :func:`_tee_line`'s choice. The tee no longer
+    ships it. It is the CEILING :func:`_held_to_ceiling` holds the shipped fields to, read on each
+    modelled sink, so no field shows a word that line left hidden there (BACKLOG #5649). Where
+    origin/main's code logged a fault and shipped the old line, this raises, and the record ships
+    as :func:`_fault_record` builds it."""
+    scrubbed: dict[str, object] = {k: _scrub_field(v) for k, v in texts.items()}
+    if tee_detail:
+        kept = _scrub_field(tee_detail, detail=True)
+        scrubbed["detail"] = (
+            old_detail if kept is tee_detail else _bounded_detail(kept, note, old_detail)
+        )
+    return _tee_line(record, {**record, **scrubbed}, hidden_detail)
+
+
+# The readings compared here read the DSN passes as before batch 20010, as _scrub_field's do.
+@dsn_readings_as_before_batch_20010()
+def _a_reading_hides_more(text: str) -> bool:
+    """Whether :func:`~messagefoundry.logging_setup.scrub_log_text` hides a letter or digit of
+    ``text``, a field as it would ship, in some reading of its C0 controls (BACKLOG #3045, #5649).
+
+    A reading writes each control the patterns do not read as whitespace (:data:`_NONSPACE_C0`)
+    as a space or removes it, one way or the other for each, and keeps every other C0 control or
+    writes them all as spaces. Every combination is read, so text that needs one control as a
+    space and another as nothing is seen; origin/main's two readings, every control one way, are
+    two of them. A text holding more than :data:`_READING_CONTROLS_MAX` such controls counts as
+    hiding more, unread."""
+    if not _RAW_C0.search(text):
+        return False
+    spots = [m.start() for m in _NONSPACE_C0.finditer(text)]
+    if len(spots) > _READING_CONTROLS_MAX:
+        return True
+    pieces = [text[a + 1 : b] for a, b in zip([-1, *spots], [*spots, len(text)], strict=True)]
+    shown = _letters(_words(text, ""))
+    for stand_ins in product((" ", ""), repeat=len(spots)):
+        joined = pieces[0] + "".join(
+            c + piece for c, piece in zip(stand_ins, pieces[1:], strict=True)
+        )
+        for reading in {joined, _read(joined, " ")} - {text}:
+            if not shown <= _letters(_words(scrub_log_text(reading), "")):
+                return True
+    return False
+
+
+def _settled_field(text: str, hidden: Callable[[], str] = lambda: _FIELD_REDACTED) -> str:
+    """``text`` as the handlers' message rewrites leave it once later handlers change it no more
+    (:func:`~messagefoundry.logging_setup.settled_message_reading`), or what ``hidden`` returns,
+    the field hidden whole, where it does not settle or :func:`_a_reading_hides_more` says a
+    reading hides more."""
+    settled = settled_message_reading(text)
+    if settled is None or (_RAW_C0.search(settled) and _a_reading_hides_more(settled)):
+        return hidden()
+    return settled
+
+
+def _shipped_field(value: str | None) -> str | None:
+    """``action``, ``actor``, ``channel_id`` or ``client`` as the tee ships it, before
+    :func:`_held_to_ceiling` reads it: longer than :data:`_FIELD_CAP` as :data:`_FIELD_REDACTED`,
+    and otherwise :func:`_settled_field`'s."""
+    if value is None:
+        return None
+    return _FIELD_REDACTED if len(value) > _FIELD_CAP else _settled_field(value)
+
+
+def _shipped_detail(tee_detail: str | None, note: str, hidden: Callable[[], str]) -> str | None:
+    """``detail`` as the tee ships it, before :func:`_held_to_ceiling` reads it, read as one opaque
+    string: never parsed. ``""`` ships as ``""`` and ``None`` as ``None`` (S01-91), since the audit
+    chain's MAC tells the two apart. Otherwise the head
+    :func:`~messagefoundry.redaction.safe_text_bound` gives, bounded as
+    :func:`~messagefoundry.redaction.safe_text` bounds it, knowing ``note``, the bound note,
+    follows, with each PRIVATE KEY block's body masked first where the masked reading differs only
+    at the mask, as the handlers' PHI pass masks it
+    (:func:`~messagefoundry.secretscrub.mask_private_key_blocks_then`), since that pass rewrites a
+    block's markers and no pass after it could find the block; then :func:`_settled_field`'s, hidden whole as ``hidden`` returns."""
+    if tee_detail is None:
+        return None
+    if not tee_detail:
+        return ""
+    head = safe_text_bound(tee_detail)[0]
+    bounded = mask_private_key_blocks_then(
+        head, lambda text: safe_text(text, follows=note), _credential_passes
+    )
+    return _settled_field(bounded + note, hidden)
+
+
+def _shown(fields: dict[str, str | None]) -> tuple[Counter[str], Counter[str]]:
+    """The words, counted, that ``fields`` show on the finished line, in the two readings
+    :func:`_line_words` takes, each field encoded as the line encodes it."""
+    shown: tuple[Counter[str], Counter[str]] = (Counter(), Counter())
+    for value in fields.values():
+        if value is not None:
+            encoded = scrub_control_chars(json.dumps(value, ensure_ascii=False))
+            for total, words in zip(shown, _line_words(encoded), strict=True):
+                total.update(words)
+    return shown
+
+
+def _held_to_ceiling(
+    record: dict[str, object],
+    fields: dict[str, str | None],
+    ceiling: str,
+    hidden_detail: Callable[[], str],
+) -> dict[str, str | None]:
+    """``fields``, each a text field as it would ship, held to ``ceiling``, the line origin/main
+    logged (:func:`_line_before_5649`), so the finished line shows no word, counted, of any field
+    that the ceiling, read on any modelled sink (:func:`~messagefoundry.logging_setup.sink_readings`),
+    did not show beyond the words of the record's frame: its keys, anchors and the rest of
+    ``record`` with each text field empty. A frame word the ceiling lost, such as an anchor a span
+    took with it, is not counted as one a field may show.
+
+    Where the fields together show more, each field that alone shows more ships hidden whole, as
+    :data:`_FIELD_REDACTED`, or ``detail`` as ``hidden_detail`` returns; where they still do, every
+    field does; and where even that shows more, every field ships as :data:`_FIELD_REDACTED`.
+    ``None`` stays ``None``. Words are runs of letters and digits, so punctuation the ceiling hid
+    can still show."""
+    frame = _line_words(
+        json.dumps(
+            {k: "" if k in fields and v is not None else v for k, v in record.items()},
+            ensure_ascii=False,
+        )
+    )
+    allowed = [
+        tuple(reading - base for reading, base in zip(_line_words(r), frame, strict=True))
+        for r in sink_readings(ceiling)
+    ]
+
+    @cache
+    def words_of(value: str) -> tuple[Counter[str], Counter[str]]:
+        return _shown({"": value})
+
+    def fits(candidate: dict[str, str | None]) -> bool:
+        shown: tuple[Counter[str], Counter[str]] = (Counter(), Counter())
+        for value in candidate.values():
+            if value is not None:
+                for total, words in zip(shown, words_of(value), strict=True):
+                    total.update(words)
+        return all(
+            words <= limit for bar in allowed for words, limit in zip(shown, bar, strict=True)
+        )
+
+    if fits(fields):
+        return fields
+
+    def hidden(k: str) -> str:
+        return hidden_detail() if k == "detail" else _FIELD_REDACTED
+
+    each = {k: v if v is None or fits({k: v}) else hidden(k) for k, v in fields.items()}
+    every = {k: None if v is None else hidden(k) for k, v in fields.items()}
+    for candidate in (each, every):
+        if fits(candidate):
+            return candidate
+    return _hidden_whole(fields)
+
+
+def _finished_line(
+    record: dict[str, object],
+    texts: dict[str, str | None],
+    tee_detail: str | None,
+    note: str,
+    old_detail: str,
+) -> str:
+    """The line the tee logs (BACKLOG #5649): each text field scrubbed on its own
+    (:func:`_shipped_field`, :func:`_shipped_detail`), held to origin/main's line
+    (:func:`_held_to_ceiling`), and then the record serialized once, by plain ``json.dumps``."""
+
+    @cache
+    def hidden_detail() -> str:
+        # As origin/main hid a detail whole: with its bound note, and its JSON-ness where it parsed.
+        return _bounded_detail(_FIELD_REDACTED, note, old_detail)
+
+    ceiling = _line_before_5649(record, texts, tee_detail, note, old_detail, hidden_detail)
+
+    fields = {k: _shipped_field(v) for k, v in texts.items()}
+    fields["detail"] = _shipped_detail(tee_detail, note, hidden_detail)
+    held = _held_to_ceiling(record, fields, ceiling, hidden_detail)
+    return json.dumps({**record, **held}, ensure_ascii=False)
+
+
+def _hidden_whole(fields: Mapping[str, object]) -> dict[str, str | None]:
+    """``fields`` with each present one as :data:`_FIELD_REDACTED`; ``None`` stays ``None``."""
+    return {k: None if v is None else _FIELD_REDACTED for k, v in fields.items()}
+
+
+def _fault_record(record: dict[str, object], tee_detail: str | None) -> dict[str, object]:
+    """``record`` as a fault while finishing its line ships it: the frame and anchors as they are,
+    ``action`` where it has the shape of an engine action name (:data:`_ACTION_SHAPE`), and every
+    other text field, and an action of any other shape, as :data:`_FIELD_REDACTED`. ``None``
+    stays ``None``."""
+    hidden = _hidden_whole({**{k: record[k] for k in _TEXT_FIELDS}, "detail": tee_detail})
+    action = record["action"]
+    if isinstance(action, str) and _ACTION_SHAPE.fullmatch(action):
+        hidden["action"] = action
+    return {**record, **hidden}
 
 
 def emit_audit_tee(
@@ -520,7 +684,7 @@ def emit_audit_tee(
     **One residual, stated because "the head hash carries nothing" is too strong.** In
     the keyless posture ``row_hash`` is a plain SHA-256 over a canonical list. So a reader of the
     log can TEST guesses offline, one hash per guess (``seq`` travels in the record too).
-    The same holds for at least any field the C0 scrub below rewrote or shipped as
+    The same holds for at least any field the field scrub below rewrote or shipped as
     ``[redacted]``, ``actor`` included.
     It does not arise for a row written by a process that holds a key, where the digest is
     an HMAC under a DEK-derived subkey or a Transit MAC. Keyless is not the shipped default. A row
@@ -542,8 +706,8 @@ def emit_audit_tee(
     them as making the audit log unmodifiable.
 
     ``client`` (ADR 0150) is the caller's network address, or ``None`` for an engine-internal write. It
-    is forwarded verbatim unless it holds a C0 control, which the field scrub below can rewrite or
-    hide as ``[redacted]`` — it is an infrastructure identifier, not message content, and the whole point
+    is forwarded as the field scrub below leaves it, which can rewrite it or hide it as
+    ``[redacted]`` — it is an infrastructure identifier, not message content, and the whole point
     of the off-box copy is that attribution survives a host/DB compromise, which it cannot do if the
     "from where" is dropped on the way out. It is emitted as a discrete field (never folded into
     ``detail``) so a SIEM can index it without parsing the redacted blob.
@@ -561,9 +725,10 @@ def emit_audit_tee(
     break chain verification on the first rekey. See BACKLOG #1198. Because of all that, ``detail`` is
     run through
     :func:`~messagefoundry.redaction.safe_text` — which scrubs HL7-shaped spans and bounds length —
-    before it leaves the process. The handler-level ``RedactionFilter`` re-scrubs as a backstop, but
-    redacting here keeps the off-box guarantee independent of handler config and **identical across
-    every backend**.
+    before it leaves the process, and then through the handlers' own passes, field by field (below).
+    The handlers' ``RedactionFilter`` does not re-scrub the finished line, so redacting here is what
+    keeps the off-box guarantee independent of handler config and **identical across every
+    backend**.
 
     **A withheld field ships as a placeholder (owner ruling 2026-11-22).** On a row whose
     ``action`` is :data:`_KEY_EPOCH_ACTION`, which only the engine writes, where ``detail`` is JSON
@@ -574,71 +739,58 @@ def emit_audit_tee(
     does not match, and says what a fault there ships. Any other row's ``detail`` is not read for
     this, so it ships as it did before the placeholder existed.
 
-    **The record survives the scrub, and the scrub is what makes it so.** A failed sign-in sets
-    ``actor`` to the typed name, so a client chooses its characters. ``ControlCharScrubFilter``
-    runs last on every configured handler, and since vault BACKLOG #3012 every escape it writes is
-    valid inside a JSON string (:mod:`messagefoundry.controlchars` says why). So this serializes
-    with plain ``json.dumps`` and adds no escaping of its own. The first handler's filters see each
-    character of the record unescaped, except those ``json.dumps`` must escape in a string: the
-    quote, the backslash and the 32 C0 controls, U+0000 to U+001F. Escaping more here, BEFORE the
-    redaction and credential filters, hid a name or a password from them: an escape such as
-    ``\\u007f`` ends in a word character, so ``\\b``-anchored patterns no longer matched the next
-    word. ``ensure_ascii=True`` is the same mistake, for every non-ASCII character.
+    **Each field is scrubbed, then the record is serialized once, and no handler rewrites the
+    line (BACKLOG #5649).** A failed sign-in sets ``actor`` to the typed name, so a client chooses
+    its characters. When the handlers' text passes rewrote the serialized line, a span could take a
+    closing quote with it, so a name such as ``password=`` or ``a|b|c`` broke the record, or
+    spliced it and lost the fields after it, the anchors included; and each handler re-ran the
+    passes over the one shared record, so a later sink could break where stdout did not. Now each of
+    ``action``, ``actor``, ``channel_id``, ``client`` and ``detail`` goes through the handlers' own
+    message passes on its own, as later handlers would leave it
+    (:func:`~messagefoundry.logging_setup.settled_message_reading`), and the record is serialized
+    once, with plain ``json.dumps``, and logged through
+    :func:`~messagefoundry.logging_setup._log_finished_audit_line`, which escapes the log alphabet
+    in escapes valid inside a JSON string and which the handlers' message rewrites skip. So every
+    sink receives the same line, and it parses. ``detail`` is one opaque string: never parsed or
+    re-encoded. :func:`_shipped_field` and :func:`_shipped_detail` say how each field is read,
+    with its fixed cap: :data:`_FIELD_CAP` for the four short fields, and ``safe_text``'s bound for
+    ``detail``, whose PRIVATE KEY block bodies are masked before the PHI pass rewrites the markers.
 
-    **A C0 control in a text field is scrubbed before it is encoded (BACKLOG #3045).**
-    ``json.dumps`` escapes the 32 C0 controls, and each escape ends in a word character, as
-    ``\\u0001`` and ``\\t`` do, so a pattern that needs a word boundary or whitespace missed the
-    text beside one when only the handler chain ran. So ``action``, ``actor``, ``channel_id``,
-    ``client`` and ``detail`` are first scrubbed by the same text passes where they hold a C0
-    control in the window :func:`_scrub_field` scans. :func:`_scrub_field` says how, and
-    :func:`_tee_line` chooses the line that ships. What that leaves, at least:
+    **A C0 control is read each way (BACKLOG #3045).** A field holding one ships as
+    ``[redacted]`` where some reading of its controls, each as a space or as nothing
+    (:func:`_a_reading_hides_more`), lets the passes hide a letter or digit the field shows.
 
-    * A control only past the scanned window is not seen.
-    * All controls in a value are read the same way, as a space or as nothing, so text that needs
-      one read each way is missed. The tests pin one such case as a strict xfail.
-    * A pattern that misses the text with a space, or nothing, in the control's place misses it
-      here too. A control the patterns read as whitespace, at least tab, LF and CR, is not
-      removed in either reading, so inside a word it splits the word, as on a plain log line.
-    * The comparisons count words, runs of letters and digits, so punctuation the old line hid
-      can ship.
-    * A field holding a control can ship whole as ``[redacted]``, so a client can make its own
-      typed sign-in name ship that way. A record can ship as the line before #3045, losing the
-      scrub; a segment-shaped token such as ``ABC|`` after a control in a field can cause that,
-      so a client can turn the scrub off for its own record.
-    * A record whose line is longer than the handler chain's redaction window can ship the line
-      from before #3045, losing the C0 field scrub. At least a large ``action``, ``actor``,
-      ``channel_id`` or ``client`` can make one.
-    * In a JSON ``detail``, an escape is decoded only where it spells a C0 control, one level deep,
-      and where the detail parses as JSON within the bound and holds no raw control. Elsewhere,
-      as for ``\\u00a0``, the text beside an escape is read by the handler chain alone.
+    **No field shows a word origin/main's line hid (BACKLOG #5649).** Reading a field alone can
+    miss what the passes caught across the serialized line, its escapes, or a later sink's second
+    pass. So the shipped fields are held to the line origin/main's code logged
+    (:func:`_line_before_5649`), read on each modelled sink, and a field that would show a word,
+    counted, that the ceiling hid there ships as ``[redacted]`` (:func:`_held_to_ceiling`). What
+    this leaves, at least:
 
-    **At least two residuals remain, and both can break the JSON a collector receives.** The
-    first can also alter it silently.
+    * The comparisons count words, runs of letters and digits, so punctuation the ceiling hid can
+      ship, and a sink's reading is :func:`~messagefoundry.logging_setup.sink_readings`'s model,
+      not a formatter's output.
+    * A field can ship whole as ``[redacted]``, so a client can make its own typed sign-in name
+      ship that way, at least with more than :data:`_READING_CONTROLS_MAX` controls, more than
+      :data:`_FIELD_CAP` characters, or text the ceiling hid. A name that takes a quote on
+      origin/main can also hide the fields after it there, and those then ship as ``[redacted]``.
+    * The skip of the handlers' rewrites is not a security boundary;
+      :func:`~messagefoundry.logging_setup._log_finished_audit_line` says what can still reach it.
 
-    * The redaction and credential filters rewrite spans of this document as text, and a span can
-      take a closing quote with it. A typed name of ``password=`` or ``a|b|c`` does that on every
-      sink, with no escaped character involved. When two fields carry attacker-influenced text,
-      the document can instead still parse, with the fields between them missing. Those can be
-      at least ``channel_id``, ``client``, ``detail`` and the row anchors. A field that survives,
-      such as ``actor``, can then carry another field's text. The field scrub adds a case: a
-      credential placeholder it writes just before an escape can be taken, with the escape's
-      backslash, as one credential value, and a quote that backslash escaped then ends the string.
-      :func:`_tee_line` checks the parse only on the modelled sinks.
-    * Every handler re-filters the one shared ``LogRecord``, so the file handler and the forwarder
-      run the chain again over the first handler's escaped text (``_install_phi_filters``). Then
-      ``x%7Cy%7Cz`` followed by DEL, or by U+2028, parses on stdout and not on the later sinks,
-      the forwarder included. ``tests/test_audit_offbox_tee.py`` pins that as a strict xfail.
-
-    Running the chain once per record, rather than once per handler, would close the second. The
-    first needs filters that do not rewrite this document as plain text.
+    **On a fault the record still ships.** A fault while finishing the line ships the frame, the
+    anchors and an engine-shaped ``action``, with every other text field as ``[redacted]``
+    (:func:`_fault_record`), and is logged once per process by exception type only.
 
     Best-effort: a logging failure must never fail the audit write (already committed), so it is
-    caught and logged, not raised. Callers invoke this **after commit** and **outside any write
-    lock/transaction**, so a synchronous syslog send can't block the event loop under a lock."""
+    caught and logged, by exception type only, not raised. Callers invoke this **after commit** and
+    **outside any write lock/transaction**, so the tee never holds the lock. It runs synchronously
+    on the caller's thread, the event loop for the engine, wherever it is called, so a slow handler
+    costs the loop either way; the off-box forwarder hands the line to a queue and sends it from its
+    own thread (``logging_setup._ForwardQueueHandler``)."""
     # On the engine's key epoch rows only, the line copies the row's detail with any withheld
     # field's value replaced, before any other pass reads it. Every other row's detail is not read
-    # for withholding, so text a client writes cannot use this pass to change its copy; the C0
-    # field scrub below still can. The observers below are passed the row's own.
+    # for withholding, so text a client writes cannot use this pass to change its copy; the field
+    # scrub below still can. The observers below are passed the row's own.
     tee_detail = detail
     if action == _KEY_EPOCH_ACTION:
         try:
@@ -647,7 +799,7 @@ def emit_audit_tee(
             tee_detail = _DETAIL_WITHHELD_WHOLE
     # safe_text tells the head its note follows (BACKLOG #5925), so a value the cut left last is
     # not judged as ending the text. The note is read apart for a scrubbed detail, whose own window
-    # cut it off; _bounded_detail bounds that one the same way.
+    # cut it off; _bounded_detail and _shipped_detail bound that one the same way.
     note = safe_text_bound(tee_detail)[1] if tee_detail else ""
     old_detail = safe_text(tee_detail) if tee_detail else ""
     texts: dict[str, str | None] = {
@@ -656,6 +808,7 @@ def emit_audit_tee(
         "channel_id": channel_id,
         "client": client,
     }
+    # The record as origin/main's code first built it, the frame of the line that ships.
     record: dict[str, object] = {
         "event": "audit",
         "ts": ts,
@@ -666,46 +819,39 @@ def emit_audit_tee(
         "row_id": row_id,
         "seq": seq,
         "row_hash": row_hash,
-        # PHI chokepoint: redact HL7-shaped content + bound length before it ships off-box.
         "detail": old_detail if tee_detail else None,
     }
     try:
-        # Each text field is scrubbed before json.dumps escapes a C0 control in the window it
-        # scans (#3045).
-        try:
-            scrubbed: dict[str, object] = {k: _scrub_field(v) for k, v in texts.items()}
-            if tee_detail:
-                kept = _scrub_field(tee_detail, detail=True)
-                scrubbed["detail"] = (
-                    old_detail if kept is tee_detail else _bounded_detail(kept, note, old_detail)
-                )
-            # A detail hidden whole keeps its bound note, and its JSON-ness where it parsed before.
-            # Built lazily, so a record whose detail the scrub left alone never pays for it.
-            line = _tee_line(
-                record,
-                {**record, **scrubbed},
-                lambda: _bounded_detail(_FIELD_REDACTED, note, old_detail),
+        line = _finished_line(record, texts, tee_detail, note, old_detail)
+    except Exception as exc:  # noqa: BLE001 - fail closed; the record must still ship
+        global _FINISH_FAULT_LOGGED
+        line = json.dumps(_fault_record(record, tee_detail), ensure_ascii=False)
+        if not _FINISH_FAULT_LOGGED:
+            _FINISH_FAULT_LOGGED = True
+            log.warning(
+                "the audit tee could not finish a line (%s); the record ships with its anchors "
+                "and action and every other text field hidden, and further such faults in this "
+                "process are not logged",
+                type(exc).__name__,
             )
-        except Exception as exc:  # noqa: BLE001 - a scrub fault ships the line before #3045
-            _log_line_fault(exc)
-            line = json.dumps(record, ensure_ascii=False)
+    try:
         # Inside the guard: a sink that cannot be built must not fail the caller's audit write either.
         ensure_logger_sink(audit_logger)
-        # Not ensure_ascii, and no escaping here: see "The record survives the scrub" above.
-        audit_logger.info(line)
-    except Exception:  # noqa: BLE001 — the audit row is durable; the off-box tee is best-effort
+        _log_finished_audit_line(audit_logger, line)
+    except Exception as exc:  # noqa: BLE001 — the audit row is durable; the off-box tee is best-effort
         # Once per process, and never naming the row (BACKLOG #1131). A line per failed row named
         # its action, and its COUNT tracked the rows, the hidden lock rows included; ``GET
         # /logs/tail`` serves this log to ``logs:view``, which the Operator holds without
         # ``users:manage``. The first failure is what an operator needs: the sink is broken, and
-        # every row is still in the store's ``audit_log``.
+        # every row is still in the store's ``audit_log``. By type only: a traceback's text can
+        # carry what a caller's exception put in it (S01-20).
         global _TEE_FAILURE_LOGGED
         if not _TEE_FAILURE_LOGGED:
             _TEE_FAILURE_LOGGED = True
             log.warning(
-                "off-box audit tee failed; the rows are still in the audit_log table, and further "
-                "tee failures in this process are not logged",
-                exc_info=True,
+                "off-box audit tee failed (%s); the rows are still in the audit_log table, and "
+                "further tee failures in this process are not logged",
+                type(exc).__name__,
             )
     # After the tee, so an observer fault cannot cost the off-box copy. Each is guarded on its own.
     for observer in _OBSERVERS:
