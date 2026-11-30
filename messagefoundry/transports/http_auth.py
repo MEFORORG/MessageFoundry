@@ -51,7 +51,7 @@ from messagefoundry.config.tls_policy import (
     hop_name_prefix,
 )
 from messagefoundry.controlchars import has_lone_surrogate
-from messagefoundry.transports.base import float_setting, positive_seconds
+from messagefoundry.transports.base import nonnegative_seconds, request_timeout_seconds
 from messagefoundry.transports.bounded_read import _TCHARS
 from messagefoundry.transports.rest import (
     HttpAuthError,
@@ -407,13 +407,13 @@ def oauth2_cc_provider_from_settings(
         scope=(str(s["oauth2_scope"]) if s.get("oauth2_scope") else None),
         auth_style=str(s.get("oauth2_auth_style", "basic")),
         audience=(str(s["oauth2_audience"]) if s.get("oauth2_audience") else None),
-        expiry_skew_seconds=float_setting(
+        expiry_skew_seconds=nonnegative_seconds(
             s.get("oauth2_expiry_skew_seconds", _DEFAULT_EXPIRY_SKEW),
             knob="oauth2_expiry_skew_seconds",
             transport="OAuth2",
         ),
-        # BACKLOG #5959: above zero, as REST's; positive_seconds says why.
-        timeout_seconds=positive_seconds(
+        # BACKLOG #5959: above zero and within the socket bound; request_timeout_seconds says why.
+        timeout_seconds=request_timeout_seconds(
             s.get("oauth2_timeout_seconds", _DEFAULT_TOKEN_TIMEOUT),
             knob="oauth2_timeout_seconds",
             transport="OAuth2",

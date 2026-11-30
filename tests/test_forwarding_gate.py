@@ -139,7 +139,9 @@ def _as_this_host(
 
 @pytest.mark.parametrize(
     "host",
-    [_OWN_V4, _OWN_V6, f"[{_OWN_V6}]", f"::ffff:{_OWN_V4}", "eng1", "ENG1.", "eng1.corp.test"],
+    # A bracketed address is refused when the settings load (BACKLOG #5915 step 8), before this gate;
+    # tests/test_b5915_bracketed_host_refused.py covers that refusal.
+    [_OWN_V4, _OWN_V6, f"::ffff:{_OWN_V4}", "eng1", "ENG1.", "eng1.corp.test"],
 )
 def test_a_collector_at_this_hosts_own_name_or_address_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str
@@ -448,7 +450,7 @@ def test_the_prohibited_character_case_is_not_an_empty_label_in_disguise() -> No
         "10.0.0.5",
         "::1",
         "fe80::1%eth0",
-        "[2001:db8::1]",
+        # Not "[2001:db8::1]": a bracketed host is refused at load (BACKLOG #5915 step 8).
         "::ffff:10.0.0.5",
     ],
 )
@@ -517,7 +519,8 @@ def test_the_host_helpers_answer_for_text_the_load_refuses(host: str) -> None:
     assert settings_module._is_own_name_or_address(host) is False
 
 
-@pytest.mark.parametrize("host", ["1234", "999.1.1.1", "[zz::", "siem corp"])
+# Not "[zz::": a bracket is refused at load (BACKLOG #5915 step 8).
+@pytest.mark.parametrize("host", ["1234", "999.1.1.1", "zz::", "siem corp"])
 def test_odd_but_loadable_host_text_passes_the_gate(tmp_path: Path, host: str) -> None:
     """Text that is neither this host's name nor one of its addresses passes; the forwarder then
     reports the collector itself. ``1234`` reads as the IPv4 shorthand for 0.0.4.210, so this runs

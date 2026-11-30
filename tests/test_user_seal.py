@@ -507,7 +507,7 @@ _SEALING: dict[str, dict[str, frozenset[str]]] = {
     "store.py": {
         "_USER_INSERT": frozenset({"create_user"}),
         "_USER_RESEAL": frozenset({"_write_user"}),
-        "_USER_ROLE_INSERT": frozenset({"_write_user"}),
+        "_USER_ROLE_INSERT": frozenset({"_insert_role_grants"}),
         "_WEBAUTHN_INSERT": frozenset({"add_webauthn_credential"}),
         # BACKLOG #3423: moves one passkey's hash through _write_passkeys, which re-seals.
         "_WEBAUTHN_REHASH": frozenset({"rehash_webauthn_credential"}),
@@ -515,17 +515,22 @@ _SEALING: dict[str, dict[str, frozenset[str]]] = {
     "postgres.py": {
         "_PG_USER_INSERT": frozenset({"create_user"}),
         "_PG_USER_RESEAL": frozenset({"_write_user"}),
-        "_PG_USER_ROLE_INSERT": frozenset({"_write_user"}),
+        "_PG_USER_ROLE_INSERT": frozenset({"_insert_role_grants"}),
         "_PG_WEBAUTHN_INSERT": frozenset({"add_webauthn_credential"}),
         "_PG_WEBAUTHN_REHASH": frozenset({"rehash_webauthn_credential"}),
     },
     "sqlserver.py": {
         "_MSSQL_USER_INSERT": frozenset({"create_user"}),
         "_MSSQL_USER_RESEAL": frozenset({"_write_user"}),
-        "_USER_ROLE_INSERT": frozenset({"_write_user"}),
+        "_USER_ROLE_INSERT": frozenset({"_insert_role_grants"}),
         "_WEBAUTHN_INSERT": frozenset({"add_webauthn_credential"}),
         "_MSSQL_WEBAUTHN_REHASH": frozenset({"rehash_webauthn_credential"}),
     },
+}
+#: Helpers that run a sealing statement for their caller, and the sealing functions that may call
+#: them. ``_insert_role_grants`` writes the role rows of a record its caller sealed (BACKLOG #5968).
+_SEALING_HELPERS: dict[str, frozenset[str]] = {
+    "_insert_role_grants": frozenset({"_write_user", "create_user"}),
 }
 _TABLES = ("USERS", "USER_ROLES", "WEBAUTHN_CREDENTIALS")
 #: Migration functions that may backfill a column they have just added, before any seal exists.
@@ -625,6 +630,12 @@ def _scan(source: str, sealing: dict[str, frozenset[str]]) -> tuple[list[str], s
                 and fn.name not in sealing[inner.id]
             ):
                 problems.append(f"{fn.name}: uses {inner.id} outside its sealing function")
+            if (
+                isinstance(inner, ast.Attribute)
+                and inner.attr in _SEALING_HELPERS
+                and fn.name not in _SEALING_HELPERS[inner.attr]
+            ):
+                problems.append(f"{fn.name}: calls {inner.attr} outside a sealing function")
     return problems, kinds
 
 
@@ -649,9 +660,11 @@ def test_the_write_scan_catches_an_unsealed_write() -> None:
         "    await self._db.execute('INSERT INTO user_roles (user_id) VALUES (?)', (u,))\n"
         "async def stray(self):\n"
         "    await self._db.execute(_USER_RESEAL, ())\n"
+        "async def grant(self, u):\n"
+        "    await self._insert_role_grants(u, ())\n"
     )
     problems, _ = _scan(planted, {"_USER_RESEAL": frozenset({"_write_user"})})
-    assert len(problems) == 3, problems
+    assert len(problems) == 4, problems
 
 
 async def test_a_record_that_fails_is_not_resealed_by_a_check(

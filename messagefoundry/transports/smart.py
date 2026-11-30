@@ -64,8 +64,8 @@ from messagefoundry.redaction import json_loads_or_refusal
 from messagefoundry.transports.base import (
     DeliveryError,
     NegativeAckError,
-    float_setting,
-    positive_seconds,
+    nonnegative_seconds,
+    request_timeout_seconds,
 )
 from messagefoundry.transports.bounded_read import (
     MAX_TOKEN_RESPONSE_BYTES,
@@ -413,15 +413,21 @@ class _TokenEndpointProvider(abc.ABC):
         """Build the token hop's opener, refuse it if an https token request would meet a web proxy
         set up for Digest or if it verifies with no revocation check, and set up the empty cache."""
         self.token_url = token_url
-        self.expiry_skew_seconds = max(0.0, expiry_skew_seconds)
-        # BACKLOG #5959: checked here too, so a provider built directly, not through a settings
-        # reader, is held to the same rule; positive_seconds says why. Raised as the provider's own
-        # error, as its other configuration refusals are, outside the except block so it carries no
-        # context (positive_seconds withholds the value either way).
+        # BACKLOG #5959: both checked here too, so a provider built directly, not through a settings
+        # reader, is held to the same rules; nonnegative_seconds and request_timeout_seconds say
+        # why. The max(0.0, skew) this replaces also let an infinity through, which built a hop that
+        # cached no token and posted for one on every request, and turned a NaN into zero. A finite
+        # skew at or above the token's lifetime still caches nothing; that is not refused here.
+        # Raised as the provider's own error, as its other configuration refusals are, outside the
+        # except block so it carries no context (both withhold the value either way).
+        hop = f"{self._LABEL} token endpoint"
         refusal: str | None = None
         try:
-            self.timeout_seconds = positive_seconds(
-                timeout_seconds, knob="timeout_seconds", transport=f"{self._LABEL} token endpoint"
+            self.expiry_skew_seconds = nonnegative_seconds(
+                expiry_skew_seconds, knob="expiry_skew_seconds", transport=hop
+            )
+            self.timeout_seconds = request_timeout_seconds(
+                timeout_seconds, knob="timeout_seconds", transport=hop
             )
         except ValueError as exc:
             refusal = str(exc)
@@ -827,9 +833,21 @@ def refuse_unusable_smart_settings(s: Mapping[str, Any]) -> None:
     reads no wire and records no crossing, so the ``FhirLookup`` executor runs it for every lookup
     before any lookup reaches a hop gate. Values are read as :func:`token_provider_from_settings`
     reads them. Does nothing when SMART auth is off. The proxy headers the token hop adds are not
-    measured here; the provider measures them after its token hop opens."""
+    measured here; the provider measures them after its token hop opens. It also refuses the
+    ``smart_timeout_seconds`` and ``smart_expiry_skew_seconds`` the reader would refuse (BACKLOG
+    #5959)."""
     if not smart_auth_configured(s):
         return
+    request_timeout_seconds(
+        s.get("smart_timeout_seconds", _DEFAULT_TOKEN_TIMEOUT),
+        knob="smart_timeout_seconds",
+        transport="SMART",
+    )
+    nonnegative_seconds(
+        s.get("smart_expiry_skew_seconds", _DEFAULT_EXPIRY_SKEW),
+        knob="smart_expiry_skew_seconds",
+        transport="SMART",
+    )
     _refuse_unencodable_smart_values(
         str(s["smart_scope"]) if s.get("smart_scope") else None,
         str(s.get("smart_private_key") or ""),
@@ -876,13 +894,13 @@ def token_provider_from_settings(
         private_key_password=(
             str(s["smart_private_key_password"]) if s.get("smart_private_key_password") else None
         ),
-        expiry_skew_seconds=float_setting(
+        expiry_skew_seconds=nonnegative_seconds(
             s.get("smart_expiry_skew_seconds", _DEFAULT_EXPIRY_SKEW),
             knob="smart_expiry_skew_seconds",
             transport="SMART",
         ),
-        # BACKLOG #5959: above zero, as REST's; positive_seconds says why.
-        timeout_seconds=positive_seconds(
+        # BACKLOG #5959: above zero and within the socket bound; request_timeout_seconds says why.
+        timeout_seconds=request_timeout_seconds(
             s.get("smart_timeout_seconds", _DEFAULT_TOKEN_TIMEOUT),
             knob="smart_timeout_seconds",
             transport="SMART",

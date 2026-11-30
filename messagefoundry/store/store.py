@@ -5860,7 +5860,8 @@ def roles_if_held(
 class UnknownRoleError(LookupError):
     """A role write named a role id with no ``roles`` row; nothing was written (BACKLOG #2592).
 
-    Raised by each backend's ``_write_user`` for an id the write ADDS whose role was gone when the
+    Raised by each backend's ``_write_user``, and by its ``create_user`` through
+    :func:`refuse_unknown_birth_roles` (BACKLOG #5968), for an id the write ADDS whose role was gone when the
     write read the ``roles`` table, so a role deleted after a caller's own check is not granted. A
     delete that commits after that read is refused instead by the ``user_roles`` foreign key, which
     every backend has, as the driver's integrity error. Either way no record seals the id. SQL
@@ -5870,6 +5871,15 @@ class UnknownRoleError(LookupError):
     def __init__(self, role_ids: Sequence[str]) -> None:
         self.role_ids = tuple(role_ids)
         super().__init__(f"no such role: {', '.join(self.role_ids)}")
+
+
+def refuse_unknown_birth_roles(record: UserAuthzRecord, present: Iterable[str]) -> None:
+    """Raise :class:`UnknownRoleError` when a new account's ``record`` names a role id that has no
+    ``roles`` row, given the ids that have one (BACKLOG #5968). Each backend's ``create_user`` calls
+    it before it writes the account and its role rows, so a refusal writes nothing; a role deleted
+    after the read is the ``user_roles`` foreign key's to refuse. A new account holds no role yet,
+    so every id it names is one the write adds."""
+    existing_roles_only(UserAuthzRecord(record.row), record, present)
 
 
 def existing_roles_only(
@@ -21166,6 +21176,8 @@ class MessageStore:
         adopt_notify_email: bool = True,
         notify_email: str | None = None,
         audits: Sequence[AuditAppend],
+        role_ids: Sequence[str] = (),
+        assigned_by: str | None = None,
     ) -> None:
         check_password_generated(password_generated=password_generated, password_hash=password_hash)
         now = time.time() if now is None else now
@@ -21181,14 +21193,23 @@ class MessageStore:
             password_generated=password_generated,
             directory_object_id=directory_object_id,
             now=now,
-        )
+        ).with_roles(role_ids, assigned_by=assigned_by, now=now)
         # Sealed before the writer lock: the seal depends on the record alone, and under a Transit
         # sealer it is a Vault round trip that ingress would otherwise wait behind.
         _refuse_new_non_finite(self._row_sealer, record.seal_fields())
         sealed = await seal_user_async(self._row_sealer, record)
         async with _writer_guard(self._db, self._lock):
+            if sealed.roles:
+                # BACKLOG #5968. The read runs before sqlite3's implicit BEGIN, and the writer
+                # lock is per process, so a delete from another process can still land after it;
+                # the user_roles foreign key then refuses the rows below and the create rolls back.
+                cur = await self._db.execute("SELECT id FROM roles")
+                refuse_unknown_birth_roles(sealed, [str(r["id"]) for r in await cur.fetchall()])
             # BACKLOG #2592: the whole row, sealed, in one INSERT.
             await self._db.execute(_USER_INSERT, user_insert_params(sealed))
+            # BACKLOG #5968: the role rows in the same transaction, so no account commits without
+            # the roles it was created with.
+            await self._insert_role_grants(user_id, sealed.roles)
             # BACKLOG #2100. Before the one commit, so a failed append rolls the account back.
             appended = await self._append_audits(audits, now=now)
             await self._commit()
@@ -21299,12 +21320,16 @@ class MessageStore:
             return None
         if updated.roles != current.roles:
             await self._db.execute(_USER_ROLES_CLEAR, (current.row.id,))
-            for grant in updated.roles:
-                await self._db.execute(
-                    _USER_ROLE_INSERT,
-                    (current.row.id, grant.role_id, grant.assigned_at, grant.assigned_by),
-                )
+            await self._insert_role_grants(current.row.id, updated.roles)
         return updated
+
+    async def _insert_role_grants(self, user_id: str, grants: Iterable[RoleGrant]) -> None:
+        """Write ``grants`` as the account's ``user_roles`` rows, inside the caller's writer
+        transaction."""
+        for grant in grants:
+            await self._db.execute(
+                _USER_ROLE_INSERT, (user_id, grant.role_id, grant.assigned_at, grant.assigned_by)
+            )
 
     async def _account_passkeys(self, user_id: str) -> list[WebAuthnCredential]:
         # Closed on the way out, a failed fetch included: passkeys_or_none survives a cell that

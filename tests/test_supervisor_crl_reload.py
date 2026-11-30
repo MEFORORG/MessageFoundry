@@ -265,20 +265,16 @@ class _StopsAtOnce:
 
 
 @pytest.mark.parametrize(
-    ("refusal", "level"),
-    [
-        (NotImplementedError(), logging.DEBUG),
-        (RuntimeError("set_wakeup_fd only works in main thread"), logging.DEBUG),
-        (ValueError("invalid signal number"), logging.WARNING),
-    ],
-    ids=["no-handlers-on-this-loop", "off-the-main-thread", "refused"],
+    "refusal",
+    [RuntimeError("set_wakeup_fd only works in main thread"), ValueError("invalid signal number")],
+    ids=["off-the-main-thread", "refused"],
 )
 def test_a_signal_handler_the_loop_refuses_is_logged(
-    caplog: pytest.LogCaptureFixture, refusal: Exception, level: int
+    caplog: pytest.LogCaptureFixture, refusal: Exception
 ) -> None:
-    """BACKLOG #8190 item 9: the refusal was passed over with nothing logged. The two refusals
-    the code expects, a loop that takes no handler (as on Windows) and a loop off the main thread,
-    are DEBUG; any other refusal is a WARNING."""
+    """BACKLOG #8190 item 9: a refused shutdown-signal handler was passed over with nothing
+    logged. Each refusal is now a WARNING naming the signal (the installer BACKLOG #5894 added;
+    a loop that takes no handler at all falls back to ``signal.signal`` instead)."""
 
     async def main() -> None:
         loop = asyncio.get_running_loop()
@@ -292,7 +288,8 @@ def test_a_signal_handler_the_loop_refuses_is_logged(
 
     with caplog.at_level(logging.DEBUG, logger=supervisor_module.__name__):
         asyncio.run(main())
-    records = [r for r in caplog.records if "handler" in r.getMessage()]
-    assert {r.levelno for r in records} == {level}
+    records = [r for r in caplog.records if "no shutdown handler" in r.getMessage()]
+    assert records, "no refusal was logged"
+    assert {r.levelno for r in records} == {logging.WARNING}
     named = {s.name for s in supervisor_module._shutdown_signals()}
     assert {n for n in named if any(n in r.getMessage() for r in records)} == named

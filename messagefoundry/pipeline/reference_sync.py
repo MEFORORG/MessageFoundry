@@ -70,6 +70,7 @@ __all__ = [
     "ReferenceKeyRefused",
     "ReferenceRowCeilingExceeded",
     "ReferenceStatementRefused",
+    "ReferenceStatementStillRunning",
     "ReferenceStatementTimedOut",
     "ReferenceStatementTimeoutRefused",
     "ReferenceSyncError",
@@ -99,6 +100,14 @@ class ReferenceRowCeilingExceeded(ReferenceSyncError):
 class ReferenceStatementTimedOut(ReferenceSyncError):
     """A ``DatabaseRef`` statement ran past its ``statement_timeout``: a call the driver cut with
     ``HYT00``, or the engine's wall-clock bound (docs/CONNECTIONS.md, *The statement timeout*)."""
+
+
+class ReferenceStatementStillRunning(ReferenceSyncError):
+    """A ``DatabaseRef`` sync was not started: the engine's close job for a call an earlier sync of
+    the set and login left running on its connection has not ended (BACKLOG #5891; the cap is
+    stated in docs/CONNECTIONS.md, *The statement timeout*). Nothing was dialled, and the
+    last-good snapshot keeps serving. What clears it, at least: that close job ending, the set
+    pointed at another login, server or database, and an engine restart."""
 
 
 class ReferenceStatementTimeoutRefused(ReferenceSyncError):
@@ -306,6 +315,7 @@ async def _load_database_source(
     posture: HopPosture | None = None,
     name: str | None = None,
     probed: set[tuple[str, ...]] | None = None,
+    abandoned: dict[tuple[str, ...], list[asyncio.Future[Any]]] | None = None,
 ) -> dict[str, Any]:
     """Materialize a SQL-backed reference source (ADR 0006 increment 2) into ``{key: value}``.
 
@@ -340,11 +350,22 @@ async def _load_database_source(
     the runner probes each once rather than every pass; a set pointed at another login, server or
     database, as on a reload, is probed again. ``None`` probes on every call. A pool that fails to
     open is not probed, and a probe that did not run is not remembered, so the next pass probes
-    either again."""
+    either again.
+
+    **A statement past its wall-clock bound is cancelled, then its connection discarded** (BACKLOG
+    #5891, decided under the owner's delegation of 2026-11-29). The cancel is ``SQLCancel``, which
+    a driver may ignore; the discard closes the connection once the abandoned call returns, and
+    never lends it again. ``abandoned`` is the cap on calls a sync leaves running, which
+    docs/CONNECTIONS.md, *The statement timeout*, states once, with the paths where none is
+    recorded; ``None`` records none. It holds, keyed as ``probed`` is, each close job's future
+    (:func:`~messagefoundry.transports.database._close_and_release`'s ``settles``) still pending
+    when the sync's close returned, and a sync of that set while one is pending is refused before
+    anything is dialled, as :class:`ReferenceStatementStillRunning`."""
     from messagefoundry.transports.database import (
         LoginRoleVerdict,
         _apply_statement_timeout,
         _bound_statements,
+        _cancel_running_statement,
         _close_and_release,
         _close_pool_bounded,
         _cursor_refusal_discards,
@@ -392,6 +413,19 @@ async def _load_database_source(
     acquire_timeout = reference_acquire_timeout(settings)
     limit = reference_max_rows(settings)  # BACKLOG #2617, read early for the same reason
     statement_timeout = reference_statement_timeout(settings)  # read early for the same reason
+    # What names the set and its login, never the password, so the remembered key holds no
+    # credential; a set re-pointed at another login, server or database is a new key.
+    probe_key = (str(name),) + tuple(str(settings.get(k, "")) for k in _LOGIN_KEYS)
+    # BACKLOG #5891: the cap docs/CONNECTIONS.md, *The statement timeout*, states. Read before the
+    # pool is made, so a refusal dials nothing and opens no second session beside the one running.
+    if abandoned is not None:
+        _prune_abandoned(abandoned)
+        if probe_key in abandoned:
+            raise ReferenceStatementStillRunning(
+                f"{where}the close of a call an earlier sync left running on its connection has"
+                " not ended; not synced until that close ends, the set is pointed at another"
+                " login, server or database, or the engine restarts"
+            )
     pool = await _make_pool(
         dsn,
         count_setting(
@@ -405,8 +439,6 @@ async def _load_database_source(
     # *The statement timeout*; the wall-clock half is the deadline below (BACKLOG #5891).
     _bound_statements(pool, statement_timeout)
     try:
-        # What names the login, never the password, so the remembered key holds no credential.
-        probe_key = (str(name),) + tuple(str(settings.get(k, "")) for k in _LOGIN_KEYS)
         if probed is None or probe_key not in probed:
             reading = await probe_login_roles(
                 pool,
@@ -429,6 +461,7 @@ async def _load_database_source(
         timed_out = False
         discard = False
         cur: Any = None
+        closing: list[asyncio.Future[Any]] = []  # the close or discard's own future, for the cap
         fetched = False
         outcome: Exception | None = None  # the statement's own failure, kept past a slow close
         # The wall-clock bound of the statement as a whole, cursor to cursor close (BACKLOG #5891),
@@ -478,12 +511,38 @@ async def _load_database_source(
                         outcome = exc  # kept if the close below then overruns the deadline
                         raise
                 finally:
-                    # A cancellation, the deadline's included, returns the connection only once
-                    # its statement and cursor close have ended (BACKLOG #2394), and does not wait
-                    # for them. The pool close below stops waiting for such a held connection at a
-                    # bound where the pool is tracked (docs/CONNECTIONS.md, *The statement
-                    # timeout*, names where it is not).
-                    await _close_and_release(pool, conn, cur, discard=discard)
+                    # Read before the close, so a deadline that fires in the close is not read as
+                    # one that cut the statement: that one keeps the statement's outcome below.
+                    expired = deadline.expired()
+                    if expired:
+                        # BACKLOG #5891: discard the abandoned statement's connection rather than
+                        # return it, and cancel the statement. The cancel shortens the call only
+                        # where the driver honours it; the cap below is the control.
+                        discard = True
+                    try:
+                        if expired:
+                            _cancel_running_statement(conn, cur)
+                    finally:
+                        # Even when the cancel's thread start raises a BaseException, so the
+                        # discard still happens, and the cap is still recorded in the finally
+                        # just below. A cancellation, the deadline's included, returns the
+                        # connection only once its statement and cursor close have ended
+                        # (BACKLOG #2394), and does not wait for them. The pool close below
+                        # stops waiting for such a held connection at a bound where the pool is
+                        # tracked (docs/CONNECTIONS.md, *The statement timeout*, names where it
+                        # is not).
+                        try:
+                            await _close_and_release(
+                                pool, conn, cur, discard=discard, settles=closing
+                            )
+                        finally:
+                            # BACKLOG #5891: a close job still pending here waits on a call
+                            # still running on the connection, whatever abandoned it, so it
+                            # counts against the cap until it has ended. docs/CONNECTIONS.md,
+                            # *The statement timeout*, states the cap and where none is recorded.
+                            pending = [f for f in closing if not f.done()]
+                            if abandoned is not None and pending:
+                                abandoned.setdefault(probe_key, []).extend(pending)
         except TimeoutError:
             if not deadline.expired():
                 raise
@@ -503,6 +562,18 @@ async def _load_database_source(
             " narrow the statement, or raise statement_timeout on this DatabaseRef"
         )
     return _rows_to_snapshot(columns, rows, key_col, value_col, name)
+
+
+def _prune_abandoned(abandoned: dict[tuple[str, ...], list[asyncio.Future[Any]]]) -> None:
+    """Drop from ``abandoned`` every close job that has ended, and any future of a loop that is not
+    the running one, whose call nothing here can still wait on; then every key left empty."""
+    loop = asyncio.get_running_loop()
+    for key in list(abandoned):
+        live = [f for f in abandoned[key] if not f.done() and f.get_loop() is loop]
+        if live:
+            abandoned[key] = live
+        else:
+            del abandoned[key]
 
 
 def _rows_to_snapshot(
@@ -617,6 +688,9 @@ class ReferenceSyncRunner:
         self._unsupported: set[str] = set()
         # BACKLOG #2617: each DATABASE set's login is role-probed once per DSN, not every pass.
         self._roles_probed: set[tuple[str, ...]] = set()
+        # BACKLOG #5891: by set and login, the close jobs of calls a DATABASE sync left running,
+        # until they end; the cap docs/CONNECTIONS.md, *The statement timeout*, states.
+        self._abandoned_calls: dict[tuple[str, ...], list[asyncio.Future[Any]]] = {}
         # BACKLOG #5892: load start order, the last start each set has written, and a per-set lock
         # held across the check and the write only, so a wedged source read holds nothing.
         self._load_sequence = 0
@@ -827,6 +901,7 @@ class ReferenceSyncRunner:
                     posture=self._hop_posture,
                     name=spec.name,
                     probed=self._roles_probed,
+                    abandoned=self._abandoned_calls,
                 )
             except (ReferenceColumnMismatch, ReferenceKeyRefused) as exc:
                 # Logged whole, as ReferenceKeyCollision is below: the text holds the set's name and,
