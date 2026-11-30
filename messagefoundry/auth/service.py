@@ -13529,12 +13529,12 @@ class AuthService:
         )
         if stamped:
             _log.warning(
-                "auth: a stamped session's ceremony did not complete, on %s (session %s); %s",
+                "auth: a session's ceremony did not complete, on %s (session %s); %s",
                 type(cause).__name__,
                 old_hash[:_SESSION_REF_LEN],
                 outcome,
             )
-            _log.debug("auth: the stamped session's revoke cause", exc_info=cause)
+            _log.debug("auth: the revoke cause of a ceremony that did not complete", exc_info=cause)
             return not refused
         _log.warning(
             "auth: a session rotation, or a step before it, was refused by %s (%s); %s",
@@ -14228,7 +14228,10 @@ class AuthService:
             try:
                 landed.append(await self._revoke_unrotated(token_hash, None, cause, stamped=True))
             except Exception:  # noqa: BLE001 -- best effort: the caller's exception stands
-                _log.exception("auth: a stamped session's revoke failed; the original error stands")
+                _log.exception(
+                    "auth: the revoke of a ceremony that did not complete failed; the original "
+                    "error stands"
+                )
 
         await _write_through_cancellation([revoke])
         return bool(landed and landed[0])
