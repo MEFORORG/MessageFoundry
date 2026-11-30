@@ -1183,9 +1183,9 @@ _LOCK_ROW = {"id": "M-LOCK", "channel_id": "IB", "raw": MFB64_BODY, "received_at
 
 class _RecordingPgConn:
     """A stand-in asyncpg connection for the Postgres strip write: it records each statement with
-    how deep in a transaction it ran and the timeout it was given. It answers each lock statement
-    with the ids ``locked`` picks from that statement's id array, and each guarded UPDATE with the
-    ids ``landed`` picks from its own. ``writes()`` leaves out the transaction's lock_timeout set."""
+    how deep in a transaction it ran and the timeout it was given. It answers each row's lock
+    statement with that row's id where ``locked`` keeps it, and each guarded UPDATE with the ids
+    ``landed`` picks from its own."""
 
     def __init__(
         self,
@@ -1213,23 +1213,19 @@ class _RecordingPgConn:
 
         return Txn()
 
-    async def execute(self, sql: str, *args: Any, timeout: float | None = None) -> str:
+    async def fetchval(self, sql: str, *args: Any, timeout: float | None = None) -> str | None:
         self.calls.append((sql, self.depth, args, timeout))
-        return "SELECT 1"
+        return args[0] if self._locked([args[0]]) else None
 
     async def fetch(self, sql: str, *args: Any, timeout: float | None = None) -> list[Any]:
         self.calls.append((sql, self.depth, args, timeout))
-        if "FOR NO KEY UPDATE" in sql:
-            return [{"id": i} for i in self._locked(list(args[0]))]
         return [{"id": i} for i in self._landed(list(args[1]))]
 
     def updates(self) -> list[list[str]]:
         return [list(args[1]) for sql, _, args, _ in self.calls if sql.startswith("UPDATE")]
 
-    def writes(self) -> list[tuple[str, int, tuple[Any, ...], float | None]]:
-        from messagefoundry.store.postgres import _DDL_LOCK_TIMEOUT_SQL
-
-        return [c for c in self.calls if c[0] != _DDL_LOCK_TIMEOUT_SQL]
+    def locks(self) -> list[str]:
+        return [args[0] for sql, _, args, _ in self.calls if "FOR NO KEY UPDATE" in sql]
 
 
 def _recording_pg_store(conn: _RecordingPgConn, pages: list[list[Any]]) -> Any:
@@ -1253,18 +1249,17 @@ def _recording_pg_store(conn: _RecordingPgConn, pages: list[list[Any]]) -> Any:
 
 
 async def test_the_postgres_write_locks_in_keyset_order_then_runs_guarded_updates() -> None:
-    """BACKLOG #5651 step 12: the Postgres write locks a run of the batch's rows in keyset order,
-    then writes the run with one guarded UPDATE rather than one per row, all in one READ COMMITTED
-    transaction with no savepoint, so a failure rolls back the whole batch. Only the rows the
-    UPDATE returns are counted. The comparand is the SHA-256 of the stored cell, so the statement
-    does not also carry the stored cell, and the lock takes only a row whose stored cell still has
-    that digest. The transaction first sets lock_timeout to the command timeout, so each lock
-    acquisition is bounded by it, and each statement's client timeout is one command timeout per
-    row of its run, so waits that add up past one command timeout do not fail it. No server runs
-    here, so a recording connection stands in for one."""
+    """BACKLOG #5651 step 12: the Postgres write locks each row of a run of the batch in keyset
+    order, one statement per row, then writes the run with one guarded UPDATE rather than one per
+    row, all in one READ COMMITTED transaction with no savepoint, so a failure rolls back the whole
+    batch. Only the rows the UPDATE returns are counted. The comparand is the SHA-256 of the stored
+    cell, so the statement does not also carry the stored cell, and the lock takes only a row whose
+    stored cell still has that digest. Each row's lock statement gets one command timeout, as each
+    row's UPDATE did on origin/main, and the UPDATE one per row it takes. No server runs here, so a
+    recording connection stands in for one."""
     import hashlib
 
-    from messagefoundry.store.postgres import _DDL_LOCK_TIMEOUT_SQL, _PG_STRIP_LOCK_SQL
+    from messagefoundry.store.postgres import _PG_STRIP_LOCK_SQL
 
     # The guard refuses the second row, as a concurrent writer's change would make it.
     conn = _RecordingPgConn(landed=lambda ids: ids[:1])
@@ -1277,20 +1272,20 @@ async def test_the_postgres_write_locks_in_keyset_order_then_runs_guarded_update
 
     assert result.messages_stripped == 1
     assert conn.isolations == ["read_committed"] and conn.max_depth == 1
-    [set_lock_timeout, (lock_sql, lock_depth, lock_args, lock_to), (sql, in_txn, args, to)] = (
-        conn.calls
-    )
-    assert set_lock_timeout == (_DDL_LOCK_TIMEOUT_SQL, 1, (30_000,), None)
-    assert lock_sql == _PG_STRIP_LOCK_SQL
-    for part in (
-        "ORDER BY m.received_at, m.id FOR NO KEY UPDATE OF m",
-        "m.raw <> '' AND m.documents_pruned IS NULL",
-        "pg_catalog.sha256(pg_catalog.convert_to(m.raw, 'UTF8')) = u.digest",
-    ):
-        assert part in lock_sql
-    assert lock_depth == 1 and in_txn == 1 and (lock_to, to) == (60.0, 60.0)
+    *lock_calls, (sql, in_txn, args, to) = conn.calls
     digest = hashlib.sha256(MFB64_BODY.encode("utf-8")).digest()
-    assert lock_args == (["M-LOCK", "M-LOCK-2"], ["pending", "inflight"], [digest, digest])
+    assert lock_calls == [
+        (_PG_STRIP_LOCK_SQL, 1, (mid, ["pending", "inflight"], digest), 30.0)
+        for mid in ("M-LOCK", "M-LOCK-2")
+    ]
+    for part in (
+        "m.id = $1 AND m.raw <> '' AND m.documents_pruned IS NULL",
+        "pg_catalog.sha256(pg_catalog.convert_to(m.raw, 'UTF8')) = $3",
+        "NOT EXISTS (SELECT 1 FROM queue",
+        "FOR NO KEY UPDATE",
+    ):
+        assert part in _PG_STRIP_LOCK_SQL
+    assert in_txn == 1 and to == 60.0
     assert sql.startswith("UPDATE messages")
     for part in (
         "documents_pruned IS NULL",
@@ -1352,7 +1347,7 @@ async def test_the_postgres_write_splits_a_batch_by_size_in_one_transaction() ->
     await _recording_pg_store(probe, [[rows[0]]]).strip_embedded_documents(
         older_than=float("-inf"), now=PRUNED_AT, connection_cutoffs={"IB": 4 * DAY}
     )
-    one = len(MFB64_BODY) + len(probe.writes()[1][2][2][0])
+    one = len(MFB64_BODY) + len(probe.calls[-1][2][2][0])
 
     conn = _RecordingPgConn()
     store = _recording_pg_store(conn, [list(rows)])
@@ -1366,14 +1361,13 @@ async def test_the_postgres_write_splits_a_batch_by_size_in_one_transaction() ->
     assert all(depth == 1 for _, depth, _, _ in conn.calls) and conn.isolations == [
         "read_committed"
     ]
-    # lock_timeout is set once, first; then each run is locked right before its UPDATE, with the
-    # same ids, in the batch's order.
-    assert conn.writes() == conn.calls[1:]
-    kinds = ["lock" if "FOR NO KEY UPDATE" in sql else "update" for sql, *_ in conn.writes()]
-    assert kinds == ["lock", "update"] * 3
-    assert [list(c[2][0]) for c in conn.writes()[::2]] == conn.updates()
-    # The lock and the UPDATE each get one command timeout per row of their run.
-    assert [c[3] for c in conn.writes()] == [60.0, 60.0, 60.0, 60.0, 30.0, 30.0]
+    # Each row of a run is locked by its own statement right before the run's UPDATE, in the
+    # batch's order.
+    kinds = ["lock" if "FOR NO KEY UPDATE" in sql else "update" for sql, *_ in conn.calls]
+    assert kinds == ["lock", "lock", "update"] * 2 + ["lock", "update"]
+    assert conn.locks() == [f"M-{i}" for i in range(5)]
+    # Each lock statement gets one command timeout; the UPDATE one per row of its run.
+    assert [c[3] for c in conn.calls] == [30.0, 30.0, 60.0, 30.0, 30.0, 60.0, 30.0, 30.0]
 
     # A cap smaller than one row: each row is still written, alone, and none is dropped.
     conn = _RecordingPgConn()
@@ -1387,8 +1381,8 @@ async def test_the_postgres_write_splits_a_batch_by_size_in_one_transaction() ->
 
 
 async def test_the_postgres_write_updates_only_the_rows_its_lock_returned() -> None:
-    """BACKLOG #5651: the guarded UPDATE takes only the ids the run's lock statement returned, so a
-    row the lock skipped is not written, and no row outside the locked set can make the UPDATE
+    """BACKLOG #5651: the guarded UPDATE takes only the ids the run's lock statements returned, so
+    a row the lock skipped is not written, and no row outside the locked set can make the UPDATE
     wait. A run whose rows the lock all skipped issues no UPDATE."""
     rows = [{**_LOCK_ROW, "id": f"M-{i}"} for i in range(3)]
 
@@ -1401,8 +1395,7 @@ async def test_the_postgres_write_updates_only_the_rows_its_lock_returned() -> N
     assert conn.updates() == [["M-0", "M-2"]]
     [(_, _, args, to)] = [c for c in conn.calls if c[0].startswith("UPDATE")]
     assert len(args[2]) == len(args[3]) == 2 and to == 60.0
-    [(_, _, lock_args, lock_to)] = [c for c in conn.calls if "FOR NO KEY UPDATE" in c[0]]
-    assert lock_args[0] == ["M-0", "M-1", "M-2"] and len(lock_args[2]) == 3 and lock_to == 90.0
+    assert conn.locks() == ["M-0", "M-1", "M-2"]
 
     conn = _RecordingPgConn(locked=lambda _ids: [])
     store = _recording_pg_store(conn, [list(rows)])
@@ -1410,7 +1403,7 @@ async def test_the_postgres_write_updates_only_the_rows_its_lock_returned() -> N
         older_than=float("-inf"), now=PRUNED_AT, connection_cutoffs={"IB": 4 * DAY}
     )
     assert result.messages_stripped == 0
-    assert conn.updates() == [] and len(conn.writes()) == 1
+    assert conn.updates() == [] and conn.locks() == ["M-0", "M-1", "M-2"]
 
 
 # --- live PostgreSQL only: the plan, the lock order and the replay window (BACKLOG #5651) --------
@@ -1448,13 +1441,11 @@ async def test_the_postgres_scan_and_lock_stay_in_keyset_order(
 ) -> None:
     """BACKLOG #5651: the read must come off ``ix_messages_received`` in key order with no Sort,
     whatever the connection cutoffs: a plan on a ``channel_id`` index sorts each batch, and then
-    every batch re-reads all the remaining rows of those connections. The write's lock statement
-    must feed its rows to the lock in ``(received_at, id)`` order. Read with EXPLAIN on a live
+    every batch re-reads all the remaining rows of those connections. The write locks one row per
+    statement, in the batch's order, so its order is the read's. Read with EXPLAIN on a live
     server, over sparse rows on a connection given a finite cutoff among keep-forever rows, as a
     custom plan and as the generic plan a cached prepared statement may switch to. The rows and
     their statistics are removed after, so later cases on the shared database do not plan on them."""
-    from messagefoundry.store.postgres import _PG_STRIP_LOCK_SQL
-
     reads: list[tuple[str, tuple[Any, ...]]] = []
 
     async def no_rows(sql: str, *args: Any) -> list[Any]:
@@ -1473,7 +1464,6 @@ async def test_the_postgres_scan_and_lock_stay_in_keyset_order(
     assert len(reads) == 3
 
     plans: list[dict[str, Any]] = []
-    locks: list[dict[str, Any]] = []
     async with pg_store._pool.acquire() as conn:
         try:
             await conn.execute(
@@ -1484,12 +1474,9 @@ async def test_the_postgres_scan_and_lock_stay_in_keyset_order(
             )
             await conn.execute("ANALYZE messages")
             await conn.execute("ANALYZE queue")
-            ids = [r["id"] for r in await conn.fetch("SELECT id FROM messages LIMIT 200")]
             # A cached prepared statement may switch to a generic plan, made with its parameters
             # unknown; force_generic_plan makes EXECUTE use that plan whatever values it is given.
-            digests = [b"\0" * 32] * len(ids)
-            for sql, args in [*reads, (_PG_STRIP_LOCK_SQL, (ids, [_PENDING], digests))]:
-                into = locks if sql == _PG_STRIP_LOCK_SQL else plans
+            for sql, args in reads:
                 # A prepared statement outlives a rolled-back transaction, so it is deallocated
                 # after the transaction ends: inside it, a failed EXPLAIN would leave the
                 # transaction aborted, and the DEALLOCATE's own error would replace EXPLAIN's.
@@ -1497,7 +1484,7 @@ async def test_the_postgres_scan_and_lock_stay_in_keyset_order(
                 try:
                     async with conn.transaction():
                         explained = await conn.fetchval(f"EXPLAIN (FORMAT JSON) {sql}", *args)
-                        into.append(json.loads(explained)[0]["Plan"])
+                        plans.append(json.loads(explained)[0]["Plan"])
                         await conn.execute("SET LOCAL plan_cache_mode = force_generic_plan")
                         await conn.execute(f"PREPARE strip_plan_5651 AS {sql}")
                         prepared = True
@@ -1508,20 +1495,16 @@ async def test_the_postgres_scan_and_lock_stay_in_keyset_order(
                 finally:
                     if prepared:
                         await conn.execute("DEALLOCATE strip_plan_5651")
-                into.append(json.loads(explained)[0]["Plan"])
+                plans.append(json.loads(explained)[0]["Plan"])
         finally:
             await conn.execute("DELETE FROM messages WHERE id LIKE 'P%'")
             await conn.execute("ANALYZE messages")
 
-    assert len(plans) == 6 and len(locks) == 2
+    assert len(plans) == 6
     for plan in plans:
         nodes = list(_plan_nodes(plan))
         assert not [n for n in nodes if n["Node Type"] == "Sort"], plan
         assert any(_ordered_by_keyset(n) for n in nodes), plan
-    for top in locks:
-        assert top["Node Type"] == "LockRows"
-        [feed] = top["Plans"]
-        assert _ordered_by_keyset(feed), top
 
 
 async def _waits_on(probe: Any, holder: int) -> int:
@@ -1609,7 +1592,8 @@ async def test_a_row_the_postgres_lock_skipped_is_not_written(
 ) -> None:
     """BACKLOG #5651: a row the write's lock statement skips is not written by the run's UPDATE,
     even when it could be by the time the UPDATE runs. One row's queue row is in flight, committed,
-    when the lock runs, so the lock skips it; it is settled again, committed, before the UPDATE.
+    when each lock statement runs, so its lock skips it; it is settled again, committed, before the
+    UPDATE.
     An UPDATE that took every id in the run would strip it unlocked; this one leaves it."""
     from messagefoundry.store.postgres import _PG_STRIP_LOCK_SQL
 
@@ -1631,12 +1615,12 @@ async def test_a_row_the_postgres_lock_skipped_is_not_written(
         def __getattr__(self, name: str) -> Any:
             return getattr(self._inner, name)
 
-        async def fetch(self, sql: str, *args: Any, **kwargs: Any) -> list[Any]:
+        async def fetchval(self, sql: str, *args: Any, **kwargs: Any) -> Any:
             if sql != _PG_STRIP_LOCK_SQL:
-                return list(await self._inner.fetch(sql, *args, **kwargs))
+                return await self._inner.fetchval(sql, *args, **kwargs)
             await set_status(OutboxStatus.INFLIGHT.value)
             try:
-                return list(await self._inner.fetch(sql, *args, **kwargs))
+                return await self._inner.fetchval(sql, *args, **kwargs)
             finally:
                 await set_status(settled)
 
@@ -1658,43 +1642,41 @@ async def test_a_row_the_postgres_lock_skipped_is_not_written(
     assert (await _get(store, kept))["documents_pruned"] == PRUNED_AT
 
 
-async def test_postgres_lock_waits_that_add_up_past_the_command_timeout_still_strip(
-    pg_store: Any,
-) -> None:
-    """BACKLOG #5651: on origin/main each row's guarded UPDATE waited for its row under its own
-    command timeout, so a batch whose rows each wait under the timeout is stripped whole, even
-    when the waits together pass it. The write must strip every such row too: lock_timeout bounds
-    each lock acquisition, not the run, and the lock statement's client timeout is one command
-    timeout per row. Three other sessions each hold one row of the batch and release it about
-    0.6 timeouts after the strip starts waiting on it, so each wait is under the timeout and the
-    three together are about 1.8 timeouts."""
-    store = pg_store
-    timeout = 2
-    store._settings = store._settings.model_copy(update={"command_timeout": timeout})
+_WAIT_TIMEOUT = 2  # seconds: the strip's command timeout in the live wait cases
+
+
+async def _strip_with_held_rows(
+    store: Any, holds: list[float]
+) -> tuple[Any, list[float], list[str]]:
+    """Strip a batch of ``len(holds)`` rows while another session holds each row's lock, under a
+    command timeout of :data:`_WAIT_TIMEOUT`. Each holder releases its row ``holds[i]`` timeouts
+    after the strip's write starts waiting on it, in the batch's order. Returns the strip's result,
+    how long each observed wait lasted in seconds, and the rows' ids."""
+    store._settings = store._settings.model_copy(update={"command_timeout": _WAIT_TIMEOUT})
     mids = [
         await _delivered(store, channel_id="IB", raw=MFB64_BODY, now=float(i), control=f"C-W{i}")
-        for i in range(3)
+        for i in range(len(holds))
     ]
     loop = asyncio.get_running_loop()
     waited: list[float] = []
     committed: list[Any] = []
     async with contextlib.AsyncExitStack() as stack:
         probe = await stack.enter_async_context(store._pool.acquire())
-        holders: list[tuple[Any, Any, int]] = []
+        holders: list[tuple[Any, int]] = []
         for mid in mids:
             conn = await stack.enter_async_context(store._pool.acquire())
             tx = conn.transaction()
             await tx.start()
             stack.push_async_callback(_rollback_unless_committed, tx, committed)
             await conn.execute("SELECT 1 FROM messages WHERE id=$1 FOR NO KEY UPDATE", mid)
-            holders.append((conn, tx, conn.get_server_pid()))
+            holders.append((tx, conn.get_server_pid()))
         strip = asyncio.create_task(
             store.strip_embedded_documents(
                 older_than=float("-inf"), now=PRUNED_AT, connection_cutoffs={"IB": 4 * DAY}
             )
         )
         try:
-            for _conn, tx, pid in holders:
+            for (tx, pid), hold in zip(holders, holds, strict=True):
                 # Release this row only once the strip's write is waiting on its holder.
                 while not strip.done():
                     if await _waits_on(probe, pid):
@@ -1703,7 +1685,7 @@ async def test_postgres_lock_waits_that_add_up_past_the_command_timeout_still_st
                 if strip.done():
                     break
                 began = loop.time()
-                await asyncio.sleep(0.6 * timeout)
+                await asyncio.sleep(hold * _WAIT_TIMEOUT)
                 await tx.commit()
                 committed.append(tx)
                 waited.append(loop.time() - began)
@@ -1713,13 +1695,42 @@ async def test_postgres_lock_waits_that_add_up_past_the_command_timeout_still_st
                 strip.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await strip
+    return result, waited, mids
+
+
+async def test_postgres_lock_waits_that_add_up_past_the_command_timeout_still_strip(
+    pg_store: Any,
+) -> None:
+    """BACKLOG #5651: on origin/main each row's guarded UPDATE waited for its row under its own
+    command timeout, so a batch whose rows each wait under the timeout is stripped whole, even
+    when the waits together pass it. The write must strip every such row too, so each row's lock
+    is its own statement with its own command timeout. Three other sessions each hold one row of
+    the batch and release it 0.6 timeouts after the strip starts waiting on it, so each wait is
+    under the timeout and the three together are about 1.8 timeouts."""
+    result, waited, mids = await _strip_with_held_rows(pg_store, [0.6, 0.6, 0.6])
 
     # Every row main would strip under these waits is stripped.
     assert result.messages_stripped == 3, waited
     for mid in mids:
-        assert (await _get(store, mid))["documents_pruned"] == PRUNED_AT
+        assert (await _get(pg_store, mid))["documents_pruned"] == PRUNED_AT
     # The setup did what it says: three waits, each under the timeout, together past it.
-    assert len(waited) == 3 and all(w < timeout for w in waited) and sum(waited) > timeout
+    assert len(waited) == 3 and all(w < _WAIT_TIMEOUT for w in waited), waited
+    assert sum(waited) > _WAIT_TIMEOUT, waited
+
+
+async def test_a_postgres_row_held_past_the_command_timeout_fails_the_batch(
+    pg_store: Any,
+) -> None:
+    """BACKLOG #5651, the negative control of the case above: one row held past the command
+    timeout fails the batch's write, as its own UPDATE's timeout did on origin/main, even though
+    the run's three waits together are under three timeouts. A bound shared by the run would let
+    it through. Nothing is stripped, and the write is flagged failed."""
+    result, waited, mids = await _strip_with_held_rows(pg_store, [0.2, 1.5, 0.2])
+
+    assert result.messages_stripped == 0 and result.write_failed, waited
+    for mid in mids:
+        assert (await _get(pg_store, mid))["documents_pruned"] is None
+    assert waited[0] < _WAIT_TIMEOUT < waited[1], waited
 
 
 async def _rollback_unless_committed(tx: Any, committed: list[Any]) -> None:

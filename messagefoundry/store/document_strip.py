@@ -32,24 +32,25 @@ read and the write, therefore fails the guard:
 the row is left as the other writer left it, and the strip never writes old content back over it. It
 counts a row only when its own guarded update changed it. On SQLite and SQL Server this
 compare-and-swap is the strip's only protection against a concurrent writer, and it takes no row
-locks of its own. On PostgreSQL the write also locks each run of the batch's message rows in
-``(received_at, id)`` order, then writes only the rows that lock returned, with one guarded UPDATE,
-under READ COMMITTED, so the UPDATE's snapshot is taken after its locks are held; the limit below
-says what the lock adds.
+locks of its own. On PostgreSQL the write also locks each row of a run of the batch, one
+statement per row, in ``(received_at, id)`` order, then writes only the rows those locks returned,
+with one guarded UPDATE per run, under READ COMMITTED, so the UPDATE's snapshot is taken after its
+locks are held; the limit below says what the lock adds.
 
 **Its limit.** The queue check is a ``NOT EXISTS`` inside each UPDATE statement, so it sees what was
 committed when that statement ran. On PostgreSQL and SQL Server, a replay that re-pends one of the
 message's queue rows after that statement and before the batch commits can still have the message
 stripped, and the replay then re-processes the stripped body. On PostgreSQL the UPDATE runs after
 its run's row locks are held, so a replay that held the message row when the lock reached it
-is seen once it commits; one that has re-pended the queue row but not yet reached the message row
-still is not. The lock applies the UPDATE's own guard, so it skips a row that was pruned, whose
-``raw`` no longer matches the stored cell, or that had a queue row ``pending``/``inflight`` when it
-ran. The UPDATE takes only the rows the lock returned, so a skipped row is not written in that pass
-even if it could be written by the time the UPDATE runs, and no row outside the locked set can make
-the UPDATE wait. With a non-zero ``command_timeout``, each lock acquisition waits at most that long,
-as each row's own UPDATE statement did before the lock, and waits that add up past it do not fail
-the batch. SQLite's single writer cannot interleave them.
+is seen once it commits. A replay that has re-pended the queue row and has not taken the message
+row lock is not, at least when it takes that lock later and when it never takes it. The lock
+applies the UPDATE's guard, so it skips a row that was pruned, whose ``raw`` no longer matches the
+stored cell, or that had a queue row ``pending``/``inflight`` when its statement ran. The UPDATE
+takes only the rows the locks returned, so a skipped row is not written in that pass even if it
+could be written by the time the UPDATE runs, and no row outside the locked set can make the UPDATE
+wait. Each row's lock is its own statement, run after the earlier rows' locks, as each row's own
+UPDATE was before the lock, so each row's wait and guard get that statement's own timeouts and
+snapshot. SQLite's single writer cannot interleave them.
 
 A row that fails on its own, in its decrypt or its strip, is logged and skipped, and so is a row
 whose encrypt the key service gives no verdict on (a :class:`~messagefoundry.store.crypto.CipherError`
@@ -231,8 +232,10 @@ class StripUpdate:
 type StripCursor = tuple[float, str] | None
 #: Reads one keyset batch: ``(scan_cutoff, after, limit)`` to at most ``limit`` candidate rows with
 #: ``received_at < scan_cutoff`` and ``(received_at, id)`` past ``after``, in ``(received_at, id)``
-#: order, each with ``id``, ``channel_id``, ``raw`` and ``received_at``. It applies the in-flight
-#: guard, and gives its connection back before it returns.
+#: order, each with ``id``, ``channel_id``, ``raw`` and ``received_at``. ``raw`` may be ``None`` for a
+#: row that is not past its own connection's cutoff, which :func:`cutoff_for` skips before ``raw`` is
+#: read (the PostgreSQL read does this). It applies the in-flight guard, and gives its connection
+#: back before it returns.
 type FetchStripBatch = Callable[[float, StripCursor, int], Awaitable[Sequence[Any]]]
 #: Writes one batch's guarded updates in one transaction, returning those whose own guarded update
 #: changed their row.
@@ -539,7 +542,7 @@ def transform_strip_batch(
                 exc,
             )
             continue
-        assert raw is not None  # raw is NOT NULL
+        assert raw is not None  # past its own cutoff, so the read returned its NOT NULL raw
         try:
             new_raw, n_docs, n_bytes = strip_documents(
                 raw,

@@ -2143,23 +2143,22 @@ async def _share_account_row_pg(conn: Any, user_id: str) -> None:
     await conn.execute("SELECT 1 FROM users WHERE id=$1 FOR SHARE", user_id)
 
 
-#: The first statement of each run of the strip write-back (BACKLOG #5651): it locks the run's
-#: message rows in ``(received_at, id)`` order, the order the scan read them in, and returns the
-#: ids it locked. ``$1`` holds the run's ids, ``$2`` the in-flight statuses and ``$3`` each id's
-#: stored-cell digest, paired by position. It locks only a row the guarded UPDATE could still
-#: change: a non-empty ``raw`` whose SHA-256 is the digest the UPDATE compares, not pruned, and
-#: with no queue row in flight, as committed when the statement ran. A row it waited for is
-#: checked again, against the version that committed, before it is locked or skipped. The run's
-#: UPDATE takes only the ids it returned, so the UPDATE never writes a row this statement skipped,
-#: and no row outside the locked set can make the UPDATE wait. ``FOR NO KEY UPDATE`` is the lock
-#: the UPDATE itself takes, so an insert that only references the row is not held up.
+#: The strip write-back's row lock (BACKLOG #5651): one statement per row, run in the batch's
+#: ``(received_at, id)`` order, the order the scan read it in, before the run's UPDATE. ``$1`` is
+#: the row's id, ``$2`` the in-flight statuses and ``$3`` its stored-cell digest. It returns the id
+#: only for a row the guarded UPDATE could still change: a non-empty ``raw`` whose SHA-256 is that
+#: digest, not pruned, and with no queue row in flight as of the statement's snapshot. A row it
+#: waited for has its own columns checked again on the version that committed; the queue check is
+#: not, which is why the UPDATE, with a fresh snapshot, checks the queue again. One statement per
+#: row, as origin/main's per-row UPDATE was, so each row's wait, and each row's guard, gets its own
+#: statement: its own client ``command_timeout`` and any server ``statement_timeout``, after the
+#: earlier rows' waits. ``FOR NO KEY UPDATE`` is the lock the UPDATE itself takes, so an insert that
+#: only references the row is not held up.
 _PG_STRIP_LOCK_SQL = (
-    "SELECT m.id FROM messages m JOIN ROWS FROM (pg_catalog.unnest($1::text[]),"
-    " pg_catalog.unnest($3::bytea[])) AS u(id, digest) ON m.id = u.id"
-    " WHERE m.raw <> '' AND m.documents_pruned IS NULL"
-    " AND pg_catalog.sha256(pg_catalog.convert_to(m.raw, 'UTF8')) = u.digest"
+    "SELECT m.id FROM messages m WHERE m.id = $1 AND m.raw <> '' AND m.documents_pruned IS NULL"
+    " AND pg_catalog.sha256(pg_catalog.convert_to(m.raw, 'UTF8')) = $3"
     " AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.message_id = m.id"
-    " AND q.status = ANY($2::text[])) ORDER BY m.received_at, m.id FOR NO KEY UPDATE OF m"
+    " AND q.status = ANY($2::text[])) FOR NO KEY UPDATE"
 )
 
 
@@ -13149,34 +13148,26 @@ class PostgresStore(ServerCipherWalk):
 
         async def write(updates: Sequence[StripUpdate]) -> list[StripUpdate]:
             # document_strip's module docstring states the guard, this lock and their limit. Each
-            # run of rows is locked, then only the rows the lock returned are written, so the
-            # UPDATE's snapshot is taken after its locks are held and it touches no row it does
-            # not hold; READ COMMITTED is pinned because only then does it take a fresh snapshot.
-            # A per-row UPDATE bounded each row's wait by its own command_timeout. Here
-            # lock_timeout bounds each lock acquisition at command_timeout, since PostgreSQL times
-            # each acquisition separately; it is local to this transaction, and a stricter one the
-            # session already has is kept. Each statement's client timeout is command_timeout per
-            # row of its run. So no one lock acquisition waits past command_timeout, and waits that
-            # are each under it but add up past it do not fail the run. With command_timeout 0
-            # neither bound is set, as no per-row one was. A failure rolls back the whole batch.
+            # row of a run is locked by its own statement, then only the rows the locks returned are
+            # written, so the UPDATE's snapshot is taken after its locks are held and it touches no
+            # row it does not hold; READ COMMITTED is pinned because only then does it take a fresh
+            # snapshot. Each lock statement gets one command_timeout, as each per-row UPDATE did on
+            # origin/main, and the run's UPDATE, which only hashes and writes rows it already
+            # holds, gets one per row it takes. A failure rolls back the whole batch.
             digests = await asyncio.to_thread(_strip_comparands, updates)
             pairs = list(zip(updates, digests, strict=True))
             ids: set[str] = set()
             async with self._timed_acquire() as conn, conn.transaction(isolation="read_committed"):
-                if budget:
-                    await conn.execute(_DDL_LOCK_TIMEOUT_SQL, math.ceil(budget * 1000))
                 for run in runs(pairs):
-                    held = await conn.fetch(
-                        _PG_STRIP_LOCK_SQL,
-                        [u.message_id for u, _ in run],
-                        inflight,
-                        [digest for _, digest in run],
-                        timeout=budget * len(run) if budget else None,
-                    )
-                    locked = {r["id"] for r in held}
-                    run = [pair for pair in run if pair[0].message_id in locked]
-                    if not run:
+                    locked = []
+                    for u, digest in run:
+                        if await conn.fetchval(
+                            _PG_STRIP_LOCK_SQL, u.message_id, inflight, digest, timeout=budget
+                        ):
+                            locked.append((u, digest))
+                    if not locked:
                         continue
+                    run = locked
                     run_ids = [u.message_id for u, _ in run]
                     changed = await conn.fetch(
                         "UPDATE messages m SET raw = u.new_cell, documents_pruned = $1"
