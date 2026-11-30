@@ -47,6 +47,8 @@ _STUB_SPAN = 12
 # A moved line shorter than this may be ordinary prose CLAUDE.md legitimately repeats.
 _MIN_LINE = 60
 _GOV = "docs/roles/GOVERNANCE.md"
+# A bold span, which may hold a single-asterisk italic such as *"Sign R1-R9"*.
+_BOLD = re.compile(r"\*\*(?:(?!\*\*).)+\*\*")
 
 #: Every lead each moved block's stub must list, exactly: each bold span, wherever it sits, and the
 #: opening clause of the one paragraph that does not open in bold. A literal, not a parse: the SHA
@@ -157,7 +159,7 @@ def mismatches(claude: str, governance: str) -> list[str]:
 
 
 def test_governance_holds_every_moved_block() -> None:
-    assert len(moved_blocks(_read(GOVERNANCE))) == MOVED_BLOCKS
+    assert len(moved_blocks(_read(GOVERNANCE))) == MOVED_BLOCKS == len(REQUIRED_LEADS)
 
 
 def _as_originally_written(moved: str) -> str:
@@ -170,7 +172,7 @@ def test_moved_text_is_byte_identical_to_the_original() -> None:
     moved = _as_originally_written("".join(moved_blocks(_read(GOVERNANCE))))
     assert hashlib.sha256(moved.encode("utf-8")).hexdigest() == MOVED_SHA256, (
         f"the moved text in {_GOV} changed. It moved verbatim, so an edit must change "
-        f"MOVED_SHA256 in the same commit, deliberately, and must also correct {_GOV}'s "
+        f"MOVED_SHA256 and REQUIRED_LEADS in the same commit, deliberately, and must also correct {_GOV}'s "
         "header, which says the text was not reworded"
     )
 
@@ -280,3 +282,26 @@ def test_the_bullet_lead_is_read_however_the_stub_wraps() -> None:
     wrapped = "This bullet\n  moved verbatim to"
     assert claude.count(wrapped) == 1
     assert mismatches(claude.replace(wrapped, "This bullet moved verbatim to"), governance) == []
+
+
+def unlisted_bold_leads(governance: str) -> list[str]:
+    """Bold spans in a moved block that REQUIRED_LEADS does not name, so no stub must index them."""
+    blocks = moved_blocks(governance)
+    return [
+        span
+        for block, required in zip(blocks, REQUIRED_LEADS, strict=False)
+        for span in _BOLD.findall(_fold(block))
+        if span not in required
+    ]
+
+
+def test_every_bold_lead_is_in_the_literal() -> None:
+    assert unlisted_bold_leads(_read(GOVERNANCE)) == []
+
+
+def test_a_bold_lead_added_to_a_block_fails_the_literal_check() -> None:
+    """Positive control: a new bold ruling in moved text must be added to REQUIRED_LEADS."""
+    governance = _read(GOVERNANCE)
+    end = "<!-- moved-verbatim:end 3 -->"
+    broken = governance.replace(end, "**A new ruling binds here.**\n" + end)
+    assert unlisted_bold_leads(broken) == ["**A new ruling binds here.**"]

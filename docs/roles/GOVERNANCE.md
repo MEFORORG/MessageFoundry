@@ -9,10 +9,11 @@ delegation of 2026-11-29, whose message reads *"I want you to decide on everythi
 will let you decide using /driver rules"*. The question was *"should CLAUDE.md section 5 seat
 governance move out of the always-loaded file to cut Builder context cost?"*. An adversarial review
 returned AFFIRM-WITH-CHANGES, and the narrower move it asked for was adopted. The empower skill's
-standing delegation (Owner instruction 2026-11-29) is the authority; its section 'Where written
-rules disagree' names the conflict with the per-question delegation rule in this file and says the
-standing delegation governs who decides. The text moved byte for byte, but for the one link target
-noted below. Nothing in it was reworded or corrected.
+standing delegation (Owner instruction 2026-11-29) is the authority; its paragraph 'Where written
+rules disagree' names the conflict with the per-question delegation rule, which it cites as
+CLAUDE.md section 5 and which now stands in this file, and says the standing delegation governs who
+decides. The text moved byte for byte, but for the one link target noted below. Nothing in it was
+reworded or corrected.
 
 **These paragraphs bind exactly as `CLAUDE.md` section 5 does.** Moving them changed where they are
 read, never what they require or whom they bind. `CLAUDE.md` section 5 keeps an index stub at each
@@ -40,8 +41,8 @@ Read the moved text with these notes, which are not part of it:
   link shown as `docs/METHOD.md` targets `../METHOD.md` here, where `CLAUDE.md` targeted
   `docs/METHOD.md`. Its visible text did not change, and no other byte did (note added 2026-11-30).
 - Editing the moved text is a deliberate change: `tests/test_claude_md_governance_move.py` pins its
-  bytes, and a change to them must change that pin in the same commit and correct this header,
-  which says the text was not reworded.
+  bytes and their leads, and a change to them must change that pin and `REQUIRED_LEADS` in the
+  same commit and correct this header, which says the text was not reworded.
 
 ## Conflict resolution and auto-merge
 
