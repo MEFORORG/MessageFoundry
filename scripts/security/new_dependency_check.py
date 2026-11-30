@@ -399,7 +399,11 @@ def scan_uv_toml(text: str, *, source: str = "uv.toml") -> tuple[dict[str, str],
 
 
 def scan(
-    pyproject_text: str, *, source: str = "pyproject.toml", hatch_toml_text: str | None = None
+    pyproject_text: str,
+    *,
+    source: str = "pyproject.toml",
+    hatch_toml_text: str | None = None,
+    hatch_source: str = "hatch.toml",
 ) -> tuple[dict[str, str], list[Finding]]:
     """One pass over a pyproject: (``declared_distributions``, ``unnameable_entries``) for it.
 
@@ -411,9 +415,31 @@ def scan(
     distribution, a non-string entry, and a table or list of the wrong TOML type, which a plain
     iteration would walk character by character. The one non-string entry skipped without a finding
     is PEP 735's ``{include-group = "<group>"}``: it names another group in this same file, whose
-    members are swept in their own right. Each finding names ``source`` and the entry's place in it.
+    members are swept in their own right. Each finding names ``source`` and the entry's place in it,
+    or, for a hatch table the hatch.toml supplied, ``hatch_source`` and the table's place there.
+    """
+    declared: dict[str, str] = {}
+    bad: list[Finding] = []
+    for part in _scan_parts(
+        pyproject_text, source=source, hatch_toml_text=hatch_toml_text, hatch_source=hatch_source
+    ):
+        for name, spec in part.declared.items():
+            declared.setdefault(name, spec)
+        bad.extend(part.bad)
+    return declared, bad
+
+
+def _scan_parts(
+    pyproject_text: str, *, source: str, hatch_toml_text: str | None, hatch_source: str
+) -> tuple[_Scan, _Scan]:
+    """``scan``'s pass, kept apart by file: the pyproject's part, then the hatch.toml's.
+
+    A hatch table the hatch.toml supplied is labelled as the hatch.toml spells it (``[build]``, not
+    ``[tool.hatch.build]``) under ``hatch_source``, so a refusal names the file that holds it and
+    ``main`` reports a name declared there as declared there.
     """
     found = _Scan(source)
+    hatch_file = _Scan(hatch_source)
     refuse, table, requirements = found.refuse, found.table, found.requirements
 
     data = tomllib.loads(pyproject_text)
@@ -448,56 +474,65 @@ def scan(
     tool = table(data, "tool", "[tool]")
     found.uv_settings(table(tool, "uv", "[tool.uv]"), "[tool.uv]", "[tool.uv.pip]")
     hatch = dict(table(tool, "hatch", "[tool.hatch]"))
-    if hatch_toml_text is not None:
-        hatch.update(tomllib.loads(hatch_toml_text))
-    metadata_hooks = table(
-        table(hatch, "metadata", "[tool.hatch.metadata]"), "hooks", "[tool.hatch.metadata.hooks]"
+    from_hatch_toml = tomllib.loads(hatch_toml_text) if hatch_toml_text is not None else {}
+    hatch.update(from_hatch_toml)
+
+    def part(key: str) -> tuple[_Scan, str]:
+        """The file a top-level hatch table came from, and the label prefix it has there."""
+        return (hatch_file, "") if key in from_hatch_toml else (found, "tool.hatch.")
+
+    meta, p = part("metadata")
+    metadata_hooks = meta.table(
+        meta.table(hatch, "metadata", f"[{p}metadata]"), "hooks", f"[{p}metadata.hooks]"
     )
     if "custom" in metadata_hooks:
-        refuse(
-            "[tool.hatch.metadata.hooks].custom",
+        meta.refuse(
+            f"[{p}metadata.hooks].custom",
             "in-tree metadata hook",
             "an in-tree hatch metadata hook can rewrite the declared dependencies from code this "
             "gate never reads. Declare the requirements statically in [project].",
         )
-    hatch_build = table(hatch, "build", "[tool.hatch.build]")
-    requirements(hatch_build.get("dependencies", []), "[tool.hatch.build].dependencies")
-    hooks = [("[tool.hatch.build.hooks]", table(hatch_build, "hooks", "[tool.hatch.build.hooks]"))]
-    for target, config in table(hatch_build, "targets", "[tool.hatch.build.targets]").items():
-        where = f"[tool.hatch.build.targets.{target}]"
+    build, p = part("build")
+    hatch_build = build.table(hatch, "build", f"[{p}build]")
+    build.requirements(hatch_build.get("dependencies", []), f"[{p}build].dependencies")
+    hooks = [(f"[{p}build.hooks]", build.table(hatch_build, "hooks", f"[{p}build.hooks]"))]
+    for target, config in build.table(hatch_build, "targets", f"[{p}build.targets]").items():
+        where = f"[{p}build.targets.{target}]"
         if not isinstance(config, dict):
-            refuse(where, "not a table", "a hatch build target must be a table.")
+            build.refuse(where, "not a table", "a hatch build target must be a table.")
             continue
         # The `custom` target's builder is a class loaded from the tree when that target is built;
         # like the custom hook, it can return build requirements from code this gate never reads.
         # This repo's PEP 517 builds consult only the wheel and sdist targets, so it is a precaution.
         if target == "custom":
-            refuse(
+            build.refuse(
                 where,
                 "in-tree build target",
                 "a hatch custom build target loads a builder from the tree when that target is "
                 "built, and it can return build requirements from code this gate never reads. Use "
                 "a published builder plugin.",
             )
-        requirements(config.get("dependencies", []), f"{where}.dependencies")
-        hooks.append((f"{where}.hooks", table(config, "hooks", f"{where}.hooks")))
+        build.requirements(config.get("dependencies", []), f"{where}.dependencies")
+        hooks.append((f"{where}.hooks", build.table(config, "hooks", f"{where}.hooks")))
     for prefix, hook_table in hooks:
         for hook, config in hook_table.items():
             if isinstance(config, dict):
-                requirements(config.get("dependencies", []), f"{prefix}.{hook}.dependencies")
+                build.requirements(config.get("dependencies", []), f"{prefix}.{hook}.dependencies")
                 # Only the `custom` hook loads code from the tree; its dependencies() method can
                 # return requirements. A built-in hook's `path`, such as the version hook's, names a
                 # file it writes, not code it runs.
                 if hook == "custom":
-                    refuse(
+                    build.refuse(
                         f"{prefix}.{hook}",
                         "in-tree build hook",
                         "an in-tree hatch hook can return build requirements from code this gate "
                         "never reads. Use a published hook plugin named in [build-system].requires.",
                     )
             else:
-                refuse(f"{prefix}.{hook}", "not a table", "a hatch build hook must be a table.")
-    return found.declared, found.bad
+                build.refuse(
+                    f"{prefix}.{hook}", "not a table", "a hatch build hook must be a table."
+                )
+    return found, hatch_file
 
 
 def declared_distributions(pyproject_text: str) -> dict[str, str]:
@@ -958,7 +993,10 @@ def main(argv: list[str] | None = None) -> int:
             if hatch_text is not None:
                 tomllib.loads(hatch_text)  # parsed here too, so a syntax error names this file
             reading = path
-            swept.append((path, scan(text, source=str(path), hatch_toml_text=hatch_text)))
+            for part in _scan_parts(
+                text, source=str(path), hatch_toml_text=hatch_text, hatch_source=str(hatch_toml)
+            ):
+                swept.append((Path(part.source), (part.declared, part.bad)))
             if not args.pyproject and index == 0:
                 root_runtime = _runtime_names(text)
             reading = uv_toml
