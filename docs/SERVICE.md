@@ -1004,21 +1004,21 @@ NSSM environment.
 >
 > Each one's settings and preconditions are in [CONFIGURATION.md](CONFIGURATION.md), under
 > [`[store]`](CONFIGURATION.md#store--message-store--db) and
-> [`[secrets]`](CONFIGURATION.md#secrets--connector-secretprovider-selection). For any other source, have your
-> provisioning tool create the secret as a file in the service's secrets directory, one file per
-> setting named as its variable, as
-> [Protect the store encryption key at rest](#protect-the-store-encryption-key-at-rest-wp-11d)
-> says, or have it place the DPAPI key file. That covers Windows Credential Manager, Azure Key
-> Vault via a **managed identity**, and any credential with no reference field that the directory
-> supplies: an engine secret setting or a `MEFOR_VALUE_*` value. A Vault token is the exception:
-> its routes are in
-> [CONFIGURATION.md](CONFIGURATION.md#the-secrets-directory-mefor_secrets_directory), under *A
-> Vault token in this directory*. A file in the secrets directory is plain, protected by its
-> access list alone.
-> **Do not export it from a service-start wrapper instead.** That puts the secret in the
-> engine's environment, where the engine names or refuses only some secrets
+> [`[secrets]`](CONFIGURATION.md#secrets--connector-secretprovider-selection). For any other source, as an
+> administrator, create the secret as a file in the service's secrets directory, as the bullet
+> above and [CONFIGURATION.md](CONFIGURATION.md#the-secrets-directory-mefor_secrets_directory)
+> say, or place the DPAPI key file for the store key. That covers Windows Credential Manager, Azure
+> Key Vault via a **managed identity**, and any credential with no reference field: the directory
+> supplies an engine secret setting other than the store key and its retired keys, or a
+> `MEFOR_VALUE_*` value. A Vault token's routes are in that CONFIGURATION.md section, under *A
+> Vault token in this directory*. A credential behind a `[secrets].provider = "env"` reference is
+> not read from the directory: drop the reference and use the setting it stands for, or use
+> `[secrets].provider = "vault"`. **Do not export a secret from a service-start wrapper.** That
+> puts the secret in the engine's environment, and under a wrapper that is not a Python
+> interpreter, such as `cmd.exe`, the engine cannot find its service, so it refuses nothing in
+> the service's lists
 > ([SECURITY-LOOSENING.md](SECURITY-LOOSENING.md#store_key_in_service_environment-service_environment_unobservable-and-secret_in_service_environment-secrets-in-the-windows-services-environment)). An AD **gMSA** has no
-> secret to export: for the SQL Server store, run the service as the gMSA with
+> secret to place: for the SQL Server store, run the service as the gMSA with
 > `[store].auth = "integrated"`, as the walkthrough linked above describes.
 
 ### Lock down the config directory (CONFIG-2)
