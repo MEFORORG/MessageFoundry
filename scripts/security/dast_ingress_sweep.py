@@ -81,7 +81,15 @@ from messagefoundry.parsing.x12.interchange import X12FrameReader  # noqa: E402
 from messagefoundry.store import MessageStatus  # noqa: E402
 from messagefoundry.transports.framing import STX_ETX_CODEC, FrameDecoder, FrameError  # noqa: E402
 from messagefoundry.transports.mllp import _HANDLER_FAILURE_NAK_TEXT  # noqa: E402
-from scripts.security.dast_auth_sweep import _run, annotation_level  # noqa: E402
+from scripts.security.dast_auth_sweep import (  # noqa: E402
+    _COULD_NOT_MEASURE,
+    _mark_receipt_unmeasured,
+    _refuse,
+    _run,
+    _unwritten_receipt_verdict,
+    _write_receipt,
+    annotation_level,
+)
 from scripts.security.dast_ingress_target import (  # noqa: E402
     CANARY_DETECTOR,
     PLANES,
@@ -1297,7 +1305,7 @@ def main(argv: list[str] | None = None) -> int:
     receipt["profile"] = args.profile
     try:
         code, messages = evaluate(receipt, policy)
-        verdict = {0: "PASS", 1: "FINDINGS", 2: "COULD NOT MEASURE (fail closed)"}[code]
+        verdict = {0: "PASS", 1: "FINDINGS", 2: _COULD_NOT_MEASURE}[code]
         receipt["verdict"] = verdict
         lines = receipt_lines(receipt, verdict)
     except (KeyError, TypeError, ValueError) as exc:
@@ -1307,22 +1315,39 @@ def main(argv: list[str] | None = None) -> int:
             f"::error::{_PREFIX}: cannot evaluate the run: {exc!r} (fail closed)", file=sys.stderr
         )
         return 2
-    print("\n".join(lines))
-    if args.summary is not None:
-        try:
-            with args.summary.open("a", encoding="utf-8") as fh:
-                fh.write("\n".join(lines) + "\n")
-        except OSError as exc:
-            print(f"::warning::{_PREFIX}: could not write the step summary: {exc}", file=sys.stderr)
-    level = annotation_level(canary=args.canary, code=code)
-    for message in messages:
-        print(f"::{level}::{_PREFIX}: {message}", file=sys.stderr)
-    if args.receipt is not None:
-        try:
-            args.receipt.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-        except OSError as exc:
-            print(f"::error::{_PREFIX}: could not write {args.receipt}: {exc}", file=sys.stderr)
-            return 2
+    judged = code
+    # The receipt is written before anything is reported, so a receipt that cannot be written is the
+    # verdict the summary shows: the job page never reads PASS for a run that exits 2 (BACKLOG #5447).
+    receipt_written = args.receipt is None or _write_receipt(
+        args.receipt, receipt, _PREFIX, ensure_ascii=True
+    )
+    if not receipt_written:
+        code = 2
+    try:
+        if not receipt_written:
+            lines = receipt_lines(receipt, _unwritten_receipt_verdict(verdict))
+        # The judged code, as before the receipt write moved ahead of reporting: a receipt that could
+        # not be written does not turn a detecting canary's expected findings into errors; the write
+        # failure is its own error above.
+        level = annotation_level(canary=args.canary, code=judged)
+        for message in messages:
+            print(f"::{level}::{_PREFIX}: {message}", file=sys.stderr)
+        # Last, so nothing that can still raise follows the verdict in the log or the summary.
+        print("\n".join(lines))
+        if args.summary is not None:
+            try:
+                with args.summary.open("a", encoding="utf-8") as fh:
+                    fh.write("\n".join(lines) + "\n")
+            except OSError as exc:
+                print(
+                    f"::warning::{_PREFIX}: could not write the step summary: {exc}",
+                    file=sys.stderr,
+                )
+    except Exception as exc:  # noqa: BLE001 - every could-not-measure path must be 2, never 1
+        _refuse(_PREFIX, "reporting the run failed", exc)
+        if args.receipt is not None and receipt_written:
+            _mark_receipt_unmeasured(args.receipt, receipt, _PREFIX, ensure_ascii=True)
+        return 2
     return code
 
 

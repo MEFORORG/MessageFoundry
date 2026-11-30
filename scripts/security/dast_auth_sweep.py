@@ -195,9 +195,9 @@ def load_policy(path: Path) -> dict[str, Any]:
             except PolicyError as exc:
                 raise PolicyError(f"the policy at {path} has a bad {key!r} entry: {exc}") from exc
     # Every number below is read with int() by evaluate() and receipt_lines(). Both now run inside
-    # main's catch-all around _report, which turns a raise into exit 2; before that handler, a null or
-    # a string here crashed the run to exit 1 -- the FINDINGS code, which the CI canary loop reads as
-    # a detection (BACKLOG #5443). Checked here, the run refuses before the sweep and names the field.
+    # main's catch-alls around judging and reporting, which turn a raise into exit 2; before them, a
+    # null or a string here crashed the run to exit 1 -- the FINDINGS code, which the CI canary loop
+    # reads as a detection (BACKLOG #5443). Checked here, the run refuses before the sweep and names the field.
     for key in ("floors", "canary_floors"):
         section = parsed[key]
         if not isinstance(section, dict):
@@ -1121,6 +1121,9 @@ def _run(coro: Coroutine[Any, Any, dict[str, Any]]) -> dict[str, Any]:
         return pool.submit(asyncio.run, coro).result()
 
 
+_COULD_NOT_MEASURE: Final = "COULD NOT MEASURE (fail closed)"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Authenticated authorization sweep against a live loopback engine listener.",
@@ -1164,44 +1167,103 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    # The same reason as the sweep's catch-all above (BACKLOG #5443) holds for both handlers below:
+    # load_policy checks the policy's shape, but whatever still raises while judging or reporting the
+    # receipt must exit 2, not CPython's 1, which the canary loop would read as a detection.
+    errors: list[str] = []
+    judged = True
     try:
-        code = _report(receipt, policy, args.canary, args.summary)
-    except Exception as exc:  # noqa: BLE001 - deliberate catch-all; see below
-        # The same reason as the sweep's catch-all above (BACKLOG #5443): load_policy checks the
-        # policy's shape, but whatever still raises while judging or reporting the receipt must exit 2,
-        # not CPython's 1, which the canary loop would read as a detection.
-        # Escaped as a workflow-command value, so a message with a newline stays one annotation.
-        why = str(exc).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-        print(
-            f"::error::{_PREFIX}: judging or reporting the sweep failed "
-            f"({type(exc).__name__}: {why}). Refusing to report a result (fail closed).",
-            file=sys.stderr,
-        )
+        code, errors = _judge(receipt, policy)
+    except Exception as exc:  # noqa: BLE001 - deliberate catch-all; see above
+        _refuse(_PREFIX, "judging the sweep failed", exc)
         # The measured counts are still evidence: the receipt is written, marked as such.
-        receipt["verdict"] = "COULD NOT MEASURE (fail closed)"
+        receipt["verdict"] = _COULD_NOT_MEASURE
+        code = 2
+        judged = False
+    judged_code = code
+
+    # The receipt is written before anything is reported, so a receipt that cannot be written is the
+    # verdict the summary shows: the job page never reads PASS for a run that exits 2 (BACKLOG #5447).
+    receipt_written = args.receipt is None or _write_receipt(args.receipt, receipt)
+    if not receipt_written:
         code = 2
 
-    if args.receipt is not None:
-        try:
-            args.receipt.write_text(
-                json.dumps(receipt, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-            )
-        # ValueError and TypeError too: a value json cannot encode must exit 2, not 1.
-        except (OSError, ValueError, TypeError) as exc:
-            print(f"::error::{_PREFIX}: could not write {args.receipt}: {exc}", file=sys.stderr)
-            return 2
-
+    try:
+        # The judged code, as before the receipt write moved ahead of reporting: a receipt that could
+        # not be written does not turn a detecting canary's expected findings into errors; the write
+        # failure is its own error above.
+        level = annotation_level(canary=args.canary, code=judged_code)
+        for error in errors:
+            print(f"::{level}::{_PREFIX}: {error}", file=sys.stderr)
+        verdict = receipt["verdict"]
+        if not receipt_written:
+            verdict = _unwritten_receipt_verdict(verdict)
+        # Last, so nothing that can still raise follows a summary carrying the verdict.
+        _emit(receipt_lines(receipt, policy, verdict) if judged else [verdict], args.summary)
+    except Exception as exc:  # noqa: BLE001 - deliberate catch-all; see above
+        _refuse(_PREFIX, "reporting the sweep failed", exc)
+        if args.receipt is not None and receipt_written:
+            _mark_receipt_unmeasured(args.receipt, receipt, _PREFIX, ensure_ascii=False)
+        return 2
     return code
 
 
-def _report(
-    receipt: dict[str, Any], policy: dict[str, Any], canary: str | None, summary: Path | None
-) -> int:
-    """Judge ``receipt``, record the verdict and floors in it, emit the receipt lines and the
-    annotations, and return the exit code. ``main`` runs it under one handler, so nothing here
-    can exit 1 by raising."""
+def _unwritten_receipt_verdict(verdict: str) -> str:
+    """The verdict to report for a run judged ``verdict`` whose receipt could not be written: that
+    run exits 2, so it reads could-not-measure, naming what was judged (BACKLOG #5447)."""
+    return f"{_COULD_NOT_MEASURE}: the receipt could not be written (judged {verdict})"
+
+
+def _refuse(prefix: str, what: str, exc: Exception) -> None:
+    # Escaped as a workflow-command value, so a message with a newline stays one annotation.
+    why = str(exc).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    print(
+        f"::error::{prefix}: {what} ({type(exc).__name__}: {why}). "
+        "Refusing to report a result (fail closed).",
+        file=sys.stderr,
+    )
+
+
+def _write_receipt(
+    path: Path, receipt: dict[str, Any], prefix: str = _PREFIX, *, ensure_ascii: bool = False
+) -> bool:
+    """Write ``receipt`` to ``path``; ``False``, with an error printed, when it could not be."""
+    try:
+        text = json.dumps(receipt, indent=2, ensure_ascii=ensure_ascii) + "\n"
+        path.write_text(text, encoding="utf-8")
+    # ValueError and TypeError too: a value json cannot encode must exit 2, not 1.
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"::error::{prefix}: could not write {path}: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
+def _mark_receipt_unmeasured(
+    path: Path, receipt: dict[str, Any], prefix: str, *, ensure_ascii: bool
+) -> None:
+    """Rewrite a receipt already written with its judged verdict as could-not-measure, for a run
+    that then failed while reporting and exits 2. If it cannot be rewritten it is removed, so no
+    receipt on disk says PASS beside exit 2 (BACKLOG #5447)."""
+    if receipt.get("verdict") == _COULD_NOT_MEASURE:
+        return
+    receipt["verdict"] = _COULD_NOT_MEASURE
+    if _write_receipt(path, receipt, prefix, ensure_ascii=ensure_ascii):
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        print(
+            f"::error::{prefix}: {path} still carries the judged verdict and could not be "
+            f"removed: {exc}; discard it, this run could not measure",
+            file=sys.stderr,
+        )
+
+
+def _judge(receipt: dict[str, Any], policy: dict[str, Any]) -> tuple[int, list[str]]:
+    """Judge ``receipt`` and record the verdict and floors in it; return the exit code and the
+    errors to annotate. Nothing is reported here, so ``main`` can write the receipt first."""
     code, errors = evaluate(receipt, policy)
-    verdict = {0: "PASS", 1: "FINDINGS", 2: "COULD NOT MEASURE (fail closed)"}[code]
+    verdict = {0: "PASS", 1: "FINDINGS", 2: _COULD_NOT_MEASURE}[code]
     receipt["verdict"] = verdict
     receipt["floors"] = {
         name: {"floor": policy.get("floors", {}).get(name), "observed": value}
@@ -1221,12 +1283,7 @@ def _report(
         "observed": receipt["unreached_unexplained"],
     }
 
-    _emit(receipt_lines(receipt, policy, verdict), summary)
-
-    level = annotation_level(canary=canary, code=code)
-    for error in errors:
-        print(f"::{level}::{_PREFIX}: {error}", file=sys.stderr)
-    return code
+    return code, errors
 
 
 if __name__ == "__main__":

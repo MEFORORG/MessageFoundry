@@ -704,3 +704,45 @@ def test_control_a_read_adopter_pin_exits_clean(
     code, row = _main_with_adopter(monkeypatch, mod, tmp_path, _contents("messagefoundry==1.1.0\n"))
     assert code == 0, row
     assert row["adopter_patch_lag_days"] == "6.0", row
+
+
+@pytest.mark.parametrize("drop_key", [False, True], ids=["null", "absent"])
+def test_an_open_kev_pr_with_no_created_at_is_not_zero_exposure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, drop_key: bool
+) -> None:
+    """Added closing step 1: an OPEN security PR whose CVE is on KEV is exposure of unknown age when
+    gh gives it no ``createdAt``. It was dropped from the ages, the metric read 0 and the run exited
+    0. Every PR has an open date, so the list is an unread source: n/a and exit 2."""
+    mod = _load()
+    _stub(monkeypatch, mod)
+
+    def run(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        prs = _prs()
+        if drop_key:
+            del prs[0]["createdAt"]
+        else:
+            prs[0]["createdAt"] = None
+        return subprocess.CompletedProcess(argv, 0, json.dumps(prs), "")
+
+    monkeypatch.setattr(mod.subprocess, "run", run)
+    code, row = _main(mod, tmp_path)
+    assert code == 2, row
+    assert row["kev_exposure_max_age_days"].startswith("n/a"), row
+
+
+def test_a_merged_pr_with_no_created_at_is_an_unread_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The same gap on a merged PR: dropped from the fix latencies, it read as none in the window."""
+    mod = _load()
+    _stub(monkeypatch, mod)
+
+    def run(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+        prs = _prs()
+        prs[1]["createdAt"] = None
+        return subprocess.CompletedProcess(argv, 0, json.dumps(prs), "")
+
+    monkeypatch.setattr(mod.subprocess, "run", run)
+    code, row = _main(mod, tmp_path)
+    assert code == 2, row
+    assert row["dep_mttr_days"].startswith("n/a: the Dependabot PR list"), row

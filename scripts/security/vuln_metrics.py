@@ -153,6 +153,9 @@ def _pr_shaped(pr: object) -> bool:
         and isinstance(pr.get("state"), str)
         and pr.get("state") in _PR_STATES
         # A timestamp that does not parse, or has no offset, would drop the PR or crash the run.
+        # Every PR has an open date, so a null one is unread too: an OPEN KEV PR without one was
+        # dropped from the exposure ages, which then read 0 (BACKLOG #5447).
+        and isinstance(pr.get("createdAt"), str)
         and all(_timestamp_or_null(pr.get(f)) for f in ("createdAt", "mergedAt"))
         and isinstance(labels, list)
         and all(isinstance(lbl, dict) and isinstance(lbl.get("name", ""), str) for lbl in labels)
