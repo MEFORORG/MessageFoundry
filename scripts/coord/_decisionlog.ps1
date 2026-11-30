@@ -165,18 +165,17 @@ $script:DecisionFields = [ordered]@{
     reviewedBy = ''; outcome = ''; ref = ''; rating = ''; note = ''; buildsOn = @(); gate = ''; tags = @()
 }
 
-# The tag a record on refusal-affected work carries. The owner's rule of 2026-11-30 (decision
-# d20261130T212032740-ab4069, condition 5) has every decision on such work logged with it BEFORE the
-# act, and the daily digest list every record that carries it.
+# The tag of a decision on refusal-affected work. decision.ps1's header, TAGS, states its rule.
 $script:DecisionRefusalTag = 'refusal-affected-work'
 
 function Test-DecisionTag([string]$Tag) {
-    # A tag is one lower-case word or hyphenated phrase, so a record matches a tag by equality alone.
+    # What decision.ps1 -Tag writes: lower-case letters and digits, joined by single hyphens.
     return $Tag -cmatch '\A[a-z0-9]+(-[a-z0-9]+)*\z'
 }
 
 function Test-DecisionTagged($Record, [string]$Tag) {
-    # True when the record carries $Tag. Complete-DecisionRecord gives a record from before the field
+    # True when the record carries $Tag, ignoring case, so a hand-posted record in another case is
+    # still listed rather than missed. Complete-DecisionRecord gives a record from before the field
     # an empty list; a hand-posted one may hold a bare string or null, which @() reads as well.
     return @(@($Record.tags) | ForEach-Object { ([string]$_).Trim() }) -contains $Tag
 }

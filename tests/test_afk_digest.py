@@ -467,14 +467,16 @@ def test_end_to_end_a_logged_decision_is_sampled_and_rated(sb: Sandbox) -> None:
 # --- Refusal-affected work (owner rule 2026-11-30, decision d20261130T212032740-ab4069, cond. 5) ---
 
 REFUSAL = "## Refusal-affected work"
-REFUSAL_NONE = "None: no record in the window carries the tag `refusal-affected-work`."
+REFUSAL_NONE = "None: no record read in the window carries the tag `refusal-affected-work`."
+REFUSAL_UNREAD = "The log was not fully read (INCOMPLETE above), so a tagged record may be missing from this list."
+HIDDEN = "in or about your blind sample, so what it shows waits until you rate it"
 
 
 def refusal_section(out: str) -> list[str]:
-    """The section's bullet and none lines, between its heading and the next heading."""
+    """The section's lines after its intro, between its heading and the next heading."""
     assert out.count(REFUSAL) == 1, out
     body = out.split(REFUSAL, 1)[1].split("\n## ", 1)[0]
-    return [ln for ln in body.splitlines() if ln.startswith(("- ", "None"))]
+    return [ln for ln in body.splitlines() if ln.startswith(("- ", "None", "The log"))]
 
 
 def test_refusal_affected_work_lists_each_tagged_record_and_no_other(sb: Sandbox) -> None:
@@ -522,21 +524,49 @@ def test_refusal_affected_work_shows_with_the_kill_switch_on(sb: Sandbox) -> Non
 
 def test_refusal_affected_work_keeps_a_blind_samples_give_aways_hidden(sb: Sandbox) -> None:
     tagged = rec(item="8", recommendation="go", undo="secret undo", tags=["refusal-affected-work"])
-    seed_vault(sb, [tagged])
+    # A hand-posted tagged outcome on the sampled decision would give its reversal away.
+    reversal = rec(
+        "outcome", item="8", ref=tagged["id"], outcome="reversed", tags=["refusal-affected-work"]
+    )
+    seed_vault(sb, [tagged, reversal])
     out = digest(sb, "-Sample", "1")
     assert refusal_section(out) == [
-        f"- `{tagged['id']}` decision, seat manager, item 8: in your blind sample, so its outcome "
-        "and undo are shown once you rate it"
+        f"- `{tagged['id']}` decision, seat manager, item 8: {HIDDEN}",
+        f"- `{reversal['id']}` outcome, seat manager, item 8: {HIDDEN}",
     ]
-    assert "secret undo" not in out
+    assert "secret undo" not in out and "outcome reversed" not in out
+
+
+def test_refusal_affected_work_shows_a_hand_posted_other_kind_as_itself(sb: Sandbox) -> None:
+    decided = rec(item="5", undo="u")
+    other = rec(
+        "outcome", item="5", ref=decided["id"], outcome="done", tags=["refusal-affected-work"]
+    )
+    seed_vault(sb, [decided, other])
+    assert refusal_section(digest(sb, "-Sample", "0")) == [
+        f"- `{other['id']}` outcome, seat manager, item 5: not a decision on `{decided['id']}`, "
+        "outcome done"
+    ]
 
 
 def test_refusal_affected_work_says_a_none_may_be_an_unread_log(sb: Sandbox) -> None:
     seed_vault(sb, [rec(item="1", tags=["refusal-affected-work"])])
     sb.set_state(fail=True)
-    assert refusal_section(digest(sb, code=4)) == [
-        "None found, but the log was not fully read (INCOMPLETE above), "
-        "so a tagged record may be missing."
+    assert refusal_section(digest(sb, code=4)) == [REFUSAL_UNREAD, REFUSAL_NONE]
+
+
+def test_refusal_affected_work_flags_a_spooled_record_and_an_unread_list(sb: Sandbox) -> None:
+    """A tagged record still in the spool is listed, and flagged, while the vault read fails: the
+    list then carries the unread-log line above it, not only an empty list."""
+    args = ("-Log", "-Item", "6", "-Class", "C", "-Seat", "manager", "-Recommendation", "ask")
+    logged = sb.run(DECISION, *args, "-NoPost", "-Tag", "refusal-affected-work")
+    assert logged.returncode == 0, logged.stderr
+    did = next(ln for ln in logged.stdout.splitlines() if ln.startswith("LOGGED ")).split()[1]
+    sb.set_state(fail=True)
+    assert refusal_section(digest(sb, "-Day", id_day(did), "-Sample", "0", code=4)) == [
+        REFUSAL_UNREAD,
+        f"- `{did}` decision, seat manager, item 6: outcome pending; undo: none named"
+        " (spooled, not yet posted)",
     ]
 
 
@@ -550,7 +580,7 @@ def test_end_to_end_a_record_logged_with_the_tag_is_in_the_digest(sb: Sandbox) -
     assert tagged.returncode == 0, tagged.stderr
     plain = sb.run(DECISION, *args, *reviewed)
     assert plain.returncode == 0, plain.stderr
-    did = tagged.stdout.split()[1]
+    did = next(ln for ln in tagged.stdout.splitlines() if ln.startswith("LOGGED ")).split()[1]
     lines = refusal_section(digest(sb, "-Day", day, "-Sample", "0"))
     assert lines == [
         f"- `{did}` decision, seat manager, item 9: outcome pending; undo: close the PR"

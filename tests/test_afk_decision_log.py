@@ -477,6 +477,28 @@ def test_a_malformed_tag_is_refused_before_anything_is_written(sb: Sandbox, bad:
     assert sb.spool() == [] and sb.calls == []
 
 
+@pytest.mark.parametrize(
+    ("args", "says"),
+    [
+        ((*B_DECISION, "-Tag", " "), "-Tag was given no tag"),
+        (
+            ("-Log", "-Kind", "tripwire", "-Note", "n", "-Tag", "refusal-affected-work"),
+            "a decision record only",
+        ),
+        (("-List", "-Tag", "refusal-affected-work"), "a decision record only"),
+        # A misspelt parameter would otherwise be dropped, leaving the record untagged.
+        ((*B_DECISION, "-Tags", "refusal-affected-work"), "unknown argument"),
+    ],
+)
+def test_a_tag_that_would_be_dropped_is_refused(
+    sb: Sandbox, args: tuple[str, ...], says: str
+) -> None:
+    proc = sb.run(DECISION, *args)
+    assert proc.returncode == 2, (proc.stdout, proc.stderr)
+    assert says in proc.stderr
+    assert sb.spool() == [] and sb.calls == []
+
+
 def test_an_outcome_record_refers_to_a_decision(sb: Sandbox) -> None:
     did = _logged_id(sb.run(DECISION, *B_DECISION).stdout)
     args = ("-Log", "-Kind", "outcome", "-Ref", did, "-Outcome", "reversed", "-Seat", "manager")

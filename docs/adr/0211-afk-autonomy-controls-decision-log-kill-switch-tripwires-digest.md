@@ -164,7 +164,9 @@ so a missing record proves nothing about an act the hook cannot see (SDS-3.7, SD
 committed, and prints it. It holds plan section 4.8's list: decisions by class; the blind sample;
 reversals and tripwire hits; the bundled open Class C questions; spend (not in the log, so the
 section says so and points at `scripts/coord/usage.ps1`: designed, not built); collisions; Class D
-commands; and a calibration table.
+commands; and a calibration table. Added 2026-11-30: a section "Refusal-affected work" lists
+every record in the digest's whole read window tagged `refusal-affected-work`; `decision.ps1`'s
+header, TAGS, states the rule it serves.
 
 **The blind sample.** Class B decisions from the day, drawn at random and saved locally, so a
 rerun shows the same sample. The target is 5 or 10 percent of the day's Class B decisions,

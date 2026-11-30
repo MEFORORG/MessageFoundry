@@ -80,13 +80,19 @@
     each -Predicate and -Alternative value is also split at newlines: one argument may carry
     several, one per line. Called in-process (`& decision.ps1`), an array works as well.
 
-    TAGS. -Tag files the record under one or more tags, split at newlines like -Predicate, in the
-    record's `tags` field, an optional field of schema version 1: a record logged without one, or
-    before the field existed, reads back with none. A tag is lower-case letters and digits, joined by
-    single hyphens; anything else is refused before anything is written. One tag is in use:
-    `refusal-affected-work`. The owner's rule of 2026-11-30 (decision d20261130T212032740-ab4069,
-    condition 5) has every decision on refusal-affected work logged with it BEFORE the act, and
-    digest.ps1 lists every record that carries it, in its section "Refusal-affected work".
+    TAGS. -Tag files a `decision` record under one or more tags, split at newlines like -Predicate,
+    in the record's `tags` field, an optional field of schema version 1: a record logged without
+    one, or before the field existed, reads back with none. A tag is lower-case letters and digits,
+    joined by single hyphens. Anything else, an empty value, -Tag on another kind, and -Tag outside
+    -Log are refused before anything is read or written. One tag is in use: `refusal-affected-work`.
+    THIS IS THE ONE STATEMENT OF ITS RULE here: the owner's rule of 2026-11-30, as the brief that
+    built this cited it (decision d20261130T212032740-ab4069, condition 5), has every decision on
+    refusal-affected work logged with it BEFORE the act, and the daily digest list every record
+    that carries it; digest.ps1's section "Refusal-affected work" does. The rule's other terms,
+    such as the class to log, are the rule's, not this script's.
+
+    AN UNKNOWN PARAMETER IS REFUSED. This script binds no common parameters, so a misspelt name
+    such as -Tags would otherwise land in $args and be dropped, writing an untagged record.
 
     The seat defaults to the one this session declared in the seat registry, found by its session
     id; the session id defaults to $env:CLAUDE_CODE_SESSION_ID. Only this worktree's two boxes and
@@ -99,8 +105,8 @@
       -Undo 'close the second PR' -Confidence 80
 
 .EXAMPLE
-    decision.ps1 -Log -Item 4100 -Class B -Recommendation 'rerun the refused push' `
-      -Undo 'delete the pushed branch' -Tag refusal-affected-work
+    decision.ps1 -Log -Item 4100 -Class C -Recommendation 'ask the owner how the refused step should go' `
+      -Undo 'withdraw the question' -Tag refusal-affected-work
 
 .EXAMPLE
     decision.ps1 -List -Day 2026-10-21 -Seat manager
@@ -156,6 +162,11 @@ $ErrorActionPreference = 'Stop'
 if ($env:CLAUDE_CODE_REMOTE -eq 'true') {
     [Console]::Error.WriteLine('decision.ps1: refused in a Claude Code cloud session (CLAUDE_CODE_REMOTE=true). This VM''s .git/mefor-coord reaches no other session, so nothing was read or recorded.')
     exit 3
+}
+
+if ($args.Count) {
+    [Console]::Error.WriteLine("decision.ps1: unknown argument(s): $($args -join ' '). Nothing was read or written.")
+    exit 2
 }
 
 $modes = @($Log, $List, $Flush, $Gate | Where-Object { $_ })
@@ -450,6 +461,19 @@ foreach ($b in $BuildsOn) {
     }
 }
 
+# -Tag is refused here too, before anything is read or written: a tag that is dropped, on a record or
+# in a mode that does not keep it, would leave the digest's refusal section silently short.
+if ($PSBoundParameters.ContainsKey('Tag')) {
+    $Tag = @($Tag | ForEach-Object { $_ -split '\r?\n' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
+    $tagError = if (-not $Log -or $Kind -ne 'decision') { '-Tag goes on a -Log of a decision record only' }
+    elseif (-not $Tag.Count) { '-Tag was given no tag' }
+    else { @($Tag | Where-Object { -not (Test-DecisionTag $_) } | ForEach-Object { "-Tag '$_' is not a tag: lower-case letters and digits, joined by single hyphens" }) | Select-Object -First 1 }
+    if ($tagError) {
+        [Console]::Error.WriteLine("decision.ps1: $tagError. Nothing was read or written.")
+        exit 2
+    }
+}
+
 if ($Gate) {
     if (-not $Item) { [Console]::Error.WriteLine('decision.ps1: -Gate needs -Item, the item the act is on.'); exit 2 }
     if (-not $Session) { $Session = [string]$env:CLAUDE_CODE_SESSION_ID }
@@ -524,13 +548,6 @@ if ($Reviewed -eq 'yes' -and -not $ReviewedBy) {
     exit 2
 }
 
-$Tag = @($Tag | ForEach-Object { $_ -split '\r?\n' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
-foreach ($t in $Tag) {
-    if (-not (Test-DecisionTag $t)) {
-        [Console]::Error.WriteLine("decision.ps1: -Tag '$t' is not a tag: lower-case letters and digits, joined by single hyphens. Nothing was written.")
-        exit 2
-    }
-}
 $Predicate = @($Predicate | ForEach-Object { $_ -split '\r?\n' } | Where-Object { $_.Trim() })
 $Alternative = @($Alternative | ForEach-Object { $_ -split '\r?\n' } | Where-Object { $_.Trim() })
 $preds = foreach ($p in $Predicate) {
