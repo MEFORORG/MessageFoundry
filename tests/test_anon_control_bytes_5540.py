@@ -388,3 +388,53 @@ def test_a_first_line_naming_the_msh_delimiters_is_not_refused(first: str) -> No
     """Control: a leading BHS or FHS that names the MSH's delimiters is emitted, alike on both
     adapters."""
     assert _MARK in _same_on_both(f"{first}\r{_pid('HOSP')}")
+
+
+_LATER_HEADER_REFUSAL = "line after the first that names other delimiters than its first MSH"
+
+
+@pytest.mark.parametrize("anon", [engine_anon, tee_anon], ids=["engine", "tee"])
+@pytest.mark.parametrize(
+    "later",
+    [
+        f"{_header('^~!&')}\rPID|1||{_NEEDLE}35^^^H!X07!^MR",
+        "BHS|^~#&|A",
+        "FHS|^~#&|A",
+        "BHS|\t~\\&|A",
+    ],
+    ids=["later-MSH-escape", "later-BHS-escape", "later-FHS-escape", "later-BHS-component"],
+)
+def test_a_later_header_line_naming_other_delimiters_is_refused(
+    anon: ModuleType, later: str
+) -> None:
+    """Every check reads the first MSH's delimiters, so a later header line that names others
+    governs lines no check reads under their own; the message is refused, naming the remedy.
+    The first row is the engine's own reading: its batch split decodes ``!X07!`` to a BEL."""
+    message = f"{_pid('HOSP')}\r{later}\rPID|1||{_NEEDLE}36^^^H^MR"
+    with pytest.raises(anon.AnonError, match=_LATER_HEADER_REFUSAL) as caught:
+        anon.anonymize(message, salt=_SALT)
+    assert "Split the batch" in str(caught.value)
+    assert _NEEDLE not in str(caught.value)
+    assert _MARK not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "later",
+    [_header(), "BHS|^~\\&|A", "FHS|^~\\&|A", "MSH|^~|APP"],
+    ids=["MSH", "BHS", "FHS", "short-MSH-defaults-match"],
+)
+def test_a_batch_whose_headers_all_match_is_still_emitted(later: str) -> None:
+    """Control: a later header line naming the first MSH's delimiters is emitted, alike on both
+    adapters."""
+    out = _same_on_both(f"{_pid('HOSP')}\r{later}\rPID|1||{_NEEDLE}36^^^H^MR")
+    assert _MARK in out
+
+
+@pytest.mark.parametrize("anon", [engine_anon, tee_anon], ids=["engine", "tee"])
+def test_a_later_short_header_whose_defaults_differ_is_refused(anon: ModuleType) -> None:
+    """A later header naming three encoding characters takes the default ``&`` subcomponent
+    separator, as the engine's parser reads it, so under a first MSH declaring ``#`` it names
+    other delimiters."""
+    message = f"{_pid('HOSP', '^~\\#')}\rMSH|^~\\|APP\rPID|1||{_NEEDLE}36^^^H^MR"
+    with pytest.raises(anon.AnonError, match=_LATER_HEADER_REFUSAL):
+        anon.anonymize(message, salt=_SALT)

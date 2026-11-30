@@ -291,13 +291,21 @@ def test_a_keep_on_msh_2_is_allowed_and_the_field_is_still_scanned(
     checked: Callable[..., str],
 ) -> None:
     """A KEEP rewrites nothing, so it is not refused. It also hides nothing: a second MSH line
-    with the dashed number where MSH-2 belongs is still refused by the leak-check."""
+    with the dashed number where MSH-2 belongs is still refused. The anonymizer now refuses it
+    first, because that line names other delimiters than the first MSH (vault BACKLOG #5540),
+    and the leak-check, run on the text the keep would emit, still catches the number."""
     rules = _with("MSH-2", SurrogateKind.KEEP)
     clean = _SECOND.replace(_SSN, "")
     assert clean in checked("\r".join((_HEADER, _PID, clean)), salt=_SALT, rules=rules)
-    with pytest.raises(Exception, match="SSN-shaped value in MSH-2") as exc:
-        checked("\r".join((_HEADER, _PID, f"MSH|{_SSN}|APP2")), salt=_SALT, rules=rules)
-    assert type(exc.value).__name__ == "LeakError"
+    leaky = "\r".join((_HEADER, _PID, f"MSH|{_SSN}|APP2"))
+    with pytest.raises(
+        (AnonError, TeeAnonError), match="names other delimiters than its first MSH"
+    ):
+        checked(leaky, salt=_SALT, rules=rules)
+    # The keep rewrites nothing on that line, so the text it would emit holds it as captured.
+    leak = engine_leak if checked is engine_anonymize_checked else tee_leak
+    hits = leak.leak_check(leaky, rules=rules, version=leak.message_version(leaky))
+    assert any(re.search("SSN-shaped value in MSH-2", hit) for hit in hits), hits
 
 
 @_NO_SCANNER

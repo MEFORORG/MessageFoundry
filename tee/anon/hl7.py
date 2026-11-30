@@ -30,7 +30,8 @@ five only NUL can reach :func:`_whole_field`. Under a rule other than a ``keep``
 declares it. A ``keep`` rule passed straight to this adapter skips that shared C0 refusal, and
 the kept value is written back, so an undeclared NUL in it reaches :func:`_whole_field`, which
 refuses it. Like the engine adapter, it also refuses a message whose first line names other
-delimiters than its MSH (:func:`_refuse_other_first_line_delimiters`), and runs the same C0
+delimiters than its MSH (:func:`_refuse_other_first_line_delimiters`) or a later header line
+that does (:func:`_refuse_later_header_delimiters`), and runs the same C0
 checks, :func:`_refuse_c0_escape_character`, :func:`_refuse_control` and
 :func:`_refuse_rewritten_escapes` (BACKLOG #5540); ``docs/PHI.md`` section 9 states what they
 check and their limits. The shared site-code pass that runs after the
@@ -97,6 +98,7 @@ def anonymize_message(
     seps, field_sep = parsed
     _refuse_c0_escape_character(text)
     _refuse_other_first_line_delimiters(text, seps)
+    _refuse_later_header_delimiters(text, seps)
     # None when the caller asked for no record, so the date check is not run for nothing.
     found: list[str] | None = [] if blanked is not None else None
     segments = [seg.split(field_sep) for seg in text.split("\r")]
@@ -164,16 +166,55 @@ def _refuse_other_first_line_delimiters(text: str, seps: Seps) -> None:
     reads them (``_builtin_hl7._extract_separators``): the field separator and up to four
     encoding characters, defaults filling the rest. A first line that is no such header is left
     as before."""
-    first = text.strip().split("\r", 1)[0]
-    if first[:3] not in _FIRST_LINE_HEADERS or len(first) < 5:
-        return
-    end = first.find(first[3], 4, 8)
-    head = first[3 : end if end != -1 else 8]
-    named = tuple(head[at] if len(head) > at else default for at, default in enumerate("|^~\\&"))
-    if named != (seps.field, seps.component, seps.repetition, seps.escape, seps.subcomponent):
+    named = _named_delimiters(text.strip().split("\r", 1)[0])
+    if named is not None and named != _seps_tuple(seps):
         raise AnonError(
             "message's first line names other delimiters than its MSH; refusing to emit"
         )
+
+
+def _named_delimiters(line: str) -> tuple[str, str, str, str, str] | None:
+    """The ``(field, component, repetition, escape, subcomponent)`` delimiters an MSH, BHS or FHS
+    ``line`` names, read as the engine's parser reads a first line
+    (``_builtin_hl7._extract_separators``): the field separator and up to four encoding
+    characters, defaults filling the rest. ``None`` for a line that is no such header. The same
+    reader is in ``messagefoundry_toolkit/anon/hl7.py``."""
+    if line[:3] not in _FIRST_LINE_HEADERS or len(line) < 5:
+        return None
+    end = line.find(line[3], 4, 8)
+    head = line[3 : end if end != -1 else 8]
+    return (
+        head[0],
+        head[1] if len(head) > 1 else "^",
+        head[2] if len(head) > 2 else "~",
+        head[3] if len(head) > 3 else "\\",
+        head[4] if len(head) > 4 else "&",
+    )
+
+
+def _seps_tuple(seps: Seps) -> tuple[str, str, str, str, str]:
+    return (seps.field, seps.component, seps.repetition, seps.escape, seps.subcomponent)
+
+
+def _refuse_later_header_delimiters(text: str, seps: Seps) -> None:
+    """Refuse, body-free, a message in which an MSH, BHS or FHS line after the first names other
+    delimiters (:func:`_named_delimiters`) than the MSH ``read_message_seps`` read: every check
+    here reads that MSH's delimiters, so a line another header governs would not be checked
+    under its own (vault BACKLOG #5540). The same check is in
+    ``messagefoundry_toolkit/anon/hl7.py``."""
+    expected = _seps_tuple(seps)
+    for line in text.strip().split("\r")[1:]:
+        named = _named_delimiters(line)
+        if named is not None and named != expected:
+            raise AnonError(_LATER_HEADER_REFUSAL)
+
+
+#: Names the cause and the remedy, and never the message body.
+_LATER_HEADER_REFUSAL = (
+    "message has an MSH, BHS or FHS line after the first that names other delimiters than its "
+    "first MSH — refusing to emit. Split the batch and anonymize each message on its own, "
+    "under its own delimiters. Then retry."
+)
 
 
 def _refuse_c0_escape_character(text: str) -> None:
