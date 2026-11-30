@@ -116,8 +116,11 @@ def _parse_dt(value: str | None) -> datetime | None:
     return parsed if parsed.tzinfo is not None else None
 
 
-def dependabot_prs(repo: str, limit: int) -> list[dict[str, Any]] | None:
-    """The window's Dependabot PRs, or ``None`` when ``gh`` could not list them."""
+def dependabot_prs(
+    repo: str, limit: int, why: list[str] | None = None
+) -> list[dict[str, Any]] | None:
+    """The window's Dependabot PRs, or ``None`` when ``gh`` could not list them. A list unread
+    because a PR has no ``createdAt`` appends to ``why`` which PR, and what to do."""
     data = _gh(
         [
             "pr",
@@ -135,8 +138,20 @@ def dependabot_prs(repo: str, limit: int) -> list[dict[str, Any]] | None:
         ]
     )
     if not isinstance(data, list) or not all(_pr_shaped(p) for p in data):
+        if why is not None and isinstance(data, list):
+            # Only an int number is printed: the text lands in a workflow command, so a string
+            # from gh could carry a newline into a second one.
+            why.extend(
+                f"{_pr_label(p.get('number'))} has no createdAt; re-run once gh reports it"
+                for p in data
+                if isinstance(p, dict) and p.get("createdAt") is None
+            )
         return None
     return data
+
+
+def _pr_label(number: object) -> str:
+    return f"PR #{number}" if isinstance(number, int) and not isinstance(number, bool) else "a PR"
 
 
 def _pr_shaped(pr: object) -> bool:
@@ -394,14 +409,15 @@ def compute(
     failed: list[str] = [] if failures is None else failures
     unread: dict[str, str] = {}
 
-    def _unread(source: str, metrics: tuple[str, ...]) -> None:
-        failed.append(f"{source} could not be read")
+    def _unread(source: str, metrics: tuple[str, ...], why: list[str] | None = None) -> None:
+        failed.append(f"{source} could not be read" + (": " + "; ".join(why) if why else ""))
         for name in metrics:
             unread.setdefault(name, f"n/a: {source} could not be read")
 
-    fetched = dependabot_prs(repo, limit)
+    pr_why: list[str] = []
+    fetched = dependabot_prs(repo, limit, pr_why)
     if fetched is None:
-        _unread("the Dependabot PR list (gh)", _PR_METRICS)
+        _unread("the Dependabot PR list (gh)", _PR_METRICS, pr_why)
     prs = fetched or []
     closed = [p for p in prs if p.get("state") in {"MERGED", "CLOSED"}]
     merged = [p for p in prs if p.get("mergedAt")]

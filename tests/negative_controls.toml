@@ -575,9 +575,8 @@ A PowerShell comment or help block that NAMES an operation is prose, not an oper
 not be reported. A pattern gate that flagged its own documentation would be silenced by the first
 person it inconvenienced. A TypeScript/JavaScript comment is different since BACKLOG #5578: that
 arm scans every line for finding, because a misread lexer can blank real code on a comment-led
-line, so a TS/JS comment that SPELLS a call is reported, marked "(not code)". What holds there is
-that a comment-led prose line is not confirmed, so it cannot back a plain inventory row; at least
-the per-line view's own false positives, listed at `_js_views`, are still confirmed.
+line, so a TS/JS comment that SPELLS a call is reported, marked "(not code)". It is often not
+confirmed, but a lexer misread or the per-line view can still confirm it and back a plain row.
 """
 green = [
   "tests/test_crypto_inventory_scanner.py::test_a_comment_naming_an_operation_is_not_confirmed_as_one",

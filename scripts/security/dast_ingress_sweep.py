@@ -1332,7 +1332,7 @@ def main(argv: list[str] | None = None) -> int:
         level = annotation_level(canary=args.canary, code=judged)
         for message in messages:
             print(f"::{level}::{_PREFIX}: {message}", file=sys.stderr)
-        # Last, so nothing that can still raise follows the verdict in the log or the summary.
+        # Last. The summary write can still raise after the log prints the verdict.
         print("\n".join(lines))
         if args.summary is not None:
             try:

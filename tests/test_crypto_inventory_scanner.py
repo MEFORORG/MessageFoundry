@@ -1659,9 +1659,11 @@ def test_js_whitespace_that_splitlines_splits_does_not_hide_a_skipped_call(space
 
 
 def test_a_suite_named_only_in_prose_does_not_admit_cipher_string_words() -> None:
-    # The every-line scan finds the prose suite, but only the two views admit cipher-string words,
-    # so a capitalised English word or an unrelated code string does not become a token. A word
-    # the every-line scan alone reads counts only as a literal; quoted, the prose suite is found.
+    # A word the every-line scan alone reads counts only as a literal, so the bare prose suite and
+    # its capitalised English words are not found, and with no suite found an unrelated code string
+    # does not become a token. Quoted, the prose suite is found. A suite only that scan finds does
+    # not admit a code string either; that is
+    # test_a_suite_only_the_every_line_scan_finds_admits_no_code_word.
     gate = _gate()
     prose = "// We dropped TLS_AES_128_GCM_SHA256 in favour of ALL the others, at LOW cost.\n"
     level = 'const level = "HIGH";\n'
@@ -1705,6 +1707,136 @@ def test_an_operation_both_views_skip_reds_the_operation_arm(
     assert any(
         "ide/src/planted.ts" in v and "hash:createHash[md5] (not code)" in v for v in violations
     ), violations
+
+
+@pytest.mark.parametrize(
+    "suite", ["ECDHE-ECDSA-AES128-GCM-SHA256", "TLS_AES_128_GCM_SHA256"], ids=["tls12", "tls13"]
+)
+def test_an_excluded_suite_in_a_template_hole_on_a_star_line_reds_the_engine_client_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suite: str
+) -> None:
+    # The two AES-128 suites the pin leaves out have no row, marked or not, so a real call that
+    # names one in a ${...} hole on a *-led template line, which no view confirms, still reds the
+    # file's real row. The unplanted real file is the control: its row stays green.
+    gate = _gate()
+    rel = "ide/src/engineClient.ts"
+    monkeypatch.setattr(
+        gate, "NON_PYTHON_OPERATION_INVENTORY", {rel: gate.NON_PYTHON_OPERATION_INVENTORY[rel]}
+    )
+    real = (_ROOT / rel).read_text(encoding="utf-8")
+    placeholder = {"messagefoundry_webconsole/static/app.js": "var x = 1;\n"}
+    _write_repo(tmp_path, {rel: real, **placeholder})
+    assert gate.check_non_python_operations(tmp_path)[0] == []
+    planted = real + f"export const offerLine = `\n * ${{chooseSuite('{suite}')}}\n`;\n"
+    _write_repo(tmp_path, {rel: planted, **placeholder})
+    violations = gate.check_non_python_operations(tmp_path)[0]
+    assert any(
+        v.startswith(f"{rel}: undocumented") and f"tls_context:suite[{suite}] (not code)" in v
+        for v in violations
+    ), violations
+
+
+@pytest.mark.parametrize(
+    ("comment", "token"),
+    [
+        pytest.param(
+            "// The pin omits `ECDHE-RSA-AES128-GCM-SHA256` on purpose.\n",
+            "tls_context:suite[ECDHE-RSA-AES128-GCM-SHA256]",
+            id="suite-in-backticks",
+        ),
+        pytest.param(
+            "/* set ciphers: PINNED_SET before the agent */\n",
+            "tls_context:ciphers[=PINNED_SET]",
+            id="ciphers-key",
+        ),
+    ],
+)
+def test_a_suite_only_the_every_line_scan_finds_admits_no_code_word(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, comment: str, token: str
+) -> None:
+    # Only the every-line scan finds the comment's token, so it may admit only the words that scan
+    # alone finds. The code strings "MEDIUM" and 'LOW' are found by the views, which find no suite
+    # or ciphers token, so they stay out as they do on main.
+    gate = _gate()
+    text = comment + "export const severity = 'MEDIUM';\nexport const floor = \"LOW\";\n"
+    assert gate.non_python_operation_token_views(text) == ({token}, set())
+    monkeypatch.setattr(
+        gate, "NON_PYTHON_OPERATION_INVENTORY", {"ide/src/a.ts": frozenset({token + gate.NOT_CODE})}
+    )
+    _write_repo(
+        tmp_path,
+        {"ide/src/a.ts": text, "messagefoundry_webconsole/static/app.js": "var x = 1;\n"},
+    )
+    assert gate.check_non_python_operations(tmp_path)[0] == []
+
+
+def test_a_call_the_lexer_confirms_through_inline_comments_adds_no_bare_token() -> None:
+    # The every-line scan reads the raw line, where the comment inside the call hides the literal,
+    # so it gives a bare token; the lexer view of the same line confirms the call with its literal.
+    text = "export const tag = 1;\n/* sig */ createHmac(/* algorithm */ 'sha512', key)\n"
+    assert _gate().non_python_operation_token_views(text) == (
+        {"mac:createHmac[sha512]"},
+        {"mac:createHmac[sha512]"},
+    )
+
+
+def test_a_second_bare_call_of_the_same_name_on_the_line_is_still_found() -> None:
+    # Only the match at the confirmed call's own column is left out; a later bare call of the
+    # same name on that comment-led line is a different call, and is still found.
+    text = "/* mac */ createHmac('sha384', k); // later: createHmac(chosen, k)\n"
+    assert _gate().non_python_operation_token_views(text) == (
+        {"mac:createHmac[sha384]", "mac:createHmac"},
+        {"mac:createHmac[sha384]"},
+    )
+
+
+def test_the_corpus_line_counts_a_marked_token_apart(tmp_path: Path) -> None:
+    gate = _gate()
+    _write_repo(
+        tmp_path,
+        {
+            "ide/src/a.ts": "// keep rejectUnauthorized: true\nconst h = createHash('sha1');\n",
+            "ide/src/b.ts": "// avoid createSign('sha1')\n",
+            "messagefoundry_webconsole/static/app.js": "var x = 1;\n",
+        },
+    )
+    _violations, _scanned, found = gate.check_non_python_operations(tmp_path)
+    line = gate._arm_line("TS", 3, ".ts", found)
+    assert "1 distinct operation token(s) in 1 file(s)" in line, line
+    assert "hash=1," in line and "tls_context=0," in line and "sign_verify=0," in line, line
+    assert line.endswith(
+        "; 2 more marked (not code), counted apart [sign_verify=1, tls_context=1]"
+    ), line
+    # No marked token, nothing appended: the PowerShell arm cannot mark one.
+    assert "marked" not in gate._arm_line("PS", 1, ".ps1", {"a.ps1": frozenset({"hash:SHA256"})})
+
+
+def test_a_marked_failure_explains_the_mark_in_both_arms(tmp_path: Path) -> None:
+    gate = _gate()
+    _write_repo(
+        tmp_path,
+        {
+            "ide/src/a.ts": "/** We sign with createSign('sha384') in the agent. */\n",
+            "messagefoundry_webconsole/static/app.js": "var x = 1;\n",
+        },
+    )
+    operations = gate.check_non_python_operations(tmp_path)[0]
+    assert any(
+        "sign_verify:createSign[sha384] (not code)" in v and v.endswith(". " + _NOT_CODE_NOTE)
+        for v in operations
+    ), operations
+    repo = _ts_repo(tmp_path / "r", {"ide/src/n.ts": "// fill it with randomFillSync(buf)\n"})
+    randomness = gate.check_non_python_randomness(repo)[0]
+    assert any(
+        "ide/src/n.ts: undocumented randomness use ['randomFillSync (not code)']" in v
+        and v.endswith(". " + _NOT_CODE_NOTE)
+        for v in randomness
+    ), randomness
+    # A plain undocumented token keeps the old message, with nothing appended.
+    _write_repo(tmp_path, {"ide/src/a.ts": "createSign('sha384')\n"})
+    plain = gate.check_non_python_operations(tmp_path)[0]
+    assert any(v.startswith("ide/src/a.ts: undocumented") for v in plain), plain
+    assert not any(_NOT_CODE_NOTE in v for v in plain), plain
 
 
 def test_a_provider_def_its_module_also_imports_is_still_followed() -> None:
@@ -1787,6 +1919,11 @@ def test_a_binding_that_never_ends_first_party_keeps_the_method_rule(loop: str) 
 _TEMPLATE_DRAW = "export const help = `\n * call randomBytes(16) for a nonce\n`;\n"
 # A genuine *-continuation draw: also found by the lexer view alone, and the lexer calls it code.
 _STAR_DRAW = "export const n = 1\n  * randomBytes(1)[0];\n"
+# BACKLOG #5578: what a failure with a marked token appends, spelled out so a changed constant reds.
+_NOT_CODE_NOTE = (
+    "(not code) means no view confirmed it. A real call can be marked: document it. "
+    "If it's prose, reword it."
+)
 
 
 @pytest.mark.parametrize(
@@ -1796,7 +1933,7 @@ _STAR_DRAW = "export const n = 1\n  * randomBytes(1)[0];\n"
             _TEMPLATE_DRAW,
             [
                 "ide/src/a.ts: undocumented randomness use ['randomBytes (not code)'] "
-                "(documented: ['randomBytes'])",
+                "(documented: ['randomBytes']). " + _NOT_CODE_NOTE,
                 "ide/src/a.ts: inventory lists ['randomBytes'] but the file no longer draws from it",
             ],
             id="extra-lexer-token-alone",
@@ -1821,7 +1958,8 @@ def test_an_extra_lexer_token_alone_does_not_keep_a_randomness_row_green(
             "export const help = `\n * createHash('md5')\n`;\n",
             [
                 "ide/src/a.ts: undocumented crypto operation use "
-                "['hash:createHash[md5] (not code)'] (documented: ['hash:createHash[md5]'])",
+                "['hash:createHash[md5] (not code)'] (documented: ['hash:createHash[md5]']). "
+                + _NOT_CODE_NOTE,
                 "ide/src/a.ts: inventory lists ['hash:createHash[md5]'] but the file no longer "
                 "performs it",
             ],
@@ -1848,8 +1986,9 @@ def test_an_extra_lexer_token_alone_does_not_keep_an_operation_row_green(
     )
     violations, _scanned, found = gate.check_non_python_operations(tmp_path)
     assert violations == expected
-    # The corpus line still counts what was found, unmarked.
-    assert found == {"ide/src/a.ts": frozenset({"hash:createHash[md5]"})}
+    # The returned map is the judged tokens, so the corpus line can count a marked one apart.
+    token = "hash:createHash[md5]" + (gate.NOT_CODE if expected else "")
+    assert found == {"ide/src/a.ts": frozenset({token})}
 
 
 def test_an_unlisted_extra_lexer_token_is_still_reported() -> None:

@@ -2517,6 +2517,7 @@ def find_violations(
     check_stale: bool,
     noun: str = "crypto",
     stale_verb: str = "imports",
+    explain_marks: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Return ``(undocumented, stale)`` message lists. ``undocumented`` = a file uses a crypto module
     not recorded for it (the security-relevant direction). ``stale`` = an inventory entry the file no
@@ -2524,14 +2525,20 @@ def find_violations(
 
     ``noun``/``stale_verb`` only reword the messages so the non-Python randomness arm can reuse this
     diff verbatim rather than growing a second, silently different one. The defaults reproduce the
-    Python arm's wording byte-for-byte."""
+    Python arm's wording byte-for-byte. With ``explain_marks``, a line whose undocumented tokens
+    include one marked ``(not code)`` ends with :data:`NOT_CODE_NOTE` (BACKLOG #5578)."""
     undocumented: list[str] = []
     for path, mods in sorted(actual.items()):
         extra = mods - inventory.get(path, frozenset())
         if extra:
             documented = sorted(inventory.get(path, frozenset())) or "(file not in inventory)"
+            note = (
+                f". {NOT_CODE_NOTE}"
+                if explain_marks and any(token.endswith(NOT_CODE) for token in extra)
+                else ""
+            )
             undocumented.append(
-                f"{path}: undocumented {noun} use {sorted(extra)} (documented: {documented})"
+                f"{path}: undocumented {noun} use {sorted(extra)} (documented: {documented})" + note
             )
     stale: list[str] = []
     if check_stale:
@@ -2546,9 +2553,17 @@ def find_violations(
 
 #: The suffix a TypeScript/JavaScript token takes when neither the per-line view nor the lexer's
 #: verdict confirms it (BACKLOG #5578): a lexer match the verdict reads as text, or a match on a
-#: line both views skip, such as comment prose. :func:`_matches` and :func:`_js_token_views` state
+#: line both views skip, such as comment prose. :func:`_matches` and :func:`_js_token_reads` state
 #: the rules.
 NOT_CODE = " (not code)"
+#: What an undocumented line with a marked token adds, so a comment that fails the gate says what
+#: the mark means and both remedies.
+NOT_CODE_NOTE = (
+    "(not code) means no view confirmed it. A real call can be marked: document it. "
+    "If it's prose, reword it."
+)
+
+
 #: The suffix a Python operation token takes when only the union-of-imports reading gives it and the
 #: scope-aware reading does not (BACKLOG #5578). See :func:`judge_tokens`.
 OUT_OF_SCOPE = " (out of scope)"
@@ -2601,7 +2616,7 @@ def _js_views(text: str) -> tuple[list[str], list[tuple[str, str]], list[str]]:
        not start with ``//``, ``*`` or ``/*``. A trailing comment stays on its line.
 
     The third element is every line of the source unblanked, split at the JS line terminators
-    only. :func:`_js_token_views` FINDS tokens there and CONFIRMS them from the two views; THE
+    only. :func:`_js_token_reads` FINDS tokens there and CONFIRMS them from the two views; THE
     RESIDUAL in crypto_operations.py says why neither view decides what is found. The per-line
     view is unchanged, and only the lexer's input drops a leading BOM. The per-line view's own
     false positives are confirmed as before; at least these are: a prose line inside a block
@@ -2654,37 +2669,50 @@ def _matches(
     ]
 
 
-#: One line's ``(found, confirmed)`` tokens, given the lexer's verdicts for it or ``None``, and
-#: whether the line is read only by the every-line scan of :func:`_js_token_views`.
-_LineTokens = Callable[[str, str | None, bool], tuple[set[str], set[str]]]
+#: The lexer view of one line, ``(blanked line, verdicts)``, as :func:`_js_views` gives it.
+_LexedLine = tuple[str, str]
+#: One line's ``(found, confirmed)`` tokens, given the lexer's verdicts for it or ``None``, and, for
+#: a line the every-line scan of :func:`_js_token_reads` reads, the lexer view of the same line.
+_LineTokens = Callable[[str, str | None, _LexedLine | None], tuple[set[str], set[str]]]
+
+
+def _js_token_reads(text: str, line_tokens: _LineTokens) -> tuple[set[str], set[str], set[str]]:
+    """``(view_found, line_found, verified)`` for one source: the tokens the per-line and lexer
+    views find, the tokens the every-line scan finds on the lines the per-line view did not read
+    as they stand, and the tokens of the per-line view plus the lexer matches :func:`_matches`
+    confirms (BACKLOG #5578).
+
+    The every-line scan reads comment lines too, so no line is skipped for finding. It is given
+    the lexer view of the same line, which keeps every column, so :func:`_pattern_tokens` can leave
+    out a bare ``class:name`` the lexer confirms AT THE SAME COLUMN with its literal: the same call
+    read through a comment the lexer blanked, such as ``createHmac(/* algorithm */ 'sha512', key)``.
+    A second call of the same name elsewhere on the line is still found."""
+    per_line, lexed, every_line = _js_views(text)
+    view_found: set[str] = set()
+    for line in per_line:
+        view_found |= line_tokens(line, None, None)[0]
+    verified = set(view_found)
+    line_found: set[str] = set()
+    scanned = set(per_line)
+    for (line, verdicts), raw in zip(lexed, every_line, strict=True):
+        lexer_found, lexer_confirmed = line_tokens(line, verdicts, None)
+        view_found |= lexer_found
+        verified |= lexer_confirmed
+        if raw not in scanned:
+            line_found |= line_tokens(raw, None, (line, verdicts))[0]
+    return view_found, line_found, verified
 
 
 def _js_token_views(text: str, line_tokens: _LineTokens) -> tuple[set[str], set[str]]:
-    """``(found, verified)`` for one source: the tokens of every line, and the tokens of the
-    per-line view plus the lexer matches :func:`_matches` confirms. :func:`judge_tokens` reads the
-    pair (BACKLOG #5578).
-
-    ``found`` reads every line, comment lines included, so no line is skipped for finding; a token
-    no view confirms is marked ``(not code)``. A line the per-line view read as it stands gives the
-    same tokens, so it is not read twice."""
-    per_line, lexed, every_line = _js_views(text)
-    found: set[str] = set()
-    for line in per_line:
-        found |= line_tokens(line, None, False)[0]
-    verified = set(found)
-    for line, verdicts in lexed:
-        line_found, line_confirmed = line_tokens(line, verdicts, False)
-        found |= line_found
-        verified |= line_confirmed
-    scanned = set(per_line)
-    for line in every_line:
-        if line not in scanned:
-            found |= line_tokens(line, None, True)[0]
-    return found, verified
+    """``(found, verified)`` for one source, from :func:`_js_token_reads`: ``found`` is what either
+    the views or the every-line scan find, and a token no view confirms is marked ``(not code)``.
+    :func:`judge_tokens` reads the pair."""
+    view_found, line_found, verified = _js_token_reads(text, line_tokens)
+    return view_found | line_found, verified
 
 
 def _randomness_line_tokens(
-    line: str, verdicts: str | None, every_line: bool = False
+    line: str, verdicts: str | None, lexed: _LexedLine | None = None
 ) -> tuple[set[str], set[str]]:
     # Both tables are read at call time, so a test or self-test that patches either reaches here.
     found: set[str] = set()
@@ -2805,6 +2833,7 @@ def check_non_python_randomness(repo: Path) -> tuple[list[str], int]:
         check_stale=True,
         noun="randomness",
         stale_verb="draws from",
+        explain_marks=True,
     )
     violations.extend(undocumented)
     violations.extend(stale)
@@ -2980,7 +3009,7 @@ NON_PYTHON_OPERATION_INVENTORY: dict[str, frozenset[str]] = {
     # carry it. The DHE group floor is a literal, so `minDHSize[2048]` does. At least a changed
     # literal, an expression in its place, or a dropped key reds the gate (BACKLOG #300).
     # `ciphers` is the BACKLOG #300 suite pin; `TLS_12_SUITES` in that file says which suites and what holds them.
-    # The `ciphers` token names the constant the pin uses, `TLS_CIPHERS`. The seven plain `suite`
+    # The `ciphers` token names the constant the pin uses, `TLS_CIPHERS`. The seven `suite`
     # tokens are the literals of `TLS_12_SUITES` and `TLS_13_SUITES`, so this row pins WHICH suites the file
     # names (BACKLOG #2020): drop one, add a full suite name such as a CBC one, or add an expanding
     # cipher-string element such as `DEFAULT`, and the gate reds. What it still cannot see: ORDER
@@ -3001,11 +3030,6 @@ NON_PYTHON_OPERATION_INVENTORY: dict[str, frozenset[str]] = {
             "tls_context:suite[DHE-RSA-AES256-GCM-SHA384]",
             "tls_context:suite[TLS_AES_256_GCM_SHA384]",
             "tls_context:suite[TLS_CHACHA20_POLY1305_SHA256]",
-            # Prose, not code (BACKLOG #5578): doc comments that name, in backticks, two AES-128
-            # suites the pin leaves out. Every line is scanned for finding, so a comment that
-            # spells a suite as a literal is listed under its mark.
-            "tls_context:suite[ECDHE-ECDSA-AES128-GCM-SHA256] (not code)",
-            "tls_context:suite[TLS_AES_128_GCM_SHA256] (not code)",
         }
     ),
     # Not a TLS use: the extension test that PINS the floor and the suite list above, by asserting
@@ -3016,9 +3040,6 @@ NON_PYTHON_OPERATION_INVENTORY: dict[str, frozenset[str]] = {
             "tls_context:minVersion[TLSv1.2]",
             "tls_context:minDHSize[2048]",
             "tls_context:ciphers[=TLS_CIPHERS]",
-            # Prose, not code (BACKLOG #5578): the header comment names the never-shipped
-            # `rejectUnauthorized: false` control arm.
-            "tls_context:rejectUnauthorized (not code)",
         }
     ),
     # Not a TLS use the product makes: the extension test that measures the DHE group floor above
@@ -3058,23 +3079,29 @@ def _pattern_tokens(
     *,
     fold_case: bool,
     verdicts: str | None = None,
-    quoted_literals: bool = False,
+    lexed: _LexedLine | None = None,
 ) -> tuple[set[str], set[str]]:
     """``(found, confirmed)``: every ``class:name`` token the patterns find in one code line, as
     ``class:name[alg]`` when an ``alg`` group captured a literal and ``class:name[=ref]`` when a
     ``ref`` group captured a name, and of those the ones a match :func:`_matches` confirms gives.
-    Without ``verdicts`` the two are equal. With ``quoted_literals``, a suite or cipher-string
-    match counts only right after one of :data:`_LITERAL_LEADS` (BACKLOG #5578)."""
+    Without ``verdicts`` the two are equal.
+
+    ``lexed`` is given for a line only the every-line scan reads (BACKLOG #5578): the lexer view of
+    the same line. Then a suite or cipher-string match counts only right after one of
+    :data:`_LITERAL_LEADS`, and a match that captures nothing is left out where the same pattern,
+    at the same column of the lexer view, captures a value the lexer confirms as code."""
     found: set[str] = set()
     confirmed: set[str] = set()
     for name, (pattern, op_class) in patterns.items():
         literal = name in _LITERAL_PATTERNS
         for match, ok in _matches(pattern, line, verdicts, in_literal=literal):
-            lead = line[match.start() - 1 : match.start()]
-            if quoted_literals and literal and lead not in _LITERAL_LEADS:
-                continue
             groups = match.groupdict()
             alg, ref = groups.get("alg"), groups.get("ref")
+            if lexed is not None:
+                if literal and line[match.start() - 1 : match.start()] not in _LITERAL_LEADS:
+                    continue
+                if not (alg or ref) and _confirmed_with_value(pattern, match.start(), lexed):
+                    continue
             if ref:
                 # A value named by reference, kept apart from a literal of the same spelling.
                 token = f"{op_class}:{name}[={ref}]"
@@ -3088,6 +3115,17 @@ def _pattern_tokens(
     return found, confirmed
 
 
+def _confirmed_with_value(pattern: re.Pattern[str], start: int, lexed: _LexedLine) -> bool:
+    """Whether ``pattern`` matches the lexer view ``lexed`` at column ``start``, capturing an
+    ``alg`` or ``ref`` value, with that column confirmed as code."""
+    blanked, verdicts = lexed
+    match = pattern.match(blanked, start)
+    if match is None or verdicts[start : start + 1] != js_lexer.CODE:
+        return False
+    groups = match.groupdict()
+    return bool(groups.get("alg") or groups.get("ref"))
+
+
 def _without_stray_cipher_strings(found: set[str]) -> set[str]:
     """A cipher-string word counts only where the file pins or names suites (BACKLOG #2020); see
     ``_CIPHER_STRING`` for why."""
@@ -3098,27 +3136,28 @@ def _without_stray_cipher_strings(found: set[str]) -> set[str]:
 
 
 def _operation_line_tokens(
-    line: str, verdicts: str | None, every_line: bool = False
+    line: str, verdicts: str | None, lexed: _LexedLine | None = None
 ) -> tuple[set[str], set[str]]:
     return _pattern_tokens(
-        line,
-        NON_PYTHON_OPERATION_PATTERNS,
-        fold_case=False,
-        verdicts=verdicts,
-        quoted_literals=every_line,
+        line, NON_PYTHON_OPERATION_PATTERNS, fold_case=False, verdicts=verdicts, lexed=lexed
     )
 
 
 def non_python_operation_token_views(text: str) -> tuple[set[str], set[str]]:
     """``(found, verified)`` operation tokens for :func:`judge_tokens`. The cipher-string rule is
-    applied to each reading on its own, so an unconfirmed suite cannot admit a confirmed word."""
-    found, verified = _js_token_views(text, _operation_line_tokens)
-    return _without_stray_cipher_strings(found), _without_stray_cipher_strings(verified)
+    applied to each reading on its own, so an unconfirmed suite cannot admit a confirmed word, and
+    a suite or ``ciphers`` token only the every-line scan finds, such as one a comment names in
+    backticks, admits only the words that scan alone finds: a ``"MEDIUM"`` string in code stays
+    out unless the views also find a suite or ``ciphers`` token (BACKLOG #5578)."""
+    view_found, line_found, verified = _js_token_reads(text, _operation_line_tokens)
+    found = _without_stray_cipher_strings(view_found)
+    found |= _without_stray_cipher_strings(view_found | line_found) - view_found
+    return found, _without_stray_cipher_strings(verified)
 
 
 def non_python_operation_tokens_in(text: str) -> set[str]:
     """The ``class:token`` operations found in a TypeScript/JavaScript source, any comment that
-    spells one included, read from the same lines as the randomness arm (:func:`_js_token_views`)."""
+    spells one included, read from the same lines as the randomness arm (:func:`_js_token_reads`)."""
     return non_python_operation_token_views(text)[0]
 
 
@@ -3136,9 +3175,8 @@ def _run_pattern_arm(
 
     ``tokens_in`` gives ``(found, verified)``, and the diff reads :func:`judge_tokens` of the pair.
     The PowerShell arm has one view, so it passes the same set twice and nothing is marked. The
-    returned map is the found tokens, unmarked, which is what the arm's corpus line counts."""
+    returned map is the judged tokens, which the arm's corpus line counts, marked ones apart."""
     violations: list[str] = []
-    actual: dict[str, frozenset[str]] = {}
     judged: dict[str, frozenset[str]] = {}
     scanned = 0
     for name in roots:
@@ -3153,15 +3191,17 @@ def _run_pattern_arm(
         scanned += len(files)
         for path in files:
             tokens, confirmed = tokens_in(path.read_text(encoding="utf-8-sig"))
-            rel = path.relative_to(repo).as_posix()
-            if tokens:
-                actual[rel] = frozenset(tokens)
             if marked := judge_tokens(tokens, confirmed, NOT_CODE):
-                judged[rel] = marked
+                judged[path.relative_to(repo).as_posix()] = marked
     undocumented, stale = find_violations(
-        judged, inventory, check_stale=True, noun="crypto operation", stale_verb="performs"
+        judged,
+        inventory,
+        check_stale=True,
+        noun="crypto operation",
+        stale_verb="performs",
+        explain_marks=True,
     )
-    return violations + undocumented + stale, scanned, actual
+    return violations + undocumented + stale, scanned, judged
 
 
 #: The lexer verdict's POSITIVE CONTROL (BACKLOG #5578): ``source -> (found, verified)`` for the
@@ -3227,7 +3267,8 @@ def lexer_verdict_self_test(arm: str) -> list[str]:
 
 
 def check_non_python_operations(repo: Path) -> tuple[list[str], int, dict[str, frozenset[str]]]:
-    """Run the TypeScript/JavaScript operation arm. Returns ``(violations, scanned, found)``."""
+    """Run the TypeScript/JavaScript operation arm. Returns ``(violations, scanned, judged)``: the
+    tokens found, each marked as :func:`judge_tokens` marks it."""
     violations, scanned, found = _run_pattern_arm(
         repo,
         NON_PYTHON_WALK_ROOTS,
@@ -3493,7 +3534,8 @@ def powershell_sources(root: Path) -> list[Path]:
 
 
 def check_powershell_operations(repo: Path) -> tuple[list[str], int, dict[str, frozenset[str]]]:
-    """Run the PowerShell operation arm. Returns ``(violations, files scanned, operations found)``."""
+    """Run the PowerShell operation arm. Returns ``(violations, files scanned, operations found)``;
+    this arm has one view, so nothing in the map is marked."""
     return _run_pattern_arm(
         repo,
         POWERSHELL_WALK_ROOTS,
@@ -3505,15 +3547,25 @@ def check_powershell_operations(repo: Path) -> tuple[list[str], int, dict[str, f
 
 
 def _arm_line(label: str, scanned: int, what: str, actual: dict[str, frozenset[str]]) -> str:
+    # A token marked (not code) is counted apart, per class (BACKLOG #5578). Most are comment prose
+    # the every-line scan finds, which must not raise the operation counts; a real call can be
+    # marked too, so the marked count keeps its class rather than vanishing.
     counts = dict.fromkeys(crypto_operations.OPERATION_CLASSES, 0)
+    marked = dict.fromkeys(crypto_operations.OPERATION_CLASSES, 0)
+    files = 0
     for tokens in actual.values():
+        files += any(not token.endswith(NOT_CODE) for token in tokens)
         for token in tokens:
-            counts[token.split(":", 1)[0]] += 1
+            (marked if token.endswith(NOT_CODE) else counts)[token.split(":", 1)[0]] += 1
     per_class = ", ".join(f"{name}={count}" for name, count in counts.items())
-    return (
+    line = (
         f"crypto-inventory ({label}): scanned {scanned} {what} file(s); "
-        f"{sum(counts.values())} distinct operation token(s) in {len(actual)} file(s) [{per_class}]"
+        f"{sum(counts.values())} distinct operation token(s) in {files} file(s) [{per_class}]"
     )
+    if total := sum(marked.values()):
+        per_marked = ", ".join(f"{name}={count}" for name, count in marked.items() if count)
+        line += f"; {total} more marked{NOT_CODE}, counted apart [{per_marked}]"
+    return line
 
 
 def _main_non_python_operations() -> int:

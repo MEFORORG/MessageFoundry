@@ -67,7 +67,11 @@ seen:
   skips it and a misread lexer blanks it as a comment, it is marked ``(not code)`` like prose. It
   must still be listed under its mark, and a weak draw still fails. What is lost is the verdict,
   and on a line only that every-line scan reads, a suite or cipher-string word not right after a
-  quote, backtick, ``:`` or ``,``, which is how the bare words of comment prose are kept out. A
+  quote, backtick, ``:`` or ``,``, which is how the bare words of comment prose are kept out.
+  Also lost, as before the every-line scan: a cipher-string word the per-line or lexer view finds,
+  in a file whose only suite or ``ciphers`` token is one only the every-line scan finds, since
+  such a token admits only the words that scan finds (so a suite named in a comment cannot admit
+  an unrelated ``"MEDIUM"`` string). A
   marked row listed for prose also hides a real call that gives the same token, as any row hides
   a second call. At least these misread a literal: regex-versus-division decided
   from the previous token only (a TypeScript ``x! / y``, a ``)`` before a regex), a quoted string

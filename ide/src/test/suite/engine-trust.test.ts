@@ -10,7 +10,7 @@
 //   A https, default CA set                → ERROR DEPTH_ZERO_SELF_SIGNED_CERT
 //   B http                                 → ERROR ECONNRESET
 //   C https, ca = the minted certificate   → HTTP 200          <- what this change does
-//   D https, rejectUnauthorized: false     → HTTP 200          (control; never shipped)
+//   D https, rejectUnauthorized=false      → HTTP 200          (control; never shipped)
 import * as assert from "assert";
 import { EventEmitter } from "events";
 import * as fs from "fs";

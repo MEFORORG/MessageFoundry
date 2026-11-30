@@ -139,7 +139,7 @@ export const TLS_MIN_VERSION = "TLSv1.2";
  *
  * Owner ruling R4 of 2026-09-26 (BACKLOG #2042) took the three AES-128-GCM suites out, here and in
  * the engine. Measured with this list: a TLS 1.2 server offering only
- * `ECDHE-ECDSA-AES128-GCM-SHA256` is refused, and the unpinned control completed against it. That
+ * ECDHE-ECDSA-AES128-GCM-SHA256 is refused, and the unpinned control completed against it. That
  * held on Node 22.17.1 / OpenSSL 3.0.16 and on VS Code's own runtime, Electron 42.10.0.
  *
  * Whether the runtime offers all five is its own property: this pins names, and a TLS library that
@@ -158,7 +158,7 @@ export const TLS_12_SUITES: readonly string[] = [
  * in `messagefoundry/config/tls_policy.py`, pinned to it by the same Python test.
  *
  * **Whether they take effect depends on where the extension host runs.** Measured with this list
- * against a TLS 1.3 server offering only `TLS_AES_128_GCM_SHA256`:
+ * against a TLS 1.3 server offering only TLS_AES_128_GCM_SHA256:
  *
  * - plain Node 22.17.1 / OpenSSL 3.0.16 REFUSES it, where the TLS 1.2 names alone completed. A
  *   remote extension host (Remote-SSH, WSL, dev containers) runs on plain Node.

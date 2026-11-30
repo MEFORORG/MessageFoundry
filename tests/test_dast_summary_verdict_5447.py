@@ -165,3 +165,51 @@ def test_a_canary_with_an_unwritten_receipt_keeps_its_findings_as_notices(
     err = capsys.readouterr().err
     assert "::notice::dast_auth_sweep:" in err, err
     assert f"::error::dast_auth_sweep: could not write {unwritable}" in err, err
+
+
+def test_a_judging_crash_with_an_unwritten_receipt_names_no_judgment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Judging crashed, so nothing was judged: the summary appends the write failure to the
+    could-not-measure verdict rather than claiming a "(judged ...)" verdict."""
+    policy = _auth_policy()
+    _stub_auth_sweep(monkeypatch, _auth_receipt(policy))
+
+    def crashed(*_: object) -> tuple[int, list[str]]:
+        raise ValueError("synthetic judging failure")
+
+    monkeypatch.setattr(auth_sweep, "evaluate", crashed)
+    summary = tmp_path / "out.md"
+    blocked = tmp_path / "blocked-receipt"
+    blocked.mkdir()
+    code = _auth_main(tmp_path, policy, "--summary", str(summary), "--receipt", str(blocked))
+    assert code == 2
+    text = summary.read_text(encoding="utf-8")
+    assert f"\n- {_CNM}: the receipt could not be written\n" in text, text
+    assert "(judged" not in text, text
+
+
+def test_an_ingress_could_not_measure_with_an_unwritten_receipt_names_no_judgment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_ingress(monkeypatch)
+    monkeypatch.setattr(ingress_sweep, "evaluate", lambda _receipt, _policy: (2, ["synthetic"]))
+    summary = tmp_path / "out.md"
+    blocked = tmp_path / "blocked-receipt"
+    blocked.mkdir()
+    assert ingress_sweep.main(["--summary", str(summary), "--receipt", str(blocked)]) == 2
+    assert summary.read_text(encoding="utf-8") == (
+        f"## verdict: {_CNM}: the receipt could not be written\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("verdict", "expected"),
+    [
+        ("PASS", f"{_CNM}: the receipt could not be written (judged PASS)"),
+        ("FINDINGS", f"{_CNM}: the receipt could not be written (judged FINDINGS)"),
+        (_CNM, f"{_CNM}: the receipt could not be written"),
+    ],
+)
+def test_only_a_pass_or_findings_judgment_is_named(verdict: str, expected: str) -> None:
+    assert auth_sweep._unwritten_receipt_verdict(verdict) == expected

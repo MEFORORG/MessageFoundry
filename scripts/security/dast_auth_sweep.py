@@ -1210,7 +1210,12 @@ def main(argv: list[str] | None = None) -> int:
 
 def _unwritten_receipt_verdict(verdict: str) -> str:
     """The verdict to report for a run judged ``verdict`` whose receipt could not be written: that
-    run exits 2, so it reads could-not-measure, naming what was judged (BACKLOG #5447)."""
+    run exits 2, so it reads could-not-measure (BACKLOG #5447). A could-not-measure verdict, such
+    as the one judging gets when it crashed, is no judgment to name, so the write failure is
+    appended to it; any other verdict, PASS or FINDINGS, is named after the could-not-measure
+    prefix, so no verdict can lead a summary for a run that exits 2."""
+    if verdict == _COULD_NOT_MEASURE:
+        return f"{verdict}: the receipt could not be written"
     return f"{_COULD_NOT_MEASURE}: the receipt could not be written (judged {verdict})"
 
 
@@ -1242,8 +1247,8 @@ def _mark_receipt_unmeasured(
     path: Path, receipt: dict[str, Any], prefix: str, *, ensure_ascii: bool
 ) -> None:
     """Rewrite a receipt already written with its judged verdict as could-not-measure, for a run
-    that then failed while reporting and exits 2. If it cannot be rewritten it is removed, so no
-    receipt on disk says PASS beside exit 2 (BACKLOG #5447)."""
+    that then failed while reporting and exits 2. If it cannot be rewritten it is removed; removal
+    can fail, and this doesn't cover a failed first write (BACKLOG #5447)."""
     if receipt.get("verdict") == _COULD_NOT_MEASURE:
         return
     receipt["verdict"] = _COULD_NOT_MEASURE
