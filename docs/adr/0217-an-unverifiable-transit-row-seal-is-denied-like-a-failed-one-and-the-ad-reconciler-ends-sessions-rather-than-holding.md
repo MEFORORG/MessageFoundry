@@ -314,8 +314,8 @@ A correction, added 2026-11-11: the Outage row's "the refused request itself is 
 audit append still works" does not hold for a request the approval gate refuses on an Outage, which
 writes no row; that path and two others are named in *Open audit gaps, a correction added
 2026-11-11*, in (c). *(Note 2026-11-29, vault BACKLOG #8202 item 146: the gate now writes an
-`authority.seal_unavailable` row for each request it refuses on an Outage at
-`ApprovalGate._verified`, so this correction no longer holds for that path; gap (3) says so.)*
+`authority.seal_unavailable` row each time an Outage refuses its check at
+`ApprovalGate._verified`; gap (3)'s note says what that row records.)*
 
 A correction, added 2026-11-11: the Unverifiable row's audit action and page do not hold on at
 least gaps (1), (2), (5) and (6) of *Open audit gaps, a correction added 2026-11-11*, and its
@@ -1129,10 +1129,12 @@ session, approval, on SQLite, PostgreSQL and SQL Server):
   claim: an Unverifiable answer there goes to `ApprovalGate._store_fault`, which answers 503 and
   pages `audit_write_failed`; no `integrity.authority_seal_unverifiable` row is written. (3) A
   request refused by an Outage at `ApprovalGate._verified`: `_approval_seal_outage` pages and
-  writes no row. *(Note 2026-11-29, vault BACKLOG #8202 item 146: gap (3) is closed.
-  `_approval_seal_outage` now also writes a soft `authority.seal_unavailable` row, not an
-  `integrity.*` action, for each refused call, and its reason no longer says the request was
-  refused or that nothing was done (item 145).)* The owner ruled on 2026-11-11, in the Lander's session, that this ADR names them
+  writes no row. *(Note 2026-11-29, vault BACKLOG #8202 item 146: `_approval_seal_outage` now
+  also writes a soft `authority.seal_unavailable` row, not an `integrity.*` action, each time an
+  Outage refuses a check at `ApprovalGate._verified`, the gate's own background reads included.
+  The row names the request, with `system` as its actor and no client address, so it does not
+  say who was refused. Its reason no longer says the request was refused or that nothing was
+  done (item 145).)* The owner ruled on 2026-11-11, in the Lander's session, that this ADR names them
   as open and the build merges with them filed: "do it"
   (https://github.com/MEFORORG/MessageFoundry/pull/2860#issuecomment-6785384065).
 - **Open audit gaps, extended 2026-11-11.** The three paths above are not the whole list. At least
@@ -1180,12 +1182,14 @@ session, approval, on SQLite, PostgreSQL and SQL Server):
   Outage with HTTP 503 and `Retry-After`" are not yet built on every path: a refusal no caller maps
   reaches the engine's generic handler as a 500. *(Note 2026-11-29, vault BACKLOG #8202 item 161:
   the API backstop in `api/auth_routes.py` is now registered for `RowSealError`,
-  `RowSealUnverifiableError`, `TransitSealUnverifiableError` and `TransitSealUnavailableError`. It
-  pages and soft-audits before it answers, a Forged or Unverifiable row at most once per report
-  interval and an Outage on every refused request, so a refusal of those types that an HTTP route lets
-  escape no longer reaches the generic 500. A refusal another type carries, such as the
-  `ApprovalError` of item 155, still can, and the catch census test and the CLI's handler are still
-  not built.)* The sign-in audit actions this ADR names,
+  `RowSealUnverifiableError`, `TransitSealUnverifiableError` and `TransitSealUnavailableError`.
+  It logs each refusal it answers. It pages and soft-audits at most once per report interval per
+  row where the refusal names one, else per route and client address, so the Outage row's "the
+  refused request itself is audited" does not hold for every request it answers. A refusal of
+  those types that an HTTP route lets escape before its response starts no longer reaches the
+  generic 500. At least a refusal another type carries, such as the `ApprovalError` of item 155,
+  and one raised after a streamed response has started, still can, and the catch census test and
+  the CLI's handler are still not built.)* The sign-in audit actions this ADR names,
   `auth.login_refused_unavailable` in the Outage row and in (e), `auth.login_refused_unverifiable`
   in (e), and the audit rows (e)'s *Control kept* and *The refusal cache* promise a sign-in refusal
   writes, are slice 2's sign-in refusals, which the 2026-11-08 build status line lists as not

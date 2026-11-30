@@ -1,8 +1,10 @@
-- **A request a Vault transit Outage refuses is audited, and the API answers every seal refusal
-  type.** The approval gate writes an `authority.seal_unavailable` audit row, not a seal failure,
-  for each request it refuses on an Outage, and its page no longer says that nothing was done.
-  The API's seal backstop now answers the Unverifiable and Outage refusal types as well as a
-  Forged row, with a 409 or a 503 and `Retry-After` in place of the generic 500, and pages and
-  audits the refusal before it answers. See
+- **A Vault transit Outage at an approval request's seal check is audited, and the API answers
+  more seal refusal types.** The approval gate writes an `authority.seal_unavailable` audit row,
+  not a seal failure, each time an Outage refuses its check of a request's seal, its own
+  background reads included, and its page no longer says that nothing was done. The API's seal
+  backstop now also answers the Unverifiable and Outage refusal types that a route lets escape,
+  with a 409 or a 503 and `Retry-After` in place of the generic 500. It logs each such refusal,
+  and pages and audits it at most once per report interval for each row, or, where the refusal
+  names no row, for each route and client address. Limits are in
   [ADR 0217](../docs/adr/0217-an-unverifiable-transit-row-seal-is-denied-like-a-failed-one-and-the-ad-reconciler-ends-sessions-rather-than-holding.md).
   (`BACKLOG #8202`)

@@ -242,13 +242,14 @@ def _seal_refusal(cause: str) -> Exception:
 
 @pytest.mark.parametrize("cause", ["forged", "unverifiable-write", "unverifiable-read", "outage"])
 async def test_the_api_backstop_reports_and_answers_every_seal_refusal_type(
-    engine: Engine, monkeypatch: pytest.MonkeyPatch, cause: str
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, cause: str
 ) -> None:
     """Vault BACKLOG #8202 item 161, ADR 0217 (c) item 3: a seal refusal no route answered reaches
     the API's backstop, which pages and audits it under its own cause before it answers: Forged 409
     with ``main``'s text, Unverifiable 409 with the recovery text, Outage 503 with ``Retry-After``,
-    never the generic 500. A Forged or Unverifiable row is reported once per throttle window; each
-    Outage-refused request writes its own row, and no Outage writes a seal failure."""
+    never the generic 500. Every refusal is logged. The page and the row are throttled per row
+    where the refusal names one, else per route and client address, so a second address is
+    reported on its own; no Outage writes a seal failure."""
     from messagefoundry.auth.service import (
         AUTHORITY_SEAL_FAILED_ACTION,
         AUTHORITY_SEAL_UNVERIFIABLE_ACTION,
@@ -265,14 +266,27 @@ async def test_the_api_backstop_reports_and_answers_every_seal_refusal_type(
     await _add(service, "viewer", Role.VIEWER)
     pages: list[str] = []
     engine.store.seal_pager().arm(lambda subject, _reason: pages.append(subject))
-    async with _client(engine, service) as c:
-        token = (await _login(c, "viewer")).json()["token"]
 
-        async def refused(_user_id: str) -> list[Any]:
-            raise _seal_refusal(cause)
+    async def refused(_user_id: str) -> list[Any]:
+        raise _seal_refusal(cause)
 
-        monkeypatch.setattr(service, "list_sessions", refused)
-        answers = [await c.get("/me/sessions", headers=_auth(token)) for _ in range(2)]
+    caplog.set_level(logging.WARNING, logger="messagefoundry.api.auth_routes")
+    answers = []
+    app = create_app(engine, auth=service)  # one app, so one backstop throttle, for both peers
+    for peer, calls in ((("127.0.0.1", 123), 2), (("127.0.0.2", 124), 1)):
+        transport = httpx.ASGITransport(app=app, client=peer)
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+            token = (await _login(c, "viewer")).json()["token"]
+            monkeypatch.setattr(service, "list_sessions", refused)
+            answers += [await c.get("/me/sessions", headers=_auth(token)) for _ in range(calls)]
+            monkeypatch.undo()
+    logged = [
+        r
+        for r in caplog.records
+        if r.name == "messagefoundry.api.auth_routes" and "/me/sessions" in r.getMessage()
+    ]
+    assert len(logged) == 3  # every refusal is logged, throttled or not
+    assert all((r.levelno == logging.WARNING) == (cause == "forged") for r in logged)
 
     actions = {
         "forged": AUTHORITY_SEAL_FAILED_ACTION,
@@ -295,21 +309,23 @@ async def test_the_api_backstop_reports_and_answers_every_seal_refusal_type(
         if cause == "forged":
             assert "integrity check" in detail
     assert "u-synthetic" not in json.dumps([r.json() for r in answers])
+    # A refusal that names its row is reported once for it; one that names none, once per address.
+    names_row = cause in ("forged", "unverifiable-write")
+    assert len(rows) == (1 if names_row else 2)
+    assert {r["client"] for r in rows} <= {"127.0.0.1", "127.0.0.2"}
+    detail = json.loads(str(rows[0]["detail"]))
+    assert detail["during"] == "api" and detail["route"] == "/me/sessions"
     if cause == "outage":
-        assert len(rows) == 2  # each refused request is audited
-        assert pages == [TRANSIT_OUTAGE_SUBJECT, TRANSIT_OUTAGE_SUBJECT]
+        assert pages == [TRANSIT_OUTAGE_SUBJECT] * 2
         for action in (AUTHORITY_SEAL_FAILED_ACTION, AUTHORITY_SEAL_UNVERIFIABLE_ACTION):
             assert await engine.store.list_audit(action=action, limit=50) == []
     else:
-        assert len(rows) == 1  # throttled per row
-        detail = json.loads(str(rows[0]["detail"]))
-        assert detail["kind"] == "user" and detail["during"] == "api"
-        assert detail["route"] == "/me/sessions"
+        assert detail["kind"] == "user"
         if cause == "unverifiable-read":
-            assert detail["ref"] == ""
-            assert pages == [f"{UNVERIFIABLE_SUBJECT_PREFIX}:*"]
+            assert "user_id" not in detail
+            assert pages == [f"{UNVERIFIABLE_SUBJECT_PREFIX}:*"] * 2
         else:
-            assert detail["ref"] == "u-synthetic"
+            assert detail["user_id"] == "u-synthetic"
         if cause == "unverifiable-write":
             assert len(pages) == 1 and pages[0].startswith(f"{UNVERIFIABLE_SUBJECT_PREFIX}:user:")
         if cause.startswith("unverifiable"):

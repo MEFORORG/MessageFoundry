@@ -3316,10 +3316,12 @@ class ApprovalGate:
     async def _approval_seal_outage(self, approval_id: str) -> None:
         """Report a Vault transit Outage met checking request ``approval_id``'s seal (ADR 0217,
         *The four answers*): a page under the shared ``authority-seal-transit`` subject, then a
-        soft :data:`~messagefoundry.store.row_seal.TRANSIT_OUTAGE_REFUSED_AUDIT_ACTION` row for the
-        refused call (vault BACKLOG #8202 item 146). Neither records a seal failure, so no
-        ``integrity.*`` action is written. The row is not throttled; the WARNING is, as
-        :meth:`_read` throttles a store fault's, since the queue reads on every page load.
+        soft :data:`~messagefoundry.store.row_seal.TRANSIT_OUTAGE_REFUSED_AUDIT_ACTION` row naming
+        the request (vault BACKLOG #8202 item 146), on every check this refuses, the gate's own
+        background reads included. Neither records a seal failure, so no ``integrity.*`` action is
+        written. The row's actor is ``system`` and it carries no client address, since this check
+        is not told who asked. The row is not throttled; the WARNING is, as :meth:`_read`
+        throttles a store fault's, since the queue reads on every page load.
 
         The reason says only that the seal could not be made or checked (ADR 0217 (c) step 4,
         item 145): this check also runs where an operation or a write may already have run, at
