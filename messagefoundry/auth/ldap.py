@@ -1301,9 +1301,10 @@ def _ldap3_call(operation: str) -> Iterator[None]:
     so the session reconciler reads it as referred and alerts (BACKLOG #2538).
     :func:`_is_bind_referral` says how it is told apart, again by origin.
 
-    It closes no socket. Every caller holds the connection it called on and closes it when its
-    block ends: the service bind's caller on any failure (``_service_conn``), and every other
-    through :func:`_released` (BACKLOG #3010, #3017).
+    It closes no socket. Every caller holds the connection it called on and ends it when its
+    block ends: the service bind's caller closes it on any failure (``_service_conn``), and every
+    other caller unbinds it through :func:`_released`, which then closes any socket the unbind
+    left (BACKLOG #3010, #3017).
     """
     import ldap3
 

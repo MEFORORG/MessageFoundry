@@ -53,6 +53,11 @@ this line.**
   they answered 400. The console reads the refusal-versus-defect rule through
   `api.security.is_account_read_refusal`, which replaces `account_read_errors`. A seam change.
   (`BACKLOG #5559`)
+- **A refused federated step-up return says nothing will run once its issue is gone.** The page
+  said an action-bound unlock page would continue whenever the target was one, though a retry
+  continues only while the page's issue is live. It now asks whether it is. The re-auth page also
+  stops counting an issue held by a flow whose own return is still in its callback, which no new
+  re-auth can take. (`BACKLOG #8161`)
 
 ## [0.5.3] — 2026-11-27 — Early Access
 
