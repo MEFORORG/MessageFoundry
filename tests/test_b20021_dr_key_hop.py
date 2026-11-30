@@ -35,13 +35,13 @@ from messagefoundry.store.keyprovider import KeyProviderError
 
 #: How long a blocked fake provider stays blocked from its entry, by default, before it gives up
 #: by itself, so a run of the old code ends instead of hanging the suite. It is a cap, not the
-#: bound a passing hop is held to: that is _LOOP_TURN.
+#: bound a passing hop is held to: that is _GIVE_UP_BOUND.
 _BLOCK = 2.0
 
 #: How long the whole give-up may take, from the call's start until its cancel has been awaited.
 #: The provider is still blocked for all of it, so a hop that holds the loop this long anywhere in
 #: that span, before the resolve starts, after the loop's first turn or on the cancel, fails.
-_LOOP_TURN = 1.0
+_GIVE_UP_BOUND = 1.0
 
 
 class _SlowKeys:
@@ -125,7 +125,7 @@ async def _give_up_once_entered(
     With ``slow``, which the caller releases only after this returns unless the hop releases it
     itself, the provider must still be blocked as the loop wakes on the entry and again once the
     give-up is done: the loop ran while the provider was blocked, and the caller gave up before
-    the provider answered. The whole give-up must also take under ``_LOOP_TURN`` from the call's
+    the provider answered. The whole give-up must also take under ``_GIVE_UP_BOUND`` from the call's
     start, the bound this file held before vault BACKLOG #8639, so a hop that holds the loop that
     long anywhere in it fails. These replaced a count of a ticker task's ticks, which read 0 on a
     loaded runner when the cancel landed before the ticker's first tick, though the resolve was
@@ -145,18 +145,24 @@ async def _give_up_once_entered(
             await task
         took = time.monotonic() - start
         if slow is not None:
-            _fail_unless_blocked(slow, given_up=True, start=start)
-            if took > _LOOP_TURN:
+            # The bound first: a hold long enough to fail it can also outlast the provider's cap,
+            # and the bound names that cause where the blocked read would not.
+            if took > _GIVE_UP_BOUND:
                 pytest.fail(
-                    f"the give-up took {took:.2f}s from the call's start, past {_LOOP_TURN}s, "
-                    "while the provider was blocked: the hop held the loop"
+                    f"the give-up took {took:.3f}s from the call's start, past "
+                    f"{_GIVE_UP_BOUND:.3f}s: the hop held the loop, or the runner stalled it"
                 )
+            _fail_unless_blocked(slow, given_up=True, start=start)
     except BaseException as failure:
         # Reap the task, and keep what the call itself raised beside the failure, not instead.
         task.cancel()
         outcomes: list[object] = await asyncio.gather(task, return_exceptions=True)
         outcome = outcomes[0]
-        if isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
+        if (
+            isinstance(outcome, BaseException)
+            and outcome is not failure
+            and not isinstance(outcome, asyncio.CancelledError)
+        ):
             failure.add_note(f"the call itself raised {outcome!r}")
         raise
     return caught.value
@@ -212,7 +218,7 @@ async def test_the_off_loop_check_fails_a_hop_that_holds_the_loop() -> None:
 
 async def test_the_off_loop_check_fails_a_hop_that_holds_the_loop_on_the_cancel() -> None:
     """A negative control for the bound: a resolve in a thread of its own, after which the loop
-    turns freely until the cancel, which the hop then holds a little past ``_LOOP_TURN`` but
+    turns freely until the cancel, which the hop then holds a little past ``_GIVE_UP_BOUND`` but
     inside the provider's cap, fails it rather than passing."""
     slow = _SlowKeys([])
 
@@ -221,7 +227,7 @@ async def test_the_off_loop_check_fails_a_hop_that_holds_the_loop_on_the_cancel(
         try:
             await asyncio.sleep(_BLOCK)
         except asyncio.CancelledError:
-            time.sleep(_LOOP_TURN + 0.2)
+            time.sleep(_GIVE_UP_BOUND + 0.2)
             raise
 
     try:
