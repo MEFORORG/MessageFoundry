@@ -1588,3 +1588,114 @@ async def test_a_config_whose_helper_sits_beside_it_passes_the_preflight(tmp_pat
     config = _shard_config(tmp_path, "_helper")
     (config / "_helper.py").write_text('NAME = "IB_PREFLIGHT"\n', encoding="utf-8")
     assert await preflight_shard_config(str(config)) is None
+
+
+class _PreflightChild:
+    """A stand-in for the pre-flight's ``asyncio.subprocess.Process``: ``communicate()`` never
+    finishes on its own, and ``wait()`` finishes only once ``kill()`` ran (unless ``exits`` is
+    False, a child a refused kill left running)."""
+
+    def __init__(self, *, kill_raises: BaseException | None = None, exits: bool = True) -> None:
+        self.pid = 4242
+        self.returncode: int | None = None
+        self.kill_raises = kill_raises
+        self.exits = exits
+        self.killed = False
+        self.reaped = False
+        self.communicating = asyncio.Event()
+        self._gone = asyncio.Event()
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+        self.communicating.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    def kill(self) -> None:
+        self.killed = True
+        if self.kill_raises is not None:
+            raise self.kill_raises
+        if self.exits:
+            self.returncode = -9
+            self._gone.set()
+
+    async def wait(self) -> int:
+        await self._gone.wait()
+        self.reaped = True
+        assert self.returncode is not None
+        return self.returncode
+
+
+def _fake_preflight_child(monkeypatch: pytest.MonkeyPatch, child: _PreflightChild) -> None:
+    async def spawn(*_argv: object, **_kwargs: object) -> _PreflightChild:
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_preflight_kills_and_reaps_its_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BACKLOG #6835: a shutdown that cancels the pre-flight while the child is still loading the
+    config ends that child and reaps it, then lets the cancellation through."""
+    child = _PreflightChild()
+    _fake_preflight_child(monkeypatch, child)
+    task = asyncio.create_task(preflight_shard_config("cfg"))
+    await asyncio.wait_for(child.communicating.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5)
+    assert child.killed
+    assert child.reaped
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_preflight_still_kills_and_reaps_its_child(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The control for the arm that already existed: a pre-flight past its budget ends the child,
+    reaps it, and refuses."""
+    child = _PreflightChild()
+    _fake_preflight_child(monkeypatch, child)
+    monkeypatch.setattr(supervisor_mod, "PREFLIGHT_SECONDS", 0.05)
+    refusal = await asyncio.wait_for(preflight_shard_config("cfg"), timeout=5)
+    assert refusal is not None and "did not finish loading" in refusal
+    assert child.killed and child.reaped
+
+
+@pytest.mark.asyncio
+async def test_a_refused_preflight_kill_is_logged_and_the_wait_is_bounded(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A kill the OS refuses leaves a child that never exits. The cancellation still gets through
+    within the bounded wait, and both the refusal and the child left behind are logged."""
+    child = _PreflightChild(kill_raises=PermissionError("refused"), exits=False)
+    _fake_preflight_child(monkeypatch, child)
+    monkeypatch.setattr(supervisor_mod, "_PREFLIGHT_EXIT_WAIT", 0.05)
+    task = asyncio.create_task(preflight_shard_config("cfg"))
+    await asyncio.wait_for(child.communicating.wait(), timeout=5)
+    with caplog.at_level(logging.WARNING, logger=supervisor_mod.__name__):
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+    assert child.killed and not child.reaped
+    assert "could not kill it" in caplog.text
+    assert "left behind" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_preflight_child_already_gone_is_not_an_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A child that exited just as the budget ran out makes ``kill()`` raise
+    ``ProcessLookupError``; the pre-flight still refuses with its own text and logs nothing."""
+    child = _PreflightChild(kill_raises=ProcessLookupError())
+    child.returncode = 0
+    child._gone.set()
+    _fake_preflight_child(monkeypatch, child)
+    monkeypatch.setattr(supervisor_mod, "PREFLIGHT_SECONDS", 0.05)
+    with caplog.at_level(logging.WARNING, logger=supervisor_mod.__name__):
+        refusal = await asyncio.wait_for(preflight_shard_config("cfg"), timeout=5)
+    assert refusal is not None and "did not finish loading" in refusal
+    assert child.reaped
+    assert "pre-flight child" not in caplog.text

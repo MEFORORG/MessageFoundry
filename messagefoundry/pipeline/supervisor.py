@@ -275,6 +275,30 @@ def discover_shard_specs(
 #: The module the pre-flight child runs, and how long (seconds) it may take to load the config.
 _PREFLIGHT_MODULE = _config_preflight.__name__
 PREFLIGHT_SECONDS = 120.0
+#: How long (seconds) an ended pre-flight child is waited for before it is left behind.
+_PREFLIGHT_EXIT_WAIT = 5.0
+
+
+async def _end_preflight_child(process: asyncio.subprocess.Process) -> None:
+    """Kill the pre-flight child and reap it, within :data:`_PREFLIGHT_EXIT_WAIT` seconds.
+
+    A child that has already exited makes ``kill()`` raise :class:`ProcessLookupError`, and a refused
+    kill raises :class:`OSError`; neither replaces the caller's own outcome. The wait is bounded so a
+    child that a refused kill left running cannot hang the supervisor's start or its shutdown."""
+    try:
+        process.kill()
+    except ProcessLookupError:
+        pass
+    except OSError as exc:  # a refusal, or a handle already gone
+        logger.warning("pre-flight child %s: could not kill it (%s)", process.pid, exc)
+    try:
+        await asyncio.wait_for(process.wait(), timeout=_PREFLIGHT_EXIT_WAIT)
+    except TimeoutError:
+        logger.warning(
+            "pre-flight child %s did not exit in %.0fs and is left behind",
+            process.pid,
+            _PREFLIGHT_EXIT_WAIT,
+        )
 
 
 async def preflight_shard_config(config: str) -> str | None:
@@ -296,12 +320,17 @@ async def preflight_shard_config(config: str) -> str | None:
     try:
         _out, err = await asyncio.wait_for(process.communicate(), timeout=PREFLIGHT_SECONDS)
     except TimeoutError:
-        process.kill()
-        await process.wait()
+        await _end_preflight_child(process)
         return (
             f"config {config!r} did not finish loading under an engine shard's import path "
             f"within {PREFLIGHT_SECONDS:g}s; no engine shard was started"
         )
+    except BaseException:
+        # A cancellation (a shutdown signal during the pre-flight) or any other exit from the wait
+        # would otherwise leave the child loading the config with nobody to end or reap it
+        # (BACKLOG #6835).
+        await _end_preflight_child(process)
+        raise
     if process.returncode == 0:
         return None
     lines = [line for line in err.decode("utf-8", "replace").splitlines() if line.strip()]
