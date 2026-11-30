@@ -228,6 +228,28 @@ def test_an_engine_time_rendered_by_log_timestamp_survives() -> None:
     assert redact(f"CRL not in effect until {stamp}") == f"CRL not in effect until {stamp}"
 
 
+@pytest.mark.parametrize(
+    ("when", "expected"),
+    [
+        # Past UTC's range: astimezone raised OverflowError out of the log call.
+        ("0001-01-01T00:00:00+05:00", "01 Jan 0001 00:00:00 +0500"),
+        ("9999-12-31T23:00:00-05:00", "31 Dec 9999 23:00:00 -0500"),
+        # A year under 1000 printed as three digits.
+        ("0999-01-02T00:00:00+00:00", "02 Jan 0999 00:00:00 +0000"),
+        # The ordinary case is unchanged.
+        ("2026-10-06T17:30:00+05:00", "06 Oct 2026 12:30:00 +0000"),
+    ],
+)
+def test_log_timestamp_never_raises_and_pads_the_year(when: str, expected: str) -> None:
+    """BACKLOG #7092: a time near either end of the calendar raised from a log call, and a year
+    under 1000 printed unpadded. Each answer is one no date pattern reads."""
+    from datetime import datetime
+
+    assert redaction.log_timestamp(when) == expected
+    assert redaction.log_timestamp(datetime.fromisoformat(when)) == expected
+    assert redact(f"CRL not in effect until {expected}") == f"CRL not in effect until {expected}"
+
+
 def test_the_json_carve_matches_what_the_json_formatter_writes() -> None:
     """Pins the carve to the real formatter, not to a hand-built line: a change to the key order,
     the separators or the time format makes this fail instead of silently redacting every JSON

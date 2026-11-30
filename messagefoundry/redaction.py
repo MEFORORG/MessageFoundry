@@ -82,6 +82,7 @@ import weakref
 from abc import ABCMeta
 from collections import ChainMap, OrderedDict, UserDict, defaultdict, deque
 from collections.abc import Callable, MappingView
+from contextlib import suppress
 from datetime import UTC, datetime
 from functools import lru_cache
 from itertools import chain, islice
@@ -367,7 +368,11 @@ def log_timestamp(when: datetime | str) -> str:
     CRL takes effect or a certificate expires. This form is one no pattern here reads: the month is a
     word, so no date arm matches, and its only capital is the month's, so no name run can join it to
     what follows (a zone word such as ``UTC`` would). ``when`` may be an ISO string, which is parsed
-    first; one that does not parse is returned as given. A naive time is read as UTC."""
+    first; one that does not parse is returned as given. A naive time is read as UTC.
+
+    The year is four digits, ``0999`` and not ``999`` (BACKLOG #7092). A time UTC cannot hold, one
+    whose offset carries it before year 1 or past year 9999, is shown in its own offset, such as
+    ``01 Jan 0001 00:00:00 +0500``, rather than raise ``OverflowError`` from a log call."""
     if isinstance(when, str):
         try:
             moment = datetime.fromisoformat(when)
@@ -377,8 +382,9 @@ def log_timestamp(when: datetime | str) -> str:
         moment = when
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=UTC)
-    moment = moment.astimezone(UTC)
-    return f"{moment.day:02d} {_MONTHS[moment.month - 1]} {moment.year} {moment:%H:%M:%S} +0000"
+    with suppress(OverflowError):  # past UTC's range: kept in its own offset, which %z shows
+        moment = moment.astimezone(UTC)
+    return f"{moment.day:02d} {_MONTHS[moment.month - 1]} {moment.year:04d} {moment:%H:%M:%S %z}"
 
 
 #: A **dashed US SSN**, ``NNN-NN-NNNN`` (vault BACKLOG #2784). No other pass reads one: it holds no
