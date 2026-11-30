@@ -133,9 +133,9 @@ _BEARER_PREFIX = "Bearer "
 # package stays engine-free, so it must not import transports/ or parsing/ to share a number.
 MAX_RESPONSE_BYTES = 128 * 1024 * 1024
 
-# Reply headers that describe the ON-THE-WIRE framing of a body we have already read and decoded.
-# They must not ride onto the in-memory replacement response: httpx would try to gunzip an
-# already-gunzipped body (Content-Encoding), or advertise a length that is no longer the body's
+# Reply headers that describe the ON-THE-WIRE framing of a body we have already read. They must not
+# ride onto the in-memory replacement response: httpx would decode its body again by any
+# Content-Encoding named (Content-Encoding), or advertise a length that is no longer the body's
 # (Content-Length, Transfer-Encoding). Every other header carries through -- Content-Type, and the
 # X-MFA-Required / X-Step-Up-Required / X-Step-Up-Action / X-Step-Up-Via headers _request reads.
 _FRAMING_HEADERS = frozenset({"content-encoding", "content-length", "transfer-encoding"})
@@ -242,6 +242,33 @@ class StepUpRequired(ApiError):
         self.action = action
 
 
+def _has_encoded_body(response: httpx.Response) -> bool:
+    """Whether ``response`` may carry a content-encoded body (BACKLOG #1577): a ``Content-Encoding``
+    other than ``identity``, on a reply that can have a body at all. A ``HEAD`` reply, a 1xx, 204
+    or 304 status, and a reply whose ``Content-Length`` is zero with no ``Transfer-Encoding`` beside
+    it, have none, so a coding named on one inflates nothing. ``tray/probe.py`` keeps its own copy,
+    so the tray does not import this module and its pydantic models; a test pins the two together.
+
+    The ``Transfer-Encoding`` test is load-bearing. h11 frames a reply by ``Transfer-Encoding``
+    first, so ``Content-Length: 0`` plus ``chunked`` still carries a chunked body, and one small gzip
+    chunk there would inflate past the ceiling unseen. HEAD, 1xx, 204 and 304 need no such test: h11
+    reads no body for them whatever the headers say. The length is read as h11 reads it, digits
+    parsed as a number, so ``00`` is zero too; anything else is not taken as zero. The digits are
+    tested for zero without ``int()``, which raises past 4300 digits. h11 0.15 and later refuses a
+    length past 20 digits before this runs; the guard is for an older h11, or a caller or transport
+    that does not."""
+    if response.request.method == "HEAD" or response.status_code < 200:
+        return False
+    if response.status_code in (204, 304):
+        return False
+    length = response.headers.get("content-length", "").strip()
+    zero_length = length.isascii() and length.isdigit() and not length.strip("0")
+    if zero_length and "transfer-encoding" not in response.headers:
+        return False
+    codings = response.headers.get_list("content-encoding", split_commas=True)
+    return any(c.strip().lower() not in ("", "identity") for c in codings)
+
+
 def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
     """Drain ``streaming`` into memory under ``limit`` bytes and return an in-memory replacement.
 
@@ -251,10 +278,12 @@ def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
     than whatever the responder decided to send. Nothing is silently truncated -- a body at or under
     the bound comes back whole, and a body past it raises :class:`ApiError`.
 
-    **The bound counts DECODED bytes**, because ``iter_bytes`` is where a ``Content-Encoding`` is
-    undone. That is the number that matters: it is what would land in the caller's memory. It does
-    leave a compressed responder able to amplify a single network chunk, which is a smaller and
-    different surface from the unbounded read this closes, and is not addressed here.
+    **No reply is decompressed, so the bound counts bytes off the wire and bytes in memory alike**
+    (BACKLOG #1577). ``_request`` asks for ``Accept-Encoding: identity``, and a reply that carries any
+    other ``Content-Encoding`` is refused here before its body is read: ``iter_bytes`` would undo
+    that encoding a network chunk at a time, so one small compressed chunk could inflate past the
+    ceiling before the running total saw it. The engine's API compresses nothing, so the refusal
+    costs it no reply. With no encoding, ``iter_bytes`` passes the wire bytes through unchanged.
 
     **Why a replacement object rather than the original.** httpx has no public way to hand a
     streaming response a body you read yourself, and reaching into ``_content`` would pin this client
@@ -267,6 +296,22 @@ def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
     pool under the console's repeating background poll, which fails as a hang rather than as an error.
     """
     try:
+        if _has_encoded_body(streaming):
+            # The header's value is not echoed: it is the responder's text, not ours.
+            #
+            # An encoded MFA or step-up 403 is refused here too, so it never prompts. Passing it
+            # through to prompt would not help: the verify or reauth reply that follows crosses
+            # the same proxy, and refusing that one comes after the engine has spent the code and
+            # rotated the session, which signs the client out. Refusing first spends nothing, and
+            # keeps this message, the one that names the proxy. That covers only an encoded 403:
+            # a proxy that passes the 403 plain and encodes only the verify or reauth reply still
+            # reaches the prompt and the sign-out above, and nothing here prevents that case.
+            raise ApiError(
+                "engine reply is content-encoded; this client asks for identity and refuses an "
+                "encoded body, whose decoded size it could not bound. The engine compresses "
+                "nothing, so look for a proxy in front of it that ignores Accept-Encoding: identity",
+                status=streaming.status_code,
+            )
         chunks: list[bytes] = []
         total = 0
         for chunk in streaming.iter_bytes():
@@ -1160,6 +1205,8 @@ class EngineClient:
             # ``request()`` does internally — the auth and follow-redirects client defaults are
             # unchanged.
             request = transport.build_request(method, path, headers=headers, **kw)  # type: ignore[arg-type]
+            # BACKLOG #1577: no compressed reply, so `_buffer_bounded`'s ceiling bounds memory.
+            request.headers["Accept-Encoding"] = "identity"
             resolved_url = str(request.url)
             if len(resolved_url) > MAX_REQUEST_URL_LEN:
                 raise ApiError(

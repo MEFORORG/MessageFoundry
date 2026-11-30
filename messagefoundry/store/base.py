@@ -4122,8 +4122,10 @@ def build_store_cipher(
     cipher. No key configured → the identity cipher (plaintext), exactly like the store.
 
     A ``ValueError`` from the build, a hop refusal included, is raised as a new
-    :class:`StoreCipherConfigError`, which subclasses it: at least a key that is not base64 of 32 bytes, an unknown ``cipher_provider`` and a Transit
-    client setting it refuses. Each comes from the settings or the key provider before the store
+    :class:`StoreCipherConfigError`, which subclasses it: at least a key that is not base64 of 32 bytes and an unknown ``cipher_provider``. A
+    ``ValueError``, ``OSError`` or ``re.error`` from building the Vault client is already a
+    ``KeyProviderError`` for the key provider, and for the Transit cipher unless it is a hop refusal
+    (BACKLOG #3471, #4881). Each comes from the settings or the key provider before the store
     reads a row, so a caller can treat that class as "could not start" where a bare ``ValueError``
     from the open could mean anything (vault BACKLOG #3054, item 8).
 

@@ -60,6 +60,7 @@ from pathlib import Path
 
 import httpx
 
+from messagefoundry.log_backoff import is_emission
 from messagefoundry.tls_sigalgs import narrow_signature_algorithms
 from messagefoundry.tray.config import is_tls_url
 from messagefoundry.tray.state import HealthProbe, UiProbe
@@ -153,11 +154,14 @@ def classify_ui(status_code: int | None) -> UiProbe:
 def _safe_json(body: bytes | None) -> object:
     """Parse ``body`` as JSON, or return ``None`` when it is absent or not JSON.
 
-    ``None`` in means the reply was over :data:`MAX_PROBE_RESPONSE_BYTES` and was discarded unread.
-    ``None`` out is what :func:`classify_health` already reads as "not our ``/health``", so an
-    oversized reply classifies :data:`~messagefoundry.tray.state.HealthProbe.FOREIGN` with no extra
-    branch -- which is the correct answer, not a fallback: the engine's ``/health`` is a few hundred
-    bytes, so whatever sent a megabyte is some other server.
+    ``None`` in means the reply was over :data:`MAX_PROBE_RESPONSE_BYTES`, or content-encoded
+    (BACKLOG #1577), and was discarded unread. ``None`` out is what :func:`classify_health` already
+    reads as "not our ``/health``", so such a reply classifies
+    :data:`~messagefoundry.tray.state.HealthProbe.FOREIGN` with no extra branch. For an oversized
+    reply that is the correct answer, not a fallback: the engine's ``/health`` is a few hundred
+    bytes, so whatever sent a megabyte is some other server. An encoded reply is FOREIGN because
+    the engine compresses nothing; a real engine behind a proxy that ignores ``Accept-Encoding:
+    identity`` would also read FOREIGN, so :func:`_get_bounded` logs a line naming that cause.
     """
     if body is None:
         return None
@@ -165,6 +169,79 @@ def _safe_json(body: bytes | None) -> object:
         return json.loads(body)
     except ValueError:
         return None
+
+
+def _has_encoded_body(response: httpx.Response) -> bool:
+    """Whether ``response`` may carry a content-encoded body (BACKLOG #1577): a ``Content-Encoding``
+    other than ``identity``, on a reply that can have a body at all. A copy of ``apiclient``'s
+    ``_has_encoded_body``, kept so the tray does not import that module and its pydantic models;
+    a test pins the two together. A zero ``Content-Length`` is bodiless only with no
+    ``Transfer-Encoding`` beside it, for the reason the apiclient's copy gives, and is tested
+    without ``int()`` for the reason given there too."""
+    if response.request.method == "HEAD" or response.status_code < 200:
+        return False
+    if response.status_code in (204, 304):
+        return False
+    length = response.headers.get("content-length", "").strip()
+    zero_length = length.isascii() and length.isdigit() and not length.strip("0")
+    if zero_length and "transfer-encoding" not in response.headers:
+        return False
+    codings = response.headers.get_list("content-encoding", split_commas=True)
+    return any(c.strip().lower() not in ("", "identity") for c in codings)
+
+
+def _names_a_coding(response: httpx.Response) -> bool:
+    """Whether ``response`` names a ``Content-Encoding`` other than ``identity``, body or not. It
+    decides only whether a discard run may end; :func:`_has_encoded_body` keeps its own test, so
+    a change here cannot widen what is read and inflated."""
+    codings = response.headers.get_list("content-encoding", split_commas=True)
+    return any(c.strip().lower() not in ("", "identity") for c in codings)
+
+
+#: Encoded replies discarded in the current run, one run per probe path. The poller probes every
+#: few seconds, so a warning per probe would soon rotate the first one out of the small
+#: ``tray.log``; it warns on the 1st, 2nd, 4th, 8th ... discard instead
+#: (:func:`~messagefoundry.log_backoff.is_emission`), with the count, so the first record is never
+#: pushed out by its own repeats. A reply on the same path that names no coding, read whole within
+#: the ceiling, ends that path's run with one line, so a quiet log does not read as both
+#: "recovered" and "still failing". The count is of discards in the run, not consecutive replies:
+#: a reply that neither ends the run nor is discarded falls between two it counts.
+#:
+#: Keyed by path because ``/health`` and ``/ui`` take different routes through a proxy: one that
+#: compresses ``/health``'s JSON passes ``/ui``'s bodiless 303 plain, and a shared run would end
+#: and restart on every tick, warning twice per poll. A bodiless reply that still names a coding
+#: ends nothing, because nothing has shown the proxy stopped encoding; nor does a plain reply whose
+#: read fails or passes the ceiling, because nothing was read. A single path whose replies
+#: alternate between encoded and plain still ends and restarts its run each time. Unlocked: the
+#: poller is the one caller, and a race would cost at most one record.
+_encoded_reply_runs: dict[str, int] = {}
+
+
+def _log_encoded_reply(path: str) -> None:
+    """Log one line naming why a probe reply was discarded (BACKLOG #1577). ``path`` is the probe's
+    own fixed path; the reply's headers and body are the responder's text and are not logged."""
+    run = _encoded_reply_runs.get(path, 0) + 1
+    _encoded_reply_runs[path] = run
+    if is_emission(run):
+        log.warning(
+            "tray probe GET %s: discarded a content-encoded reply unread (%d in this run); the "
+            "engine compresses nothing, so look for a proxy in front of it that ignores "
+            "Accept-Encoding: identity",
+            path,
+            run,
+        )
+
+
+def _end_encoded_run(path: str) -> None:
+    """Close ``path``'s run of encoded discards with one line, once a reply on it that names no
+    coding has been read whole."""
+    run = _encoded_reply_runs.pop(path, 0)
+    if run:
+        log.warning(
+            "tray probe GET %s: replies read without a content coding again, after %d discarded",
+            path,
+            run,
+        )
 
 
 def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
@@ -176,22 +253,33 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
     ``None``; the STATUS is still returned, because it arrived before any of the body did and both
     classifiers are keyed on it.
 
+    The probe asks for ``Accept-Encoding: identity`` and discards, unread, a reply that carries any
+    other ``Content-Encoding``, so nothing is decompressed and the ceiling counts the bytes that
+    land in memory (BACKLOG #1577).
+
     Nothing raises for being too large. A tray probe reports a state, and an oversized reply has a
     correct state to report on both paths (``FOREIGN`` for ``/health``, the status's own verdict for
     ``/ui``). A transport failure still raises ``httpx.HTTPError`` for the callers to map to
     ``DOWN``/``UNKNOWN``, and it can now surface mid-body rather than only at connect.
 
-    The body is drained rather than dropped unread so the connection returns to the pool: the poller
-    runs ``/health`` then ``/ui`` sequentially on one client, and abandoning a socket per probe would
-    force a fresh connect on every tick.
+    A body within the ceiling is drained rather than dropped unread so the connection returns to the
+    pool: the poller runs ``/health`` then ``/ui`` sequentially on one client, and abandoning a
+    socket per probe would force a fresh connect on every tick. An oversized or encoded reply is
+    abandoned instead, and its connection closed.
 
     ``follow_redirects`` is passed explicitly rather than left to the client default. ``/ui`` answers
     ``303``; a followed redirect would turn it into the ``200`` login page and destroy the only
     signal :func:`classify_ui` reads.
     """
-    request = client.build_request("GET", path)
+    # BACKLOG #1577: no compressed reply. `iter_bytes` would undo an encoding a network chunk at a
+    # time, so one small compressed chunk could inflate past the ceiling before the total saw it.
+    request = client.build_request("GET", path, headers={"Accept-Encoding": "identity"})
     response = client.send(request, stream=True, follow_redirects=False)
     try:
+        if _has_encoded_body(response):
+            # Discarded unread, as an oversized body is: the engine compresses nothing.
+            _log_encoded_reply(path)
+            return response.status_code, None
         chunks: list[bytes] = []
         total = 0
         for chunk in response.iter_bytes():
@@ -199,6 +287,8 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
             if total > MAX_PROBE_RESPONSE_BYTES:
                 return response.status_code, None
             chunks.append(chunk)
+        if not _names_a_coding(response):
+            _end_encoded_run(path)
         return response.status_code, b"".join(chunks)
     finally:
         response.close()

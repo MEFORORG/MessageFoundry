@@ -52,12 +52,14 @@ import base64
 import contextlib
 import logging
 import queue
+import re
 import threading
 import time
 import weakref
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal
 
+from messagefoundry.config.tls_policy import InsecureHopRefused
 from messagefoundry.logging_guard import _last_resort
 from messagefoundry.redaction import json_loads_or_refusal
 from messagefoundry.store.crypto import (
@@ -92,6 +94,7 @@ from messagefoundry.store.keyprovider_vault import (
     TRANSIT_KEY_TYPES_DATA,
     TRANSIT_MOUNT,
     _build_client,
+    _client_build_refusal,
     _recorded_refusal,
     _vault_ca_kwargs,
     checked_transit_key_name,
@@ -1642,8 +1645,9 @@ def build_transit_cipher(
     addr, token = store_vault_hop()
     # The CA anchor is read once too, like the address and token, and handed to every thread's own
     # client (BACKLOG #5963). Not everything is: each build still reads the settings object, and
-    # hvac and requests read their own environment (at least proxies) as each client is made.
-    ca_kwargs = _vault_ca_kwargs(addr)
+    # hvac and requests read their own environment (at least proxies) as each client is made. It is
+    # read in the startup build's try below, since resolving it can refuse with a ValueError too.
+    ca_kwargs: dict[str, str] = {}
 
     def build_client() -> Any:
         # One construction for the first client and for each thread's own (BACKLOG #5963), so every
@@ -1659,12 +1663,29 @@ def build_transit_cipher(
             ca_kwargs=ca_kwargs,
         )
 
-    # OUTSIDE the try on purpose. `_build_client` asserts this hop's TLS suites (ADR 0180) and raises
-    # ValueError; the `except Exception` below would relabel that "could not reach a Vault Transit
-    # key", turning a configuration refusal into what reads as a connectivity failure. Fail-closed is
-    # unchanged either way: both paths propagate and the cipher provider refuses to come up.
-    # lazy hvac import; fails closed naming the [vault] extra
-    client = build_client()
+    # OUTSIDE the try below on purpose. `_build_client` asserts this hop's TLS suites (ADR 0180) and
+    # raises ValueError; the `except Exception` below would relabel that "could not reach a Vault
+    # Transit key", turning a configuration refusal into what reads as a connectivity failure.
+    #
+    # Its own try instead, as `VaultKeyProvider.active_key` has (BACKLOG #4881). At least the TLS
+    # suite assertion and the outbound length bound refuse with a bare ValueError, and an OSError or
+    # re.error can come out of the build too; each left here as itself rather than as this module's
+    # fail-closed type. Raised as KeyProviderError, so it still reads as a configuration refusal. A
+    # KeyProviderError from the build (the lazy hvac import's, naming the [vault] extra) is not
+    # caught. Each thread's later build goes through `TransitCipher._thread_client`, which has its
+    # own conversion.
+    refusal: str | None = None
+    try:
+        ca_kwargs.update(_vault_ca_kwargs(addr))
+        client = build_client()
+    except InsecureHopRefused:
+        # Kept as itself: the store-open seam reads a hop refusal by its class to pick its text.
+        raise
+    except (ValueError, OSError, re.error) as exc:
+        refusal = _client_build_refusal(exc, cell=f"[store].cipher_provider={PROVIDER_NAME!r}")
+    if refusal is not None:
+        # Raised outside the handler, so a codec error's bytes do not ride along as context.
+        raise KeyProviderError(refusal)
     try:
         # Startup connectivity + key-existence + key-TYPE check: read the key metadata (no crypto, no
         # secrets). This turns a mis-provisioned Vault into a refuse-to-start rather than a first-write
