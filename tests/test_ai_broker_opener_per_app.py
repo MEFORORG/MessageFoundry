@@ -9,9 +9,9 @@ anchor: two apps with different ``[tls]`` policies evicted each other's opener o
 requests, an app whose anchor stopped narrowing left the old opener held, and the opener outlived
 the app that built it. The route tests drive ``POST /ai/chat`` and read which opener each request
 dialled, or whether a context the route held is still alive; the others build a broker directly
-or read the source and the census. Each failed on its assertion against the code before the fix,
-run with this file's helper modules at their versions before it too. All certificates, CRLs,
-endpoints and keys are synthetic.
+or read the source and the census. Each BACKLOG #5527 test failed on its assertion against the
+code before the fix, run with this file's helper modules at their versions before it too. All
+certificates, CRLs, endpoints and keys are synthetic.
 """
 
 from __future__ import annotations
@@ -87,10 +87,10 @@ class _OneWorker:
     nothing waits for that. The item's task holds the call's arguments and its future the call's
     result: the route's broker build holds the app's opener slot that way, and its chat call the
     broker. A collection that runs before that worker is scheduled again finds the slot, its
-    opener and the context still reachable, so a test asserting they are gone failed at random on
-    a loaded runner, on the event loop's default executor. ``flush`` hands the worker an item
-    that does nothing and waits for it, and taking it rebinds the worker's last item, so the
-    worker holds nothing from before. The worker lives for the whole test, so a holder it keeps
+    opener and the context still reachable, so a test asserting they are gone can fail, on the
+    event loop's default executor. ``flush`` hands the worker an item that does nothing and waits
+    for it, and the worker must pass ``del work_item`` before it takes that item, so it no longer
+    holds an earlier work item. The worker lives for the whole test, so a holder it keeps
     of its own, such as a thread-local, is still seen. A hop that does not go through
     ``asyncio.to_thread``, at least ``loop.run_in_executor`` and Starlette's own thread pool, does
     not run here. The calls still run off the loop, as the route's comment needs."""
@@ -119,23 +119,19 @@ def one_worker() -> Iterator[_OneWorker]:
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(asyncio, "to_thread", worker.to_thread)
         yield worker
-    # Undone before the worker closes, and before the engine fixture's teardown, which hops on
-    # the real to_thread.
+    # Undone before the worker closes, and before the engine fixture's teardown.
     worker.close()
 
 
 class _KeptItems:
-    """Make a pool worker that ran one of the route's AI calls keep that work item, after the
-    call's result is delivered, until it must take new work: a submit to its pool that leaves no
-    room to start another worker, or the pool's shutdown. That is the competing reference behind
-    BACKLOG #8413 at its worst: a worker the OS has not yet rescheduled keeps the item for a
-    moment, a pool with room starts another worker for the next item meanwhile, and this one
-    keeps it until nothing else can take that work.
+    """Make a pool worker that ran one of the route's AI calls keep that work item after the
+    call's result is delivered. A submit to a pool that already has ``max_workers`` threads
+    releases every item kept in that pool, even if an idle worker could take the work; so do the
+    pool's shutdown and ``release``. A submit to a pool with fewer threads releases none.
 
-    Only an item whose call carries an ``AiOpenerSlot`` or an ``AiBroker`` is kept, and the check
-    runs only ``isinstance``, so every other item in the process runs as it does. ``count`` is how
-    many were kept, for a test's control. ``release`` lets every kept item go, for its
-    ``finally``."""
+    Only an item whose call carries an ``AiOpenerSlot`` or an ``AiBroker`` is kept. ``count`` is
+    how many matching items started; it does not show that any was still kept. ``release`` lets
+    every kept item go, for its ``finally``."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.count = 0
@@ -204,7 +200,7 @@ class _KeptItems:
 def _carries_the_route(item: object) -> bool:
     """Whether a work item's call carries the route's opener slot or broker, read through the
     task's callable, arguments and keywords, one ``functools.partial`` deep, and a bound method's
-    instance. Only ``isinstance`` runs, so no argument's own code does."""
+    instance."""
     task = getattr(item, "task", None)
     values: list[object] = list(task) if isinstance(task, tuple) else [task]
     for value in list(values):
@@ -343,14 +339,17 @@ async def test_a_pool_worker_that_keeps_its_last_item_does_not_hold_the_opener(
     body: _Body,
     route_calls: int,
 ) -> None:
-    """BACKLOG #8413: the two tests above, with each pool worker that ran one of the route's calls
-    keeping that item, the app's opener slot or the broker among what it holds, until it is given
-    new work. Red before the fix: the default executor's worker still held the slot or the broker
-    when the test collected, as one a loaded runner had not yet rescheduled did at random."""
+    """BACKLOG #8413: the two bodies above, with each pool worker that ran one of the route's calls
+    keeping that item until a release ``_KeptItems`` names. With the fixture's ``to_thread`` patch
+    off, app-alone is red. stopped-anchor is red only if the default executor has room for another
+    worker, and green if it is already full. With only ``flush`` off, stopped-anchor stays green.
+    The bodies' "held" controls do not test the app's slot here, because a kept item holds the
+    opener too; the two plain tests check it."""
     kept = _KeptItems(monkeypatch)
     try:
         await body(engine, monkeypatch, pki, one_worker)
-        # The control: each of the route's hops, a broker build and a chat per request, was kept.
+        # The control: as many matching items started as the route has hops here. It checks
+        # neither which hops they were nor that any item was still kept.
         assert kept.count == route_calls
     finally:
         kept.release()
