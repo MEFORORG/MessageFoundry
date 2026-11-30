@@ -421,7 +421,10 @@ def scan(
     hatch.toml's.
     """
     if hatch_source is None:
-        hatch_source = str(Path(source).with_name("hatch.toml"))
+        # String surgery rather than Path: it keeps the caller's separators, and a source with no
+        # final name (empty, ".", a root) still gets a label instead of a ValueError.
+        head = source[: max(source.rfind("/"), source.rfind("\\")) + 1]
+        hatch_source = f"{head}hatch.toml"
     declared: dict[str, str] = {}
     bad: list[Finding] = []
     for part in _scan_parts(

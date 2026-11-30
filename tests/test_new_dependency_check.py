@@ -1305,17 +1305,46 @@ def test_a_hatch_toml_metadata_table_is_named_by_the_hatch_toml() -> None:
     ], findings
 
 
+@pytest.mark.parametrize(
+    ("source", "hatch_source"),
+    [
+        ("a/b/pyproject.toml", "a/b/hatch.toml"),
+        ("a\\b\\pyproject.toml", "a\\b\\hatch.toml"),
+        ("dir/", "dir/hatch.toml"),
+        ("", "hatch.toml"),
+        (".", "hatch.toml"),
+    ],
+)
+def test_the_default_hatch_source_keeps_the_callers_spelling(
+    source: str, hatch_source: str
+) -> None:
+    """The default label is the hatch.toml beside ``source``, spelled with the caller's separators,
+    and a source with no final name still scans rather than raising."""
+    assert _gate.scan("", source=source, hatch_toml_text="[build.hooks.custom]\n")[1] == [
+        Finding(
+            f"{hatch_source} [build.hooks].custom",
+            "in-tree build hook",
+            "an in-tree hatch hook can return build requirements from code this gate never reads. "
+            "Use a published hook plugin named in [build-system].requires.",
+        )
+    ]
+    assert _gate.unnameable_entries('[project]\ndependencies = ["x>=1"]\n', source=source) == []
+
+
 def test_a_hatch_toml_shared_by_two_pyprojects_is_reported_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Two --pyproject files in one directory share its hatch.toml. Each pyproject's scan still
-    merges it, but its own findings are reported once, as the shared uv.toml's are."""
+    merges it, so the second pyproject's own ``[tool.hatch.build]``, which the hatch.toml replaces,
+    is not refused; and the hatch.toml's findings are reported once, as the shared uv.toml's are."""
     first = tmp_path / "pyproject.toml"
     second = tmp_path / "other.toml"
-    for project in (first, second):
-        project.write_text(
-            '[project]\nname = "x"\ndependencies = ["fastapi>=0.100"]\n', encoding="utf-8"
-        )
+    first.write_text('[project]\nname = "x"\ndependencies = ["fastapi>=0.100"]\n', encoding="utf-8")
+    second.write_text(
+        '[project]\nname = "x"\ndependencies = ["fastapi>=0.100"]\n'
+        "[tool.hatch.build.targets.custom]\n",
+        encoding="utf-8",
+    )
     hatch_toml = tmp_path / "hatch.toml"
     hatch_toml.write_text("[build.hooks.custom]\n", encoding="utf-8")
     _stub_registry(monkeypatch)
