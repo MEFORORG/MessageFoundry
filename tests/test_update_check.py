@@ -6,15 +6,24 @@ the version comparator, that the alert fires only on drift, and the [update_chec
 from __future__ import annotations
 
 import asyncio
+import errno
+import logging
+import math
+import threading
+from importlib import metadata
+from pathlib import Path
 
 import pytest
 
 from messagefoundry.config.settings import UpdateCheckSettings
+from messagefoundry.pipeline import update_check as update_check_mod
 from messagefoundry.pipeline.alerts import LoggingAlertSink
 from messagefoundry.pipeline.update_check import (
     UpdateCheckRunner,
     compare_versions,
+    installed_pinned_version,
 )
+from tests._refusal_log_capture import until
 
 
 class _RecordingSink(LoggingAlertSink):
@@ -126,8 +135,15 @@ def test_settings_bad_mode_rejected() -> None:
 
 
 def test_settings_bad_interval_rejected() -> None:
-    with pytest.raises(ValueError, match="must be > 0"):
+    with pytest.raises(ValueError, match="finite number > 0"):
         UpdateCheckSettings(check_interval_seconds=0)
+
+
+@pytest.mark.parametrize("interval", [math.nan, math.inf])
+def test_settings_non_finite_interval_rejected(interval: float) -> None:
+    # Vault BACKLOG #6836: NaN passed the ``<= 0`` test; cert_monitor's validator already refuses it.
+    with pytest.raises(ValueError, match="finite number > 0"):
+        UpdateCheckSettings(check_interval_seconds=interval)
 
 
 def test_update_available_in_alert_event_types() -> None:
@@ -192,9 +208,99 @@ async def test_start_runs_immediate_pass_then_stops() -> None:
     )
     runner.start()
     try:
-        # start() runs one immediate pass so /status has a result without waiting the interval.
+        # The first pass runs at once in the task, so /status has a result without waiting the
+        # interval.
+        await until(lambda: runner.latest is not None, "the first pass")
         assert runner.latest is not None
         assert runner.latest.update_available is True
         assert sink.calls == [("messagefoundry", "0.2.9", "0.3.0")]
+    finally:
+        await runner.stop()
+
+
+# --- vault BACKLOG #6836: an unreadable install never fails engine start ------------------------
+
+
+def _install_probe_distribution(root: Path, metadata_body: bytes) -> None:
+    dist_info = root / "mefor_probe_6836-1.0.dist-info"
+    dist_info.mkdir()
+    (dist_info / "METADATA").write_bytes(metadata_body)
+
+
+def test_metadata_that_is_not_utf8_reads_as_no_pinned_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Measured on 3.14: importlib.metadata raises UnicodeDecodeError for a METADATA file that is
+    not UTF-8, because its read suppresses only some errors."""
+    _install_probe_distribution(
+        tmp_path, b"Metadata-Version: 2.1\nName: mefor-probe-6836\nVersion: 1.0\nSummary: \xff\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(update_check_mod, "PACKAGE_NAME", "mefor-probe-6836")
+    with caplog.at_level(logging.WARNING, logger=update_check_mod.__name__):
+        assert installed_pinned_version() is None
+    assert "could not read the installed version metadata" in caplog.text
+
+
+def test_metadata_with_no_version_reads_as_no_pinned_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Measured on 3.14: metadata.version returns None, not a string, when METADATA names no
+    Version, and the diff would then fail on it."""
+    _install_probe_distribution(tmp_path, b"Metadata-Version: 2.1\nName: mefor-probe-6836\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(update_check_mod, "PACKAGE_NAME", "mefor-probe-6836")
+    assert installed_pinned_version() is None
+
+
+def test_an_os_error_reading_metadata_reads_as_no_pinned_version(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _unreadable(_name: str) -> str:
+        raise OSError(errno.EIO, "I/O error")
+
+    monkeypatch.setattr(metadata, "version", _unreadable)
+    assert installed_pinned_version() is None
+
+
+async def test_a_failing_pinned_source_does_not_fail_start(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Engine.start calls start(); a pass that raises is logged by the loop, never raised there."""
+
+    def _broken() -> str | None:
+        raise RuntimeError("metadata unreadable")
+
+    runner = UpdateCheckRunner(
+        UpdateCheckSettings(check_interval_seconds=3600.0),
+        current_version="0.2.9",
+        pinned_source=_broken,
+    )
+    with caplog.at_level(logging.ERROR, logger=update_check_mod.__name__):
+        runner.start()
+        try:
+            await until(lambda: "update check failed" in caplog.text, "the logged failure")
+            assert runner.latest is None
+        finally:
+            await runner.stop()
+
+
+async def test_the_metadata_read_runs_off_the_event_loop_thread() -> None:
+    loop_thread = threading.get_ident()
+    read_on: list[int] = []
+
+    def _pinned() -> str | None:
+        read_on.append(threading.get_ident())
+        return "0.3.0"
+
+    runner = UpdateCheckRunner(
+        UpdateCheckSettings(check_interval_seconds=3600.0),
+        current_version="0.2.9",
+        pinned_source=_pinned,
+    )
+    runner.start()
+    try:
+        await until(lambda: runner.latest is not None, "the first pass")
+        assert read_on and all(ident != loop_thread for ident in read_on)
     finally:
         await runner.stop()

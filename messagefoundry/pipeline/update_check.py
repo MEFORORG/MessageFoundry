@@ -99,11 +99,27 @@ def installed_pinned_version() -> str | None:
     """The version this install pins, from the installed distribution metadata (zero egress).
 
     Returns ``None`` in a source/checkout run where ``messagefoundry`` isn't installed as a distribution
-    (no metadata) — the diff then reports ``update_available=False`` (nothing to compare against)."""
+    (no metadata) — the diff then reports ``update_available=False`` (nothing to compare against).
+
+    Also ``None``, with a warning, when the metadata cannot be read: ``importlib.metadata`` suppresses
+    only some read errors, so another ``OSError``, or a METADATA file that is not UTF-8
+    (``UnicodeDecodeError``, a ``ValueError``), escapes it; and a METADATA file with no ``Version``
+    gives ``None`` despite the annotation, with a DeprecationWarning saying it will become a
+    ``KeyError`` (vault BACKLOG #6836). A version diff must never fail because of the install it
+    reads."""
     try:
-        return metadata.version(PACKAGE_NAME)
+        pinned: object = metadata.version(PACKAGE_NAME)
     except metadata.PackageNotFoundError:
         return None
+    except (OSError, ValueError) as exc:
+        log.warning("update check: could not read the installed version metadata (%s)", exc)
+        return None
+    except KeyError:  # a missing Version, once importlib.metadata stops returning None for it
+        pinned = None
+    if not isinstance(pinned, str):
+        log.warning("update check: the installed version metadata names no version")
+        return None
+    return pinned
 
 
 class UpdateCheckRunner:
@@ -155,8 +171,9 @@ class UpdateCheckRunner:
             log.debug("update check disabled ([update_check].enabled=false); not starting")
             return
         self._stop.clear()
-        # Run one pass immediately so /status has a result without waiting a full interval.
-        self.run_once()
+        # The first pass runs at once inside the task, so /status has a result without waiting a full
+        # interval, and the metadata read is neither on the event loop nor able to fail engine start
+        # (vault BACKLOG #6836).
         self._task = asyncio.create_task(self._run())
         log.info(
             "update check enabled (no-network local diff; every %gs)",
@@ -176,16 +193,17 @@ class UpdateCheckRunner:
                 pass
 
     async def _run(self) -> None:
-        # One isolated pass per interval; an error in a pass is logged and the loop continues (a version
-        # diff must never take the engine down). Cooperatively cancellable via _stop.
+        # One isolated pass at once, then one per interval; an error in a pass is logged and the loop
+        # continues (a version diff must never take the engine down). Cooperatively cancellable via
+        # _stop.
         while not self._stop.is_set():
-            await self._sleep(self._settings.check_interval_seconds)
-            if self._stop.is_set():
-                break
             try:
-                self.run_once()
+                # The metadata read scans the import path's directories, so it runs in a thread; the
+                # result and the alert are handled back on the loop.
+                self._apply(await asyncio.to_thread(self._pinned_source))
             except Exception:
                 log.exception("update check failed; will retry next interval")
+            await self._sleep(self._settings.check_interval_seconds)
 
     async def _sleep(self, delay: float) -> None:
         """Sleep up to ``delay``, waking immediately on stop (so shutdown isn't held by the interval)."""
@@ -201,7 +219,10 @@ class UpdateCheckRunner:
         store the result for ``/status``, and emit a single ``update_available`` alert when the running
         build is older. Synchronous (metadata read only — no I/O that blocks meaningfully) and pure of
         side effects beyond the (best-effort) alert + the stored result. Never raises on a sink error."""
-        pinned = self._pinned_source()
+        return self._apply(self._pinned_source())
+
+    def _apply(self, pinned: str | None) -> UpdateCheckResult:
+        """Diff the running version against ``pinned``, store the result, and alert on drift."""
         update_available = pinned is not None and (
             compare_versions(self._current_version, pinned) < 0
         )
