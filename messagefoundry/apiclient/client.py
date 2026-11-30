@@ -254,8 +254,9 @@ def _has_encoded_body(response: httpx.Response) -> bool:
     chunk there would inflate past the ceiling unseen. HEAD, 1xx, 204 and 304 need no such test: h11
     reads no body for them whatever the headers say. The length is read as h11 reads it, digits
     parsed as a number, so ``00`` is zero too; anything else is not taken as zero. The digits are
-    tested for zero without ``int()``, which raises past 4300 digits. h11 itself refuses a length
-    past 20 digits before this runs, so that guard is for a caller or transport that does not."""
+    tested for zero without ``int()``, which raises past 4300 digits. h11 0.15 and later refuses a
+    length past 20 digits before this runs; the guard is for an older h11, or a caller or transport
+    that does not."""
     if response.request.method == "HEAD" or response.status_code < 200:
         return False
     if response.status_code in (204, 304):

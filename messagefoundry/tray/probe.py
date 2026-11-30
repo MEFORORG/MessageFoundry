@@ -186,11 +186,14 @@ def _has_encoded_body(response: httpx.Response) -> bool:
     zero_length = length.isascii() and length.isdigit() and not length.strip("0")
     if zero_length and "transfer-encoding" not in response.headers:
         return False
-    return _names_a_coding(response)
+    codings = response.headers.get_list("content-encoding", split_commas=True)
+    return any(c.strip().lower() not in ("", "identity") for c in codings)
 
 
 def _names_a_coding(response: httpx.Response) -> bool:
-    """Whether ``response`` names a ``Content-Encoding`` other than ``identity``, body or not."""
+    """Whether ``response`` names a ``Content-Encoding`` other than ``identity``, body or not. It
+    decides only whether a discard run may end; :func:`_has_encoded_body` keeps its own test, so
+    a change here cannot widen what is read and inflated."""
     codings = response.headers.get_list("content-encoding", split_commas=True)
     return any(c.strip().lower() not in ("", "identity") for c in codings)
 

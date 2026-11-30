@@ -14,6 +14,7 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import sys
 from collections.abc import Iterator
 
 import httpx
@@ -188,6 +189,32 @@ def test_apiclient_still_reads_an_identity_reply(
     assert stream.closed
 
 
+class _ByPath(httpx.BaseTransport):
+    """Answers each path from ``replies``: ``(status, headers, body)``, which a test may change
+    between ticks. A fresh stream per request, as a real server sends."""
+
+    def __init__(self, replies: dict[str, tuple[int, dict[str, str], bytes]]) -> None:
+        self.replies = replies
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        status, headers, body = self.replies[request.url.path]
+        return httpx.Response(status, headers=headers, content=body)
+
+
+_GZIPPED_HEALTH = (200, {"content-type": "application/json", "content-encoding": "gzip"}, _BOMB)
+_PLAIN_HEALTH = (200, {"content-type": "application/json"}, json.dumps(_HEALTH).encode())
+_PLAIN_UI_303 = (303, {"location": "/ui/login", "content-length": "0"}, b"")
+_GZIPPED_UI = (200, {"content-type": "text/html", "content-encoding": "gzip"}, _BOMB)
+
+
+def _discard_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "messagefoundry.tray.probe"]
+
+
+def _run_counts(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [line.split("unread ")[1].split(";")[0] for line in _discard_lines(caplog)]
+
+
 @pytest.mark.parametrize(
     ("method", "status", "encoding", "expected"),
     [
@@ -232,8 +259,15 @@ def test_the_two_encoded_body_tests_agree(
     reply = httpx.Response(
         status, headers=headers, request=httpx.Request(method, "http://127.0.0.1:8765/x")
     )
-    assert client_module._has_encoded_body(reply) is expected
-    assert probe_module._has_encoded_body(reply) is expected
+    # Pin int()'s default digit limit, so the long-length cases tell int() from the fix even under
+    # PYTHONINTMAXSTRDIGITS=0 or a test that lifted the limit.
+    limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    try:
+        assert client_module._has_encoded_body(reply) is expected
+        assert probe_module._has_encoded_body(reply) is expected
+    finally:
+        sys.set_int_max_str_digits(limit)
 
 
 def test_tray_probe_discards_a_compressed_reply_unread(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -297,32 +331,6 @@ def test_tray_probe_still_reads_an_identity_reply(monkeypatch: pytest.MonkeyPatc
     assert stream.closed
 
 
-class _ByPath(httpx.BaseTransport):
-    """Answers each path from ``replies``: ``(status, headers, body)``, which a test may change
-    between ticks. A fresh stream per request, as a real server sends."""
-
-    def __init__(self, replies: dict[str, tuple[int, dict[str, str], bytes]]) -> None:
-        self.replies = replies
-
-    def handle_request(self, request: httpx.Request) -> httpx.Response:
-        status, headers, body = self.replies[request.url.path]
-        return httpx.Response(status, headers=headers, content=body)
-
-
-_GZIPPED_HEALTH = (200, {"content-type": "application/json", "content-encoding": "gzip"}, _BOMB)
-_PLAIN_HEALTH = (200, {"content-type": "application/json"}, json.dumps(_HEALTH).encode())
-_PLAIN_UI_303 = (303, {"location": "/ui/login", "content-length": "0"}, b"")
-_GZIPPED_UI = (200, {"content-type": "text/html", "content-encoding": "gzip"}, _BOMB)
-
-
-def _discard_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [r.getMessage() for r in caplog.records if r.name == "messagefoundry.tray.probe"]
-
-
-def _run_counts(caplog: pytest.LogCaptureFixture) -> list[str]:
-    return [line.split("unread ")[1].split(";")[0] for line in _discard_lines(caplog)]
-
-
 @pytest.mark.parametrize("encoded", ["/health", "/ui"])
 def test_a_plain_reply_on_one_path_does_not_end_the_other_paths_run(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, encoded: str
@@ -334,7 +342,7 @@ def test_a_plain_reply_on_one_path_does_not_end_the_other_paths_run(
     only, under the encoded path's name. Then a genuine recovery on that path ends its run with
     one line, and the next discard warns again from one (U3)."""
     monkeypatch.setattr(probe_module, "MAX_PROBE_RESPONSE_BYTES", _CEILING)
-    monkeypatch.setattr(probe_module, "_encoded_reply_runs", {}, raising=False)
+    monkeypatch.setattr(probe_module, "_encoded_reply_runs", {})
     plain = {"/health": _PLAIN_HEALTH, "/ui": _PLAIN_UI_303}
     gzipped = {"/health": _GZIPPED_HEALTH, "/ui": _GZIPPED_UI}
     transport = _ByPath({**plain, encoded: gzipped[encoded]})
@@ -379,7 +387,7 @@ def test_a_plain_reply_too_large_to_read_does_not_end_the_run(
     """A plain reply past the ceiling is discarded unread too, so it shows nothing recovered and
     writes no recovery line; the run goes on counting from where it was."""
     monkeypatch.setattr(probe_module, "MAX_PROBE_RESPONSE_BYTES", _CEILING)
-    monkeypatch.setattr(probe_module, "_encoded_reply_runs", {}, raising=False)
+    monkeypatch.setattr(probe_module, "_encoded_reply_runs", {})
     oversized = (200, {"content-type": "application/json"}, b" " * (_CEILING + 1))
     transport = _ByPath({"/health": _GZIPPED_HEALTH})
     with (
@@ -403,7 +411,7 @@ def test_a_bodiless_reply_that_names_a_coding_does_not_end_the_run(
     whether the proxy stopped encoding, so it ends no run and writes no recovery line. The run
     goes on counting: the next discard is the 3rd, which the backoff holds back."""
     monkeypatch.setattr(probe_module, "MAX_PROBE_RESPONSE_BYTES", _CEILING)
-    monkeypatch.setattr(probe_module, "_encoded_reply_runs", {}, raising=False)
+    monkeypatch.setattr(probe_module, "_encoded_reply_runs", {})
     empty_gzip = (200, {"content-encoding": "gzip", "content-length": "0"}, b"")
     transport = _ByPath({"/health": _GZIPPED_HEALTH})
     with (
