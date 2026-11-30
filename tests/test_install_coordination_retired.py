@@ -357,7 +357,9 @@ def _mail_watch_default(param: str) -> int:
         check=False,
     )
     assert proc.returncode == 0, (param, proc.returncode, proc.stdout, proc.stderr)
-    kind, value = proc.stdout.split()
+    printed = proc.stdout.split()
+    assert len(printed) == 2, f"expected '<type> <default>' for ${param}, got {proc.stdout!r}"
+    kind, value = printed
     assert kind == "int", f"{WATCH_REL} declares ${param} as {kind}, not [int]"
     return int(value)
 
@@ -367,12 +369,13 @@ def test_an_opt_in_row_installs_a_wait_of_hours_inside_its_own_timeout(
     tmp_path: Path, event: str
 ) -> None:
     """The installed wait is at least three hours and at least 300 s under its timeout. This checks
-    settings only; no run has shown a watcher living past 1200 s. The wait is the number after
-    -MaxWaitSeconds in the command a real install writes into a synthetic settings file, and the
-    timeout is the row's own Timeout in $WIRING, which the written entry must carry unchanged. So a
-    change to the row, to the margin the shim subtracts, or to how the shim passes the wait is seen
-    here. Three hours is the floor for a session idle for hours (ADR 0161, MEASURED note); the 300 s
-    keeps the watcher ending on its own before Claude Code's timeout could kill it.
+    settings only; no run has shown a watcher living past 1200 s. The wait is the -MaxWaitSeconds
+    argument of the script call (``& $s``) in the command a real install writes into a synthetic
+    settings file, and the timeout is the row's own Timeout in $WIRING, which the written entry must
+    carry unchanged. So a change to the row, to the margin the shim subtracts, or to how the shim
+    passes the wait to the script is seen here. ADR 0161's MEASURED note records why the window is
+    hours and the row's four; three hours is this test's floor under that, not a number the ADR
+    states. The 300 s keeps the watcher ending on its own before Claude Code's timeout could kill it.
     """
     rows = [row for ev, row in _opt_in_rows() if ev == event]
     assert len(rows) == 1, (event, rows)
@@ -383,8 +386,10 @@ def test_an_opt_in_row_installs_a_wait_of_hours_inside_its_own_timeout(
     assert rc == 0, out
     (entry,) = _urgent_entries(_load(settings), event)
     assert entry.get("timeout") == row_timeout, (event, entry.get("timeout"), row_timeout)
-    passed = re.findall(r"-MaxWaitSeconds\s+(\d+)\b", str(entry["command"]))
-    assert len(passed) == 1, f"{event}: expected one -MaxWaitSeconds in {entry['command']!r}"
+    command = str(entry["command"])
+    assert command.count("-MaxWaitSeconds") == 1, f"{event}: {command!r}"
+    passed = re.findall(r"&\s*\$s\s+-MaxWaitSeconds\s+(\d+)\s*;", command)
+    assert len(passed) == 1, f"{event}: the script call passes no wait in {command!r}"
     wait = int(passed[0])
 
     assert wait >= 3 * 60 * 60, f"{event}: {wait} s does not span three hours"
@@ -396,12 +401,14 @@ def test_an_opt_in_row_installs_a_wait_of_hours_inside_its_own_timeout(
 def test_the_scripts_own_default_wait_ends_before_every_installed_timeout() -> None:
     """An entry written before the installer passed -MaxWaitSeconds runs mail-watch.ps1's default.
 
-    Such an entry keeps the timeout it was installed with until the installer runs on its root again,
-    so the default has to end at least 300 s before every timeout a mail-watch row was ever installed
-    with, or Claude Code kills that watcher at its timeout and a watcher killed there looks like one
-    that found nothing. The timeouts are every mail-watch row's Timeout in today's $WIRING, plus the
-    retired row's 1200 s, which ADR 0161 records roots were installed with. The 1200 s is the
-    smallest and the binding one.
+    Such an entry keeps the timeout it was installed with until a run replaces or strips it: an
+    ordinary install strips a retired-row entry, but leaves an opt-in entry as found until
+    ``-Script mail-watch`` or an uninstall runs there. So the default has to end at least 300 s before
+    every timeout a mail-watch row was installed with, or Claude Code kills that watcher at its
+    timeout and a watcher killed there looks like one that found nothing. The timeouts checked are at
+    least every mail-watch row's Timeout in today's $WIRING and the retired row's 1200 s, which ADR
+    0161 records roots were installed with; a timeout only an older installer shipped is checked only
+    if it is the 1200 s. Of those checked, the 1200 s is the one that binds.
     """
     rows = _watch_rows()
     assert len(rows) == 3, "positive control: the retired row and both opt-in rows parsed"
