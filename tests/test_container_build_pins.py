@@ -59,6 +59,14 @@ _COPY_FROM = re.compile(r"^COPY\s.*--from=(\S+)", re.IGNORECASE)
 #: reference gives Dependabot nothing to track, so the pin would freeze the base image.
 _PINNED = re.compile(r"^[^@\s$]+:[^@/:\s$]+@sha256:[0-9a-f]{64}$")
 _PIP_INSTALL = re.compile(r"\bpip3?(?:\.\d+)?\s+install\b")
+_LEADING_FLAG = re.compile(r"--\S+\s+")
+
+
+def _after_flags(body: str) -> str:
+    """``body`` without the ``--flag`` words that start it. One flag a match, so it stays linear."""
+    while (flag := _LEADING_FLAG.match(body)) is not None:
+        body = body[flag.end() :]
+    return body
 
 
 def _instructions(text: str) -> list[str]:
@@ -109,7 +117,7 @@ def _run_commands(instruction: str) -> list[str]:
     """The shell commands of one RUN, split at each shell separator; none for any other instruction."""
     if not re.match(r"RUN\s", instruction, re.IGNORECASE):
         return []
-    body = re.sub(r"^(?:--\S+\s+)*", "", instruction[3:].strip())
+    body = _after_flags(instruction[3:].strip())
     # A body that is not JSON is shell form beginning with the `[` test command.
     if body.startswith("["):
         with contextlib.suppress(json.JSONDecodeError):
@@ -262,19 +270,45 @@ _APT_CONFIG_PATH = re.compile(
     r"|/etc/apt/keyrings|/usr/share/keyrings)(?:/[^\s\"';|&)\]]*)?(?![\w.\-])"
 )
 #: `apt-key add` writes this keyring, whatever key file it names, unless --keyring names another.
-_APT_KEY_ADD = re.compile(r"\bapt-key\s+(?:\S+\s+)*?add(?=\s|$)")
+_APT_KEY_ADD = re.compile(r"\bapt-key\s(?:.*\s)?add(?=\s|$)", re.DOTALL)
 _APT_KEY_RING = "/etc/apt/trusted.gpg"
 #: An apt command that reads the configured repos: the verb is the first word after its options.
 #: purge, remove, autoremove and clean read none.
-_APT_READS = re.compile(
-    r"\bapt(?:-get)?\s+(?:-[oct]\s+\S+\s+|-\S+\s+)*"
-    r"(?:update|install|reinstall|upgrade|dist-upgrade|full-upgrade|build-dep|source|download"
-    r"|satisfy)(?=\s|$)"
+_APT_CALL = re.compile(r"\bapt(?:-get)?\s+")
+_APT_READ_VERBS = frozenset(
+    [
+        "update",
+        "install",
+        "reinstall",
+        "upgrade",
+        "dist-upgrade",
+        "full-upgrade",
+        "build-dep",
+        "source",
+        "download",
+        "satisfy",
+    ]
 )
+#: The apt options whose value can be the next word.
+_APT_VALUED_OPTIONS = frozenset({"-o", "-c", "-t"})
 _RM = re.compile(r"rm\s")
 #: A Dockerfile heredoc ends its instruction's first line, so what this parser sees after it is not
 #: what BuildKit runs. Such a RUN is refused rather than read.
 _HEREDOC = re.compile(r"<<-?\s*['\"]?\w")
+
+
+def _reads_apt_repos(command: str) -> bool:
+    """Whether a command runs an apt verb that reads the configured repos, options skipped."""
+    for call in _APT_CALL.finditer(command):
+        previous = ""
+        for word in command[call.end() :].split():
+            if word in _APT_READ_VERBS:
+                return True
+            is_option = len(word) > 1 and word.startswith("-")
+            if not is_option and previous not in _APT_VALUED_OPTIONS:
+                break
+            previous = word
+    return False
 
 
 def _apt_paths_written(command: str) -> list[str]:
@@ -291,7 +325,7 @@ def _copy_destination(instruction: str) -> str | None:
     """Where a COPY or ADD writes; None for any other instruction."""
     if not re.match(r"(?:COPY|ADD)\s", instruction, re.IGNORECASE):
         return None
-    body = re.sub(r"^(?:--\S+\s+)*", "", instruction.split(None, 1)[1])
+    body = _after_flags(instruction.split(None, 1)[1])
     if body.startswith("["):
         with contextlib.suppress(ValueError):
             parsed = json.loads(body)
@@ -324,7 +358,7 @@ def _apt_config(text: str) -> tuple[list[str], list[str]]:
         if commands and _HEREDOC.search(line):
             left.append(f"a heredoc RUN this check cannot read: {line!r}")
             continue
-        last_read = max((i for i, c in enumerate(commands) if _APT_READS.search(c)), default=-1)
+        last_read = max((i for i, c in enumerate(commands) if _reads_apt_repos(c)), default=-1)
         for i, command in enumerate(commands):
             for path in _apt_paths_written(command):
                 written.append(path)
@@ -426,6 +460,22 @@ def test_no_image_keeps_a_configured_third_party_apt_repo() -> None:
         f"{left} outlive the RUN that writes them. Remove each with rm in the same RUN, after its "
         f"last apt-get update or install, so the image keeps no configured repo (BACKLOG #6181)."
     )
+
+
+def test_which_apt_commands_count_as_reads() -> None:
+    """The old expression's matches grew exponentially on repeated ``-c`` (CodeQL ``py/redos``).
+
+    These cases pin which commands count as reads.
+    """
+    assert not _reads_apt_repos("apt " + "-c " * 5000 + "x")
+    for read in (
+        "apt-get -o Dpkg::Use-Pty=0 -y install x",
+        "apt -t stable update",
+        "apt-get -c -c update",
+    ):
+        assert _reads_apt_repos(read), read
+    for other in ("apt-get clean", "apt-get foo install x", "apt-get -y foo update"):
+        assert not _reads_apt_repos(other), other
 
 
 _STORE_DIR = "/var/lib/mefor"
