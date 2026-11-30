@@ -670,6 +670,45 @@ The first ruling was given in session on 2026-10-08, after adversarial review, a
 the rulings file there, `docs/security/ASVS-OWNER-RULINGS-2026-10-08-BATCH206.md`. As in §1.1a, this document records the rule and deliberately not a
 list of the cells it moves.
 
+### 3.2 What a partial re-read's layer says (owner ruling, 2026-11-29)
+
+The approvals, and which lines are the seat's reading, are recorded in the vault's
+`docs/security/ASVS-OWNER-RULINGS-2026-11-30-METHOD-3-2.md`.
+
+A partial re-read's dated layer holds at least these parts, in this order:
+
+1. **Scope.** The layer's date, the engine ref the pass read at, and what it read, by path and
+   symbol.
+2. **Not read.** The limbs and grounds carried forward unread.
+3. **Verdict effect.** Set, held or stands, by §3.1's test, where changing what any ground means
+   holds the verdict.
+4. **Stamps and reviewer.** `reviewed_by` moves if, and only if, part 3 says set or held (§3.1).
+   Whether a full read is now owed.
+5. **Grounds changed.** For each ground added or changed, what the cell now says about it, in one
+   or more sentences of at most 40 words each. A ground whose conditions need more is split, and
+   each sentence sits beside its own evidence (§3); never drop a condition. Where the ground rests
+   on engine text, an anchor on the code, configuration, test or §1.1c documentation it
+   describes, never a code comment or a docstring §1.1c does not count. Where it rests on a
+   ruling, ASVS text or a measurement, a citation to it. A ground of absence takes an absence
+   claim with its positive control. A dropped ground gets one sentence of at most 40 words saying
+   why.
+6. **Anchors** repaired, added or removed, each with its reason.
+
+**Nothing else in the layer restates what a control does.**
+
+**If the engine moves mid-pass.** If the engine changes a file the pass read before the layer
+merges, part 1 names the later ref as not read. If the change touches code a part 5 sentence
+describes, the pass re-reads that ground at the later ref before the layer merges. Any other
+re-read the change owes is filed under ledger ruling R2. `reviewed_by.ref` stays the ref read.
+
+**What it binds.** Layers dated from this section's merge on. Existing layers are not rewritten
+into this form; a false statement in one is corrected by a new dated layer. A layer that changes
+what a ground means, after reading that ground's evidence at the layer's ref, is a partial
+re-read here. A pass that changes only wording and leaves every ground's meaning unchanged is not
+one: it records its date and moves neither stamp nor `reviewed_by`. An anchor-only pass writes no
+layer: it records part 6's reasons with its repair and moves neither stamp nor `reviewed_by`
+(§3.1).
+
 ---
 
 ## 4. Reporting
