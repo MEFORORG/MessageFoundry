@@ -1378,7 +1378,12 @@ _BROAD = {
     "S-1-5-32-546": "Guests",
 }
 
-_ACL_FNS = ["Set-SecureDataDirAcl", "Get-WellKnownBroadSids", "Get-BroadAclResidue"]
+_ACL_FNS = [
+    "Set-SecureDataDirAcl",
+    "Get-WellKnownBroadSids",
+    "Get-BroadAclResidue",
+    "Get-RawDaclEntries",
+]
 
 _windows_only = pytest.mark.skipif(
     not sys.platform.startswith("win"), reason="icacls / Windows DACLs"
@@ -1592,6 +1597,7 @@ _CONFIG_ACL_FNS = [
     "Set-SecureConfigAcl",
     "Get-WellKnownBroadSids",
     "Get-BroadAclResidue",
+    "Get-RawDaclEntries",
     "Get-ReparsePointAncestor",
     "Reset-ConfigTreeAcl",
 ]
@@ -3993,6 +3999,7 @@ def test_the_secrets_directory_lockdown_passes_the_engines_own_check(tmp_path: P
                         "Set-SecretsDirAcl",
                         "Get-WellKnownBroadSids",
                         "Get-BroadAclResidue",
+                        "Get-RawDaclEntries",
                         "Get-ReparsePointAncestor",
                     ],
                     lock,
@@ -4345,6 +4352,7 @@ def test_the_secrets_directory_refuses_residue_and_held_files(tmp_path: Path) ->
                         "Set-SecretsDirAcl",
                         "Get-WellKnownBroadSids",
                         "Get-BroadAclResidue",
+                        "Get-RawDaclEntries",
                         "Get-ReparsePointAncestor",
                         "Get-SecretsDirHeldProblem",
                     ],
@@ -4534,7 +4542,9 @@ def test_an_access_list_that_cannot_be_read_is_never_a_clean_residue(tmp_path: P
   $res | ConvertTo-Json -Compress
 """
     got = json.loads(
-        _ok(_extract(_SCRIPT, ["Get-BroadAclResidue"], body), tmp_path).strip().splitlines()[-1]
+        _ok(_extract(_SCRIPT, ["Get-BroadAclResidue", "Get-RawDaclEntries"], body), tmp_path)
+        .strip()
+        .splitlines()[-1]
     )
 
     def items(key: str) -> list[str]:
@@ -4625,7 +4635,12 @@ def test_the_log_directory_and_its_files_lose_their_explicit_broad_grants(tmp_pa
         _ok(
             _extract(
                 _SCRIPT,
-                ["Set-SecureLogDirAcl", "Get-WellKnownBroadSids", "Get-BroadAclResidue"],
+                [
+                    "Set-SecureLogDirAcl",
+                    "Get-WellKnownBroadSids",
+                    "Get-BroadAclResidue",
+                    "Get-RawDaclEntries",
+                ],
                 body,
             ),
             tmp_path,
@@ -4662,3 +4677,153 @@ def test_the_data_path_is_judged_before_anything_and_the_logs_are_locked_after_t
     data_lock = text.index("\nSet-SecureDataDirAcl -Path $DataDir -Account $ServiceAccount")
     log_lock = text.index("\nSet-SecureLogDirAcl -Path $LogDir -Account $ServiceAccount")
     assert data_lock < log_lock, "the log directory is locked before the data directory"
+
+
+# --- vault BACKLOG #8387 items 1 and 26: the raw descriptor, by SID, and a deny that takes read ----
+
+_OBJECT_GUID = "bf967aba-0de6-11d0-a285-00aa003049e2"
+
+
+def _sddl_dir(tmp_path: Path, name: str) -> Path:
+    path = tmp_path / name
+    path.mkdir()
+    return path
+
+
+def _run_acl_case(
+    tmp_path: Path, functions: list[str], body: str, dirs: list[Path], host: str = "pwsh"
+) -> Any:
+    """Run ``body`` over ``functions`` and give each of ``dirs`` back to this account after."""
+    assert _SCRIPT is not None
+    try:
+        return json.loads(
+            _ok(_extract(_SCRIPT, functions, body), tmp_path, host).strip().splitlines()[-1]
+        )
+    finally:
+        me = subprocess.run(["whoami"], capture_output=True, text=True).stdout.strip()
+        for d in dirs:
+            subprocess.run(["icacls", str(d), "/reset"], capture_output=True)
+            subprocess.run(
+                ["icacls", str(d), "/inheritance:e", "/grant", f"{me}:(OI)(CI)F"],
+                capture_output=True,
+            )
+
+
+# Each case: a directory given this exact DACL (no inherited entries), and whether the residue,
+# read for this account, must name something. The account's own full grant is the control's only
+# other entry, so "clean" really is clean.
+_RAW_CASES: tuple[tuple[str, str, str | None], ...] = (
+    ("plain-only", "", None),
+    ("object-allow-users", f"(OA;;FA;{_OBJECT_GUID};;BU)", "object entry"),
+    ("callback-allow-me", "(XA;;FA;;;{me};(Exists WIN://SYSAPPID))", "conditional entry"),
+    ("app-package-allow", "(A;;FA;;;AC)", "APPLICATION PACKAGE AUTHORITY"),
+    ("deny-users", "(D;;FA;;;BU)", None),
+)
+
+
+@_windows_only
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_the_residue_reads_the_raw_descriptor_by_sid(tmp_path: Path, host: str) -> None:
+    """Get-BroadAclResidue reads the raw descriptor (#8387 item 1). An object Allow entry, which
+    Get-Acl's .Access leaves out, is named; so is a conditional Allow for the account itself, and an
+    APPLICATION PACKAGE AUTHORITY grant. -AsSid gives the SID to remove, never the account's own.
+    Controls: plain entries for SYSTEM, Administrators and the account, and a deny, read clean."""
+    dirs = {key: _sddl_dir(tmp_path, key) for key, _, _ in _RAW_CASES}
+    rows = ", ".join(
+        f"@{{ key = {_psq(key)}; dir = {_psq(str(dirs[key]))}; extra = {_psq(extra)} }}"
+        for key, extra, _ in _RAW_CASES
+    )
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $mySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  $res = @{{ mySid = $mySid }}
+  foreach ($row in @({rows})) {{
+    $acl = Get-Acl -LiteralPath $row.dir
+    $extra = $row.extra.Replace('{{me}}', $mySid)
+    $acl.SetSecurityDescriptorSddlForm(
+      "D:P$extra(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$mySid)",
+      [Security.AccessControl.AccessControlSections]::Access)
+    Set-Acl -LiteralPath $row.dir -AclObject $acl
+    $listed = @((Get-Acl -LiteralPath $row.dir).Access).Count
+    $res[$row.key] = @{{
+      residue = @(Get-BroadAclResidue -Path $row.dir -Account $me) -join ' | '
+      sids = @(Get-BroadAclResidue -Path $row.dir -Account $me -AsSid)
+      listed = $listed
+    }}
+  }}
+  $res | ConvertTo-Json -Depth 4 -Compress
+"""
+    got = _run_acl_case(
+        tmp_path, ["Get-BroadAclResidue", "Get-RawDaclEntries"], body, list(dirs.values()), host
+    )
+    # The premise: .Access does not list the object entry at all (three plain entries are listed).
+    assert got["object-allow-users"]["listed"] == 3, f"CONTROL FAILED: {got['object-allow-users']}"
+    for key, _, needle in _RAW_CASES:
+        case = got[key]
+        sids = case["sids"] if isinstance(case["sids"], list) else [case["sids"]]
+        if needle is None:
+            assert case["residue"] == "", f"{key}: CONTROL FAILED, a clean list named {case}"
+            assert sids == [] or sids == [None], f"{key}: {case}"
+            continue
+        assert needle in case["residue"], f"{key}: the residue does not name it: {case}"
+        assert got["mySid"] not in sids, f"{key}: -AsSid would remove the account's own grant"
+    assert "S-1-5-32-545" in got["object-allow-users"]["sids"], got["object-allow-users"]
+    assert "S-1-15-2-1" in got["app-package-allow"]["sids"], got["app-package-allow"]
+
+
+@_windows_only
+def test_the_secrets_directory_removes_by_sid_and_refuses_a_read_deny(tmp_path: Path) -> None:
+    """Set-SecretsDirAcl removes an APPLICATION PACKAGE AUTHORITY grant, which by name icacls refused
+    (#8387 item 1), refuses an object Allow entry it cannot remove, and refuses a Deny entry that
+    takes read away, whoever it names (#8387 item 26). Unelevated, the owner change is refused in
+    every case, so each refusal is read for its own clause. Control: a write-only deny is not one."""
+    cases = {
+        "apa": "(A;OICI;FA;;;AC)",
+        "object": f"(OA;;FA;{_OBJECT_GUID};;BU)",
+        "deny-read": "(D;OICI;FR;;;BU)",
+        # FILE_WRITE_DATA and FILE_APPEND_DATA alone: FW would also deny SYNCHRONIZE, which an open needs.
+        "deny-write": "(D;;0x6;;;BG)",
+    }
+    dirs = {key: _sddl_dir(tmp_path, key) for key in cases}
+    rows = ", ".join(
+        f"@{{ key = {_psq(key)}; dir = {_psq(str(dirs[key]))}; extra = {_psq(extra)} }}"
+        for key, extra in cases.items()
+    )
+    body = rf"""
+  $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $mySid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+  $res = @{{}}
+  foreach ($row in @({rows})) {{
+    $acl = Get-Acl -LiteralPath $row.dir
+    $acl.SetSecurityDescriptorSddlForm(
+      "D:P$($row.extra)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$mySid)",
+      [Security.AccessControl.AccessControlSections]::Access)
+    Set-Acl -LiteralPath $row.dir -AclObject $acl
+    $refusal = ''
+    try {{ Set-SecretsDirAcl -Path $row.dir -Account $me }} catch {{ $refusal = $_.Exception.Message }}
+    $res[$row.key] = @{{ refusal = $refusal; sddl = (Get-Acl -LiteralPath $row.dir).Sddl }}
+  }}
+  $res | ConvertTo-Json -Depth 4 -Compress
+"""
+    got = _run_acl_case(
+        tmp_path,
+        [
+            "Set-SecretsDirAcl",
+            "Get-WellKnownBroadSids",
+            "Get-BroadAclResidue",
+            "Get-RawDaclEntries",
+            "Get-ReparsePointAncestor",
+        ],
+        body,
+        list(dirs.values()),
+    )
+    apa = got["apa"]
+    assert "AC)" not in apa["sddl"] and "S-1-15-2-1" not in apa["sddl"], (
+        f"the APPLICATION PACKAGE AUTHORITY grant survived the removal: {apa}"
+    )
+    assert "APPLICATION PACKAGE" not in apa["refusal"], apa
+    assert "object entry" in got["object"]["refusal"], got["object"]
+    assert "deny entry" in got["deny-read"]["refusal"], got["deny-read"]
+    assert "deny entry" not in got["deny-write"]["refusal"], (
+        f"CONTROL FAILED: a deny that takes no read was refused: {got['deny-write']}"
+    )

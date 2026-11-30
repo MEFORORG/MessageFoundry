@@ -287,13 +287,17 @@ the service account itself, such as the write the Vault Agent sink route
 Of the entries the script does not set itself, at least an explicit grant to the service
 account, an explicit Deny entry, and an explicit SYSTEM or Administrators entry with other
 inheritance flags survive: the script turns inheritance off (`/inheritance:r`), which
-drops every inherited entry, and tries to remove every other account's Allow entry that Get-Acl
-lists, a group's included; the read-back, which reads the same list, refuses the install when a
-listed one survives. At least a conditional (callback) Allow entry, and a plain one for an
-APPLICATION PACKAGE AUTHORITY principal (the script passes its name, which icacls refuses),
-survive that removal and are refused. An object Allow entry is not in that list, so it is neither
-removed nor refused. The read-back does not check a surviving Deny entry, so one that names
-the service account, or a group it belongs to, can leave the service unable to read its secrets.
+drops every inherited entry, and tries to remove, by SID, every other account's Allow entry in the
+directory's raw security descriptor, a group's included; the read-back, which reads the same
+descriptor, refuses the install when one survives. At least a conditional (callback) Allow entry
+and an object Allow entry survive that removal and are refused, and so is such an entry for the
+service account itself. The read-back also refuses a Deny entry that takes read away, whoever it
+names, since one for a group the service account belongs to would leave the service unable to
+read its secrets; it removes no Deny entry. *(CORRECTED 2026-11-30, vault BACKLOG #8387 items 1
+and 26: this said that a plain Allow entry for an APPLICATION PACKAGE AUTHORITY principal survives
+because the script passes its name, which icacls refuses; that an object Allow entry is not in the
+list the read-back reads, so it is neither removed nor refused; and that the read-back does not
+check a surviving Deny entry. The script now removes by SID and reads the raw descriptor.)*
 So when the install script reads
 `[store].key_provider = 'host'` it also makes a **custody directory** of its own for those two
 files, `-CustodyDir`, else the one the service already names, else `<DataDir>-custody`, and names
@@ -304,16 +308,19 @@ directory's rules, made restricted in one step, and then given this list:
 - SYSTEM and Administrators: full control, inherited by the files in it;
 - the service account: read and add-file on the directory itself, inherited by nothing.
 
-The script tries to replace any other plain grant the service account holds there, and to remove
-every other account's allow entry and every deny entry that Get-Acl lists, whoever it names. At
-least a conditional entry, the service account's own included, and an entry for an APPLICATION
-PACKAGE AUTHORITY principal survive that removal, and an object entry is not listed at all. It
-then reads the list back, and refuses, disabling the service, at least when its owner is neither
-Administrators nor SYSTEM, still inherits, still has a listed allow entry for another account or a
-listed deny entry that applies to the directory itself, or gives the service account more or less
-than that grant. At least a surviving inherit-only deny entry, and every object entry, are not
-refused. When the script does not read that provider, it refuses
-`-CustodyDir`.
+The script tries to replace any other plain grant the service account holds there, to remove, by
+SID, every other account's allow entry in the raw security descriptor, and to remove every deny
+entry that Get-Acl lists, whoever it names. At least a conditional entry, the service account's own
+included, and an object entry survive that removal. It then reads the list back, and refuses,
+disabling the service, at least when its owner is neither Administrators nor SYSTEM, still
+inherits, still has an allow entry for another account, has any conditional or object allow entry,
+the service account's own included, has a deny entry that applies to the directory itself, an
+object one included, or gives the service account more or less than that grant. At least a
+surviving inherit-only deny entry is not refused. *(CORRECTED 2026-11-30, vault BACKLOG #8387
+item 1: this said an entry for an APPLICATION PACKAGE AUTHORITY principal survives the removal,
+that an object entry is not listed at all, and that every object entry is not refused. The script
+now removes allow entries by SID and reads the raw descriptor.)* When the script does not read that
+provider, it refuses `-CustodyDir`.
 
 **The engine.** When `MEFOR_CUSTODY_DIRECTORY` is set, the host provider reads and writes the two
 files there, in place of the directory `MEFOR_SECRETS_DIRECTORY` names or the store's own data

@@ -881,6 +881,60 @@ function Set-DataDirOwner {
     }
 }
 
+function Get-RawDaclEntries {
+    <#
+      Every entry of $Acl's access list, read from the RAW security descriptor, one object per entry:
+      Sid, Allow (whether it can grant), Kind ('plain', 'conditional', 'object', 'conditional
+      object', 'compound', 'null DACL' or 'unknown type N'), Mask, InheritOnly and Inherited. Throws
+      when the descriptor cannot be read; the caller decides what an unread list means.
+
+      NOT Get-Acl's .Access, and that is the point (vault BACKLOG #8387 item 1). .Access leaves out an
+      object entry such as (OA;;FA;<guid>;;BU), which still grants real access on a folder: measured
+      by the Lander's review round-c58d144325, a Users member listed, wrote and read a directory
+      through one, and measured again on this branch, `icacls /remove:g *S-1-5-32-545` left it in
+      place. So a read-back built on .Access passed a directory that entry opened to Users.
+
+      FAILS CLOSED ON WHAT IT CANNOT NAME. A null DACL grants everyone everything, so it comes back as
+      one Allow entry for Everyone. An entry of a type .NET does not parse comes back as an Allow
+      unless its type byte is one of the four deny types, so it is refused rather than skipped.
+    #>
+    param([Parameter(Mandatory)][System.Security.AccessControl.ObjectSecurity]$Acl)
+    $sd = [System.Security.AccessControl.RawSecurityDescriptor]::new($Acl.GetSecurityDescriptorBinaryForm(), 0)
+    if ($null -eq $sd.DiscretionaryAcl) {
+        return @([pscustomobject]@{ Sid = "S-1-1-0"; Allow = $true; Kind = "null DACL"; Mask = -1
+                InheritOnly = $false; Inherited = $false })
+    }
+    $aceFlags = [System.Security.AccessControl.AceFlags]
+    foreach ($ace in $sd.DiscretionaryAcl) {
+        $sid = ""
+        $mask = -1
+        if ($ace -is [System.Security.AccessControl.KnownAce]) {
+            $sid = $ace.SecurityIdentifier.Value
+            $mask = $ace.AccessMask
+        }
+        if ($ace -is [System.Security.AccessControl.ObjectAce]) {
+            $allow = $ace.AceQualifier -ne [System.Security.AccessControl.AceQualifier]::AccessDenied
+            $kind = if ($ace.IsCallback) { "conditional object" } else { "object" }
+        } elseif ($ace -is [System.Security.AccessControl.CommonAce]) {
+            $allow = $ace.AceQualifier -ne [System.Security.AccessControl.AceQualifier]::AccessDenied
+            $kind = if ($ace.IsCallback) { "conditional" } else { "plain" }
+        } elseif ($ace -is [System.Security.AccessControl.CompoundAce]) {
+            $allow = $true
+            $kind = "compound"
+        } else {
+            # ACCESS_DENIED, ACCESS_DENIED_OBJECT, ACCESS_DENIED_CALLBACK, ACCESS_DENIED_CALLBACK_OBJECT.
+            $allow = [int]$ace.AceType -notin @(1, 6, 10, 12)
+            $kind = "unknown type $([int]$ace.AceType)"
+        }
+        # As [int]: AceFlags is a byte enum, and -band on two of them throws "Specified cast is not
+        # valid" on Windows PowerShell 5.1 (measured), the host CI runs the installer on.
+        $flags = [int]$ace.AceFlags
+        [pscustomobject]@{ Sid = $sid; Allow = $allow; Kind = $kind; Mask = $mask
+            InheritOnly = ($flags -band [int]$aceFlags::InheritOnly) -ne 0
+            Inherited = ($flags -band [int]$aceFlags::Inherited) -ne 0 }
+    }
+}
+
 function Get-BroadAclResidue {
     <#
       READ THE DACL BACK and return the names of any principals holding Allow access beyond SYSTEM,
@@ -889,10 +943,23 @@ function Get-BroadAclResidue {
 
       An unresolvable identity is reported rather than skipped: a SID nobody can translate is still
       a grant, and dropping it here would turn a residue into a clean result.
+
+      READ FROM THE RAW DESCRIPTOR, BY SID (vault BACKLOG #8387 item 1). Get-RawDaclEntries says why
+      not .Access. Every object, conditional (callback) and compound Allow entry is a residue, whoever
+      it names, the service account and SYSTEM included: a condition or an object type decides whom
+      it grants, which a SID comparison cannot. Each is named with its kind, so the operator can tell
+      it from a plain grant.
+
+      -AsSid returns the SIDs to remove instead: those of the residue entries, other than SYSTEM,
+      Administrators and the service account, for `icacls /remove:g *SID`. A SID, because icacls
+      refuses some translated names (an APPLICATION PACKAGE AUTHORITY one, exit 1332). It is a list
+      of what to try, never a verdict: an object entry is not removed that way (measured), and an
+      unread list returns nothing to remove. The read-back without -AsSid is the verdict.
     #>
     param([Parameter(Mandatory)][string]$Path, [string]$Account,
         # A list the caller has already read, so a tree walk reads each one once.
-        [System.Security.AccessControl.FileSystemSecurity]$Acl)
+        [System.Security.AccessControl.FileSystemSecurity]$Acl,
+        [switch]$AsSid)
     $allowed = @("S-1-5-18", "S-1-5-32-544")
     if ($Account) {
         try {
@@ -903,7 +970,6 @@ function Get-BroadAclResidue {
             $allowed += $Account
         }
     }
-    $found = @()
     # -LiteralPath: with -Path a name holding '[' or ']' is a wildcard pattern, which can match
     # nothing and return no list at all, and an empty result here reads as a clean one.
     #
@@ -914,22 +980,35 @@ function Get-BroadAclResidue {
     $acl = $Acl
     if ($null -eq $acl) {
         try { $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop } catch {
+            if ($AsSid) { return @() }
             return @("(unknown: the access list of '$Path' could not be read, $($_.Exception.Message))")
         }
         if ($null -eq $acl) {
+            if ($AsSid) { return @() }
             return @("(unknown: the access list of '$Path' could not be read, Get-Acl returned nothing)")
         }
     }
-    foreach ($rule in $acl.Access) {
-        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
-        $name = "$($rule.IdentityReference)"
-        $sid = $name
-        try {
-            $sid = $rule.IdentityReference.Translate(
-                [Security.Principal.SecurityIdentifier]).Value
-        } catch { }
-        if (($allowed -notcontains $sid) -and ($allowed -notcontains $name)) { $found += $name }
+    try { $entries = @(Get-RawDaclEntries -Acl $acl) } catch {
+        if ($AsSid) { return @() }
+        return @("(unknown: the security descriptor of '$Path' could not be read, $($_.Exception.Message))")
     }
+    $found = @()
+    $sids = @()
+    foreach ($entry in $entries) {
+        if (-not $entry.Allow) { continue }
+        $name = $entry.Sid
+        if ($name) {
+            try {
+                $name = ([Security.Principal.SecurityIdentifier]$entry.Sid).Translate(
+                    [Security.Principal.NTAccount]).Value
+            } catch { }
+        } else { $name = "(no SID)" }
+        $isAllowed = ($allowed -contains $entry.Sid) -or ($allowed -contains $name)
+        if ($entry.Kind -eq "plain" -and $isAllowed) { continue }
+        $found += if ($entry.Kind -eq "plain") { $name } else { "$name ($($entry.Kind) entry)" }
+        if ($entry.Sid -and -not $isAllowed) { $sids += $entry.Sid }
+    }
+    if ($AsSid) { return @($sids | Select-Object -Unique) }
     return ($found | Select-Object -Unique)
 }
 
@@ -1114,12 +1193,16 @@ function Set-SecretsDirAcl {
       THE ACCOUNT'S GRANT IS ADDED, NEVER REPLACED. An existing directory may give a dedicated engine
       account more than read, for the Vault Agent sink route docs/CONFIGURATION.md describes, and a
       rerun must not take that away. Inheritance comes off, so a grant the directory inherited goes.
-      Every Allow entry for another account that Get-Acl lists is targeted for removal (icacls
-      /remove:g removes grants only, so an explicit Deny entry stays; at least a conditional
-      (callback) Allow entry and an APPLICATION PACKAGE AUTHORITY Allow entry survive it, and the
-      read-back below refuses them; an object entry is not listed, so it is neither removed nor
-      refused):
+      Every Allow entry for another account in the raw descriptor is targeted for removal, by SID
+      (icacls /remove:g removes grants only, so an explicit Deny entry stays; at least a conditional
+      (callback) Allow entry and an object Allow entry survive it, and the read-back below refuses
+      them; a Deny entry that takes read away is refused too, and none is removed):
       none is offered one, and anyone may have made the folder first under ProgramData.
+      CORRECTED 2026-11-30 (vault BACKLOG #8387 items 1 and 26): this said an APPLICATION PACKAGE
+      AUTHORITY Allow entry survives the removal, and that an object entry is not listed, so it is
+      neither removed nor refused. The removal now goes by SID, which icacls takes for that
+      principal, and the read-back reads the raw descriptor, so an object entry is refused; a
+      surviving Deny entry was not checked at all.
 
       THROWS WHEN THE RESULT IS NOT RESTRICTED. Each step runs whatever the one before it did, so one
       failure does not leave a broad entry standing; then the owner and the list are read back, and
@@ -1160,12 +1243,12 @@ function Set-SecretsDirAcl {
     & icacls $Path /remove:g @broad | Out-Null
     # No other account is offered a grant here (docs/CONFIGURATION.md), and a folder made under
     # ProgramData may have been made by any local user first. So every other Allow entry is
-    # targeted; a listed one that survives /remove:g is refused by the read-back, and an object
-    # entry is neither.
-    foreach ($holder in @(Get-BroadAclResidue -Path $Path -Account $Account)) {
-        if ($holder.StartsWith("(")) { continue }  # an unread list names no one to remove
-        $spelled = if ($holder -match '^S-1-') { "*$holder" } else { $holder }
-        & icacls $Path /remove:g $spelled | Out-Null
+    # targeted, and one that survives /remove:g, an object entry included, is refused by the
+    # read-back. CORRECTED 2026-11-30 (vault BACKLOG #8387 item 1): this said an object entry is
+    # neither removed nor refused; the read-back now reads the raw descriptor.
+    # By SID, not by name: icacls refuses some translated names (vault BACKLOG #8387 item 1).
+    foreach ($holder in @(Get-BroadAclResidue -Path $Path -Account $Account -AsSid)) {
+        & icacls $Path /remove:g "*$holder" | Out-Null
     }
     # The read-back is the verdict. The list is read here first, so an unread one is named as such;
     # Get-BroadAclResidue also returns one as a residue (BACKLOG #6309).
@@ -1176,6 +1259,21 @@ function Set-SecretsDirAcl {
         if (-not $acl.AreAccessRulesProtected) { $problems += "it still inherits entries from the folder above" }
         $residue = @(Get-BroadAclResidue -Path $Path -Account $Account)
         if ($residue) { $problems += "it still grants access to: $($residue -join ', ')" }
+        # A DENY THAT TAKES READ AWAY IS REFUSED, WHOEVER IT NAMES (vault BACKLOG #8387 item 26). A
+        # deny is read before an allow, and one for a group the account is in, such as Users, binds
+        # it as one for the account does; which groups it is in is not read here. So the allow-read
+        # check below could pass while the service still could not read a secret. Read from the raw
+        # descriptor, object and conditional denies included, and inherit-only ones too, since the
+        # secret files inherit them. Refused, not removed: removing a deny is never a tightening.
+        $readMask = 0x1 -bor 0x8 -bor 0x20 -bor 0x80 -bor 0x20000 -bor 0x100000 -bor 0x10000000 -bor
+            0x20000000 -bor [int32]::MinValue  # read data, EAs, execute, attributes, control, sync, GA, GX, GR
+        foreach ($entry in @(Get-RawDaclEntries -Acl $acl)) {
+            if ($entry.Allow -or (($entry.Mask -band $readMask) -eq 0)) { continue }
+            $who = $entry.Sid
+            try { $who = ([Security.Principal.SecurityIdentifier]$entry.Sid).Translate([Security.Principal.NTAccount]).Value } catch { }
+            $problems += ("a deny entry for $who ($($entry.Kind), mask 0x$('{0:X8}' -f $entry.Mask)) takes " +
+                "read away from whoever it names, and the service account may be one of them")
+        }
         # The account's own read, read back by SID: a spelling of the account that does not
         # translate would have made its grant look like residue, and the loop above removed it.
         $accountSid = $null
@@ -1349,10 +1447,15 @@ function Set-CustodyDirAcl {
 
       THE ACCOUNT'S GRANT IS REPLACED, unlike the secrets directory's: no route needs more, so a
       rerun takes back a wider plain grant; a conditional one survives, and the read-back refuses
-      it only when it is wider. Every entry for another account that Get-Acl lists is targeted for
-      removal; at least conditional entries and APPLICATION PACKAGE AUTHORITY entries survive it,
-      an object entry is not listed, and the read-back judges only what is listed. The owner goes
+      it only when it is wider. Every allow entry for another account in the raw descriptor is
+      targeted for removal, by SID; at least conditional entries and object entries survive it,
+      and the read-back refuses every conditional or object allow entry, the account's own
+      included, and an object deny entry that applies to the directory itself. The owner goes
       first, for the reason Set-SecretsDirAcl gives. Throws when the result is not that.
+      CORRECTED 2026-11-30 (vault BACKLOG #8387 item 1): this said APPLICATION PACKAGE AUTHORITY
+      entries survive the removal, that an object entry is not listed, and that the read-back
+      judges only what is listed. The removal now goes by SID and the read-back reads the raw
+      descriptor.
     #>
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Account)
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
@@ -1396,10 +1499,9 @@ function Set-CustodyDirAcl {
     }
     $broad = Get-WellKnownBroadSids
     & icacls $Path /remove:g @broad | Out-Null
-    foreach ($holder in @(Get-BroadAclResidue -Path $Path -Account $Account)) {
-        if ($holder.StartsWith("(")) { continue }  # an unread list names no one to remove
-        $spelled = if ($holder -match '^S-1-') { "*$holder" } else { $holder }
-        & icacls $Path /remove:g $spelled | Out-Null
+    # By SID, not by name: icacls refuses some translated names (vault BACKLOG #8387 item 1).
+    foreach ($holder in @(Get-BroadAclResidue -Path $Path -Account $Account -AsSid)) {
+        & icacls $Path /remove:g "*$holder" | Out-Null
     }
     try {
         $acl = Get-Acl -LiteralPath $Path
@@ -1416,6 +1518,13 @@ function Set-CustodyDirAcl {
         if ($accountSid) {
             $grant = Get-CustodyGrantProblem -Acl $acl -AccountSid $accountSid
             if ($grant) { $problems += "'$Account': $grant" }
+        }
+        # Get-CustodyGrantProblem reads .Access, which leaves out an object entry (Get-RawDaclEntries
+        # says why), so a deny it cannot see that applies to the directory itself is refused here,
+        # as it refuses a listed one (vault BACKLOG #8387 item 1).
+        foreach ($entry in @(Get-RawDaclEntries -Acl $acl)) {
+            if ($entry.Allow -or $entry.InheritOnly -or $entry.Kind -in @("plain", "conditional")) { continue }
+            $problems += "a deny entry for $($entry.Sid) ($($entry.Kind)) applies to the directory"
         }
     } catch {
         $problems += "its access list could not be read back ($($_.Exception.Message))"
