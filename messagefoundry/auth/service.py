@@ -12218,16 +12218,18 @@ class AuthService:
             else "Accounts that answered were judged as usual."
         )
         others = self._unjudged_others(plan, others, faults=True)
-        # The settings to change come first: the store keeps only the first 200 characters of an
-        # alert instance's reason, as `_record_reconcile_referral` says.
+        # The pointer to the fix comes first: the store keeps only the first 200 characters of an
+        # alert instance's reason, as `_record_reconcile_referral` says. It names no setting,
+        # because the setting to check depends on the result code, and a pass can mix codes (vault
+        # BACKLOG #8161 H3). The ERROR line below carries the first refusal's text, which names its
+        # operation, its code and that code's hint from `ldap._UNANSWERED_HINTS`.
         self._reconcile_misconfigured_alert = (
-            "LDAP configuration refused: check [auth].ad_user_search_base, "
-            "[auth].ad_group_search_base and the read rights of [auth].ad_bind_dn. A refused "
-            "account is never revoked while the refusal lasts. "
+            "LDAP configuration refused: the ERROR log line for this pass names the first "
+            "refusal's operation, its code and what it usually means. A refused account is never "
+            "revoked while the refusal lasts. "
             f"{len(plan.misconfigured)} of {plan.asked} signed-in directory account(s) asked were "
             f"refused for the configuration and left unjudged. {others} So a refused account's "
-            "sessions run to [auth].session_absolute_hours. The ERROR log line for each such pass "
-            "names the code."
+            "sessions run to [auth].session_absolute_hours."
         )
         _log.error(
             "directory reconcile: %s First refusal: %s",

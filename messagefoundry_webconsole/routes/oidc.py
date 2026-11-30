@@ -119,7 +119,7 @@ def reauth_idp_response(
     continues: bool,
     error: str | None = None,
     status_code: int = 200,
-    expired: bool = False,
+    refused_return: bool = False,
 ) -> HTMLResponse:
     """The step-up page for a session the federated login minted (BACKLOG #296).
 
@@ -127,8 +127,8 @@ def reauth_idp_response(
     after a refused IdP round trip is the same page they started from. ``next_path`` must already be
     a registered /ui action. The destination host comes from CONFIG, never from the request.
     ``continues`` says whether the action will run after the confirmation, and the page names the
-    action either way (vault BACKLOG #2764). ``expired`` says why it will not, when the session
-    was issued it and the issue is gone (``pages.reauth_idp``).
+    action either way (vault BACKLOG #2764). ``refused_return`` marks the page a refused IdP return
+    renders (``pages._reauth_purpose``).
     """
     available = deps.oidc_enabled and auth.oidc_enabled
     return HTMLResponse(
@@ -139,7 +139,7 @@ def reauth_idp_response(
             destination_host=deps.oidc_authorization_host or None,
             available=available,
             error=error,
-            expired=expired,
+            refused_return=refused_return,
         ),
         status_code=status_code,
     )
@@ -174,7 +174,6 @@ def _step_up_refusal(
     *,
     flow_id: str,
     claim: ContinuationClaim | None,
-    consumed: bool,
     error: str | None,
     status_code: int,
 ) -> HTMLResponse:
@@ -182,31 +181,23 @@ def _step_up_refusal(
     password field.
 
     An auto-retry target was staged only because it was issued, and the start leg spent that issue
-    (#2764), so a fresh flow started from this page continues only to an unlock target; the page
-    says so. (After a state mismatch the original flow is still staged and its real return would
-    still continue -- the conservative wording errs toward "nothing will run".) An action-bound
-    unlock page arrives here as return_to only when the start leg found it issued. That leg holds
-    the issue for its flow, and the callback gives it back to the session when the flow ends
-    refused (owner ruling 2026-10-13, #3241 R3; vault BACKLOG #3241, added items 7 and 9), so the
-    retry this page offers continues to it only while the issue has not lapsed. Whether the retry
-    continues is :func:`flow_retry_continues`'s answer, on every refusal (vault BACKLOG #8161 item
-    34), and when it says no the page says nothing will run.
-
-    Only after a return that consumed the flow does the page also say the request is no longer
-    open. A return that consumed nothing (``consumed`` False: a state mismatch, a rate-limited
-    return) leaves the original flow staged, and its real return may still mint, so that page
-    makes no claim that the request is closed.
+    (#2764). An action-bound unlock page arrives here as return_to only when the start leg found it
+    issued. That leg holds the issue for its flow, and the callback gives it back to the session
+    when the flow ends refused (owner ruling 2026-10-13, #3241 R3; vault BACKLOG #3241, added
+    items 7 and 9), so the retry this page offers continues to it only while the issue has not
+    lapsed. Whether the retry continues is :func:`flow_retry_continues`'s answer as the page
+    renders (vault BACKLOG #8161 item 34); a no is worded as ``pages._reauth_purpose`` says for
+    ``refused_return``.
     """
     next_ = _step_up_target(return_to)
-    continues = flow_retry_continues(flow_id, claim, next_)
     return reauth_idp_response(
         deps,
         auth,
         next_,
-        continues=continues,
+        continues=flow_retry_continues(flow_id, claim, next_),
         error=error,
         status_code=status_code,
-        expired=consumed and not continues and lookup_ui_action(next_) is not None,
+        refused_return=True,
     )
 
 
@@ -238,7 +229,6 @@ def _step_up_landing(
             outcome.return_to,
             flow_id=flow_id,
             claim=claim,
-            consumed=outcome.flow_consumed,
             error=outcome.error,
             status_code=403,
         )
@@ -625,7 +615,6 @@ def register(app: FastAPI, deps: UiDeps) -> None:
                     staged.return_to,
                     flow_id=flow_id or "",
                     claim=None,
-                    consumed=False,
                     error=_TOO_MANY_ATTEMPTS,
                     status_code=429,
                 )

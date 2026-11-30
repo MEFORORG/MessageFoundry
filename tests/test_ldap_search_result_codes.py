@@ -447,19 +447,7 @@ async def test_a_refused_user_search_base_above_the_breaker_floor_pages_and_neve
 
 def _refuse_the_service_bind(monkeypatch: pytest.MonkeyPatch, service_dn: str, code: int) -> None:
     """Over the ldap3 double already installed, end the service account's bind with ``code``."""
-    base = ldap3.Connection
-
-    class RefusedServiceBind(base):  # type: ignore[misc, valid-type]
-        def bind(self) -> bool:
-            if self._bind_dn != service_dn:
-                return bool(super().bind())
-            self.result = _result(code)
-            # ldap.py closes a refused bind's socket through ldap3's strategy; the base double
-            # carries none, which would log as an engine defect.
-            self.strategy = SimpleNamespace(close=lambda: None)
-            return False
-
-    monkeypatch.setattr(ldap3, "Connection", RefusedServiceBind)
+    _refuse_by_turns(monkeypatch, service_dn, (code,), (0,))
 
 
 @pytest.mark.parametrize(
@@ -502,6 +490,127 @@ async def test_a_service_bind_refused_with_49_pages_as_misconfigured_and_never_r
         assert await _audited(store, "auth.ad_session_revoked") == []
         refused = await _audited(store, "auth.ad_reconcile_misconfigured")
         assert len(refused) == (4 if misconfigured else 0)
+
+
+#: Planted where a careless line would copy them: the service account's password and DN. Neither
+#: may reach a page or a log line (vault BACKLOG #8161 hold H3).
+_PLANTED_PW = "planted-bind-pw-8161h3"
+_PLANTED_DN = "CN=planted-svc-8161h3,OU=Service,DC=test,DC=invalid"
+
+
+def _refuse_by_turns(
+    monkeypatch: pytest.MonkeyPatch,
+    service_dn: str,
+    bind_codes: tuple[int, ...],
+    search_codes: tuple[int, ...],
+) -> dict[str, int]:
+    """Over the ldap3 double already installed, end the service account's binds with
+    ``bind_codes`` in turn and the user searches with ``search_codes`` in turn, where 0 lets that
+    one through. Returns how many of each kind were refused, so a test can show its pass mixed."""
+    base = ldap3.Connection
+    lock = threading.Lock()  # the service runs each probe on a worker thread
+    turns = {"bind": 0, "search": 0}
+    refused = {"bind": 0, "search": 0}
+
+    def _turn(kind: str, codes: tuple[int, ...]) -> int:
+        with lock:
+            code = codes[turns[kind] % len(codes)]
+            turns[kind] += 1
+            refused[kind] += code != 0
+            return code
+
+    class ByTurns(base):  # type: ignore[misc, valid-type]
+        def bind(self) -> bool:
+            code = _turn("bind", bind_codes) if self._bind_dn == service_dn else 0
+            if not code:
+                return bool(super().bind())
+            self.result = _result(code)
+            # ldap.py closes a refused bind's socket through ldap3's strategy; the base double
+            # carries none, which would log as an engine defect.
+            self.strategy = SimpleNamespace(close=lambda: None)
+            return False
+
+        def search(self, **kwargs: Any) -> bool:
+            super().search(**kwargs)
+            code = _turn("search", search_codes) if _user_search(kwargs) else 0
+            if not code:
+                return True
+            self.result = _result(code)
+            dropped: list[Any] = []
+            self.entries = dropped
+            return False
+
+    monkeypatch.setattr(ldap3, "Connection", ByTurns)
+    return refused
+
+
+@pytest.mark.parametrize(
+    ("bind_codes", "search_codes"),
+    [
+        pytest.param((49,), (0,), id="49-service-bind"),
+        pytest.param((0,), (RESULT_NO_SUCH_OBJECT,), id="32-user-search"),
+        pytest.param((0,), (RESULT_INVALID_DN_SYNTAX,), id="34-user-search"),
+        pytest.param((0,), (RESULT_INSUFFICIENT_ACCESS_RIGHTS,), id="50-user-search"),
+        pytest.param(
+            (49, 0),
+            (RESULT_NO_SUCH_OBJECT, RESULT_INVALID_DN_SYNTAX, RESULT_INSUFFICIENT_ACCESS_RIGHTS),
+            id="mixed-49-32-34-50",
+        ),
+    ],
+)
+async def test_the_misconfigured_page_names_no_wrong_check_and_leaks_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    bind_codes: tuple[int, ...],
+    search_codes: tuple[int, ...],
+) -> None:
+    """Vault BACKLOG #8161 hold H3, on the text the alert sink receives. The store keeps the first
+    200 characters of the page's reason, so that part must give the right check for the code, or
+    name no setting. The check differs by code: for a service bind's 49 it is ``[auth].ad_bind_dn``,
+    its password, or a locked or expired account, and more read rights would not fix it. So the
+    page names no setting and points at the ERROR line, which names the first refusal's code.
+    RED at 7274ac4: the first 200 characters named both search bases and "the read rights of
+    [auth].ad_bind_dn" for every code. Every pass still pages as before, nothing is revoked, and
+    the planted password, DN and directory text reach neither the page nor any log line."""
+    caplog.set_level(logging.DEBUG)
+    names = [f"user{i:02d}" for i in range(8)]
+    passes = 2
+    async with _signed_in_estate(
+        monkeypatch, names, ad_bind_dn=_PLANTED_DN, ad_bind_password=_PLANTED_PW
+    ) as (_directory, service, _store, tokens):
+        refused = _refuse_by_turns(monkeypatch, _PLANTED_DN, bind_codes, search_codes)
+        sink = _Sink()
+        for _ in range(passes):
+            plan = await _pass(service, sink)
+            assert plan.revocations == ()
+            assert plan.aborted == MISCONFIGURED_ABORT
+        # The case's refusals happened, of each kind it names.
+        assert (refused["bind"] > 0) is (49 in bind_codes)
+        assert (refused["search"] > 0) is any(search_codes)
+        assert await _alive(service, tokens) == set(names)
+        pages = [e for e in sink.events if e[0] == "ad_reconcile_aborted"]
+        expected = ("directory-reconciler-misconfigured", MISCONFIGURED_ABORT, len(names))
+        assert [(e[1], e[2]["reason"], e[2]["probed"]) for e in pages] == [expected] * passes
+        logged = [(r.levelno, r.getMessage()) for r in caplog.records]
+        errors = [
+            m
+            for level, m in logged
+            if level >= logging.ERROR and m.startswith("directory reconcile: LDAP configuration")
+        ]
+        assert len(errors) == passes, errors
+        assert all("First refusal: AD ended the " in line for line in errors), errors
+        if bind_codes == (49,):
+            assert all("check [auth].ad_bind_dn and its password" in line for line in errors)
+        seen = [str(e) for e in sink.events] + [m for _level, m in logged]
+        for planted in (_PLANTED_PW, _PLANTED_DN, _LEAK):
+            assert all(planted not in line for line in seen), planted
+        # The page's own text last, so a failure above is never read as a wording one.
+        for _kind, _name, fields in pages:
+            detail = str(fields["detail"])
+            assert "the ERROR log line for this pass names the first" in detail[:200], detail
+            assert "never revoked while the refusal lasts" in detail[:200], detail
+            assert "[auth]." not in detail[:200], detail
+            assert "rights" not in detail, detail
 
 
 async def test_a_busy_account_beside_a_departed_one_is_left_alone_while_the_other_is_revoked(

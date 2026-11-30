@@ -1446,7 +1446,7 @@ _FLOW_CLAIM_IDS: dict[str, dict[str, str]] = {}
 #: The session hash each held flow claim was taken for, by flow id, kept after the claim itself is
 #: dropped, so a refused return whose issue another re-auth took can still ask the session's table
 #: (:func:`flow_retry_continues`). Hashes only, bounded like :data:`_FLOW_CLAIMS`; a flow pushed
-#: out reads as no session, so its refusal page says nothing will run.
+#: out reads as no session, so its refusal page reads no live issue.
 _FLOW_SESSIONS: OrderedDict[str, str] = OrderedDict()
 
 
@@ -1481,8 +1481,9 @@ def flow_retry_continues(flow_id: str, claim: ContinuationClaim | None, next_pat
     and a refused return can leave it lapsed or dropped. ``claim`` is what :func:`take_flow_claim`
     returned for the flow, or ``None`` before it ran; either names the session, which the callback
     cannot read from its cookie; failing both, :data:`_FLOW_SESSIONS` does, as after another
-    re-auth took the flow's issue. With no session to ask, the answer is no, so the page errs toward
-    saying nothing will run. A window-only unlock page always continues. An auto-retry action
+    re-auth took the flow's issue. With no session to ask, the answer is no. Any answer holds only
+    as the page renders (``pages._reauth_purpose`` says how the page words a no). A window-only
+    unlock page always continues. An auto-retry action
     continues as a bound unlock page does, only while the session holds a live issue for it: the
     start leg spent the one it staged, but a gate may have issued it again since, and the retry's
     start takes that one and runs the action."""

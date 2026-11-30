@@ -2135,7 +2135,7 @@ async def test_a_deleted_search_base_aborts_alerts_and_never_revokes(
     account on every pass. Before #3010 it read "not found", struck everyone and tripped the
     breaker; with #3010 alone it read as an outage, which pages nobody. Now each pass aborts as
     ``directory_misconfigured``: one ERROR naming the code and no account, a latched message
-    naming the settings, a misconfigured row, and no skipped or aborted row. One refusal beside a
+    pointing at that ERROR, a misconfigured row, and no skipped or aborted row. One refusal beside a
     healthy account is recorded the same way; a pass with none releases the message.
 
     RED before D3b: the pass is ``directory_unavailable`` and nothing latches."""
@@ -2163,7 +2163,9 @@ async def test_a_deleted_search_base_aborts_alerts_and_never_revokes(
             assert token is not None and await service.identity_for_token(token) is not None
         message = service.directory_reconcile_misconfigured
         assert message is not None and "revoked nothing" in message
-        assert "ad_user_search_base" in message[:200]
+        # Vault BACKLOG #8161 hold H3: the kept 200 characters name no setting, since the one to
+        # check depends on the code; they point at the ERROR line, which names the code.
+        assert "ERROR log line for this pass" in message[:200] and "[auth]." not in message[:200]
         assert "never revoked while the refusal lasts" in message[:200]  # BACKLOG #3100 P5
         audit = await store.list_audit()
         rows = [
