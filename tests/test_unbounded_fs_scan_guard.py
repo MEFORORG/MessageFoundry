@@ -1142,22 +1142,249 @@ def test_the_heredoc_pass_adds_no_deny_for_data(command: str) -> None:
     assert_allowed(run_guard(bash(command)))
 
 
+# BACKLOG #5607: THE LINES BASH RUNS AFTER A HEREDOC THE VIEWS MISREAD. Each walk runs in bash
+# (bash 5.3.15, measured 2026-11-29, with `echo` in place of the walk), and every view on
+# origin/main 2c5ee633840 blanked its line as heredoc body, so each row was allowed there: a padded
+# copy of a quoted delimiter, a second opener on a line, a raw delimiter bash joins to the line
+# before it, a delimiter bash ends only by joining, and a delimiter the views capture only in part
+# each ended or opened a body where bash does not. Git Bash drops a CR before it compares a
+# delimiter. The first three rows, and the `((`-on-its-line row, were this file's known gaps.
+HEREDOC_BASH_LINES_DENY = [
+    pytest.param(
+        "cat <<'EOF'\n EOF\ncat <<B\nEOF\n$(find /proc)\nB",
+        id="padded-copy-of-a-quoted-delimiter-substitution",
+    ),
+    pytest.param(
+        "cat <<A <<B\nA\ncat <<C\nB\n$(find /proc)\nC",
+        id="second-opener-on-a-line-substitution",
+    ),
+    pytest.param("cat <<A <<B\nA\ncat <<C\nB\nfind /proc\nC", id="second-opener-on-a-line-walk"),
+    pytest.param(
+        "cat <<'EOF'\n EOF\ncat <<B\nEOF\nfind /proc\nB",
+        id="padded-copy-of-a-quoted-delimiter-walk",
+    ),
+    pytest.param("cat <<END-X\nx\nEND-X\nfind /proc", id="delimiter-captured-in-part"),
+    pytest.param(
+        "cat <<EOF\nx\\\nEOF\ncat <<B\nEOF\nfind /proc\nB", id="raw-delimiter-bash-joins-walk"
+    ),
+    pytest.param(
+        "cat <<EOF\nx\\\nEOF\ncat <<'B'\nEOF\n$(find /proc)\nB",
+        id="raw-delimiter-bash-joins-then-quoted-heredoc",
+    ),
+    pytest.param(
+        "(( x = 1 ))\ncat <<'EOF'\n EOF\ncat <<B\nEOF\nfind /proc\nB",
+        id="arithmetic-on-an-earlier-line",
+    ),
+    pytest.param("cat <<A <<B\nA\ncat <<C\nB\ngrep -r x /\nC", id="second-opener-grep"),
+    pytest.param(
+        "cat <<-A <<-B\n\tA\ncat <<C\n\tB\nfind /proc\nC", id="second-dash-opener-on-a-line"
+    ),
+    pytest.param("cat <<EOF\nE\\\nOF\nfind /proc", id="delimiter-bash-ends-by-joining"),
+    pytest.param("cat <<EOF\nEOF\\\n\nfind /proc", id="delimiter-joined-to-an-empty-line"),
+    pytest.param("cat <<-EOF\n\tE\\\nOF\nfind /proc", id="dash-delimiter-bash-ends-by-joining"),
+    pytest.param("cat <<A <<B\r\nA\r\ncat <<C\r\nB\r\nfind /proc\r\nC", id="second-opener-crlf"),
+    pytest.param(
+        "cat <<'EOF'\r\n EOF\r\ncat <<B\r\nEOF\r\nfind /proc\r\nB",
+        id="padded-copy-of-a-quoted-delimiter-crlf",
+    ),
+    pytest.param(
+        "[ -n x ] && cat <<'EOF'\n EOF\ncat <<B\nEOF\nfind /proc\nB",
+        id="closed-bracket-on-its-line",
+    ),
+    pytest.param(
+        "(( x = 1 )); cat <<'EOF'\n EOF\ncat <<B\nEOF\nfind /proc\nB",
+        id="closed-arithmetic-on-its-line",
+    ),
+    pytest.param(
+        "cat <<A <<B\nA\ncat <<C\nB\nfind /proc\nC\necho $((1<<2))", id="shift-on-a-later-line"
+    ),
+    # Delimiters bash unquotes, and a `<<` after a backslash, which opens nothing; the views read
+    # each wrong, so they opened B in a body bash had already ended.
+    pytest.param("cat <<$'EOF'\ncat <<B\nEOF\nfind /proc\nB", id="ansi-c-quoted-delimiter"),
+    pytest.param("cat <<1\ncat <<B\n1\nfind /proc\nB", id="delimiter-starting-with-a-digit"),
+    pytest.param("cat <<E\\ F\ncat <<B\nE F\nfind /proc\nB", id="escaped-space-in-a-delimiter"),
+    pytest.param(
+        "echo \\<<Z\ncat <<A <<B\nA\ncat <<C\nB\nfind /proc\nC", id="escaped-angle-before-a-gap"
+    ),
+    # An earlier scan shows this walk's line only in part, the walk blanked behind the apostrophe
+    # it misread in the body, so the view must still be judged there.
+    pytest.param(
+        "cat > doc.md <<'EOF'\n    EOF\nDon't do that.\nEOF\necho 'done'; find / -name x",
+        id="walk-a-scan-shows-in-part",
+    ),
+    # The line holding a shift is commands under either reading, so it is judged.
+    pytest.param(
+        "cat <<A <<B\nA\ncat <<C\nB\nfind /proc; echo $((1<<2))\nC", id="walk-on-the-shift-line"
+    ),
+]
+
+
+@pytest.mark.parametrize("command", HEREDOC_BASH_LINES_DENY)
+def test_a_walk_bash_runs_after_a_misread_heredoc_is_denied(command: str) -> None:
+    assert_denied(run_guard(bash(command)))
+
+
+# THE CONTROLS: a body is data where bash ends it, including a body the views never end, a body in
+# a commit message, a body after `((` on its line, and a quoted body that quotes a shape above.
+HEREDOC_BASH_LINES_ALLOW = [
+    pytest.param("cat <<END-X\nfind /proc\nEND-X", id="body-of-a-delimiter-captured-in-part"),
+    pytest.param(
+        "git commit -F - <<'EOF'\nIt's about find /proc and grep -r x /\nEOF",
+        id="commit-message-body",
+    ),
+    pytest.param("echo \"$(cat <<'EOF'\ndon't run find /proc\nEOF\n)\"", id="body-in-a-quoted-sub"),
+    pytest.param(
+        "(( n = 1 )); cat <<EOF\nfind /proc is data\nEOF", id="body-after-arithmetic-on-its-line"
+    ),
+    pytest.param("cat <<-EOF\n\tfind /proc\n\tEOF", id="dash-body"),
+    pytest.param(
+        "git commit -F - <<'EOF'\nExample: cat <<A <<B\nA\ncat <<C\nB\nfind /proc\nC\nEOF",
+        id="quoted-body-quoting-a-second-opener",
+    ),
+    # An opener the view's reading misses, on a line the bash mask blanked, still has its body
+    # blanked, as the other views blank it.
+    pytest.param(
+        "cat <<'EOF'\n EOF\ncat <<B\nEOF\ncat <<C\nfind /proc\nC\nB", id="opener-the-reading-misses"
+    ),
+    pytest.param(
+        "cat <<'E O F'\nE\nfind /proc\nE O F", id="body-of-a-quoted-delimiter-with-spaces"
+    ),
+    # Bash drops leading tabs from the first physical line only, so `\tOF` joins as `E\tOF`.
+    pytest.param("cat <<-EOF\n\tE\\\n\tOF\nfind /proc", id="dash-tab-on-a-continued-line"),
+    pytest.param("cat <<EOF\r\nfind /proc\r\nEOF\r\n", id="crlf-body"),
+]
+
+
+@pytest.mark.parametrize("command", HEREDOC_BASH_LINES_ALLOW)
+def test_the_lines_bash_runs_view_adds_no_deny_for_data(command: str) -> None:
+    assert_allowed(run_guard(bash(command)))
+
+
+# FALSE DENIES, PINNED AS THEY ARE: Get-BashHeredocView makes the guard deny each of these, and bash
+# takes the walk as data. The guard's header names each shape, and every deny ends with the remedy
+# below. The guard's Deny says why it leaves out text something would run.
+HEREDOC_BASH_LINES_FALSE_DENY = [
+    pytest.param(
+        "echo 'q'; cat <<END-X\nx\nEND-X\ncat<<'Y'\nfind /proc is data\nY",
+        id="glued-opener-the-mask-hid",
+    ),
+    pytest.param(
+        "cat<<'A'\nit's\nA\ncat<<'B'\nfind /proc is data\nB", id="apostrophe-in-a-glued-body"
+    ),
+    pytest.param(
+        "cat <<END-X\nx\nEND-X\necho hi # see ; find /proc", id="comment-on-an-exposed-line"
+    ),
+    pytest.param(
+        'git commit -F - <<\'EOF\'\nDon\'t do that.\nEOF\necho "a \\" ; find /proc \\" b"',
+        id="escaped-double-quote-after-an-odd-quote-body",
+    ),
+    pytest.param(
+        "git commit -F - <<'EOF'\nfs-scan guard: don't walk\nEOF\n"
+        "gh pr comment 1 --body 'It'\\''s denied; find /proc stays blocked'",
+        id="escaped-single-quote-after-an-odd-quote-body",
+    ),
+]
+
+_DATA_REMEDY = (
+    " If nothing would run this walk, now or later, because it is only data (for example in a"
+    " heredoc body, quoted text or a comment), this deny is false: either put the text in a file"
+    " with the Write tool and pass the file only in a way that still runs no walk"
+    " (`git commit -F <file>`, `gh pr comment --body-file <file>`), or remove the comment."
+)
+
+
+@pytest.mark.parametrize("command", HEREDOC_BASH_LINES_FALSE_DENY)
+def test_a_false_deny_of_the_lines_bash_runs_view_ends_with_the_remedy(command: str) -> None:
+    reason = assert_denied(run_guard(bash(command)))
+    assert reason.endswith(_DATA_REMEDY), reason
+
+
+# The four places the guard denies, a PowerShell deny, and a body that xargs would run.
+@pytest.mark.parametrize(
+    ("command", "tool"),
+    [
+        ("find /proc", "Bash"),
+        ("find // -name x", "Bash"),
+        ("grep -r pattern /proc", "Bash"),
+        ("grep -r foo //", "Bash"),
+        ("find /proc", "PowerShell"),
+        ("xargs -L1 env<<'EOF'\nfind /proc\nEOF", "Bash"),
+    ],
+)
+def test_every_kind_of_deny_ends_with_the_remedy(command: str, tool: str) -> None:
+    reason = assert_denied(run_guard(bash(command, tool=tool)))
+    assert reason.endswith(_DATA_REMEDY), reason
+
+
+# THE FORMS THAT REMEDY NAMES, after what comes before the walk's text in each false deny above.
+# `gh pr comment --body-file` takes that text from a file, in place of the command that read it, and
+# the comment row has its comment removed. The last row passes a commit message by file too. The
+# guard allows a command with no `find` or `grep` in it before any view reads it, so each row names
+# one, in a file name or an argument.
+HEREDOC_BASH_LINES_REMEDIED_ALLOW = [
+    pytest.param(
+        "echo 'q'; cat <<END-X\nx\nEND-X\ngh pr comment 1 --body-file find.md",
+        id="glued-opener-the-mask-hid-body-file",
+    ),
+    pytest.param(
+        "cat<<'A'\nit's\nA\ngh pr comment 1 --body-file find.md",
+        id="apostrophe-in-a-glued-body-body-file",
+    ),
+    pytest.param("cat <<END-X\nx\nEND-X\necho find", id="comment-on-an-exposed-line-removed"),
+    pytest.param(
+        "git commit -F - <<'EOF'\nDon't do that.\nEOF\ngh pr comment 1 --body-file find.md",
+        id="escaped-double-quote-after-an-odd-quote-body-file",
+    ),
+    pytest.param(
+        "git commit -F - <<'EOF'\nfs-scan guard: don't walk\nEOF\n"
+        "gh pr comment 1 --body-file find.md",
+        id="escaped-single-quote-after-an-odd-quote-body-file",
+    ),
+    pytest.param(
+        "git commit -F find.txt\ngh pr comment 1 --body-file grep.md",
+        id="message-file-and-body-file",
+    ),
+]
+
+
+@pytest.mark.parametrize("command", HEREDOC_BASH_LINES_REMEDIED_ALLOW)
+def test_the_remedy_a_false_deny_names_is_allowed(command: str) -> None:
+    assert "find" in command or "grep" in command, "the guard allows this before any view reads it"
+    assert_allowed(run_guard(bash(command)))
+
+
 # KNOWN GAPS, PINNED AS THEY ARE: bash runs the walk in each of these, and the guard allows it. The
 # guard's header names each shape. A fix that starts denying one fails this test on purpose: move
 # the row to a deny corpus then, move both counts in EXPECTED_ROW_COUNTS, and drop the shape from
 # the header.
 HEREDOC_KNOWN_GAP_ALLOW = [
+    # Get-BashHeredocView blanks every line from one with a `<<` after an unclosed `((`.
     pytest.param(
-        "cat <<'EOF'\n EOF\ncat <<B\nEOF\n$(find /proc)\nB",
-        id="known-gap-padded-copy-of-a-quoted-delimiter",
+        "(( y = x << n )); cat <<'EOF'\n EOF\ncat <<B\nEOF\nfind /proc\nB",
+        id="known-gap-shift-on-the-opener-line",
     ),
-    # The substitution form reaches the heredoc pass; the bare walk is the views' half alone.
+    # A spaced `<<` in a comment, in a command with no quote, is read as an opener.
+    pytest.param("echo x # <<A\nfind /proc", id="known-gap-opener-in-a-comment"),
+    # Bash ends a body in a command substitution at the closing paren; no reading here does.
+    pytest.param("x=$(cat <<EOF\nhi\nEOF)\nfind /proc", id="known-gap-delimiter-before-a-paren"),
+    # In the first three rows below, a heredoc's opener is on a line the bash mask blanked as body,
+    # so Get-BashHeredocView does not read it, and Hide-HeredocBodies then misreads that heredoc.
     pytest.param(
-        "cat <<A <<B\nA\ncat <<C\nB\n$(find /proc)\nC",
-        id="known-gap-second-opener-on-a-line-substitution",
+        "echo 'q'; cat <<END-X\nx\nEND-X\ncat <<END-Y\ny\nEND-Y\nfind /proc",
+        id="known-gap-hidden-opener-with-a-delimiter-captured-in-part",
     ),
     pytest.param(
-        "cat <<A <<B\nA\ncat <<C\nB\nfind /proc\nC", id="known-gap-second-opener-on-a-line-walk"
+        "cat <<'EOF'\n EOF\ncat <<C\nEOF\ncat <<'B'\n B\ncat <<D\nB\nfind /proc\nD\nC",
+        id="known-gap-hidden-opener-with-a-padded-copy",
+    ),
+    pytest.param(
+        "echo 'q'; cat <<EOF\nE\\\nOF\ncat <<EOF\nE\\\nOF\nfind /proc",
+        id="known-gap-hidden-opener-ended-by-joining",
+    ),
+    # Bash reads this delimiter as `EOF`; ConvertFrom-HeredocWord does not expand the escape.
+    pytest.param(
+        "cat <<$'E\\x4fF'\ncat <<B\nEOF\nfind /proc\nB",
+        id="known-gap-escape-in-an-ansi-c-quoted-delimiter",
     ),
 ]
 
@@ -1814,6 +2041,10 @@ def test_nested_subshell_sites_that_allow_are_read_in_linear_time() -> None:
 # `<<` in a subshell comment that this base denies; the rows below hold that shape. The copy is read
 # from git history, so a checkout without it skips; CI's test legs fetch the full history.
 _BASE_SHA = "3cf5d9732370e7c73cd308aaaa3a5167ae29f34a"
+# THE LINES-BASH-RUNS VIEW MAY ONLY ADD DENIES TOO (BACKLOG #5607), so the guard is also compared
+# with its copy at 2c5ee633840, the main that view was built on, which holds every deny the per-site
+# texts and the heredoc pass added after 3cf5d973237.
+_BASE_SHAS = (_BASE_SHA, "2c5ee6338402074b901bbfab1029cfcf542dd3b4")
 
 # Runs each copy of the hook once per command with the payload on a redirected stdin, in one pwsh
 # process, and prints one line per copy: a 1 for a deny and a 0 for an allow, per command.
@@ -1874,20 +2105,23 @@ _DIFFERENTIAL_CHUNKS = 4
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize("chunk", range(_DIFFERENTIAL_CHUNKS))
 def test_every_command_the_base_denies_is_still_denied(tmp_path: Path, chunk: int) -> None:
-    proc = subprocess.run(
-        ["git", "show", f"{_BASE_SHA}:scripts/hooks/block-unbounded-fs-scan.ps1"],
-        cwd=GUARD.parents[2],
-        capture_output=True,
-    )
-    if proc.returncode != 0:
-        pytest.skip(f"{_BASE_SHA} is not in this checkout: {proc.stderr.decode(errors='replace')}")
-    base = tmp_path / "base-guard.ps1"
-    base.write_bytes(proc.stdout)
+    bases = []
+    for n, sha in enumerate(_BASE_SHAS):
+        proc = subprocess.run(
+            ["git", "show", f"{sha}:scripts/hooks/block-unbounded-fs-scan.ps1"],
+            cwd=GUARD.parents[2],
+            capture_output=True,
+        )
+        if proc.returncode != 0:
+            pytest.skip(f"{sha} is not in this checkout: {proc.stderr.decode(errors='replace')}")
+        base = tmp_path / f"base-guard-{n}.ps1"
+        base.write_bytes(proc.stdout)
+        bases.append(str(base))
     rows = _differential_rows()[chunk::_DIFFERENTIAL_CHUNKS]
     commands = tmp_path / "commands.json"
     commands.write_text(json.dumps(rows), encoding="utf-8")
     scripts = tmp_path / "scripts.json"
-    scripts.write_text(json.dumps([str(base), str(GUARD)]), encoding="utf-8")
+    scripts.write_text(json.dumps([*bases, str(GUARD)]), encoding="utf-8")
     driver = tmp_path / "driver.ps1"
     driver.write_text(_VERDICT_DRIVER, encoding="utf-8")
     run = subprocess.run(
@@ -1905,16 +2139,18 @@ def test_every_command_the_base_denies_is_still_denied(tmp_path: Path, chunk: in
         timeout=580,
     )
     assert run.returncode == 0, f"driver exited {run.returncode}: {run.stderr}"
-    old, new = run.stdout.splitlines()[-2:]
-    assert len(old) == len(new) == len(rows)
-    # The floor: a run in which both copies failed open would compare nothing.
-    assert old.count("1") > len(rows) // 4, f"the base denied only {old.count('1')} commands"
-    # A floor on what was compared. Each chunk measured 260 or 261 rows, of which 200 are its
+    *olds, new = run.stdout.splitlines()[-(len(bases) + 1) :]
+    assert len(new) == len(rows) and all(len(old) == len(rows) for old in olds)
+    # The floor: a run in which every copy failed open would compare nothing.
+    for old in olds:
+        assert old.count("1") > len(rows) // 4, f"a base denied only {old.count('1')} commands"
+    # A floor on what was compared. Each chunk measured 285 or 286 rows, of which 200 are its
     # quarter of the two-site rows, so this catches at least those rows collapsing. It does not
     # catch the corpus rows dropping out, or part of the two-site rows going.
     assert len(rows) >= 200, f"chunk {chunk} compared only {len(rows)} commands"
-    lost = [rows[i] for i in range(len(rows)) if old[i] == "1" and new[i] == "0"]
-    assert lost == [], f"{len(lost)} commands the base denies are now allowed: {lost[:10]}"
+    for sha, old in zip(_BASE_SHAS, olds, strict=True):
+        lost = [rows[i] for i in range(len(rows)) if old[i] == "1" and new[i] == "0"]
+        assert lost == [], f"{len(lost)} commands {sha[:11]} denies are now allowed: {lost[:10]}"
 
 
 # ============================================ the corpora must not quietly shrink
@@ -1954,7 +2190,11 @@ EXPECTED_ROW_COUNTS = {
     "SITE_TEXT_ALLOW": 21,
     "HEREDOC_SUBSTITUTION_DENY": 33,
     "HEREDOC_SUBSTITUTION_ALLOW": 15,
-    "HEREDOC_KNOWN_GAP_ALLOW": 3,
+    "HEREDOC_BASH_LINES_DENY": 24,
+    "HEREDOC_BASH_LINES_ALLOW": 10,
+    "HEREDOC_BASH_LINES_FALSE_DENY": 5,
+    "HEREDOC_BASH_LINES_REMEDIED_ALLOW": 6,
+    "HEREDOC_KNOWN_GAP_ALLOW": 7,
 }
 
 

@@ -115,7 +115,13 @@ from messagefoundry.domainshape import (
     is_canonical_ipv4,
     upn_suffix_key,
 )
-from messagefoundry.hostlist import allow_entry_problem, names_no_host, parse_allow_entry
+from messagefoundry.hostlist import (
+    allow_entry_problem,
+    bracketed_host_refusal,
+    host_is_bracketed,
+    names_no_host,
+    parse_allow_entry,
+)
 from messagefoundry.logging_setup import LOG_LEVELS
 
 # Moved to netaddr, the neutral leaf, so the HTTP listener reads them without importing private
@@ -2438,6 +2444,15 @@ class InboundSettings(_Section):
     )
     refused_body_head_bytes: int = Field(default=REFUSED_BODY_HEAD_BYTES, ge=256, le=1024 * 1024)
 
+    @field_validator("bind_host")
+    @classmethod
+    def _bind_host_is_bare(cls, value: str) -> str:
+        # BACKLOG #5915 step 8, a fail-closed tightening: refused once here, at load, rather than
+        # at each listener's build, where the exposure gate would misread `[::1]` as off-box.
+        if host_is_bracketed(value):
+            raise ValueError(bracketed_host_refusal("[inbound].bind_host"))
+        return value
+
     @field_validator("max_staged_depth")
     @classmethod
     def _non_negative_depth(cls, value: int) -> int:
@@ -3123,7 +3138,19 @@ class LoggingSettings(_Section):
         # Vault BACKLOG #2375. Before this, such text raised out of the #1966 gate, or passed it
         # and then raised out of the forwarder's own socket call, so the start died with a
         # traceback either way.
-        return _checked_host_text(value, "[logging].forward_host")
+        checked = _checked_host_text(value, "[logging].forward_host")
+        if checked is not None and host_is_bracketed(checked):
+            # BACKLOG #5915 step 8, a fail-closed tightening: no [egress].allowed_syslog entry can
+            # match a bracketed collector, and resolvers disagree on it. Refused, not stripped, so
+            # the setting, the allowlist check and the dialled host are one address.
+            raise ValueError(
+                bracketed_host_refusal(
+                    "[logging].forward_host",
+                    ", and keep the brackets for the [egress].allowed_syslog entry that admits "
+                    "it, such as '[::1]:6514'",
+                )
+            )
+        return checked
 
     @field_validator("ntp_peer")
     @classmethod

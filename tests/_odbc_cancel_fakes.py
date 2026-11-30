@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 import types
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -52,6 +53,7 @@ class RawCursor:
     def __init__(self, conn: RawConn) -> None:
         self._conn = conn
         self.freed = False
+        self.cancelled = False  # an honoured cancel: the statement fails as pyodbc's HY008 does
         self.description = [("r", int, None, 10, 10, 0, False)]
         self._row: tuple[Any, ...] | None = None
 
@@ -65,6 +67,8 @@ class RawCursor:
         if self.freed:
             c.note(USE_AFTER_FREE)
         c.note("execute:end")
+        if self.cancelled:
+            raise RuntimeError("[HY008] operation cancelled by the stand-in driver")
         if sql in c.fails:
             raise RuntimeError("refused by the stand-in server")
         self._row = c.rows.get(sql)
@@ -79,6 +83,24 @@ class RawCursor:
         if self.freed:
             self._conn.note(USE_AFTER_FREE)
         return self._row
+
+    def cancel(self) -> None:
+        """``SQLCancel``, which pyodbc runs from another thread while this cursor's call runs. A
+        connection that ``honours_cancel`` sets ``release``, which every connection on that
+        event shares, so it lets every held call return, then the cancel lingers in
+        the driver for ``cancel_lingers`` seconds, a window for a close to free the handle under
+        it, recorded as a use after free."""
+        c = self._conn
+        c.note("cursor.cancel:start")
+        if self.freed:
+            c.note(USE_AFTER_FREE)
+        if c.honours_cancel:
+            self.cancelled = True
+            c.release.set()
+        time.sleep(c.cancel_lingers)
+        if self.freed:
+            c.note(USE_AFTER_FREE)
+        c.note("cursor.cancel:end")
 
     def close(self) -> None:
         c = self._conn
@@ -102,7 +124,8 @@ class RawConn:
     driver, so a close beside it frees the handle under it. ``block_cursor_close`` makes the first
     cursor close wait too, a place for a cancellation to land during cleanup, and
     ``block_conn_close`` does the same for the first connection close. ``block_cursor`` makes the
-    first ``cursor()`` call wait, a place for a cancellation to land while a cursor is made."""
+    first ``cursor()`` call wait, a place for a cancellation to land while a cursor is made.
+    ``honours_cancel`` and ``cancel_lingers`` shape a cursor's ``cancel`` (:meth:`RawCursor.cancel`)."""
 
     def __init__(
         self,
@@ -118,6 +141,8 @@ class RawConn:
         block_cursor_close: bool = False,
         block_conn_close: bool = False,
         block_cursor: bool = False,
+        honours_cancel: bool = True,
+        cancel_lingers: float = 0.0,
     ) -> None:
         self.log = log
         self.release = release
@@ -129,6 +154,8 @@ class RawConn:
         self.block_cursor_close = block_cursor_close
         self.block_conn_close = block_conn_close
         self.block_cursor = block_cursor
+        self.honours_cancel = honours_cancel
+        self.cancel_lingers = cancel_lingers
         self._prefix = f"{name}:" if name else ""
         self.cursors: list[RawCursor] = []
         self.closed = False

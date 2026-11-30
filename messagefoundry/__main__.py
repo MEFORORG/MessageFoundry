@@ -2805,7 +2805,7 @@ def _start_logging_gates(
             print(
                 f"error: {_egress_gap}; refusing to start. List the collector in "
                 "[egress].allowed_syslog as 'host' or '[v6]' (any port), or 'host:port' or "
-                "'[v6]:port', and give an IPv6 forward_host unbracketed.",
+                "'[v6]:port'.",
                 file=sys.stderr,
             )
             return 2
@@ -5986,7 +5986,7 @@ def _supervise(args: argparse.Namespace) -> int:
 
     from messagefoundry.config.anchor import anchor_under_root, resolve_project_root
     from messagefoundry.last_resort import run_guarded
-    from messagefoundry.pipeline.supervisor import supervise
+    from messagefoundry.pipeline.supervisor import TeardownBoundedExecutor, supervise
 
     # Stdout first, so nothing below runs with no handler. Once the settings are read and the
     # gates ahead of it have passed, `_start_logging` installs the handlers again, with the off-box
@@ -6346,6 +6346,8 @@ def _supervise(args: argparse.Namespace) -> int:
                 "start the fleet."
             )
 
+    # BACKLOG #5894: asyncio.run's closing wait for its executor is bounded, not 300 s. The
+    # interpreter's own exit still joins a worker thread that never returns (ADR 0037).
     return run_guarded(
         supervise(
             config,
@@ -6368,7 +6370,8 @@ def _supervise(args: argparse.Namespace) -> int:
                     enforcing=enforcing,
                 ),
             ),
-        )
+        ),
+        default_executor=TeardownBoundedExecutor(),
     )
 
 

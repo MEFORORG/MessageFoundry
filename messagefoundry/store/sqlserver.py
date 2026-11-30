@@ -426,6 +426,7 @@ from messagefoundry.store.store import (
     read_transit_bound_attestation_rows,
     reauth_stamp,
     recovery_code_spend,
+    refuse_unknown_birth_roles,
     reingress_token_refusal,
     removal_keeps_way_past,
     report_approval_reseal,
@@ -16232,7 +16233,9 @@ class SqlServerStore(ServerCipherWalk):
         THE IN-PROCESS ``_audit_lock`` IS HELD ACROSS THE WRITE, so every ``record_audit`` in this
         process waits behind it. BACKLOG #2222 reviews that scope for a first sign-in's INSERT
         only; the directory repoint's UPDATE and the administrator's create (BACKLOG #2221) widen
-        it and are not yet in that item."""
+        it and are not yet in that item. That create runs here only when it names no role:
+        ``create_user`` with roles also reads ``roles`` and holds its role rows, in its own
+        transaction of the same shape (BACKLOG #5968)."""
         if not audits:
             await self._execute(sql, params)
             return
@@ -16319,6 +16322,8 @@ class SqlServerStore(ServerCipherWalk):
         adopt_notify_email: bool = True,
         notify_email: str | None = None,
         audits: Sequence[AuditAppend],
+        role_ids: Sequence[str] = (),
+        assigned_by: str | None = None,
     ) -> None:
         check_password_generated(password_generated=password_generated, password_hash=password_hash)
         now = time.time() if now is None else now
@@ -16334,14 +16339,33 @@ class SqlServerStore(ServerCipherWalk):
             password_generated=password_generated,
             directory_object_id=directory_object_id,
             now=now,
-        )
-        # BACKLOG #2592: the whole row, sealed, in one INSERT.
-        await self._execute_with_audits(
-            _MSSQL_USER_INSERT,
-            user_insert_params(await seal_user_async(self._row_sealer, record)),
-            audits,
-            now=now,
-        )
+        ).with_roles(role_ids, assigned_by=assigned_by, now=now)
+        sealed = await seal_user_async(self._row_sealer, record)
+        if not sealed.roles:
+            # BACKLOG #2592: the whole row, sealed, in one INSERT.
+            await self._execute_with_audits(
+                _MSSQL_USER_INSERT, user_insert_params(sealed), audits, now=now
+            )
+            return
+        # BACKLOG #5968: the account, its role rows and its audits in ONE transaction, so no
+        # account commits without the roles it was created with. A role deleted after the check
+        # below fails the user_roles foreign key, which rolls the whole create back. The lock
+        # order and the audit scope are those of _execute_with_audits.
+        async with self._audit_lock:  # noqa: SIM117
+            async with self._acquire() as conn:
+                try:
+                    async with self._cursor(conn) as cur:
+                        await cur.execute("SELECT id FROM roles")
+                        present = [str(r[0]) for r in await cur.fetchall()]
+                        refuse_unknown_birth_roles(sealed, present)
+                        await cur.execute(_MSSQL_USER_INSERT, user_insert_params(sealed))
+                        await self._insert_role_grants(cur, user_id, sealed.roles)
+                        appended = await self._append_audits(cur, audits, now=now)
+                        await self._commit(conn)
+                except Exception:
+                    await self._rollback_or_discard(conn)
+                    raise
+        tee_audits(audits, appended, ts=now)
 
     async def get_user(self, user_id: str) -> UserRecord | None:
         d = await self._fetchone(f"{USER_READ_SQL} WHERE id=?", (user_id,))
@@ -16438,12 +16462,18 @@ class SqlServerStore(ServerCipherWalk):
             return None
         if updated.roles != current.roles:
             await cur.execute(_USER_ROLES_CLEAR, (current.row.id,))
-            for grant in updated.roles:
-                await cur.execute(
-                    _USER_ROLE_INSERT,
-                    (current.row.id, grant.role_id, grant.assigned_at, grant.assigned_by),
-                )
+            await self._insert_role_grants(cur, current.row.id, updated.roles)
         return updated
+
+    async def _insert_role_grants(
+        self, cur: Any, user_id: str, grants: Iterable[RoleGrant]
+    ) -> None:
+        """Write ``grants`` as the account's ``user_roles`` rows, on ``cur`` inside an open
+        transaction."""
+        for grant in grants:
+            await cur.execute(
+                _USER_ROLE_INSERT, (user_id, grant.role_id, grant.assigned_at, grant.assigned_by)
+            )
 
     async def _write_user_txn(self, user_id: str, change: UserChange) -> UserAuthzRecord | None:
         """:meth:`_write_user` in a transaction of its own, committed before it returns."""

@@ -747,7 +747,7 @@ if ($byPath) {
         $occ.RecordsUnplaceable -eq 0 -and $occ.RecordsExamined -eq 0 -and $listedRecords -eq 0
     if (-not $occ.Available -and -not $readableEmpty) {
         Write-Host ("REFUSED: the session registry could not clear '$WorktreePath': $($occ.Detail) " +
-            "(roots $($occ.RootsExamined), records $($occ.RecordsExamined), unplaceable $($occ.RecordsUnplaceable)).") -ForegroundColor Red
+            "(roots $($occ.RootsExamined), records $($occ.RecordsExamined), faults $($occ.RecordsUnplaceable)).") -ForegroundColor Red
         throw "Occupancy unknown. Nothing was removed."
     }
     $who = @(Get-WorktreeOccupants -Occupancy $occ -Path $WorktreePath -IncludeNested)

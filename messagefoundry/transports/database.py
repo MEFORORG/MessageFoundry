@@ -3461,8 +3461,9 @@ def _unwinding_a_cancel() -> bool:
 
     **What this does not see, at least.** A borrow made inside an ``except CancelledError`` handler
     reads that handler's cancellation as its own. A cancellation a call site turns into an ordinary
-    exception before its ``finally``, as ``asyncio.timeout`` does, reads as that exception; no call
-    site in this module or ``pipeline/reference_sync.py`` does either."""
+    exception before its ``finally``, as ``asyncio.timeout`` does, reads as that exception. The one
+    known case in this module or ``pipeline/reference_sync.py`` is an ``Exception`` raised by
+    :func:`_cancel_running_statement`, which replaces the cancellation the sync was unwinding."""
     exc = sys.exc_info()[1]
     return exc is not None and not isinstance(exc, Exception)
 
@@ -4342,7 +4343,14 @@ async def _close_cursor(cur: Any) -> None:
             logger.debug("DATABASE: cursor close failed, ignored: %s", _safe_db_error(exc))
 
 
-async def _close_and_release(pool: Any, conn: Any, cur: Any, *, discard: bool = False) -> None:
+async def _close_and_release(
+    pool: Any,
+    conn: Any,
+    cur: Any,
+    *,
+    discard: bool = False,
+    settles: list[asyncio.Future[Any]] | None = None,
+) -> None:
     """Close ``cur``, then return ``conn`` to ``pool``, and never return it while the close may
     still be running on its worker thread (PR 2593 Lander hold).
 
@@ -4370,9 +4378,10 @@ async def _close_and_release(pool: Any, conn: Any, cur: Any, *, discard: bool = 
     waiting for it at a bound (:func:`_close_pool_bounded`). The connection's
     ``statement_timeout`` bounds that time, unless at least it is ``0``, the pool set none, or
     the driver connection carries no timeout, where nothing bounds it (BACKLOG #5756; a
-    ``DatabaseRef`` sync's pool sets one since BACKLOG #5891, and that sync's wall-clock deadline
-    abandons such a call rather than bounding it; ADR 0159, amendment of 2026-10-30, recorded the
-    connector before it had one).
+    ``DatabaseRef`` sync's pool sets one since BACKLOG #5891. That sync's wall-clock deadline
+    abandons such a call, issues ``SQLCancel`` against it where it can, which a driver may ignore,
+    and discards the connection, so it shortens the call at most and bounds nothing; ADR 0159,
+    amendment of 2026-10-30, recorded the connector before it had one).
 
     **The cancel paths the gate itself closes (BACKLOG #2394).** A cancellation during
     ``conn.cursor()`` reaches this function with no cursor. On a gated connection the rollback
@@ -4397,16 +4406,30 @@ async def _close_and_release(pool: Any, conn: Any, cur: Any, *, discard: bool = 
 
     **``discard`` closes the connection instead of returning it open (BACKLOG #5010).** A caller
     whose own rollback failed passes it, since the transaction may still be open on a live session
-    and the next borrower's commit would commit it. The handle is dropped here, before any await,
-    so no path below can lend the connection again; the job that closes the cursor then closes the
-    handle, and the pool gets the connection back closed (:func:`_release`). Where the executor is
-    shut down, no job runs, and the handle is left for pyodbc to close when it is collected.
+    and the next borrower's commit would commit it. A ``DatabaseRef`` sync whose wall-clock bound
+    fired before its cursor close, in the statement or the ``cursor()`` call, passes it too
+    (BACKLOG #5891): that connection is closed with no rollback, once the abandoned call, and any
+    ``SQLCancel`` issued against it
+    (:meth:`~messagefoundry.odbc_call_gate.CallGate.cancel_running`), has returned. The handle is
+    dropped here, before any await, so no path below can lend the connection again; the job that
+    closes the cursor then closes the handle, and the pool gets the connection back closed
+    (:func:`_release`). Where the executor is shut down, no job runs, and the handle is left for
+    pyodbc to close when it is collected.
 
     **A connection-class failure discards the connection too (BACKLOG #5748).** When the exception
     in flight through the caller's ``finally`` carries SQLSTATE class 08 (:func:`_connection_lost`),
     the handle is presumed dead, so it is closed rather than lent to the next borrower. A caller
     that has already handled its exception, as the login role probe does, passes ``discard``
-    itself."""
+    itself.
+
+    **``settles`` receives the future of the close job this call starts** (BACKLOG #5891), as soon
+    as it is started, on the cancel path too, where this function does not wait for it. That
+    future is done only once the job has ended: the cursor close, and with ``discard`` the
+    connection close, run after any call still running on ``conn`` has returned. On the fallback
+    for a cursor with no raw pyodbc cursor it is a task, which loop teardown can cancel before
+    the job ends. Nothing is appended where no job starts: with no cursor and nothing to close or
+    roll back, on an ungated connection's cancel path, and where the pool's executor is shut
+    down."""
     cancelled = _unwinding_a_cancel()
     if not discard and not cancelled and _connection_lost(sys.exc_info()[1]):
         discard = True
@@ -4456,6 +4479,8 @@ async def _close_and_release(pool: Any, conn: Any, cur: Any, *, discard: bool = 
         # The loop holds a task only weakly; keep this one alive until its done-callback has run.
         _DETACHED_SETTLES.add(work)
         work.add_done_callback(_DETACHED_SETTLES.discard)
+    if settles is not None:
+        settles.append(work)
     if cur is not None:
         what = "a cursor close"
     else:
@@ -4470,6 +4495,39 @@ async def _close_and_release(pool: Any, conn: Any, cur: Any, *, discard: bool = 
         _return_when_settled(pool, conn, work, what)
         raise
     await _release(pool, conn)
+
+
+def _cancel_running_statement(conn: Any, cur: Any) -> bool:
+    """Cancel the statement running on ``cur``, with ``SQLCancel``, and say whether a cancel thread
+    was started (BACKLOG #5891); one that started may find the call returned and cancel nothing.
+    Never waits for the cancel. It can raise: a ``BaseException`` that is not an ``Exception``,
+    from starting the cancel's thread, is raised again, and an ``Exception`` such as a
+    ``MemoryError`` outside that start, in the reads before it or in its failure log, is not
+    caught. So a caller runs its cleanup in a ``finally``, which discards the connection but, after
+    such an ``Exception``, does not keep the caller's wall-clock bound: :func:`_close_and_release`
+    then waits for the abandoned call, with no bound of its own, and the sync records no cap for
+    it unless an outside cancel ends that wait first.
+    ``False`` does not mean nothing is running, nor that no cancel runs
+    (:meth:`~messagefoundry.odbc_call_gate.CallGate.cancel_running`).
+
+    pyodbc 5.3.0's ``Cursor.cancel`` calls ``SQLCancel`` and is made to be called from another
+    thread while that cursor's call runs; aioodbc 0.5.0's ``Cursor`` has no ``cancel`` of its own,
+    so it is reached on the raw pyodbc cursor (:func:`~messagefoundry.odbc_call_gate.raw_cursor`).
+    It runs through ``conn``'s call gate (:meth:`~messagefoundry.odbc_call_gate.CallGate.cancel_running`),
+    on a thread of its own, only while a call aioodbc submitted, other than a close, is running
+    there and has not yet returned; no close frees the statement handle until a cancel that thread
+    claimed has ended. Call it only where the call running on ``conn`` is ``cur``'s.
+
+    Nothing is cancelled with no gate, no cursor, or no ``cancel`` on the raw cursor (a test
+    double), and where no such call is running. A driver that ignores the cancel, or a call that
+    is not interruptible, still runs to its end, so a caller must not count on it: it shortens an
+    abandoned call where the driver honours it, and bounds nothing."""
+    gate = call_gate(conn)
+    raw_cur = None if cur is None else raw_cursor(cur)
+    cancel = getattr(raw_cur, "cancel", None)
+    if gate is None or not callable(cancel):
+        return False
+    return gate.cancel_running(cancel)
 
 
 async def _close_cursor_then_drop(cur: Any, raw: Any, gate: CallGate | None, pool: Any) -> None:
@@ -4533,8 +4591,10 @@ def _close_after_a_cancel(conn: Any, raw_cur: Any) -> None:
 
 def _close_and_discard(raw_cur: Any, raw: Any) -> None:
     """On a worker thread, inside the connection's call gate when it has one: close the cursor,
-    if there is one, then the driver connection :func:`drop_handle` took off it, because its
-    transaction could not be rolled back (BACKLOG #5010). Never raises."""
+    if there is one, then the driver connection :func:`drop_handle` took off it: because its
+    transaction could not be rolled back (BACKLOG #5010), or because a ``DatabaseRef`` sync's
+    wall-clock bound abandoned its statement, which it closes with no rollback (BACKLOG #5891).
+    Never raises."""
     if raw_cur is not None:
         _close_raw_cursor(raw_cur)
     _close_dropped(raw)

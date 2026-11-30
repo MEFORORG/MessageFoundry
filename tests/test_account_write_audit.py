@@ -78,8 +78,8 @@ async def _details(store: MessageStore, action: str) -> list[dict[str, Any]]:
 async def test_create_local_user_commits_user_created_with_its_roles(
     store: MessageStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The row names the roles, so it commits with the role write. Refused, the roles roll back
-    with it: the INSERT before stays, holding no role, and its credential is never returned."""
+    """The row names the roles, so it commits with the account and its roles, in one transaction
+    (BACKLOG #5968). Refused, all three roll back: no account is left holding the name."""
     service = await _service(store)
     refused = _refuse(monkeypatch, store, "user.created")
     with pytest.raises(sqlite3.OperationalError):
@@ -87,8 +87,7 @@ async def test_create_local_user_commits_user_created_with_its_roles(
             username="lost", display_name=None, email=None, roles=[VIEWER], actor="admin"
         )
     assert refused == ["user.created"]
-    lost = await store.get_user_by_username("lost")
-    assert lost is not None and await store.get_user_role_ids(lost.id) == []
+    assert await store.get_user_by_username("lost") is None
     assert await _details(store, "user.created") == []
 
     monkeypatch.undo()

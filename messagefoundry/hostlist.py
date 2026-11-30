@@ -23,6 +23,8 @@ __all__ = [
     "HostKey",
     "allow_entry_problem",
     "canonical_host",
+    "bracketed_host_refusal",
+    "host_is_bracketed",
     "names_no_host",
     "parse_allow_entry",
     "port_number",
@@ -63,6 +65,29 @@ def port_number(value: object) -> int | None:
     if isinstance(value, str):
         return port_or_zero(value) or None
     return None
+
+
+def host_is_bracketed(text: str) -> bool:
+    """True when ``text``, a host setting's value, holds a ``[`` or ``]`` as written or in its NFKC
+    form, which folds the full-width brackets U+FF3B and U+FF3D to ASCII ones as the "idna" codec
+    the socket layer applies does (BACKLOG #5915 step 8). The NFKC form is read whether or not
+    that codec accepts the rest of the text.
+
+    A host setting names an IPv6 literal bare, as ``::1``; brackets belong to a URL and to an
+    allowlist entry. A bracketed host matches no allowlist entry, and resolvers disagree on it:
+    glibc resolves ``[::1]`` to nothing, while Windows reads it as ``::1`` and dials it."""
+    folded = unicodedata.normalize("NFKC", text)
+    return any(c in t for c in "[]" for t in (text, folded))
+
+
+def bracketed_host_refusal(setting: str, tail: str = "") -> str:
+    """The refusal text for a bracketed ``setting``, the one wording every caller of
+    :func:`host_is_bracketed` raises with. It never quotes the value, which may be a pasted URL
+    carrying a credential."""
+    return (
+        f"{setting} is written in brackets, which it never takes; write an IPv6 address bare, "
+        f"such as '::1'{tail}"
+    )
 
 
 def canonical_host(text: str) -> HostKey | None:
