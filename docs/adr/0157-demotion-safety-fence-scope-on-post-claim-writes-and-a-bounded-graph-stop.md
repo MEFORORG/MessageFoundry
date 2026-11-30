@@ -1452,20 +1452,20 @@ run. (The `8bf008396` build tore the drain side down before raising; the Lander 
 for clearing it under a still-live listener.)
 
 *Amended 2026-11-30, BACKLOG #4684:* three of these are changed. `start()`'s teardown of residual
-state no longer ends at a failed stop: the rest of the teardown runs, the inbound whose stop failed
-is set aside (`_unstopped_sources`, so it reads as not running), and `start()` builds the graph,
-rebuilding the drain side that teardown cleared. Nothing binds a set-aside inbound's name until its
-stop is retried and succeeds: the start's own bind, an operator start and a reload's bind each retry
-it first. A retry that fails is what a bind failure is on that path: `start()` isolates and records
-it (ADR 0031), an operator start raises it, and a reload rolls back on it, so a reload that rebinds
-such an inbound fails until its stop succeeds. A set-aside inbound this start does not bind is
-logged and alerted, with no record. A failed or cancelled per-connection stop (`stop_inbound`, a
-reload, a schedule park) now sets its source aside too, where it used to forget it. Every teardown,
-SHUTDOWN or DEMOTE, stops the set-aside inbounds again, and they count as residual state. `stop()` settles a
-prior demotion's abandoned stops before it re-raises a stop failure, and `start()` settles them,
-for at most `_PENDING_STOP_SETTLE_SECONDS`, before it binds. A stop failure in the failed-start
-unwind is logged, and the start error is the one raised. `stop()`'s own failed-stop path, which
-keeps the drain side, is unchanged.
+state no longer ends at a failed stop: the rest of the teardown runs, and `start()` builds the
+graph, rebuilding the drain side that teardown cleared. Each inbound whose stop failed stays in
+`_sources`, as `_forget_stopped_sources` already keeps one whose listener may still be live, so
+`_start_inbound_unsafe`'s early return on a registered name binds nothing over it. After the binds,
+`start()` records it failed and alerts (ADR 0031), so `/status` shows the failure beside a
+listener that reads as running; one no longer in the graph is alerted with no record. Every other
+path treats it as any registered listener: a later stop, restart, reload or SHUTDOWN stops it
+again, a SHUTDOWN stop that fails again raises as before, and a DEMOTE stops it as it stops any
+listener, logging a stop that fails and abandoning one that overruns its budget. A failed per-connection stop (`stop_inbound`, a reload's quiesce, a schedule
+park) still forgets its source, as it did, so a later bind can land over a listener that may still
+be live; that is left open. `stop()` settles a prior demotion's abandoned stops before it re-raises
+a stop failure, and `start()` settles them, for at most `_PENDING_STOP_SETTLE_SECONDS`, before it
+binds. A stop failure in the failed-start unwind is logged with its traceback, and the start error
+is the one raised. `stop()`'s own failed-stop path, which keeps the drain side, is unchanged.
 
 Two findings from review of this amendment are closed in it, not left open: the cleared drain side
 under a still-live listener (fixed above, *Joined is not stopped*), and a third cancel leaving cut
