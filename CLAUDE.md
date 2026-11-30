@@ -354,6 +354,7 @@ on 2026-11-30, under record d20261130T205934217-adcecf, and bind exactly as if t
 - **THE LANDER MAY RESOLVE A CONFLICT THAT TOUCHES CODE. OWNER RULING 2026-09-29, IN SESSION.**
 - **The Lander may arm auto-merge in two cases (owner ruling 2026-10-07).**
 - **Safeguards for both cases (Manager decision 2026-10-07; the owner was told).**
+- **A required context with no check run on the head yet is pending**
 - Where *4c* tells an author to push again
 
 **ASVS record work is a Manager's, dispatched to vault Builders (owner ruling 2026-09-23).** It
@@ -406,6 +407,7 @@ The paragraphs whose leads follow moved verbatim to [`docs/roles/GOVERNANCE.md`]
 on 2026-11-30, under record d20261130T205934217-adcecf, and bind exactly as if they still stood here:
 
 - **The Lander may send a repair Builder subagent to a held PR as soon as the hold is posted**
+- **Repairing at once, and the shorter windows in the next paragraph, raise at least this risk:**
 - **A held PR whose author has not acknowledged the hold within 30 minutes transfers to the Repair Manager.**
 
 **Every seat but Special runs the driver and empower rules.** Each seat except Special applies the
@@ -608,8 +610,10 @@ Builder, a subagent included, still never waits and puts its question in its rep
   session opens its own pull request*.
 - **The merge is the Lander's, and NO LABEL BLOCKS IT.** This bullet
   moved verbatim to [`docs/roles/GOVERNANCE.md`](docs/roles/GOVERNANCE.md) on 2026-11-30,
-  under record d20261130T205934217-adcecf, and binds exactly as if it still stood here. Its leads:
-  - **The merge is the Lander's, and NO LABEL BLOCKS IT.**
+  under record d20261130T205934217-adcecf, and binds exactly as if it still stood here. The
+  delegated-decision ruling, its in-person limits (signing or re-signing the register, money,
+  credentials, irreversible acts) and 'No seat signs, re-signs or edits the signed text' bind
+  every seat; their text is in docs/roles/GOVERNANCE.md. Its inner leads:
   - **The Lander checks for PROOF THAT CODE REVIEW RAN on the change (owner ruling 2026-09-29, in session).**
   - **The Lander may merge when none of the open findings changes behaviour or weakens a control, or the owner has ruled that each one that does may merge, once it has named each open finding on the PR.**
   - **Two kinds of behaviour change are the Lander's own, as class B: empower added classes 2 and 3 (owner instruction and delegation of 2026-11-28, in the Lander's chat; record d20261129T014004322-8bc82b).**

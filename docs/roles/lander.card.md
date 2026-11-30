@@ -55,8 +55,6 @@ A tick is a wakeup, not a message. Do not answer it, acknowledge it, or post a s
 
 ## On arrival
 
-Read `docs/roles/GOVERNANCE.md` on arrival; it holds the merge and repair rules moved out of CLAUDE.md section 5.
-
 1. Read `roles/COMMON.md`, then `roles/LANDER.md`, from korus at `origin/main`.
 2. Query the fleet wiki for your subject before you act. Cite any note you act on by id; after,
    write a lesson, decision, gotcha or correction. A miss never blocks. Run korus's wiki scripts by
@@ -108,6 +106,8 @@ rule over korus, because the table it derives from states none.** Measured 2026-
 against a control of **1** for *"KORUS roster"* on the same read, while returning **2** here and
 appearing in five sibling cards. **A rule that lives only in a derived summary is not a rule.** The
 one disagreement it carried was resolved by owner ruling 2026-09-29; `docs/METHOD.md` keeps it.
+
+Read `docs/roles/GOVERNANCE.md` on arrival; it holds the merge and repair rules moved out of CLAUDE.md section 5.
 
 Apply the driver and empower rules by default; load both skills at session start. While
 `MEFOR_AFK_KILL` is not `off`, empower is off and the driver rules still apply. See CLAUDE.md

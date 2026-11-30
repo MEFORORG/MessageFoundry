@@ -289,7 +289,8 @@ jobs:
             tests/test_control_premises.py
             tests/test_review_standards.py
             tests/test_phi_reencrypt_on_write_doc.py
-            tests/test_security_events_feed_doc_once.py"
+            tests/test_security_events_feed_doc_once.py
+            tests/test_claude_md_governance_move.py"
           # FIVE MEMBERS LEFT THIS LIST WITH THE LEDGER (BACKLOG #1250), and this note exists because
           # the ruling above says removing a guard is a different act from adding one. They were
           # test_backlog_status_check, test_backlog_citation_check, test_dangling_citation_check,

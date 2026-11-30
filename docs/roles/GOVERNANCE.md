@@ -3,17 +3,19 @@
 This file holds the Lander's merge rules, its auto-merge safeguards and the repair rules for a held
 pull request. Every paragraph between a `moved-verbatim` begin marker and its end marker moved here
 verbatim from root `CLAUDE.md` section 5 on 2026-11-30, under record d20261130T205934217-adcecf
-(vault decision log; decided by the Manager under the owner's delegation of 2026-11-29, after an
-adversarial review). It moved byte for byte, but for the one link target noted below. Nothing in
-it was reworded or corrected.
+(vault decision log). It was decided by the Manager under the owner's delegation of 2026-11-29,
+whose message reads *"I want you to decide on everything the classifier will let you decide
+using /driver rules"*. The question was *"should CLAUDE.md section 5 seat governance move out of
+the always-loaded file to cut Builder context cost?"*. An adversarial review returned
+AFFIRM-WITH-CHANGES, and the narrower move it asked for was adopted. The text moved byte for
+byte, but for the one link target noted below. Nothing in it was reworded or corrected.
 
 **These paragraphs bind exactly as `CLAUDE.md` section 5 does.** Moving them changed where they are
 read, never what they require or whom they bind. `CLAUDE.md` section 5 keeps an index stub at each
 place they left, listing every paragraph's lead, so a citation of section 5 resolves here in one
 hop.
 
-**The Lander, the Watchdog and the Repair Manager read this file on arrival.** So does any Manager
-acting on a held pull request.
+**The Lander, the Watchdog, the Repair Manager and every Manager read this file on arrival.**
 
 Read the moved text with these notes, which are not part of it:
 
@@ -287,3 +289,9 @@ own independent review the paragraph above requires, before the merge. The proce
   section 5 and korus roles/LANDER.md, so both repos state one merge order. R5 does not block this
   pair."*
 <!-- moved-verbatim:end 3 -->
+
+## Refusal-affected work
+
+Refusal-affected work: owner ruling 2026-11-30 (AskUserQuestion in a Manager's chat, answer
+'Adopt revised rule (Recommended)', record d20261130T212032740-ab4069). Its text is in the empower
+skill, section 'Refusal-affected work', and in korus roles/LANDER.md.

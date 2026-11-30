@@ -39,10 +39,15 @@ _BLOCK = re.compile(
     r"<!-- moved-verbatim:begin (\d+) -->\n(.*?)<!-- moved-verbatim:end \1 -->", re.DOTALL
 )
 _LIST_ITEM = re.compile(r"^(\s*)- (.+)$")
-# A stub's lead sentence may wrap; this many non-list lines may sit between it and its list.
-_STUB_GAP = 3
+# A stub that is itself a bullet names its own lead: "- **<lead>** This bullet".
+_OUTER_LEAD = re.compile(r"^- (\*\*(?:(?!\*\*).)+\*\*) This bullet$")
+# A bold span, which may hold a single-asterisk italic such as *"Sign R1-R9"*.
+_BOLD = re.compile(r"\*\*(?:(?!\*\*).)+\*\*")
+# A stub's lead sentences may wrap; this many non-list lines may sit between the marker and its list.
+_STUB_GAP = 6
 # A moved line shorter than this may be ordinary prose CLAUDE.md legitimately repeats.
 _MIN_LINE = 60
+_GOV = "docs/roles/GOVERNANCE.md"
 
 
 def _read(path: Path) -> str:
@@ -50,13 +55,20 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def _fold(text: str) -> str:
+    """Whitespace folded to single spaces, so wrapping and indent never decide a match."""
+    return " ".join(text.split())
+
+
 def stub_entries(claude: str) -> list[str]:
-    """Every lead listed under a stub in CLAUDE.md, in file order."""
+    """Every lead a stub in CLAUDE.md lists, in file order, the bullet stub's own lead included."""
     lines = claude.splitlines()
     entries: list[str] = []
     for i, line in enumerate(lines):
         if _MARKER not in line:
             continue
+        if i and (outer := _OUTER_LEAD.match(lines[i - 1])):
+            entries.append(outer.group(1))
         j, gap = i + 1, 0
         while j < len(lines) and not _LIST_ITEM.match(lines[j]) and gap < _STUB_GAP:
             j, gap = j + 1, gap + 1
@@ -74,26 +86,19 @@ def moved_blocks(governance: str) -> list[str]:
     return [m.group(2) for m in _BLOCK.finditer(governance)]
 
 
-def _fold(text: str) -> str:
-    """Whitespace folded to single spaces, so wrapping and indent never decide a match."""
-    return " ".join(text.split())
+def required_leads(block: str) -> list[str]:
+    """Every lead a stub must list, exactly: each bold span, wherever it sits, and the opening
+    clause, up to its first comma, of each paragraph that does not open in bold.
 
-
-def _paragraph_leads(block: str) -> list[str]:
-    """Every lead a stub must list: each paragraph's opening, and each bold span opening a line.
-
-    List continuations and indented code are skipped. A bold span opening a line inside a long
-    paragraph, such as the merge bullet's inner rulings, counts as a lead of its own.
+    Numbered-list continuations and indented code are not paragraphs of their own.
     """
-    leads = []
+    leads = _BOLD.findall(_fold(block))
     for para in re.split(r"\n\s*\n", block):
         if not para.strip() or re.match(r"\d+\. ", para) or para.startswith("    "):
             continue
-        lines = para.splitlines()
-        leads.append(_fold(" ".join(lines[:3])).removeprefix("- "))
-        for i, line in enumerate(lines[1:], 1):
-            if line.lstrip().startswith("**"):
-                leads.append(_fold(" ".join(lines[i : i + 3])))
+        opening = _fold(para).removeprefix("- ")
+        if not opening.startswith("**"):
+            leads.append(opening.split(",", 1)[0])
     return leads
 
 
@@ -105,14 +110,15 @@ def mismatches(claude: str, governance: str) -> list[str]:
         problems.append("CLAUDE.md carries no stub entries")
     blocks = moved_blocks(governance)
     folded = _fold("\n".join(blocks))
+    required = [lead for block in blocks for lead in required_leads(block)]
     for entry in entries:
-        hits = folded.count(entry)
-        if hits != 1:
-            problems.append(f"stub lead found {hits} times in GOVERNANCE.md, not once: {entry}")
-    for block in blocks:
-        for lead in _paragraph_leads(block):
-            if not any(lead.startswith(e) for e in entries):
-                problems.append(f"moved paragraph has no CLAUDE.md stub entry: {lead[:80]}")
+        if entry not in required:
+            problems.append(f"stub entry is not an exact lead in {_GOV}: {entry}")
+        elif (hits := folded.count(entry)) != 1:
+            problems.append(f"stub lead found {hits} times in {_GOV}, not once: {entry}")
+    for lead in required:
+        if entries.count(lead) != 1:
+            problems.append(f"moved lead has no single CLAUDE.md stub entry: {lead[:80]}")
     return problems
 
 
@@ -129,8 +135,8 @@ def _as_originally_written(moved: str) -> str:
 def test_moved_text_is_byte_identical_to_the_original() -> None:
     moved = _as_originally_written("".join(moved_blocks(_read(GOVERNANCE))))
     assert hashlib.sha256(moved.encode("utf-8")).hexdigest() == MOVED_SHA256, (
-        "the moved text in docs/roles/GOVERNANCE.md changed. It moved verbatim, so an edit must "
-        "change MOVED_SHA256 in the same commit, deliberately, and must also correct GOVERNANCE.md's "
+        f"the moved text in {_GOV} changed. It moved verbatim, so an edit must change "
+        f"MOVED_SHA256 in the same commit, deliberately, and must also correct {_GOV}'s "
         "header, which says the text was not reworded"
     )
 
@@ -179,7 +185,7 @@ def test_an_inner_lead_dropped_from_a_stub_fails_the_check() -> None:
     entry = "**A delegated decision counts as the owner's ruling (owner ruling 2026-10-22).**"
     broken = claude.replace(f"  - {entry}\n", "")
     assert broken != claude
-    assert any("has no CLAUDE.md stub entry" in p for p in mismatches(broken, governance))
+    assert any("has no single CLAUDE.md stub entry" in p for p in mismatches(broken, governance))
 
 
 def test_a_lead_removed_from_governance_fails_the_check() -> None:
@@ -198,4 +204,27 @@ def test_a_moved_paragraph_with_no_stub_fails_the_check() -> None:
     entry = "**A held PR whose author has not acknowledged the hold within 30 minutes transfers to the Repair Manager.**"
     broken = claude.replace(f"- {entry}\n", "")
     assert broken != claude
-    assert any("has no CLAUDE.md stub entry" in p for p in mismatches(broken, governance))
+    assert any("has no single CLAUDE.md stub entry" in p for p in mismatches(broken, governance))
+
+
+def test_a_truncated_stub_entry_fails_the_check() -> None:
+    """Positive control: an entry must be a whole lead, not a prefix of one."""
+    claude, governance = _read(CLAUDE_MD), _read(GOVERNANCE)
+    entry = "**A held PR whose author has not acknowledged the hold within 30 minutes transfers to the Repair Manager.**"
+    broken = claude.replace(f"- {entry}\n", "- **A held PR whose author\n")
+    assert broken != claude
+    problems = mismatches(broken, governance)
+    assert any("not an exact lead" in p for p in problems)
+    assert any("has no single CLAUDE.md stub entry" in p for p in problems)
+
+
+def test_a_mid_line_ruling_dropped_from_a_stub_fails_the_check() -> None:
+    """Positive control: a bold ruling that opens mid-line still needs its own stub entry."""
+    claude, governance = _read(CLAUDE_MD), _read(GOVERNANCE)
+    entry = (
+        "**Filing an open finding never holds the merge. A finding that goes to the owner holds the "
+        "merge until the owner rules.**"
+    )
+    broken = claude.replace(f"  - {entry}\n", "")
+    assert broken != claude
+    assert any("has no single CLAUDE.md stub entry" in p for p in mismatches(broken, governance))

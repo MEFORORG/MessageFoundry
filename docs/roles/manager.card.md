@@ -70,8 +70,6 @@ least-privilege spelling is the broken one, which is why it survives review.
 
 ## On arrival
 
-Read `docs/roles/GOVERNANCE.md` on arrival; it holds the merge and repair rules moved out of CLAUDE.md section 5.
-
 1. Read `COMMON.md`, then `MANAGER.md`, from korus at `origin/main` -- paths below.
 2. Query the fleet wiki for the owner's subject and each item before you brief it. Cite any note you
    act on by id; after, write a lesson, decision, gotcha or correction. A miss never blocks. Run
@@ -112,6 +110,8 @@ working tree:
 Read the korus `COMMON.md` first, whichever seat you hold. CLAUDE.md section 5 governs where the two
 disagree about this repository. Where a korus playbook and `COMMON.md` disagree, CLAUDE.md
 section 5 says which wins.
+
+Read `docs/roles/GOVERNANCE.md` on arrival; it holds the merge and repair rules moved out of CLAUDE.md section 5.
 
 Apply the driver and empower rules by default; load both skills at session start. While
 `MEFOR_AFK_KILL` is not `off`, empower is off and the driver rules still apply. See CLAUDE.md

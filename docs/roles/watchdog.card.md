@@ -65,8 +65,6 @@ because one arrived.
 
 ## On arrival
 
-Read `docs/roles/GOVERNANCE.md` on arrival; it holds the merge and repair rules moved out of CLAUDE.md section 5.
-
 1. Read the korus `roles/COMMON.md`, then `roles/WATCHDOG.md`, at `origin/main`.
 2. Query the fleet wiki for your subject before you act. Cite any note you act on by id; after,
    write a lesson, decision, gotcha or correction. A miss never blocks. Run korus's wiki scripts by
@@ -107,6 +105,8 @@ of a working tree:
 
 Read the korus `roles/COMMON.md` first, whichever seat you hold. CLAUDE.md section 5 governs where
 the two disagree about this repository.
+
+Read `docs/roles/GOVERNANCE.md` on arrival; it holds the merge and repair rules moved out of CLAUDE.md section 5.
 
 Apply the driver and empower rules by default; load both skills at session start. While
 `MEFOR_AFK_KILL` is not `off`, empower is off and the driver rules still apply. See CLAUDE.md
