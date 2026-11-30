@@ -33,7 +33,9 @@ from __future__ import annotations
 import ast
 import functools
 import json
+import posixpath
 import re
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -44,6 +46,10 @@ from tests._workflow_contexts import changes_arm_pattern, jobs_of
 
 _ROOT = Path(__file__).resolve().parents[1]
 _DOCKERFILE = _ROOT / "docker" / "Dockerfile"
+#: The smoke image is built from the same context, the repo root, so the root .dockerignore filters
+#: its COPY sources too (it has no ``Dockerfile.dockerignore`` of its own).
+_SMOKE_DOCKERFILE = _ROOT / "docker" / "smoke" / "Dockerfile"
+_DOCKERIGNORE = _ROOT / ".dockerignore"
 
 #: The engine modules on the image's start path that the gate names. ci.yml's comment above the
 #: regex says what each is in for. Move this set and that regex together.
@@ -473,3 +479,201 @@ def test_a_parsed_workflow_is_a_fresh_copy_each_call() -> None:
     first["jobs"]["changes"]["steps"].append({"planted": True})
     again = workflow_contexts.load_workflow("ci.yml")
     assert again == second, "a mutation of one caller's parse reached the next caller's"
+
+
+# ---- .dockerignore (BACKLOG #5996) ----------------------------------------------------------------
+#
+# THE RULE IMPLEMENTED, read from moby/patternmatcher, the matcher BuildKit and the classic builder
+# read .dockerignore with, with no new dependency:
+#   - a line is trimmed; a blank line or one starting with ``#`` is skipped; a leading ``!``
+#     re-includes; the pattern is then cleaned (``posixpath.normpath`` standing in for Go's
+#     ``filepath.Clean``) and one leading ``/`` dropped, so every pattern is anchored at the
+#     build-context ROOT. Unlike .gitignore, a pattern with no slash does NOT match at any depth.
+#   - ``**`` matches any number of path segments, zero included; ``*`` matches within one segment;
+#     ``?`` matches one character other than ``/``; every other character is literal.
+#   - a path is excluded when the LAST rule that matches it, or any of its parent directories, is
+#     not a ``!`` rule, which is how an excluded directory takes its whole subtree with it.
+# Limits, at least: a ``[...]`` character class and a ``\`` escape are not implemented, so a file
+# that uses either fails the reader rather than being misread; Go's ``filepath.Clean`` and
+# ``normpath`` differ on a leading ``//``; and the builder's own walk, which may skip an excluded
+# directory without reading a ``!`` rule beneath it, is modelled only by its outcome per file.
+
+
+#: One .dockerignore rule: whether it excludes (``False`` for a ``!`` rule), and its compiled form.
+_Rule = tuple[bool, re.Pattern[str]]
+
+
+def _glob_regex(pattern: str) -> str:
+    """The anchored regex for one cleaned .dockerignore pattern, per the rule above."""
+    regex, i = "", 0
+    while i < len(pattern):
+        if pattern.startswith("**", i):
+            i += 2
+            if pattern.startswith("/", i):
+                i += 1
+            regex += ".*" if i == len(pattern) else "(?:.*/)?"
+            continue
+        char = pattern[i]
+        regex += "[^/]*" if char == "*" else "[^/]" if char == "?" else re.escape(char)
+        i += 1
+    return f"^{regex}$"
+
+
+def _dockerignore_rules(text: str) -> tuple[_Rule, ...]:
+    """Each rule of a .dockerignore, in file order."""
+    rules: list[_Rule] = []
+    for raw in text.splitlines():
+        if raw.startswith("#"):
+            continue
+        line = raw.strip()
+        if not line:
+            continue
+        excludes = not line.startswith("!")
+        if not excludes:
+            line = line[1:].strip()
+        if "[" in line or "\\" in line:
+            pytest.fail(f"this reader implements no `[...]` class or `\\` escape: {raw!r}")
+        pattern = posixpath.normpath(line).removeprefix("/")
+        rules.append((excludes, re.compile(_glob_regex(pattern))))
+    return tuple(rules)
+
+
+def _excluded(path: str, rules: tuple[_Rule, ...]) -> bool:
+    """Whether the rules keep ``path``, relative to the context root, out of the build context."""
+    parts = path.split("/")
+    candidates = ["/".join(parts[: n + 1]) for n in range(len(parts))]
+    verdict = False
+    for excludes, compiled in rules:
+        if any(compiled.match(candidate) for candidate in candidates):
+            verdict = excludes
+    return verdict
+
+
+@functools.cache
+def _repo_rules() -> tuple[_Rule, ...]:
+    rules = _dockerignore_rules(_DOCKERIGNORE.read_text(encoding="utf-8"))
+    assert rules, ".dockerignore read as no rules; the reader has gone blind"
+    return rules
+
+
+@pytest.mark.parametrize(
+    ("ignore", "path", "expected"),
+    [
+        ("*.db", "x.db", True),
+        ("*.db", "a/x.db", False),
+        ("**/*.db", "x.db", True),
+        ("**/*.db", "a/b/x.db", True),
+        ("/docs/", "docs/a/b.md", True),
+        ("docs", "a/docs/b.md", False),
+        ("x/**/y", "x/y", True),
+        ("x/**/y", "x/a/b/y", True),
+        ("docs/**", "docs/a/b.md", True),
+        ("a?c", "abc", True),
+        ("a?c", "a/c", False),
+        ("**/.env.*", ".env.local", True),
+        ("**/.env.*", "x/my.env.local", False),
+        ("*.env\n!keep.env", "keep.env", False),
+        ("!keep.env\n*.env", "keep.env", True),
+        ("# *.env\n", "a.env", False),
+    ],
+)
+def test_the_dockerignore_reader_on_planted_rules(ignore: str, path: str, expected: bool) -> None:
+    """The control for the reader: the rules stated above, each on a planted file."""
+    assert _excluded(path, _dockerignore_rules(ignore)) is expected
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docker/secrets.env",
+        "x.db",
+        "some/dir/x.db",
+        "some/dir/x.db-wal",
+        "some/dir/x.db-shm",
+        "var/log/engine.log",
+        ".env",
+        "x/.env",
+        "x/app.env",
+        ".env.production",
+        "x/.env.local",
+        "key.pfx",
+        "a/b/key.pfx",
+        "a/b/key.p12",
+        "a/b/key.pem",
+        "a/b/key.key",
+        "tls/key.pem.renewing",
+        "tls/key.pem.prior",
+        "tls/key.pem.replaced",
+        "tls/api.key.renewing",
+        "tls/api.key.prior",
+        "tls/api.key.replaced",
+        "bootstrap-admin.txt",
+        "x/bootstrap-admin.txt",
+        "docker/tls/api.crt",
+        "docker/pg-tls/server.crt",
+    ],
+)
+def test_dockerignore_keeps_secrets_and_stores_out_at_any_depth(path: str) -> None:
+    """A build from the repo root sends the whole context to the daemon, nested files included. A
+    root-only pattern such as ``*.db`` left a store, a key bundle or ``docker/secrets.env`` one
+    directory down in the context (BACKLOG #5996)."""
+    assert _excluded(path, _repo_rules()), f".dockerignore sends {path} into the build context"
+
+
+@functools.cache
+def _copied_tracked_files() -> tuple[str, ...]:
+    """Every tracked file under a COPY source of either Dockerfile, or a skip naming why git could
+    not list the tracked files. A skip raises, so it is never cached."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(_ROOT), "ls-files", "-z"], capture_output=True, check=False
+        )
+    except FileNotFoundError as exc:
+        pytest.skip(f"git is not on PATH, so the tracked files cannot be listed: {exc}")
+    if proc.returncode != 0:
+        stderr = proc.stderr.decode("utf-8", "backslashreplace").strip()
+        pytest.skip(f"git ls-files failed ({proc.returncode}), so no tracked list: {stderr}")
+    tracked = [p for p in proc.stdout.decode("utf-8").split("\0") if p]
+    assert tracked, "git ls-files listed nothing; the guard below would be vacuous"
+    sources = {
+        source
+        for dockerfile in (_DOCKERFILE, _SMOKE_DOCKERFILE)
+        for source in _checkout_sources_copied(dockerfile.read_text(encoding="utf-8"))
+    }
+    assert {"messagefoundry", "docker/smoke/config"} <= sources, (
+        f"the COPY reader found {sorted(sources)}; it has drifted from the Dockerfiles"
+    )
+    copied: list[str] = []
+    for source in sorted(sources):
+        under = [t for t in tracked if t == source or t.startswith(source.rstrip("/") + "/")]
+        assert under, f"a COPY source names no tracked file, so nothing was checked: {source}"
+        copied += under
+    return tuple(copied)
+
+
+def _copied_files_excluded(rules: tuple[_Rule, ...]) -> list[str]:
+    """Each tracked file the images COPY that ``rules`` exclude."""
+    return [path for path in _copied_tracked_files() if _excluded(path, rules)]
+
+
+def test_dockerignore_excludes_no_tracked_file_the_images_copy() -> None:
+    """An exclusion that matches a file the image COPYs drops it from the build, silently when the
+    COPY names a directory, so a broad pattern could ship an engine missing a module. The control
+    below names at least two such patterns and what each would drop."""
+    excluded = _copied_files_excluded(_repo_rules())
+    assert not excluded, f".dockerignore drops these files the images COPY: {excluded}"
+
+
+@pytest.mark.parametrize(
+    ("broad", "caught"),
+    [
+        ("**/*secret*", "messagefoundry/engine_secrets.py"),
+        ("**/tls*", "messagefoundry/api/tls.py"),
+        ("**/*.lock", "ci/locks/release-tools.lock"),
+        ("**/send_adt.py", "docker/smoke/send_adt.py"),
+    ],
+)
+def test_the_copied_file_guard_catches_a_broad_pattern(broad: str, caught: str) -> None:
+    """The control for the guard above: a planted broad rule drops a file the images need."""
+    rules = (*_repo_rules(), *_dockerignore_rules(broad))
+    assert caught in _copied_files_excluded(rules)
