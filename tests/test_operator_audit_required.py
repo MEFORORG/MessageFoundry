@@ -233,7 +233,8 @@ AUDITS_REQUIRED = frozenset(
 @pytest.mark.parametrize("cls", (Store, MessageStore, PostgresStore, SqlServerStore))
 def test_every_audits_sequence_is_required(cls: type[Any]) -> None:
     """Every public store method taking ``audits`` takes it keyword-only with no default (BACKLOG
-    #5070). The walk must reach the four the item named, so it cannot pass by finding nothing."""
+    #5070). The walk must reach every method in :data:`AUDITS_REQUIRED`, so it cannot pass by
+    finding nothing."""
     methods = {
         name
         for name, member in inspect.getmembers(cls, callable)

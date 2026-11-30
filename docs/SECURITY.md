@@ -4117,8 +4117,9 @@ conditional write does the account row's seal work, a Vault transit call under a
 before it takes the write lock; the audit-chain MAC of each row it appends is still computed under
 that lock. It then re-reads the row under the lock and writes only if the row is the one that seal
 work read, so another process cannot commit in between; a changed row redoes the seal work. The compare reads the account
-row only: a revoke of the rotated session itself, after the rotation and before the clear, is not
-seen. At least these outcomes follow, and **only on a re-auth whose clear is due**; a re-auth with
+row only: a revoke of the rotated session itself, after the read that follows the step-up stamp and
+before the clear, is not seen (BACKLOG #8289 moved the stamp and that read after the rotation).
+CORRECTED 2026-11-29: this read "after the rotation and before the clear". At least these outcomes follow, and **only on a re-auth whose clear is due**; a re-auth with
 nothing to clear makes no such check:
 
 - A changed lockout column clears nothing, and the re-auth keeps its rotated session.

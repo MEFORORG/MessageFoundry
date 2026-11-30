@@ -8374,7 +8374,8 @@ class AuthService:
         if refusal is not None:
             return await refuse(refusal)
         purpose = flow.step_up_purpose if mint_grant else None
-        # The password leg's three ORDER-CRITICAL steps (see :meth:`reauth`), against the hash.
+        # Three ORDER-CRITICAL steps, against the hash. The password leg (:meth:`reauth`) has
+        # rotated before it stamps since BACKLOG #8289; this leg still stamps first.
         # (1) Every stamp against the OLD hash, re-anchoring the session to this client address.
         # The accepted auth_time is written in the same statement (BACKLOG #2143), so the next
         # step-up must show a later one: this answer replayed by the IdP is then refused.
@@ -13350,12 +13351,15 @@ class AuthService:
         Returns ``None`` when the row could not be re-keyed — revoked or gone underneath us — so
         every caller fails CLOSED rather than handing back a token that authenticates nothing.
 
-        **Ordering is the whole control** (see each call site): every store stamp for this elevation
-        must already have been written against the OLD hash before this runs, because the re-key
+        **Ordering is the whole control** (see each call site): every store stamp a ceremony writes
+        against the OLD hash must already have been written before this runs, because the re-key
         carries those columns forward, and a session stamp UPDATE against a dead hash raises
         nothing (which session writes report what they changed is
-        :meth:`AuthStore.rotate_session`'s docstring to say) — a stamp issued *after* the rotation
-        silently writes nothing. Any purpose-bound grant must be minted AFTER, against the NEW hash.
+        :meth:`AuthStore.rotate_session`'s docstring to say) — a stamp on the old hash issued
+        *after* the rotation silently writes nothing. :meth:`AuthService.reauth` instead stamps the
+        NEW hash after the rotation and reads the row back (BACKLOG #8289); do not move its stamp
+        back before the rotation. Any purpose-bound grant must be minted AFTER, against the NEW
+        hash.
 
         A rotation the store refused is ``None`` here too (BACKLOG #3023); see
         :meth:`_rotate_session_hash`.
@@ -17037,12 +17041,22 @@ class AuthService:
                         lost = True
                         elevation = Elevation(session_lost=True)
                         stamp_ended: list[bool] = []
-                        await self._end_reauth_rotated_session_shielded(
-                            rotated_token,
-                            identity.username,
-                            f"step-up stamp or its read raised ({type(stamp_exc).__name__})",
-                            stamp_ended,
-                        )
+                        try:
+                            await self._end_reauth_rotated_session_shielded(
+                                rotated_token,
+                                identity.username,
+                                f"step-up stamp or its read raised ({type(stamp_exc).__name__})",
+                                stamp_ended,
+                            )
+                        finally:
+                            # Also on the re-raised path, which writes no refused-rotation row.
+                            _log.warning(
+                                "a re-auth for %s whose step-up stamp or its read raised %s %s "
+                                "the session it rotated",
+                                scrub_log_argument(identity.username),
+                                type(stamp_exc).__name__,
+                                "ended" if stamp_ended and stamp_ended[0] else "could not end",
+                            )
                         # As the stamp window answers a refusal before the rotation: a store
                         # refusal or an Outage answers session_lost, anything else re-raises.
                         if not isinstance(stamp_exc, _rotation_store_errors()):
@@ -17579,7 +17593,9 @@ class AuthService:
         reported before the re-anchor is reported again (BACKLOG #2159).
 
         Every leg that re-anchors calls this straight after the write, before it rotates the
-        token: each leg that calls ``mark_session_reauthed``, and :meth:`finish_webauthn_assertion`
+        token, except :meth:`reauth`, which writes its re-anchor to the rotated hash after the
+        rotation (BACKLOG #8289): each leg that calls ``mark_session_reauthed``, and
+        :meth:`finish_webauthn_assertion`
         when ``mark_session_mfa_verified(anchor=...)`` reports it applied the anchor;
         tests/test_admin_new_ip.py pins the pairing. Keying the reset on the
         re-anchor rather than on ``reauth_at`` keeps it free of the wall clock, which can step

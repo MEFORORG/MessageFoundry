@@ -281,7 +281,9 @@ async def test_the_passkey_assertion_after_its_stamp_answers_session_lost(
 async def test_reauth_after_its_stamp_answers_session_lost(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The factor-binding check runs between the stamp and the rotation."""
+    """The factor-binding check runs inside the window, before the rotation. Since BACKLOG #8289
+    the re-auth arms the window on the old hash with nothing stamped, so the old hash is still
+    revoked."""
     store, service = await _service()
     try:
         identity, token, password = await login_admin(service)

@@ -1342,8 +1342,7 @@ class _WritesRefused(OSError):
 
 def _stamp_commits_then_every_write_refused(store: MessageStore) -> list[str]:
     """The step-up stamp's write commits and then raises, and every store write after it is
-    refused: the revoke, the lockout clear, the rotation and every audit row. Returns the writes
-    refused."""
+    refused: the revoke, the lockout clear and every audit row. Returns the writes refused."""
     refused: list[str] = []
     armed: list[bool] = []
     real_stamp = store.mark_session_reauthed
@@ -1365,7 +1364,7 @@ def _stamp_commits_then_every_write_refused(store: MessageStore) -> list[str]:
         return write
 
     store.mark_session_reauthed = stamp  # type: ignore[method-assign]
-    for name in ("revoke_session", "record_login_success", "record_audit", "rotate_session"):
+    for name in ("revoke_session", "record_login_success", "record_audit"):
         setattr(store, name, refuse(name))
     return refused
 
@@ -1397,6 +1396,7 @@ async def test_a_stamp_that_commits_then_raises_leaves_no_live_stamped_unrotated
             "the caller's token is still live, stamped and unrotated after a stamp fault"
         )
         assert not await service.has_recent_step_up(token)
+        assert service._action_step_up_grants == {}, "a grant was minted under a stamp fault"
         user = await store.get_user("u-bob")
         assert user is not None and user.failed_attempts == SUSPICIOUS_LOGIN_FAILURE_THRESHOLD
         assert not [e for e in notifier.events if e.event_type == LOGIN_AFTER_FAILURES]
