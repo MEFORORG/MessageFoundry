@@ -1184,10 +1184,10 @@ def main(argv: list[str] | None = None) -> int:
     judged_code = code
     verdict = receipt["verdict"]
 
-    # The two-step receipt write; the comment above _write_unmeasured_receipt says why.
-    receipt_written = args.receipt is None or _write_unmeasured_receipt(
-        args.receipt, receipt, _PREFIX, ensure_ascii=False
-    )
+    # The two-step receipt write; the comment above _dump says why.
+    receipt_written, staged = True, None
+    if args.receipt is not None:
+        receipt_written, staged = _stage_receipt(args.receipt, receipt, _PREFIX, ensure_ascii=False)
     if not receipt_written:
         code = 2
 
@@ -1202,12 +1202,10 @@ def main(argv: list[str] | None = None) -> int:
         _emit(receipt_lines(receipt, policy, shown) if judged else [shown], args.summary)
     except Exception as exc:  # noqa: BLE001 - deliberate catch-all; see above
         _refuse(_PREFIX, "reporting the sweep failed", exc)
+        if staged is not None:
+            _remove(staged, _PREFIX)
         return 2
-    if (
-        args.receipt is not None
-        and receipt_written
-        and not _write_judged_receipt(args.receipt, receipt, _PREFIX, ensure_ascii=False)
-    ):
+    if args.receipt is not None and not _publish_receipt(staged, args.receipt, _PREFIX):
         return 2
     return code
 
@@ -1233,63 +1231,89 @@ def _refuse(prefix: str, what: str, exc: Exception) -> None:
     )
 
 
-def _write_receipt(
-    path: Path, receipt: dict[str, Any], prefix: str = _PREFIX, *, ensure_ascii: bool = False
-) -> bool:
-    """Write ``receipt`` to ``path``; ``False``, with an error printed, when it could not be.
+# The receipt is written in two steps around reporting (BACKLOG #5447).
+#
+# 1. Before anything is reported, :func:`_stage_receipt` writes the receipt as could-not-measure,
+#    and the judged receipt, when the verdict is PASS or FINDINGS, to a staging file beside it. A
+#    failure of either write is the verdict the summary then shows.
+# 2. After reporting, :func:`_publish_receipt` renames the staging file over the receipt, the last
+#    act before the sweep returns. A crash while reporting removes the staging file instead.
+#
+# So this run's PASS or FINDINGS reaches the receipt only through that rename, and never sits in
+# the receipt of a run that exits 2. The log and the summary can still show PASS for a run that
+# exits 2: reporting can raise after the verdict prints, and the rename can fail after the summary
+# is written. The receipt then reads could-not-measure. A staging file left by a failed removal
+# ends in ``.partial``, which matches none of the receipt names ``dast.yml`` uploads.
+#
+# Every write and rename here catches any exception, as the judging and reporting handlers do:
+# whatever raises must exit 2, not CPython's 1, which the canary loop would read as a detection.
 
-    The text goes to a sibling ``.partial`` file first and then replaces ``path`` in one step, so
-    ``path`` holds either what it held before or the whole new receipt, never a cut-off one. The
-    ``.partial`` name matches none of the receipt names ``dast.yml`` uploads."""
-    staged = path.with_name(f"{path.name}.partial")
+
+def _dump(target: Path, receipt: dict[str, Any], *, ensure_ascii: bool) -> None:
+    target.write_text(
+        json.dumps(receipt, indent=2, ensure_ascii=ensure_ascii) + "\n", encoding="utf-8"
+    )
+
+
+def _remove(path: Path, prefix: str, why: str = "") -> bool:
     try:
-        text = json.dumps(receipt, indent=2, ensure_ascii=ensure_ascii) + "\n"
-        staged.write_text(text, encoding="utf-8")
-        os.replace(staged, path)
-    # Any failure, not only OSError: a value json cannot encode, or anything else, must exit 2, not 1.
-    except Exception as exc:  # noqa: BLE001
-        print(f"::error::{prefix}: could not write {path}: {exc}", file=sys.stderr)
-        _remove(staged, prefix)
+        path.unlink(missing_ok=True)
+    except (OSError, ValueError) as exc:
+        print(f"::error::{prefix}: could not remove {path}: {exc}{why}", file=sys.stderr)
         return False
     return True
 
 
-def _remove(path: Path, prefix: str) -> None:
+def _stage_receipt(
+    path: Path, receipt: dict[str, Any], prefix: str, *, ensure_ascii: bool
+) -> tuple[bool, Path | None]:
+    """Step 1: ``(written, staged)``. ``path`` holds the receipt marked could-not-measure, written
+    through a ``.partial`` file and one rename, so never cut off; ``staged`` holds the judged
+    receipt for :func:`_publish_receipt`, or is ``None`` when the verdict is could-not-measure.
+    ``written`` is ``False``, with an error printed, when either could not be written. Then
+    whatever ``path`` held before this run is removed if the first write failed, or ``path``
+    keeps this run's could-not-measure receipt if the second did."""
+    unmeasured: Path | None = None
+    staged: Path | None = None
     try:
-        path.unlink(missing_ok=True)
-    except Exception as exc:  # noqa: BLE001 - a write already failed; say so and go on
-        print(f"::error::{prefix}: could not remove {path}: {exc}", file=sys.stderr)
-
-
-# The receipt is written in two steps around reporting (BACKLOG #5447). It is written as
-# could-not-measure before anything is reported, so a receipt that cannot be written is the
-# verdict the summary shows, and the judged verdict replaces that only as the last act before
-# the sweep returns, so this run's PASS or FINDINGS is never in the receipt of a run that exits
-# 2. The log and the summary can still show PASS for a run that exits 2: reporting can raise
-# after the verdict prints, and the last write can fail after the summary is written. The
-# receipt then reads could-not-measure.
-
-
-def _write_unmeasured_receipt(
-    path: Path, receipt: dict[str, Any], prefix: str, *, ensure_ascii: bool
-) -> bool:
-    """The first step: ``receipt`` written as could-not-measure. On failure, whatever ``path``
-    held before is not this run's, so it is removed too."""
-    unmeasured = {**receipt, "verdict": _COULD_NOT_MEASURE}
-    if _write_receipt(path, unmeasured, prefix, ensure_ascii=ensure_ascii):
-        return True
-    _remove(path, prefix)
-    return False
-
-
-def _write_judged_receipt(
-    path: Path, receipt: dict[str, Any], prefix: str, *, ensure_ascii: bool
-) -> bool:
-    """The last step: ``receipt`` with its judged verdict; a could-not-measure one is already on
-    disk. ``False`` when it could not be written, and ``path`` then reads could-not-measure."""
+        unmeasured = path.with_name(f"{path.name}.partial")
+        _dump(unmeasured, {**receipt, "verdict": _COULD_NOT_MEASURE}, ensure_ascii=ensure_ascii)
+        os.replace(unmeasured, path)
+    except Exception as exc:  # noqa: BLE001 - see the comment above
+        print(f"::error::{prefix}: could not write {path}: {exc}", file=sys.stderr)
+        if unmeasured is not None:
+            _remove(unmeasured, prefix)
+        _remove(path, prefix, "; it is not this run's receipt, so discard it")
+        return False, None
     if receipt["verdict"] == _COULD_NOT_MEASURE:
+        return True, None
+    try:
+        staged = path.with_name(f"{path.name}.judged.partial")
+        _dump(staged, receipt, ensure_ascii=ensure_ascii)
+    except Exception as exc:  # noqa: BLE001 - see the comment above
+        print(f"::error::{prefix}: could not write {staged or path}: {exc}", file=sys.stderr)
+        if staged is not None:
+            _remove(staged, prefix)
+        return False, None
+    return True, staged
+
+
+def _publish_receipt(staged: Path | None, path: Path, prefix: str) -> bool:
+    """Step 2: rename ``staged``, the judged receipt, over ``path``. ``False``, with an error
+    printed, when it could not be; ``path`` then keeps could-not-measure."""
+    if staged is None:
         return True
-    return _write_receipt(path, receipt, prefix, ensure_ascii=ensure_ascii)
+    try:
+        os.replace(staged, path)
+    except Exception as exc:  # noqa: BLE001 - see the comment above _dump
+        print(
+            f"::error::{prefix}: could not record the judged verdict in {path}: {exc}; "
+            "it reads COULD NOT MEASURE and this run exits 2",
+            file=sys.stderr,
+        )
+        _remove(staged, prefix)
+        return False
+    return True
 
 
 def _judge(receipt: dict[str, Any], policy: dict[str, Any]) -> tuple[int, list[str]]:

@@ -83,11 +83,12 @@ from messagefoundry.transports.framing import STX_ETX_CODEC, FrameDecoder, Frame
 from messagefoundry.transports.mllp import _HANDLER_FAILURE_NAK_TEXT  # noqa: E402
 from scripts.security.dast_auth_sweep import (  # noqa: E402
     _COULD_NOT_MEASURE,
+    _publish_receipt,
     _refuse,
+    _remove,
     _run,
+    _stage_receipt,
     _unwritten_receipt_verdict,
-    _write_judged_receipt,
-    _write_unmeasured_receipt,
     annotation_level,
 )
 from scripts.security.dast_ingress_target import (  # noqa: E402
@@ -1316,11 +1317,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
     judged = code
-    # The two-step receipt write; the comment above _write_unmeasured_receipt in dast_auth_sweep.py
-    # says why.
-    receipt_written = args.receipt is None or _write_unmeasured_receipt(
-        args.receipt, receipt, _PREFIX, ensure_ascii=True
-    )
+    # The two-step receipt write; the comment above _dump in dast_auth_sweep.py says why.
+    receipt_written, staged = True, None
+    if args.receipt is not None:
+        receipt_written, staged = _stage_receipt(args.receipt, receipt, _PREFIX, ensure_ascii=True)
     if not receipt_written:
         code = 2
     try:
@@ -1345,12 +1345,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
     except Exception as exc:  # noqa: BLE001 - every could-not-measure path must be 2, never 1
         _refuse(_PREFIX, "reporting the run failed", exc)
+        if staged is not None:
+            _remove(staged, _PREFIX)
         return 2
-    if (
-        args.receipt is not None
-        and receipt_written
-        and not _write_judged_receipt(args.receipt, receipt, _PREFIX, ensure_ascii=True)
-    ):
+    if args.receipt is not None and not _publish_receipt(staged, args.receipt, _PREFIX):
         return 2
     return code
 
