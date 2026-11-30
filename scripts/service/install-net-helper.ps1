@@ -134,6 +134,70 @@ function Get-FilePinProblem {
     return ""
 }
 
+function Get-DaclEntry {
+    <#
+      Every entry of the DACL of $Acl, read from its raw security descriptor, one object each:
+      Sid, Name, Allow, Deny, Plain, Mask, InheritOnly, Inherited and Type. Throws when the
+      descriptor cannot be read, so each caller decides what an unread list means.
+
+      NOT Get-Acl's .Access (vault BACKLOG #8387 item 1). That list holds only the entries its rule
+      class can hold. Measured 2026-11-30 on PowerShell 7.6: an object entry granting Users full
+      control on a folder, (OA;;FA;<guid>;;BU), is in the descriptor and absent from .Access, and
+      it grants real access. Plain is true only for an ordinary allow or deny entry. Object,
+      callback (conditional) and compound entries come back with Plain false, so a caller can
+      refuse what it cannot judge.
+
+      AN ENTRY OF A KIND THIS DOES NOT KNOW, such as a custom entry or an audit type in a DACL,
+      comes back as an allow with an empty Sid and every access bit set: a grant until shown
+      otherwise. A NULL DACL, which lets everyone in, comes back as one such allow for Everyone.
+      Mask is the 32-bit access mask as a non-negative [int64], so the generic bits compare.
+    #>
+    param([Parameter(Mandatory)][System.Security.AccessControl.ObjectSecurity]$Acl)
+    $all = [int64]4294967295
+    $raw = [System.Security.AccessControl.RawSecurityDescriptor]::new($Acl.GetSecurityDescriptorBinaryForm(), 0)
+    $dacl = $raw.DiscretionaryAcl
+    if ($null -eq $dacl) {
+        return [pscustomobject]@{ Sid = "S-1-1-0"; Name = "Everyone (there is no DACL, which lets everyone in)"
+            Allow = $true; Deny = $false; Plain = $false; Mask = $all; InheritOnly = $false
+            Inherited = $false; Type = "NullDacl" }
+    }
+    # As numbers: on Windows PowerShell 5.1, -band on two AceFlags values throws "Specified cast is
+    # not valid" (measured 2026-11-30), since the enum is a byte.
+    $inheritOnly = [int][System.Security.AccessControl.AceFlags]::InheritOnly
+    $inherited = [int][System.Security.AccessControl.AceFlags]::Inherited
+    foreach ($ace in $dacl) {
+        # By number, so a kind a later .NET names differently still sorts: the allow kinds are
+        # plain (0), compound (4), object (5), callback (9) and callback object (11); the deny
+        # kinds are plain (1), object (6), callback (10) and callback object (12).
+        $type = [int]$ace.AceType
+        $known = $ace -is [System.Security.AccessControl.KnownAce]
+        $deny = $known -and ($type -in @(1, 6, 10, 12))
+        $graded = $known -and ($deny -or ($type -in @(0, 4, 5, 9, 11)))
+        $sid = if ($graded) { $ace.SecurityIdentifier.Value } else { "" }
+        $name = "an entry of kind $($ace.AceType)"
+        if ($sid) {
+            $name = $sid
+            try { $name = $ace.SecurityIdentifier.Translate([Security.Principal.NTAccount]).Value } catch { }
+        }
+        $mask = $all
+        if ($graded) {
+            $mask = [int64]$ace.AccessMask
+            if ($mask -lt 0) { $mask += 4294967296 }
+        }
+        $aceFlags = [int]$ace.AceFlags
+        [pscustomobject]@{
+            Sid = $sid
+            Name = $name
+            Allow = -not $deny
+            Deny = $deny
+            Plain = $graded -and ($type -in @(0, 1))
+            Mask = $mask
+            InheritOnly = ($aceFlags -band $inheritOnly) -ne 0
+            Inherited = ($aceFlags -band $inherited) -ne 0
+            Type = "$($ace.AceType)"
+        }
+    }
+}
 
 function Get-BroadWriteHolders {
     <#
@@ -208,33 +272,50 @@ function Get-BroadWriteHolders {
     # _WIN_ADMIN_RIDS records that the built-in Administrator (500), Domain Admins (512), Schema
     # Admins (518) and Enterprise Admins (519) vary per domain. Without them a folder an admin ran
     # `takeown` on, or one restored from a backup, is refused for being owned by an administrator.
-    $ownerSid = $null
-    try {
-        $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-    } catch { $ownerSid = "$($acl.Owner)" }
+    #
+    # ON A SID ONLY, AND ANCHORED TO A MACHINE OR DOMAIN SID (BACKLOG #6184). The RID arm takes
+    # S-1-5-21-<a>-<b>-<c>-<RID> and nothing else: a suffix match alone also took any SID ending in
+    # -500, such as an AppContainer or capability SID, and the untranslated owner NAME this used to
+    # fall back to. An owner whose SID cannot be read is reported, never matched.
+    #
     # COMPARED AS TEXT, NOT CAST. A RID is a 32-bit UNSIGNED value and [int] is signed, so casting
     # overflows on a real SID: measured, TrustedInstaller's last group is 2271478464 and
     # `[int]"2271478464"` throws "Value was either too large or too small for an Int32" -- which
     # under $ErrorActionPreference = "Stop" aborted this whole check on an ordinary Program Files
-    # folder. A string compare answers the only question being asked and cannot overflow.
-    $ownerRid = if ($ownerSid -match '-(\d+)$') { $Matches[1] } else { "" }
-    if (($allowed -notcontains $ownerSid) -and ($ownerRid -notin @("500", "512", "518", "519"))) {
-        $found += "$($acl.Owner) (owner, so implicitly WRITE_DAC)"
+    # folder. A pattern answers the only question being asked and cannot overflow.
+    $ownerSid = ""
+    try { $ownerSid = "$($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value)" } catch { }
+    # The name when it translates, else the SID, so the report names an owner either way.
+    $ownerName = ""
+    try { $ownerName = "$($acl.Owner)" } catch { }
+    if (-not $ownerName) { $ownerName = $ownerSid }
+    if (-not $ownerSid) {
+        $found += "$ownerName (owner, whose SID could not be read, so implicitly WRITE_DAC)"
+    } elseif (($allowed -notcontains $ownerSid) -and
+            ($ownerSid -cnotmatch '^S-1-5-21-\d+-\d+-\d+-(500|512|518|519)\z')) {
+        $found += "$ownerName (owner, so implicitly WRITE_DAC)"
     }
 
-    foreach ($rule in $acl.Access) {
-        if ($rule.AccessControlType -ne [Security.AccessControl.AccessControlType]::Allow) { continue }
-        if (([int]$rule.FileSystemRights -band $writeMask) -eq 0) { continue }
-        $name = "$($rule.IdentityReference)"
-        # $allowed holds SIDs only, so an untranslatable identity falls back to its own text and is
-        # REPORTED rather than skipped: a SID nobody can translate is still a grant, and dropping it
-        # would turn a residue into a clean result.
-        $sid = $name
-        try {
-            $sid = $rule.IdentityReference.Translate(
-                [Security.Principal.SecurityIdentifier]).Value
-        } catch { }
-        if ($allowed -notcontains $sid) { $found += "$name ($($rule.FileSystemRights))" }
+    # FROM THE RAW DESCRIPTOR, NOT .Access (vault BACKLOG #8387 item 1): Get-DaclEntry says what
+    # .Access leaves out. A deny of any kind takes nothing away from this question and is skipped;
+    # an allow of any kind, object and conditional ones included, counts when it can write.
+    $entries = @()
+    try { $entries = @(Get-DaclEntry -Acl $acl) } catch {
+        return @("the permissions of '$Path' could not be read from its security descriptor " +
+            "($($_.Exception.Message)), so nothing established who can write there")
+    }
+    foreach ($entry in $entries) {
+        if (-not $entry.Allow) { continue }
+        if (($entry.Mask -band $writeMask) -eq 0) { continue }
+        # $allowed holds SIDs only, so an entry with no SID, of a kind Get-DaclEntry does not know,
+        # is REPORTED rather than skipped: dropping it would turn a residue into a clean result.
+        if ($entry.Sid -and ($allowed -contains $entry.Sid)) { continue }
+        $mask = $entry.Mask
+        if ($mask -gt 2147483647) { $mask -= 4294967296 }
+        # ToObject, not a cast: a cast refuses a generic bit the enum does not name.
+        $shown = [Enum]::ToObject([Security.AccessControl.FileSystemRights], [int]$mask)
+        $kind = if ($entry.Plain) { "" } else { "; $($entry.Type) entry" }
+        $found += "$($entry.Name) ($shown$kind)"
     }
     return ($found | Select-Object -Unique)
 }

@@ -240,6 +240,7 @@ def test_the_real_acl_reading_refuses_a_folder_in_the_users_profile(tmp_path: Pa
         _extract(
             _SCRIPT,
             [
+                "Get-DaclEntry",
                 "Get-BroadWriteHolders",
                 "Get-NssmHomeProblem",
                 "Get-EngineInstallRoot",

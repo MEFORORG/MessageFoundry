@@ -45,6 +45,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import os
 import re
 import shutil
 import stat
@@ -144,6 +145,106 @@ def test_no_script_restates_the_pin_outside_the_block() -> None:
             f"{name} states the nssm.exe pin outside the shared block. A second spelling is not "
             "guarded by the drift test and goes stale quietly."
         )
+
+
+# ------------------------------------------- the folder check, over in-memory security descriptors
+
+# Each case is a security descriptor in SDDL. Get-Acl is stubbed to return it, so the real
+# Get-BroadWriteHolders and Get-DaclEntry read a descriptor no file needs to carry: an owner no
+# account can be, and entries a test's temp folder could not be given unelevated.
+_GUID = "bf967aba-0de6-11d0-a285-00aa003049e2"
+_LOCKED = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+_HOLDER_CASES: dict[str, tuple[str, bool]] = {
+    # key: (SDDL, whether a holder must be found)
+    "owner-admins": ("O:BA" + _LOCKED, False),
+    "owner-machine-admin-500": ("O:S-1-5-21-11-22-33-500" + _LOCKED, False),
+    "owner-domain-admins-512": ("O:S-1-5-21-11-22-33-512" + _LOCKED, False),
+    "owner-enterprise-admins-519": ("O:S-1-5-21-11-22-33-519" + _LOCKED, False),
+    # BACKLOG #6184: a SID that only ENDS in an admin RID. Each passed the suffix match.
+    "owner-capability-500": ("O:S-1-15-3-500" + _LOCKED, True),
+    "owner-short-domain-500": ("O:S-1-5-21-11-22-500" + _LOCKED, True),
+    "owner-long-domain-512": ("O:S-1-5-21-11-22-33-44-512" + _LOCKED, True),
+    "owner-user": ("O:S-1-5-21-11-22-33-1001" + _LOCKED, True),
+    # vault BACKLOG #8387 item 1: an object entry is not in .Access, and it grants Users write.
+    "object-allow": (f"O:BA{_LOCKED}(OA;;FA;{_GUID};;BU)", True),
+    "callback-allow": (f"O:BA{_LOCKED}(XA;;FA;;;BU;(Member_of {{SID(BA)}}))", True),
+    "app-packages-allow": (f"O:BA{_LOCKED}(A;;FA;;;S-1-15-2-1)", True),
+    "generic-write": (f"O:BA{_LOCKED}(A;;GW;;;BU)", True),
+    # Positive controls: a deny of any kind, and a read, give nobody write.
+    "deny-users": (f"O:BA{_LOCKED}(D;;FA;;;BU)", False),
+    "object-deny": (f"O:BA{_LOCKED}(OD;;FA;{_GUID};;BU)", False),
+    "read-users": (f"O:BA{_LOCKED}(A;;FR;;;BU)", False),
+}
+
+_windows_only = pytest.mark.skipif(
+    not sys.platform.startswith("win"), reason="Windows security descriptors"
+)
+
+
+@_windows_only
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_the_folder_check_reads_the_owner_by_sid_and_every_kind_of_entry(
+    tmp_path: Path, host: str
+) -> None:
+    """BACKLOG #6184 and vault BACKLOG #8387 item 1, in the block both installers share.
+
+    The owner's admin-RID arm takes only S-1-5-21-<a>-<b>-<c>-(500|512|518|519): a SID that merely
+    ends in one of those RIDs is an owner like any other, and is reported. The DACL arm reads the
+    raw descriptor, so an object entry, which Get-Acl's ``.Access`` does not list, and a
+    conditional one, are reported when they can write. Run on both hosts the installers run on.
+    """
+    if shutil.which(host) is None:
+        pytest.skip(f"SKIP (nothing run): {host} not on PATH")
+    cases = "\n".join(f"  $sddl[{_psq(k)}] = {_psq(v[0])}" for k, v in _HOLDER_CASES.items())
+    body = rf"""
+& {{
+  $ErrorActionPreference = 'Stop'
+  $tree = [System.Management.Automation.Language.Parser]::ParseFile(
+    {_psq(str(_path("install-net-helper.ps1")))}, [ref]$null, [ref]$null)
+  foreach ($n in @('Get-DaclEntry', 'Get-BroadWriteHolders')) {{
+    $fn = $tree.Find({{ $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+      $args[0].Name -eq $n }}, $true)
+    if (-not $fn) {{ throw "not defined: $n" }}
+    . ([scriptblock]::Create($fn.Extent.Text))
+  }}
+  $sddl = @{{}}
+{cases}
+  function Get-Acl {{
+    param($LiteralPath, $ErrorAction)
+    $s = New-Object System.Security.AccessControl.DirectorySecurity
+    $s.SetSecurityDescriptorSddlForm($sddl[$LiteralPath])
+    $s
+  }}
+  $res = @{{}}
+  foreach ($k in @($sddl.Keys)) {{ $res[$k] = @(Get-BroadWriteHolders -Path $k) -join ' | ' }}
+  $res | ConvertTo-Json -Compress
+}}
+"""
+    harness = tmp_path / f"holders-{uuid.uuid4().hex}.ps1"
+    harness.write_text(body, encoding="utf-8-sig" if host == "powershell" else "utf-8")
+    cmd = [host, "-NoProfile", "-NonInteractive"]
+    env = None
+    if host == "powershell":
+        cmd += ["-ExecutionPolicy", "Bypass"]
+        env = {k: v for k, v in os.environ.items() if k.upper() != "PSMODULEPATH"}
+    proc = subprocess.run(
+        [*cmd, "-File", str(harness)], capture_output=True, text=True, timeout=180, env=env
+    )
+    assert proc.returncode == 0, f"harness failed:\n{(proc.stderr + proc.stdout)[:3000]}"
+    got = json.loads(proc.stdout.strip().splitlines()[-1])
+    for key, (_, flagged) in _HOLDER_CASES.items():
+        if flagged:
+            assert got[key], f"{key}: nothing reported for a principal that can write"
+        else:
+            assert got[key] == "", f"{key}: a principal that cannot write was reported: {got[key]}"
+    assert "S-1-15-3-500 (owner" in got["owner-capability-500"], (
+        "an owner whose SID has no name must still be named, by its SID: "
+        f"{got['owner-capability-500']}"
+    )
+    assert "Users" in got["object-allow"], got["object-allow"]
+    assert "AccessAllowedObject" in got["object-allow"], (
+        "the report must say the entry is an object entry, which icacls cannot list"
+    )
 
 
 # ------------------------------------------------------------------- one pwsh run for all of it
