@@ -23,16 +23,22 @@ invisible characters (format controls, line and paragraph separators) are not re
 
 from __future__ import annotations
 
+from messagefoundry.controlchars import has_control_char
 from messagefoundry.parsing.peek import Peek
 
 __all__ = ["summarize"]
 
 _ORDER_TYPES = {"ORM", "ORU"}
 
-#: Each C0 character but tab, and DEL, to its control picture (BACKLOG #2823). One for one, so a
-#: pass is linear and the summary's length is unchanged.
+#: Each character of ``controlchars``' alphabet (C0 and DEL) but tab to its control picture
+#: (BACKLOG #2823): U+2400 plus the code point for C0, U+2421 for DEL. One for one, so a pass is
+#: linear and the summary's length is unchanged.
 _CONTROL_STAND_INS = str.maketrans(
-    {**{c: 0x2400 + c for c in range(0x20) if c != 0x09}, 0x7F: 0x2421}
+    {
+        cp: 0x2421 if cp == 0x7F else 0x2400 + cp
+        for cp in range(0x80)
+        if has_control_char(chr(cp)) and cp != 0x09
+    }
 )
 
 
