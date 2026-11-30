@@ -1099,11 +1099,12 @@ async def test_the_refusal_page_says_whether_its_retry_continues(
             )
             assert refused.status_code == 403
             assert continuation_issued(session, _UNLOCK) is not lapsed
-        # A rate-limited return consumed nothing, so the flow can still return: no closure claim.
-        closed = lapsed and not rate_limited
-        assert ("nothing will run" in refused.text) is closed
-        assert ("is no longer open" in refused.text) is closed
-        assert "not started by an action" not in refused.text
+        # A lapsed issue cannot mint on either return, so the page says nothing will run. A
+        # rate-limited return consumed nothing, so it makes no claim that the request is closed.
+        assert ("nothing will run" in refused.text) is lapsed
+        assert ("is no longer open" in refused.text) is (lapsed and not rate_limited)
+        if not rate_limited:
+            assert "not started by an action" not in refused.text
 
 
 @pytest.mark.parametrize("target", [_UNLOCK, _NEXT], ids=["bound-unlock", "auto-retry"])
@@ -1112,10 +1113,10 @@ async def test_a_return_that_consumed_nothing_makes_no_closure_claim(
     engine: Engine, monkeypatch: pytest.MonkeyPatch, target: str, how: str
 ) -> None:
     """Vault BACKLOG #8161 item 34. A refused return that consumed nothing leaves the original flow
-    staged, and its real return can still continue, so the page must not say the request is no
-    longer open. It keeps the wording it had before item 34: for an unlock page, no warning at all.
-    The bound unlock page's held issue is lapsed here, so the claim would be the head's to make.
-    RED when: a forged or rate-limited return says the request is closed."""
+    staged, and its real return may still mint, so the page must not say the request is no longer
+    open. The bound unlock page's held issue is lapsed here, so neither its retry nor the original
+    return can mint, and the page must still say nothing will run. RED when: a forged or
+    rate-limited return says the request is closed, or a lapsed issue's page promises the action."""
     from messagefoundry.auth.tokens import hash_token
     from messagefoundry_webconsole import _auth
 
@@ -1144,7 +1145,7 @@ async def test_a_return_that_consumed_nothing_makes_no_closure_claim(
             assert refused.status_code == 403, refused.text
         assert "is no longer open" not in refused.text
         if target == _UNLOCK:
-            assert "nothing will run" not in refused.text
+            assert "nothing will run" in refused.text
 
 
 @pytest.mark.parametrize("issued_again", [True, False], ids=["issued-again", "spent"])

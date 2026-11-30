@@ -56,9 +56,10 @@ this line.**
 - **A refused federated step-up return asks whether its retry would continue.** The page said an
   action-bound unlock page would continue whenever the target was one, and an auto-retry action
   never would, though a retry of either continues only while the session holds a live issue for
-  it. After a return that consumed the flow, the page now asks the session's issues it can still
-  find, and says the request is no longer open when it finds none. A return that consumed nothing
-  keeps the old wording, since the original flow can still return. The re-auth page also
+  it. The page now asks for the issues it can still find, and says nothing will run when it finds
+  none; after a return that consumed the flow it also says the request is no longer open. "Nothing
+  will run" speaks of the page's own retry: at least after a return that consumed nothing, the
+  original flow can still return and run an auto-retry action. The re-auth page also
   stops counting an issue held by a flow whose own return is still in its callback, which no new
   re-auth can take. (`BACKLOG #8161`)
 

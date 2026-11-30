@@ -188,28 +188,16 @@ def _step_up_refusal(
     unlock page arrives here as return_to only when the start leg found it issued. That leg holds
     the issue for its flow, and the callback gives it back to the session when the flow ends
     refused (owner ruling 2026-10-13, #3241 R3; vault BACKLOG #3241, added items 7 and 9), so the
-    retry this page offers continues to it only while the issue has not lapsed. Once it has, the
-    put-back drops it and the retry continues to nothing, and this page says so: it asks
-    :func:`flow_retry_continues` rather than whether the target is an unlock page (vault BACKLOG
-    #8161 item 34). A registered target was staged only because it was issued to the session, so
-    when it will not continue the page says its request is no longer open, rather than that the
-    session never started it.
+    retry this page offers continues to it only while the issue has not lapsed. Whether the retry
+    continues is :func:`flow_retry_continues`'s answer, on every refusal (vault BACKLOG #8161 item
+    34), and when it says no the page says nothing will run.
 
-    A return that consumed nothing (``consumed`` False: a state mismatch, a rate-limited return)
-    leaves the original flow staged, and its real return can still continue, so that page says
-    neither: it keeps the wording it had before item 34, which reads only whether the target is an
-    unlock page.
+    Only after a return that consumed the flow does the page also say the request is no longer
+    open. A return that consumed nothing (``consumed`` False: a state mismatch, a rate-limited
+    return) leaves the original flow staged, and its real return may still mint, so that page
+    makes no claim that the request is closed.
     """
     next_ = _step_up_target(return_to)
-    if not consumed:
-        return reauth_idp_response(
-            deps,
-            auth,
-            next_,
-            continues=is_unlock_action(next_),
-            error=error,
-            status_code=status_code,
-        )
     continues = flow_retry_continues(flow_id, claim, next_)
     return reauth_idp_response(
         deps,
@@ -218,7 +206,7 @@ def _step_up_refusal(
         continues=continues,
         error=error,
         status_code=status_code,
-        expired=not continues and lookup_ui_action(next_) is not None,
+        expired=consumed and not continues and lookup_ui_action(next_) is not None,
     )
 
 
