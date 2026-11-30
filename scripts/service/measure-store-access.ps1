@@ -674,6 +674,35 @@ function Invoke-ChildProcess {
     return $result
 }
 
+function ConvertTo-ProcessArgument {
+    <#
+      $Value as one argument of a Windows command line, quoted so the child's C runtime (Python's,
+      and the messagefoundry.exe launcher's) reads it back unchanged (BACKLOG #6185). Wrapping a value
+      in quotes is not enough: a quote inside it would close the argument early, and a trailing
+      backslash would escape the closing quote, so the next argument would merge into this one. Each
+      run of backslashes before a quote, or before the closing quote, is doubled, and the quote
+      itself is escaped. Process.Start takes one string under Windows PowerShell 5.1, which has no
+      ArgumentList, so the quoting is done here.
+    #>
+    param([AllowEmptyString()][string]$Value)
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $backslashes = 0
+    foreach ($ch in $Value.ToCharArray()) {
+        if ($ch -eq [char]'\') { $backslashes++; continue }
+        if ($ch -eq [char]'"') {
+            [void]$sb.Append([char]'\', 2 * $backslashes + 1)
+        } elseif ($backslashes -gt 0) {
+            [void]$sb.Append([char]'\', $backslashes)
+        }
+        [void]$sb.Append($ch)
+        $backslashes = 0
+    }
+    [void]$sb.Append([char]'\', 2 * $backslashes)
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
 function Invoke-OperatorCli {
     <#
       Run the Python probe as THIS identity, through Invoke-ChildProcess. Secrets reach the child
@@ -682,7 +711,7 @@ function Invoke-OperatorCli {
     param([string[]]$Arguments, [hashtable]$Secrets)
     foreach ($k in $Secrets.Keys) { Set-Item -Path "Env:$k" -Value $Secrets[$k] }
     try {
-        $quoted = @("`"$Probe`"") + ($Arguments | ForEach-Object { "`"$_`"" })
+        $quoted = @($Probe) + @($Arguments) | ForEach-Object { ConvertTo-ProcessArgument $_ }
         $c = Invoke-ChildProcess -FilePath $Python -Arguments ($quoted -join " ") -WorkingDirectory $RepoRoot
     } finally {
         foreach ($k in $Secrets.Keys) { Remove-Item -Path "Env:$k" -ErrorAction SilentlyContinue }
@@ -1013,7 +1042,8 @@ try {
     $env:MEFOR_STORE_ENCRYPTION_KEY = $StoreKey
     try {
         $protect = (Invoke-ChildProcess -FilePath $AppExeFile `
-            -Arguments "protect-key --out `"$StoreKeyFile`" --grant-account `"$ServiceIdentity`"")
+            -Arguments ("protect-key --out $(ConvertTo-ProcessArgument $StoreKeyFile) " +
+                "--grant-account $(ConvertTo-ProcessArgument $ServiceIdentity)"))
     } finally {
         Remove-Item Env:MEFOR_STORE_ENCRYPTION_KEY -ErrorAction SilentlyContinue
     }

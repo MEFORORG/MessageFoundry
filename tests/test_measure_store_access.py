@@ -12,6 +12,11 @@ BACKLOG #8198 item 12: the arm set the service's environment with ``nssm set ...
 which replaces the whole list, so the engine it measured would have started without the
 ``MEFOR_SECRETS_DIRECTORY`` the installer named. Its entries are now laid over the installer's list.
 
+BACKLOG #6185: the probe's arguments were each wrapped in quotes and nothing more, so a value holding a
+quote, or ending in a backslash, would have merged with the next argument. Each is now quoted by the
+Windows command-line rules (``ConvertTo-ProcessArgument``), and the cases below read back what the
+child actually received.
+
 BACKLOG #7216: on a host that already had a service named ``-ServiceName`` or an existing
 ``-DataDir``, the script would have deleted ``-DataDir`` first and uninstalled that service at the
 end. It now refuses before it creates, changes or deletes anything, and its cleanup uninstalls only
@@ -220,3 +225,45 @@ def test_the_arm_no_longer_replaces_the_service_environment_wholesale() -> None:
     assert "Join-ServiceEnvironment -Existing $installed -Set $armEnvironment" in src
     # The secrets directory the installer named must be there to start the engine with.
     assert 'Where-Object { $_ -like "MEFOR_SECRETS_DIRECTORY=*" }' in src
+
+
+# --- BACKLOG #6185 -------------------------------------------------------------------------------
+
+#: Values the old wrapping would have split or merged, and a control it handled.
+_AWKWARD_ARGS = [
+    "C:\\ProgramData\\MessageFoundry-w0\\",
+    'say "hi"',
+    'back\\"slash',
+    "trailing\\\\",
+    "",
+    "two words",
+    "plain",
+]
+
+
+@_windows_only
+@pytest.mark.parametrize("host", ["pwsh", "powershell"])
+def test_the_probe_receives_each_argument_unchanged(tmp_path: Path, host: str) -> None:
+    """Run the script's own ``Invoke-OperatorCli`` against a stand-in probe that prints its argv."""
+    probe = tmp_path / "argv probe.py"
+    probe.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="ascii")
+    script = _lift(["ConvertTo-ProcessArgument", "Invoke-ChildProcess", "Invoke-OperatorCli"]) + (
+        f"""
+$Probe = {_psq(str(probe))}
+$Python = {_psq(sys.executable)}
+$RepoRoot = {_psq(str(tmp_path))}
+$sent = [string[]](ConvertFrom-Json -InputObject {_psq(json.dumps(_AWKWARD_ARGS))})
+$r = Invoke-OperatorCli -Arguments $sent -Secrets @{{}} 6>$null
+ConvertTo-Json -Compress -InputObject @{{ code = $r.Code; text = $r.Text }}
+"""
+    )
+    got = _run(host, tmp_path, script)
+    assert got["code"] == 0, got
+    assert json.loads(str(got["text"]).strip().splitlines()[-1]) == _AWKWARD_ARGS
+
+
+def test_no_argument_is_wrapped_in_bare_quotes_any_more() -> None:
+    src = _source()
+    assert '"`"$_`""' not in src
+    assert '--out `"$StoreKeyFile`"' not in src
+    assert "--out $(ConvertTo-ProcessArgument $StoreKeyFile)" in src
