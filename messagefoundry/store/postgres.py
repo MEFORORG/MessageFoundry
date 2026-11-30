@@ -2145,15 +2145,21 @@ async def _share_account_row_pg(conn: Any, user_id: str) -> None:
 
 #: The first statement of each run of the strip write-back (BACKLOG #5651): it locks the run's
 #: message rows in ``(received_at, id)`` order, the order the scan read them in, and returns the
-#: ids it locked. It locks only a row the guarded UPDATE could still change, not pruned and not in
-#: flight when it ran. The run's UPDATE takes only the ids it returned, so the UPDATE never writes
-#: a row this statement skipped, and no row outside the locked set can make the UPDATE wait.
-#: ``FOR NO KEY UPDATE`` is the lock the UPDATE itself takes, so an insert that only references
-#: the row is not held up.
+#: ids it locked. ``$1`` holds the run's ids, ``$2`` the in-flight statuses and ``$3`` each id's
+#: stored-cell digest, paired by position. It locks only a row the guarded UPDATE could still
+#: change: a non-empty ``raw`` whose SHA-256 is the digest the UPDATE compares, not pruned, and
+#: with no queue row in flight, as committed when the statement ran. A row it waited for is
+#: checked again, against the version that committed, before it is locked or skipped. The run's
+#: UPDATE takes only the ids it returned, so the UPDATE never writes a row this statement skipped,
+#: and no row outside the locked set can make the UPDATE wait. ``FOR NO KEY UPDATE`` is the lock
+#: the UPDATE itself takes, so an insert that only references the row is not held up.
 _PG_STRIP_LOCK_SQL = (
-    "SELECT m.id FROM messages m WHERE m.id = ANY($1::text[]) AND m.documents_pruned IS NULL"
+    "SELECT m.id FROM messages m JOIN ROWS FROM (pg_catalog.unnest($1::text[]),"
+    " pg_catalog.unnest($3::bytea[])) AS u(id, digest) ON m.id = u.id"
+    " WHERE m.raw <> '' AND m.documents_pruned IS NULL"
+    " AND pg_catalog.sha256(pg_catalog.convert_to(m.raw, 'UTF8')) = u.digest"
     " AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.message_id = m.id"
-    " AND q.status = ANY($2::text[])) ORDER BY m.received_at, m.id FOR NO KEY UPDATE"
+    " AND q.status = ANY($2::text[])) ORDER BY m.received_at, m.id FOR NO KEY UPDATE OF m"
 )
 
 
@@ -13146,16 +13152,26 @@ class PostgresStore(ServerCipherWalk):
             # run of rows is locked, then only the rows the lock returned are written, so the
             # UPDATE's snapshot is taken after its locks are held and it touches no row it does
             # not hold; READ COMMITTED is pinned because only then does it take a fresh snapshot.
-            # The lock waits within one command_timeout, as each per-row UPDATE's own wait did;
-            # the UPDATE, which only hashes and writes rows it already holds, gets one per row. A
-            # failure rolls back the whole batch.
+            # A per-row UPDATE bounded each row's wait by its own command_timeout. Here
+            # lock_timeout bounds each lock acquisition at command_timeout, since PostgreSQL times
+            # each acquisition separately; it is local to this transaction, and a stricter one the
+            # session already has is kept. Each statement's client timeout is command_timeout per
+            # row of its run. So no one lock acquisition waits past command_timeout, and waits that
+            # are each under it but add up past it do not fail the run. With command_timeout 0
+            # neither bound is set, as no per-row one was. A failure rolls back the whole batch.
             digests = await asyncio.to_thread(_strip_comparands, updates)
             pairs = list(zip(updates, digests, strict=True))
             ids: set[str] = set()
             async with self._timed_acquire() as conn, conn.transaction(isolation="read_committed"):
+                if budget:
+                    await conn.execute(_DDL_LOCK_TIMEOUT_SQL, math.ceil(budget * 1000))
                 for run in runs(pairs):
                     held = await conn.fetch(
-                        _PG_STRIP_LOCK_SQL, [u.message_id for u, _ in run], inflight, timeout=budget
+                        _PG_STRIP_LOCK_SQL,
+                        [u.message_id for u, _ in run],
+                        inflight,
+                        [digest for _, digest in run],
+                        timeout=budget * len(run) if budget else None,
                     )
                     locked = {r["id"] for r in held}
                     run = [pair for pair in run if pair[0].message_id in locked]

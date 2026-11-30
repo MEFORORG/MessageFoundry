@@ -43,10 +43,13 @@ message's queue rows after that statement and before the batch commits can still
 stripped, and the replay then re-processes the stripped body. On PostgreSQL the UPDATE runs after
 its run's row locks are held, so a replay that held the message row when the lock reached it
 is seen once it commits; one that has re-pended the queue row but not yet reached the message row
-still is not. The lock skips a row that was pruned or had a queue row ``pending``/``inflight``
-when it ran, and the UPDATE takes only the rows the lock returned, so a skipped row is not written
-in that pass even if it could be written by the time the UPDATE runs, and no row outside the locked
-set can make the UPDATE wait. SQLite's single writer cannot interleave them.
+still is not. The lock applies the UPDATE's own guard, so it skips a row that was pruned, whose
+``raw`` no longer matches the stored cell, or that had a queue row ``pending``/``inflight`` when it
+ran. The UPDATE takes only the rows the lock returned, so a skipped row is not written in that pass
+even if it could be written by the time the UPDATE runs, and no row outside the locked set can make
+the UPDATE wait. With a non-zero ``command_timeout``, each lock acquisition waits at most that long,
+as each row's own UPDATE statement did before the lock, and waits that add up past it do not fail
+the batch. SQLite's single writer cannot interleave them.
 
 A row that fails on its own, in its decrypt or its strip, is logged and skipped, and so is a row
 whose encrypt the key service gives no verdict on (a :class:`~messagefoundry.store.crypto.CipherError`
