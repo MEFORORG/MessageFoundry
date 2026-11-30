@@ -10,9 +10,10 @@ the git checkout ``--engine-repo`` names (default: the checkout this script sits
 tree THIS script sits in, ``scripts/asvs/scorecard.py``, which it runs. That tree need not be a
 git checkout: the scheduled refresh runs a ``git archive`` copy, and passes ``--archive-ref`` with
 the commit it archived, because the scorecard tool then stamps ``engine=NO-GIT``. It also reads
-the ``Batch queue`` tab of the ``/batch`` runbook workbook (``--runbook``, else
+the ``Batch queue`` and ``Rows`` tabs of the ``/batch`` runbook workbook (``--runbook``, else
 ``MEFOR_RUNBOOK``, else ``%USERPROFILE%/OneDrive/Desktop/MEFOR/MEFOR-backlog-runbook.xlsx``),
-parsed with the engine's vendored defusedxml loaded by path.
+parsed with the engine's vendored defusedxml loaded by path. Batch progress counts the rows the
+``Rows`` tab lists against each row's status in the vault census, so it needs both sources.
 
 THE SNAPSHOT IS PRIVATE. It quotes counts read from the vault, so it must never land inside a git
 repository, where a ``git add .`` would publish it. ``--out``'s directory, and the work directory the
@@ -92,6 +93,7 @@ import tempfile
 import time
 import urllib.request
 import zipfile
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -195,6 +197,8 @@ OPEN_STATUSES = ("open", "partial", "in progress")
 
 #: The census activity columns that take a row off the open ledger.
 CLOSED_COLUMNS = ("closed", "declined", "superseded")
+#: What "closed" means wherever a metric's detail says so.
+CLOSED_MEANS = "rows whose newest closed banner is shipped, declined or superseded"
 
 _ISO_WEEK = re.compile(r"(\d{4})-W(\d{2})")
 
@@ -202,6 +206,8 @@ _ISO_WEEK = re.compile(r"(\d{4})-W(\d{2})")
 ENV_RUNBOOK = "MEFOR_RUNBOOK"
 RUNBOOK_NAME = "MEFOR-backlog-runbook.xlsx"
 RUNBOOK_SHEET = "Batch queue"
+#: The tab that lists each batch's ledger rows, one per line, under its Batch and Row headers.
+RUNBOOK_ROWS_SHEET = "Rows"
 #: A retired batch number holding no row; it is no batch to report.
 RUNBOOK_EMPTY = "EMPTY"
 
@@ -657,8 +663,10 @@ class Census:
     active_verdicts: list[str]
     deferred_verdict: str
     activity: list[str]
-    #: Rows per priority per status (``_vault_census.priority_census``).
+    #: Rows per priority per status (``_vault_census.row_census``).
     by_priority: dict[str, dict[str, int]] = field(default_factory=dict)
+    #: Each row's status by item number, in ``row_census``'s buckets; a row with no banner is absent.
+    row_status: dict[int, str] = field(default_factory=dict)
 
     @property
     def open_rows(self) -> int:
@@ -796,6 +804,8 @@ def _read_vault(ctx: Context) -> VaultRead:
             str(p): {str(k): int(v) for k, v in c.items()}
             for p, c in got.get("by_priority", {}).items()
         },
+        # Absent, the map is empty and c_batch_progress refuses it.
+        row_status={int(n): str(s) for n, s in got.get("row_status", {}).items()},
     )
     # The checker's anti-narrowing floors, reused: a dropped, emptied or unscanned ledger file, then
     # the row-count floor. The archive is no git top level, so the checker globs it from disk.
@@ -848,7 +858,7 @@ def c_backlog_burn(ctx: Context, m: Metric) -> None:
         "vault_origin_main": v.sha,
         "filed_window": filed,
         "closed_window": closed,
-        "closed_means": "rows whose newest closed banner is shipped, declined or superseded",
+        "closed_means": CLOSED_MEANS,
         "filed_series": filed_series,
         "closed_series": closed_series,
         "open_total": c.open_rows,
@@ -1300,7 +1310,7 @@ _XLSX_NS = {
     "pr": "http://schemas.openxmlformats.org/package/2006/relationships",
 }
 _CELL_REF = re.compile(r"([A-Z]+)\d+")
-_CLOSED_OF = re.compile(r"\s*(\d+)\s*/\s*(\d+)\s*")
+_WHOLE = re.compile(r"\s*(\d+)(?:\.0*)?\s*")
 
 
 def default_runbook(env: Mapping[str, str]) -> Path | None:
@@ -1418,40 +1428,122 @@ def xlsx_sheet_rows(data: bytes, sheet: str) -> list[list[str]]:
     return rows
 
 
-def batch_census(rows: Sequence[Sequence[str]]) -> dict[str, Any]:
-    """Batches and their ledger rows by state, from the queue tab's rows, header first. A
-    retired EMPTY number is left out."""
+def _header(rows: Sequence[Sequence[str]], sheet: str, need: Sequence[str]) -> dict[str, int]:
+    """Each needed column's index, read by its row-1 header, never by letter."""
     if not rows:
-        raise CollectError(f"the {RUNBOOK_SHEET!r} tab is empty")
+        raise CollectError(f"the {sheet!r} tab is empty")
     header = [h.strip() for h in rows[0]]
-    need = ("Batch", "State", "Ledger closed / rows")
     missing = [h for h in need if h not in header]
     if missing:
-        raise CollectError(f"the {RUNBOOK_SHEET!r} tab no longer has the columns {missing}")
-    at = {h: header.index(h) for h in need}
+        raise CollectError(f"the {sheet!r} tab no longer has the columns {missing}")
+    # Refused, as scripts/hooks/runbook_take_prompt.py refuses it, rather than read the first of
+    # two. The two readers still differ elsewhere: this one skips an empty first sheet row, and
+    # reads a cell such as 7.5 as unreadable where the hook truncates it.
+    doubled = [h for h in need if header.count(h) > 1]
+    if doubled:
+        raise CollectError(f"the {sheet!r} tab has more than one column headed {doubled}")
+    return {h: header.index(h) for h in need}
 
-    def get(row: Sequence[str], name: str) -> str:
-        i = at[name]
-        return row[i].strip() if i < len(row) else ""
 
-    batches: dict[str, int] = {}
-    closed: dict[str, int] = {}
-    total: dict[str, int] = {}
-    unread: list[str] = []
+def _cell(row: Sequence[str], i: int) -> str:
+    return row[i].strip() if i < len(row) else ""
+
+
+def _number(text: str) -> int | None:
+    """A whole number as a cell holds it: ``7``, or ``7.0`` when Excel stored it as a float."""
+    m = _WHOLE.fullmatch(text)
+    return int(m[1]) if m else None
+
+
+def _brief(text: str, width: int = 24) -> str:
+    """A cell's text for an error line: one line, at most ``width`` characters, ``?`` when empty."""
+    flat = " ".join(text.split())
+    return (flat[: width - 3] + "...") if len(flat) > width else flat or "?"
+
+
+def _batch_order(key: str) -> tuple[bool, int, str]:
+    """Batch numbers in numeric order, any non-number after them."""
+    n = _number(key)
+    return (n is None, n or 0, key)
+
+
+def _batch_key(text: str) -> str:
+    """One spelling for a batch number on both tabs, so ``7`` and ``7.0`` are one batch."""
+    n = _number(text)
+    return str(n) if n is not None else text
+
+
+@dataclass
+class Runbook:
+    """The two runbook tabs, reduced to what batch progress reads."""
+
+    #: Batch number -> its State, upper-cased; EMPTY batches included, so their rows are known.
+    states: dict[str, str]
+    #: Batch number -> the ledger row numbers the Rows tab lists under it.
+    members: dict[str, set[int]]
+    #: Rows tab lines with no Batch, or a Row that is no whole number, outside EMPTY batches. A
+    #: Batch that is no number is kept under its text, and is then reported as off the queue.
+    unreadable: list[str]
+    #: Batch numbers the queue tab holds more than once; the last line's State is read.
+    repeated: list[str]
+
+
+def runbook_batches(queue: Sequence[Sequence[str]], rows: Sequence[Sequence[str]]) -> Runbook:
+    """The queue tab's batches and the Rows tab's rows under each, both read by header."""
+    q = _header(queue, RUNBOOK_SHEET, ("Batch", "State"))
+    r = _header(rows, RUNBOOK_ROWS_SHEET, ("Batch", "Row"))
+    states: dict[str, str] = {}
+    repeated: set[str] = set()
+    for row in queue[1:]:
+        batch = _cell(row, q["Batch"])
+        if batch:
+            key = _batch_key(batch)
+            if key in states:
+                repeated.add(key)
+            states[key] = _cell(row, q["State"]).upper() or "(blank)"
+    members: dict[str, set[int]] = {}
+    unreadable: list[str] = []
     for row in rows[1:]:
-        if not get(row, "Batch"):
+        batch, cell = _cell(row, r["Batch"]), _cell(row, r["Row"])
+        if not batch and not cell:
             continue
-        state = get(row, "State").upper() or "(blank)"
-        if state == RUNBOOK_EMPTY:
+        n = _number(cell)
+        if not batch or n is None:
+            if states.get(_batch_key(batch)) != RUNBOOK_EMPTY:
+                unreadable.append(f"batch {_brief(batch)} row {_brief(cell)}")
             continue
-        batches[state] = batches.get(state, 0) + 1
-        m = _CLOSED_OF.fullmatch(get(row, "Ledger closed / rows"))
-        if m is None:
-            unread.append(get(row, "Batch"))
-            continue
-        closed[state] = closed.get(state, 0) + int(m[1])
-        total[state] = total.get(state, 0) + int(m[2])
-    return {"batches": batches, "rows_closed": closed, "rows": total, "unread": unread}
+        members.setdefault(_batch_key(batch), set()).add(n)
+    return Runbook(states, members, unreadable, sorted(repeated, key=_batch_order))
+
+
+def batch_census(book: Runbook, ledger: Mapping[int, str]) -> dict[str, Any]:
+    """Batches by state, and their ledger rows, each counted once and closed as ``ledger`` reads
+    it. A retired EMPTY batch and its rows are left out. A row two batches share counts under each
+    one's state, and once in the totals."""
+    live = {b: s for b, s in book.states.items() if s != RUNBOOK_EMPTY}
+    listed_by_state: dict[str, set[int]] = {}
+    for b, s in live.items():
+        listed_by_state.setdefault(s, set()).update(book.members.get(b, ()))
+    listed = set().union(*listed_by_state.values())
+    known = listed & ledger.keys()
+    closed = {n for n in known if ledger[n] in CLOSED_COLUMNS}
+    return {
+        "batches": dict(Counter(live.values())),
+        "rows": {s: len(ns & known) for s, ns in listed_by_state.items()},
+        "rows_closed": {s: len(ns & closed) for s, ns in listed_by_state.items()},
+        "listed": len(listed),
+        "known": len(known),
+        "closed": len(closed),
+        "not_in_ledger": sorted(listed - known),
+        "off_queue": sorted((b for b in book.members if b not in book.states), key=_batch_order),
+        "no_rows": sorted((b for b in live if not book.members.get(b)), key=_batch_order),
+        "unreadable": book.unreadable,
+        "repeated": book.repeated,
+    }
+
+
+def _some(items: Sequence[object]) -> str:
+    return ", ".join(str(i) for i in items[:10]) + (", ..." if len(items) > 10 else "")
 
 
 def c_batch_progress(ctx: Context, m: Metric) -> None:
@@ -1463,12 +1555,44 @@ def c_batch_progress(ctx: Context, m: Metric) -> None:
         saved = dt.datetime.fromtimestamp(path.stat().st_mtime, dt.UTC)
     except OSError as exc:
         raise CollectError(f"cannot read the runbook {path}: {type(exc).__name__}") from None
-    got = batch_census(xlsx_sheet_rows(data, RUNBOOK_SHEET))
-    closed = sum(got["rows_closed"].values())
-    total = sum(got["rows"].values())
-    if not total:
-        raise CollectError("the runbook's batches hold no ledger rows")
-    m.value = floor_pct(closed, total)
+    queue = xlsx_sheet_rows(data, RUNBOOK_SHEET)
+    try:
+        rows = xlsx_sheet_rows(data, RUNBOOK_ROWS_SHEET)
+    except CollectError as exc:
+        raise CollectError(
+            f"{exc}; batch progress reads each batch's ledger rows from the "
+            f"{RUNBOOK_ROWS_SHEET!r} tab, by its Batch and Row columns, so the runbook needs that "
+            "tab readable"
+        ) from None
+    # Both tabs are checked before the vault is read, so a broken workbook is named even when the
+    # vault read fails too.
+    book = runbook_batches(queue, rows)
+    v = ctx.vault_read()
+    ledger = v.census.row_status
+    if not ledger:
+        raise CollectError(
+            f"the vault census reported no row statuses at vault {v.sha}, so no batch row can be "
+            "read as closed; either _vault_census.py printed no row_status, or the vault "
+            "checker's items carry no whole-number num"
+        )
+    unknown = sorted(set(ledger.values()) - {*OPEN_STATUSES, *CLOSED_COLUMNS})
+    if unknown:
+        # A renamed bucket would otherwise read every row as open: 0 percent, with no error.
+        raise CollectError(
+            f"the vault census reports row statuses this tile does not know: {unknown}"
+        )
+    got = batch_census(book, ledger)
+    if not got["listed"]:
+        raise CollectError(
+            f"the {RUNBOOK_ROWS_SHEET!r} tab lists no ledger row under any live batch on the "
+            f"{RUNBOOK_SHEET!r} tab; list each batch's rows there, by Batch and Row"
+        )
+    if not got["known"]:
+        raise CollectError(
+            f"none of the {got['listed']} rows on the {RUNBOOK_ROWS_SHEET!r} tab is in the vault "
+            f"ledger at {v.sha}; check the Row column holds ledger row numbers"
+        )
+    m.value = floor_pct(got["closed"], got["known"])
     # Progress, not a health bar: no threshold says what share of the runbook should be closed.
     m.status = "info"
     m.detail = {
@@ -1476,17 +1600,34 @@ def c_batch_progress(ctx: Context, m: Metric) -> None:
         "batches_total": sum(got["batches"].values()),
         "rows_closed_by_state": got["rows_closed"],
         "rows_by_state": got["rows"],
-        "rows_closed": closed,
-        "rows_total": total,
+        "rows_closed": got["closed"],
+        "rows_total": got["known"],
+        "rows_listed": got["listed"],
+        "rows_total_is": "rows the Rows tab lists under live batches that have a status in the "
+        "vault census; rows_listed counts them all. A row two batches share counts once here "
+        "and under each one's state in rows_by_state, so that breakdown can sum higher",
+        "closed_means": CLOSED_MEANS,
         "runbook_saved": saved.isoformat(timespec="seconds"),
-        "state_as_of": "the runbook as last saved; its row counts are its own last ledger sync",
+        "vault_origin_main": v.sha,
+        "state_as_of": "batches and their rows as the runbook was last saved; closed as the "
+        "vault ledger at origin/main reads each row at run time, whatever --through says",
     }
-    if got["unread"]:
-        add_partial(
-            m.detail,
-            f"{len(got['unread'])} batches carry no 'closed / rows' count: "
-            + ", ".join(got["unread"][:10]),
-        )
+    for items, what in (
+        (
+            got["not_in_ledger"],
+            "rows have no status in the vault census (in no ledger file, no status banner, or "
+            "a number two ledger rows carry)",
+        ),
+        (got["repeated"], f"batches are on the {RUNBOOK_SHEET!r} tab more than once"),
+        (
+            got["off_queue"],
+            f"batches on the {RUNBOOK_ROWS_SHEET!r} tab are not on the {RUNBOOK_SHEET!r} tab",
+        ),
+        (got["no_rows"], f"batches list no row on the {RUNBOOK_ROWS_SHEET!r} tab"),
+        (got["unreadable"], f"{RUNBOOK_ROWS_SHEET!r} tab entries are unreadable"),
+    ):
+        if items:
+            add_partial(m.detail, f"{len(items)} {what}: {_some(items)}")
 
 
 @dataclass(frozen=True)
@@ -1523,7 +1664,8 @@ SPECS: tuple[Spec, ...] = (
         "Batch progress",
         "How much of the /batch runbook's work is closed?",
         "percent",
-        f"{RUNBOOK_NAME}, tab {RUNBOOK_SHEET!r}: State and 'Ledger closed / rows' per batch",
+        f"{RUNBOOK_NAME}: tab {RUNBOOK_SHEET!r} Batch and State, tab {RUNBOOK_ROWS_SHEET!r} "
+        "Batch and Row; vault origin/main: each row's status from the backlog_burn census",
         c_batch_progress,
     ),
     Spec(

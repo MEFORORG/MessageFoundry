@@ -132,18 +132,34 @@ def row_priority(item: Any, lines: Sequence[str]) -> str:
     return UNSCORED if found is None else ESTIMATE
 
 
-def priority_census(checker: Any, sources: Sequence[tuple[str, str]]) -> dict[str, dict[str, int]]:
-    """Rows per priority per status, over the same sources the weekly census reads."""
-    out: dict[str, dict[str, int]] = {}
+def row_census(
+    checker: Any, sources: Sequence[tuple[str, str]]
+) -> tuple[dict[str, dict[str, int]], dict[str, str]]:
+    """Over the same sources the weekly census reads: rows per priority per status, and each
+    row's status by its item number (a JSON key, so a string). A row with no status banner is in
+    neither. A number that is no whole number, or that two rows carry with different statuses, is
+    left out of the second, so the batch tile reports it unread rather than guess; the vault's
+    own gate refuses a duplicate number, and the priority table is not this function's to judge."""
+    by_priority: dict[str, dict[str, int]] = {}
+    by_number: dict[str, str] = {}
+    conflicting: set[str] = set()
     for _label, text in sources:
         lines = text.splitlines()
         for item in checker.parse_items(text):
             status = row_status(checker, item, lines)
             if status is None:
                 continue
-            bucket = out.setdefault(row_priority(item, lines), {})
+            bucket = by_priority.setdefault(row_priority(item, lines), {})
             bucket[status] = bucket.get(status, 0) + 1
-    return out
+            num = getattr(item, "num", None)
+            if not isinstance(num, int) or isinstance(num, bool):
+                continue
+            key = str(num)
+            if by_number.setdefault(key, status) != status:
+                conflicting.add(key)
+    for key in conflicting:
+        del by_number[key]
+    return by_priority, by_number
 
 
 def census_json(report: Any, root: Path, through: dt.date) -> dict[str, Any]:
@@ -151,8 +167,10 @@ def census_json(report: Any, root: Path, through: dt.date) -> dict[str, Any]:
     sources = report.read_sources(paths, root, explicit=True)
     census, calls = clipped_census(report, sources, through)
     checker = _import(root, "backlog_status_check")
+    by_priority, row_statuses = row_census(checker, sources)
     return {
-        "by_priority": priority_census(checker, sources),
+        "by_priority": by_priority,
+        "row_status": row_statuses,
         "rows": int(census.rows),
         "per_source": [[str(label), int(n)] for label, n in census.per_source],
         "weeks": {str(w): {str(k): int(v) for k, v in c.items()} for w, c in census.weeks.items()},

@@ -231,8 +231,9 @@ def forecast_note(snap: Snapshot) -> str:
 def batch_note(snap: Snapshot) -> str:
     saved = central(snap.detail("batch_progress").get("runbook_saved"))
     return (
-        "Ledger rows closed across the runbook's batches, as the workbook's own last ledger sync "
-        "recorded them" + (f"; workbook saved {saved}." if saved else ".")
+        "Ledger rows closed across the runbook's batches: the rows its Rows tab lists, closed as "
+        "the vault ledger at origin/main reads them"
+        + (f"; workbook saved {saved}." if saved else ".")
     )
 
 

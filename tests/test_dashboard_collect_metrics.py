@@ -692,16 +692,20 @@ PARTIAL_LINE = re.compile(r"^> \\*\\*PARTIAL")
 
 
 class Item:
-    def __init__(self, line, banner):
+    def __init__(self, num, line, banner):
+        self.num = num
         self.line, self.body_line, self.section_lines = line, line + 1, []
         self.banner_lines = [(line, banner)]
         self.is_open = banner in (PRIORITIZED_BANNER, IN_PROGRESS_BANNER)
 
 
 def parse_items(text):
-    # One row per "filed" line: the first open, the rest shipped.
+    # One row per "filed" line, numbered from 101 in file order: the first open, the rest shipped.
     lines = [n for n, ln in enumerate(text.splitlines(), 1) if ln.startswith("filed ")]
-    return [Item(n, PRIORITIZED_BANNER if i == 0 else SHIPPED_BANNER) for i, n in enumerate(lines)]
+    return [
+        Item(101 + i, n, PRIORITIZED_BANNER if i == 0 else SHIPPED_BANNER)
+        for i, n in enumerate(lines)
+    ]
 """
 _FAKE_REPORT = """
 import datetime as dt
@@ -1410,22 +1414,18 @@ def test_xlsx_reader_reads_shared_inline_and_numbers() -> None:
 
 
 def test_batch_census_counts_by_state_and_skips_empty() -> None:
-    got = cm.batch_census(cm.xlsx_sheet_rows(_xlsx(_QUEUE), "Batch queue"))
+    queue = cm.xlsx_sheet_rows(_xlsx(_QUEUE), "Batch queue")
+    # Batch 8 is EMPTY, so row 3 is left out; 7.0 is batch 7 as Excel may store it; a blank line
+    # is skipped and an unreadable Row cell is named.
+    rows = [["Batch", "Row"], ["7", "1"], ["7.0", "2"], ["8", "3"], ["9", "4"], ["10", "5"]]
+    # An unreadable line under the EMPTY batch is left out with the batch.
+    rows += [["", ""], ["9", "x"], ["8", "y"]]
+    book = cm.runbook_batches(queue, rows)
+    got = cm.batch_census(book, {1: "closed", 2: "open", 3: "closed", 4: "declined", 5: "open"})
     assert got["batches"] == {"IN PROGRESS": 1, "DONE": 1, "FREE": 1}
-    assert (sum(got["rows_closed"].values()), sum(got["rows"].values())) == (5, 8)
-    assert got["unread"] == ["10"]
-
-
-def test_batch_progress_metric(tmp_path: Path) -> None:
-    book = tmp_path / "runbook.xlsx"
-    book.write_bytes(_xlsx(_QUEUE))
-    ctx = _ctx(tmp_path, _failing)
-    ctx.runbook = book
-    m = cm.Metric("batch_progress", "", "", "", "")
-    cm.c_batch_progress(ctx, m)
-    assert (m.value, m.status) == (62.5, "info")
-    assert m.detail["batches_total"] == 3
-    assert "1 batches carry no" in m.detail["partial_error"]
+    assert (got["closed"], got["known"], got["listed"]) == (2, 4, 4)
+    assert got["unreadable"] == ["batch 9 row x"]
+    assert got["not_in_ledger"] == got["off_queue"] == got["no_rows"] == got["repeated"] == []
 
 
 @pytest.mark.parametrize(
@@ -1433,7 +1433,6 @@ def test_batch_progress_metric(tmp_path: Path) -> None:
     [
         (b"not a zip", "unreadable workbook"),
         (_xlsx(_QUEUE, tab="Renamed"), "no 'Batch queue' tab"),
-        (_xlsx('<row r="1">' + _inline("A1", "Batch") + "</row>"), "no longer has the columns"),
         (_xlsx('<row r="1"><c r="A1" t="s"><v>9</v></c></row>'), "names no shared string"),
     ],
 )
@@ -1656,3 +1655,249 @@ def test_backlog_burn_flags_a_priority_table_that_disagrees(tmp_path: Path) -> N
     census = _census(by_priority={"P1": {"open": 10, "in progress": 2, "declined": 4}})
     cm.c_backlog_burn(_vault_ctx(tmp_path, census), m)
     assert "partial_error" not in m.detail
+
+
+# -- batch progress: the Rows tab's ledger rows, closed as the vault ledger reads them -------------
+#
+# Every workbook here is invented. The Batch queue header is the re-cut runbook's, whose
+# "Ledger closed / rows" column is blank in every row; the Rows tab is read by its Batch and Row
+# headers, as scripts/hooks/runbook_take_prompt.py reads it.
+
+_QUEUE_HEADER = (
+    "Batch", "State", "Subsystem", "Rows (hand over)", "Do not pair", "Take order",
+    "Ledger closed / rows", "Priority", "Status", "Manager / session", "Handed out", "Completed",
+    "Rows done", "Percent", "Notes",
+)  # fmt: skip
+
+
+def _col(i: int) -> str:
+    return chr(ord("A") + i)
+
+
+def _sheet(rows: Sequence[Sequence[str | int]]) -> str:
+    """Sheet XML: a str cell inline, an int cell as a number, an empty str cell left out."""
+    out = []
+    for r, row in enumerate(rows, 1):
+        cells = []
+        for i, v in enumerate(row):
+            ref = f"{_col(i)}{r}"
+            if isinstance(v, int):
+                cells.append(f'<c r="{ref}"><v>{v}</v></c>')
+            elif v:
+                cells.append(_inline(ref, v))
+        out.append(f'<row r="{r}">{"".join(cells)}</row>')
+    return "".join(out)
+
+
+def _book(tabs: dict[str, str]) -> bytes:
+    """A workbook holding each named tab, with no shared strings."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        sheets = "".join(
+            f'<sheet name="{name}" sheetId="{i}" r:id="rId{i}"/>' for i, name in enumerate(tabs, 1)
+        )
+        z.writestr(
+            "xl/workbook.xml",
+            f'<workbook xmlns="{_MAIN}" xmlns:r="{_RELS}"><sheets>{sheets}</sheets></workbook>',
+        )
+        rels = "".join(
+            f'<Relationship Id="rId{i}" Type="x" Target="worksheets/sheet{i}.xml"/>'
+            for i in range(1, len(tabs) + 1)
+        )
+        z.writestr(
+            "xl/_rels/workbook.xml.rels", f'<Relationships xmlns="{_PKG}">{rels}</Relationships>'
+        )
+        for i, body in enumerate(tabs.values(), 1):
+            z.writestr(
+                f"xl/worksheets/sheet{i}.xml",
+                f'<worksheet xmlns="{_MAIN}"><sheetData>{body}</sheetData></worksheet>',
+            )
+    return buf.getvalue()
+
+
+def _queue(*batches: tuple[int, str]) -> str:
+    """The Batch queue tab: the live header, then each batch's number and State, the rest blank."""
+    blank: list[str | int] = [""] * (len(_QUEUE_HEADER) - 2)
+    body: list[Sequence[str | int]] = [[n, state, *blank] for n, state in batches]
+    return _sheet([_QUEUE_HEADER, *body])
+
+
+def _rows_tab(
+    *pairs: tuple[int, int], header: Sequence[str] = ("Batch", "Title", "Row", "Status")
+) -> str:
+    body: list[Sequence[str | int]] = [[b, "synthetic", r, "Not started"] for b, r in pairs]
+    return _sheet([header, *body])
+
+
+def _progress(tmp_path: Path, book: bytes, statuses: dict[int, str]) -> Any:
+    path = tmp_path / "runbook.xlsx"
+    path.write_bytes(book)
+    census = _census()
+    census.row_status = statuses
+    ctx = _vault_ctx(tmp_path, census)
+    ctx.runbook = path
+    m = cm.Metric("batch_progress", "", "", "", "")
+    cm.c_batch_progress(ctx, m)
+    return m
+
+
+_LEDGER = {101: "open", 102: "closed", 103: "closed", 104: "declined", 105: "superseded"}
+_FOUR_BATCHES = _queue((7, "IN PROGRESS"), (8, "EMPTY"), (9, "done"), (10, "FREE"))
+
+
+def test_batch_progress_counts_the_rows_tab_against_the_ledger(tmp_path: Path) -> None:
+    # Reason on the old code: it read only the blank "Ledger closed / rows" column, so it found no
+    # rows and raised "the runbook's batches hold no ledger rows".
+    book = _book(
+        {
+            "Batch queue": _FOUR_BATCHES,
+            # 102 sits under two batches and counts once; 103 is under an EMPTY batch only.
+            "Rows": _rows_tab((7, 101), (7, 102), (8, 103), (9, 102), (9, 104), (10, 105)),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    assert (m.value, m.status) == (75.0, "info")
+    d = m.detail
+    assert (d["rows_closed"], d["rows_total"]) == (3, 4)
+    assert d["batches_by_state"] == {"IN PROGRESS": 1, "DONE": 1, "FREE": 1}
+    assert d["batches_total"] == 3
+    assert d["rows_by_state"] == {"IN PROGRESS": 2, "DONE": 2, "FREE": 1}
+    assert d["rows_closed_by_state"] == {"IN PROGRESS": 1, "DONE": 2, "FREE": 1}
+    assert d["vault_origin_main"] == "abc"
+    assert "partial_error" not in d
+
+
+def test_batch_progress_says_which_rows_and_batches_it_could_not_read(tmp_path: Path) -> None:
+    # Reason on the old code: as above, it raised before counting anything.
+    book = _book(
+        {
+            "Batch queue": _queue((7, "IN PROGRESS"), (12, "FREE")),
+            # 999 is in no ledger file; batch 11 is not on the queue tab; batch 12 has no rows.
+            "Rows": _rows_tab((7, 101), (7, 102), (7, 999), (11, 104)),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    assert (m.detail["rows_closed"], m.detail["rows_total"]) == (1, 2)
+    partial = m.detail["partial_error"]
+    assert "1 rows have no status in the vault census" in partial
+    assert "a number two ledger rows carry): 999" in partial
+    assert "1 batches on the 'Rows' tab are not on the 'Batch queue' tab: 11" in partial
+    assert "1 batches list no row on the 'Rows' tab: 12" in partial
+
+
+def test_batch_progress_names_a_batch_the_queue_holds_twice(tmp_path: Path) -> None:
+    book = _book(
+        {
+            "Batch queue": _queue((7, "IN PROGRESS"), (7, "FREE")),
+            "Rows": _rows_tab((7, 101), (7, 102)),
+        }
+    )
+    m = _progress(tmp_path, book, _LEDGER)
+    assert "1 batches are on the 'Batch queue' tab more than once: 7" in m.detail["partial_error"]
+    # The last line's State is read, and the batch's rows still count.
+    assert m.detail["batches_by_state"] == {"FREE": 1}
+    assert (m.value, m.detail["rows_total"], m.detail["rows_listed"]) == (50.0, 2, 2)
+
+
+def test_runbook_batches_names_unreadable_lines_briefly_and_in_order() -> None:
+    queue = [["Batch", "State"], ["7", "FREE"], ["9", "FREE"], ["10", "FREE"], ["8", "EMPTY"]]
+    rows = [["Batch", "Row"], ["7", "7.5"], ["", "101"], ["9", "a long pasted\nnote that runs on"]]
+    rows += [["8", "x"]]  # under the EMPTY batch, so not named
+    book = cm.runbook_batches(queue, rows)
+    assert book.unreadable == [
+        "batch 7 row 7.5",
+        "batch ? row 101",
+        "batch 9 row a long pasted note th...",
+    ]
+    got = cm.batch_census(book, _LEDGER)
+    assert got["no_rows"] == ["7", "9", "10"]  # numeric order, not "10" first
+
+
+def test_batch_progress_refuses_a_status_bucket_it_does_not_know(tmp_path: Path) -> None:
+    # A renamed bucket would otherwise read every row as open, a 0 percent with no error.
+    book = _book({"Batch queue": _FOUR_BATCHES, "Rows": _rows_tab((7, 101))})
+    with pytest.raises(cm.CollectError, match=r"does not know: \['shipped'\]"):
+        _progress(tmp_path, book, {101: "shipped"})
+
+
+def test_batch_progress_refuses_a_header_written_twice(tmp_path: Path) -> None:
+    header = ("Batch", "Row", "Row", "Status")
+    book = _book({"Batch queue": _FOUR_BATCHES, "Rows": _rows_tab((7, 101), header=header)})
+    with pytest.raises(cm.CollectError, match=r"more than one column headed \['Row'\]"):
+        _progress(tmp_path, book, _LEDGER)
+
+
+def test_a_broken_workbook_is_named_before_the_vault_is_read(tmp_path: Path) -> None:
+    path = tmp_path / "runbook.xlsx"
+    path.write_bytes(_book({"Batch queue": _sheet([["Batch"], [7]]), "Rows": _rows_tab()}))
+    ctx = _ctx(tmp_path, _failing)  # a vault read would fail with its own error
+    ctx.runbook = path
+    with pytest.raises(cm.CollectError, match="'Batch queue' tab no longer has the columns"):
+        cm.c_batch_progress(ctx, cm.Metric("x", "", "", "", ""))
+
+
+class _Numbered(_Row):
+    def __init__(self, num: object, banners: list[str]) -> None:
+        super().__init__(banners)
+        self.num = num
+
+
+def test_row_census_leaves_out_numbers_it_cannot_trust() -> None:
+    vc = _load_driver()
+    items = [
+        _Numbered(1, ["S"]),
+        _Numbered(2, ["O"]),
+        _Numbered(2, ["S"]),  # the same number, a different status: neither is trusted
+        _Numbered(3, ["D"]),
+        _Numbered(3, ["D"]),  # the same number, the same status: one row
+        _Numbered(None, ["S"]),
+        _Numbered(True, ["S"]),
+    ]
+    checker = type("C", (_CHECKER,), {"parse_items": staticmethod(lambda text: items)})
+    by_priority, by_number = vc.row_census(checker, [("one", "## 1. Title\n> S\nbody\n")])
+    assert by_number == {"1": "closed", "3": "declined"}
+    assert sum(sum(c.values()) for c in by_priority.values()) == len(items)
+
+
+@pytest.mark.parametrize(
+    ("tabs", "match"),
+    [
+        ({"Batch queue": _FOUR_BATCHES}, "no 'Rows' tab"),
+        ({"Batch queue": _FOUR_BATCHES, "Rows": _rows_tab()}, "'Rows' tab lists no ledger row"),
+        (
+            {"Batch queue": _FOUR_BATCHES, "Rows": _rows_tab((7, 101), header=("Batch", "Item"))},
+            r"'Rows' tab no longer has the columns \['Row'\]",
+        ),
+        (
+            {"Batch queue": _sheet([["Batch"], [7]]), "Rows": _rows_tab((7, 101))},
+            r"'Batch queue' tab no longer has the columns \['State'\]",
+        ),
+    ],
+)
+def test_batch_progress_without_rows_is_no_data_naming_the_tab(
+    tmp_path: Path, tabs: dict[str, str], match: str
+) -> None:
+    # Reason on the old code: it never opened the Rows tab, so it raised its own blank-column error.
+    with pytest.raises(cm.CollectError, match=match):
+        _progress(tmp_path, _book(tabs), _LEDGER)
+
+
+def test_batch_progress_with_no_row_in_the_ledger_is_no_data(tmp_path: Path) -> None:
+    # Reason on the old code: its error names the blank column, not the ledger.
+    book = _book({"Batch queue": _FOUR_BATCHES, "Rows": _rows_tab((7, 998), (9, 999))})
+    with pytest.raises(cm.CollectError, match="none of the 2 rows on the 'Rows' tab is in"):
+        _progress(tmp_path, book, _LEDGER)
+
+
+def test_batch_progress_refuses_a_census_with_no_row_statuses(tmp_path: Path) -> None:
+    # Reason on the old code: its error names the blank column, not the census.
+    book = _book({"Batch queue": _FOUR_BATCHES, "Rows": _rows_tab((7, 101))})
+    with pytest.raises(cm.CollectError, match="reported no row statuses"):
+        _progress(tmp_path, book, {})
+
+
+def test_read_vault_reports_each_rows_status(tmp_path: Path) -> None:
+    # Reason on the old code: the driver printed no per-row status, so the census had none.
+    ctx = _ctx(tmp_path, _vault_git)
+    ctx.run_raw = _fake_archive
+    assert ctx.vault_read().census.row_status == {101: "open", 102: "closed", 103: "closed"}

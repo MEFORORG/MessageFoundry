@@ -480,6 +480,15 @@ def test_batch_facts_count_an_unlisted_state_as_other() -> None:
     assert rows["batch_progress.batches_other"]["value"] == 2
 
 
+def test_batch_note_names_the_ledger_it_counts_against() -> None:
+    # Reason on the old code: the note credited the workbook's own ledger sync, which the re-cut
+    # runbook no longer records.
+    data = {"metrics": [{"id": "batch_progress", "value": 1.0, "detail": {}}]}
+    note = _rows(data)["batch_progress"]["note"]
+    assert "vault ledger at origin/main" in note
+    assert "last ledger sync" not in note
+
+
 def test_series_rows_carry_the_ledger_history() -> None:
     data = {
         "weeks": ["2026-W46", "2026-W47"],
