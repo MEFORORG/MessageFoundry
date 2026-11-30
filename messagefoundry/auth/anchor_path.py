@@ -98,7 +98,8 @@ class PathVerdict:
     verdict depends on it, so a check run by another account can answer differently.
 
     ``regular_file`` is the physical path of the regular file the POSIX walk reached, with links
-    and ``..`` resolved as the kernel resolves them, or ``None`` where it reached none."""
+    and ``..`` resolved as the kernel resolves them, or ``None`` where it reached none or the path
+    goes on past it."""
 
     ok: bool | None
     findings: tuple[ChainFinding, ...] = ()
@@ -1124,6 +1125,15 @@ def posix_folder_findings(path: str, st: PosixStat, *, euid: int) -> list[ChainF
     return [finding for finding in found if finding is not None]
 
 
+def _components(path: str) -> list[str]:
+    """The names in a POSIX ``path`` or link target, in order. A trailing slash is kept as a
+    trailing ``.``, since the kernel reads ``file/`` as it reads ``file/.``, as a directory."""
+    names = [c for c in path.split("/") if c]
+    if names and path.endswith("/"):
+        names.append(".")
+    return names
+
+
 def posix_path_verdict(
     path: str,
     *,
@@ -1140,8 +1150,11 @@ def posix_path_verdict(
 
     Each object must be owned by root or by the engine; when the engine runs as root, only root.
     A directory must carry no group or other write bit, unless it is sticky and the entry below it
-    in the chain is owned by a trusted uid. The anchor must be a regular file with no group or other
-    write bit. A link's own mode means nothing, and its owner counts only through the sticky rule.
+    in the chain is owned by a trusted uid. Where ``lstat`` finds no such entry, and others may
+    write to and search the folder, that is a definite finding, since they can create it; any
+    other failed read stays unsettled. The anchor must be a regular file with no group or other
+    write bit, and the path must end there. A link's own mode means nothing, and its owner counts
+    only through the sticky rule.
 
     ``..`` is the parent of the directory already reached, which holds no link, as the kernel does.
     POSIX ACLs need no extra read: with an ACL present, the group bits show the ACL mask. ``cwd``
@@ -1184,7 +1197,7 @@ def posix_path_verdict(
                 )
             )
 
-    todo = [c for c in path.split("/") if c]
+    todo = _components(path)
     cur = "/"
     hops = 0
     regular: str | None = None
@@ -1216,25 +1229,40 @@ def posix_path_verdict(
         writable = _posix_folder_write_finding(cur, cur_st)
         if writable is not None:
             findings.append(writable)
-        elif (
-            cur_st.mode & 0o022
-            and child_st is not None
-            and child_st.uid not in trusted
-            and stat.S_ISLNK(child_st.mode)
-        ):
-            # In a sticky folder the entry's owner decides who can replace it, so the finding
-            # names the entry, never the shared folder: the fix belongs on the entry. A folder or
-            # file entry gets the same finding from its own owner test when it is visited.
-            findings.append(
-                ChainFinding(
-                    child,
-                    LINK,
-                    True,
-                    f"it is owned by uid {child_st.uid}, not root or the engine, and sits in "
-                    f"{cur!r}, which others can write to",
-                    owner=True,
+        elif cur_st.mode & 0o022:
+            # A sticky folder others can write to.
+            if child_st is None:
+                # Any account that can write to and search the folder can create the missing
+                # entry and own it. The finding names the entry, never the shared folder, and
+                # carries no owner or write flag, since there is nothing yet to chown or chmod.
+                # A failed read other than "no such entry" may hide an entry that exists, so it
+                # stays unsettled, as does a folder no one else may search.
+                group_creates = (cur_st.mode & 0o030) == 0o030
+                others_create = (cur_st.mode & 0o003) == 0o003
+                creatable = group_creates or others_create
+                if creatable and isinstance(missing, FileNotFoundError):
+                    findings.append(
+                        ChainFinding(
+                            child,
+                            DIRECTORY if todo else FILE,
+                            True,
+                            f"it does not exist, and others who can write to {cur!r} can create it",
+                        )
+                    )
+            elif child_st.uid not in trusted and stat.S_ISLNK(child_st.mode):
+                # The entry's owner decides who can replace it, so the finding names the entry,
+                # never the shared folder: the fix belongs on the entry. A folder or file entry
+                # gets the same finding from its own owner test when it is visited.
+                findings.append(
+                    ChainFinding(
+                        child,
+                        LINK,
+                        True,
+                        f"it is owned by uid {child_st.uid}, not root or the engine, and sits in "
+                        f"{cur!r}, which others can write to",
+                        owner=True,
+                    )
                 )
-            )
         if child_st is None:
             # Checked after the directory, so a writable directory is still reported.
             findings.append(ChainFinding(child, PATH, False, f"it could not be read: {missing}"))
@@ -1257,19 +1285,23 @@ def posix_path_verdict(
                     ChainFinding(child, LINK, False, f"the link could not be read: {exc}")
                 )
                 break
-            todo = [c for c in target.split("/") if c] + todo
+            todo = _components(target) + todo
             continue
         if stat.S_ISDIR(child_st.mode):
             visit(child, child_st, DIRECTORY)
             cur, cur_st = child, child_st
             continue
         visit(child, child_st, FILE)
-        if any(c != "." for c in todo):
+        # Independent tests, so an unsettled finding never hides a definite one. Any name left,
+        # a "." too, continues past the file: the kernel refuses "file/." as it does "file/x",
+        # so the path names no anchor and reaches no regular file.
+        if todo:
             findings.append(ChainFinding(child, FILE, False, "the path continues past a file"))
-        elif not stat.S_ISREG(child_st.mode):
+        if not stat.S_ISREG(child_st.mode):
             findings.append(ChainFinding(child, FILE, True, "it is not a regular file"))
         else:
-            regular = child
+            if not todo:
+                regular = child
             if child_st.mode & 0o022:
                 findings.append(
                     ChainFinding(

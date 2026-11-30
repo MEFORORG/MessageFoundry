@@ -999,12 +999,15 @@ def _posix(
     links: dict[str, str] | None = None,
     euid: int = 10001,
     fstype: dict[str, str] | None = None,
+    errors: dict[str, OSError] | None = None,
 ) -> ap.PathVerdict:
     full = {**_ETC, **table}
     all_links = {**_ETC_LINKS, **(links or {})}
     mounts = [("/", "ext4")] + list((fstype or {}).items())
 
     def lstat_fn(p: str) -> PosixStat:
+        if errors and p in errors:
+            raise errors[p]
         if p not in full:
             raise FileNotFoundError(2, "not recorded", p)
         return PosixStat(*full[p])
@@ -1639,6 +1642,156 @@ def test_posix_sticky_folder_finding_names_the_link_not_the_shared_folder() -> N
     v = _posix("/tmp/ca.pem", table, links=links, euid=10001)
     assert v.ok is False
     assert [(f.path, f.kind) for f in v.findings if f.insecure] == [("/tmp/ca.pem", LINK)]
+
+
+#: A root-owned folder holding a link, for the #6063 tests that follow the link.
+_SRV_LINK = {"/srv": (0, D755), "/srv/l.pem": (0, LNK)}
+
+
+@pytest.mark.parametrize(
+    ("anchor", "table", "links", "named", "kind"),
+    [
+        ("/tmp/ca.pem", {}, {}, "/tmp/ca.pem", FILE),
+        ("/tmp/ca.pem/", {}, {}, "/tmp/ca.pem", ap.DIRECTORY),
+        ("/tmp/gone/ca.pem", {}, {}, "/tmp/gone", ap.DIRECTORY),
+        (
+            "/srv/g/ca.pem",
+            {"/srv": (0, D755), "/srv/g": (0, stat.S_IFDIR | 0o1770)},
+            {},
+            "/srv/g/ca.pem",
+            FILE,
+        ),
+        ("/srv/l.pem", _SRV_LINK, {"/srv/l.pem": "/tmp/ca.pem"}, "/tmp/ca.pem", FILE),
+    ],
+    ids=["file", "file-trailing-slash", "folder", "group-only-sticky", "dangling-link"],
+)
+def test_posix_missing_entry_in_a_sticky_writable_folder_refuses(
+    anchor: str,
+    table: dict[str, tuple[int, int]],
+    links: dict[str, str],
+    named: str,
+    kind: str,
+) -> None:
+    """BACKLOG #6063 (S12-13): any account that can write to and search the sticky folder can
+    create the missing entry and own it, so the path is replaceable, a definite finding naming
+    the entry, never the shared folder. The unread entry is still reported after it, which
+    restricted_file's walk relies on. Red at origin/main 84da2a4b932, which answered
+    indeterminate."""
+    v = _posix(anchor, table, links=links, euid=10001)
+    assert v.ok is False
+    assert [(f.path, f.kind, f.insecure) for f in v.findings] == [
+        (named, kind, True),
+        (named, ap.PATH, False),
+    ]
+    assert not any(f.owner or f.writable for f in v.findings)
+    assert v.regular_file is None
+
+
+def test_a_missing_entry_in_a_sticky_folder_gets_no_command() -> None:
+    """#6063: the new finding names the entry and offers no chown or chmod, since the entry does
+    not exist and the shared folder must not lose its write bits."""
+    v = _posix("/tmp/ca.pem", {}, euid=10001)
+    text = _path_text(v, "/tmp/ca.pem")
+    assert "file '/tmp/ca.pem': it does not exist" in text
+    assert "chown" not in text and "chmod" not in text
+
+
+@pytest.mark.parametrize(
+    ("anchor", "table", "error"),
+    [
+        ("/etc/ssl/certs/missing.pem", {}, None),
+        ("/tmp/ca.pem", {}, PermissionError(13, "denied")),
+        ("/srv/s/ca.pem", {"/srv": (0, D755), "/srv/s": (0, stat.S_IFDIR | 0o1755)}, None),
+        ("/srv/s/ca.pem", {"/srv": (0, D755), "/srv/s": (0, stat.S_IFDIR | 0o1722)}, None),
+    ],
+    ids=[
+        "missing-in-root-755-folder",
+        "unreadable-in-sticky-folder",
+        "sticky-not-writable",
+        "sticky-writable-not-searchable",
+    ],
+)
+def test_posix_unreadable_entry_outside_the_sticky_rule_stays_indeterminate(
+    anchor: str, table: dict[str, tuple[int, int]], error: OSError | None
+) -> None:
+    """Control for #6063: a missing entry in a folder no other account can create entries in, or
+    a sticky-folder entry whose read failed for another reason and so may exist, is not settled
+    either way."""
+    v = _posix(anchor, table, errors={anchor: error} if error else None)
+    assert v.ok is None
+    assert [(f.path, f.insecure) for f in v.findings] == [(anchor, False)]
+
+
+@pytest.mark.parametrize(
+    ("mode", "reason"),
+    [
+        (stat.S_IFREG | 0o664, "group or others can write to it"),
+        (stat.S_IFIFO | 0o644, "it is not a regular file"),
+    ],
+    ids=["group-writable-file", "fifo"],
+)
+def test_posix_a_path_past_a_file_keeps_the_files_definite_finding(mode: int, reason: str) -> None:
+    """BACKLOG #6063 (S12-14): the path going on past the file is unsettled, but the file's own
+    definite finding is still reported, so the verdict is insecure. Red at origin/main
+    84da2a4b932, whose elif chain dropped it and answered indeterminate."""
+    table = {"/srv": (0, D755), "/srv/a.pem": (0, mode)}
+    v = _posix("/srv/a.pem/x", table)
+    assert v.ok is False
+    assert [(f.reason, f.insecure) for f in v.findings] == [
+        ("the path continues past a file", False),
+        (reason, True),
+    ]
+    # The path names no regular file, so no fix is scoped to the file it passes.
+    assert v.regular_file is None
+
+
+@pytest.mark.parametrize(
+    ("anchor", "links"),
+    [
+        ("/etc/ssl/certs/ca-certificates.crt/.", {}),
+        ("/etc/ssl/certs/ca-certificates.crt/", {}),
+        ("/etc/ssl/certs/ca-certificates.crt/./.", {}),
+        ("/etc/ssl/certs/ISRG_Root_X1.pem/.", {}),
+        ("/srv/l.pem", {"/srv/l.pem": "/etc/ssl/certs/ca-certificates.crt/"}),
+        ("/srv/l.pem", {"/srv/l.pem": "/etc/ssl/certs/ca-certificates.crt/."}),
+    ],
+    ids=["slash-dot", "slash", "slash-dot-dot", "link-slash-dot", "target-slash", "target-dot"],
+)
+def test_posix_a_dot_after_a_file_is_not_a_clean_path(anchor: str, links: dict[str, str]) -> None:
+    """BACKLOG #6063 (S12-14): the kernel refuses ``file/.`` and ``file/`` as it refuses
+    ``file/x``, so the path names no anchor and is never read secure. Red at origin/main
+    84da2a4b932, which skipped a trailing "." and answered secure."""
+    v = _posix(anchor, _SRV_LINK, links=links)
+    assert v.ok is None
+    assert [(f.reason, f.insecure) for f in v.findings] == [
+        ("the path continues past a file", False)
+    ]
+    assert v.regular_file is None
+
+
+_CA = "/etc/ssl/certs/ca-certificates.crt"
+_ISRG = "/usr/share/ca-certificates/mozilla/ISRG_Root_X1.crt"
+
+
+@pytest.mark.parametrize(
+    ("anchor", "links", "reached"),
+    [
+        (_CA, {}, _CA),
+        ("/etc/ssl/certs/./ca-certificates.crt", {}, _CA),
+        ("/etc//ssl/certs/../certs/ca-certificates.crt", {}, _CA),
+        ("/etc/ssl/certs/ISRG_Root_X1.pem", {}, _ISRG),
+        ("/srv/l.pem/ca-certificates.crt", {"/srv/l.pem": "/etc/ssl/certs/"}, _CA),
+    ],
+    ids=["plain", "inner-dot", "double-slash-dotdot", "link", "link-to-folder-slash"],
+)
+def test_posix_a_secure_path_still_reads_secure(
+    anchor: str, links: dict[str, str], reached: str
+) -> None:
+    """Control for #6063: a clean path, a "." or ".." inside it, or a link whose target ends in a
+    slash and names a folder, still reads secure and names the physical file it reached."""
+    v = _posix(anchor, _SRV_LINK, links=links)
+    assert v.ok is True and v.findings == ()
+    assert v.regular_file == reached
 
 
 def test_posix_findings_keep_case() -> None:
