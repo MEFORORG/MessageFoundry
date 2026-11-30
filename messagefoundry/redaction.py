@@ -2416,6 +2416,9 @@ _STRUCTURED_ROUNDS = 8
 #   its last word must be letters (a caller's digits would join a date arm), and must not end in the
 #   head of a word read with no boundary before it (:data:`_UNBOUNDED_HEADS`): ``...ZqMSH`` plus a
 #   caller's ``*^~\&*`` declares delimiters, and a mask would not.
+# * A value glued to its terminator, a closing quote or the ``<`` of an end tag, is masked though
+#   its last word ends in such a head, since punctuation completes no head; a last word ending in
+#   a WHOLE such word keeps that word as it stood (:func:`_glued_mask`, BACKLOG #4722).
 #
 # **A CREDENTIAL label glued to the token takes the same route (BACKLOG #2968).** The run takes the
 # label, so the credential filters after this module find none; the next word, when it is the whole
@@ -2431,6 +2434,8 @@ _STRUCTURED_ROUNDS = 8
 # of a repr or a JSON string, prints as before too.
 #
 # Where any of that fails, the token is scrubbed as in the plain answer. Residuals, at least these: a
+# whole word read with no boundary before it that ends a value right before its terminator, kept as
+# it stood (``ZqMSH"`` prints ``MSH``); a
 # value holding punctuation, a non-ASCII letter or one of those words; a value longer than
 # :data:`_GLUED_VALUE_MAX`; an unquoted value past its first word; a label outside the vocabulary
 # below, or one behind an earlier quote or tag in the token; every text holding the credential
@@ -2653,11 +2658,10 @@ def _glued_value(
     stop = _glued_phi_value_end(text, body, token, end)
     if stop is not None:
         on_body = noted and stop == len(body)
-        rest = _maskable_rest(
-            body if on_body else text, end, stop, field_run, credential=False, noted=on_body
-        )
+        judged = body if on_body else text
+        rest = _maskable_rest(judged, end, stop, field_run, credential=False, noted=on_body)
         if rest is not None:
-            return rest, rest.translate(_SHAPE)
+            return rest, _glued_mask(judged, stop, rest)
     tag_rest = _glued_end_tag_rest(body, token, end, field_run, noted=noted)
     if tag_rest is not None:
         return tag_rest
@@ -2667,10 +2671,26 @@ def _glued_value(
     if bare is None:
         return None
     on_body = noted and bare.end() == len(body)
-    rest = _maskable_rest(
-        body if on_body else text, end, bare.end(), field_run, credential=True, noted=on_body
-    )
-    return None if rest is None else (rest, rest.translate(_SHAPE))
+    judged = body if on_body else text
+    rest = _maskable_rest(judged, end, bare.end(), field_run, credential=True, noted=on_body)
+    return None if rest is None else (rest, _glued_mask(judged, bare.end(), rest))
+
+
+def _glued_mask(text: str, stop: int, rest: str) -> str:
+    """``rest``, which ends at ``text[stop]``, masked to its shape (:data:`_SHAPE`), but for a whole
+    word some pass reads with no boundary before it (:data:`_UNBOUNDED_WORDS`, compared lower-cased)
+    that ends it right before punctuation, which is kept as it stood (BACKLOG #4722): ``ZqMSH``
+    before ``"]},`` declares delimiters once a JSON log escapes the quote, and a mask would not, so
+    ``ZqMSH`` masks to ``XxMSH``. Punctuation completes no mere head (:func:`_maskable_rest`),
+    so ``Zqjohn`` there masks whole. Before a space, a line break or the text's end, every letter
+    and digit is masked, as before: those rules refuse a word ending in a head there instead."""
+    mask = rest.translate(_SHAPE)
+    follower = text[stop : stop + 1]
+    if not follower or follower.isspace():
+        return mask
+    lower = rest.lower()
+    kept = next((word for word in _UNBOUNDED_WORDS if lower.endswith(word)), "")
+    return mask[: len(mask) - len(kept)] + rest[len(rest) - len(kept) :]
 
 
 def _glued_end_tag_rest(
@@ -2816,11 +2836,18 @@ def _maskable_rest(
     last = words[-1]
     # Every caller that sets `noted` passes a value only whitespace follows to the text's end.
     ends = not noted and _TRAILING_SPACE.match(text, stop) is not None
-    glued = not noted and not rest.endswith(" ") and text[stop : stop + 1] not in ("", " ")
-    # Punctuation after the last word, a caller's or the terminator, could complete a word read
-    # with no boundary: ``ZqMSH"]},`` declares delimiters once a JSON log escapes the quote.
+    follower = text[stop : stop + 1]
+    glued = not noted and not rest.endswith(" ") and follower not in ("", " ")
+    # A caller's text glued after a value that ends the answer could complete any head of a word
+    # read with no boundary before it. Punctuation glued to the last word, a caller's or the
+    # terminator, can complete only a WHOLE such word (``ZqMSH"]},`` declares delimiters once a JSON
+    # log escapes the quote), and :func:`_glued_mask` keeps that word as it stood. So a quoted or
+    # XML PHI value whose last word ends in a mere head, ``Zqjohn"`` (``n`` opens ``nonnumeric``),
+    # is masked whole; before BACKLOG #4722 it printed. A word character glued there never reaches
+    # this rule, since every terminator is punctuation, but it would complete a head, so it refuses.
     heads = _CREDENTIAL_UNBOUNDED_HEADS if credential else _UNBOUNDED_HEADS
-    if (ends or glued) and last.endswith(heads):
+    completes_a_head = ends or (glued and (follower.isalnum() or follower == "_"))
+    if completes_a_head and last.endswith(heads):
         return None
     # A caller's glued digits would join a date arm, and every date arm opens with a digit at a word
     # boundary, so it can start only at the last word's first character and then run on through

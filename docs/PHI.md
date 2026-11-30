@@ -1995,7 +1995,10 @@ apostrophe or an inner capital (`O'Brien`, `McDoe`), a token of a name mixing th
 has no neighbour in its own case (`Jane DOE` and `DOE, Jane` pass whole, `Mary Ann DOE` keeps
 `DOE`), and part of a long name: a run of 5, 9 or any 4j+1 tokens keeps its last token, and a comma
 name can keep one token on each side (the `_NAME_RUN` comment in `redaction.py` states the rule as
-measured). The mixed-case and long-name residuals are open, not accepted. One engine-owned shape is carved out by name: a
+measured). The mixed-case and long-name residuals are open, not accepted. Where an HL7 field run
+cuts through a quoted or XML PHI value and the rest of the value is masked in place, a last word
+that ends in `MSH`, `BHS`, `FHS`, `mfb` or `nonnumeric`, in any case, right before the value's
+closing quote or tag keeps those letters as written, at least (BACKLOG #4722). One engine-owned shape is carved out by name: a
 backup archive's stamp followed by `.mfbak`. The price is over-redaction of a 10-, 12- or 14-digit
 number opening `19` or `20`, of any ISO time in a message, and of upper-case codes joined with a
 comma. Engine text works around that at its source, which is a convention and not a guarantee:

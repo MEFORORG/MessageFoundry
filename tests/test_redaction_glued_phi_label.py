@@ -292,6 +292,55 @@ def test_a_segment_id_head_glued_to_its_quote_is_refused() -> None:
     assert _is_main_masked(tee(), main)
 
 
+#: Heads of a word some pass reads with no boundary before it (``msh``, ``bhs``, ``fhs``, the
+#: backstop opener's ``nonnumeric``, the bundle marker's ``mfb``) that are not the whole word.
+_MERE_HEADS = ("b", "f", "m", "n", "ms", "mf", "no", "bh", "fh", "nonnumer")
+#: The whole words, which a value glued to punctuation keeps as they stood.
+_WHOLE_WORDS = ("msh", "MSH", "mfb", "bhs", "fhs", "BHS", "nonnumeric")
+
+
+def _glued_shapes(last: str) -> list[str]:
+    """A quoted and an XML PHI value whose last word is ``last``, each cut by a field run."""
+    return ['{"given":"A^B^C ' + last + '"}', "<given>A^B^C " + last + "</given>"]
+
+
+@pytest.mark.parametrize("head", _MERE_HEADS)
+def test_a_glued_phi_value_ending_in_a_head_is_masked(head: str) -> None:
+    """BACKLOG #4722: a quoted or XML PHI value whose last word ends in a mere head printed whole,
+    since the rule for a caller's glued text refused it; punctuation completes no head."""
+    name = "Zqv" + head
+    for text in _glued_shapes(name):
+        assert not _paths_keeping(text, name), text
+        assert "Xxx" + "x" * len(head) in redact(text), text
+        after = _log_paths(text)
+        with _rule_off():
+            before = _log_paths(text)
+        assert all(_is_main_masked(after[path], before[path]) for path in after), text
+
+
+@pytest.mark.parametrize("word", _WHOLE_WORDS)
+def test_a_glued_phi_value_ending_in_a_whole_word_keeps_only_that_word(word: str) -> None:
+    """BACKLOG #4722: a whole such word before punctuation could still be read, so it stays as it
+    stood and the rest of the value is masked; before the fix the whole value printed."""
+    name = "Zqv" + word
+    for text in _glued_shapes(name):
+        assert not _paths_keeping(text, name), text
+        assert " Xxx" + word in redact(text), text
+        after = _log_paths(text)
+        with _rule_off():
+            before = _log_paths(text)
+        assert all(_is_main_masked(after[path], before[path]) for path in after), text
+
+
+def test_a_value_ending_in_a_head_at_the_text_end_is_still_refused() -> None:
+    """The positive control for #4722's narrowing: at the answer's end a caller's text can complete
+    a head, so that rule still refuses the value (``_GLUED_AFTER`` pins what it guards)."""
+    text = "bad A^B^C,PatientName: Zqvn"
+    with _rule_off():
+        main = redact(text)
+    assert redact(text) == main
+
+
 def test_a_run_over_declared_delimiters_masks_a_glued_value() -> None:
     text = 'MSH*^~\\&*A*B\r x*y*z,"name":"Zqxdoe Vandtjane"}'
     assert "Vandtjane" not in redact(text)
