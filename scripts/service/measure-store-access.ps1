@@ -76,11 +76,25 @@
     Run elevated on a disposable Windows host, as the windows-service-smoke CI job does. It
     installs and uninstalls the service and creates -DataDir from scratch.
 
+    IT REFUSES TO TOUCH WHAT IT DID NOT MAKE (BACKLOG #7216). Before it creates, changes or deletes
+    anything, it refuses, and names the cause and the remedy, when a service named -ServiceName is
+    already registered, or when -DataDir or the settings folder beside it ("<DataDir>-settings")
+    already exists. It deletes neither directory at any point, and its cleanup uninstalls only a
+    service this run registered. An earlier version deleted -DataDir first and uninstalled any
+    service of that name at the end, so on a host that already ran MessageFoundry under the default
+    name it would have removed that service and the directory passed to it.
+
 .PARAMETER Order
     ProvisionFirst, StartFirst or StartFirstEndToEnd.
 
 .PARAMETER DataDir
-    A data directory this script owns for the run. It is DELETED first if it exists.
+    A data directory for this run alone. It must not exist yet: the script creates it, refuses to
+    run when it is already there, and leaves it behind afterwards so its logs can be read. Delete it
+    yourself before the next run with the same path.
+
+.PARAMETER ServiceName
+    The service this run registers and removes. No service of that name may be registered when the
+    run starts.
 
 .EXAMPLE
     .\measure-store-access.ps1 -Order ProvisionFirst -DataDir C:\ProgramData\MessageFoundry-w0-provision-first
@@ -113,6 +127,12 @@ $Operator = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $DbPath = Join-Path $DataDir "messagefoundry.db"
 $LogDir = Join-Path $DataDir "logs"
 $CertPath = Join-Path $DataDir "api-generated-cert.pem"
+# The service's settings file sits in a folder of its own beside the data directory (see the install
+# step), which -LockConfigDir locks.
+$SettingsDir = "$($DataDir.TrimEnd('\'))-settings"
+# Set just before the installer runs. The cleanup uninstalls the service only when it is set, so it
+# never removes a registration this run did not make (BACKLOG #7216).
+$UninstallAtEnd = $false
 $Username = "w0admin"
 $Email = "w0-admin@example.invalid"
 # The ADR 0167 gate's own words (messagefoundry/api/app.py, _assert_security_notice_is_deliverable),
@@ -410,6 +430,35 @@ function Test-Resecured {
     if ($notes.Count -gt 0) {
         Add-Condition "$Identity's open reported a failed restriction: $($notes -join '; ')"
     }
+}
+
+function Get-PreexistingRefusal {
+    <#
+      The refusal text when this run would act on something it did not make, or "" when it would
+      not (BACKLOG #7216). A registered service named $ServiceName would be reconfigured by the
+      installer and uninstalled by the cleanup; an existing $DataDir or $SettingsDir would be
+      written into and have its access list replaced. The service is looked for in the SCM and in
+      the registry, since a registration marked for deletion can linger in either.
+    #>
+    param([Parameter(Mandatory)][string]$ServiceName, [Parameter(Mandatory)][string]$DataDir,
+        [Parameter(Mandatory)][string]$SettingsDir)
+    $problems = @()
+    if ((Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) -or
+        (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName")) {
+        $problems += ("a service named '$ServiceName' is already registered, and this run would " +
+            "reconfigure it and then uninstall it. Pass a -ServiceName no service uses, or, if it is " +
+            "left over from an earlier run of this script, remove it first with " +
+            "uninstall-service.ps1 -ServiceName '$ServiceName'")
+    }
+    foreach ($dir in @($DataDir, $SettingsDir)) {
+        if (Test-Path -LiteralPath $dir) {
+            $problems += ("'$dir' already exists, and this run would write into it and replace its " +
+                "access list. Pass a -DataDir whose directory and '-settings' sibling do not exist, " +
+                "or delete '$dir' yourself once you have checked it holds nothing you need")
+        }
+    }
+    if ($problems.Count -eq 0) { return "" }
+    return ("measure-store-access.ps1 refuses to run and changed nothing: " + ($problems -join "; ") + ".")
 }
 
 function Show-LogTail {
@@ -733,6 +782,9 @@ $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.Wind
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw "measure-store-access.ps1 installs a service and must run elevated."
 }
+# Before anything is created, changed or deleted (BACKLOG #7216).
+$preexisting = Get-PreexistingRefusal -ServiceName $ServiceName -DataDir $DataDir -SettingsDir $SettingsDir
+if ($preexisting) { throw $preexisting }
 if (-not $AppExe) { $AppExe = (Get-Command messagefoundry).Source }
 # $AppExe stays as passed for gen-key and the installer. protect-key gets the file Start-Process ran:
 # a bare name from PATH, never $PWD (measured on 5.1 and 7.6, as & does for gen-key), and a path
@@ -746,7 +798,6 @@ $Work = Join-Path $TempRoot "w0-store-access-$Order"
 $ConfigDir = Join-Path $TempRoot "w0-store-access-config"
 $Probe = Join-Path $Work "probe.py"
 
-if (Test-Path -LiteralPath $DataDir) { Remove-Item -LiteralPath $DataDir -Recurse -Force }
 Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
 New-Item -ItemType Directory -Force -Path $ConfigDir | Out-Null
@@ -908,8 +959,8 @@ try {
     # The service refuses to start with no --service-config (vault BACKLOG #2626 step 2). This arm
     # sets everything through the environment, so the file holds only a comment. It sits in a folder
     # of its own beside the data directory, which -LockConfigDir locks.
-    $ServiceConfig = Join-Path "$($DataDir.TrimEnd('\'))-settings" "messagefoundry.toml"
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $ServiceConfig) | Out-Null
+    $ServiceConfig = Join-Path $SettingsDir "messagefoundry.toml"
+    New-Item -ItemType Directory -Force -Path $SettingsDir | Out-Null
     [System.IO.File]::WriteAllText($ServiceConfig, "# ADR 0183 store-access arm: set through the service's environment.`n")
     # The installer refuses an editable or user-writable engine install (vault BACKLOG #2626), and
     # the launcher on PATH is the checkout's editable one. So the service runs the installer's
@@ -918,6 +969,9 @@ try {
     # service ran from the checkout.
     $installArgs = @{}
     if ($PSBoundParameters.ContainsKey('AppExe')) { $installArgs['AppExe'] = $AppExe }
+    # The preflight found no service of this name, so any registration from here on is this run's,
+    # including one a failed install leaves half made.
+    $UninstallAtEnd = $true
     & (Join-Path $PSScriptRoot "install-service.ps1") -ServiceName $ServiceName @installArgs `
         -NssmDir $NssmDir -Config $ConfigDir -ServiceConfig $ServiceConfig -ProjectRoot $RepoRoot `
         -DataDir $DataDir -Port $Port -LogLevel INFO -Environment prod -LockConfigDir
@@ -1152,7 +1206,7 @@ try {
     Show-LogTail
 } finally {
     try {
-        if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+        if ($UninstallAtEnd -and (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
             & (Join-Path $PSScriptRoot "uninstall-service.ps1") -ServiceName $ServiceName -DataDir $DataDir
         }
     } catch {
