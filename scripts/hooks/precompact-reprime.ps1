@@ -194,8 +194,9 @@ function Test-RecordHostUnreadable {
 
 function ConvertFrom-ConsoleDecoded {
     # git prints UTF-8, and PowerShell decoded it in the console's code page. Re-encoding in that page
-    # gives git's bytes back, read here as UTF-8, so a git-derived string written by Write-Restore is
-    # byte for byte what the old console write emitted. Only for display: every comparison against a
+    # gives git's bytes back for most text, read here as UTF-8, so that text prints as the old console
+    # write did. Bytes that are not UTF-8, and text the page cannot hold, can print differently. Only
+    # for display: every comparison against a
     # record keeps the console decoding, because seat.ps1 stored its fields that way (BACKLOG #5865).
     # A RECORDED branch was folded when its record was read, and its callers fold it again after this,
     # because what comes back can hold a line break. Either fold can change the text it prints.
@@ -236,21 +237,24 @@ function Get-PassedOverLines {
 }
 
 function Get-DamagedLines {
-    # What each kind of damage holds, as lines, newest kind first. The caller's own line names the first
-    # kind's newest file, so only the other kind's is named here. A kind's goal follows its newest file,
-    # and a goal that comes from an older file of that kind has that file named on the next line.
+    # What each kind of damage holds, as lines. The caller's own line names the first kind's newest
+    # file, so only the other kind's is named here. When both kinds hold a goal, the newer goal prints
+    # first, whichever kind has the newer file. A goal from an older file of its kind has that file
+    # named on the next line, and the first kind's goal is always from one when it prints second.
     param($Kinds)
-    $named = $true
+    $newest = $Kinds[0]
+    if ($Kinds.Count -eq 2 -and $newest.Goal -and $Kinds[1].Goal -and $Kinds[1].GoalAt -lt $newest.GoalAt) {
+        $Kinds = @($Kinds[1], $newest)
+    }
     foreach ($kind in $Kinds) {
-        if (-not $named) { "    also DAMAGED: $($kind.File)" }
-        $named = $false
+        if (-not [object]::ReferenceEquals($kind, $newest)) { "    also DAMAGED: $($kind.File)" }
         if (-not $kind.Goal) { continue }
         # seat.ps1 stores `branch` from git, decoded in the console's page, like this process's own read.
         # Converting it back can make a line break the record's own fold never saw, so it is folded again.
         $onBranch = if ($kind.Branch) { " (recorded on branch '$(ConvertTo-OneLine (ConvertFrom-ConsoleDecoded $kind.Branch))')" } else { '' }
         "    goal in a damaged record, UNVERIFIED$onBranch`: $($kind.Goal)"
         # The kind's newest record may hold no goal, so its goal can come from an older one.
-        if ($kind.GoalFile -ne $kind.File) { "    that goal is in: $($kind.GoalFile)" }
+        if ($kind.GoalAt -ne $kind.FileAt) { "    that goal is in: $($kind.GoalFile)" }
     }
 }
 
@@ -419,11 +423,14 @@ try {
     $declaredGoal = ''
     # Records for this tree that were rejected as damaged, so that "none usable" is not reported as
     # "never declared". The newest goal of each kind is still shown, labelled as unverified. One kind
-    # has a host that is present but not text, and the other is the rest, a missing host included.
-    # They are kept apart so that neither can hide the other's newest file or goal.
+    # has a host that is present but not text. The other is the rest of the damage: a record with no
+    # host is not damaged by that alone. With no resolver (Codex only) hosts are not read, so a host
+    # that is not text is not damage there.
+    # They are kept apart so that neither can hide the other's newest file or goal. FileAt and GoalAt
+    # are places in the loop, which reads the newest file first, so the lower place is the newer one.
     $damagedCount = 0
-    $damagedHostRead = @{ File = ''; Goal = ''; GoalFile = ''; Branch = '' }
-    $damagedHostUnread = @{ File = ''; Goal = ''; GoalFile = ''; Branch = '' }
+    $damagedHostRead = @{ File = ''; FileAt = 0; Goal = ''; GoalFile = ''; GoalAt = 0; Branch = '' }
+    $damagedHostUnread = @{ File = ''; FileAt = 0; Goal = ''; GoalFile = ''; GoalAt = 0; Branch = '' }
     # The kinds that hold a record, in the order the loop met them, so the newest file's kind is first.
     $damagedKinds = @()
     $seatUnattributed = 0
@@ -452,8 +459,8 @@ try {
                 continue
             }
             if (-not (Test-SameWorktree $wt $top)) { continue }
-            # A host that is not text cannot be checked here, so the record could be this PC's. It is
-            # DAMAGE, named with its file and goal below, never a declaration and never skipped.
+            # A host that is not text cannot be checked here, so the record could be this PC's. With
+            # the resolver loaded it is DAMAGE and never a declaration. Codex's filter below still applies.
             $hostUnreadable = $haveResolver -and (Test-RecordHostUnreadable $j)
             # Another PC can hold a worktree at the same path. Its record is that PC's seat, not this
             # one's. A record with no host predates the field and is this PC's.
@@ -485,6 +492,7 @@ try {
             $kind = if ($hostUnreadable) { $damagedHostUnread } else { $damagedHostRead }
             if (-not $kind.File) {
                 $kind.File = ConvertTo-OneLine $f.FullName
+                $kind.FileAt = $damagedCount
                 $damagedKinds += $kind
             }
             if (-not $kind.Goal) {
@@ -492,6 +500,7 @@ try {
                 if ($kind.Goal) {
                     $kind.Branch = Get-RecordText $j 'branch'
                     $kind.GoalFile = ConvertTo-OneLine $f.FullName
+                    $kind.GoalAt = $damagedCount
                 }
             }
         }

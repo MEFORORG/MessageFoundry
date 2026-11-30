@@ -1310,8 +1310,9 @@ def test_a_branch_decoded_for_display_cannot_forge_a_line(
     """Neither branch holds a line break as stored, so only a fold AFTER the decode can stop one.
 
     Code page 437 encodes U+25D9 as the byte 0x0A, and it stores git's UTF-8 for U+2028 as three
-    printable characters that decode back to it. The test sets that page itself, because it CANNOT
-    FAIL ON A UTF-8 CONSOLE: there the decode changes nothing, so the record's own fold is enough.
+    printable characters that decode back to it. The test sets that page itself, because its
+    forged-line check CANNOT FAIL ON A UTF-8 CONSOLE: there the decode changes nothing, so the record's
+    own fold is enough. The inline check fails there with or without the fix.
     `splitlines` is the check because it breaks at U+2028 too, and `^` in a regex does not.
     """
     seats = repo.common.joinpath(*_SEATS_BOX)
@@ -1327,13 +1328,15 @@ def test_a_branch_decoded_for_display_cannot_forge_a_line(
 
     out = run_hook(repo, _COMPACT_RESTART, page=437)
 
-    forged = [line for line in out.splitlines() if line.startswith(_FORGED)]
+    lines = out.splitlines()
+    assert lines, f"the hook printed nothing: {out!r}"
+    forged = [line for line in lines if line.startswith(_FORGED)]
     assert not forged, f"the recorded branch forged a line: {out!r}"
     assert f"{before}{_FORGED}{after}" in out, f"the branch text is not inline: {out!r}"
 
 
-# Two kinds of damage: a `host` that is present but not text, and the rest, which includes a record
-# with no `host`. Neither is ever restored.
+# Two kinds of damage: a `host` that is present but not text, and every other kind. A record with no
+# `host` is not damaged by that alone. With the resolver loaded, as here, neither is ever restored.
 _HOST_NOT_TEXT: dict[str, object] = {"seat": "lander", "host": 5}
 _NO_SEAT_KEY: dict[str, object] = {}
 
@@ -1450,6 +1453,62 @@ def test_a_goal_from_an_older_record_is_tied_to_its_own_kind(
     assert block[4] == "    goal in a damaged record, UNVERIFIED: other goal", block
     assert _names_file(block[5], "    that goal is in: ", "seatless-old.json"), block
     assert len(block) == 6, block
+
+
+@pytest.mark.parametrize("declared", [False, True], ids=["no-declaration", "older-declaration"])
+@pytest.mark.parametrize("newest", ["host-not-text", "no-seat-key"])
+def test_the_newer_damaged_goal_prints_first(repo: Worktree, newest: str, declared: bool) -> None:
+    """The kind with the newest file can hold the OLDER goal, and no line says how old a goal is.
+
+    With `host-not-text` newest, the hook at 5157f382002 printed only the newer goal. The older goal
+    prints second here, so it must name its own file: the lines above it belong to the other kind.
+    """
+    kinds = [("hosted", _HOST_NOT_TEXT), ("seatless", _NO_SEAT_KEY)]
+    if newest == "no-seat-key":
+        kinds.reverse()
+    (first, first_fields), (other, other_fields) = kinds
+    _plant_damage(
+        repo,
+        [
+            (f"{first}-new.json", first_fields),
+            (f"{other}-new.json", other_fields),
+            (f"{other}-old.json", {**other_fields, "goal": "the newer goal"}),
+            (f"{first}-old.json", {**first_fields, "goal": "the older goal"}),
+        ],
+    )
+    if declared:
+        _declaration(repo, goal="an older good goal")
+
+    out = run_hook(repo, _COMPACT_RESTART)
+
+    block = _damage_block(out, declared)
+    assert block[0].endswith(f"{first}-new.json"), block
+    if declared:
+        assert block.pop(1) == "    (4 newer damaged records in all)", out
+    assert _names_file(block[1], "    also DAMAGED: ", f"{other}-new.json"), block
+    assert block[2] == "    goal in a damaged record, UNVERIFIED: the newer goal", block
+    assert _names_file(block[3], "    that goal is in: ", f"{other}-old.json"), block
+    assert block[4] == "    goal in a damaged record, UNVERIFIED: the older goal", block
+    assert _names_file(block[5], "    that goal is in: ", f"{first}-old.json"), block
+    assert len(block) == 6, block
+
+
+def test_a_kind_with_no_goal_does_not_move_above_the_other_kinds_goal(repo: Worktree) -> None:
+    """A CONTROL: this goal has no file line of its own, so it must stay under the newest file."""
+    _plant_damage(
+        repo,
+        [
+            ("hosted.json", {**_HOST_NOT_TEXT, "goal": "hosted goal"}),
+            ("seatless.json", _NO_SEAT_KEY),
+        ],
+    )
+
+    block = _damage_block(run_hook(repo, _COMPACT_RESTART), declared=False)
+
+    assert block[0].endswith("hosted.json"), block
+    assert block[1] == "    goal in a damaged record, UNVERIFIED: hosted goal", block
+    assert _names_file(block[2], "    also DAMAGED: ", "seatless.json"), block
+    assert len(block) == 3, block
 
 
 class _Denied:
