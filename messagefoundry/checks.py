@@ -2329,8 +2329,9 @@ def _check_handler_security(
         # helper (BACKLOG #337, CLAUDE.md §9; the decompose-by-role convention steers PHI handling into
         # `_*` helpers, so a lint that only saw decorated bodies skipped the file the convention names),
         # keying on the first positional parameter as the message symbol. impure-transform stays
-        # decorated-scope only, so the shipped `_pdf_mdm_transforms.py` ingest-time wall-clock fallback
-        # in an undecorated helper is not a false positive (the trade ADR 0144 records).
+        # decorated-scope only, so an ingest-time wall-clock fallback in an undecorated helper (the
+        # shape `_pdf_mdm_transforms.py` shipped until BACKLOG #7167) is not a false positive (the
+        # trade ADR 0144 records).
         for node in ast.walk(tree):
             if not isinstance(node, ast.FunctionDef):
                 continue

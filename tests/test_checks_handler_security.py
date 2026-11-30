@@ -1843,8 +1843,8 @@ def test_allow_root_still_flags_its_ambient_use(tmp_path: Path) -> None:
 
 # --- BACKLOG #337: widening phi-to-log must NOT widen impure-transform, and must still discriminate.
 def test_widened_phi_to_log_does_not_widen_impure_transform(tmp_path: Path) -> None:
-    # The exact shipped `_pdf_mdm_transforms.py` ingest-time wall-clock fallback, in an UNDECORATED
-    # helper. phi-to-log now reaches undecorated helpers (#337), but impure-transform stays
+    # The ingest-time wall-clock fallback `_pdf_mdm_transforms.py` shipped until BACKLOG #7167, in an
+    # UNDECORATED helper. phi-to-log now reaches undecorated helpers (#337), but impure-transform stays
     # decorated-scope, so this timestamp fallback must not be flagged — it has no PHI log sink and the
     # impure rule must not widen (the trade ADR 0144 records; widening it would red the samples gate).
     (tmp_path / "_pdf_mdm.py").write_text(

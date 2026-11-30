@@ -208,7 +208,9 @@ not a boundary) and recorded here rather than chased into diminishing-returns pr
   not scanned — the trade that keeps the shipped `_pdf_mdm_transforms.py` ingest-time timestamp fallback
   clean (an undecorated `time.gmtime(ingest_time or time.time())`). This, not `phi-to-log`, is the actual
   justification for the decorated-scope gate; widening `impure-transform` would re-introduce that false
-  positive and red the samples gate.
+  positive and red the samples gate. (Note, 2026-11-30: BACKLOG #7167 removed that fallback from the
+  sample, which now leaves the timestamp empty when there is no ingest time. The scope trade above is
+  unchanged; this note does not re-measure whether widening the rule would now red the samples gate.)
 - **Non-recursive** (`glob("*.py")`, no subdirs) — mirrors the existing `_check_raise_fstring` convention.
 - **Trusted-identifier concat** (`"select … from " + TABLE`, PHI parameterized) still nudges — SQL cannot
   parameterize an identifier, so the concatenation reminder is intentional (silence it with a literal
