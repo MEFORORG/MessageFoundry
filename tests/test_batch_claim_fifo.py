@@ -374,3 +374,27 @@ async def test_empty_lane_returns_empty(store: Any) -> None:
         await store.claim_next_fifo_batch("NOPE", now=200.0, stage=Stage.INGRESS.value, limit=8)
         == []
     )
+
+
+# --- the ingest time rides every claimed row (BACKLOG #7167) -------------------
+
+
+@pytest.mark.parametrize("stage", [Stage.INGRESS.value, Stage.ROUTED.value])
+async def test_batch_items_carry_the_rows_created_at(store: Any, stage: str) -> None:
+    """Each claimed item carries its own row's ``created_at``, as the single claim's item does.
+
+    The runner hands ``item.created_at`` to every router and transform run as the ingest time
+    (``current_ingest_time()``, ADR 0009). SQL Server's batch claim left it out of its OUTPUT, so on that
+    backend a run under ``fifo_claim_batch`` above 1 read ``None`` (BACKLOG #7167). The rows get
+    distinct times, so an item carrying a neighbour's time, the claim time or ``None`` fails."""
+    channel = "IB_INGEST_TIME"
+    times = [100.0, 101.0, 102.0]
+    if stage == Stage.INGRESS.value:
+        mids = await _seed_ingress(store, channel, times)
+        expected = times  # an ingress row is created at enqueue
+    else:
+        mids = await _seed_routed(store, channel, times)
+        expected = [t + 0.002 for t in times]  # a routed row is created at its route_handoff
+    items = await store.claim_next_fifo_batch(channel, now=200.0, stage=stage, limit=8)
+    assert [it.message_id for it in items] == mids
+    assert [it.created_at for it in items] == pytest.approx(expected)

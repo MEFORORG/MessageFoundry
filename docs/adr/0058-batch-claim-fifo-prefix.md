@@ -75,7 +75,8 @@ commit, off the lock; an undecryptable row is dead-lettered standalone and dropp
 > store**. The stale `OutboxItem.created_at` docstring ("the SQL Server backend is outbound-only and runs
 > no transforms") was a leftover from before the SQL Server store promotion and is **fixed by this ADR**:
 > `created_at` is `None` on SQL Server only because the single claim's OUTPUT omits that column, *not*
-> because SQL Server is outbound-only.
+> because SQL Server is outbound-only. (Since corrected: the SQL Server FIFO claims project it, BACKLOG
+> #7167.)
 
 SQL Server uses **SELECT-then-UPDATE in ONE transaction** — the same shape the SQLite impl already uses,
 with the single claim's `UPDLOCK, ROWLOCK` **no-READPAST** lock providing the head-of-line *blocking* that
@@ -114,6 +115,11 @@ Why this is correct:
   plaintext FIFO tiebreak (never PHI) used only to re-establish the lane's oldest-first order in memory
   (the OUTPUT clause does not guarantee row order). The H1 `epoch_guard` is appended verbatim so a fenced
   ex-leader claims 0 rows.
+  **Corrected 2026-11-30 (BACKLOG #7167).** The "no `created_at`" clause above stopped being true of the
+  single claim when ADR 0082 (#134) made it project `inserted.created_at`, and the batch claim kept the
+  omission, so a router or transform run on SQL Server with `fifo_claim_batch` above 1 read a `None`
+  ingest time. The batch OUTPUT now projects `inserted.created_at` too, as the single claim and
+  `claim_fifo_heads` do.
 
 **Why NOT the earlier single-statement window-CTE.** An earlier draft fused all three into one statement:
 `WITH locked AS (SELECT TOP(N) …, SUM(…) OVER (ORDER BY created_at, seq …) AS notdue_through FROM queue

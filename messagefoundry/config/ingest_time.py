@@ -12,11 +12,13 @@ provider, unlike the live :func:`~messagefoundry.config.db_lookup.db_lookup` exc
 
 **Value + caveats.** Epoch seconds. In a **Router** it is the message's ingress receipt time; in a
 **Handler** it is when the message was handed to the transform stage (within the router's processing time
-of receipt — sub-second on a healthy pipeline). It is ``None`` where unavailable: **outside a run** (no
-active value), or **inside a run** on a claim path whose row does not carry the timestamp. At least one
-such path exists: a **SQL Server** store with ``claim_mode = "per_lane"`` and ``fifo_claim_batch`` above
-1, whose batched FIFO claim does not project ``created_at`` (SQL Server runs the full staged pipeline,
-transforms included). A Handler that uses it **must tolerate ``None``** without reading the clock.
+of receipt — sub-second on a healthy pipeline). Inside a live router or transform run it is the claimed
+row's ``created_at``, which on SQLite, Postgres and SQL Server at least the single, batched
+(``fifo_claim_batch`` above 1) and pooled ingress and routed claims carry. SQL Server's batched FIFO
+claim did not until BACKLOG #7167, so a router or transform run on a SQL Server store with
+``claim_mode = "per_lane"`` and ``fifo_claim_batch`` above 1 read ``None`` before that fix. It is
+``None`` **outside a run** (no active value), for example a Handler called directly from a test or a
+helper. A Handler that uses it **must still tolerate ``None``** without reading the clock.
 
 **Layering (CLAUDE.md §4).** This config-layer module owns only the active-value holder + the accessor +
 the provider registration; the engine supplies the value per run via ``RunContext.ingest_time`` (the
@@ -38,7 +40,7 @@ __all__ = ["current_ingest_time", "set_active", "reset", "activated"]
 # Active value as a ContextVar (mirrors active_environment._active): the runner publishes the message's
 # enqueue time around each router/transform run (via the run_context provider below), so a call-time
 # current_ingest_time() inside a Handler resolves, and a clean reset restores the prior value. Default
-# None = "no active value" (outside a run, or a backend that doesn't surface it).
+# None = "no active value" (outside a run; the module docstring says what a run carries).
 _active: ContextVar[float | None] = ContextVar("mefor_active_ingest_time", default=None)
 
 
@@ -74,8 +76,8 @@ def current_ingest_time() -> float | None:
         if ts is not None and not msg["OBR-7"]:
             msg["OBR-7"] = format_hl7_timestamp(ts)
 
-    ``None`` outside a run, or inside one on a claim path that does not carry the timestamp (the module
-    docstring names the known one). Re-run-stable — the
+    ``None`` outside a run (the module docstring says what a run carries, and on which claims). Re-run-
+    stable — the
     same message re-derives the same value (it's the persisted enqueue time, not a live clock read), so
     using it keeps a transform pure for at-least-once (unlike :func:`db_lookup`).
 
