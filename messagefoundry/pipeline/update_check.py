@@ -124,30 +124,38 @@ def installed_pinned_version() -> str | None:
     ``importlib.metadata`` suppresses some read errors, at least ``PermissionError``, and reads such a
     file as empty, so it then names no version; others escape it, at least another ``OSError`` and,
     for a METADATA file that is not UTF-8, ``UnicodeDecodeError``, a ``ValueError``. An error of any
-    other kind still propagates; the supervised loop logs it. The ``Version`` is read with
-    ``.get`` rather than through ``metadata.version``, which for a METADATA file with no
-    ``Version`` returns ``None`` with a DeprecationWarning that it will become a ``KeyError``, and
-    raises that warning where warnings are errors."""
+    other kind still propagates; the supervised loop logs it. ``importlib.metadata`` also reads an
+    import-path directory it cannot list as one holding no distribution, so such a failure returns
+    ``None``; :meth:`UpdateCheckRunner.run_once` keeps a previous pinned version over that ``None``.
+    The ``Version`` is read with ``.get`` rather than through ``metadata.version``, which for a
+    METADATA file with no ``Version`` returns ``None`` with a DeprecationWarning that it will become
+    a ``KeyError``, and raises that warning where warnings are errors."""
+    cause: str | None = None
     try:
         package = metadata.metadata(PACKAGE_NAME)
     except metadata.PackageNotFoundError:
         return None
     except (OSError, ValueError) as exc:
-        raise PinnedVersionUnreadable(
-            f"could not read the installed version metadata ({safe_exc(exc)})"
-        ) from None
-    pinned = package.get("Version")
-    if not isinstance(pinned, str):
-        raise PinnedVersionUnreadable(
-            "the installed version metadata names no version, or could not be read"
-        )
-    return pinned
+        cause = safe_exc(exc)
+    else:
+        pinned = package.get("Version")
+        if isinstance(pinned, str):
+            return pinned
+    # Raised outside the handler, so no exception chain holds the caught error: a
+    # UnicodeDecodeError keeps the whole METADATA file on ``.object`` (BACKLOG #1796).
+    if cause is not None:
+        raise PinnedVersionUnreadable(f"could not read the installed version metadata ({cause})")
+    raise PinnedVersionUnreadable(
+        "the installed version metadata names no version, or could not be read"
+    )
 
 
 def _log_abandoned_failure(work: asyncio.Future[str | None]) -> None:
     """Log the error an abandoned read's thread ended with, which nothing else reads."""
     if not work.cancelled() and (exc := work.exception()) is not None:
-        log.warning("update check: a metadata read abandoned at stop failed (%s)", safe_exc(exc))
+        log.warning(
+            "update check: a metadata read whose pass was cancelled failed (%s)", safe_exc(exc)
+        )
 
 
 class UpdateCheckRunner:
@@ -219,9 +227,9 @@ class UpdateCheckRunner:
 
         A read still running in the runner's thread is waited for up to :data:`_STOP_WAIT_SECONDS`
         (vault BACKLOG #6836). A read blocked on a stalled file system outlasts that wait: stop logs
-        it and returns, and its result is discarded. That thread is a pool worker, which the
-        interpreter joins at exit, so a read that never returns holds the process's exit, not this
-        stop."""
+        it and returns; the loop's pass is cancelled, so it applies nothing from that read. That
+        thread is a pool worker, which the interpreter joins at exit, so a read that never returns
+        holds the process's exit, not this stop."""
         self._stop.set()
         task, self._task = self._task, None
         work, self._work = self._work, None
@@ -240,7 +248,7 @@ class UpdateCheckRunner:
                 if not work.done():
                     log.warning(
                         "update check still reading the installed version metadata %gs after "
-                        "stop; its result is discarded",
+                        "stop; stop returns without it",
                         _STOP_WAIT_SECONDS,
                     )
         finally:
@@ -273,9 +281,13 @@ class UpdateCheckRunner:
         build is older. The one pass the supervised loop and every caller await: the metadata read runs
         in the runner's own thread, never on the event loop, and the diff and alert run back on the
         loop (vault BACKLOG #6836). A read that raises :class:`PinnedVersionUnreadable` is logged and
-        keeps the previous result, so a transient failure never clears a known update; with no
-        previous result it records ``pinned_version=None``. Pure of side effects beyond the
-        (best-effort) alert + the stored result. Never raises on a sink error."""
+        keeps the previous result, and so is a read that finds no distribution after an earlier
+        pass read a version, since an import-path directory that cannot be listed reads as no
+        distribution; so a transient failure does not clear a known update. With no previous
+        result a failed read records ``pinned_version=None``. A kept result is not marked as kept
+        on ``/status``, and raises no alert again. Side effects beyond the (best-effort) alert and
+        the stored result: the first call makes the runner's one-thread pool, which :meth:`stop`
+        shuts down. Never raises on a sink error."""
         try:
             pinned = await self._read_pinned()
         except PinnedVersionUnreadable as exc:
@@ -285,13 +297,22 @@ class UpdateCheckRunner:
                 return previous
             log.warning("update check: %s", exc)
             pinned = None
+        previous = self._latest
+        if pinned is None and previous is not None and previous.pinned_version is not None:
+            log.warning(
+                "update check: the installed distribution was not found after an earlier pass "
+                "read its version; keeping the previous result"
+            )
+            return previous
         return self._apply(pinned)
 
     async def _read_pinned(self) -> str | None:
         """Read the pinned version in the runner's own thread, as CertExpiryRunner reads its files.
 
         A cancel while the thread runs leaves the read to end on its own; :meth:`stop` waits a
-        bounded time for it, and its failure, which nothing else reads, is logged."""
+        bounded time for it, and its failure, which nothing else reads, is logged. A read still
+        queued when :meth:`stop` shuts the pool down never runs, and reads as unreadable rather
+        than as a cancel of a caller nobody cancelled."""
         loop = asyncio.get_running_loop()
         # As asyncio.to_thread does, so the thread logs under the pass's context.
         context = contextvars.copy_context()
@@ -306,6 +327,8 @@ class UpdateCheckRunner:
             # A read that ended needs no waiting for, so it is not kept until the next.
             if work.done() and self._work is work:
                 self._work = None
+        if work.cancelled():
+            raise PinnedVersionUnreadable("the read was cancelled when the update check stopped")
         return work.result()
 
     def _pool(self) -> concurrent.futures.ThreadPoolExecutor:

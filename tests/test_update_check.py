@@ -441,14 +441,23 @@ async def test_stop_returns_within_its_bound_while_a_read_is_hung(
     try:
         await until(entered.is_set, "the read started")
         executor = runner._executor
+        work = runner._work
         assert executor is not None  # the runner's own pool, not the default executor
+        assert work is not None
         loop = asyncio.get_running_loop()
         started = loop.time()
         with caplog.at_level(logging.WARNING, logger=update_check_mod.__name__):
             await runner.stop()
         assert loop.time() - started < 5.0
         assert "still reading the installed version metadata" in caplog.text
-        assert runner.latest is None  # the hung read's result is discarded
+        with pytest.raises(RuntimeError):  # stop() shut the runner's pool down
+            executor.submit(lambda: None)
+        # Once the hung read returns, the cancelled pass applies nothing from it.
+        release.set()
+        await asyncio.wait({work}, timeout=10.0)
+        assert work.done()
+        await asyncio.sleep(0)
+        assert runner.latest is None
     finally:
         release.set()
         await runner.stop()
@@ -480,4 +489,53 @@ async def test_stop_waits_for_a_read_that_ends_within_its_bound() -> None:
         assert finished.is_set()
     finally:
         release.set()
+        await runner.stop()
+
+
+async def test_no_distribution_after_a_read_version_keeps_the_previous_result(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """importlib.metadata reads an import-path directory it cannot list as one holding no
+    distribution, so a None after an earlier pass read a version must not clear a known update."""
+    versions: list[str | None] = ["0.3.0", None]
+    runner = UpdateCheckRunner(
+        UpdateCheckSettings(), current_version="0.2.9", pinned_source=lambda: versions.pop(0)
+    )
+    try:
+        first = await runner.run_once()
+        assert first.update_available is True
+        with caplog.at_level(logging.WARNING, logger=update_check_mod.__name__):
+            second = await runner.run_once()
+        assert second == first and runner.latest == first
+        assert "was not found after an earlier pass" in caplog.text
+    finally:
+        await runner.stop()
+
+
+async def test_a_read_still_queued_at_stop_is_unreadable_not_a_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller whose read is queued behind a hung one when stop() shuts the pool down was not
+    cancelled, so it must not get CancelledError."""
+    monkeypatch.setattr(update_check_mod, "_STOP_WAIT_SECONDS", 0.1)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _hung() -> str | None:
+        entered.set()
+        release.wait(30.0)
+        return "0.3.0"
+
+    runner = UpdateCheckRunner(UpdateCheckSettings(), current_version="0.2.9", pinned_source=_hung)
+    holder = asyncio.create_task(runner.run_once())
+    try:
+        await until(entered.is_set, "the first read started")
+        queued = asyncio.create_task(runner.run_once())
+        await asyncio.sleep(0)
+        await runner.stop()
+        result = await asyncio.wait_for(queued, 10.0)
+        assert result.pinned_version is None and result.update_available is False
+    finally:
+        release.set()
+        await asyncio.wait_for(holder, 10.0)
         await runner.stop()
