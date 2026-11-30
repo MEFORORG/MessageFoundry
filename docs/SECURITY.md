@@ -7852,8 +7852,10 @@ because the sign-in lock refuses neither leg. Each success makes that write only
 still holds what its re-read saw before the stamp, so a lock or failure committed since is kept:
 the code leg's from `_mfa_verified_after_rotation` (BACKLOG #5782), the passkey leg's since
 BACKLOG #8289 item 28. A live second-step lock refuses every sign-in and both of those legs
-before their proof; one committed after a leg's re-read is kept by that compare, and that leg's
-success still completes, so the successful-login write clears no live second-step lock. A good
+before their proof; one committed after either leg's re-read is kept by that compare, and that
+leg's success still completes. This holds for those two second-factor legs only. A combined local
+sign-in's clear (`_login_local`) still clears both locks with no compare, so a second-step lock
+committed after its lock check, at least by another engine shard, can be erased. A good
 password re-proof or IdP step-up clears neither lock: the re-auth leg's clear is
 decided only with neither lock live and written only while the row still holds what the proof
 read, so a lock set after the proof is kept (BACKLOG #5900, under
