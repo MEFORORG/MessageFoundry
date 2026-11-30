@@ -819,12 +819,15 @@ async def test_a_shaped_hyt00_setter_failure_discards_and_retries(
 def _driver_class(
     monkeypatch: pytest.MonkeyPatch, module: str, attrs: dict[str, object]
 ) -> type[Exception]:
-    """An error class from ``module``, a driver's, faked: none of these drivers is installed here,
-    so the package is a stand-in declaring the DB-API ``apilevel`` each declares."""
-    package = types.ModuleType(module.split(".")[0])
-    package.apilevel = "2.0"  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, package.__name__, package)
-    return type("_MessageInArgs", (Exception,), {"__module__": module, **attrs})
+    """An error class from ``module``, a driver's. A driver not installed here gets a stand-in
+    package declaring the DB-API ``apilevel`` each declares; an imported one, such as the test
+    stand-in's package or a real pyodbc, is left as it is."""
+    top = module.split(".")[0]
+    if top not in sys.modules:
+        package = types.ModuleType(top)
+        package.apilevel = "2.0"  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, top, package)
+    return type("_FakeDriverErr", (Exception,), {"__module__": module, **attrs})
 
 
 #: Drivers NOT in ``_SQLSTATE_IN_ARGS_DRIVERS``, each with its error shape when it names no state:
@@ -844,30 +847,33 @@ _MESSAGE_IN_ARGS_SHAPES = [
     pytest.param("pyodbcx", {}, id="lookalike of pyodbc"),
 ]
 
-#: The drivers in ``_SQLSTATE_IN_ARGS_DRIVERS``, each as the module its error class names.
-#: pyodbc builds every error with the arguments ``(sqlstate, message)``; the test stand-in
-#: (``tests._fake_dbapi_driver``) copies that shape.
+#: The drivers in ``_SQLSTATE_IN_ARGS_DRIVERS``, each as the module its error class names, and a
+#: module under each. pyodbc builds an error from an ODBC diagnostic with the arguments
+#: ``(sqlstate, message)``; the test stand-in (``tests._fake_dbapi_driver``) copies that shape.
 _SQLSTATE_IN_ARGS_MODULES = ["pyodbc", "tests._fake_dbapi_driver"]
 
 
 def test_every_listed_driver_has_a_shape_here() -> None:
-    """The allow-list and these tests stay one fact: a module added to
-    ``_SQLSTATE_IN_ARGS_DRIVERS`` with no test here fails, and so does one dropped from it."""
+    """The allow-list and :func:`test_a_listed_driver_still_names_its_args_sqlstate`, which runs
+    on every module here, stay one fact: a module added to ``_SQLSTATE_IN_ARGS_DRIVERS`` with no
+    run here fails, and so does one dropped from it."""
     assert set(_SQLSTATE_IN_ARGS_MODULES) == _SQLSTATE_IN_ARGS_DRIVERS
     assert DriverError.__module__ == "tests._fake_dbapi_driver"
 
 
-@pytest.mark.parametrize("module", ["pyodbc", "pyodbc.errors"])
+@pytest.mark.parametrize("under", [False, True], ids=["module", "under it"])
+@pytest.mark.parametrize("module", _SQLSTATE_IN_ARGS_MODULES)
 def test_a_listed_driver_still_names_its_args_sqlstate(
-    monkeypatch: pytest.MonkeyPatch, module: str
+    monkeypatch: pytest.MonkeyPatch, module: str, under: bool
 ) -> None:
-    """Control: pyodbc's error, and one from a module under it, names the SQLSTATE in its
-    ``args[0]`` on both lines, and its message stays withheld."""
-    exc = _raised(_driver_class(monkeypatch, module, {})("23505", f"duplicate key ({_VALUE})"))
+    """Control: each listed driver's error, and one from a module under it, names the SQLSTATE in
+    its ``args[0]`` on both lines, and its message stays withheld."""
+    make = _driver_class(monkeypatch, f"{module}.errors" if under else module, {})
+    exc = _raised(make("23505", f"duplicate key ({_VALUE})"))
     assert driver_sqlstate_of(exc) == "23505"
     assert "[23505] [driver message withheld]" in safe_traceback((type(exc), exc, None))
     assert database._shown_state("23505", exc) == "23505"
-    assert database._safe_db_error(exc) == "_MessageInArgs [23505]"
+    assert database._safe_db_error(exc) == "_FakeDriverErr [23505]"
 
 
 def test_the_test_stand_in_still_names_its_args_sqlstate() -> None:
@@ -891,9 +897,24 @@ def test_an_unknown_driver_names_no_sqlstate_from_its_args(
         assert driver_sqlstate_of(exc) is None
         assert _VALUE not in safe_traceback((type(exc), exc, None))
         assert database._shown_state(_VALUE, exc) is None
-        assert database._safe_db_error(exc) == "_MessageInArgs [driver message withheld]"
+        assert database._safe_db_error(exc) == "_FakeDriverErr [driver message withheld]"
         assert database._log_sqlstate(exc) == _VALUE  # still classified by shape
         assert database._sqlstate(exc) == _VALUE
+
+
+def test_another_drivers_subclass_of_a_listed_error_is_not_trusted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first driver's class of the MRO is matched: another driver's class that inherits the
+    stand-in for pyodbc's error may put its message in ``args[0]``, so its five characters name
+    no state. It is still a driver's error, so its message is withheld."""
+    _driver_class(monkeypatch, "synthetic_unlisted_driver", {})
+    _Wrapped = type("_Wrapped", (DriverError,), {"__module__": "synthetic_unlisted_driver"})
+    exc = _raised(_Wrapped(_VALUE))
+    assert driver_sqlstate_of(exc) is None
+    assert _VALUE not in safe_traceback((type(exc), exc, None))
+    assert database._shown_state(_VALUE, exc) is None
+    assert database._safe_db_error(exc) == "_Wrapped [driver message withheld]"
 
 
 @pytest.mark.parametrize("module", ["psycopg.errors", "synthetic_unlisted_driver"])
@@ -908,7 +929,7 @@ def test_an_unlisted_drivers_sqlstate_attribute_is_still_read(
     assert driver_sqlstate_of(exc) == "23505"
     assert "[23505] [driver message withheld]" in safe_traceback((type(exc), exc, None))
     assert database._shown_state(database._log_sqlstate(exc), exc) == "23505"
-    assert database._safe_db_error(exc) == "_MessageInArgs [23505]"
+    assert database._safe_db_error(exc) == "_FakeDriverErr [23505]"
     assert str(database._send_refusal("23505", exc)) == "database rejected the statement [23505]"
 
 
@@ -916,28 +937,16 @@ def test_an_unlisted_drivers_sqlstate_attribute_is_still_read(
 def test_a_message_in_args_is_never_printed_as_a_sqlstate(
     monkeypatch: pytest.MonkeyPatch, module: str, attrs: dict[str, object]
 ) -> None:
-    """Red on main: these drivers were listed by exclusion, so a message of five letters or
-    digits, such as ``MRN42``, printed as the SQLSTATE on the traceback line and as the state on
-    the connector's log line. It is still classified by shape, as asyncpg's is."""
+    """Red on main for psycopg, psycopg2 and duckdb, and on 7ccc112115c for the rest: a driver
+    off the list had a message of five letters or digits, such as ``MRN42``, printed as the
+    SQLSTATE on the traceback line and as the state on the connector's log line. It is still
+    classified by shape, as asyncpg's is."""
     exc = _raised(_driver_class(monkeypatch, module, attrs)(_VALUE))
     assert driver_sqlstate_of(exc) is None
     assert _VALUE not in safe_traceback((type(exc), exc, None))
     assert database._shown_state(_VALUE, exc) is None
-    assert database._safe_db_error(exc) == "_MessageInArgs [driver message withheld]"
+    assert database._safe_db_error(exc) == "_FakeDriverErr [driver message withheld]"
     assert database._log_sqlstate(exc) == _VALUE  # classified by shape, as asyncpg's is
-
-
-def test_a_psycopg_sqlstate_attribute_is_still_read(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Control: psycopg's own ``sqlstate`` attribute, as its SQLSTATE subclasses set it, still
-    names the state on both lines."""
-    exc = _raised(
-        _driver_class(monkeypatch, "psycopg.errors", {"sqlstate": "23505"})(
-            f"duplicate key ({_VALUE})"
-        )
-    )
-    assert driver_sqlstate_of(exc) == "23505"
-    assert "[23505] [driver message withheld]" in safe_traceback((type(exc), exc, None))
-    assert database._safe_db_error(exc) == "_MessageInArgs [23505]"
 
 
 # --- vault BACKLOG #8353 item 4 (#1661's harm): a withheld message does not show its shape -----
@@ -964,14 +973,14 @@ def test_a_withheld_driver_message_does_not_show_it_read_like_a_sqlstate(
 def test_every_message_in_args_driver_prints_one_withheld_line(
     monkeypatch: pytest.MonkeyPatch, module: str, attrs: dict[str, object]
 ) -> None:
-    """The same property for every other listed driver: shaped and unshaped messages print one
-    line on both renderings."""
+    """The same property for every driver off the allow-list: shaped and unshaped messages print
+    one line on both renderings."""
     make = _driver_class(monkeypatch, module, attrs)
     shaped = _raised(make(_VALUE))
     other = _raised(make(f"duplicate key ({_VALUE}0)"))
     assert database._safe_db_error(shaped) == database._safe_db_error(other)
     assert database._credential_free_detail(shaped) == database._credential_free_detail(other)
-    assert database._credential_free_detail(shaped) == "_MessageInArgs"
+    assert database._credential_free_detail(shaped) == "_FakeDriverErr"
 
 
 def test_a_named_sqlstate_still_reaches_the_credential_free_detail() -> None:

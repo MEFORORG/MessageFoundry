@@ -3624,44 +3624,53 @@ def _a_driver_class(kind: type) -> bool:
     )
 
 
-#: Driver modules whose error holds its SQLSTATE in ``args[0]``, the only errors whose ``args[0]``
-#: :func:`driver_sqlstate_of` and the DATABASE connector's ``_shown_state`` name as a state (vault
-#: BACKLOG #1661, #8353 item 2). An ALLOW-list, so it fails closed: an error from any other driver,
-#: such as asyncpg, psycopg, psycopg2, duckdb or one never read here, names a state only from its
-#: own ``sqlstate`` attribute, and with none its line reads ``[driver message withheld]``, since
-#: its ``args[0]`` may be its message, and a message of five letters or digits, such as an
-#: identifier, would read as a state. A class counts when its module is a listed name or is under
-#: one, for any class of its MRO. ``pyodbc``, read from its source: every error it raises is built
-#: with the arguments ``(sqlstate, message)``, the shape ``store/sqlserver.py`` reads too. aioodbc
+#: Driver modules whose error holds its SQLSTATE in ``args[0]`` whenever ``args[0]`` reads like
+#: one, the only errors whose ``args[0]`` :func:`driver_sqlstate_of` and the DATABASE connector's
+#: ``_shown_state`` name as a state (vault BACKLOG #1661, #8353 item 2). An ALLOW-list, so it
+#: fails closed: an error from any other driver, such as asyncpg, psycopg, psycopg2, duckdb or one
+#: never read here, names a state only from its own ``sqlstate`` attribute, and with none its line
+#: reads ``[driver message withheld]``, since its ``args[0]`` may be its message, and a message of
+#: five letters or digits, such as an identifier, would read as a state. The class matched is the
+#: first of the error's MRO that is a driver's (:func:`raised_by_a_driver`'s class test), by its
+#: module, a listed name or one under it. So another driver's class that inherits pyodbc's is not
+#: trusted with this shape. That is a bound: a subclass of a listed class from a module that is no
+#: driver's, such as a wrapper library's, is matched by the listed class it inherits.
+#:
+#: ``pyodbc``, read from its source: an error built from an ODBC diagnostic has the arguments
+#: ``(sqlstate, message)``, the shape ``store/sqlserver.py`` reads too. pyodbc's own errors, raised
+#: without a diagnostic, put a fixed pyodbc sentence first, as ``(message, sqlstate)`` or
+#: ``(message,)``. Such a sentence does not read as a SQLSTATE, so their state is not named. aioodbc
 #: is not listed: it defines no error class of its own, and re-raises pyodbc's.
 #: ``tests._fake_dbapi_driver`` is the engine's test stand-in for pyodbc's error, matched by its
 #: full name. The connector still CLASSIFIES any error by the shape of ``args[0]``, and the store's
 #: ``driver_sqlstate`` does not read this list, as :func:`args_hold_a_sqlstate` says. SQLite is
 #: tested apart (:func:`is_a_sqlite_error`).
 _SQLSTATE_IN_ARGS_DRIVERS = frozenset({"pyodbc", "tests._fake_dbapi_driver"})
+#: :data:`_SQLSTATE_IN_ARGS_DRIVERS` as the prefixes of the modules under each.
+_SQLSTATE_IN_ARGS_PREFIXES = tuple(f"{name}." for name in sorted(_SQLSTATE_IN_ARGS_DRIVERS))
 
 
 def args_hold_a_sqlstate(exc: BaseException) -> bool:
-    """Whether ``exc``'s class, or a class it inherits, is from a module in
-    :data:`_SQLSTATE_IN_ARGS_DRIVERS`, so its ``args[0]`` is its SQLSTATE. Only for such an error
-    does :func:`driver_sqlstate_of`, the traceback line's reader, read a state from ``args[0]``;
-    for any other, the DATABASE connector's ``_shown_state`` names a state only from the error's
-    own ``sqlstate`` attribute, as a copy of its data (:func:`sqlstate_text`), and only when that
+    """Whether the first driver's class of ``exc``'s MRO is from a module in
+    :data:`_SQLSTATE_IN_ARGS_DRIVERS`, or under one, so its ``args[0]`` is its SQLSTATE when it
+    reads like one; that list says which class that is. Only for such an error does
+    :func:`driver_sqlstate_of`, the traceback line's reader, read a state from ``args[0]``; for
+    any other, the DATABASE connector's ``_shown_state`` names a state only from the error's own
+    ``sqlstate`` attribute, as a copy of its data (:func:`sqlstate_text`), and only when that
     equals the state it was asked about. The connector still CLASSIFIES every error by the shape
     of ``args[0]``, and the store's ``driver_sqlstate`` does not call this, so it still reads and
     prints that ``args[0]``. A class that cannot be read answers ``False``, so it names no state
     from ``args[0]``; that does not raise, so this runs on every link of a traceback."""
     try:
-        return any(_a_sqlstate_in_args_module(kind.__module__) for kind in type(exc).__mro__)
+        for kind in type(exc).__mro__:
+            if _a_driver_class(kind):
+                name = kind.__module__
+                return name in _SQLSTATE_IN_ARGS_DRIVERS or name.startswith(
+                    _SQLSTATE_IN_ARGS_PREFIXES
+                )
+        return False
     except Exception:  # noqa: BLE001 - an unreadable class names no state, as the docstring says
         return False
-
-
-def _a_sqlstate_in_args_module(name: object) -> bool:
-    """Whether ``name`` is a module in :data:`_SQLSTATE_IN_ARGS_DRIVERS` or under one."""
-    return type(name) is str and any(
-        name == listed or name.startswith(f"{listed}.") for listed in _SQLSTATE_IN_ARGS_DRIVERS
-    )
 
 
 #: A SQLSTATE as SQL defines one: five digits or uppercase Latin letters. Lowercase is refused, so
@@ -3724,8 +3733,8 @@ def driver_sqlstate_of(
     but is no SQLSTATE then ends the read with None unless ``past_attribute`` is true. Then
     ``args[0]``, if it reads as a SQLSTATE, only for an error from a driver whose ``args[0]`` is
     its SQLSTATE (:func:`args_hold_a_sqlstate`), at least pyodbc's; None for any other driver's,
-    such as asyncpg's, whose ``args[0]`` may be its message. None for any error that is no known driver's, so a ``KeyError('MRN42')`` is never read
-    as one, and None for a SQLite error, whose ``args[0]`` is its message (vault BACKLOG #1661).
+    such as asyncpg's, whose ``args[0]`` may be its message. None for any error that is no known
+    driver's, so a ``KeyError('MRN42')`` is never read as one, and None for a SQLite error, whose ``args[0]`` is its message (vault BACKLOG #1661).
     :func:`safe_traceback` names a driver error's SQLSTATE by it. The DATABASE connector reads its
     own state, which can differ from this one.
 
