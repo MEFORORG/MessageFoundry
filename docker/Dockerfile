@@ -142,12 +142,15 @@ RUN apt-get update \
 # file system is left writable (a plain `docker run` with no --read-only).
 #
 # OWNER-ONLY (BACKLOG #6181): at least the store and its WAL siblings live here, and by default the
-# minted TLS pair and the log spool too, so no other account in the container may list or enter it.
-# Docker gives a new named volume mounted here this mode. A Kubernetes volume with fsGroup takes the
-# kubelet's mode instead, so this line does not reach the shipped manifests' store volume. The
-# engine makes a MISSING state directory 0755 so another account can read the certificate it pins
-# (messagefoundry/api/tls.py, _make_state_dir); this one exists, so it keeps 0700, and in the
-# container that certificate is read as uid 10001, which `docker exec` uses by default, or as root.
+# minted TLS pair and the log spool too, so no other unprivileged account in the container may list
+# or enter it. ONLY THE IMAGE DIRECTORY AND A NEW, EMPTY DOCKER NAMED VOLUME TAKE THIS MODE. Any
+# other mount here keeps its own: at least a bind mount, an existing volume, and a Kubernetes volume,
+# which the kubelet sets under fsGroup, so this line does not reach the shipped manifests' store
+# volume. The engine makes a MISSING state directory 0755 so another account can read the
+# certificate it pins (messagefoundry/api/tls.py, _make_state_dir); this one exists, so it keeps
+# 0700. In the container, read that certificate as uid 10001, which `docker exec` uses by default.
+# Root can enter only while it keeps CAP_DAC_OVERRIDE or CAP_DAC_READ_SEARCH, which the shipped
+# compose file and Kubernetes manifests drop.
 RUN useradd --uid 10001 --create-home --shell /usr/sbin/nologin mefor \
  && mkdir -p /var/lib/mefor /config \
  && chown -R 10001:10001 /var/lib/mefor \

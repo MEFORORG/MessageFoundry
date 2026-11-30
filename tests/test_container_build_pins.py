@@ -18,21 +18,26 @@ At least these invariants:
 * the build frontend comes from ``ci/locks/release-tools.lock``, the lock CI and the release use;
 * no base is a digest inspected and found to carry a CA root an advisory removed. That test carries
   its own control, since :data:`_PRE_FIX` has no digest;
-* every apt source list or keyring a RUN writes is removed again in that same RUN, after the last
-  apt-get that reads it, so no image keeps a configured third-party repo (BACKLOG #6181);
-* the store directory is made owner-only in the RUN that makes it, and no chmod widens it
-  (BACKLOG #6181).
+* every apt source list, signing key or configuration fragment a RUN writes is removed again in
+  that same RUN, after both the write and the last apt command that reads it, and no COPY or ADD
+  writes into apt's configuration, so no image keeps a configured third-party repo (BACKLOG #6181);
+* the store directory is made owner-only in the RUN that makes it, and no chmod, ``install -d`` or
+  ``mkdir -m`` gives it another mode (BACKLOG #6181).
 
-:data:`_PRE_FIX` is the positive control for the first three, and the last two carry their own.
-Each is asserted to FIRE on its control before the real file is checked, because a predicate that
-fires on nothing looks the same as a clean file.
+:data:`_PRE_FIX` is the positive control for the first two invariants, the fourth and the last two
+carry their own, and the build-frontend check has none: it reads only the real file. Each control
+is asserted to FIRE before the real file is checked, because a predicate that fires on nothing
+looks the same as a clean file. The last two read RUN shell text, not the built image, so a shape
+they do not parse can still pass them; a heredoc RUN is refused for that reason.
 """
 
 from __future__ import annotations
 
 import contextlib
 import json
+import posixpath
 import re
+import shlex
 from pathlib import Path
 
 _DOCKERFILE = Path(__file__).resolve().parent.parent / "docker" / "Dockerfile"
@@ -242,39 +247,80 @@ def test_the_build_frontend_comes_from_the_release_tools_lock() -> None:
     assert installed, f"ci/locks/release-tools.lock is copied to {target} but never installed"
 
 
-#: Where apt reads a source list or a signing key. A file a RUN leaves under one of these configures
-#: a repo, or trusts a key, for every later apt-get in the image and in any image built FROM it.
+#: Where apt reads its configuration: source lists, signing keys, and apt.conf, auth.conf and
+#: preferences fragments. A file a RUN leaves at one of these configures a repo, or trusts a key,
+#: for every later apt command in the image and in any image built FROM it.
+_APT_CONFIG_ROOTS = ("/etc/apt", "/usr/share/keyrings")
 _APT_CONFIG_PATH = re.compile(
-    r"(?:/etc/apt/sources\.list\.d|/etc/apt/trusted\.gpg\.d|/etc/apt/keyrings|/usr/share/keyrings)"
-    r"/[^\s\"';|&)]+"
+    r"/etc/apt/(?:sources\.list|trusted\.gpg)(?![\w.\-/])"
+    r"|(?:/etc/apt/(?:sources\.list|trusted\.gpg|apt\.conf|auth\.conf|preferences)\.d"
+    r"|/etc/apt/keyrings|/usr/share/keyrings)/[^\s\"';|&)\]]+"
 )
-#: An apt command that reads the configured repos. purge and autoremove read none.
-_APT_READS = re.compile(r"\bapt(?:-get)?\s+(?:\S+\s+)*?(?:update|install|upgrade|dist-upgrade)\b")
+#: `apt-key add` writes this keyring without naming it.
+_APT_KEY_ADD = re.compile(r"\bapt-key\s+(?:\S+\s+)*?add(?=\s|$)")
+_APT_KEY_RING = "/etc/apt/trusted.gpg"
+#: An apt command that reads the configured repos: the verb is the first word after its options.
+#: purge, remove, autoremove and clean read none.
+_APT_READS = re.compile(
+    r"\bapt(?:-get)?\s+(?:-[oct]\s+\S+\s+|-\S+\s+)*"
+    r"(?:update|install|reinstall|upgrade|dist-upgrade|full-upgrade|build-dep|source|download"
+    r"|satisfy)(?=\s|$)"
+)
 _RM = re.compile(r"rm\s")
+#: A Dockerfile heredoc ends its instruction's first line, so what this parser sees after it is not
+#: what BuildKit runs. Such a RUN is refused rather than read.
+_HEREDOC = re.compile(r"<<-?\s*['\"]?\w")
 
 
-def _apt_paths(commands: list[str], *, removed: bool) -> list[str]:
-    """Every apt source list or keyring path these commands name inside an rm, or outside one."""
-    return [
-        p for c in commands if bool(_RM.match(c)) is removed for p in _APT_CONFIG_PATH.findall(c)
-    ]
+def _apt_paths_written(command: str) -> list[str]:
+    """Every apt configuration path a command names outside an rm, and apt-key's own keyring."""
+    if _RM.match(command):
+        return []
+    paths: list[str] = _APT_CONFIG_PATH.findall(command)
+    if _APT_KEY_ADD.search(command) and not paths:
+        paths.append(_APT_KEY_RING)
+    return paths
+
+
+def _copy_destination(instruction: str) -> str | None:
+    """Where a COPY or ADD writes; None for any other instruction."""
+    if not re.match(r"(?:COPY|ADD)\s", instruction, re.IGNORECASE):
+        return None
+    body = re.sub(r"^(?:--\S+\s+)*", "", instruction.split(None, 1)[1])
+    if body.startswith("["):
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(body)
+            if isinstance(parsed, list) and parsed:
+                return posixpath.normpath(str(parsed[-1]))
+    return posixpath.normpath(body.split()[-1])
 
 
 def _apt_config(text: str) -> tuple[list[str], list[str]]:
-    """The apt source lists and keyrings the RUNs write, and those a RUN does not remove after its
-    last apt read.
+    """The apt configuration the build writes, and what of it outlives the RUN that writes it.
 
-    Per RUN: a removal in a LATER RUN still leaves the file in an earlier layer of the image.
+    A path counts as removed only by an rm later in its RUN than both the write and the RUN's last
+    apt read. A removal in a LATER RUN still leaves the file in an earlier layer, and a COPY or ADD
+    into apt's configuration makes a layer no RUN can clean, so each of those is left.
     """
     written: list[str] = []
     left: list[str] = []
     for line in _instructions(text):
+        if (copied := _copy_destination(line)) is not None:
+            if any(copied == r or copied.startswith(r + "/") for r in _APT_CONFIG_ROOTS):
+                written.append(copied)
+                left.append(copied)
+            continue
         commands = _run_commands(line)
+        if commands and _HEREDOC.search(line):
+            left.append(f"a heredoc RUN this check cannot read: {line!r}")
+            continue
         last_read = max((i for i, c in enumerate(commands) if _APT_READS.search(c)), default=-1)
-        removed = set(_apt_paths(commands[last_read + 1 :], removed=True))
-        paths = _apt_paths(commands, removed=False)
-        written += paths
-        left += [p for p in paths if p not in removed]
+        for i, command in enumerate(commands):
+            for path in _apt_paths_written(command):
+                written.append(path)
+                after = commands[max(i, last_read) + 1 :]
+                if not any(_RM.match(d) and path in _APT_CONFIG_PATH.findall(d) for d in after):
+                    left.append(path)
     return written, left
 
 
@@ -312,6 +358,40 @@ def test_the_apt_config_predicate_fires_on_the_pre_fix_shape_and_its_evasions() 
     assert _apt_config_left_behind(other) == ["/etc/apt/trusted.gpg.d/a.asc"]
     fixed = f"RUN curl -o {_MS_LIST} x && apt-get update && rm -f {_MS_LIST}\n"
     assert _apt_config_left_behind(fixed) == []
+    # A removal before the write, and a second write after the removal.
+    assert _apt_config_left_behind(f"RUN rm -f {_MS_LIST} && curl -o {_MS_LIST} x\n") == [_MS_LIST]
+    rewritten = (
+        f"RUN curl -o {_MS_LIST} x && apt-get update && rm -f {_MS_LIST} && cp y {_MS_LIST}\n"
+    )
+    assert _apt_config_left_behind(rewritten) == [_MS_LIST]
+    # The single-file sources list and apt-key's keyring, which a repo is often added through.
+    appended = "RUN echo 'deb https://x bookworm main' >> /etc/apt/sources.list && apt-get update\n"
+    assert _apt_config_left_behind(appended) == ["/etc/apt/sources.list"]
+    assert _apt_config_left_behind("RUN curl x | apt-key add - && apt-get update\n") == [
+        _APT_KEY_RING
+    ]
+    # A COPY or ADD into apt's configuration, which no RUN can remove from its layer.
+    copied = "COPY prod.list /etc/apt/sources.list.d/\nADD https://x/k.asc /etc/apt/trusted.gpg.d/k.asc\n"
+    assert _apt_config_left_behind(copied) == [
+        "/etc/apt/sources.list.d",
+        "/etc/apt/trusted.gpg.d/k.asc",
+    ]
+    # A heredoc RUN, whose body this parser cannot read.
+    assert len(_apt_config_left_behind(f"RUN <<EOT\ncurl -o {_MS_LIST} x\nEOT\n")) == 1
+    # A read after the removal, and a purge whose package name holds a read verb.
+    late_read = (
+        f"RUN curl -o {_MS_LIST} x && apt-get update && rm -f {_MS_LIST} && apt-get build-dep y\n"
+    )
+    purge = f"RUN curl -o {_MS_LIST} x && apt-get update && rm -f {_MS_LIST} && apt-get purge -y install-info\n"
+    assert _apt_config_left_behind(late_read) == [_MS_LIST]
+    assert _apt_config_left_behind(purge) == []
+    # A clean RUN whose list line names its key as `[signed-by=...]`.
+    signed = (
+        "RUN echo 'deb [signed-by=/usr/share/keyrings/k.gpg] https://x bookworm main' > /etc/apt/sources.list.d/k.list"
+        " && curl k | gpg --dearmor -o /usr/share/keyrings/k.gpg && apt-get -o A=b install -y x"
+        " && rm -f /etc/apt/sources.list.d/k.list /usr/share/keyrings/k.gpg\n"
+    )
+    assert _apt_config_left_behind(signed) == []
 
 
 def test_no_image_keeps_a_configured_third_party_apt_repo() -> None:
@@ -327,42 +407,106 @@ def test_no_image_keeps_a_configured_third_party_apt_repo() -> None:
 
 
 _STORE_DIR = "/var/lib/mefor"
-_OWNER_ONLY = frozenset({"700", "0700"})
+#: Options of chmod, mkdir and install that take the next word as their value.
+_VALUED_OPTIONS = frozenset({"-o", "-g", "-t", "-S", "--owner", "--group", "--suffix"})
 
 
-def _names_store_dir(words: list[str]) -> bool:
-    return any(arg.rstrip("/") == _STORE_DIR for arg in words[1:])
+def _words(command: str) -> list[str]:
+    """A command's words as the shell reads its quotes; split at blanks if they are unbalanced."""
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return command.split()
 
 
-def _store_dir_chmod_mode(command: str) -> str | None:
-    """The mode a `chmod` command gives the store directory, or None if it is not one."""
-    words = command.split()
-    if words[:1] != ["chmod"] or not _names_store_dir(words):
-        return None
-    return next((w for w in words[1:] if not w.startswith("-")), "")
+def _is_owner_only(mode: str) -> bool:
+    """Whether an octal mode is 0700. A symbolic mode is not read, so it counts as another mode."""
+    try:
+        return int(mode, 8) == 0o700
+    except ValueError:
+        return False
+
+
+def _store_dir_op(command: str) -> tuple[bool, str | None]:
+    """Whether a command makes the store directory, and the mode it gives it (None for none).
+
+    `mkdir` and `install -d` make it. `chmod`, `mkdir -m` and `install -d -m` set its mode, and an
+    `install -d` with no -m sets 0755. A recursive chmod of a directory above it reaches it too.
+    """
+    words = _words(command)
+    program = posixpath.basename(words[0]) if words else ""
+    if program not in {"chmod", "mkdir", "install"}:
+        return False, None
+    mode: str | None = None
+    recursive = directory = False
+    operands: list[str] = []
+    args = iter(words[1:])
+    for word in args:
+        if word in ("-m", "--mode"):
+            mode = next(args, "")
+        elif word.startswith("--mode="):
+            mode = word.partition("=")[2]
+        elif word in _VALUED_OPTIONS:
+            next(args, None)
+        elif word in ("--recursive", "--directory"):
+            recursive = recursive or word == "--recursive"
+            directory = directory or word == "--directory"
+        elif word.startswith("-") and len(word) > 1 and not word.startswith("--"):
+            recursive = recursive or "R" in word
+            directory = directory or "d" in word
+        else:
+            operands.append(word)
+    if program == "install" and not directory:
+        return False, None
+    if program == "chmod":
+        mode = operands.pop(0) if operands else ""
+    elif program == "install" and mode is None:
+        mode = "755"
+    above = recursive and program == "chmod"
+
+    def reaches(arg: str) -> bool:
+        path = posixpath.normpath(arg)
+        return path == _STORE_DIR or (above and _STORE_DIR.startswith(path.rstrip("/") + "/"))
+
+    if not any(reaches(a) for a in operands):
+        return False, None
+    return program != "chmod", mode
 
 
 def _store_dir_mode_faults(text: str) -> list[str]:
     """Why the store directory would not end owner-only; empty when it does.
 
-    Every RUN that makes the directory must chmod it 0700 later in that same RUN, and no chmod
-    anywhere may give it another mode.
+    Every RUN that makes the directory must make it 0700 there or later in that same RUN, and no
+    command anywhere may give it another mode.
     """
     faults: list[str] = []
     made = False
     for line in _instructions(text):
         commands = _run_commands(line)
-        for i, c in enumerate(commands):
-            if re.match(r"mkdir\s", c) and _names_store_dir(c.split()):
+        if commands and _HEREDOC.search(line):
+            faults.append(f"{line!r} is a heredoc RUN this check cannot read")
+            continue
+        ops = [_store_dir_op(c) for c in commands]
+        for i, (makes, mode) in enumerate(ops):
+            if makes:
                 made = True
-                if not any(_store_dir_chmod_mode(d) in _OWNER_ONLY for d in commands[i + 1 :]):
-                    faults.append(f"{line!r} makes {_STORE_DIR} without `chmod 0700` after it")
-            mode = _store_dir_chmod_mode(c)
-            if mode is not None and mode not in _OWNER_ONLY:
-                faults.append(f"{c!r} gives {_STORE_DIR} a mode other than 0700")
+                if not any(m is not None and _is_owner_only(m) for _, m in ops[i:]):
+                    faults.append(f"{line!r} makes {_STORE_DIR} without making it 0700 after")
+            if mode is not None and not _is_owner_only(mode):
+                faults.append(f"{commands[i]!r} gives {_STORE_DIR} a mode other than 0700")
     if not made:
         faults.append(f"no RUN makes {_STORE_DIR}, so this check examined nothing")
     return faults
+
+
+def _store_paths(text: str) -> list[str]:
+    """Every value an ENV instruction gives MEFOR_STORE_PATH; a comment is not an instruction."""
+    return [
+        m.group(1).strip("\"'")
+        for i in _instructions(text)
+        if re.match(r"ENV\s", i, re.IGNORECASE)
+        for m in re.finditer(r"(?:^|\s)MEFOR_STORE_PATH=(\S+)", i[3:])
+    ]
 
 
 def _with_chmod(mode: str | None) -> str:
@@ -399,12 +543,35 @@ def test_the_store_dir_predicate_fires_on_the_pre_fix_shape_and_its_evasions() -
     assert _store_dir_mode_faults("RUN mkdir -p /config\n") == [
         f"no RUN makes {_STORE_DIR}, so this check examined nothing"
     ]
+    # Widened through a quoted path, a full program path, a trailing `/.`, a recursive chmod of a
+    # directory above it, `install -d` with and without -m, and a heredoc RUN.
+    for wider in (
+        f'chmod 0755 "{_STORE_DIR}"',
+        f"/bin/chmod 755 {_STORE_DIR}",
+        f"chmod 755 {_STORE_DIR}/.",
+        "chmod -R 755 /var/lib",
+        f"install -d -m 0755 {_STORE_DIR}",
+        f"install -d {_STORE_DIR}",
+    ):
+        faults = _store_dir_mode_faults(fixed + f"RUN {wider}\n")
+        assert any("a mode other than 0700" in f for f in faults), (wider, faults)
+    assert len(_store_dir_mode_faults(fixed + f"RUN <<EOT\nchmod 0755 {_STORE_DIR}\nEOT\n")) == 1
+    # Not widened: a chmod of a sibling path, and a recursive chmod below it.
+    for narrower in (f"chmod 0755 {_STORE_DIR}x", f"chmod -R 0750 {_STORE_DIR}/out"):
+        assert _store_dir_mode_faults(fixed + f"RUN {narrower}\n") == [], narrower
+    # Made owner-only by the command that makes it.
+    assert _store_dir_mode_faults(f"RUN mkdir -m 0700 -p {_STORE_DIR}\n") == []
+    assert _store_dir_mode_faults(f"RUN install -d -o 10001 -m 700 {_STORE_DIR}\n") == []
+    # The store path is read from the ENV instruction, never from a comment.
+    moved = f"# MEFOR_STORE_PATH={_STORE_DIR}/x.db\nENV A=1 \\\n    MEFOR_STORE_PATH=/data/x.db\n"
+    assert _store_paths(moved) == ["/data/x.db"]
 
 
 def test_the_store_directory_is_owner_only() -> None:
     text = _DOCKERFILE.read_text(encoding="utf-8")
-    assert f"MEFOR_STORE_PATH={_STORE_DIR}/" in text, (
-        f"the image no longer keeps its store under {_STORE_DIR}; move this test with it"
+    stores = _store_paths(text)
+    assert stores and all(posixpath.dirname(p) == _STORE_DIR for p in stores), (
+        f"the image keeps its store at {stores}, not under {_STORE_DIR}; move this test with it"
     )
     faults = _store_dir_mode_faults(text)
     assert not faults, f"{faults}: the store directory must stay owner-only (BACKLOG #6181)"
