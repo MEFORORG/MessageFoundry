@@ -1869,7 +1869,30 @@ def test_a_row_that_does_not_read_as_one_status_names_the_ledger_remedy(
     assert ("U+1F7E5" in r["why"]) == (UNKNOWN in lead), r
     proc = adjudicate(repo)
     assert proc.returncode == 0, proc.stderr
-    assert "abandon" not in proc.stdout and "read open" not in proc.stdout, proc.stdout
+    assert "abandon" not in proc.stdout and "key(s) that read" not in proc.stdout, proc.stdout
+
+
+def test_a_branch_with_both_kinds_of_hold_offers_the_decision_for_the_plain_open_key_alone(
+    repo: Path, tmp_path: Path
+) -> None:
+    """MUST TRIP: keys 88 (no status) and 89 (a closed symbol beside the open one) were listed
+    under the land-or-abandon decision with key 87."""
+    backlog(
+        repo,
+        f"## 87. T\n\n> {PRIORITIZED} open\n\nb\n\n## 88. T\n\nplain prose\n\n"
+        f"## 89. T\n\n> {PRIORITIZED} open\n> {SHIPPED}\n\nb\n",
+    )
+    unmerged_branch(repo, "seat")
+    for key in ("87", "88", "89"):
+        write_claim(repo, key, tmp_path / "gone", "seat")
+    proc = adjudicate(repo)
+    assert proc.returncode == 0, proc.stderr
+    assert "for the 1 key(s) that read as one open status (87), one decision" in proc.stdout, (
+        proc.stdout
+    )
+    assert proc.stdout.count("abandon") == 1, proc.stdout
+    assert proc.stdout.count("Correct the ledger row") == 2, proc.stdout
+    assert "opens with a closed status symbol" in proc.stdout, proc.stdout
 
 
 def test_an_open_row_with_a_landing_phrase_keeps_the_branch_decision(
@@ -1902,6 +1925,36 @@ def test_a_key_only_the_dropped_file_of_a_case_pair_holds_is_not_released(
     got = rows(repo)
     assert {k: v["verdict"] for k, v in got.items()} == {"7": "NO-ITEM", "8": "SUPERSEDED"}
     assert "BACKLOG-OLD.md" in got["7"]["why"] and "Rename" in got["7"]["why"], got["7"]
+
+
+def test_of_three_files_differing_only_in_case_only_the_last_may_release(
+    repo: Path, tmp_path: Path
+) -> None:
+    """MUST TRIP: key 7 stands in both dropped files, and the report names both. Control: key 6,
+    OPEN in a dropped file, is still held, and key 8, in the last file, still supersedes."""
+    backlog(repo, f"## 9. Nine\n\n> {PRIORITIZED} open\n\nbody\n")
+    seven = f"# F\n\n## 7. T\n\n> {SHIPPED} S\n\nb\n"
+    _commit_blobs(
+        repo,
+        {
+            "docs/archive/backlog/BACKLOG-OLD.md": seven,
+            "docs/archive/backlog/BACKLOG-Old.md": (
+                f"{seven}\n## 6. T\n\n> {PRIORITIZED} reopened\n\nb\n"
+            ),
+            "docs/archive/backlog/BACKLOG-old.md": f"# N\n\n## 8. T\n\n> {SHIPPED} S\n\nb\n",
+        },
+    )
+    for key in ("6", "7", "8"):
+        write_claim(repo, key, tmp_path / "gone", "seat")
+    got = rows(repo)
+    assert {k: v["verdict"] for k, v in got.items()} == {
+        "6": "BLOCKING",
+        "7": "NO-ITEM",
+        "8": "SUPERSEDED",
+    }
+    why = got["7"]["why"]
+    assert "BACKLOG-OLD.md" in why and "BACKLOG-Old.md" in why, why
+    assert "BACKLOG-old.md" not in why and " only in " not in why.split("Rename")[0], why
 
 
 def _ps_codepoints(line_marker: str) -> set[str]:

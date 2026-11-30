@@ -857,7 +857,7 @@ foreach ($f in $files) {
     if (-not $holding.Count -and -not @($rawBlocks | Where-Object { $namingFiles.Contains($_.File) }).Count) {
         $rows += [pscustomobject]@{ key = $k; holder = $holder; branch = $branch; note = $note
             item = ""; banner = ""; citations = $cites; verdict = "NO-ITEM"
-            why = "'$k' stands on $ledgerAt only in $($rawBlocks[0].File), and another backlog file there has the same name apart from case, so this tool does not release on it. Rename one of the two files in the ledger, then adjudicate again" }
+            why = "'$k' stands on $ledgerAt in $((@($rawBlocks | ForEach-Object File) | Select-Object -Unique) -join ', '), and another backlog file there has the same name apart from case, so this tool does not release on it. Rename files in the ledger so no two names differ only in case, then adjudicate again" }
     }
     elseif (-not $holding.Count) {
         $bannerState = $judged[0].State; $bannerWhy = $judged[0].Why
@@ -919,7 +919,7 @@ foreach ($f in $files) {
             $cause = if ($holding.Count -lt $judged.Count) {
                 "its copies or readings disagree (" + ($perFile -join '; ') + "), and a release needs every one to protect the item"
             } elseif (-not $unknownCopy.Count) {
-                "not every copy and reading carries exactly one status in a line this tool counts (" + ($perFile -join '; ') + ")"
+                "in at least one copy or reading, no banner line opens with an open status symbol, or one opens with a closed status symbol that does not release the item (" + ($perFile -join '; ') + ")"
             } else {
                 "a banner line opens with $($unknownCopy[0].Unknown), a symbol in Unicode's Other Symbol category outside this tool's status and decoration lists, which holds the item whatever else the banner says"
             }
@@ -999,7 +999,7 @@ $els = @($rows | Where-Object verdict -eq 'ELSEWHERE')
 
 Write-Host "SUPERSEDED  $($sup.Count)   -- origin/main already protects the item; the claim adds nothing and can go" -ForegroundColor Green
 Write-Host "BLOCKING    $($blk.Count)   -- not every copy of the item protects it on $ledgerRef, so the claim stays; each key below says what holds it" -ForegroundColor Yellow
-Write-Host "NO-ITEM     $($nit.Count)   -- key is outside the backlog namespace; this instrument does not reach it"
+Write-Host "NO-ITEM     $($nit.Count)   -- key names no item this instrument can release on; each key below says why"
 if ($oth.Count) { Write-Host "OTHER       $($oth.Count)   -- unreadable, or a half-finished removal prune-merged.ps1 owns" }
 if ($hld.Count) { Write-Host "HELD        $($hld.Count)   -- holder exists; not adjudicated" }
 if ($els.Count) { Write-Host "ELSEWHERE   $($els.Count)   -- held on another machine; not checkable here, not adjudicated" }
@@ -1044,7 +1044,7 @@ if ($blk.Count) {
             Write-Host ("      one decision for the branch -- land it, or abandon it and release all {0}." -f $grp.Count)
         }
         elseif ($open.Count) {
-            Write-Host ("      for the {0} key(s) that read OPEN ({1}), one decision for the branch -- land it, or abandon it and release them; the others wait on their ledger row." -f $open.Count, ($open -join ', '))
+            Write-Host ("      for the {0} key(s) that read as one open status ({1}), one decision for the branch -- land it, or abandon it and release them; the others wait on their ledger row." -f $open.Count, ($open -join ', '))
         }
         else { Write-Host "      no branch decision until each ledger row above is corrected." }
         Write-Host ""

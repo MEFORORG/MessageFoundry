@@ -1154,16 +1154,17 @@ other verdict is a question the instrument could not close, not a finding that t
 
 - **BLOCKING** means that not every copy of the item protects it on `origin/main`, so the claim stays.
   Each key prints its own state, file and copies. Where every copy reads as one open status,
-  nothing protects the item, and the branch needs one *land it or abandon it* decision. Those keys
-  are **grouped by branch**: one call cleared nine keys at once on the day this was written. A
-  claim that records no branch has no such decision, so those keys are listed one by one. Any
-  other held key names its cause. Correct its ledger row and adjudicate again before any branch
+  nothing protects the item, and the branch needs one *land it or abandon it* decision for those
+  keys. Held keys are **grouped by branch**: one call cleared nine keys at once on the day this was
+  written. A claim that records no branch has no such decision, so those keys are listed one by
+  one. Any other held key names its cause. Correct its ledger row and adjudicate again before any branch
   decision: the item may already be built.
 - **NO-ITEM** — the key is outside the backlog namespace (`ha-recheck-inc145`, `usage-forecast` on
   the live registry). The instrument does not reach it. That is not a finding about the work.
-  A key also reads NO-ITEM where its only copies would release it but stand in a backlog file that
-  `origin/main`'s script skipped, because another file has the same name apart from case. The
-  report names the file. Rename one of the two.
+  A key also reads NO-ITEM where its copies would release it, but none stands, under the number as
+  the claim spells it, in a file that may release a key. Of files whose names differ only in case,
+  only the last one in git's order that holds an item heading may. The report names the file.
+  Rename files so no two names differ only in case.
 - **STRANDED-REGISTERED** — half a removal. `prune-merged.ps1` owns it and releases as it removes.
 - **UNREADABLE** — `claim_check.py` reads a malformed claim as *unclaimed*, so the key is already
   ungated. Deleting the file would hide that rather than fix it.
