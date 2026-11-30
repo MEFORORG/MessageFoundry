@@ -143,6 +143,21 @@ def test_failed_and_error_lines_are_parsed_once_each_with_their_parameters() -> 
     ]
 
 
+def test_a_quiet_runs_bare_stats_line_closes_the_summary() -> None:
+    log = _raw(
+        "=========================== short test summary info ============================",
+        f"FAILED {_FLAKY} - slow",
+        "1 failed, 900 passed in 312.04s (0:05:12)",
+        "FAILED tests/test_later_step.py::test_z - printed by a later step",
+    )
+    assert mod.parse_failed_ids(log) == [_FLAKY]
+
+
+def test_a_quoted_crash_line_is_not_a_crash() -> None:
+    quoted = "    \"worker 'gw3' crashed while running 'tests/test_w.py::test_crash[a]'\","
+    assert mod.parse_failed_ids(_raw(quoted)) == []
+
+
 def test_group_key_strips_the_parameter_suffix() -> None:
     assert mod.group_key("tests/test_x.py::test_p[a-1]") == ("tests/test_x.py::test_p", "[a-1]")
     assert mod.group_key(_FLAKY) == (_FLAKY, "")
@@ -162,6 +177,31 @@ def test_a_red_run_with_only_a_cancelled_leg_is_keyed_by_that_leg() -> None:
     timed_out["steps"] = [{"name": "Tests (pytest)", "conclusion": "cancelled"}]
     found = mod.failures_for_run(_run(1), [_GATE, timed_out], {1: None}, frozenset())
     assert [f.key for f in found] == ["[no test id] Tests (pytest) (job cancelled)"]
+
+
+def test_a_cancelled_leg_beside_a_failed_leg_is_kept() -> None:
+    failed = _job(1, "test shard 1 (ubuntu-latest, py3.14)")
+    hung = _job(2, "test shard 3 (ubuntu-latest, py3.14)") | {"conclusion": "cancelled"}
+    assert mod.blamed_jobs([failed, hung, _GATE]) == [failed, hung]
+
+
+def test_a_row_with_no_test_id_is_never_untouched() -> None:
+    source = FakeSource(
+        [_run(1, pr=1), _run(2, pr=2)],
+        {1: [_job(10, "ide build", "Compile")], 2: [_job(20, "ide build", "Compile")]},
+        {10: _raw("error"), 20: _raw("error")},
+        {},
+    )
+    census = mod.run_census(source, "x", frozenset())
+    (row,) = census.rows
+    assert (row.failures, row.untouched, row.candidate) == (2, 0, False)
+
+
+def test_a_failed_pytest_step_naming_no_test_is_warned() -> None:
+    source = FakeSource([_run(1)], {1: [_job(10, "test")]}, {10: _raw("killed")}, {})
+    census = mod.run_census(source, "x", frozenset())
+    assert census.counts.pytest_unparsed == 1
+    assert "1 failed pytest step(s) had a readable log naming no test" in mod.render(census, 10)
 
 
 def test_a_red_run_with_only_the_rollup_failed_is_still_a_row() -> None:
@@ -279,14 +319,17 @@ def test_counts_rate_and_excluded_runs() -> None:
         _run(4, event="push", conclusion="success"),
         _run(5, event="push", branch="feature/x"),  # a push off main is not counted
         _run(6, event="schedule", conclusion="success", branch="main"),
+        _run(7, pr=103, conclusion="startup_failure"),
     ]
     census = _census(runs)
-    assert census.counts.total == {"merge_group": 3, "push": 1, "schedule": 1}
+    assert census.counts.total == {"merge_group": 4, "push": 1, "schedule": 1}
     assert census.counts.failed == {"merge_group": 1}
     assert census.counts.cancelled == {"merge_group": 1}
+    assert census.counts.other == {"merge_group": 1}
     assert census.counts.rate == pytest.approx(1 / 4)
     text = mod.render(census, 10)
-    assert "failure rate 25.0% of succeeded+failed" in text
+    assert "other 1" in text
+    assert "red-run rate 25.0% of succeeded+failed" in text
     assert mod.ATTRIBUTION_RULE in text
 
 
@@ -327,6 +370,17 @@ def test_the_quarantine_is_read_as_the_tests_own_reader_reads_it() -> None:
     from tests import _timing_quarantine
 
     assert mod.load_quarantine() == _timing_quarantine.node_ids()
+
+
+def test_the_stdlib_fallback_reads_the_documented_format() -> None:
+    text = "﻿# comment\n\ntests/test_a.py::test_x  reason #1\r\n  tests/test_b.py::K::m  #2\n"
+    assert mod.fallback_quarantine_ids(text) == {"tests/test_a.py::test_x", "tests/test_b.py::K::m"}
+
+
+def test_a_bad_since_is_a_usage_error() -> None:
+    with pytest.raises(SystemExit) as exited:
+        mod.main(["--since", "7D"], source=FakeSource([], {}, {}, {}))
+    assert exited.value.code == 2
 
 
 # --- the live source, with gh replaced --------------------------------------------------------
@@ -383,9 +437,23 @@ def test_the_change_is_a_compare_in_the_queue_and_a_commit_otherwise_read_once()
     assert gh.calls == [f"repos/o/r/compare/main...{'d' * 40}", f"repos/o/r/commits/{'e' * 40}"]
 
 
+def test_jobs_are_paged_to_their_total() -> None:
+    class Paged(FakeGh):
+        def _call(self, path: str, *, raw: bool = False) -> object:
+            self.calls.append(path)
+            jobs = [{"id": n} for n in range(100)] if path.endswith("page=1") else [{"id": 100}]
+            return {"total_count": 101, "jobs": jobs}
+
+    gh = Paged({})
+    assert len(gh.jobs(1)) == 101
+    assert len(gh.calls) == 2
+
+
 def test_a_cut_off_or_unreadable_change_reads_as_unknown() -> None:
     full = {"files": [{"filename": f"f{n}.py"} for n in range(mod.FILES_PAGE_CAP)]}
     assert FakeGh({"repos/o/r/commits/": full}).changed_files(_run(1, event="push")) is None
+    behind = {"status": "behind", "files": []}
+    assert FakeGh({"repos/o/r/compare/": behind}).changed_files(_run(1)) is None
     broken = FakeGh({"repos/o/r/commits/": RuntimeError("rate limited")})
     assert broken.changed_files(_run(1, event="push")) is None
     assert FakeGh({"repos/o/r/actions/jobs/": RuntimeError("410")}).log(5) is None

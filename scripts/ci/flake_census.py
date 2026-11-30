@@ -22,11 +22,12 @@ job's own record, so a failure is tied to the job that ran it. ``ci.yml`` also u
 artifacts, but their names carry the shard and runner, not the job name, so tying one to a job would
 take a name heuristic; and a step killed by its timeout writes no junit at all.
 
-A FAILED RUN ALWAYS LEAVES A ROW. A failed job with no test id is keyed by its first failing step,
-for example a step-margin watchdog or an IDE build, and a job whose log could not be read says so. A
-red run with no failed leg at all, the shape a job-level timeout leaves (the leg concludes
-``cancelled`` and the roll-up fails on it), is keyed by its cancelled legs, or failing that by the
-roll-up, the fallback ``report_ci_red.blame_job`` also takes.
+A FAILED JOB WITH NO TEST ID IS KEPT, NOT DROPPED. It is keyed by its first failing step, for
+example a step-margin watchdog or an IDE build, and a job whose log could not be read says so. Such a
+row is never counted as untouched, because it was never attributed. A cancelled leg in a red run is
+read too: every ci.yml matrix sets ``fail-fast: false``, so it is a job-level timeout, a hang. A red
+run with neither is keyed by the roll-up, the fallback ``report_ci_red.blame_job`` also takes. A red
+run whose jobs list is empty still leaves no row; the header's run counts still include it.
 
 THE ATTRIBUTION RULE, printed with every report. A failure is TOUCHED when the failing test's own
 file is among the files the run's change touched, and UNTOUCHED otherwise. Code the test covers is
@@ -42,8 +43,8 @@ because the web console suite runs with its own rootdir and reports ``tests/...`
     request and any queued ahead of it that have not landed. It is read at query time against the
     base's CURRENT tip, so a pull request queued ahead that has since landed is not counted.
 
-  Where the change's file list could not be read, or came back at the API's 300-file page limit, the
-  failure is counted as touched, so a failed or partial lookup never makes a test look like a flake.
+  Where the change's file list could not be read, came back empty, or came back at the API's
+  300-file page limit, the failure is counted as touched, so a failed or partial lookup never makes a test look like a flake.
   The header prints how many runs that happened to.
 
 A CANDIDATE is a test that failed UNTOUCHED on at least two distinct changes in the window. A change
@@ -61,10 +62,16 @@ KNOWN LIMITS. At least these can still misread:
     ``first_seen`` before trusting it.
   * A run that failed and was re-run to green reads as succeeded: the runs API reports only the
     latest attempt, and earlier attempts are not read.
+  * Nothing checks that a candidate also PASSED between its failures, so a deterministic break no
+    change under test caused (a runner image, an expired fixture) reads like a flake.
+  * A ``push`` that lands several commits is attributed to its head commit's files only.
+  * A test that runs pytest and prints a nested run's summary block can still be misread.
 
-THE RATE. ``failed / (succeeded + failed)``, over the window's completed runs. A cancelled run is
-counted and printed but not in the denominator: a merge-queue ejection cancels its siblings, so a
-cancelled run is not a pass or a fail of its own.
+THE RATE is the red-run rate, ``failed / (succeeded + failed)``, over the window's completed runs on
+all three events, real regressions included. It is NOT a flake rate; the rows are what separate
+flake-shaped failures from the rest. A cancelled run is counted and printed but not in the
+denominator: a merge-queue ejection cancels its siblings, so a cancelled run is not a pass or a fail
+of its own. Any other conclusion is printed as ``other`` and is not read for failures.
 
 USAGE
     python scripts/ci/flake_census.py                     # last 7 days, gh's auth and current repo
@@ -73,7 +80,8 @@ USAGE
 
 EXIT
     0  the report was produced, whatever it found
-    2  a query for runs or jobs failed; nothing is printed as though it were the whole window
+    2  a query for runs or jobs failed, the quarantine list could not be read, or --since did not
+       parse; nothing is printed as though it were the whole window
 """
 
 from __future__ import annotations
@@ -84,18 +92,43 @@ import json
 import re
 import subprocess
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import ModuleType
 from typing import Protocol
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-from report_ci_red import _RED, _is_rollup  # noqa: E402
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _QUARANTINE_READER = _REPO_ROOT / "tests" / "_timing_quarantine.py"
 _QUARANTINE_FILE = _REPO_ROOT / "tests" / "timing_quarantine.txt"
+
+
+def _load(name: str, path: Path) -> ModuleType:
+    """Import a module by path, without putting its directory on ``sys.path``.
+
+    Raises whatever the module's own import raises.
+    """
+    loaded = sys.modules.get(name)
+    if loaded is not None:
+        return loaded
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    # A dataclass looks its module up in sys.modules while the module is still executing.
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+# ``scripts/`` is not a package, so the sibling reader is imported by path, as
+# clear_stale_ci_red.py does. Its red and roll-up rules are reused, so the two cannot disagree.
+_REPORT = _load("report_ci_red", Path(__file__).resolve().parent / "report_ci_red.py")
+_RED: str = _REPORT._RED
+_is_rollup: Callable[[str], bool] = _REPORT._is_rollup
+#: A step that runs pytest, by report_ci_red's suffix rule rather than a list of names.
+_PYTEST_STEP_SUFFIX: str = _REPORT._WORK_STEP_SUFFIX
 
 #: The workflow file this census reads, and the events it counts.
 WORKFLOW = "ci.yml"
@@ -130,7 +163,13 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _TIMESTAMP = re.compile(r"\A\d{4}-\d\d-\d\dT[0-9:.]+Z ")
 _SUMMARY_START = "short test summary info"
 _SUMMARY_LINE = re.compile(r"\A(?:FAILED|ERROR) (?P<node>\S+\.py::.+?)(?: - .*)?\Z")
-_CRASHED = re.compile(r"crashed while running '(?P<node>\S+\.py::[^']+)'")
+#: What closes the summary block: a ``=`` rule, ``-q``'s bare stats line (``1 failed, 2 passed in
+#: 1.6s``), or the Actions runner's own ``##[...]`` markers at the end of the step.
+_SUMMARY_END = re.compile(r"\A(?:=|##\[|\d+ (?:failed|passed|errors?|skipped|deselected|x\w+)\b)")
+#: xdist's own line, anchored at its start so a quoted copy (in a traceback, say) is not read.
+_CRASHED = re.compile(
+    r"\A(?:\[gw\d+\] [^']*)?worker 'gw\d+' crashed while running '(?P<node>\S+\.py::[^']+)'"
+)
 _SQUASH_SUBJECT = re.compile(r"\(#(?P<pr>\d+)\)\s*\Z")
 _MERGE_QUEUE_BASE = re.compile(r"\Agh-readonly-queue/(?P<base>.+)/pr-(?P<pr>\d+)-[0-9a-f]+\Z")
 
@@ -139,7 +178,7 @@ def parse_failed_ids(log: str) -> list[str]:
     """The failing node ids in a job log, in first-seen order, each once.
 
     ``FAILED``/``ERROR`` lines count only inside pytest's short test summary block, which runs from
-    its ``short test summary info`` banner to the next ``=`` rule. Once per job, because
+    a line that is its ``short test summary info`` banner to :data:`_SUMMARY_END`. Once per job, because
     ``scripts/ci/retry-native-crash.sh`` can run the suite twice in one step and a test that failed
     in both passes is still one failure of that job.
     """
@@ -147,10 +186,11 @@ def parse_failed_ids(log: str) -> list[str]:
     in_summary = False
     for raw in log.splitlines():
         line = _TIMESTAMP.sub("", _ANSI.sub("", raw)).strip()
-        if _SUMMARY_START in line:
+        # The banner is a rule line of its own; a line that merely mentions it is not one.
+        if line.startswith("=") and _SUMMARY_START in line:
             in_summary = True
             continue
-        if in_summary and line.startswith("="):
+        if in_summary and _SUMMARY_END.match(line):
             in_summary = False
         found = (_SUMMARY_LINE.match(line) if in_summary else None) or _CRASHED.search(line)
         if found:
@@ -202,9 +242,9 @@ def _bare(job: Mapping[str, object]) -> str:
 def blamed_jobs(jobs: Iterable[Mapping[str, object]]) -> list[Mapping[str, object]]:
     """The jobs a red run's failures are read from.
 
-    The failed legs that are neither a roll-up nor advisory. Where there are none, the cancelled
-    legs (a job-level timeout concludes ``cancelled``), and where there are none of those either,
-    the failed roll-up, so a red run is never left with no row.
+    The failed and the cancelled legs that are neither a roll-up nor advisory: every ci.yml matrix
+    sets ``fail-fast: false``, so inside a red run a cancelled leg is a job-level timeout, a hang,
+    not a sibling stopped by another leg's failure. Where there are none, the failed roll-up.
     """
     jobs = list(jobs)
 
@@ -214,13 +254,13 @@ def blamed_jobs(jobs: Iterable[Mapping[str, object]]) -> list[Mapping[str, objec
     legs = [
         j
         for j in jobs
-        if not _is_rollup(str(j.get("name") or "")) and _bare(j) not in _ADVISORY_JOBS
+        if conclusion(j) in (_RED, _CANCELLED)
+        and not _is_rollup(str(j.get("name") or ""))
+        and _bare(j) not in _ADVISORY_JOBS
     ]
-    for wanted in (_RED, _CANCELLED):
-        chosen = [j for j in legs if conclusion(j) == wanted]
-        if chosen:
-            return chosen
-    return [j for j in jobs if conclusion(j) == _RED and _is_rollup(str(j.get("name") or ""))]
+    return legs or [
+        j for j in jobs if conclusion(j) == _RED and _is_rollup(str(j.get("name") or ""))
+    ]
 
 
 def change_of(run: Mapping[str, object]) -> str:
@@ -339,7 +379,8 @@ def aggregate(failures: Iterable[Failure], quarantined: frozenset[str]) -> list[
         row = rows.setdefault(f.key, Row(key=f.key, has_test_id=f.has_test_id))
         row.failures += 1
         row.changes.add(f.change)
-        if not f.touched:
+        # A row with no test id was never attributed, so it is never counted as untouched.
+        if f.has_test_id and not f.touched:
             row.untouched += 1
             row.untouched_changes.add(f.change)
         row.legs.add(f.job)
@@ -362,17 +403,21 @@ class Counts:
     failed: dict[str, int] = field(default_factory=dict)
     succeeded: dict[str, int] = field(default_factory=dict)
     cancelled: dict[str, int] = field(default_factory=dict)
+    #: Any other conclusion (``timed_out``, ``startup_failure``, ...): counted, shown, not in the
+    #: rate, and not read for failures.
+    other: dict[str, int] = field(default_factory=dict)
     #: Red runs that named a test but whose change could not be read, so all read touched.
     change_unread: int = 0
+    #: Failed ``(pytest)`` steps whose readable log named no test: the parser's positive floor.
+    pytest_unparsed: int = 0
 
     def add(self, run: Mapping[str, object]) -> None:
         event = str(run.get("event") or "")
         conclusion = str(run.get("conclusion") or "").lower()
         self.total[event] = self.total.get(event, 0) + 1
         bucket = {_RED: self.failed, "success": self.succeeded, _CANCELLED: self.cancelled}
-        if conclusion in bucket:
-            target = bucket[conclusion]
-            target[event] = target.get(event, 0) + 1
+        target = bucket.get(conclusion, self.other)
+        target[event] = target.get(event, 0) + 1
 
     @property
     def rate(self) -> float | None:
@@ -396,25 +441,24 @@ def load_quarantine() -> frozenset[str]:
     documented format, one node id per non-comment line followed by a reason, so a stdlib-only run
     still reads it; any other failure of the reader propagates rather than switching parsers.
     """
-    spec = importlib.util.spec_from_file_location("_timing_quarantine", _QUARANTINE_READER)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load {_QUARANTINE_READER}")
-    module = importlib.util.module_from_spec(spec)
-    # A dataclass looks its module up in sys.modules while the module is still executing.
-    sys.modules.setdefault(spec.name, module)
     try:
-        spec.loader.exec_module(module)
+        module = _load("_timing_quarantine", _QUARANTINE_READER)
     except ModuleNotFoundError as exc:
         if exc.name != "pytest":
             raise
-        text = _QUARANTINE_FILE.read_text(encoding="utf-8")
-        return frozenset(
-            line.split()[0]
-            for line in (raw.strip() for raw in text.splitlines())
-            if line and not line.startswith("#")
-        )
+        sys.modules.pop("_timing_quarantine", None)
+        return fallback_quarantine_ids(_QUARANTINE_FILE.read_text(encoding="utf-8"))
     ids: frozenset[str] = module.node_ids()
     return ids
+
+
+def fallback_quarantine_ids(text: str) -> frozenset[str]:
+    """The node ids in the quarantine file's text: each non-blank, non-comment line's first word."""
+    return frozenset(
+        line.split()[0]
+        for line in (raw.strip() for raw in text.lstrip("﻿").splitlines())
+        if line and not line.startswith("#")
+    )
 
 
 class Source(Protocol):
@@ -475,9 +519,18 @@ class Gh:
         return list(found.values()), total
 
     def jobs(self, run_id: int) -> list[dict[str, object]]:
-        payload = self._call(f"repos/{self.slug}/actions/runs/{run_id}/jobs?per_page=100")
-        jobs = payload.get("jobs") if isinstance(payload, dict) else None
-        return [j for j in jobs if isinstance(j, dict)] if isinstance(jobs, list) else []
+        found: list[dict[str, object]] = []
+        for page in range(1, API_RESULT_CAP // PAGE + 1):
+            payload = self._call(
+                f"repos/{self.slug}/actions/runs/{run_id}/jobs?per_page={PAGE}&page={page}"
+            )
+            batch = payload.get("jobs") if isinstance(payload, dict) else None
+            jobs = [j for j in batch if isinstance(j, dict)] if isinstance(batch, list) else []
+            found += jobs
+            total = payload.get("total_count") if isinstance(payload, dict) else None
+            if len(jobs) < PAGE or not isinstance(total, int) or len(found) >= total:
+                break
+        return found
 
     def log(self, job_id: int) -> str | None:
         try:
@@ -508,7 +561,9 @@ class Gh:
             print(f"flake census: change unreadable at {path} ({exc})", file=sys.stderr)
             return None
         files = payload.get("files") if isinstance(payload, dict) else None
-        if not isinstance(files, list) or len(files) >= FILES_PAGE_CAP:
+        # Empty (a compare whose head has since landed on the base reads `behind` with no files),
+        # or at the page cap: neither can say a file was NOT touched.
+        if not isinstance(files, list) or not files or len(files) >= FILES_PAGE_CAP:
             return None
         return frozenset(str(f.get("filename")) for f in files if isinstance(f, dict))
 
@@ -531,8 +586,10 @@ class Census:
                 "failed": self.counts.failed,
                 "succeeded": self.counts.succeeded,
                 "cancelled": self.counts.cancelled,
+                "other": self.counts.other,
                 "failure_rate": self.counts.rate,
                 "change_unread": self.counts.change_unread,
+                "pytest_unparsed": self.counts.pytest_unparsed,
             },
             "truncated": {k: {"returned": a, "total": b} for k, (a, b) in self.truncated.items()},
             "rows": [r.as_json() for r in self.rows],
@@ -560,7 +617,10 @@ def run_census(source: Source, since: str, quarantined: frozenset[str]) -> Censu
                 job_id = job.get("id")
                 if isinstance(job_id, int):
                     log = source.log(job_id)
-                    ids_by_job[job_id] = None if log is None else parse_failed_ids(log)
+                    ids = None if log is None else parse_failed_ids(log)
+                    ids_by_job[job_id] = ids
+                    if ids == [] and first_failed_step(job).endswith(_PYTEST_STEP_SUFFIX):
+                        counts.pytest_unparsed += 1
             # The change is read only when some log named a test: nothing else consults it.
             changed: frozenset[str] | None = frozenset()
             if any(ids_by_job.values()):
@@ -578,11 +638,17 @@ def render(census: Census, limit: int) -> str:
     lines = [
         f"flake census: {WORKFLOW} since {census.since}; runs {sum(c.total.values())} "
         f"(failed {sum(c.failed.values())}, succeeded {sum(c.succeeded.values())}, "
-        f"cancelled {sum(c.cancelled.values())}); failed/total by event: {per_event}; "
-        f"failure rate {rate} of succeeded+failed",
+        f"cancelled {sum(c.cancelled.values())}, other {sum(c.other.values())}); "
+        f"failed/total by event: {per_event}; red-run rate {rate} of succeeded+failed, all "
+        "events, regressions included (not a flake rate)",
         f"rule: {ATTRIBUTION_RULE}",
         f"rule: {CANDIDATE_RULE}",
     ]
+    if c.pytest_unparsed:
+        lines.append(
+            f"WARNING: {c.pytest_unparsed} failed pytest step(s) had a readable log naming no "
+            "test; the log format may have moved past the parser"
+        )
     if c.change_unread:
         lines.append(
             f"WARNING: {c.change_unread} red run(s) had an unreadable or possibly cut-off change; "
@@ -632,7 +698,15 @@ def main(argv: list[str] | None = None, source: Source | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         since = parse_since(args.since, datetime.now(UTC))
-        census = run_census(source or Gh(args.repo), since, load_quarantine())
+    except ValueError:
+        parser.error(f"--since {args.since!r} is neither <n>d, <n>h nor an ISO date")
+    try:
+        quarantined = load_quarantine()
+    except (RuntimeError, ValueError, OSError) as exc:
+        print(f"flake census: cannot read {_QUARANTINE_FILE.name} ({exc!r}).", file=sys.stderr)
+        return 2
+    try:
+        census = run_census(source or Gh(args.repo), since, quarantined)
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as exc:
         # Fail closed: a census missing part of its window must not print as the whole window.
         print(f"flake census: a query failed ({exc!r}); no report.", file=sys.stderr)
