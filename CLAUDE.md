@@ -611,9 +611,11 @@ Builder, a subagent included, still never waits and puts its question in its rep
   under record d20261130T205934217-adcecf, and binds exactly as if it still stood here. Its leads:
   - **The merge is the Lander's, and NO LABEL BLOCKS IT.**
   - **The Lander checks for PROOF THAT CODE REVIEW RAN on the change (owner ruling 2026-09-29, in session).**
+  - **The Lander may merge when none of the open findings changes behaviour or weakens a control, or the owner has ruled that each one that does may merge, once it has named each open finding on the PR.**
   - **Two kinds of behaviour change are the Lander's own, as class B: empower added classes 2 and 3 (owner instruction and delegation of 2026-11-28, in the Lander's chat; record d20261129T014004322-8bc82b).**
   - **A delegated decision counts as the owner's ruling (owner ruling 2026-10-22).**
   - **Ledger ruling R2 (owner-signed 2026-11-04, in session: *"Sign R1-R9"*) changes how the findings are filed, and the Lander reads it as setting when.**
+  - **Filing an open finding never holds the merge. A finding that goes to the owner holds the merge until the owner rules.**
 - **A PR's merge state is a join over clocks.** `mergeStateStatus` is the starting read, never the
   verdict, because it hides one blocking reason behind another. Gate on `mergeable == CONFLICTING`
   first: a PR that conflicts after its checks ran keeps them passing but stale. Korus

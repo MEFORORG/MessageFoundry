@@ -65,7 +65,7 @@ because one arrived.
 
 ## On arrival
 
-Read docs/roles/GOVERNANCE.md on arrival; it holds the merge and repair rules moved out of CLAUDE.md section 5.
+Read `docs/roles/GOVERNANCE.md` on arrival; it holds the merge and repair rules moved out of CLAUDE.md section 5.
 
 1. Read the korus `roles/COMMON.md`, then `roles/WATCHDOG.md`, at `origin/main`.
 2. Query the fleet wiki for your subject before you act. Cite any note you act on by id; after,

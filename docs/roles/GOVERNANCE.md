@@ -34,7 +34,8 @@ Read the moved text with these notes, which are not part of it:
   link shown as `docs/METHOD.md` targets `../METHOD.md` here, where `CLAUDE.md` targeted
   `docs/METHOD.md`. Its visible text did not change, and no other byte did (note added 2026-11-30).
 - Editing the moved text is a deliberate change: `tests/test_claude_md_governance_move.py` pins its
-  bytes, and a change to them must change that pin in the same commit.
+  bytes, and a change to them must change that pin in the same commit and correct this header,
+  which says the text was not reworded.
 
 ## Conflict resolution and auto-merge
 

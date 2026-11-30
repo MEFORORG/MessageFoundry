@@ -20,10 +20,10 @@ rulings 2026-09-21 and 2026-09-23). The row-status flip stays yours. History: `d
 
 - **Merge with no proof that code review ran** (owner, 2026-09-29). With a QA line or review tag
   you need not review the diff, but read what it found. None: send it to an `Agent` subagent that
-  runs the `code-review` skill at `xhigh`. Proof must cover the head you merge (GOVERNANCE.md).
+  runs the `code-review` skill at `xhigh`. Proof must cover the head you merge (`docs/roles/GOVERNANCE.md`).
 - **Arm auto-merge outside two cases** (owner ruling 2026-10-07): a `main` that requires the
   queue, or a repo with no queue. **Or arm without the safeguards** (Manager decision, same day):
-  the three steps in GOVERNANCE.md. A write-access push keeps it armed. korus `4c` still binds.
+  the three steps in `docs/roles/GOVERNANCE.md`. A write-access push keeps it armed. korus `4c` still binds.
 - **Decide which of two deliberate changes to an item survives.** That belongs to the authors, and
   korus `4c-quinquies` says the same, so both documents agree here.
 
@@ -55,7 +55,7 @@ A tick is a wakeup, not a message. Do not answer it, acknowledge it, or post a s
 
 ## On arrival
 
-Read docs/roles/GOVERNANCE.md on arrival; it holds the merge and repair rules moved out of CLAUDE.md section 5.
+Read `docs/roles/GOVERNANCE.md` on arrival; it holds the merge and repair rules moved out of CLAUDE.md section 5.
 
 1. Read `roles/COMMON.md`, then `roles/LANDER.md`, from korus at `origin/main`.
 2. Query the fleet wiki for your subject before you act. Cite any note you act on by id; after,

@@ -70,7 +70,7 @@ least-privilege spelling is the broken one, which is why it survives review.
 
 ## On arrival
 
-Read docs/roles/GOVERNANCE.md on arrival; it holds the merge and repair rules moved out of CLAUDE.md section 5.
+Read `docs/roles/GOVERNANCE.md` on arrival; it holds the merge and repair rules moved out of CLAUDE.md section 5.
 
 1. Read `COMMON.md`, then `MANAGER.md`, from korus at `origin/main` -- paths below.
 2. Query the fleet wiki for the owner's subject and each item before you brief it. Cite any note you

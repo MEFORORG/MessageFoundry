@@ -1052,7 +1052,8 @@ target was changed so it resolves from `docs/`.
 
 Read each block as `CLAUDE.md` at `436cf5c657`. There, *above*, *below*, *this bullet* and a bare
 section number mean `CLAUDE.md` and its sections, not this page. Where a block and `CLAUDE.md` now
-disagree, `CLAUDE.md` wins.
+disagree, `CLAUDE.md` wins; for a block about the merge bullet, which moved to
+`docs/roles/GOVERNANCE.md` on 2026-11-30, that file wins.
 
 ### Three Lander bullets, from section 5
 
@@ -1150,15 +1151,16 @@ These blocks moved out of `CLAUDE.md` section 5 on 2026-11-28, word for word, to
 the same change added for the empower added classes 2 to 4: the owner ruled on 2026-11-25 that section
 5 has no net growth (fleet wiki note 20261125T205648099Z-vstih0). Each is at least one of a correction notice, an earlier wording, a list item
 naming a retired rule, evidence for a rule, or a reading of a ruling that no longer binds; every
-rule it sat beside stays in `CLAUDE.md`.
+rule it sat beside stayed in `CLAUDE.md`, and some have since moved on, as below.
 Only the line breaks and indent were joined.
 
 Read each as `CLAUDE.md` at `7a5b150de6d`. There, *this rule*, *this paragraph*, *this read*, *this
 line*, *that sentence* and *the bold sentence* mean the passage the heading names, and *the next
 paragraph* means the one after it in `CLAUDE.md`. Where a block and `CLAUDE.md` now disagree,
-`CLAUDE.md` wins. Since 2026-11-30 the rules some of these blocks sat beside, at least the
-repair-Builder, Repair Manager transfer, auto-merge safeguard and merge-bullet ones, stand in
-`docs/roles/GOVERNANCE.md`, and for those blocks that file wins instead.
+`CLAUDE.md` wins. Since 2026-11-30 the rules six of these blocks sat beside stand in
+`docs/roles/GOVERNANCE.md`, and for those blocks that file wins instead: the blocks headed *After THE LANDER MAY RESOLVE A CONFLICT THAT TOUCHES CODE*, *End of the
+repair-Builder paragraph*, *End of the Repair Manager transfer paragraph*, the two merge-bullet
+blocks and *The Lander auto-merge safeguards*.
 
 ### After *THE LANDER MAY RESOLVE A CONFLICT THAT TOUCHES CODE*, in *The KORUS roster*
 

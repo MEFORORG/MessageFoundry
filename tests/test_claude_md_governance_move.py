@@ -74,30 +74,26 @@ def moved_blocks(governance: str) -> list[str]:
     return [m.group(2) for m in _BLOCK.finditer(governance)]
 
 
-def _line_starts(text: str) -> list[str]:
-    """Each line of ``text`` joined to the next two, list marker and whitespace folded.
-
-    A lead can wrap across lines, so a lead matches at a line where this string starts with it.
-    """
-    lines = text.splitlines()
-    out = []
-    for i in range(len(lines)):
-        if not lines[i].strip():
-            continue
-        joined = " ".join(lines[i : i + 3]).strip()
-        if joined.startswith("- "):
-            joined = joined[2:]
-        out.append(" ".join(joined.split()))
-    return out
+def _fold(text: str) -> str:
+    """Whitespace folded to single spaces, so wrapping and indent never decide a match."""
+    return " ".join(text.split())
 
 
 def _paragraph_leads(block: str) -> list[str]:
-    """The opening text of each paragraph in a moved block, list continuations and code skipped."""
+    """Every lead a stub must list: each paragraph's opening, and each bold span opening a line.
+
+    List continuations and indented code are skipped. A bold span opening a line inside a long
+    paragraph, such as the merge bullet's inner rulings, counts as a lead of its own.
+    """
     leads = []
     for para in re.split(r"\n\s*\n", block):
         if not para.strip() or re.match(r"\d+\. ", para) or para.startswith("    "):
             continue
-        leads.append(" ".join(" ".join(para.splitlines()[:3]).split()).removeprefix("- "))
+        lines = para.splitlines()
+        leads.append(_fold(" ".join(lines[:3])).removeprefix("- "))
+        for i, line in enumerate(lines[1:], 1):
+            if line.lstrip().startswith("**"):
+                leads.append(_fold(" ".join(lines[i : i + 3])))
     return leads
 
 
@@ -108,9 +104,9 @@ def mismatches(claude: str, governance: str) -> list[str]:
     if not entries:
         problems.append("CLAUDE.md carries no stub entries")
     blocks = moved_blocks(governance)
-    starts = [s for b in blocks for s in _line_starts(b)]
+    folded = _fold("\n".join(blocks))
     for entry in entries:
-        hits = sum(s.startswith(entry) for s in starts)
+        hits = folded.count(entry)
         if hits != 1:
             problems.append(f"stub lead found {hits} times in GOVERNANCE.md, not once: {entry}")
     for block in blocks:
@@ -133,8 +129,9 @@ def _as_originally_written(moved: str) -> str:
 def test_moved_text_is_byte_identical_to_the_original() -> None:
     moved = _as_originally_written("".join(moved_blocks(_read(GOVERNANCE))))
     assert hashlib.sha256(moved.encode("utf-8")).hexdigest() == MOVED_SHA256, (
-        "the moved text in docs/roles/GOVERNANCE.md changed; it moved verbatim, so an edit must "
-        "change MOVED_SHA256 in the same commit, deliberately"
+        "the moved text in docs/roles/GOVERNANCE.md changed. It moved verbatim, so an edit must "
+        "change MOVED_SHA256 in the same commit, deliberately, and must also correct GOVERNANCE.md's "
+        "header, which says the text was not reworded"
     )
 
 
@@ -144,17 +141,20 @@ def test_stubs_and_moved_text_index_each_other() -> None:
 
 
 def moved_lines_still_in(claude: str, blocks: list[str]) -> list[str]:
-    """Moved lines of at least ``_MIN_LINE`` characters that CLAUDE.md still carries.
+    """Moved sentences of at least ``_MIN_LINE`` characters that CLAUDE.md still carries.
 
-    Every long line is checked, not one per block, so a re-paste of any one paragraph is caught.
+    Both sides are whitespace-folded, so a re-paste of any paragraph is caught however it is
+    wrapped. A sentence that is part of a stub entry is the index itself, not a re-paste.
     """
-    claude_lines = {" ".join(ln.split()) for ln in claude.splitlines()}
+    in_claude = _fold(claude)
+    entries = stub_entries(claude)
     found = []
     for block in blocks:
-        for line in block.splitlines():
-            folded = " ".join(line.split())
-            if len(folded) >= _MIN_LINE and folded in claude_lines:
-                found.append(folded)
+        for sentence in _fold(block).split(". "):
+            if len(sentence) < _MIN_LINE or any(sentence in e for e in entries):
+                continue
+            if sentence in in_claude:
+                found.append(sentence)
     return found
 
 
@@ -167,10 +167,19 @@ def test_a_re_pasted_paragraph_fails_the_left_check() -> None:
     blocks = moved_blocks(_read(GOVERNANCE))
     paragraph = re.split(r"\n\s*\n", blocks[1])[1]
     pasted = _read(CLAUDE_MD) + "\n" + paragraph + "\n"
-    found = moved_lines_still_in(pasted, blocks)
-    assert found, "a re-pasted moved paragraph went unreported"
-    long_lines = [ln for ln in paragraph.splitlines() if len(" ".join(ln.split())) >= _MIN_LINE]
-    assert len(found) == len(long_lines)
+    assert moved_lines_still_in(pasted, blocks), "a re-pasted moved paragraph went unreported"
+    # Rewrapped to one line: the check must not depend on the original line breaks.
+    rewrapped = _read(CLAUDE_MD) + "\n" + _fold(paragraph) + "\n"
+    assert moved_lines_still_in(rewrapped, blocks), "a rewrapped re-paste went unreported"
+
+
+def test_an_inner_lead_dropped_from_a_stub_fails_the_check() -> None:
+    """Positive control: a bold ruling inside the merge bullet must keep its own stub entry."""
+    claude, governance = _read(CLAUDE_MD), _read(GOVERNANCE)
+    entry = "**A delegated decision counts as the owner's ruling (owner ruling 2026-10-22).**"
+    broken = claude.replace(f"  - {entry}\n", "")
+    assert broken != claude
+    assert any("has no CLAUDE.md stub entry" in p for p in mismatches(broken, governance))
 
 
 def test_a_lead_removed_from_governance_fails_the_check() -> None:
