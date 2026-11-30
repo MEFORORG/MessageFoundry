@@ -174,6 +174,7 @@ def _step_up_refusal(
     *,
     flow_id: str,
     claim: ContinuationClaim | None,
+    consumed: bool,
     error: str | None,
     status_code: int,
 ) -> HTMLResponse:
@@ -193,8 +194,22 @@ def _step_up_refusal(
     #8161 item 34). A registered target was staged only because it was issued to the session, so
     when it will not continue the page says its request is no longer open, rather than that the
     session never started it.
+
+    A return that consumed nothing (``consumed`` False: a state mismatch, a rate-limited return)
+    leaves the original flow staged, and its real return can still continue, so that page says
+    neither: it keeps the wording it had before item 34, which reads only whether the target is an
+    unlock page.
     """
     next_ = _step_up_target(return_to)
+    if not consumed:
+        return reauth_idp_response(
+            deps,
+            auth,
+            next_,
+            continues=is_unlock_action(next_),
+            error=error,
+            status_code=status_code,
+        )
     continues = flow_retry_continues(flow_id, claim, next_)
     return reauth_idp_response(
         deps,
@@ -235,6 +250,7 @@ def _step_up_landing(
             outcome.return_to,
             flow_id=flow_id,
             claim=claim,
+            consumed=outcome.flow_consumed,
             error=outcome.error,
             status_code=403,
         )
@@ -621,6 +637,7 @@ def register(app: FastAPI, deps: UiDeps) -> None:
                     staged.return_to,
                     flow_id=flow_id or "",
                     claim=None,
+                    consumed=False,
                     error=_TOO_MANY_ATTEMPTS,
                     status_code=429,
                 )

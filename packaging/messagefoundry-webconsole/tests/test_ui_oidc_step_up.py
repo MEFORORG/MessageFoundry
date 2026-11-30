@@ -1099,9 +1099,52 @@ async def test_the_refusal_page_says_whether_its_retry_continues(
             )
             assert refused.status_code == 403
             assert continuation_issued(session, _UNLOCK) is not lapsed
-        assert ("nothing will run" in refused.text) is lapsed
-        assert ("is no longer open" in refused.text) is lapsed
+        # A rate-limited return consumed nothing, so the flow can still return: no closure claim.
+        closed = lapsed and not rate_limited
+        assert ("nothing will run" in refused.text) is closed
+        assert ("is no longer open" in refused.text) is closed
         assert "not started by an action" not in refused.text
+
+
+@pytest.mark.parametrize("target", [_UNLOCK, _NEXT], ids=["bound-unlock", "auto-retry"])
+@pytest.mark.parametrize("how", ["state-mismatch", "rate-limited"])
+async def test_a_return_that_consumed_nothing_makes_no_closure_claim(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch, target: str, how: str
+) -> None:
+    """Vault BACKLOG #8161 item 34. A refused return that consumed nothing leaves the original flow
+    staged, and its real return can still continue, so the page must not say the request is no
+    longer open. It keeps the wording it had before item 34: for an unlock page, no warning at all.
+    The bound unlock page's held issue is lapsed here, so the claim would be the head's to make.
+    RED when: a forged or rate-limited return says the request is closed."""
+    from messagefoundry.auth.tokens import hash_token
+    from messagefoundry_webconsole import _auth
+
+    service = await _service(engine, _FakeLdap())
+    async with _client(engine, service) as c:
+        session = await _federated_sign_in(service, c, monkeypatch)
+        issue_continuation(c, target)
+        start = await (_start_unlock_step_up(c) if target == _UNLOCK else _start_step_up(c))
+        if target == _UNLOCK:
+            flow_id = _auth._FLOW_CLAIM_IDS[hash_token(session)][_UNLOCK]
+            held = _auth._FLOW_CLAIMS[flow_id]
+            assert held._entry is not None
+            held._entry = _auth._Entry(0.0, held._entry.unlock)  # its deadline has passed
+        c.cookies.delete("mf_session")
+        if how == "rate-limited":
+            monkeypatch.setattr(service, "allow_reauth_attempt", lambda *_a, **_k: False)
+            refused = await _callback(c, idp_url(start))
+            assert refused.status_code == 429, refused.text
+        else:
+            refused = await c.get(
+                "/ui/oidc/callback",
+                params={"error": "access_denied", "state": "forged"},
+                headers=_CROSS_SITE_NAV,
+                follow_redirects=False,
+            )
+            assert refused.status_code == 403, refused.text
+        assert "is no longer open" not in refused.text
+        if target == _UNLOCK:
+            assert "nothing will run" not in refused.text
 
 
 @pytest.mark.parametrize("issued_again", [True, False], ids=["issued-again", "spent"])
