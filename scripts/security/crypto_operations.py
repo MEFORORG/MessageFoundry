@@ -61,11 +61,17 @@ seen:
 * for the PowerShell arm: a ``<#`` inside a string or here-string that opens a line with it. The
   comment stripper cannot tell it from a real block comment and hides the lines up to the next
   ``#>``;
-* for the TypeScript/JavaScript arms: a line that STARTS with ``//``, ``*`` or ``/*`` and holds
-  code, inside a region the comment lexer (``js_lexer.py``) misreads. The per-line view skips such
-  a line, and a misread lexer blanks it. At least these misread a literal: regex-versus-division
-  decided from the previous token only (a TypeScript ``x! / y``, a ``)`` before a regex), a quoted
-  string ended at a newline, and a U+2028 or U+2029 inside a string, which is folded to a newline;
+* for the TypeScript/JavaScript arms: whether a call is CODE, inside a region the comment lexer
+  (``js_lexer.py``) misreads. Every line is scanned for finding, comment lines included, so such a
+  call is found; but on a line that STARTS with ``//``, ``*`` or ``/*``, where the per-line view
+  skips it and a misread lexer blanks it as a comment, it is marked ``(not code)`` like prose. It
+  must still be listed under its mark, and a weak draw still fails. What is lost is the verdict,
+  and on a line only that every-line scan reads, a suite or cipher-string word not right after a
+  quote, backtick, ``:`` or ``,``, which is how the bare words of comment prose are kept out. A
+  marked row listed for prose also hides a real call that gives the same token, as any row hides
+  a second call. At least these misread a literal: regex-versus-division decided
+  from the previous token only (a TypeScript ``x! / y``, a ``)`` before a regex), a quoted string
+  ended at a newline, and a U+2028 or U+2029 inside a string, which is folded to a newline;
 * for the TypeScript/JavaScript arms' per-token verdict (BACKLOG #5578): a lexer match is
   confirmed only where both scans behind ``js_lexer.strict_verdicts`` give it a verdict that
   confirms it, so a misread only one scan makes cannot confirm a mention. A misread both make, such as a quoted string

@@ -2544,8 +2544,10 @@ def find_violations(
     return undocumented, stale
 
 
-#: The suffix a TypeScript/JavaScript token takes when only the lexer view finds it and the lexer's
-#: verdict does not confirm it (BACKLOG #5578). :func:`_matches` states the rule.
+#: The suffix a TypeScript/JavaScript token takes when neither the per-line view nor the lexer's
+#: verdict confirms it (BACKLOG #5578): a lexer match the verdict reads as text, or a match on a
+#: line both views skip, such as comment prose. :func:`_matches` and :func:`_js_token_views` state
+#: the rules.
 NOT_CODE = " (not code)"
 #: The suffix a Python operation token takes when only the union-of-imports reading gives it and the
 #: scope-aware reading does not (BACKLOG #5578). See :func:`judge_tokens`.
@@ -2586,8 +2588,9 @@ def judge_map(
     }
 
 
-def _js_views(text: str) -> tuple[list[str], list[tuple[str, str]]]:
-    """The code of a TypeScript/JavaScript source, read two ways: ``(per-line view, lexer view)``.
+def _js_views(text: str) -> tuple[list[str], list[tuple[str, str]], list[str]]:
+    """The code of a TypeScript/JavaScript source, read two ways: ``(per-line view, lexer view,
+    every line)``, the last being the source unblanked, split at the JS line terminators only.
 
     1. The lexer view, :func:`js_lexer.classify_js`, which skips string, template and regex
        literals and blanks only real comments. Each line comes with the lexer's verdict on each of
@@ -2597,20 +2600,21 @@ def _js_views(text: str) -> tuple[list[str], list[tuple[str, str]]]:
     2. The per-line view this gate used before #5578: every line, split by ``splitlines``, that does
        not start with ``//``, ``*`` or ``/*``. A trailing comment stays on its line.
 
-    The arms FIND tokens in the union of the two. The lexer can misread a literal (the residual in
-    crypto_operations.py says how) and blank real code; the per-line view still scans every line it
-    scanned before. So the gate scans at least what it scanned before #5578: the per-line view is
-    unchanged, and only the lexer's input drops a leading BOM. The cost is false positives from both
-    views: the per-line view's old ones (a prose line inside a block comment that does not start
-    with ``*``), and the lexer's (a comment-shaped line inside a template literal, or a real comment
-    line kept after a literal misread). :func:`judge_tokens` marks the lexer's that its verdict
-    catches: a lexer match counts as confirmed only where :func:`_matches` accepts the verdict
-    :func:`js_lexer.strict_verdicts` gives it. A misread that fools both scans behind that verdict
-    still confirms a mention.
+    The third element is every line of the source unblanked, split at the JS line terminators
+    only. :func:`_js_token_views` FINDS tokens there and CONFIRMS them from the two views; THE
+    RESIDUAL in crypto_operations.py says why neither view decides what is found. The per-line
+    view is unchanged, and only the lexer's input drops a leading BOM. The per-line view's own
+    false positives are confirmed as before; at least these are: a prose line inside a block
+    comment that does not start with ``*``, a trailing comment on a code line, and a comment-led
+    line that ``splitlines`` splits at a character JS does not end a line at, such as a vertical
+    tab. :func:`judge_tokens` marks the lexer's that its verdict catches: a lexer match counts as
+    confirmed only where :func:`_matches` accepts the verdict :func:`js_lexer.strict_verdicts`
+    gives it. A misread that fools both scans behind that verdict still confirms a mention.
 
-    The shipped extension test ``ide/src/test/suite/extension-hardening.test.ts`` skips comment
-    lines too, for the same reason: ``cspNonce.ts`` NAMES ``Math.random`` in prose to explain why it
-    is unusable."""
+    The per-line view skips comment lines, as the shipped extension test
+    ``ide/src/test/suite/extension-hardening.test.ts`` does, so that a mention is not confirmed:
+    ``cspNonce.ts`` NAMES ``Math.random`` in prose to explain why it is unusable. That prose does
+    not spell the call, so no pattern matches it at all."""
     # The BOM is dropped for the lexer only, so a BOM-led ``/**`` opens its comment there; the
     # per-line view reads the text exactly as it did before #5578.
     folded = text.removeprefix("\ufeff")
@@ -2622,13 +2626,17 @@ def _js_views(text: str) -> tuple[list[str], list[tuple[str, str]]]:
     per_line = [
         line for line in text.splitlines() if not line.lstrip().startswith(("//", "*", "/*"))
     ]
-    return per_line, lexed
+    return per_line, lexed, folded.split("\n")
 
 
 #: The operation patterns whose match is a string literal's own text (a suite name, a cipher-string
 #: word), so the lexer verdict that confirms one is a literal opened on the same line. Every other
 #: pattern names a call or an option key, and is confirmed only where its first character is code.
 _LITERAL_PATTERNS = frozenset({"suite", "cipher_string"})
+#: What sits right before a suite or cipher-string word in code: a quote or backtick that opens the
+#: literal, or the ``:`` or ``,`` that joins it to the previous word. Whitespace is left out, so the
+#: bare words of comment prose do not count where only the every-line scan reads them.
+_LITERAL_LEADS = frozenset("'\"`:,")
 
 
 def _matches(
@@ -2646,27 +2654,38 @@ def _matches(
     ]
 
 
-#: One line's ``(found, confirmed)`` tokens, given the lexer's verdicts for it or ``None``.
-_LineTokens = Callable[[str, str | None], tuple[set[str], set[str]]]
+#: One line's ``(found, confirmed)`` tokens, given the lexer's verdicts for it or ``None``, and
+#: whether the line is read only by the every-line scan of :func:`_js_token_views`.
+_LineTokens = Callable[[str, str | None, bool], tuple[set[str], set[str]]]
 
 
 def _js_token_views(text: str, line_tokens: _LineTokens) -> tuple[set[str], set[str]]:
-    """``(found, verified)`` for one source: the tokens of both views, and the tokens of the
+    """``(found, verified)`` for one source: the tokens of every line, and the tokens of the
     per-line view plus the lexer matches :func:`_matches` confirms. :func:`judge_tokens` reads the
-    pair."""
-    per_line, lexed = _js_views(text)
-    main_view: set[str] = set()
+    pair (BACKLOG #5578).
+
+    ``found`` reads every line, comment lines included, so no line is skipped for finding; a token
+    no view confirms is marked ``(not code)``. A line the per-line view read as it stands gives the
+    same tokens, so it is not read twice."""
+    per_line, lexed, every_line = _js_views(text)
+    found: set[str] = set()
     for line in per_line:
-        main_view |= line_tokens(line, None)[0]
-    found, verified = set(main_view), set(main_view)
+        found |= line_tokens(line, None, False)[0]
+    verified = set(found)
     for line, verdicts in lexed:
-        line_found, line_confirmed = line_tokens(line, verdicts)
+        line_found, line_confirmed = line_tokens(line, verdicts, False)
         found |= line_found
         verified |= line_confirmed
+    scanned = set(per_line)
+    for line in every_line:
+        if line not in scanned:
+            found |= line_tokens(line, None, True)[0]
     return found, verified
 
 
-def _randomness_line_tokens(line: str, verdicts: str | None) -> tuple[set[str], set[str]]:
+def _randomness_line_tokens(
+    line: str, verdicts: str | None, every_line: bool = False
+) -> tuple[set[str], set[str]]:
     # Both tables are read at call time, so a test or self-test that patches either reaches here.
     found: set[str] = set()
     confirmed: set[str] = set()
@@ -2685,7 +2704,8 @@ def randomness_token_views(text: str) -> tuple[set[str], set[str]]:
 
 
 def randomness_tokens_in(text: str) -> set[str]:
-    """The randomness-source tokens (strong and weak) a non-Python source draws from."""
+    """The randomness-source tokens (strong and weak) found in a non-Python source: its draws, and
+    any comment that spells one (BACKLOG #5578)."""
     return randomness_token_views(text)[0]
 
 
@@ -2759,7 +2779,8 @@ def check_non_python_randomness(repo: Path) -> tuple[list[str], int]:
         weak = sorted(judge_tokens(tokens & weak_tokens, verified.get(path, ()), NOT_CODE))
         if weak:
             reword = (
-                ". A token marked (not code) is one the lexer reads as text, not code. A real call "
+                ". A token marked (not code) is one no view confirms as code: the lexer reads it "
+                "as text or as a comment, as it reads comment prose. A real call "
                 "can be marked too (THE RESIDUAL in crypto_operations.py says when), and it still "
                 "needs a strong source; only if it is prose, reword it so it does not spell the "
                 "call"
@@ -2959,8 +2980,8 @@ NON_PYTHON_OPERATION_INVENTORY: dict[str, frozenset[str]] = {
     # carry it. The DHE group floor is a literal, so `minDHSize[2048]` does. At least a changed
     # literal, an expression in its place, or a dropped key reds the gate (BACKLOG #300).
     # `ciphers` is the BACKLOG #300 suite pin; `TLS_12_SUITES` in that file says which suites and what holds them.
-    # The `ciphers` token names the constant the pin uses, `TLS_CIPHERS`. The seven `suite` tokens
-    # are the literals of `TLS_12_SUITES` and `TLS_13_SUITES`, so this row pins WHICH suites the file
+    # The `ciphers` token names the constant the pin uses, `TLS_CIPHERS`. The seven plain `suite`
+    # tokens are the literals of `TLS_12_SUITES` and `TLS_13_SUITES`, so this row pins WHICH suites the file
     # names (BACKLOG #2020): drop one, add a full suite name such as a CBC one, or add an expanding
     # cipher-string element such as `DEFAULT`, and the gate reds. What it still cannot see: ORDER
     # (tests/test_tls_default_suites.py pins it against the engine tuples); how `TLS_CIPHERS`
@@ -2980,6 +3001,11 @@ NON_PYTHON_OPERATION_INVENTORY: dict[str, frozenset[str]] = {
             "tls_context:suite[DHE-RSA-AES256-GCM-SHA384]",
             "tls_context:suite[TLS_AES_256_GCM_SHA384]",
             "tls_context:suite[TLS_CHACHA20_POLY1305_SHA256]",
+            # Prose, not code (BACKLOG #5578): doc comments that name, in backticks, two AES-128
+            # suites the pin leaves out. Every line is scanned for finding, so a comment that
+            # spells a suite as a literal is listed under its mark.
+            "tls_context:suite[ECDHE-ECDSA-AES128-GCM-SHA256] (not code)",
+            "tls_context:suite[TLS_AES_128_GCM_SHA256] (not code)",
         }
     ),
     # Not a TLS use: the extension test that PINS the floor and the suite list above, by asserting
@@ -2990,6 +3016,9 @@ NON_PYTHON_OPERATION_INVENTORY: dict[str, frozenset[str]] = {
             "tls_context:minVersion[TLSv1.2]",
             "tls_context:minDHSize[2048]",
             "tls_context:ciphers[=TLS_CIPHERS]",
+            # Prose, not code (BACKLOG #5578): the header comment names the never-shipped
+            # `rejectUnauthorized: false` control arm.
+            "tls_context:rejectUnauthorized (not code)",
         }
     ),
     # Not a TLS use the product makes: the extension test that measures the DHE group floor above
@@ -3029,15 +3058,21 @@ def _pattern_tokens(
     *,
     fold_case: bool,
     verdicts: str | None = None,
+    quoted_literals: bool = False,
 ) -> tuple[set[str], set[str]]:
     """``(found, confirmed)``: every ``class:name`` token the patterns find in one code line, as
     ``class:name[alg]`` when an ``alg`` group captured a literal and ``class:name[=ref]`` when a
     ``ref`` group captured a name, and of those the ones a match :func:`_matches` confirms gives.
-    Without ``verdicts`` the two are equal."""
+    Without ``verdicts`` the two are equal. With ``quoted_literals``, a suite or cipher-string
+    match counts only right after one of :data:`_LITERAL_LEADS` (BACKLOG #5578)."""
     found: set[str] = set()
     confirmed: set[str] = set()
     for name, (pattern, op_class) in patterns.items():
-        for match, ok in _matches(pattern, line, verdicts, in_literal=name in _LITERAL_PATTERNS):
+        literal = name in _LITERAL_PATTERNS
+        for match, ok in _matches(pattern, line, verdicts, in_literal=literal):
+            lead = line[match.start() - 1 : match.start()]
+            if quoted_literals and literal and lead not in _LITERAL_LEADS:
+                continue
             groups = match.groupdict()
             alg, ref = groups.get("alg"), groups.get("ref")
             if ref:
@@ -3062,8 +3097,16 @@ def _without_stray_cipher_strings(found: set[str]) -> set[str]:
     return {token for token in found if not token.startswith("tls_context:cipher_string[")}
 
 
-def _operation_line_tokens(line: str, verdicts: str | None) -> tuple[set[str], set[str]]:
-    return _pattern_tokens(line, NON_PYTHON_OPERATION_PATTERNS, fold_case=False, verdicts=verdicts)
+def _operation_line_tokens(
+    line: str, verdicts: str | None, every_line: bool = False
+) -> tuple[set[str], set[str]]:
+    return _pattern_tokens(
+        line,
+        NON_PYTHON_OPERATION_PATTERNS,
+        fold_case=False,
+        verdicts=verdicts,
+        quoted_literals=every_line,
+    )
 
 
 def non_python_operation_token_views(text: str) -> tuple[set[str], set[str]]:
@@ -3074,8 +3117,8 @@ def non_python_operation_token_views(text: str) -> tuple[set[str], set[str]]:
 
 
 def non_python_operation_tokens_in(text: str) -> set[str]:
-    """The ``class:token`` operations a TypeScript/JavaScript source performs, read from the same
-    two-view code as the randomness arm (:func:`_js_views`)."""
+    """The ``class:token`` operations found in a TypeScript/JavaScript source, any comment that
+    spells one included, read from the same lines as the randomness arm (:func:`_js_token_views`)."""
     return non_python_operation_token_views(text)[0]
 
 
@@ -3132,11 +3175,20 @@ _VERDICT_SELF_TEST_RANDOMNESS: dict[str, tuple[set[str], set[str]]] = {
     # read as an unclosed regex that would swallow the backtick (the second).
     "const t = `a\n * ${randomBytes(1)}\n`;\n": ({"randomBytes"}, set()),
     "const z = x! / y; const help = `\n * randomBytes(1)\n`;\n": ({"randomBytes"}, set()),
+    # Real code both views skip (in both dicts): :func:`_js_views` folds the U+2028 to a newline,
+    # so the lexer ends the string there and reads its ``/*`` as a comment, and the per-line view
+    # skips the *-led line. Found only because every line is. Unconfirmed is the misread, pinned
+    # so a dead every-line scan reds; a fix of the fold that confirms the call updates this entry.
+    'const n = f("a\u2028/* ")\n  * randomBytes(1);\n// */\n': ({"randomBytes"}, set()),
 }
 _VERDICT_SELF_TEST_OPERATIONS: dict[str, tuple[set[str], set[str]]] = {
     "const help = `\n * createHash('md5')\n`;\n": ({"hash:createHash[md5]"}, set()),
     "/* legacy */ createHash('md5')\n": ({"hash:createHash[md5]"}, {"hash:createHash[md5]"}),
     "const t = `a\n * ${createHash('md5')}\n`;\n": ({"hash:createHash[md5]"}, set()),
+    "const d = f(\"a\u2028/* \")\n  * createHash('md5');\n// */\n": (
+        {"hash:createHash[md5]"},
+        set(),
+    ),
     "const z = x! / y; const help = `\n * createHash('md5')\n`;\n": (
         {"hash:createHash[md5]"},
         set(),
