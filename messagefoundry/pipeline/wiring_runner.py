@@ -8835,6 +8835,10 @@ class RegistryRunner:
             stage,
             self.store,
             process_item=adapter,
+            # BACKLOG #4609: a row claimed behind its lane's head skips the G6 ceiling.
+            process_co_claimed=(
+                self._dispatch_co_claimed_ingress if stage is Stage.INGRESS else None
+            ),
             lane_provider=self._pooled_lane_provider(stage),
             per_lane_limit=per_lane_limit,
             claimers_per_stage=self._pooled_claimers_per_stage,
@@ -13045,7 +13049,11 @@ class RegistryRunner:
                         continue
                     return
                 for i, item in enumerate(items):
-                    outcome = await self._process_ingress_item(name, item)
+                    # BACKLOG #4609: only the head is judged against the G6 ceiling.
+                    process = (
+                        self._process_ingress_item if i == 0 else self._process_co_claimed_ingress
+                    )
+                    outcome = await process(name, item)
                     if outcome[0] is _ItemOutcome.STOPPED:
                         await self._release_tail_on_stop("router", name, claimed[i + 1 :])
                         return
@@ -13193,8 +13201,25 @@ class RegistryRunner:
         return True
 
     @_records_worker_death("router")
+    async def _process_co_claimed_ingress(
+        self, name: str, item: OutboxItem
+    ) -> tuple[_ItemOutcome, float | None]:
+        """Route an ingress row claimed behind its lane's head in one prefix claim, skipping the G6
+        ceiling (BACKLOG #4609).
+
+        A prefix claim (``fifo_claim_batch`` > 1) charges every row it takes an attempt. A process
+        crash leaves them all charged, and recovery (``reset_stale_inflight``) keeps the count. Every
+        row ahead of the crashing one committed before it ran, so the crashing row is the head of the
+        next claim; the rows behind it gained attempts by riding along, not by crashing. Judging them
+        against the ceiling would dead-letter them with the row that did. So the ceiling judges only
+        a claim's head, and a row that crashes is judged when it heads the claim after its crash."""
+        body: Callable[..., Awaitable[tuple[_ItemOutcome, float | None]]]
+        body = RegistryRunner._process_ingress_item.__wrapped__  # type: ignore[attr-defined]
+        return await body(self, name, item, judge_ceiling=False)
+
+    @_records_worker_death("router")
     async def _process_ingress_item(
-        self, name: str, item: OutboxItem, *, repass: int = 0
+        self, name: str, item: OutboxItem, *, repass: int = 0, judge_ceiling: bool = True
     ) -> tuple[_ItemOutcome, float | None]:
         """Route one claimed ingress row — the per-item body of :meth:`_router_worker`, extracted
         verbatim (ADR 0066, pure code motion) so the loop and the pooled dispatcher share it. Returns
@@ -13202,7 +13227,9 @@ class RegistryRunner:
         always ``None`` (``(PROCESSED, None)`` where the loop advanced, ``(STOPPED, None)`` on a missing
         inbound or the STOP internal-error policy — the body already ``mark_failed``'d / dead-lettered
         the head per policy). The per_lane loop reads only ``outcome[0]``. Store errors propagate to the
-        caller's backoff. ``repass`` counts restarts after a reload (:meth:`_ingress_row_restarts`)."""
+        caller's backoff. ``repass`` counts restarts after a reload (:meth:`_ingress_row_restarts`).
+        ``judge_ceiling`` is False for a row claimed behind its claim's head
+        (:meth:`_process_co_claimed_ingress`)."""
         registry = self.registry  # the graph `inline` below describes (BACKLOG #5707)
         ic = registry.inbound.get(name)
         if ic is None:
@@ -13223,7 +13250,7 @@ class RegistryRunner:
             )
             return _ItemOutcome.STOPPED, None
         inline = self._inline_ok.get(name, False)
-        if inline:
+        if inline and judge_ceiling:
             # ADR 0057 G6 — ingress-lane attempts ceiling. The fused inline path widens the
             # work under ONE re-runnable unit, so a deterministic process-crash (segfault/OOM,
             # no exception to catch) inside route_only/transform_one/handoff would re-pend +
@@ -13392,7 +13419,7 @@ class RegistryRunner:
             # is not read as a Router error. The undecorated body, so a worker death counts once.
             body: Callable[..., Awaitable[tuple[_ItemOutcome, float | None]]]
             body = RegistryRunner._process_ingress_item.__wrapped__  # type: ignore[attr-defined]
-            return await body(self, name, item, repass=repass + 1)
+            return await body(self, name, item, repass=repass + 1, judge_ceiling=judge_ceiling)
         # `inline and` is redundant with how `fused` is set; it keeps the fused commit visibly
         # gated on the inline cache (tests/test_crit2_inline_doc_drift.py reads that link).
         if inline and fused is not None:
@@ -15081,14 +15108,21 @@ class RegistryRunner:
     # (_ItemOutcome, retry_until) 2-tuple through _to_lane_result. Unused in per_lane mode (start()
     # never constructs a dispatcher there), so the default path never reaches them.
 
-    async def _dispatch_ingress(self, lane: str, item: OutboxItem) -> LaneItemResult:
+    async def _dispatch_ingress(
+        self, lane: str, item: OutboxItem, *, co_claimed: bool = False
+    ) -> LaneItemResult:
         if self._inbound_log_halted(lane):  # #122 claim gate, pooled half (BACKLOG #5704)
             return await self._refuse_log_halted(item)
-        result = _to_lane_result(await self._process_ingress_item(lane, item))
+        process = self._process_co_claimed_ingress if co_claimed else self._process_ingress_item
+        result = _to_lane_result(await process(lane, item))
         # D1: the per_lane ingress buildup check lived in the router-worker loop; re-add it here
         # (rate-limited) since pooled mode has no such loop.
         await self._pooled_maybe_buildup(lane, Stage.INGRESS.value)
         return result
+
+    async def _dispatch_co_claimed_ingress(self, lane: str, item: OutboxItem) -> LaneItemResult:
+        """The pooled ingress body for a row behind its lane's head (BACKLOG #4609)."""
+        return await self._dispatch_ingress(lane, item, co_claimed=True)
 
     async def _dispatch_routed(self, lane: str, item: OutboxItem) -> LaneItemResult:
         # Cleared first, so a leadership-loss STOP from the claim gate below is never read as a

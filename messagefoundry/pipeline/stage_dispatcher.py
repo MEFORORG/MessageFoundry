@@ -532,6 +532,7 @@ class StageDispatcher:
         process_item: _ProcessItem,
         lane_provider: Callable[[], set[str]],
         per_lane_limit: int,
+        process_co_claimed: _ProcessItem | None = None,
         claimers_per_stage: int = 1,
         sweep_interval: float = 0.25,
         claim_lane_chunk: int = 200,
@@ -566,6 +567,10 @@ class StageDispatcher:
         self._stage = stage
         self._store = store
         self._process_item = process_item
+        # The body for a row claimed behind its lane's head in one prefix claim (BACKLOG #4609). The
+        # claim charged that row an attempt it did not earn, so a body that judges an attempts
+        # ceiling must not judge it there. None runs every row through process_item.
+        self._process_co_claimed = process_co_claimed or process_item
         self._lane_provider = lane_provider
         # OUTBOUND/RESPONSE are hard-1 in the store (H2 atomicity); keep the caller's knob honest so the
         # claim's per-lane prefix and the serializer agree on batch size.
@@ -2085,7 +2090,8 @@ class StageDispatcher:
                     return self._infra_fault_outcome(
                         lane, items, i, _fresh_open_fault(item.open_fault)
                     )
-                result = await self._process_item(lane, item)
+                body = self._process_item if i == 0 else self._process_co_claimed
+                result = await body(lane, item)
                 if result.kind is LaneResultKind.RESOLVED:
                     continue
                 tail = [it.id for it in items[i + 1 :]]
