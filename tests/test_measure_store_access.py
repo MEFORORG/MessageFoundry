@@ -99,24 +99,30 @@ $Order = 'ProvisionFirst'
 def test_the_preflight_refuses_what_the_run_would_take_over(host: str, tmp_path: Path) -> None:
     data = tmp_path / "data"
     settings = tmp_path / "data-settings"
+    secrets = tmp_path / "data-secrets"
     script = (
         _lift(["Get-PreflightRefusal"])
         + f"""
 $data = {_psq(str(data))}
 $settings = {_psq(str(settings))}
+$secrets = {_psq(str(secrets))}
+$sib = @($settings, $secrets)
 $res = [ordered]@{{}}
-$res['clean'] = Get-PreflightRefusal -Path $data -SettingsPath $settings -Registration 'absent'
-$res['registered'] = Get-PreflightRefusal -Path $data -SettingsPath $settings -Registration 'registered'
-$res['marked'] = Get-PreflightRefusal -Path $data -SettingsPath $settings -Registration 'marked for deletion'
+$res['clean'] = Get-PreflightRefusal -Path $data -Siblings $sib -Registration 'absent'
+$res['registered'] = Get-PreflightRefusal -Path $data -Siblings $sib -Registration 'registered'
+$res['marked'] = Get-PreflightRefusal -Path $data -Siblings $sib -Registration 'marked for deletion'
 $root = [System.IO.Path]::GetPathRoot((Get-Location -PSProvider FileSystem).ProviderPath)
-$res['root'] = Get-PreflightRefusal -Path $root -SettingsPath ($settings + '-unused') -Registration 'absent'
+$res['root'] = Get-PreflightRefusal -Path $root -Siblings @(($settings + '-unused')) -Registration 'absent'
 New-Item -ItemType Directory -Path $data | Out-Null
 Set-Content -LiteralPath (Join-Path $data 'keep.txt') -Value 'keep'
-$res['data'] = Get-PreflightRefusal -Path $data -SettingsPath $settings -Registration 'absent'
+$res['data'] = Get-PreflightRefusal -Path $data -Siblings $sib -Registration 'absent'
 $res['data_kept'] = Test-Path -LiteralPath (Join-Path $data 'keep.txt')
 Remove-Item -LiteralPath $data -Recurse -Force
 New-Item -ItemType Directory -Path $settings | Out-Null
-$res['settings'] = Get-PreflightRefusal -Path $data -SettingsPath $settings -Registration 'absent'
+$res['settings'] = Get-PreflightRefusal -Path $data -Siblings $sib -Registration 'absent'
+Remove-Item -LiteralPath $settings -Recurse -Force
+New-Item -ItemType Directory -Path $secrets | Out-Null
+$res['secrets'] = Get-PreflightRefusal -Path $data -Siblings $sib -Registration 'absent'
 $res | ConvertTo-Json -Compress
 """
     )
@@ -124,7 +130,8 @@ $res | ConvertTo-Json -Compress
     assert res["clean"] == ""
     registered = str(res["registered"])
     assert "already registered" in registered and "MefW0Test" in registered
-    assert "uninstall-service.ps1" in registered and "-ServiceName" in registered
+    # The remedy names the service: uninstall-service.ps1's own default is another name.
+    assert "uninstall-service.ps1 -ServiceName 'MefW0Test'" in registered
     # A registration only marked for deletion is not a live service, and the text must not say so.
     marked = str(res["marked"])
     assert "marked for deletion" in marked
@@ -132,7 +139,8 @@ $res | ConvertTo-Json -Compress
     assert "volume root" in str(res["root"])
     assert "already exists" in str(res["data"]) and str(data) in str(res["data"])
     assert res["data_kept"] is True
-    assert "settings folder" in str(res["settings"]) and str(settings) in str(res["settings"])
+    assert "already exists" in str(res["settings"]) and str(settings) in str(res["settings"])
+    assert "already exists" in str(res["secrets"]) and str(secrets) in str(res["secrets"])
 
 
 @pytest.mark.parametrize("host", ["pwsh"])
@@ -144,27 +152,44 @@ $ErrorActionPreference = 'Stop'
 $ast = [System.Management.Automation.Language.Parser]::ParseFile({_psq(str(_SCRIPT))}, [ref]$null, [ref]$null)
 $top = @($ast.EndBlock.Statements | Where-Object {{
     $_ -isnot [System.Management.Automation.Language.FunctionDefinitionAst] }})
-$writers = 'Remove-Item', 'New-Item', 'Set-Content', 'Move-Item', 'Copy-Item'
-$res = [ordered]@{{ statements = $top.Count; preflight = -1; first_writer = -1; datadir_removals = @() }}
-# The control: the line this row removed is one the search below finds.
+# Read-only commands the statements ahead of the preflight may run. Any other command, any native
+# call (& or a bare executable), and any .NET call whose name writes, counts as a writer.
+$readers = 'Join-Path', 'Resolve-Path', 'Get-Command', 'Test-Path', 'Get-Location', 'Split-Path',
+  'Get-Acl', 'Get-ItemProperty', 'Get-RegistrationState', 'Get-PreflightRefusal', 'New-Object'
+$dotnetWrite = '^(Write|Append|Delete|Create|Move|Copy|Replace|Set)'
+$res = [ordered]@{{ statements = $top.Count; preflight = -1; first_writer = -1; datadir_removals = @(); preflight_text = '' }}
+# The controls: a line of each kind the search below must count as a writer or a removal.
 $res.control = 'Remove-Item -LiteralPath $DataDir -Recurse -Force' -match '\\$DataDir\\b'
-for ($i = 0; $i -lt $top.Count; $i++) {{
-  $text = $top[$i].Extent.Text
-  if ($res.preflight -lt 0 -and $text -match 'Get-PreflightRefusal') {{ $res.preflight = $i }}
-  $cmds = @($top[$i].FindAll({{ $args[0] -is [System.Management.Automation.Language.CommandAst] }}, $true))
-  $hit = @($cmds | Where-Object {{ $writers -contains $_.GetCommandName() }}).Count -gt 0
-  if ($res.first_writer -lt 0 -and ($hit -or $text -match 'WriteAllText|install-service')) {{ $res.first_writer = $i }}
+$probe = [System.Management.Automation.Language.Parser]::ParseInput(
+  "Add-Content x y`n& icacls x`n[IO.Directory]::Delete(`$DataDir, `$true)", [ref]$null, [ref]$null)
+function Test-Writer($node) {{
+  $cmds = @($node.FindAll({{ $args[0] -is [System.Management.Automation.Language.CommandAst] }}, $true))
+  if (@($cmds | Where-Object {{ $_.InvocationOperator -ne 'Unknown' -or $readers -notcontains $_.GetCommandName() }}).Count) {{ return $true }}
+  $calls = @($node.FindAll({{ $args[0] -is [System.Management.Automation.Language.InvokeMemberExpressionAst] }}, $true))
+  return (@($calls | Where-Object {{ $_.Member.Extent.Text -match $dotnetWrite }}).Count -gt 0)
 }}
-$res.datadir_removals = @($ast.FindAll({{ $args[0] -is [System.Management.Automation.Language.CommandAst] }}, $true) |
-  Where-Object {{ $_.GetCommandName() -eq 'Remove-Item' -and $_.Extent.Text -match '\\$DataDir\\b' }} |
+$res.control_writers = @($probe.EndBlock.Statements | Where-Object {{ Test-Writer $_ }}).Count
+for ($i = 0; $i -lt $top.Count; $i++) {{
+  if ($res.preflight -lt 0 -and $top[$i].Extent.Text -match 'Get-PreflightRefusal') {{
+    $res.preflight = $i; $res.preflight_text = $top[$i].Extent.Text }}
+  if ($res.first_writer -lt 0 -and (Test-Writer $top[$i])) {{ $res.first_writer = $i }}
+}}
+$res.datadir_removals = @($ast.FindAll({{ $args[0] -is [System.Management.Automation.Language.StatementAst] -and
+    $args[0] -isnot [System.Management.Automation.Language.NamedBlockAst] }}, $true) |
+  Where-Object {{ $_.Extent.Text -notmatch '\\n' -and $_.Extent.Text -match '\\$DataDir\\b' -and
+    $_.Extent.Text -match 'Remove-Item|\\bDelete\\(|\\brd\\b|\\brmdir\\b' }} |
   ForEach-Object {{ $_.Extent.Text }})
+$res.control_removal = 'Remove-Item -LiteralPath $DataDir -Recurse -Force' -match 'Remove-Item|\\bDelete\\(|\\brd\\b|\\brmdir\\b'
 $res | ConvertTo-Json -Compress
 """
     res = _run(host, tmp_path, script)
     assert res["statements"] > 10, res
-    assert res["control"] is True, res
+    assert res["control"] is True and res["control_removal"] is True, res
+    assert res["control_writers"] == 3, res
     assert res["preflight"] >= 0, "the script no longer calls Get-PreflightRefusal"
     assert res["first_writer"] > res["preflight"], res
+    # Both folders beside -DataDir that the run or the installer writes are checked.
+    assert "$SettingsDir" in res["preflight_text"] and "-secrets" in res["preflight_text"], res
     assert res["datadir_removals"] in ([], None), res
 
 
@@ -287,27 +312,65 @@ $sets = @($cmds | Where-Object {{ $_.CommandElements[0].Extent.Text -eq '$Nssm' 
     $_.Extent.Text -match 'AppEnvironmentExtra' }})
 $reads = @($ast.FindAll({{ $args[0] -is [System.Management.Automation.Language.AssignmentStatementAst] -and
     $args[0].Left.Extent.Text -eq '$SecretsDir' }}, $true))
+$merges = @($ast.FindAll({{ $args[0] -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $args[0].Left.Extent.Text -eq '$serviceEnvironment' }}, $true))
 $res = [ordered]@{{
   sets = $sets.Count
-  names = @($sets | Where-Object {{ $_.Extent.Text -match '"MEFOR_SECRETS_DIRECTORY=\\$SecretsDir"' }}).Count
+  set_text = @($sets | ForEach-Object {{ $_.Extent.Text }}) -join ' '
   reads = $reads.Count
-  read_first = ($reads.Count -eq 1 -and $sets.Count -eq 1 -and
-    $reads[0].Extent.StartOffset -lt $sets[0].Extent.StartOffset -and
-    $reads[0].Extent.Text -match 'Get-NamedSecretsDirectory')
+  merges = $merges.Count
+  in_order = ($reads.Count -eq 1 -and $merges.Count -eq 1 -and $sets.Count -eq 1 -and
+    $reads[0].Extent.StartOffset -lt $merges[0].Extent.StartOffset -and
+    $merges[0].Extent.StartOffset -lt $sets[0].Extent.StartOffset -and
+    $reads[0].Extent.Text -match 'Get-NamedSecretsDirectory' -and
+    $merges[0].Extent.Text -match 'Merge-EnvironmentList -Registered @\\(\\$registered\\)')
 }}
 $res | ConvertTo-Json -Compress
 """
     res = _run(host, tmp_path, script)
     assert res["sets"] == 1, res
-    assert res["names"] == 1, "the nssm set no longer names MEFOR_SECRETS_DIRECTORY"
-    assert res["reads"] == 1 and res["read_first"] is True, res
+    # The set passes the merged list and nothing else, so no entry is written past the merge.
+    assert res["set_text"].split() == [
+        "&",
+        "$Nssm",
+        "set",
+        "$ServiceName",
+        "AppEnvironmentExtra",
+        "@serviceEnvironment",
+    ], res
+    assert res["reads"] == 1 and res["merges"] == 1 and res["in_order"] is True, res
+
+
+@pytest.mark.parametrize("host", _HOSTS)
+def test_the_merge_keeps_what_the_installer_registered(host: str, tmp_path: Path) -> None:
+    script = (
+        _lift(["Merge-EnvironmentList"])
+        + """
+$registered = @('MEFOR_SECRETS_DIRECTORY=C:\\d-secrets', 'mefor_security_require_mfa=true', 'MEFOR_CUSTODY_DIRECTORY=C:\\d-custody')
+$settings = @('MEFOR_SECURITY_REQUIRE_MFA=false', 'MEFOR_RETENTION_DEAD_LETTER_DAYS=30')
+[ordered]@{ merged = @(Merge-EnvironmentList -Registered $registered -Settings $settings);
+  none = @(Merge-EnvironmentList -Registered @() -Settings $settings) } | ConvertTo-Json -Compress
+"""
+    )
+    res = _run(host, tmp_path, script)
+    assert res["merged"] == [
+        "MEFOR_SECRETS_DIRECTORY=C:\\d-secrets",
+        "MEFOR_CUSTODY_DIRECTORY=C:\\d-custody",
+        "MEFOR_SECURITY_REQUIRE_MFA=false",
+        "MEFOR_RETENTION_DEAD_LETTER_DAYS=30",
+    ]
+    assert res["none"] == [
+        "MEFOR_SECURITY_REQUIRE_MFA=false",
+        "MEFOR_RETENTION_DEAD_LETTER_DAYS=30",
+    ]
 
 
 # --- BACKLOG #6185: one value per argument ----------------------------------------------------
 
 
 #: Values a naive "$_" quote would merge or split: a quote, a trailing backslash (a folder such as
-#: 'C:\data\'), backslashes before a quote, a UNC prefix, a space, and an empty value.
+#: 'C:\data\'), backslashes before a quote, a UNC prefix, a space, an empty value, and a backslash
+#: before a final newline, which a `$` anchor would wrongly treat as trailing.
 _ARGV_VALUES = [
     "plain",
     "has space",
@@ -316,6 +379,7 @@ _ARGV_VALUES = [
     'x\\"y',
     "\\\\server\\share\\",
     "",
+    "tail\\\n",
     "last",
 ]
 
@@ -324,7 +388,11 @@ _ARGV_VALUES = [
 def test_each_value_reaches_the_child_as_one_argument(host: str, tmp_path: Path) -> None:
     echo = tmp_path / "echo_argv.py"
     echo.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="ascii")
-    values = ", ".join(_psq(v) for v in _ARGV_VALUES)
+    # A newline is built with [char]10: written into the .ps1 text, it would become CRLF on Windows.
+    values = ", ".join(
+        "(" + " + [char]10 + ".join(_psq(part) for part in v.split("\n")) + ")"
+        for v in _ARGV_VALUES
+    )
     script = (
         _lift(["ConvertTo-ArgvString", "Invoke-ChildProcess"])
         + f"""
@@ -412,7 +480,8 @@ class _Server:
                 self.send_response(status)
                 for name, value in headers.items():
                     self.send_header(name, value)
-                self.send_header("Content-Length", str(len(body)))
+                if "Content-Length" not in headers:
+                    self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -483,6 +552,56 @@ def test_the_probe_ignores_a_proxy_in_the_environment(
         resp.read()
     assert proxy.total() == 1, proxy.hits
     assert server.hits.get("/health") == 1
+
+
+@pytest.mark.parametrize("host", _HOSTS)
+def test_the_script_reports_an_oversized_health_reply_as_itself(host: str, tmp_path: Path) -> None:
+    script = (
+        _lift(["Test-ServiceServes"])
+        + """
+$script:failures = New-Object System.Collections.ArrayList
+$script:attributions = 0
+$script:code = 4
+$BaseUrl = 'https://127.0.0.1:8765'; $CertPath = 'c.pem'; $WaitSeconds = 120; $DbPath = 'x.db'
+$ServiceIdentity = 'NT SERVICE\\MefW0Test'; $EngineImages = @('python.exe'); $Username = 'w0admin'
+function Add-Failure([string]$Message) { [void]$script:failures.Add($Message) }
+function Add-Reading([string]$Message) { }
+function Invoke-OperatorCli { New-Object PSObject -Property @{ Code = $script:code; Text = 'health reply refused' } }
+function Update-OwnerSample { }
+function Start-Sleep { }
+function Show-LogTail { }
+function Get-ServiceSids { @() }
+function Test-EngineSampled { $true }
+function Get-Excerpt([string]$Text) { $Text }
+function Get-Attribution { $script:attributions++; 'ATTRIBUTION' }
+Test-ServiceServes 'the start' 'w0 provisioned'
+$big = [ordered]@{ failures = @($script:failures); attributions = $script:attributions }
+$script:failures.Clear(); $script:code = 1
+Test-ServiceServes 'the start' 'w0 provisioned'
+$miss = [ordered]@{ failures = @($script:failures); attributions = $script:attributions }
+[ordered]@{ big = $big; miss = $miss } | ConvertTo-Json -Compress -Depth 4
+"""
+    )
+    res = _run(host, tmp_path, script)
+    big = [str(f) for f in res["big"]["failures"] or []]
+    assert len(big) == 1, res
+    assert "longer than the probe reads" in big[0] and "within" not in big[0], big[0]
+    assert res["big"]["attributions"] == 0, res
+    # The control: an ordinary miss still reads as a timeout with the store-access attribution.
+    miss = [str(f) for f in res["miss"]["failures"] or []]
+    assert len(miss) == 1 and "did not answer /health within" in miss[0], res
+    assert res["miss"]["attributions"] == 1, res
+
+
+def test_a_reply_cut_short_of_its_length_is_not_accepted(
+    probe: ModuleType, server: _Server
+) -> None:
+    server.routes["/health"] = (200, {"Content-Length": "100"}, b"short")
+    with pytest.raises(ConnectionError, match="short of its Content-Length"):
+        probe._call("GET", server.base + "/health", None)
+    # The control: the same body with its true length is read.
+    server.routes["/whole"] = (200, {}, b"short")
+    assert probe._call("GET", server.base + "/whole", None) == (200, "short")
 
 
 def test_the_probe_caps_its_reads(probe: ModuleType, server: _Server) -> None:
