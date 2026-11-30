@@ -222,3 +222,65 @@ $res | ConvertTo-Json -Compress -Depth 4
     assert case["pending"]["ms"] >= 900, case["pending"]
     failed = [str(f) for f in case["failed"]["failures"] or []]
     assert len(failed) == 1 and "still registered" in failed[0], case["failed"]
+
+
+# --- BACKLOG #8198 item 12: the secrets directory survives the environment rewrite ---------------
+
+
+@pytest.mark.parametrize("host", _HOSTS)
+def test_the_secrets_directory_is_read_back_from_the_registered_list(
+    host: str, tmp_path: Path
+) -> None:
+    secrets = tmp_path / "data-secrets"
+    secrets.mkdir()
+    missing = tmp_path / "gone-secrets"
+    script = (
+        _lift(["Get-NamedSecretsDirectory"])
+        + f"""
+function Invoke-Read([string[]]$List) {{
+  try {{ return 'OK ' + (Get-NamedSecretsDirectory -List $List) }} catch {{ return 'THROW ' + $_.Exception.Message }}
+}}
+$other = 'MEFOR_STORE_KEY_PROVIDER=dpapi'
+$res = [ordered]@{{}}
+$res['one'] = Invoke-Read @($other, 'MEFOR_SECRETS_DIRECTORY={secrets}')
+$res['none'] = Invoke-Read @($other)
+$res['two'] = Invoke-Read @('MEFOR_SECRETS_DIRECTORY={secrets}', 'MEFOR_SECRETS_DIRECTORY={secrets}')
+$res['missing'] = Invoke-Read @('MEFOR_SECRETS_DIRECTORY={missing}')
+$res['empty'] = Invoke-Read @('MEFOR_SECRETS_DIRECTORY=')
+$res | ConvertTo-Json -Compress
+"""
+    )
+    res = _run(host, tmp_path, script)
+    assert res["one"] == f"OK {secrets}"
+    assert res["none"].startswith("THROW ") and "named 0 secrets" in res["none"]
+    assert res["two"].startswith("THROW ") and "named 2 secrets" in res["two"]
+    assert res["missing"].startswith("THROW ") and "is not there" in res["missing"]
+    assert res["empty"].startswith("THROW "), res["empty"]
+
+
+@pytest.mark.parametrize("host", ["pwsh"])
+def test_the_environment_rewrite_names_the_secrets_directory_it_read(
+    host: str, tmp_path: Path
+) -> None:
+    script = f"""
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile({_psq(str(_SCRIPT))}, [ref]$null, [ref]$null)
+$cmds = @($ast.FindAll({{ $args[0] -is [System.Management.Automation.Language.CommandAst] }}, $true))
+$sets = @($cmds | Where-Object {{ $_.CommandElements[0].Extent.Text -eq '$Nssm' -and
+    $_.Extent.Text -match 'AppEnvironmentExtra' }})
+$reads = @($ast.FindAll({{ $args[0] -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $args[0].Left.Extent.Text -eq '$SecretsDir' }}, $true))
+$res = [ordered]@{{
+  sets = $sets.Count
+  names = @($sets | Where-Object {{ $_.Extent.Text -match '"MEFOR_SECRETS_DIRECTORY=\\$SecretsDir"' }}).Count
+  reads = $reads.Count
+  read_first = ($reads.Count -eq 1 -and $sets.Count -eq 1 -and
+    $reads[0].Extent.StartOffset -lt $sets[0].Extent.StartOffset -and
+    $reads[0].Extent.Text -match 'Get-NamedSecretsDirectory')
+}}
+$res | ConvertTo-Json -Compress
+"""
+    res = _run(host, tmp_path, script)
+    assert res["sets"] == 1, res
+    assert res["names"] == 1, "the nssm set no longer names MEFOR_SECRETS_DIRECTORY"
+    assert res["reads"] == 1 and res["read_first"] is True, res

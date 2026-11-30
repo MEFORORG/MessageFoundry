@@ -645,6 +645,26 @@ function Wait-RegistrationGone {
     }
 }
 
+function Get-NamedSecretsDirectory {
+    <#
+      The secrets directory install-service.ps1 named to the service, read back from the environment
+      list it registered (BACKLOG #8198 item 12). The `nssm set AppEnvironmentExtra` below REPLACES
+      that list, so it must name the directory again, or the engine would start without the
+      installer's secrets directory. The ci.yml service smoke reads it back the same way. Exactly one
+      entry, naming a folder that is there, or this throws.
+    #>
+    param([string[]]$List)
+    $entries = @($List | Where-Object { $_ -like "MEFOR_SECRETS_DIRECTORY=*" })
+    if ($entries.Count -ne 1) {
+        throw "the installer named $($entries.Count) secrets directories to the service, not one"
+    }
+    $dir = $entries[0].Substring("MEFOR_SECRETS_DIRECTORY=".Length)
+    if (-not $dir -or -not (Test-Path -LiteralPath $dir -PathType Container)) {
+        throw "the secrets directory '$dir' the installer named to the service is not there"
+    }
+    return $dir
+}
+
 function Invoke-UninstallService {
     & (Join-Path $PSScriptRoot "uninstall-service.ps1") -ServiceName $ServiceName -DataDir $DataDir | Out-Host
 }
@@ -1089,6 +1109,9 @@ try {
     # fine. The CA+CRL goes in the data directory, whose inherited ACL lets the service account read it.
     $syslogCa = (& python (Join-Path $PSScriptRoot "..\ci\make_syslog_ca_crl.py") (Join-Path $DataDir "syslog-ca")).Trim()
     if (-not (Test-Path -LiteralPath $syslogCa)) { throw "make_syslog_ca_crl.py produced no CA+CRL bundle" }
+    # Read before the `nssm set` below replaces the list that names it (BACKLOG #8198 item 12).
+    $registered = (Get-ItemProperty -LiteralPath "$ServicesKey\$ServiceName\Parameters" -Name AppEnvironmentExtra).AppEnvironmentExtra
+    $SecretsDir = Get-NamedSecretsDirectory -List @($registered)
     $global:LASTEXITCODE = $null
     & $Nssm set $ServiceName AppEnvironmentExtra `
         "MEFOR_STORE_ENCRYPTION_KEY_FILE=$StoreKeyFile" `
@@ -1106,7 +1129,8 @@ try {
         "MEFOR_LOGGING_FORWARD_TLS_CA_FILE=$syslogCa" `
         "MEFOR_LOGGING_FORWARD_TLS_CRL_FILE=$syslogCa" `
         "MEFOR_SECURITY_BLOCK_UNLISTED_OUTBOUND=true" `
-        "MEFOR_SECURITY_REQUIRE_MFA=false" | Out-Host
+        "MEFOR_SECURITY_REQUIRE_MFA=false" `
+        "MEFOR_SECRETS_DIRECTORY=$SecretsDir" | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "nssm set AppEnvironmentExtra failed (exit $LASTEXITCODE)" }
 
     # ADR 0197 Amendment A: under [security].require_mfa, provision-admin enrols an authenticator app
