@@ -2922,10 +2922,10 @@ def _read_text(path: Path) -> tuple[list[str], bool, bool, frozenset[tuple[str, 
     """The file's readings as text, whether it holds a NUL, which earns it the byte readings
     (``_byte_reading_runs``), whether it is binary, and the byte readings a text reading already
     is (``_content_hits``). Raises ``OSError`` when the file cannot be read, ``_TooLarge`` when it
-    is text with a NUL in its first _BYTE_READING_LIMIT bytes and is larger than that, found before
-    more is read, or holds a NUL past them, and ``MemoryError`` when its text will not fit;
-    ``scan_file`` reports each as a hit: an unread file is not a clean one (BACKLOG #5583). A
-    binary file is not read here, so ``_byte_reading_runs`` checks its size.
+    is text larger than _BYTE_READING_LIMIT with a NUL, found before more than the bound is read
+    where the NUL is inside it, and ``MemoryError`` when its text will not fit; ``scan_file``
+    reports each as a hit: an unread file is not a clean one (BACKLOG #5583). A binary file is not
+    read here, so ``_byte_reading_runs`` checks its size.
 
     The readings are one, unless the bytes disagree with a byte-order mark. A NUL near the start used
     to mean binary outright, so UTF-16 and UTF-32 text, which a Windows tool writes routinely, went
@@ -2934,9 +2934,9 @@ def _read_text(path: Path) -> tuple[list[str], bool, bool, frozenset[tuple[str, 
     A NUL in the head that neither explains makes the file binary: it has no text reading and is
     searched through the byte readings alone, where it used to be set aside unread, so a token in
     UTF-8 text with a NUL, or in a binary blob, passed the gate. Any file with a NUL anywhere gets
-    the byte readings, so a UTF-16 tail behind a UTF-8 head, a UTF-8 tail behind a UTF-16 head, or
-    UTF-16 text mostly above U+00FF is still seen by every detector but the IP one, which no byte
-    reading runs (BACKLOG #5583, fail closed). At least a
+    the byte readings that no text reading of it already is, so a UTF-16 tail behind a UTF-8 head,
+    a UTF-8 tail behind a UTF-16 head, or UTF-16 text mostly above U+00FF is still seen, at least
+    by every detector but the IP one, which no byte reading runs (BACKLOG #5583, fail closed). At least a
     compressed or encrypted file's content, UTF-32 text that does not start on a 4-byte boundary,
     and a word in a wide reading written in a script _WIDE_RUN leaves out are seen by none of them,
     which is why a binary file is not counted as scanned."""
@@ -2947,19 +2947,22 @@ def _read_text(path: Path) -> tuple[list[str], bool, bool, frozenset[tuple[str, 
         if bom_codec is None and wide is None and b"\x00" in head:
             # Binary: nothing is read whole; the byte readings check its size on their own handle.
             return [], True, True, frozenset()
-        # Read no more than the bound, then one byte, before asking whether the file holds a NUL, so
-        # a large UTF-16 file is refused rather than read whole into memory.
-        data = head + f.read(max(0, _BYTE_READING_LIMIT + 1 - len(head)))
-        if len(data) > _BYTE_READING_LIMIT:
+        size = os.fstat(f.fileno()).st_size
+        if size > _BYTE_READING_LIMIT:
+            # Read no more than the bound, then one byte, before asking whether the file holds a
+            # NUL, so a large UTF-16 file is refused rather than read whole into memory. Only a
+            # file that large: a capped read sizes its buffer to the cap, whatever the file holds.
+            data = head + f.read(max(0, _BYTE_READING_LIMIT + 1 - len(head)))
             if b"\x00" in data:
-                raise _TooLarge(max(len(data), os.fstat(f.fileno()).st_size))
+                raise _TooLarge(max(len(data), size))
             data += f.read()
+        else:
+            data = head + f.read()
     nul = b"\x00" in data
     if nul and len(data) > _BYTE_READING_LIMIT:
         raise _TooLarge(len(data))
     if bom_codec is None:
-        # A UTF-8 mark is dropped, as a byte reading drops it, so a first line an allowlist entry
-        # excuses is excused with or without a NUL elsewhere in the file.
+        # A UTF-8 mark is dropped, so an allowlist entry excuses the first line behind it.
         codec = wide or "utf-8-sig"
         return [data.decode(codec, errors="replace")], nul, False, _SAME_READINGS[wide or "utf-8"]
     bom, codec = bom_codec
@@ -3231,8 +3234,8 @@ def _content_hits(
     same: frozenset[tuple[str, bytes]] = frozenset(),
 ) -> tuple[list[str], str | None]:
     """The content hits of a file's text readings, then of its byte readings where it holds a NUL,
-    and an unreadable or too-large hit where the byte readings could not finish, which keeps every
-    hit already found rather than dropping it, so a found leak still exits 1.
+    and an unreadable or too-large hit where the byte readings could not finish, kept beside every
+    hit found before they failed rather than in place of them, so a found leak still exits 1.
 
     Each text reading is numbered on its own, so a hit names a line of that reading, never one past
     its end, and a finding two readings share on one line is reported once (BACKLOG #8244). A byte
@@ -3241,8 +3244,7 @@ def _content_hits(
     on that one already. No allowlist entry excuses a byte reading's hit, and a byte reading looks
     for no IP address, since a four-part version number in a binary reads as one (BACKLOG
     #5583). The byte readings in ``same``, a text reading again (_SAME_READINGS), are not searched:
-    they rebuild its lines, or parts of them, so an allowlisted line would be reported again. Text
-    in the other byte order, shifted, inside UTF-16 text is therefore not seen."""
+    they rebuild its lines, or parts of them, so an allowlisted line would be reported again."""
     seen: set[str] = set()
     reported: set[str] = set()
     found: list[tuple[int, str]] = []

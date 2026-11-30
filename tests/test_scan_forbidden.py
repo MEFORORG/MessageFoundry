@@ -4168,6 +4168,10 @@ def test_every_detector_the_line_pass_runs_is_probed(sf) -> None:
     probes = sf._probes()[1]
     assert probes is not None
     assert sf._IPV4.pattern not in {p.pattern.pattern for p in probes}
+    # The exemption above holds only while a byte reading runs no IP detector at all.
+    line = f"host {_routable_ip()}"
+    assert sf._line_hits(line, "x.bin", Path("x.bin"), False)
+    assert sf._line_hits(line, "x.bin", Path("x.bin"), False, byte_reading=True) == []
 
 
 def test_a_utf32_run_that_starts_in_a_skipped_chunk_is_still_whole(
@@ -4498,16 +4502,25 @@ def test_a_file_that_grows_while_it_is_read_is_refused_past_the_bound(
     assert len(hits) == 1 and hits[0].startswith("grows.bin:0: too large to search ("), hits
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        codecs.BOM_UTF16_LE + ("plain\n" * 4000).encode("utf-16-le"),
+        ("plain\n" * 4000).encode("utf-16-le"),
+        b"plain\n" * 1000 + b"\x00" + b"plain\n" * 3000,
+    ],
+    ids=["utf16-marked", "utf16-unmarked", "utf8-nul-past-head"],
+)
 def test_a_large_utf16_text_file_is_refused_without_being_read_whole(
-    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: bytes
 ) -> None:
     """A UTF-16 text file was read whole before its size was asked, so one too large to hold raised
     MemoryError, an unread file rather than the size refusal that names its cause and remedy. The
-    read now stops one byte past the bound. The stand-in file raises MemoryError on an unbounded
-    read, as a file too large to hold would."""
-    monkeypatch.setattr(sf, "_BYTE_READING_LIMIT", 4096)
+    read now stops one byte past the bound, for UTF-8 text with a NUL past its head too. The
+    stand-in file raises MemoryError on an unbounded read, as a file too large to hold would."""
+    monkeypatch.setattr(sf, "_BYTE_READING_LIMIT", 8192)
     p = tmp_path / "wide.txt"
-    p.write_bytes(codecs.BOM_UTF16_LE + ("plain\n" * 2000).encode("utf-16-le"))
+    p.write_bytes(body)
 
     class _Bounded(io.BufferedReader):
         def read(self, size: int | None = -1, /) -> bytes:
@@ -4522,3 +4535,6 @@ def test_a_large_utf16_text_file_is_refused_without_being_read_whole(
     hits, state = sf._scan_file(_Huge(p), "wide.txt")
     assert state == "unreadable"
     assert len(hits) == 1 and hits[0].startswith("wide.txt:0: too large to search ("), hits
+    # The control: under the bound the same file is read as text and passes.
+    monkeypatch.setattr(sf, "_BYTE_READING_LIMIT", 1 << 20)
+    assert sf._scan_file(p, "wide.txt") == ([], "read")
