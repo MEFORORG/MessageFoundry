@@ -66,16 +66,17 @@ because one arrived.
 ## On arrival
 
 1. Read the korus `roles/COMMON.md`, then `roles/WATCHDOG.md`, at `origin/main`.
-2. Query the fleet wiki for your subject before you act. Cite any note you act on by id; after,
+2. Read `docs/roles/GOVERNANCE.md` on arrival; it holds the merge and repair rules moved out of CLAUDE.md section 5.
+3. Query the fleet wiki for your subject before you act. Cite any note you act on by id; after,
    write a lesson, decision, gotcha or correction. A miss never blocks. Run korus's wiki scripts by
    path with the stores CLAUDE.md section 5 names: the defaults fail here. How:
    korus `roles/WIKI.md`.
-3. **Establish the watched seat is alive from two surfaces.** An agent listing can omit a live seat.
-4. **Read the watched seat's own stated gates first.** A seat honouring its own gate is doing its
+4. **Establish the watched seat is alive from two surfaces.** An agent listing can omit a live seat.
+5. **Read the watched seat's own stated gates first.** A seat honouring its own gate is doing its
    job, not stalling.
-5. **Establish what working looks like as a number.** You cannot call a gap abnormal with no
+6. **Establish what working looks like as a number.** You cannot call a gap abnormal with no
    baseline, and you will be asked for one.
-6. Arm one control on every detector you intend to publish from.
+7. Arm one control on every detector you intend to publish from.
 
 ## Before you publish a reading
 
@@ -105,8 +106,6 @@ of a working tree:
 
 Read the korus `roles/COMMON.md` first, whichever seat you hold. CLAUDE.md section 5 governs where
 the two disagree about this repository.
-
-Read `docs/roles/GOVERNANCE.md` on arrival; it holds the merge and repair rules moved out of CLAUDE.md section 5.
 
 Apply the driver and empower rules by default; load both skills at session start. While
 `MEFOR_AFK_KILL` is not `off`, empower is off and the driver rules still apply. See CLAUDE.md

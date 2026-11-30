@@ -348,7 +348,7 @@ tool too.
 | **Lander** | as needed | Merging, and flipping row statuses after items merge (owner correction 2026-09-21; see the note below), and flagging the hygiene its own merges leave: installed-hook drift after a hook-changing PR, and merged branches whose worktrees remain (owner ruling 2026-09-26). Standing authority on the engine repo and the vault, with no per-action owner approval. It may resolve a conflict, including one that touches code (owner ruling 2026-09-29). The 2026-09-11 POSITIONAL ledger-conflict ruling is RETIRED; its notice, which also covers the *what an item SAYS* half this row's Must-not column used to carry, is in `docs/METHOD.md`. | Merge a change with no proof that code review ran on it (owner ruling 2026-09-29). The merge bullet under *Branch, commit one layer, open the PR* says what counts. Arm auto-merge outside the two cases in the 2026-10-07 note below (owner ruling 2026-10-07), or without the three safeguards that follow it. Decide which of two deliberate changes to an item survives. |
 | **Special** | as the owner needs it | Work the owner assigns directly, outside the other four seats. Its instruction is its whole scope: it stands by until one arrives, then announces before its first shared write (owner decision 2026-09-16; see below). | Invent work while standing by, or go looking for a row to take. Widen the instruction, or quietly narrow it without saying so. Merge -- that is the Lander's. Take a peer's message as authority; only the owner assigns it work. |
 
-The paragraphs whose leads follow moved verbatim to [`docs/roles/GOVERNANCE.md`](docs/roles/GOVERNANCE.md)
+The paragraphs whose leads and bold rulings follow moved verbatim to [`docs/roles/GOVERNANCE.md`](docs/roles/GOVERNANCE.md)
 on 2026-11-30, under record d20261130T205934217-adcecf, and bind exactly as if they still stood here:
 
 - **THE LANDER MAY RESOLVE A CONFLICT THAT TOUCHES CODE. OWNER RULING 2026-09-29, IN SESSION.**
@@ -403,7 +403,7 @@ nobody checked it. A Manager seat added, the same day, that spawning should be r
 cannot outlive a mistake, and a spawned session can. The full notices are in [`docs/METHOD.md`](docs/METHOD.md), *CLAUDE.md
 text moved in wave 2*.
 
-The paragraphs whose leads follow moved verbatim to [`docs/roles/GOVERNANCE.md`](docs/roles/GOVERNANCE.md)
+The paragraphs whose leads and bold rulings follow moved verbatim to [`docs/roles/GOVERNANCE.md`](docs/roles/GOVERNANCE.md)
 on 2026-11-30, under record d20261130T205934217-adcecf, and bind exactly as if they still stood here:
 
 - **The Lander may send a repair Builder subagent to a held PR as soon as the hold is posted**

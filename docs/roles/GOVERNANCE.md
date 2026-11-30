@@ -1,14 +1,15 @@
 # Merge and repair governance, moved from CLAUDE.md section 5
 
 This file holds the Lander's merge rules, its auto-merge safeguards and the repair rules for a held
-pull request. Every paragraph between a `moved-verbatim` begin marker and its end marker moved here
-verbatim from root `CLAUDE.md` section 5 on 2026-11-30, under record d20261130T205934217-adcecf
-(vault decision log). It was decided by the Manager under the owner's delegation of 2026-11-29,
-whose message reads *"I want you to decide on everything the classifier will let you decide
-using /driver rules"*. The question was *"should CLAUDE.md section 5 seat governance move out of
-the always-loaded file to cut Builder context cost?"*. An adversarial review returned
-AFFIRM-WITH-CHANGES, and the narrower move it asked for was adopted. The text moved byte for
-byte, but for the one link target noted below. Nothing in it was reworded or corrected.
+pull request, and ends with one pointer to a separate owner ruling, which binds by its own record
+rather than as moved text. Every paragraph between a `moved-verbatim` begin marker and its end
+marker moved here verbatim from root `CLAUDE.md` section 5 on 2026-11-30, under record
+d20261130T205934217-adcecf (vault decision log). It was decided by the Manager under the owner's
+delegation of 2026-11-29, whose message reads *"I want you to decide on everything the classifier
+will let you decide using /driver rules"*. The question was *"should CLAUDE.md section 5 seat
+governance move out of the always-loaded file to cut Builder context cost?"*. An adversarial review
+returned AFFIRM-WITH-CHANGES, and the narrower move it asked for was adopted. The text moved byte
+for byte, but for the one link target noted below. Nothing in it was reworded or corrected.
 
 **These paragraphs bind exactly as `CLAUDE.md` section 5 does.** Moving them changed where they are
 read, never what they require or whom they bind. `CLAUDE.md` section 5 keeps an index stub at each

@@ -39,12 +39,13 @@ _BLOCK = re.compile(
     r"<!-- moved-verbatim:begin (\d+) -->\n(.*?)<!-- moved-verbatim:end \1 -->", re.DOTALL
 )
 _LIST_ITEM = re.compile(r"^(\s*)- (.+)$")
-# A stub that is itself a bullet names its own lead: "- **<lead>** This bullet".
-_OUTER_LEAD = re.compile(r"^- (\*\*(?:(?!\*\*).)+\*\*) This bullet$")
+# A stub that is itself a bullet names its own lead: "- **<lead>** This bullet ...", on the
+# marker's line or the one before it, however the rest of the sentence wraps.
+_OUTER_LEAD = re.compile(r"^- (\*\*(?:(?!\*\*).)+\*\*) This bullet")
 # A bold span, which may hold a single-asterisk italic such as *"Sign R1-R9"*.
 _BOLD = re.compile(r"\*\*(?:(?!\*\*).)+\*\*")
-# A stub's lead sentences may wrap; this many non-list lines may sit between the marker and its list.
-_STUB_GAP = 6
+# How far past the marker a stub's wrapped prose may run before its list must start.
+_STUB_SPAN = 12
 # A moved line shorter than this may be ordinary prose CLAUDE.md legitimately repeats.
 _MIN_LINE = 60
 _GOV = "docs/roles/GOVERNANCE.md"
@@ -60,26 +61,33 @@ def _fold(text: str) -> str:
     return " ".join(text.split())
 
 
-def stub_entries(claude: str) -> list[str]:
-    """Every lead a stub in CLAUDE.md lists, in file order, the bullet stub's own lead included."""
+def stubs(claude: str) -> list[list[str]]:
+    """The leads each stub in CLAUDE.md lists, one list per stub in file order."""
     lines = claude.splitlines()
-    entries: list[str] = []
+    found: list[list[str]] = []
     for i, line in enumerate(lines):
         if _MARKER not in line:
             continue
-        if i and (outer := _OUTER_LEAD.match(lines[i - 1])):
-            entries.append(outer.group(1))
-        j, gap = i + 1, 0
-        while j < len(lines) and not _LIST_ITEM.match(lines[j]) and gap < _STUB_GAP:
-            j, gap = j + 1, gap + 1
+        entries: list[str] = []
+        for k in (i - 1, i):
+            if k >= 0 and (outer := _OUTER_LEAD.match(lines[k])):
+                entries.append(outer.group(1))
+        j = i + 1
+        while j < min(len(lines), i + _STUB_SPAN) and not _LIST_ITEM.match(lines[j]):
+            j += 1
         first = _LIST_ITEM.match(lines[j]) if j < len(lines) else None
-        assert first, f"stub at line {i + 1} lists no leads"
+        assert first, f"stub at line {i + 1} lists no leads within {_STUB_SPAN} lines"
         # Only the stub's own list: a sibling bullet at another indent ends it.
         indent = first.group(1)
         while j < len(lines) and (m := _LIST_ITEM.match(lines[j])) and m.group(1) == indent:
             entries.append(m.group(2).strip())
             j += 1
-    return entries
+        found.append(entries)
+    return found
+
+
+def stub_entries(claude: str) -> list[str]:
+    return [entry for stub in stubs(claude) for entry in stub]
 
 
 def moved_blocks(governance: str) -> list[str]:
@@ -103,22 +111,28 @@ def required_leads(block: str) -> list[str]:
 
 
 def mismatches(claude: str, governance: str) -> list[str]:
-    """Every way the stubs and the moved text fail to index each other. Empty means they agree."""
+    """Every way the stubs and the moved text fail to index each other. Empty means they agree.
+
+    Stub N indexes block N, so an entry listed at the wrong place is reported too.
+    """
     problems = []
-    entries = stub_entries(claude)
-    if not entries:
-        problems.append("CLAUDE.md carries no stub entries")
+    listed = stubs(claude)
     blocks = moved_blocks(governance)
-    folded = _fold("\n".join(blocks))
-    required = [lead for block in blocks for lead in required_leads(block)]
-    for entry in entries:
-        if entry not in required:
-            problems.append(f"stub entry is not an exact lead in {_GOV}: {entry}")
-        elif (hits := folded.count(entry)) != 1:
-            problems.append(f"stub lead found {hits} times in {_GOV}, not once: {entry}")
-    for lead in required:
-        if entries.count(lead) != 1:
-            problems.append(f"moved lead has no single CLAUDE.md stub entry: {lead[:80]}")
+    if len(listed) != len(blocks):
+        problems.append(f"CLAUDE.md has {len(listed)} stubs for {len(blocks)} moved blocks")
+    for n, (entries, block) in enumerate(zip(listed, blocks, strict=False), 1):
+        required = required_leads(block)
+        folded = _fold(block)
+        for entry in entries:
+            if entry not in required:
+                problems.append(
+                    f"stub {n} entry is not an exact lead of block {n} in {_GOV}: {entry}"
+                )
+            elif (hits := folded.count(entry)) != 1:
+                problems.append(f"stub {n} lead found {hits} times in block {n}, not once: {entry}")
+        for lead in required:
+            if entries.count(lead) != 1:
+                problems.append(f"moved lead has no single CLAUDE.md stub entry: {lead[:80]}")
     return problems
 
 
@@ -228,3 +242,21 @@ def test_a_mid_line_ruling_dropped_from_a_stub_fails_the_check() -> None:
     broken = claude.replace(f"  - {entry}\n", "")
     assert broken != claude
     assert any("has no single CLAUDE.md stub entry" in p for p in mismatches(broken, governance))
+
+
+def test_an_entry_under_the_wrong_stub_fails_the_check() -> None:
+    """Positive control: each stub indexes the block that left its place, not another one."""
+    claude, governance = _read(CLAUDE_MD), _read(GOVERNANCE)
+    held = "**A held PR whose author has not acknowledged the hold within 30 minutes transfers to the Repair Manager.**"
+    arm = "- **The Lander may arm auto-merge in two cases (owner ruling 2026-10-07).**\n"
+    broken = claude.replace(f"- {held}\n", "").replace(arm, arm + f"- {held}\n")
+    assert broken.count(held) == 1
+    assert any("not an exact lead of block 1" in p for p in mismatches(broken, governance))
+
+
+def test_the_bullet_lead_is_read_however_the_stub_wraps() -> None:
+    """The outer bullet's lead is found with the marker on its own line or on the bullet's."""
+    claude, governance = _read(CLAUDE_MD), _read(GOVERNANCE)
+    wrapped = "This bullet\n  moved verbatim to"
+    assert claude.count(wrapped) == 1
+    assert mismatches(claude.replace(wrapped, "This bullet moved verbatim to"), governance) == []
