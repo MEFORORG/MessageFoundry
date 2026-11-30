@@ -88,8 +88,9 @@ header states which runs add, keep and strip them; it is not restated here.
 a rewake wakes a session idle at a prompt was measured with
 [`scripts/coord/mail-wake-probe.ps1`](../scripts/coord/mail-wake-probe.ps1) on 2026-11-29, and it passed;
 ADR 0161's MEASURED note records the result, the raised wait, and why the announce hook's mail, which
-it sends with `-NoWake`, no longer wakes a session. **CORRECTED 2026-11-29:** the sentence before
-this one said that question was open.
+it sends with `-NoWake`, no longer wakes a session, except as the `-NoWake` option below says; the
+no-wake filter does not hold back a message without the mark. **CORRECTED 2026-11-29:** the
+sentence before this one said that question was open.
 **CORRECTED 2026-10-01.** This paragraph used to say the tier *"is registered on `Stop` as well"*,
 measured 2026-08-17 in every root then installed. That was true from 2026-08-12, when it was wired
 without the decision, until the retirement. Before that, this line read "armed in code and registered
@@ -217,7 +218,10 @@ pwsh -NoProfile -File scripts\coord\mail.ps1 -Expiring -WithinHours 24
 - `-Kind note|handoff|alert|broadcast` -- a label for the reader. Only `broadcast` accepts `-NoWake`.
 - `-NoWake` -- only with `-Kind broadcast`, and refused with any other kind. It marks the message
   `noWake`, so the urgent tier's watcher (`scripts/hooks/mail-watch.ps1`) does not wake an idle
-  session for it, and it waits for the next boundary drain. The announce hook passes it. Never
+  session for it, and it waits for the next boundary drain. A marked message that shares a stem
+  with mail the watcher names can still wake the session and be shown in that wake, in that
+  mail's place, because the drain keeps only the first file of a stem. The announce hook passes it.
+  Never
   pass it on anything a recipient must see soon: a short TTL can end first, and the message is
   then swept unshown. The watcher reads this mark and never the body, so a message sent without
   it is not held back, whatever it says.

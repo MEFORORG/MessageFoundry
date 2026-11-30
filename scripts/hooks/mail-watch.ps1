@@ -53,7 +53,8 @@
 
     AN ANNOUNCE DOES NOT WAKE A SESSION. announce-session.ps1 sends its mail with mail.ps1 -NoWake,
     and a broadcast so marked is left out of what the watcher acts on and waits in the inbox for the
-    boundary drain. On 2026-11-29 announces woke an idle session, at one or two turns each (ADR 0161,
+    boundary drain, unless it shares a stem with mail the watcher names (see the block above the
+    poll loop). On 2026-11-29 announces woke an idle session, at one or two turns each (ADR 0161,
     MEASURED note). The mark decides, never the body, so no text makes this filter hold a message
     back. The block above the poll loop says exactly what counts.
 
@@ -287,7 +288,7 @@ try {
     # still live then. The hook gives an announce a 120-minute TTL because a stale one is worth
     # nothing, so across a longer idle stretch the drain sweeps it to expired/ unshown instead. A wake
     # shows only the mail the watcher named, so in a woken turn a waiting announce is not shown before
-    # that turn's Stop.
+    # that turn's Stop, unless it shares a stem with mail the watcher names (see below).
     #
     # THE TEST IS THE SENDER'S MARK, NEVER THE BODY. announce-session.ps1 passes mail.ps1 -NoWake, which
     # writes `noWake` true on a broadcast and refuses any other kind. Here a file is left out only when
@@ -299,9 +300,14 @@ try {
     # (mail.ps1 caps a body well under it), so reading it could only cost memory.
     #
     # A FILE THIS FILTER CANNOT READ OR PARSE IS NOT LEFT OUT. It is named to the drain, as it was
-    # before this filter existed, and the session wakes only if the drain then shows something. Anyone
-    # who can write the box can also write the mark, and the cost of that is only that their own file
-    # waits for the boundary drain, where all mail waited before this tier existed.
+    # before this filter existed, and the session wakes only if the drain then shows something.
+    #
+    # A LEFT-OUT FILE THAT SHARES A STEM WITH MAIL THIS WATCHER NAMES IS NAMED TOO. The drain keeps the
+    # first file of a stem, named or not, and drops the rest as duplicates, so a left-out file that
+    # sorts first would otherwise make the drain drop the mail it shares a stem with, and nothing would
+    # wake. Named, it is shown in that mail's place, as it was before this filter existed. Anyone who
+    # can write the box can also write the mark, and with this the cost of that is only that their own
+    # file waits for the boundary drain, where all mail waited before this tier existed.
     #
     # Each file is read once per write: the verdict is cached on name, write time and length, the same
     # triple the pending signature uses, so a rewritten file is read again. The cache is cleared when
@@ -401,6 +407,8 @@ try {
             # consumed. An UNMARKABLE session falls back to the inbox test less no-wake broadcasts: the
             # drain has already told that session it cannot record displays for it, and a one-shot
             # watcher fires at most once anyway.
+            # The files left out as no-wake broadcasts, for the shared-stem step after this listing.
+            $held = [System.Collections.Generic.List[object]]::new()
             $pending = @(Get-ChildItem -LiteralPath $inboxDir -Filter *.json -File -EA SilentlyContinue |
                 Where-Object {
                     if ($skip.Contains($_.Name)) { return $false }
@@ -410,7 +418,7 @@ try {
                     # so it should not pay the name parse and marker probe below on every pass.
                     $ck = "$($_.Name)|$($_.LastWriteTimeUtc.Ticks)|$($_.Length)"
                     $known = $false
-                    if ($noWakeSeen.TryGetValue($ck, [ref]$known) -and $known) { return $false }
+                    if ($noWakeSeen.TryGetValue($ck, [ref]$known) -and $known) { $held.Add($_); return $false }
                     $p = Split-MailFileName -Name $_.Name
                     if (-not $p) { return $false }   # a name we did not mint; the drain will not show it
                     # Test-FilePresent, not File.Exists -- this channel's one probe, for the reason its
@@ -418,13 +426,27 @@ try {
                     if ($sessionKey -and (Test-FilePresent -Path (Join-Path $shownDir "$($p.Stem)--$sessionKey.marker"))) { return $false }
                     # Last, so a file is read only once it is otherwise a candidate (see $isNoWake).
                     if ($noWakeSeen.TryGetValue($ck, [ref]$known)) { return -not $known }
-                    -not (& $isNoWake $_ $ck)
+                    if (& $isNoWake $_ $ck) { $held.Add($_); return $false }
+                    $true
                 })
-            # At most 50 names per drain run: the drain shows fewer than that, and the names travel as
-            # one command-line argument, which has a length limit.
+            # At most 50 pending names per drain run, plus the twins below: the drain shows fewer than
+            # that, and the names travel as one command-line argument, which has a length limit.
             # The NEWEST 50: stems lead with a timestamp, so a backlog of stuck older files cannot keep
             # a new arrival out of the set.
             $pending = @($pending | Sort-Object Name | Select-Object -Last 50)
+            # After the cap, so a twin cannot push pending mail out of the set or be cut from beside it.
+            # The block above $NO_WAKE_MAX_BYTES says why a left-out file sharing a stem with pending
+            # mail is named too. Only the first of a stem in the drain's own order can hide the rest,
+            # so one twin per stem is enough, and at most 50 are added. The stem set ignores case, as
+            # the drain's does.
+            if ($pending.Count -gt 0 -and $held.Count -gt 0) {
+                $stems = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                foreach ($f in $pending) { [void]$stems.Add((Split-MailFileName -Name $f.Name).Stem) }
+                $twins = @(foreach ($h in @($held | Sort-Object Name)) {
+                        if ($stems.Remove((Split-MailFileName -Name $h.Name).Stem)) { $h }
+                    })
+                if ($twins.Count -gt 0) { $pending = @(@($pending) + $twins | Sort-Object Name) }
+            }
             # The same unchanged set that a drain run just showed nothing from is asked again only after
             # $RetrySeconds, so a file that stays unreadable costs a drain run per $RetrySeconds, not
             # per poll. Any new or rewritten file changes the signature and is asked about at once.
@@ -434,7 +456,8 @@ try {
                 # stdin as UTF-8 bytes (_hookinput.ps1), so it is set to that here rather than left to
                 # the host's default, which is not UTF-8 under every PowerShell host.
                 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-                # Hand the same stdin straight through, so the drain resolves the identical box, applies
+                # Hand the same stdin straight through (but for a payload cwd that is gone; see below),
+                # so the drain resolves the identical box, applies
                 # the identical session filter, and writes the identical receipt. In wake mode the drain
                 # writes the delivery to the -WakeOut file and marks the mail only after that write,
                 # and its exit 2 says it wrote one.
@@ -466,9 +489,24 @@ try {
                 # A child cannot start in a deleted folder, and the block above the loop lets the starting
                 # folder be deleted. The drain then starts in the folder the box is keyed on instead.
                 if (-not (Test-Path -LiteralPath (Get-Location).ProviderPath)) { Set-Location -LiteralPath $boxPath }
+                # The drain refuses a payload cwd that is gone, and with no pin it then reads no box. So
+                # it is handed the box folder, which arming resolved that cwd to, with the other fields
+                # it and _hookinput.ps1 read. Where the box folder is gone too, nothing wakes, at least
+                # where the box is keyed on the deleted folder itself, as for one git ignores
+                # (Resolve-BoxPath in mail-key.ps1).
+                $send = $stdinRaw
+                if ($hook.cwd -is [string] -and -not (Test-Path -LiteralPath $hook.cwd -PathType Container)) {
+                    $sub = [ordered]@{}
+                    foreach ($n in @('session_id', 'hook_event_name', 'source')) {
+                        $field = $hook.PSObject.Properties[$n]
+                        if ($field -and $null -ne $field.Value) { $sub[$n] = [string]$field.Value }
+                    }
+                    $sub.cwd = $boxPath
+                    $send = $sub | ConvertTo-Json -Compress
+                }
                 # The finally runs on the `exit 2` too, so a delivered wake leaves no file behind.
                 try {
-                    $out = ($stdinRaw | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') -Wake -WakeNames $names -WakeOut $wakeFile 2>$null)
+                    $out = ($send | & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'mail-drain.ps1') -Wake -WakeNames $names -WakeOut $wakeFile 2>$null)
                     if ($LASTEXITCODE -eq 2) {
                         $said = $null
                         try { $said = [string](($out -join '') | ConvertFrom-Json -EA Stop).wakeSha256 } catch { }

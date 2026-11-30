@@ -580,12 +580,16 @@ Two results, and the second is the one that matters:
 >    and a hand-typed message in the same shape did not wake. A marked announce waits in the inbox
 >    for the boundary drain, which shows it if it is still live; the hook's 120-minute TTL means an
 >    announce left waiting longer is swept to `expired/` unshown, with an `expired-unshown` receipt.
->    In a woken turn it is not shown before that turn's `Stop`. Any message without the mark is
+>    In a woken turn it is not shown before that turn's `Stop`, except as the next sentences but
+>    one say. Any message without the mark is
 >    treated as before, whatever it says. A file the filter cannot read or parse, or one over
 >    8192 bytes, is still passed to the drain, and the session wakes only if the drain shows
->    something from it.
+>    something from it. A marked message that shares a stem with mail the watcher names is named
+>    too, because the drain keeps only the first file of a stem; a wake can then show it in that
+>    mail's place, as before the filter existed.
 >    **Two limits on a long-lived watcher came with the raised wait.** It stops at the first pass
->    after the process that started it ends. In a run against a fixture parent, a watcher without
+>    after the process that started it ends, unless it cannot find or read that process. In a run
+>    against a fixture parent, a watcher without
 >    that check marked mail shown, and wrote its receipt, after its parent had ended. Whether Claude
 >    Code stops a hook itself when an interactive session ends is not measured or documented, and
 >    this check cannot see a session end behind another process that outlives it, nor `/clear` if

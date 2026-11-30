@@ -15,8 +15,9 @@ mark, and each of them must wake. The announce hook's own use of the switch is t
 Each test that asserts no wake is paired with one that asserts a wake, because a watcher that never
 woke at all would pass the first half alone.
 
-The last tests cover the watcher's hours-long wait: its cap for a session id that cannot be marked,
-the end of the process that started it, and the folder it started in.
+The later tests cover the watcher's hours-long wait: its cap for a session id that cannot be marked,
+the end of the process that started it, and the folder it started in or the payload names. The last
+covers a no-wake broadcast that shares a stem with an alert.
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ from _session_mail_harness import (
     seed,
 )
 
+from tests._session_pin import seed_pin
 from tests.test_session_mail_watch_prompt_arming import (
     WATCH,
     _finish,
@@ -412,3 +414,75 @@ def test_the_starting_folder_can_be_deleted_and_mail_still_wakes(
         rc, err = _finish(proc)
     assert rc == 2, err
     assert "sent after the delete" in err, err
+
+
+@pytest.mark.parametrize("pinned", [pytest.param(False, id="no-pin"), pytest.param(True, id="pin")])
+def test_mail_still_wakes_once_the_folder_the_payload_names_is_deleted(
+    repo: Path, tmp_path: Path, pinned: bool
+) -> None:
+    """The drain refuses a payload cwd that is gone, so the watcher names the box folder instead.
+
+    On main the delete fails while the watcher holds the folder, and the alert wakes the session.
+    With no pin the drain has nothing else to answer for, so only the watcher's substitute can wake
+    it. The pinned case is the control: its pin answers either way.
+    """
+    start = repo / "start"
+    start.mkdir()
+    if pinned:
+        seed_pin(repo, repo, SELF_ID)
+    proc = _start(start, "Stop", max_wait=30)
+    try:
+        _wait_armed(repo)
+        start.rmdir()
+        assert not start.exists()
+        assert proc.poll() is None, "the watcher ended before the folder was deleted"
+        seed(repo, tmp_path, [{"kind": "alert", "body": "sent after the payload folder went"}])
+    finally:
+        rc, err = _finish(proc)
+    assert rc == 2, err
+    assert "sent after the payload folder went" in err, err
+
+
+# A stem and two claim tokens in a fixed sort order, so the test chooses which file the drain meets
+# first. The drain keeps the first file of a stem and drops the rest as duplicates.
+SHARED_STEM = "20261129T120000000-abc123"
+FIRST_TOKEN = "aaaa-1-1-1-00000001"
+SECOND_TOKEN = "aaaa-1-1-1-00000002"
+
+
+@pytest.mark.parametrize(
+    "marked_first",
+    [pytest.param(True, id="marked-file-first"), pytest.param(False, id="unmarked-file-first")],
+)
+def test_a_marked_broadcast_sharing_a_stem_with_an_alert_still_lets_it_wake(
+    repo: Path, tmp_path: Path, marked_first: bool
+) -> None:
+    """As on main, the session wakes in both orders, and the drain shows the first file of the stem.
+
+    With the marked file first, main shows the broadcast and the alert stays in the inbox for the
+    boundary drain. A watcher that left the marked file out of the names it hands the drain, and
+    did nothing else, made the drain drop the alert as a duplicate, so the session did not wake.
+    """
+    marked_token, alert_token = (
+        (FIRST_TOKEN, SECOND_TOKEN) if marked_first else (SECOND_TOKEN, FIRST_TOKEN)
+    )
+    specs: list[dict[str, Any]] = [
+        {**ANNOUNCE, "stem": SHARED_STEM, "token": marked_token},
+        {
+            "kind": "alert",
+            "body": "an alert under a shared stem",
+            "stem": SHARED_STEM,
+            "token": alert_token,
+        },
+    ]
+    # Written in sort order, so a poll between the two writes sees the file the drain meets first.
+    specs.sort(key=lambda s: str(s["token"]))
+    proc = _start(repo, "Stop", max_wait=30)
+    try:
+        _wait_armed(repo)
+        seed(repo, tmp_path, specs)
+    finally:
+        rc, err = _finish(proc)
+    assert rc == 2, err
+    assert ("tidy the docs" if marked_first else "an alert under a shared stem") in err, err
+    assert len(_inbox(repo)) == 2, "a wake consumed mail; the boundary drain would not show it"

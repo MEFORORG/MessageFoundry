@@ -323,13 +323,13 @@ def _watch_param(name: str) -> int:
 
 
 def test_the_installed_wait_spans_hours_and_stays_under_its_own_timeout(tmp_path: Path) -> None:
-    """A session idle for hours is still woken, and the watcher ends before Claude Code kills it.
+    """The installed wait is at least three hours and at least 300 s under its timeout.
 
-    Claude Code enforces the hook timeout on an asyncRewake hook, and a watcher killed at the timeout
-    looks like one that found nothing, so the wait must stay under it with room for pwsh's startup and
-    arming. Both halves are read from what the installer WRITES -- the entry's timeout and the
-    -MaxWaitSeconds its command passes -- so the pair cannot drift between the row and the settings
-    file. ADR 0161's MEASURED note records why the window is hours.
+    This checks settings only; no run has shown a watcher living past 1200 s. The wait must stay
+    under the timeout with room for pwsh's startup and arming. Both halves are read from what the
+    installer WRITES -- the entry's timeout and the -MaxWaitSeconds its command passes -- so the
+    pair cannot drift between the row and the settings file. ADR 0161's MEASURED note records why
+    the window is hours.
     """
     settings = tmp_path / "settings.json"
     rc, out = _run(settings, "-Script", "mail-watch")

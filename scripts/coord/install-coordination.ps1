@@ -443,9 +443,10 @@ $WIRING = @(
     # then re-renders the same mail as it consumes it, because a wake shows and holds rather than
     # consuming; output at Stop re-invokes the model, so that re-render costs a second extra turn
     # (measured 2026-11-29, an open finding in ADR 0161); a hook announce does not wake
-    # (announce-session.ps1 marks it with mail.ps1 -NoWake, and mail-watch.ps1 leaves it to the boundary
-    # drain), so it is not shown mid-turn or in a woken turn before that turn's Stop, and one whose
-    # 120-minute TTL ends first is swept unshown, with an expired-unshown receipt;
+    # (announce-session.ps1 marks it with mail.ps1 -NoWake, and mail-watch.ps1 leaves it to the
+    # boundary drain, unless it shares a stem with mail the watcher names), so it is not shown
+    # mid-turn or in a woken turn before that turn's Stop, and one whose 120-minute TTL ends first
+    # is swept unshown, with an expired-unshown receipt;
     # an arrival DURING a turn wakes the running
     # session mid-turn, for mail the turn's own Stop drain would have shown; mail written before a
     # watcher starts is that boundary's drain's, so mail it leaves over its caps waits for the next
@@ -575,12 +576,12 @@ if ($Status) {
             }
             if ($w.OptIn) {
                 # Absent is this row's default, so it never reads MISSING. An install leaves an unnamed
-                # opt-in entry as found, timeout included, so an entry that is not the row's says so: for
-                # mail-watch that is a root still on the old short window. The timeout is compared and
-                # printed as JSON text, so a missing one, a number written as text and any other value
-                # print as what they are instead of ending the report. The command is compared too,
-                # because it carries the wait: the row's timeout beside an old command is still the old
-                # short window.
+                # opt-in entry as found, timeout included, so an entry whose timeout or command is not the
+                # row's says so: for mail-watch that is a root still on the old short window. The timeout
+                # is compared and printed as JSON text, so a missing one, a number written as text and
+                # any other value print as what they are instead of ending the report. The command is
+                # compared too, because it carries the wait: the row's timeout beside an old command is
+                # still the old short window.
                 $state = if ($ours.Count -gt 0) { "OPT-IN, INSTALLED" } else { "OPT-IN, absent (default; -Script $($w.Stem) installs it)" }
                 $want = New-WakeShimCommand $w.Script $w.Marker ($w.Timeout - $WAKE_WAIT_MARGIN)
                 $stale = @(foreach ($h in @($ours | ForEach-Object { @($_.hooks) })) {
