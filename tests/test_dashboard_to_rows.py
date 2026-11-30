@@ -499,9 +499,9 @@ def test_batch_facts_name_the_cut_states_and_the_rows_tab_source() -> None:
     assert rows["batch_progress.batches_taken"]["value"] == 3
     assert rows["batch_progress.batches_other"]["value"] == 0
     note = rows["batch_progress"]["note"]
-    assert "as the Rows tab's Status records them; the workbook holds no ledger sync count" in note
+    assert "as the Rows tab's Status records them; no batch has a ledger sync count" in note
     assert "it is no ledger sync" in note
-    assert "begins with SHIPPED, CLOSED, DECLINED, SUPERSEDED" in note
+    assert "begins with SHIPPED, CLOSED, DECLINED, SUPERSEDED, RETIRED in capitals" in note
 
 
 def test_the_batch_note_names_each_source_it_used() -> None:

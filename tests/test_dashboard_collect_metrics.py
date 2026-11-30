@@ -1594,9 +1594,12 @@ def test_a_repeated_batch_counts_once_and_an_orphan_row_is_named(tmp_path: Path)
     m = _progress(tmp_path, _book({"Batch queue": queue, "Rows": rows}))
     assert (m.detail["rows_closed"], m.detail["rows_total"]) == (2, 6)
     assert m.detail["batches_total"] == 3
-    assert "lists these batches more than once, counted once: 20001" in m.detail["partial_error"]
     assert (
-        "1 batches on the 'Rows' tab are not on the 'Batch queue' tab"
+        "on more than one line, and only the first line counts: 20001"
+        in (m.detail["partial_error"])
+    )
+    assert (
+        "1 batches on the 'Rows' tab are no live batch on the 'Batch queue' tab"
         in (m.detail["partial_error"])
     )
 
@@ -1606,22 +1609,66 @@ def test_no_rows_anywhere_says_why(tmp_path: Path) -> None:
         _progress(tmp_path, _book({"Batch queue": _CUT_QUEUE}))
     with pytest.raises(cm.CollectError, match=r"no longer has the columns \['Status'\]"):
         _progress(tmp_path, _book({"Batch queue": _CUT_QUEUE, "Rows": [["Batch", "Row"]]}))
+    broken = [list(r) for r in _CUT_QUEUE]
+    for r in broken[1:]:
+        r[3] = "#REF!"
+    with pytest.raises(cm.CollectError, match="hold no ledger rows; 3 batches hold a 'Ledger"):
+        _progress(tmp_path, _book({"Batch queue": broken, "Rows": _CUT_ROWS}))
+
+
+def test_an_impossible_sync_count_is_malformed(tmp_path: Path) -> None:
+    queue = [list(r) for r in _CUT_QUEUE]
+    queue[1][3] = "5 / 3"
+    m = _progress(tmp_path, _book({"Batch queue": queue, "Rows": _CUT_ROWS}))
+    assert m.value <= 100
+    assert "cell that is no 'closed / rows' count: 20001" in m.detail["partial_error"]
+
+
+def test_a_batch_retired_empty_does_not_swallow_its_rows(tmp_path: Path) -> None:
+    queue = [*_CUT_QUEUE, ["20009", "EMPTY", "", "", ""]]
+    rows = [*_CUT_ROWS, ["20009", "7777", "P1", "", "SHIPPED"]]
+    m = _progress(tmp_path, _book({"Batch queue": queue, "Rows": rows}))
+    assert m.detail["rows_total"] == 6
+    assert "are no live batch on the 'Batch queue' tab" in m.detail["partial_error"]
+    assert "20009" in m.detail["partial_error"]
+
+
+def test_a_float_typed_batch_or_row_number_still_matches(tmp_path: Path) -> None:
+    rows = [r if i == 0 else [f"{r[0]}.0", f"{r[1]}.0", *r[2:]] for i, r in enumerate(_CUT_ROWS)]
+    m = _progress(tmp_path, _book({"Batch queue": _CUT_QUEUE, "Rows": rows}))
+    assert (m.detail["rows_closed"], m.detail["rows_total"]) == (2, 6)
+    assert "partial_error" not in m.detail
+
+
+def test_a_column_headed_twice_is_refused(tmp_path: Path) -> None:
+    rows = [[*_CUT_ROWS[0], "Status"], *_CUT_ROWS[1:]]
+    with pytest.raises(cm.CollectError, match=r"heads more than one column \['Status'\]"):
+        _progress(tmp_path, _book({"Batch queue": _CUT_QUEUE, "Rows": rows}))
 
 
 def test_rows_tab_census_counts_only_a_status_that_begins_closed() -> None:
-    got = cm.rows_tab_census(_CUT_ROWS)
+    got, repeats = cm.rows_tab_census(_CUT_ROWS)
     assert got == {"20001": (2, 3), "20002": (0, 2), "20003": (0, 1)}
+    assert repeats == 0
 
     def one(status: str, row: str = "5") -> Any:
-        return cm.rows_tab_census([["Batch", "Row", "Status"], ["1", row, status]])
+        return cm.rows_tab_census([["Batch", "Row", "Status"], ["1", row, status]])[0]
 
-    for status in ("DECLINED by owner", " SUPERSEDED by #12", "SHIPPED", "CLOSED in PR 3454"):
+    for status in (
+        "DECLINED by owner",
+        " SUPERSEDED by #12",
+        "SHIPPED",
+        "CLOSED in PR 3454",
+        "RETIRED -- tombstoned",
+    ):
         assert one(status) == {"1": (1, 1)}, status
     for status in (
         "Shipped",
         "Closed PR 3400 unmerged",
         "SHIPPED?",
         "SHIPPED-pending review",
+        "SHIPPED/PARTIAL",
+        "SHIPPED slice 1; PARTIAL remainder",
         "SHIPPEDX",
         "not CLOSED",
         "Built in PR 3467, proposed SHIPPED",
@@ -1629,7 +1676,15 @@ def test_rows_tab_census_counts_only_a_status_that_begins_closed() -> None:
         "PARTIAL",
     ):
         assert one(status) == {"1": (0, 1)}, status
-    assert one("SHIPPED", row="") == {}  # a line with no Row number is no ledger row
+    for row in ("", "see above"):  # a line with no row number is no ledger row
+        assert one("SHIPPED", row=row) == {}
+
+
+def test_a_repeated_row_counts_once_under_its_first_batch() -> None:
+    got, repeats = cm.rows_tab_census(
+        [["Batch", "Row", "Status"], ["5", "1", "SHIPPED"], ["5", "1", "SHIPPED"], ["6", "1", ""]]
+    )
+    assert (got, repeats) == ({"5": (1, 1)}, 2)
 
 
 @pytest.mark.parametrize(

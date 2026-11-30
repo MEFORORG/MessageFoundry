@@ -1307,12 +1307,23 @@ _CLOSED_OF = re.compile(r"\s*(\d+)\s*/\s*(\d+)\s*")
 #: The queue tab's ledger-sync column, '<closed> / <rows>' per batch when a sync filled it.
 _SYNC_COLUMN = "Ledger closed / rows"
 #: The ledger words, in capitals, that a Rows-tab Status must BEGIN with for its row to count
-#: closed. Capitals only, and not followed by "?", "-" or a word character, so "Closed PR 3400
-#: unmerged", "SHIPPED?" and "SHIPPED-pending" count open.
-RUNBOOK_CLOSED_WORDS = ("SHIPPED", "CLOSED", "DECLINED", "SUPERSEDED")
+#: closed. Capitals only, and not followed by "?", "-", "/" or a word character, so "Closed PR
+#: 3400 unmerged", "SHIPPED?" and "SHIPPED/PARTIAL" count open. RETIRED is the ledger's
+#: superseded banner.
+RUNBOOK_CLOSED_WORDS = ("SHIPPED", "CLOSED", "DECLINED", "SUPERSEDED", "RETIRED")
 _CLOSED_STATUS = re.compile(
-    r"\s*(?:" + "|".join(map(re.escape, RUNBOOK_CLOSED_WORDS)) + r")(?![\w?-])"
+    r"\s*(?:" + "|".join(map(re.escape, RUNBOOK_CLOSED_WORDS)) + r")(?![\w?/-])"
 )
+#: Anywhere in a Status, an open remainder, as read_batch.py's R6 reads it: such a row is open.
+_OPEN_REMAINDER = re.compile(r"PARTIAL", re.IGNORECASE)
+#: A batch or row number as the workbook stores it: "436", or "436.0" from a float-typed cell.
+_WHOLE_TEXT = re.compile(r"\s*(\d+)(?:\.0*)?\s*")
+
+
+def _number(text: str) -> str | None:
+    """A batch or row number in one spelling, or ``None`` when the cell holds no whole number."""
+    m = _WHOLE_TEXT.fullmatch(text)
+    return str(int(m[1])) if m else None
 
 
 def default_runbook(env: Mapping[str, str]) -> Path | None:
@@ -1430,66 +1441,87 @@ def xlsx_sheet_rows(data: bytes, sheet: str) -> list[list[str]]:
     return rows
 
 
-def _header_at(rows: Sequence[Sequence[str]], tab: str, need: Sequence[str]) -> dict[str, int]:
+def _header_at(
+    rows: Sequence[Sequence[str]], tab: str, need: Sequence[str], optional: Sequence[str] = ()
+) -> dict[str, int]:
+    """Column index per header name: every ``need`` name, and each ``optional`` one present. A
+    name that heads two columns is refused, since which one is meant cannot be known."""
     if not rows:
         raise CollectError(f"the {tab!r} tab is empty")
     header = [h.strip() for h in rows[0]]
     missing = [h for h in need if h not in header]
     if missing:
         raise CollectError(f"the {tab!r} tab no longer has the columns {missing}")
-    return {h: header.index(h) for h in need}
+    twice = [h for h in (*need, *optional) if header.count(h) > 1]
+    if twice:
+        raise CollectError(f"the {tab!r} tab heads more than one column {twice}")
+    return {h: header.index(h) for h in (*need, *optional) if h in header}
 
 
 def _cell(row: Sequence[str], i: int) -> str:
     return row[i].strip() if i < len(row) else ""
 
 
-def rows_tab_census(rows: Sequence[Sequence[str]]) -> dict[str, tuple[int, int]]:
+def rows_tab_census(rows: Sequence[Sequence[str]]) -> tuple[dict[str, tuple[int, int]], int]:
     """Per batch, (rows whose Status records a closed ledger row, rows), from the ``Rows`` tab's
-    rows, header first. A line with no Batch or no Row number is no ledger row. The seats write
-    that Status by hand, so it is no ledger sync: a row counts closed only when its Status BEGINS
-    with one of :data:`RUNBOOK_CLOSED_WORDS`, so "proposed SHIPPED" or "Remainder ..., SHIPPED"
-    counts open."""
+    rows, header first; and how many lines repeat a row number already counted, which count once,
+    under the first batch that lists them. A line whose Batch or Row is no whole number is no
+    ledger row.
+
+    The seats write that Status by hand, so it is no ledger sync: a row counts closed only when
+    its Status BEGINS with one of :data:`RUNBOOK_CLOSED_WORDS` and names no PARTIAL remainder, so
+    "proposed SHIPPED" or "SHIPPED; PARTIAL remainder" counts open."""
     at = _header_at(rows, RUNBOOK_ROWS_SHEET, ("Batch", "Row", "Status"))
     got: dict[str, tuple[int, int]] = {}
+    seen: set[str] = set()
+    repeats = 0
     for row in rows[1:]:
-        batch = _cell(row, at["Batch"])
-        if not batch or not _cell(row, at["Row"]):
+        batch = _number(_cell(row, at["Batch"]))
+        number = _number(_cell(row, at["Row"]))
+        if batch is None or number is None:
             continue
+        if number in seen:
+            repeats += 1
+            continue
+        seen.add(number)
+        status = _cell(row, at["Status"])
+        shut = _CLOSED_STATUS.match(status) is not None and not _OPEN_REMAINDER.search(status)
         closed, total = got.get(batch, (0, 0))
-        shut = _CLOSED_STATUS.match(_cell(row, at["Status"])) is not None
         got[batch] = (closed + shut, total + 1)
-    return got
+    return got, repeats
 
 
 def batch_census(
     rows: Sequence[Sequence[str]], by_batch: Mapping[str, tuple[int, int]] | None = None
 ) -> dict[str, Any]:
     """Batches and their ledger rows by state, from the queue tab's rows, header first. A
-    retired EMPTY number is left out, and a batch number listed twice is counted once.
+    retired EMPTY number is left out. A batch number on a second line is ``duplicates``, and only
+    its first line counts.
 
     A batch's rows come from its ledger-sync cell when that holds a count (the workbook's own
     ledger sync). When the cell is blank, or the column is gone, they come from ``by_batch`` (the
     Rows tab's Status, see :func:`rows_tab_census`); a batch it lacks is ``unsynced``. A cell that
-    holds something other than a count is ``malformed`` and never falls back, so a broken sync is
-    reported rather than papered over. The cut of 2026-11-26 left the column blank in every
-    batch."""
-    at = _header_at(rows, RUNBOOK_SHEET, ("Batch", "State"))
-    header = [h.strip() for h in rows[0]]
-    sync_at = header.index(_SYNC_COLUMN) if _SYNC_COLUMN in header else None
+    holds something other than a count, or more closed rows than rows, is ``malformed`` and never
+    falls back, so a broken sync is reported rather than papered over. ``orphans`` are
+    ``by_batch`` batches with no live line here. The cut of 2026-11-26 left the column blank in
+    every batch."""
+    at = _header_at(rows, RUNBOOK_SHEET, ("Batch", "State"), (_SYNC_COLUMN,))
+    sync_at = at.get(_SYNC_COLUMN)
 
     batches: dict[str, int] = {}
     closed: dict[str, int] = {}
     total: dict[str, int] = {}
     sources = {"ledger_sync": 0, "rows_tab": 0}
     listed: set[str] = set()
+    live: set[str] = set()
     duplicates: list[str] = []
     unsynced: list[str] = []
     malformed: list[str] = []
     for row in rows[1:]:
-        batch = _cell(row, at["Batch"])
-        if not batch:
+        text = _cell(row, at["Batch"])
+        if not text:
             continue
+        batch = _number(text) or text
         if batch in listed:
             duplicates.append(batch)
             continue
@@ -1497,10 +1529,11 @@ def batch_census(
         state = _cell(row, at["State"]).upper() or "(blank)"
         if state == RUNBOOK_EMPTY:
             continue
+        live.add(batch)
         batches[state] = batches.get(state, 0) + 1
         cell = "" if sync_at is None else _cell(row, sync_at)
         m = _CLOSED_OF.fullmatch(cell) if cell else None
-        if m is not None:
+        if m is not None and int(m[1]) <= int(m[2]):
             shut, rows_in = int(m[1]), int(m[2])
             sources["ledger_sync"] += 1
         elif cell:
@@ -1520,15 +1553,20 @@ def batch_census(
         "rows": total,
         "sources": sources,
         "sync_column": sync_at is not None,
-        "listed": listed,
         "duplicates": duplicates,
         "unsynced": unsynced,
         "malformed": malformed,
+        "orphans": sorted(set(by_batch or ()) - live, key=_by_number),
     }
 
 
-def _some(names: Sequence[str] | set[str]) -> str:
-    return ", ".join(sorted(names)[:10])
+def _by_number(name: str) -> tuple[int, str]:
+    return (len(name), name)
+
+
+def _some(names: Sequence[str]) -> str:
+    """At most ten names, in sheet order, each once."""
+    return ", ".join(list(dict.fromkeys(names))[:10])
 
 
 def c_batch_progress(ctx: Context, m: Metric) -> None:
@@ -1543,25 +1581,60 @@ def c_batch_progress(ctx: Context, m: Metric) -> None:
     queue = xlsx_sheet_rows(data, RUNBOOK_SHEET)
     got = batch_census(queue)
     rows_tab_error: str | None = None
-    orphans: set[str] = set()
+    repeats = 0
     if got["unsynced"]:
         # Read only when the ledger sync left a batch uncounted, so a fully synced workbook
         # needs no Rows tab.
         try:
-            by_batch = rows_tab_census(xlsx_sheet_rows(data, RUNBOOK_ROWS_SHEET))
+            by_batch, repeats = rows_tab_census(xlsx_sheet_rows(data, RUNBOOK_ROWS_SHEET))
         except CollectError as exc:
             rows_tab_error = f"the {RUNBOOK_ROWS_SHEET!r} tab could not be read: {exc}"
         else:
             got = batch_census(queue, by_batch)
-            orphans = set(by_batch) - got["listed"]
+
+    # Every reason a row went uncounted, said whether or not any row was counted.
+    faults: list[str] = []
+    if not got["sync_column"]:
+        faults.append(
+            f"the {RUNBOOK_SHEET!r} tab has no {_SYNC_COLUMN!r} column, so no batch has a "
+            "ledger sync count"
+        )
+    if got["malformed"]:
+        faults.append(
+            f"{len(got['malformed'])} batches hold a {_SYNC_COLUMN!r} cell that is no "
+            f"'closed / rows' count: {_some(got['malformed'])}"
+        )
+    if rows_tab_error:
+        faults.append(rows_tab_error)
+    if got["unsynced"]:
+        where = (
+            "and the Rows tab was not read"
+            if rows_tab_error
+            else f"and no row on the {RUNBOOK_ROWS_SHEET!r} tab"
+        )
+        faults.append(
+            f"{len(got['unsynced'])} batches carry no 'closed / rows' count {where}: "
+            + _some(got["unsynced"])
+        )
+    if got["duplicates"]:
+        faults.append(
+            f"the {RUNBOOK_SHEET!r} tab lists these batches on more than one line, and only the "
+            f"first line counts: {_some(got['duplicates'])}"
+        )
+    if got["orphans"]:
+        faults.append(
+            f"{len(got['orphans'])} batches on the {RUNBOOK_ROWS_SHEET!r} tab are no live batch "
+            f"on the {RUNBOOK_SHEET!r} tab, so their rows are not counted: " + _some(got["orphans"])
+        )
+    if repeats:
+        faults.append(
+            f"{repeats} lines on the {RUNBOOK_ROWS_SHEET!r} tab repeat a row number, counted once"
+        )
+
     closed = sum(got["rows_closed"].values())
     total = sum(got["rows"].values())
     if not total:
-        why = f"; {rows_tab_error}" if rows_tab_error else ""
-        raise CollectError(
-            f"the runbook's batches hold no ledger rows: no {_SYNC_COLUMN!r} count and no row on "
-            f"the {RUNBOOK_ROWS_SHEET!r} tab{why}"
-        )
+        raise CollectError("; ".join(["the runbook's batches hold no ledger rows", *faults]))
     m.value = floor_pct(closed, total)
     # Progress, not a health bar: no threshold says what share of the runbook should be closed.
     m.status = "info"
@@ -1577,43 +1650,8 @@ def c_batch_progress(ctx: Context, m: Metric) -> None:
         "state_as_of": "the runbook as last saved; batches_by_source says how many batches the "
         f"ledger sync counted and how many the hand-written {RUNBOOK_ROWS_SHEET!r} tab Status did",
     }
-    if not got["sync_column"]:
-        add_partial(
-            m.detail,
-            f"the {RUNBOOK_SHEET!r} tab has no {_SYNC_COLUMN!r} column, so no batch has a "
-            "ledger sync count",
-        )
-    if got["malformed"]:
-        add_partial(
-            m.detail,
-            f"{len(got['malformed'])} batches hold a {_SYNC_COLUMN!r} cell that is no "
-            f"'closed / rows' count: {_some(got['malformed'])}",
-        )
-    if rows_tab_error:
-        add_partial(m.detail, rows_tab_error)
-    if got["unsynced"]:
-        where = (
-            "and the Rows tab was not read"
-            if rows_tab_error
-            else f"and no row on the {RUNBOOK_ROWS_SHEET!r} tab"
-        )
-        add_partial(
-            m.detail,
-            f"{len(got['unsynced'])} batches carry no 'closed / rows' count {where}: "
-            + _some(got["unsynced"]),
-        )
-    if got["duplicates"]:
-        add_partial(
-            m.detail,
-            f"the {RUNBOOK_SHEET!r} tab lists these batches more than once, counted once: "
-            + _some(set(got["duplicates"])),
-        )
-    if orphans:
-        add_partial(
-            m.detail,
-            f"{len(orphans)} batches on the {RUNBOOK_ROWS_SHEET!r} tab are not on the "
-            f"{RUNBOOK_SHEET!r} tab, so their rows are not counted: {_some(orphans)}",
-        )
+    for fault in faults:
+        add_partial(m.detail, fault)
 
 
 @dataclass(frozen=True)
