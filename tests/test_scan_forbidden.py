@@ -4061,12 +4061,13 @@ def test_an_allowlisted_line_in_real_utf16_text_is_not_reported_from_a_byte_read
 
 
 @pytest.mark.parametrize("nul_at", ["head", "tail"])
-def test_a_utf8_mark_does_not_stop_an_allowlisted_first_line_in_a_nul_file(
+def test_an_allowlisted_first_line_behind_a_utf8_mark_is_excused_only_in_text(
     sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nul_at: str
 ) -> None:
-    """BACKLOG #5583. With a NUL, the text reading kept U+FEFF on line 1 while the byte reading
-    dropped it, so a vetted first line was a hit from one of them. A NUL in the head makes the file
-    binary, which has no text reading, so no entry excuses its token there."""
+    """BACKLOG #5583. With a NUL past the head, the text reading kept U+FEFF on line 1 while the
+    byte reading dropped it, so a vetted first line was a hit from one of them; it is now excused. A
+    NUL in the head makes the file binary, which has no text reading, so its token is still a hit
+    whatever the allowlist holds."""
     line = "vetted contact ACME sample"
     body = f"{line}\n".encode() + (b"x\x00\n" if nul_at == "head" else b"x\n" * 3000 + b"\x00\n")
     p = tmp_path / "marked.txt"
@@ -4343,10 +4344,10 @@ def test_a_file_named_on_the_command_line_whose_real_path_fails_is_its_own_hit(
 
 
 def test_a_version_number_in_a_binary_is_not_a_routable_ip(sf, tmp_path: Path) -> None:
-    """BACKLOG #5583, owner ruling 2026-11-30. A DLL's four-part version resource in UTF-16LE read
-    as a routable IP address from a byte reading, at line 0, so every DLL blocked the run. A byte
-    reading now looks for no IP address. A name token beside it is the control that the file was
-    searched."""
+    """BACKLOG #5583, the owner's option A ruling. A DLL's four-part version resource in UTF-16LE
+    read as a routable IP address from a byte reading, at line 0, so every DLL blocked the run. A
+    byte reading now looks for no IP address. A name token beside it is the control that the file
+    was searched."""
     dll = tmp_path / "native.dll"
     dll.write_bytes(_pe_with_a_version())
     assert sf.scan_file(dll) == []
@@ -4358,7 +4359,7 @@ def test_a_version_number_in_a_binary_is_not_a_routable_ip(sf, tmp_path: Path) -
 def test_a_name_token_in_a_binary_fails_whatever_the_allowlist_holds(
     sf_main, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoding: str
 ) -> None:
-    """BACKLOG #5583, owner ruling 2026-11-30. A customer name or an estate token found in a
+    """BACKLOG #5583, the owner's option A ruling. A customer name or an estate token found in a
     binary's bytes always fails: no allowlist entry excuses a byte reading's hit, not even one that
     matches every line, and no entry names a whole file any more."""
     root = tmp_path / "tree"
@@ -4410,6 +4411,19 @@ def test_an_allowlisted_utf8_line_in_a_nul_file_is_not_reported_from_a_byte_read
     assert sf.scan_file(p) == []
 
 
+def test_an_allowlisted_line_in_utf16_behind_a_utf32_mark_is_not_reported_again(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A UTF-32 mark the bytes disagree with also earns a UTF-16 text reading; its byte reading is
+    that text reading again, so an allowlisted line in it is not reported at line 0."""
+    line = "vetted contact ACME sample"
+    p = tmp_path / "marked32.txt"
+    p.write_bytes(codecs.BOM_UTF32_LE + f"junk\n{line}\n".encode("utf-16-le"))
+    assert sf.scan_file(p)
+    monkeypatch.setattr(sf, "ALLOWLIST", [re.compile(re.escape(line))])
+    assert sf.scan_file(p) == []
+
+
 def test_a_byte_hit_is_kept_when_the_byte_pass_then_fails(
     sf_main, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -4450,9 +4464,37 @@ def test_the_bound_is_checked_on_the_handle_the_byte_readings_read(
             f.write(b"plain " * 2000)
         return out
 
+    # The control: under the bound, the same file is searched and passes.
+    assert sf._scan_file(p, "grows.bin") == ([], "unread")
     monkeypatch.setattr(sf, "_read_text", then_grow)
     hits, state = sf._scan_file(p, "grows.bin")
     assert state == "unreadable"
+    assert len(hits) == 1 and hits[0].startswith("grows.bin:0: too large to search ("), hits
+
+
+def test_a_file_that_grows_while_it_is_read_is_refused_past_the_bound(
+    sf, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The size at open is not the last word: the bytes read from the handle are counted too, so
+    a file appended to while the byte readings read it is refused once they pass the bound."""
+    monkeypatch.setattr(sf, "_BYTE_READING_LIMIT", 4096)
+    monkeypatch.setattr(sf, "_CHUNK_BYTES", 64)
+    p = tmp_path / "grows.bin"
+    p.write_bytes(b"\x00\x01" + b"plain " * 100)
+    assert sf._scan_file(p, "grows.bin") == ([], "unread")
+    real = sf._Reading.feed
+    grown: list[bool] = []
+
+    def feed_then_grow(self: Any, chunk: bytes, last: bytes) -> Any:
+        if not grown:
+            grown.append(True)
+            with p.open("ab") as f:
+                f.write(b"plain " * 2000)
+        return real(self, chunk, last)
+
+    monkeypatch.setattr(sf._Reading, "feed", feed_then_grow)
+    hits, state = sf._scan_file(p, "grows.bin")
+    assert grown and state == "unreadable"
     assert len(hits) == 1 and hits[0].startswith("grows.bin:0: too large to search ("), hits
 
 

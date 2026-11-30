@@ -2673,7 +2673,8 @@ _RUN_HEAD = {cls: re.compile(f"[{cls}]*") for cls in (_UTF8_RUN, _WIDE_RUN)}
 
 
 class _TooLarge(Exception):
-    """A file with a NUL over _BYTE_READING_LIMIT, which ``_scan_file`` reports as a refusal."""
+    """A file with a NUL over _BYTE_READING_LIMIT, which ``_scan_file`` or ``_content_hits``
+    reports as a refusal (``_too_large``)."""
 
     def __init__(self, size: int) -> None:
         super().__init__(size)
@@ -2921,9 +2922,10 @@ def _read_text(path: Path) -> tuple[list[str], bool, bool, frozenset[tuple[str, 
     """The file's readings as text, whether it holds a NUL, which earns it the byte readings
     (``_byte_reading_runs``), whether it is binary, and the byte readings a text reading already
     is (``_content_hits``). Raises ``OSError`` when the file cannot be read, ``_TooLarge`` when it
-    holds a NUL and is too large to search, which is found before more than the bound is read, and
-    ``MemoryError`` when its text will not fit; ``scan_file`` reports each as a hit: an unread file
-    is not a clean one (BACKLOG #5583).
+    is text with a NUL in its first _BYTE_READING_LIMIT bytes and is larger than that, found before
+    more is read, or holds a NUL past them, and ``MemoryError`` when its text will not fit;
+    ``scan_file`` reports each as a hit: an unread file is not a clean one (BACKLOG #5583). A
+    binary file is not read here, so ``_byte_reading_runs`` checks its size.
 
     The readings are one, unless the bytes disagree with a byte-order mark. A NUL near the start used
     to mean binary outright, so UTF-16 and UTF-32 text, which a Windows tool writes routinely, went
@@ -2933,7 +2935,8 @@ def _read_text(path: Path) -> tuple[list[str], bool, bool, frozenset[tuple[str, 
     searched through the byte readings alone, where it used to be set aside unread, so a token in
     UTF-8 text with a NUL, or in a binary blob, passed the gate. Any file with a NUL anywhere gets
     the byte readings, so a UTF-16 tail behind a UTF-8 head, a UTF-8 tail behind a UTF-16 head, or
-    UTF-16 text mostly above U+00FF is still seen (BACKLOG #5583, fail closed). At least a
+    UTF-16 text mostly above U+00FF is still seen by every detector but the IP one, which no byte
+    reading runs (BACKLOG #5583, fail closed). At least a
     compressed or encrypted file's content, UTF-32 text that does not start on a 4-byte boundary,
     and a word in a wide reading written in a script _WIDE_RUN leaves out are seen by none of them,
     which is why a binary file is not counted as scanned."""
@@ -2958,8 +2961,7 @@ def _read_text(path: Path) -> tuple[list[str], bool, bool, frozenset[tuple[str, 
         # A UTF-8 mark is dropped, as a byte reading drops it, so a first line an allowlist entry
         # excuses is excused with or without a NUL elsewhere in the file.
         codec = wide or "utf-8-sig"
-        same = _SAME_READINGS[wide] if wide else _SAME_READINGS["utf-8"]
-        return [data.decode(codec, errors="replace")], nul, False, same
+        return [data.decode(codec, errors="replace")], nul, False, _SAME_READINGS[wide or "utf-8"]
     bom, codec = bom_codec
     wide_text = data.decode(codec, errors="replace")
     order = {
@@ -2975,10 +2977,12 @@ def _read_text(path: Path) -> tuple[list[str], bool, bool, frozenset[tuple[str, 
     # hid every token of the other (fail closed). A UTF-32 mark is also UTF-16 text whose first
     # character is U+0000 (FF FE 00 00 in little-endian), so that reading is scanned too.
     readings = [wide_text, data.decode("utf-8", errors="replace")]
+    same = _SAME_READINGS[order] | _SAME_READINGS["utf-8"]
     if codec == "utf-32":
         utf16 = "utf-16-le" if bom == codecs.BOM_UTF32_LE else "utf-16-be"
         readings.append(data.decode(utf16, errors="replace"))
-    return readings, nul, False, _SAME_READINGS[order] | _SAME_READINGS["utf-8"]
+        same |= _SAME_READINGS[utf16]
+    return readings, nul, False, same
 
 
 def scan_file(path: Path, rel_posix: str | None = None, *, show_context: bool = False) -> list[str]:
@@ -3981,7 +3985,8 @@ def main(argv: list[str]) -> int:
             "FORBIDDEN CONTENT -- commit blocked (fail closed):",
             hits,
             "A real customer/host string must be removed, not allowlisted. For a genuine false "
-            "positive, narrow the pattern or add a vetted line to scripts/security/scan-allowlist.txt.",
+            "positive, narrow the pattern or add a vetted line to scripts/security/scan-allowlist.txt. "
+            "No line excuses a line-0 content hit found in a file's raw bytes.",
         )
     return 0
 
