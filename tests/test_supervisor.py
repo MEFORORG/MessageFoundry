@@ -1628,3 +1628,36 @@ async def test_a_cancelled_preflight_kills_and_reaps_its_child(
             if process.returncode is None:
                 process.kill()
                 await process.wait()
+
+
+@pytest.mark.asyncio
+async def test_a_preflight_past_its_deadline_is_refused_and_its_child_reaped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The timeout arm shares the kill-and-reap of vault BACKLOG #6835: it refuses, and leaves no
+    child behind."""
+    started: list[asyncio.subprocess.Process] = []
+    real_exec = asyncio.create_subprocess_exec
+    sleeper = "import time; time.sleep(120)  # BACKLOG 6835 timeout probe"
+
+    async def _capture(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        process = await real_exec(*args, **kwargs)
+        if sleeper in args:
+            started.append(process)
+        return process
+
+    monkeypatch.setattr(
+        supervisor_mod, "python_child_argv", lambda _module: [sys.executable, "-c", sleeper]
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _capture)
+    monkeypatch.setattr(supervisor_mod, "PREFLIGHT_SECONDS", 0.5)
+    try:
+        refusal = await preflight_shard_config("unused-config")
+        assert refusal is not None and "did not finish loading" in refusal
+        assert len(started) == 1
+        assert started[0].returncode is not None
+    finally:
+        for process in started:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()

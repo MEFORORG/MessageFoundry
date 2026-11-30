@@ -294,7 +294,7 @@ async def _end_preflight_child(process: asyncio.subprocess.Process) -> None:
         await asyncio.wait_for(process.wait(), timeout=_PREFLIGHT_EXIT_WAIT)
     except TimeoutError:
         logger.warning(
-            "config pre-flight: its child process did not exit within %gs of being killed",
+            "config pre-flight: its child process had not exited %gs after the kill was attempted",
             _PREFLIGHT_EXIT_WAIT,
         )
 
