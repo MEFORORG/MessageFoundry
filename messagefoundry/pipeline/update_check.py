@@ -4,7 +4,7 @@
 
 The MVP — and the only thing built — is a passive, **zero-egress** "pinned-vs-current" diff: it compares
 the running :data:`messagefoundry.__version__` against the version recorded in the **installed
-distribution metadata** (``importlib.metadata.version("messagefoundry")``). No PyPI call, no DNS, no
+distribution metadata** (the ``Version`` of ``importlib.metadata.metadata("messagefoundry")``). No PyPI call, no DNS, no
 socket — the comparison reads metadata already present in the install. The result (``current_version`` /
 ``pinned_version`` / a derived ``update_available`` bool) carries **only version strings** — no message
 content, no dependency list, no host data.
@@ -34,6 +34,7 @@ from importlib import metadata
 from messagefoundry import __version__
 from messagefoundry.config.settings import UpdateCheckSettings
 from messagefoundry.pipeline.alerts import AlertSink, LoggingAlertSink
+from messagefoundry.redaction import safe_exc
 
 __all__ = ["UpdateCheckResult", "UpdateCheckRunner", "compare_versions"]
 
@@ -103,23 +104,28 @@ def installed_pinned_version() -> str | None:
     Returns ``None`` in a source/checkout run where ``messagefoundry`` isn't installed as a distribution
     (no metadata) — the diff then reports ``update_available=False`` (nothing to compare against).
 
-    Also ``None``, with a warning, when the metadata cannot be read: ``importlib.metadata`` suppresses
-    only some read errors, so another ``OSError``, or a METADATA file that is not UTF-8
-    (``UnicodeDecodeError``, a ``ValueError``), escapes it (vault BACKLOG #6836). The ``Version`` is
-    read with ``.get`` rather than through ``metadata.version``, which for a METADATA file with no
+    Also ``None``, with a warning, at least when the metadata cannot be read: ``importlib.metadata``
+    suppresses some read errors, at least ``PermissionError``, and reads such a file as empty, so it
+    then names no version; others escape it, at least another ``OSError`` and, for a METADATA file
+    that is not UTF-8, ``UnicodeDecodeError``, a ``ValueError`` (vault BACKLOG #6836). An error of
+    any other kind still propagates; the supervised loop logs it. The ``Version`` is read with
+    ``.get`` rather than through ``metadata.version``, which for a METADATA file with no
     ``Version`` returns ``None`` with a DeprecationWarning that it will become a ``KeyError``, and
-    raises that warning where warnings are errors. A version diff must never fail because of the
-    install it reads."""
+    raises that warning where warnings are errors."""
     try:
         package = metadata.metadata(PACKAGE_NAME)
     except metadata.PackageNotFoundError:
         return None
     except (OSError, ValueError) as exc:
-        log.warning("update check: could not read the installed version metadata (%s)", exc)
+        log.warning(
+            "update check: could not read the installed version metadata (%s)", safe_exc(exc)
+        )
         return None
-    pinned = package.get("Version") if package is not None else None
+    pinned = package.get("Version")
     if not isinstance(pinned, str):
-        log.warning("update check: the installed version metadata names no version")
+        log.warning(
+            "update check: the installed version metadata names no version, or could not be read"
+        )
         return None
     return pinned
 
