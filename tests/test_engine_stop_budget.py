@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import logging
+import re
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -531,12 +533,24 @@ def _engine_errors(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     return [r for r in caplog.records if r.name == engine_module.__name__]
 
 
+def _held_then_noted(caplog: pytest.LogCaptureFixture, step: str, by: str) -> None:
+    """The engine logged ``step``'s RuntimeError, with its traceback, when it was held, then
+    noted that ``by`` is raised in its place, and logged nothing else."""
+    held, note = _engine_errors(caplog)
+    assert f"step {step!r} failed; the later steps still run" in held.getMessage()
+    assert held.exc_info is not None and isinstance(held.exc_info[1], RuntimeError)
+    assert f"{step!r} failed, as logged when it was held, and {by} is raised" in note.getMessage()
+    assert note.exc_info is None, "the replaced error's traceback was logged twice"
+
+
 async def test_an_early_stop_step_that_raises_skips_no_later_step(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """BACKLOG #8190 items 32 and 68: a runner stop ahead of the intake monitor that raised
     skipped the monitor's stop, the drains and the store's close. Every step runs now, and the
-    error is raised once the store has closed. It is raised, so it is not also logged."""
+    error is raised once the store has closed. It is also logged, once, with its step's name and
+    traceback, when it is held, so a process killed before the end does not lose it (the Lander's
+    hold H1)."""
     eng = await _engine(tmp_path)
     drain, _crl, _watch = _attach(eng)
     ran: list[str] = []
@@ -551,7 +565,11 @@ async def test_an_early_stop_step_that_raises_skips_no_later_step(
             await eng.stop()
     assert ran == ["backup", "update check", "intake monitor", "store close"]
     assert len(drain.timeouts) == 1, "the alert-state drain was skipped"
-    assert _engine_errors(caplog) == []
+    [record] = _engine_errors(caplog)
+    assert "engine stop step 'backup runner' failed; the later steps still run" in (
+        record.getMessage()
+    )
+    assert record.exc_info is not None and isinstance(record.exc_info[1], RuntimeError)
 
 
 async def test_an_intake_monitor_stop_that_raises_an_error_still_closes_the_store(
@@ -575,8 +593,8 @@ async def test_an_intake_monitor_stop_that_raises_an_error_still_closes_the_stor
 async def test_a_second_stop_step_failure_is_logged_and_the_first_is_raised(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Only one error can be raised, so each later one is logged when it is held, naming the
-    step, rather than lost."""
+    """Only one error can be raised. Each is logged when it is held, naming its step, the first
+    as well as the later ones, rather than lost."""
     eng = await _engine(tmp_path)
     ran: list[str] = []
     eng._backup_runner = _Raises(RuntimeError("first"), ran, "backup")  # type: ignore[assignment]
@@ -588,15 +606,18 @@ async def test_a_second_stop_step_failure_is_logged_and_the_first_is_raised(
         ):
             await eng.stop()
     assert ran == ["backup", "update check", "store close"]
-    [record] = _engine_errors(caplog)
-    assert "'update check runner' failed after the 'backup runner' step" in record.getMessage()
-    assert record.exc_info is not None and isinstance(record.exc_info[1], ValueError)
+    first, second = _engine_errors(caplog)
+    assert "step 'backup runner' failed; the later steps still run" in first.getMessage()
+    assert first.exc_info is not None and isinstance(first.exc_info[1], RuntimeError)
+    assert "'update check runner' failed after the 'backup runner' step" in second.getMessage()
+    assert second.exc_info is not None and isinstance(second.exc_info[1], ValueError)
 
 
 async def test_a_cancel_in_an_early_step_is_raised_and_its_held_error_logged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A cancel is raised in place of an error a step raised, so that error is logged."""
+    """A cancel is raised in place of an error a step raised. That error was logged when it was
+    held, and the replacement is noted."""
     eng = await _engine(tmp_path)
     ran: list[str] = []
     eng._backup_runner = _Raises(RuntimeError("held"), ran, "backup")  # type: ignore[assignment]
@@ -609,9 +630,7 @@ async def test_a_cancel_in_an_early_step_is_raised_and_its_held_error_logged(
         ):
             await eng.stop()
     assert ran == ["backup", "cert", "update check", "store close"]
-    [record] = _engine_errors(caplog)
-    assert "'backup runner' failed, and a cancel is raised in its place" in record.getMessage()
-    assert record.exc_info is not None and isinstance(record.exc_info[1], RuntimeError)
+    _held_then_noted(caplog, "backup runner", "a cancel")
 
 
 @pytest.mark.parametrize(
@@ -627,7 +646,8 @@ async def test_a_graph_stop_that_fails_ends_the_stop_with_the_store_open(
 ) -> None:
     """The graph's stop is the one step not held: a graph whose stop failed may still be
     serving, so nothing that needs it stopped runs, the store stays open and the Transit lease is
-    kept. An earlier held error is logged, since this one is raised in its place."""
+    kept. An earlier held error was logged when it was held, and this one is raised in its
+    place."""
     monkeypatch.setattr(row_seal, "_leases", 0)
     eng = await _engine(tmp_path)
     drain, _crl, _watch = _attach(eng)
@@ -646,8 +666,7 @@ async def test_a_graph_stop_that_fails_ends_the_stop_with_the_store_open(
     assert not eng._store_close_reached
     assert row_seal._leases == 1, "the lease was released under a graph that may be serving"
     await eng.release_transit_pools(0.0)
-    [record] = _engine_errors(caplog)
-    assert f"'backup runner' failed, and {type(graph_stop).__name__}" in record.getMessage()
+    _held_then_noted(caplog, "backup runner", type(graph_stop).__name__)
 
 
 async def test_a_held_cancel_outranks_a_graph_stop_error(
@@ -696,7 +715,7 @@ async def test_a_system_exit_after_the_graph_skips_the_rest_but_not_the_close(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """After the graph's stop, a SystemExit skips the steps left, the store still closes, and it
-    is raised in place of an earlier error, which is then logged."""
+    is raised in place of an earlier error, which was logged when it was held."""
     eng = await _engine(tmp_path)
     drain, _crl, _watch = _attach(eng)
     ran: list[str] = []
@@ -710,5 +729,166 @@ async def test_a_system_exit_after_the_graph_skips_the_rest_but_not_the_close(
             await eng.stop()
     assert ran == ["backup", "intake monitor", "store close"]
     assert drain.timeouts == [], "a step after the SystemExit ran"
-    [record] = _engine_errors(caplog)
-    assert "'backup runner' failed, and SystemExit is raised in its place" in record.getMessage()
+    _held_then_noted(caplog, "backup runner", "SystemExit")
+
+
+class _GraphHeld:
+    """A graph whose stop waits until the test lets it go, so the log can be read while it runs.
+    A slow graph stop can outlast a supervisor's kill window (docs/SERVICE.md)."""
+
+    def __init__(self, ran: list[str]) -> None:
+        self._ran = ran
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def stop(self) -> None:
+        self._ran.append("registry")
+        self.entered.set()
+        await self.release.wait()
+
+
+def _logged_with_traceback(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The steps whose held error the engine has logged so far, with a traceback, in order."""
+    named = []
+    for record in _engine_errors(caplog):
+        found = re.search(r"engine stop step '([^']+)' failed", record.getMessage())
+        if found and record.exc_info is not None and record.exc_info[2] is not None:
+            named.append(found.group(1))
+    return named
+
+
+@pytest.mark.parametrize(
+    ("steps", "logged", "raised"),
+    [
+        ({"backup": RuntimeError("one")}, ["backup runner"], RuntimeError),
+        (
+            {"backup": RuntimeError("first"), "update": ValueError("second")},
+            ["backup runner", "update check runner"],
+            RuntimeError,
+        ),
+        (
+            {"backup": RuntimeError("held"), "cert": asyncio.CancelledError()},
+            ["backup runner"],
+            asyncio.CancelledError,
+        ),
+        (
+            {"backup": asyncio.CancelledError(), "update": RuntimeError("after the cancel")},
+            ["update check runner"],
+            asyncio.CancelledError,
+        ),
+        (
+            {"backup": RuntimeError("held"), "monitor": SystemExit(4)},
+            ["backup runner"],
+            SystemExit,
+        ),
+    ],
+    ids=["one-error", "two-errors", "error-then-cancel", "cancel-then-error", "error-system-exit"],
+)
+async def test_a_held_error_is_logged_before_the_graph_stop_ends(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    steps: dict[str, BaseException],
+    logged: list[str],
+    raised: type[BaseException],
+) -> None:
+    """The Lander's hold H1 on BACKLOG #8190: a held error was logged only once the whole stop
+    ended, so a process killed while the graph's stop still ran lost it. Each is logged, with its
+    step's name and traceback, before the next step starts; what runs, in what order, and what
+    is raised at the end are unchanged."""
+    eng = await _engine(tmp_path)
+    ran: list[str] = []
+    graph = _GraphHeld(ran)
+    eng._registry_runner = graph  # type: ignore[assignment]
+    slots = {
+        "backup": "_backup_runner",
+        "cert": "_cert_expiry_runner",
+        "update": "_update_check_runner",
+        "monitor": "_intake_monitor",
+    }
+    for key, exc in steps.items():
+        setattr(eng, slots[key], _Raises(exc, ran, key))
+    seen: list[list[str]] = []
+
+    async def observe() -> None:
+        # Its own task, so the stop runs in the test's: a SystemExit leaves a task's step and
+        # the loop with it, rather than being held in the task.
+        try:
+            await asyncio.wait_for(graph.entered.wait(), 10.0)
+            seen.append(_logged_with_traceback(caplog))
+        finally:
+            graph.release.set()
+
+    async with _recording_close(eng, monkeypatch, ran):
+        with caplog.at_level(logging.ERROR, logger=engine_module.__name__):
+            observer = asyncio.ensure_future(observe())
+            try:
+                with pytest.raises(raised):
+                    await eng.stop()
+            finally:
+                graph.release.set()
+                await observer
+    assert seen == [logged], "not logged while the graph's stop ran"
+    before = [key for key in ("backup", "cert", "update") if key in steps]
+    assert ran[: len(before) + 1] == [*before, "registry"]
+    assert _logged_with_traceback(caplog) == logged, "a held error was logged twice"
+
+
+async def test_a_held_error_survives_the_stop_coroutine_being_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """H1: a stop coroutine closed while the graph's stop ran took a held error with it, and
+    nothing logged it. It is logged when it is held, so the close loses nothing."""
+    eng = await _engine(tmp_path)
+    ran: list[str] = []
+    graph = _GraphHeld(ran)
+    eng._registry_runner = graph  # type: ignore[assignment]
+    eng._backup_runner = _Raises(RuntimeError("held at close"), ran, "backup")  # type: ignore[assignment]
+    async with _recording_close(eng, monkeypatch, ran):
+        with caplog.at_level(logging.ERROR, logger=engine_module.__name__):
+            stopping = eng.stop()
+            stopping.send(None)  # runs to the graph's stop, which waits
+            assert graph.entered.is_set()
+            stopping.close()
+        await eng.release_transit_pools(0.0)
+    assert ran == ["backup", "registry"]
+    assert _logged_with_traceback(caplog) == ["backup runner"]
+
+
+async def test_a_held_error_is_logged_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """H1: the held error goes through the same handler filters as every engine log record, so
+    a patient name planted in it is redacted in the filtered log, while the graph's stop still
+    runs. The unfiltered control shows the name, so the check can see it."""
+    from tests._phi_log_capture import filtered_sink
+
+    planted = "ZZPLANTEDSURNAME"
+    error = RuntimeError(f"bad row PID|1||SYN90001^^^SYN^MR||{planted}^QQGIVEN||19700101|F")
+    eng = await _engine(tmp_path)
+    ran: list[str] = []
+    graph = _GraphHeld(ran)
+    eng._registry_runner = graph  # type: ignore[assignment]
+    eng._backup_runner = _Raises(error, ran, "backup")  # type: ignore[assignment]
+    control_out = io.StringIO()
+    control = logging.StreamHandler(control_out)
+    engine_log = logging.getLogger(engine_module.__name__)
+    # The control first: the filters rewrite the one record every later handler sees.
+    engine_log.addHandler(control)
+    try:
+        async with _recording_close(eng, monkeypatch, ran):
+            with filtered_sink(engine_module.__name__) as sink:
+                stopping = asyncio.ensure_future(eng.stop())
+                try:
+                    await asyncio.wait_for(graph.entered.wait(), 10.0)
+                    seen_control, seen_filtered = control_out.getvalue(), sink.text
+                finally:
+                    graph.release.set()
+                    with pytest.raises(RuntimeError):
+                        await stopping
+    finally:
+        engine_log.removeHandler(control)
+    assert planted in seen_control, "the control did not log the planted name"
+    assert "'backup runner' failed" in seen_filtered
+    assert "Traceback" in seen_filtered
+    assert planted not in seen_filtered

@@ -248,11 +248,14 @@ class _StopSteps:
     """What :meth:`Engine.stop`'s steps raised, held so that the later steps still run (BACKLOG
     #8190 items 7, 32 and 68).
 
-    Each step runs inside :meth:`step`. A cancel is noted and raised at the end of the stop. The
-    first ordinary error is held and raised then, unless something else is raised in its place,
-    and :meth:`replaced` logs it in that case; every later one is logged when it is held. So each
-    error is either raised or logged, never both and never neither. A SystemExit or
-    KeyboardInterrupt is not held here; :meth:`Engine.stop` says where it ends the stop."""
+    Each step runs inside :meth:`step`. A cancel is noted and raised at the end of the stop. Every
+    ordinary error is logged, with its step's name and traceback, when it is held, before the next
+    step starts: a later step can run long, and a process killed during it would otherwise take a
+    held error with it (BACKLOG #8190, the Lander's hold H1). The first error is also held and
+    raised at the end of the stop, unless something else is raised in its place, and
+    :meth:`replaced` notes that case. So the error raised has been logged too, and none is lost. A
+    SystemExit or KeyboardInterrupt is not held here; :meth:`Engine.stop` says where it ends the
+    stop."""
 
     def __init__(self) -> None:
         self.cancelled = False
@@ -266,25 +269,28 @@ class _StopSteps:
         except asyncio.CancelledError:
             self.cancelled = True
         except Exception as exc:  # noqa: BLE001 - the later steps and the store's close still run
+            # Logged now, not at the end: the handler's filters redact it, as every engine log
+            # record is redacted, and the next step may outlast a supervisor's kill window.
             if self.failure is None:
                 self.failure, self._failed_step = exc, name
-            else:
-                log.error(
-                    "engine stop step %r failed after the %r step had failed",
-                    name,
-                    self._failed_step,
-                    exc_info=exc,
+                why = (
+                    "; the later steps still run, and this error is raised once they have, "
+                    "unless another is raised in its place"
                 )
+            else:
+                why = f" after the {self._failed_step!r} step had failed"
+            log.error("engine stop step %r failed%s", name, why, exc_info=exc)
 
     def replaced(self, by: str) -> None:
-        """Log the held error, which ``by`` is raised in place of. It says nothing of which came
-        first, since either can."""
+        """Note that ``by`` is raised in place of the held error. :meth:`step` logged that error,
+        with its traceback, when it was held, so this names it without repeating the traceback. It
+        says nothing of which came first, since either can."""
         if self.failure is not None:
             log.error(
-                "engine stop step %r failed, and %s is raised in its place",
+                "engine stop step %r failed, as logged when it was held, and %s is raised in its "
+                "place",
                 self._failed_step,
                 by,
-                exc_info=self.failure,
             )
 
 
@@ -4632,7 +4638,10 @@ class Engine:
         raised in place of the graph's error. Every step after the graph's stop is held
         again, and the store's close runs; a SystemExit or KeyboardInterrupt there skips the steps
         still left, but not the close. Once the store has closed, a SystemExit or KeyboardInterrupt
-        is raised first, then a cancel, then the first error. Every error not raised is logged.
+        is raised first, then a cancel, then the first error. Every error a held step raises is
+        logged, with its step's name and traceback, before the next step starts, so a process
+        killed during a later step has already logged it; the error raised at the end is among
+        them, so it is both logged and raised.
 
         Last, once the store's close has run or raised, this engine's lease on the Transit pools
         is released, once (BACKLOG #3929). A stop that ends before it reaches the close keeps the

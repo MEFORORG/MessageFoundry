@@ -563,9 +563,14 @@ async def test_a_store_close_that_raises_does_not_replace_the_deferred_cancel(
     ):
         await engine.stop()
     assert any(
-        "'store close' failed, and a cancel is raised in its place" in r.getMessage()
+        "'store close' failed; the later steps still run" in r.getMessage()
+        and r.exc_info is not None
         for r in caplog.records
-    ), "the close error the cancel replaces is logged"
+    ), "the close error the cancel replaces is logged, with its traceback"
+    assert any(
+        "'store close' failed, as logged when it was held, and a cancel is raised" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 async def _sweep_schedule(

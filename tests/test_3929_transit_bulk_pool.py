@@ -548,6 +548,48 @@ async def test_a_stop_step_that_raises_still_reaches_the_close_and_releases_the_
     assert row_seal._leases == 0
 
 
+class _GraphFailsOnce:
+    """A graph whose first stop raises and whose later stops work."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def stop(self) -> None:
+        self.calls += 1
+        if self.calls == 1:
+            raise RuntimeError("synthetic graph stop failure")
+
+
+async def test_a_failed_graph_stop_keeps_the_pool_and_a_later_stop_releases_the_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Item 1, as BACKLOG #8190 left it: a graph stop that fails ends the stop before the store's
+    close, so the graph may still be using the pools and the same pool is kept, with the lease. A
+    later stop whose graph stop works reaches the close, closes the store and releases the
+    lease, as stop() promises."""
+    from tests.test_engine_stop_budget import _recording_close
+
+    monkeypatch.setattr(row_seal, "_leases", 0)
+    eng = await _engine(tmp_path / "g.db")
+    pool = row_seal._transit_pool()
+    graph = _GraphFailsOnce()
+    eng._registry_runner = graph
+    ran: list[str] = []
+    try:
+        async with _recording_close(eng, monkeypatch, ran):
+            with pytest.raises(RuntimeError, match="synthetic graph stop failure"):
+                await eng.stop()
+            assert ran == []
+            assert row_seal._leases == 1
+            assert row_seal._transit_pool() is pool, "the failed stop detached pools still in use"
+            await eng.stop()
+        assert graph.calls == 2
+        assert ran == ["store close"], "the later stop did not close the store"
+        assert row_seal._leases == 0, "the later stop did not release the lease"
+    finally:
+        await eng.release_transit_pools(0.0)  # does nothing once a stop has released it
+
+
 async def test_an_engine_constructor_that_raises_takes_no_lease(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
