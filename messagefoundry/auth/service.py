@@ -44,7 +44,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import cache, partial, wraps
 from types import MappingProxyType
-from typing import Any, Concatenate, Final, Literal, NamedTuple, NoReturn, TypeVar
+from typing import Any, Concatenate, Final, Literal, NamedTuple, NoReturn, TypeVar, overload
 from uuid import uuid4
 
 from messagefoundry.audit_write import AUDIT_WRITE_DEFECTS, write_audit_soft
@@ -290,10 +290,14 @@ def _is_held_write_error(exc: BaseException) -> bool:
     return isinstance(exc, AUDIT_WRITE_DEFECTS) or not isinstance(exc, audit_write_errors())
 
 
+@overload
+def _hold(held: Exception | None, more: Exception) -> Exception: ...
+@overload
+def _hold(held: Exception | None, more: Exception | None) -> Exception | None: ...
 def _hold(held: Exception | None, more: Exception | None) -> Exception | None:
     """The error to raise once a write's own steps have run: the first one held, or ``more`` when
-    none was. A second error is named in the first's notes rather than dropped; each is logged
-    with its traceback where it is raised."""
+    none was, so it is never ``None`` when ``more`` is not. A second error is named in the first's
+    notes rather than dropped; each is logged with its traceback where it is raised."""
     if held is None:
         return more
     if more is not None and more is not held:
@@ -12448,7 +12452,10 @@ class AuthService:
         ``on_refused``, which reports its action for a page, and returned. A row that lands on its
         own is logged at WARNING. A held error, the first or one from the row written on its own,
         is returned for the caller to raise once its own steps have run: the revoke, the user's
-        notice and the pages. Every ``Exception`` is caught at those two points, so an error
+        notice and the pages it raises itself. On the reconciler that raise still ends the pass,
+        which then returns no plan, so the alerts and the ``audit_refused`` notes that plan would
+        have carried are lost (vault BACKLOG #8221 item 4). Every ``Exception`` is caught at those
+        two points, so an error
         :func:`~messagefoundry.store.base.audit_write_errors` does not name still gets the retry
         without the row; :func:`_is_held_write_error` decides only how it is logged and paged.
 
@@ -12829,8 +12836,9 @@ class AuthService:
             # BACKLOG #3018 step 4. The role write is its own transaction, ahead of the revoke's,
             # so it carries its own row: a crash or a refused revoke after it cannot leave the new
             # roles unrecorded. The login sync's action, marked with this path. A defect in that
-            # write comes back as `pending`, raised only once the change is reported, the sessions
-            # have ended and the user is told.
+            # write comes back as `pending`, raised only once the revoke has been tried and any
+            # notice sent. The raise still ends the pass, so the plan's alerts and its
+            # ``audit_refused`` notes are lost (vault BACKLOG #8221 item 4).
             try:
                 roles = await self._write_reconciled_roles(
                     revocation, revocation.role_ids, user.role_ids
@@ -12926,7 +12934,7 @@ class AuthService:
                     email=user.notify_email,
                     detail={"reason": revocation.reason, "source": "directory", **notice_evidence},
                 )
-            raise _hold(pending, revoke_error) or revoke_error
+            raise _hold(pending, revoke_error)
         revoked, written, retried = ended.result, ended.written, ended.retried
         pending = _hold(pending, ended.held)
         quiet = (
@@ -12982,8 +12990,10 @@ class AuthService:
                 detail={"reason": revocation.reason, "source": "directory", **notice_evidence},
             )
         if pending is not None:
-            # A held error of the role write or the revoke, raised only once the change was
-            # reported, the sessions ended and the user told (BACKLOG #3018 step 4).
+            # A held error of the role write or the revoke, raised only once the sessions ended
+            # and any notice was sent (BACKLOG #3018 step 4). Raising it ends the pass, which then
+            # returns no plan, so this revocation's alert and the pass's other alerts and
+            # ``audit_refused`` notes are lost (vault BACKLOG #8221 item 4).
             raise pending
         return "reported"
 

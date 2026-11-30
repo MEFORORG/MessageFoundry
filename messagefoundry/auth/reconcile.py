@@ -390,7 +390,9 @@ class ReconcilePlan:
     #: #3709). Read like the other ``*_clear`` flags: the caller resolves the outage's instance on it.
     outage_clear: bool = False
     #: Set by the auth service after the pass, never by :func:`plan_pass` (BACKLOG #3018 step 2):
-    #: the audit action of each row the pass could not write, one entry per refused write. The
+    #: the audit action of each row the pass could not write through the paths that note it, one
+    #: entry per refused write. At least the administrator-loss row and a revoke's seal-report rows
+    #: are written softly elsewhere and are not noted here (vault BACKLOG #8221 item 9). The
     #: lifespan task pages ``audit_write_failed`` once per action. Set on every plan the pass
     #: returns, an aborted or outage-shaped one included.
     audit_refused: tuple[str, ...] = ()
