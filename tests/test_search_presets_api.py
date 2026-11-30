@@ -936,6 +936,203 @@ async def test_a_decrypt_only_transit_refusal_reads_like_a_key_version_one_and_a
         await sealed.stop()
 
 
+async def test_with_only_the_old_key_missing_a_re_save_replaces_and_a_delete_removes(
+    tmp_path: Path,
+) -> None:
+    """BACKLOG #5523, Lander holds 7265519145 item 3 and 7266398572 H1: this pins what
+    docs/SECURITY.md says under "A missing key", so it passes before that text too; it is not a
+    red. The owner signs in once while the new key is active and the old one retired, so the owner's
+    record is sealed under the new key and the presets still under the old one. With the old key
+    then missing, a recall answers 423, a re-save answers 200 and replaces good criteria, and a
+    delete answers 200 and removes the row. Controls: each preset recalls with 200 first, the
+    refused recalls change no cell, and once the old key is back the preset nobody touched opens as
+    it was."""
+    pytest.importorskip("psutil")
+    from messagefoundry.api import create_app
+
+    db = tmp_path / "rotated.db"
+    old, new = generate_key(), generate_key()
+    names = ("re-saved", "deleted", "untouched")
+
+    async def _open(key: str, retired: tuple[str, ...] = ()) -> Engine:
+        store = await MessageStore.open(db, cipher=make_cipher(key, retired, write_v2=True))
+        return Engine(
+            store, poll_interval=0.02, egress_settings=EgressSettings(deny_by_default=False)
+        )
+
+    async def _service(e: Engine) -> AuthService:
+        service = AuthService(
+            e.store, AuthSettings(admin_write_min_interval_seconds=0, require_mfa=False)
+        )
+        await service.initialize()
+        return service
+
+    def _client(e: Engine, service: AuthService) -> httpx.AsyncClient:
+        transport = httpx.ASGITransport(app=create_app(e, auth=service))
+        return httpx.AsyncClient(transport=transport, base_url="http://t")
+
+    async def _save(
+        c: httpx.AsyncClient, h: dict[str, str], name: str, content: str
+    ) -> dict[str, Any]:
+        r = await c.post(
+            "/search/presets", json={"name": name, "criteria": {"content": content}}, headers=h
+        )
+        assert r.status_code == 200, r.text
+        return dict(r.json())
+
+    async def _cells(e: Engine) -> dict[str, str]:
+        assert isinstance(e.store, MessageStore)  # a SQLite engine: the raw read needs _db
+        cur = await e.store._db.execute("SELECT id, criteria FROM search_presets")
+        return {str(row["id"]): str(row["criteria"]) for row in await cur.fetchall()}
+
+    first = await _open(old)
+    try:
+        async with _client(first, await _user(first, Role.OPERATOR, "op")) as c:
+            h = await _login(c, "op")
+            pids = {name: str((await _save(c, h, name, "SYNTH-OLD"))["id"]) for name in names}
+            for pid in pids.values():  # control: each recalls while its key is configured
+                r = await c.get("/search/layered", params={"presets": pid}, headers=h)
+                assert r.status_code == 200, r.text
+        before = await _cells(first)
+    finally:
+        await first.stop()
+    assert before.keys() == set(pids.values())
+
+    both = await _open(new, (old,))
+    try:
+        async with _client(both, await _service(both)) as c:
+            await _login(c, "op")  # re-seals the owner's record under the new key
+        assert await _cells(both) == before  # the presets stay sealed under the old key
+    finally:
+        await both.stop()
+
+    missing = await _open(new)
+    try:
+        async with _client(missing, await _service(missing)) as c:
+            h = await _login(c, "op")
+            for pid in pids.values():
+                r = await c.get("/search/layered", params={"presets": pid}, headers=h)
+                assert r.status_code == 423, r.text
+            assert await _cells(missing) == before  # the refusals change nothing
+            replaced = await _save(c, h, "re-saved", "SYNTH-NEW")
+            assert replaced == {"id": pids["re-saved"], "name": "re-saved", "status": "replaced"}
+            r = await c.delete(f"/search/presets/{pids['deleted']}", headers=h)
+            assert r.status_code == 200, r.text
+            assert r.json() == {"id": pids["deleted"], "deleted": True}
+        after = await _cells(missing)
+    finally:
+        await missing.stop()
+    assert after.keys() == {pids["re-saved"], pids["untouched"]}
+    assert after[pids["untouched"]] == before[pids["untouched"]]
+    assert after[pids["re-saved"]] != before[pids["re-saved"]]
+
+    back = await _open(new, (old,))
+    try:
+        me = await back.store.get_user_by_username("op")
+        assert me is not None
+        contents: dict[str, object] = {}
+        for name, pid in pids.items():
+            row = await back.store.get_search_preset(preset_id=pid, owner_user_id=me.id)
+            contents[name] = None if row is None else json.loads(row["criteria"])["content"]
+        assert contents == {"re-saved": "SYNTH-NEW", "deleted": None, "untouched": "SYNTH-OLD"}
+    finally:
+        await back.stop()
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "ciphertext or signature version is disallowed by policy (too old)",
+        "invalid ciphertext: version is too new",
+        "no such key version",
+        "encryption key not found",
+    ],
+    ids=["too-old", "too-new", "no-such-version", "key-not-found"],
+)
+async def test_during_a_vault_400_about_the_key_a_re_save_replaces_and_a_delete_removes(
+    tmp_path: Path, reason: str
+) -> None:
+    """BACKLOG #5523, Lander hold 7266398572 H2: this pins what docs/SECURITY.md says under "A Vault
+    400 about the key", so it passes before that text too; it is not a red. The real
+    ``TransitCipher`` takes a real hvac 400 from a fake Vault client that refuses only to decrypt,
+    in Vault's own words. A recall answers 423, a re-save answers 200 and replaces good criteria,
+    and a delete answers 200 and removes the row. Controls: each preset recalls with 200 first, the
+    refused recalls change no cell, and once Vault accepts the key again the preset nobody touched
+    opens as it was."""
+    pytest.importorskip("psutil")
+    hvac_exceptions = pytest.importorskip(
+        "hvac.exceptions", reason="the Transit cipher needs the [vault] extra"
+    )
+    from messagefoundry.api import create_app
+    from messagefoundry.store.crypto_transit import TransitCipher
+    from tests.test_crypto_transit import _KEY_NAME, _FakeClient, _FakeTransit
+
+    class _KeyRefusing(_FakeTransit):
+        refusing = False
+
+        def decrypt_data(self, **kw: Any) -> dict[str, Any]:
+            if self.refusing:
+                raise hvac_exceptions.InvalidRequest(reason, errors=[reason])
+            return super().decrypt_data(**kw)
+
+    transit = _KeyRefusing()
+    cipher = TransitCipher(_FakeClient(transit), _KEY_NAME)
+    store = await MessageStore.open(
+        tmp_path / "t.db", cipher=cipher, audit_mac_fn=cipher.audit_mac_fn()
+    )
+    sealed = Engine(
+        store, poll_interval=0.02, egress_settings=EgressSettings(deny_by_default=False)
+    )
+
+    async def _cells() -> dict[str, str]:
+        cur = await store._db.execute("SELECT id, criteria FROM search_presets")
+        return {str(row["id"]): str(row["criteria"]) for row in await cur.fetchall()}
+
+    try:
+        service = await _user(sealed, Role.OPERATOR, "op")
+        me = await service.store.get_user_by_username("op")
+        assert me is not None
+        transport = httpx.ASGITransport(app=create_app(sealed, auth=service))
+        async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+            h = await _login(c, "op")
+
+            async def _save(name: str, content: str) -> dict[str, Any]:
+                r = await c.post(
+                    "/search/presets",
+                    json={"name": name, "criteria": {"content": content}},
+                    headers=h,
+                )
+                assert r.status_code == 200, r.text
+                return dict(r.json())
+
+            names = ("re-saved", "deleted", "untouched")
+            pids = {name: str((await _save(name, "SYNTH-OLD"))["id"]) for name in names}
+            before = await _cells()
+            assert before.keys() == set(pids.values())
+            for refusing, status in ((False, 200), (True, 423)):
+                transit.refusing = refusing
+                for pid in pids.values():
+                    r = await c.get("/search/layered", params={"presets": pid}, headers=h)
+                    assert r.status_code == status, r.text
+            assert await _cells() == before  # the refusals change nothing
+            replaced = await _save("re-saved", "SYNTH-NEW")
+            assert replaced == {"id": pids["re-saved"], "name": "re-saved", "status": "replaced"}
+            r = await c.delete(f"/search/presets/{pids['deleted']}", headers=h)
+            assert r.status_code == 200, r.text
+            assert r.json() == {"id": pids["deleted"], "deleted": True}
+        after = await _cells()
+        assert after.keys() == {pids["re-saved"], pids["untouched"]}
+        assert after[pids["untouched"]] == before[pids["untouched"]]
+        transit.refusing = False  # Vault accepts the key again
+        contents: dict[str, object] = {}
+        for name, pid in pids.items():
+            row = await store.get_search_preset(preset_id=pid, owner_user_id=me.id)
+            contents[name] = None if row is None else json.loads(row["criteria"])["content"]
+        assert contents == {"re-saved": "SYNTH-NEW", "deleted": None, "untouched": "SYNTH-OLD"}
+    finally:
+        await sealed.stop()
+
+
 async def test_a_transit_tag_refusal_on_the_criteria_is_an_audited_integrity_refusal(
     engine: Engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

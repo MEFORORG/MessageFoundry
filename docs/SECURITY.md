@@ -5156,22 +5156,44 @@ What clears a 423 on a stored preset depends on its cause. The log line names an
 key id where the cipher read one, which does not always tell these causes apart. Under Vault
 Transit, a key-service refusal and a Vault 400 that refuses the value, such as a key-version
 refusal, can write the same `CipherError` line and the same 423 text. Find out from the key service
-which one it was, for example from Vault's audit log, before you re-save or delete the preset:
+which one it was, for example from Vault's audit log, before you re-save or delete the preset.
+A re-save can replace criteria that cannot be opened now but could be later, and a delete can remove
+them. While the cause is not clear, do neither. When more than one cause below can apply, follow
+**Anything else** last. Do not relax a key policy or an integrity setting only to open a preset. A
+refused recall does not count as a use, so with `[retention].search_preset_days` set, the retention
+purge can still delete a refused preset. By cause:
 
 - **A missing key**, where the log says the store opened with no key or names a key the store does
-  not hold: configure that key in `[store]` first. Do not re-save the preset while the store has
-  no key. With `[security].audit_all_authorization_decisions = false`, that re-save answers 500 but stores the new
-  criteria unsealed, and once the key is back the store refuses that cell.
+  not hold: configure that key in `[store]` first. Until then, do not re-save or delete the
+  preset: with another key configured, a re-save can replace the stored criteria. On a store a key
+  wrote, with no key and `[security].audit_all_authorization_decisions = false`, a re-save answers
+  500 but stores the new criteria unsealed, and once the key is back the store refuses that cell. A
+  delete there answers 500 but removes the preset. If you know that the key is lost for good or
+  never existed, follow **Anything else**.
 - **A key-service refusal**, such as a Vault 403 or 504: restore the engine's access to the key
-  service, and do not re-save or delete the preset. Left as it is, the preset opens again once the
-  key service answers. A re-save meanwhile can succeed: where the key service refuses only to
+  service, and do not re-save or delete the preset. Left as it is, the preset can open again once
+  the key service answers. A re-save meanwhile can succeed: where the key service refuses only to
   decrypt, as a Vault policy can, it answers 200 and replaces the stored criteria.
-- **Anything else**: investigate the cause first, then re-save the preset under the same name
-  (`POST /search/presets`), which rewrites its criteria under the same id, or delete it.
+- **A Vault 400 about the key**, such as a key-version refusal or a key Vault does not find: do not
+  re-save or delete the preset before this is settled. A re-save meanwhile can answer 200 and
+  replace the stored criteria. For a key Vault does not find, correct a wrong Transit key name, or
+  ask whoever manages that key whether it can be restored. For a key version, whoever manages that
+  key decides, under its own policy, whether the version may be used again. The key id in the log
+  line names the version the stored value asks for, which a planted value can choose. Compare it
+  with the key's `min_decryption_version` and latest version, and do not change either to find the
+  cause. If Vault accepts the key and the version again, the preset can open as it was. If it will
+  not or cannot, follow **Anything else**.
+- **Anything else**: investigate the cause first. A log line that names no key id can come from a
+  value that still opens elsewhere: one sealed under an old key that is not configured, by the
+  other cipher (in-process or Vault Transit), or by a newer engine. Re-save the preset under the
+  same name (`POST /search/presets`), which rewrites its criteria under the same id, or delete it,
+  only once you know that correcting the keys, the cipher, the engine version or the key service
+  will not open the stored criteria, or that you do not need them.
 
 `DELETE /search/presets/{id}` takes only an id of the shape the store writes, so it cannot delete a
 preset with any other id. Re-save such a preset only under **Anything else** above, after you
-investigate the cause.
+investigate the cause. The web console's delete does not check the id's shape, so follow the same
+advice before you use it.
 
 The store refuses criteria it never writes: a NULL, empty or non-text cell, a sealed one that opens
 to an empty string, and text that is not a JSON object naming `target` and `limit`. Each is drift.
