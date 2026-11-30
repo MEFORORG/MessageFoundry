@@ -140,6 +140,49 @@ MAX_RESPONSE_BYTES = 128 * 1024 * 1024
 # X-MFA-Required / X-Step-Up-Required / X-Step-Up-Action / X-Step-Up-Via headers _request reads.
 _FRAMING_HEADERS = frozenset({"content-encoding", "content-length", "transfer-encoding"})
 
+#: The ``Accept-Encoding`` this client sends on every request (BACKLOG #1577): the body as the
+#: engine wrote it, never compressed, so a reply's size on the wire is its size in memory.
+_ACCEPT_IDENTITY = "identity"
+
+#: The statuses whose reply carries no body whatever its headers say (RFC 9110 section 6.4.1).
+_BODILESS_STATUSES = frozenset({204, 304})
+
+
+def _carries_coding(headers: httpx.Headers) -> bool:
+    """Whether ``headers`` name a ``Content-Encoding`` other than ``identity``.
+
+    A COPY lives in ``tray/probe.py``, which may not import this package (ADR 0113);
+    ``tests/test_b1577_encoded_reply_refused.py`` pins the two to the same answers."""
+    coding = headers.get("content-encoding")
+    if coding is None:
+        return False
+    return any(token.strip().lower() not in ("", "identity") for token in coding.split(","))
+
+
+def _has_encoded_body(method: str, status: int, headers: httpx.Headers) -> bool:
+    """Whether a reply to ``method`` with ``status`` and ``headers`` can carry a body in a content
+    coding, which this client refuses unread rather than inflate (BACKLOG #1577).
+
+    A reply that can carry no body is not refused for a coding it names: one to ``HEAD``, a
+    ``1xx``, ``204`` or ``304``, and one framed by ``Content-Length: 0`` with no
+    ``Transfer-Encoding``. ``Transfer-Encoding`` has to be absent for that last one because the
+    HTTP parser lets it win over ``Content-Length``: a ``Content-Length: 0`` beside ``chunked``
+    still delivers a chunked body. The zero is read without ``int()``, which refuses a digit
+    string past 4300 digits. A COPY lives in ``tray/probe.py``, pinned as :func:`_carries_coding`
+    says."""
+    if not _carries_coding(headers):
+        return False
+    if method.upper() == "HEAD" or status < 200 or status in _BODILESS_STATUSES:
+        return False
+    if "transfer-encoding" not in headers:
+        length = headers.get("content-length")
+        if length is not None:
+            digits = length.strip()
+            if digits.isascii() and digits.isdigit() and not digits.strip("0"):
+                return False
+    return True
+
+
 # ASVS 2.3.5 (BACKLOG #1113): the status the engine answers when dual-control holds a gated
 # operation for a second approver instead of running it. Pinned against the engine's own route
 # handlers by test_apiclient_approval_hold.py, which reads the code back rather than trusting 202.
@@ -251,10 +294,13 @@ def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
     than whatever the responder decided to send. Nothing is silently truncated -- a body at or under
     the bound comes back whole, and a body past it raises :class:`ApiError`.
 
-    **The bound counts DECODED bytes**, because ``iter_bytes`` is where a ``Content-Encoding`` is
-    undone. That is the number that matters: it is what would land in the caller's memory. It does
-    leave a compressed responder able to amplify a single network chunk, which is a smaller and
-    different surface from the unbounded read this closes, and is not addressed here.
+    **Nothing is inflated, so the bound counts the bytes as sent.** Every request asks for
+    ``Accept-Encoding: identity``, a reply that can carry a body in any other coding is refused
+    with :class:`ApiError` before any of it is read (:func:`_has_encoded_body`). Every other reply
+    is read with no content coding applied: one that names none through ``iter_bytes``, whose
+    decoder is then the identity one, and one exempt from the refusal because it can carry no body
+    through ``iter_raw``, so the coding it names is never applied. So one small compressed chunk
+    can no longer inflate past the bound in one step, and what is counted is what lands in memory.
 
     **Why a replacement object rather than the original.** httpx has no public way to hand a
     streaming response a body you read yourself, and reaching into ``_content`` would pin this client
@@ -267,9 +313,19 @@ def _buffer_bounded(streaming: httpx.Response, *, limit: int) -> httpx.Response:
     pool under the console's repeating background poll, which fails as a hang rather than as an error.
     """
     try:
+        if _has_encoded_body(streaming.request.method, streaming.status_code, streaming.headers):
+            # The coding's own name is the sender's text, so it is not quoted.
+            raise ApiError(
+                "engine reply is in a Content-Encoding other than identity, which this client did "
+                "not ask for and does not inflate; refusing it unread",
+                status=streaming.status_code,
+            )
+        # A reply that names no coding reads through iter_bytes, whose decoder is then the identity
+        # one; a bodiless reply that names a coding reads raw, so that coding is never applied.
+        coded = _carries_coding(streaming.headers)
         chunks: list[bytes] = []
         total = 0
-        for chunk in streaming.iter_bytes():
+        for chunk in streaming.iter_raw() if coded else streaming.iter_bytes():
             total += len(chunk)
             if total > limit:
                 raise ApiError(
@@ -1160,6 +1216,9 @@ class EngineClient:
             # ``request()`` does internally — the auth and follow-redirects client defaults are
             # unchanged.
             request = transport.build_request(method, path, headers=headers, **kw)  # type: ignore[arg-type]
+            # BACKLOG #1577: ask for the body as written. `_buffer_bounded` refuses any other coding
+            # unread, so a server that compresses anyway gets a refusal rather than an inflate.
+            request.headers["Accept-Encoding"] = _ACCEPT_IDENTITY
             resolved_url = str(request.url)
             if len(resolved_url) > MAX_REQUEST_URL_LEN:
                 raise ApiError(
@@ -1219,6 +1278,14 @@ class EngineClient:
         # X-MFA-Required when this session hasn't satisfied MFA. Prompt for a code (the handler calls
         # verify_mfa()) and retry once — transparently, like step-up. Checked first because the engine
         # gates MFA before step-up.
+        #
+        # BACKLOG #1577: a 403 in a content coding never reaches this branch or the step-up ones
+        # below. `_buffer_bounded` refused it as an ApiError with status 403, before any prompt, so
+        # the caller sees a refusal it can report rather than a prompt for a reply it never read.
+        # That does not cover a plain 403 whose prompt then succeeds while the reply to its
+        # verify_mfa() or reauth() comes back encoded: that reply is refused too, its rotated token is
+        # never adopted, and since the engine has already rotated the session, the client is left
+        # holding a dead token and must sign in again.
         if (
             _allow_mfa
             and response.status_code == 403

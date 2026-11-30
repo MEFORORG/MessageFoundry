@@ -56,10 +56,12 @@ from __future__ import annotations
 import json
 import logging
 import ssl
+import weakref
 from pathlib import Path
 
 import httpx
 
+from messagefoundry.log_backoff import is_emission
 from messagefoundry.tls_sigalgs import narrow_signature_algorithms
 from messagefoundry.tray.config import is_tls_url
 from messagefoundry.tray.state import HealthProbe, UiProbe
@@ -153,7 +155,10 @@ def classify_ui(status_code: int | None) -> UiProbe:
 def _safe_json(body: bytes | None) -> object:
     """Parse ``body`` as JSON, or return ``None`` when it is absent or not JSON.
 
-    ``None`` in means the reply was over :data:`MAX_PROBE_RESPONSE_BYTES` and was discarded unread.
+    ``None`` in means the reply was over :data:`MAX_PROBE_RESPONSE_BYTES`, or in a content coding
+    (BACKLOG #1577), and was discarded unread. An encoded one classifies ``FOREIGN`` too, because
+    the probe cannot read it to tell, though the engine behind a compressing proxy would send one;
+    the oversized case is argued below.
     ``None`` out is what :func:`classify_health` already reads as "not our ``/health``", so an
     oversized reply classifies :data:`~messagefoundry.tray.state.HealthProbe.FOREIGN` with no extra
     branch -- which is the correct answer, not a fallback: the engine's ``/health`` is a few hundred
@@ -165,6 +170,69 @@ def _safe_json(body: bytes | None) -> object:
         return json.loads(body)
     except ValueError:
         return None
+
+
+#: The statuses whose reply carries no body whatever its headers say (RFC 9110 section 6.4.1).
+_BODILESS_STATUSES = frozenset({204, 304})
+
+
+def _carries_coding(headers: httpx.Headers) -> bool:
+    """Whether ``headers`` name a ``Content-Encoding`` other than ``identity``. A COPY of
+    ``apiclient/client.py``'s, which ``tray/`` may not import (ADR 0113);
+    ``tests/test_b1577_encoded_reply_refused.py`` pins the two to the same answers."""
+    coding = headers.get("content-encoding")
+    if coding is None:
+        return False
+    return any(token.strip().lower() not in ("", "identity") for token in coding.split(","))
+
+
+def _has_encoded_body(method: str, status: int, headers: httpx.Headers) -> bool:
+    """Whether a reply can carry a body in a content coding, which a probe discards unread
+    (BACKLOG #1577). A COPY of ``apiclient/client.py``'s, pinned as :func:`_carries_coding` says;
+    that copy's docstring gives the exemptions and why ``Transfer-Encoding`` must be absent for a
+    ``Content-Length: 0`` to count as no body."""
+    if not _carries_coding(headers):
+        return False
+    if method.upper() == "HEAD" or status < 200 or status in _BODILESS_STATUSES:
+        return False
+    if "transfer-encoding" not in headers:
+        length = headers.get("content-length")
+        if length is not None:
+            digits = length.strip()
+            if digits.isascii() and digits.isdigit() and not digits.strip("0"):
+                return False
+    return True
+
+
+#: The current run of discarded encoded replies, per client and per probe path (BACKLOG #1577).
+#: Per path, because ``/health`` and ``/ui`` answer independently: a proxy that compresses one
+#: and not the other must not have the second end the first's run on every tick. Per client, so
+#: each poller keeps its own, and a client that is dropped takes its runs with it.
+_DISCARD_RUNS: weakref.WeakKeyDictionary[httpx.Client, dict[str, int]] = weakref.WeakKeyDictionary()
+
+
+def _note_reply(client: httpx.Client, path: str, *, discarded: bool, plain_whole: bool) -> None:
+    """Log a discarded encoded reply on ``path``, with a backoff, and one line when ``path``'s run
+    ends. A run ends only on a reply on the same path that names no content coding and whose body
+    was read whole, so a bodiless reply that still names one ends nothing and the recovery line is
+    true when it is written. Logs no body and no header value, only the path and the count."""
+    runs = _DISCARD_RUNS.setdefault(client, {})
+    if discarded:
+        count = runs.get(path, 0) + 1
+        runs[path] = count
+        if is_emission(count):
+            log.warning(
+                "tray probe %s: discarded a reply in a Content-Encoding other than identity, "
+                "unread; the probe asks for identity (discarded in this run: %d)",
+                path,
+                count,
+            )
+    elif plain_whole and (count := runs.pop(path, 0)):
+        log.warning(
+            "tray probe %s: replies read without a content coding again, after %d discarded",
+            path,
+            count,
+        )
 
 
 def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
@@ -188,20 +256,37 @@ def _get_bounded(client: httpx.Client, path: str) -> tuple[int, bytes | None]:
     ``follow_redirects`` is passed explicitly rather than left to the client default. ``/ui`` answers
     ``303``; a followed redirect would turn it into the ``200`` login page and destroy the only
     signal :func:`classify_ui` reads.
+
+    **Nothing is inflated** (BACKLOG #1577). The request asks for ``Accept-Encoding: identity``,
+    and no content coding is applied to what is read, so the ceiling counts the bytes as sent and
+    one small compressed chunk cannot inflate past it. A reply that can carry a body in another
+    coding (:func:`_has_encoded_body`) is drained raw under the same ceiling and comes back
+    ``None``, as an oversized one does, and :func:`_note_reply` logs it.
     """
-    request = client.build_request("GET", path)
+    request = client.build_request("GET", path, headers={"Accept-Encoding": "identity"})
     response = client.send(request, stream=True, follow_redirects=False)
     try:
+        status = response.status_code
+        coded = _carries_coding(response.headers)
+        discarded = _has_encoded_body("GET", status, response.headers)
         chunks: list[bytes] = []
         total = 0
-        for chunk in response.iter_bytes():
+        whole = True
+        # A reply that names no coding reads through iter_bytes, whose decoder is then the
+        # identity one; one that names a coding reads raw, so that coding is never applied.
+        for chunk in response.iter_raw() if coded else response.iter_bytes():
             total += len(chunk)
             if total > MAX_PROBE_RESPONSE_BYTES:
-                return response.status_code, None
-            chunks.append(chunk)
-        return response.status_code, b"".join(chunks)
+                whole = False
+                break
+            if not discarded:
+                chunks.append(chunk)
     finally:
         response.close()
+    _note_reply(client, path, discarded=discarded, plain_whole=whole and not coded)
+    if discarded or not whole:
+        return status, None
+    return status, b"".join(chunks)
 
 
 def probe_health(client: httpx.Client) -> HealthProbe:
