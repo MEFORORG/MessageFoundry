@@ -108,6 +108,11 @@ _CASES = [
         True,
         "swept beside a packaging pyproject by the gate",
     ),
+    # Negatives for the same two alternatives: a lost `^` admits the first, a lost `\.` the second,
+    # and a `[^/]+` widened to `.*` the third.
+    (["sub/uv.toml"], False, "no gate sweeps a uv.toml outside the root and packaging/<name>/"),
+    (["uvXtoml"], False, "not a path: matches only if `uv\\.toml` loses its escape"),
+    (["packaging/x/y/uv.toml"], False, "only a uv.toml directly beside a packaging pyproject"),
     (
         ["packaging/messagefoundry-webconsole/README.md"],
         False,

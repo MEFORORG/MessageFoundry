@@ -16,10 +16,11 @@ in the gate tests, and near-misses built from both. Python's ``re`` is a differe
 grep's ERE, so a Python-only comparison would prove the two Python readings agree, not that the
 step decides as before; the Python reading is compared too, because every other gate test uses it.
 
-The only paths allowed to differ are ``_ADMITTED_SINCE_THE_PIN``: what the move itself added. An
-edit to ci.yml ran every arm, because ci.yml was where the arms lived; each list now admits its own
-file, so an edit to a list still runs the arm it governs. The tooling list admits tests/_ci_paths.py,
-the reader its tests share.
+The only paths allowed to differ are ``_ADMITTED_SINCE_THE_PIN``: what the move itself added, and
+each deliberate widening since. An edit to ci.yml ran every arm, because ci.yml was where the arms
+lived; each list now admits its own file, so an edit to a list still runs the arm it governs. The
+tooling list admits tests/_ci_paths.py, the reader its tests share, and, since BACKLOG #5641, a
+root or packaging uv.toml.
 
 THIS IS A PIN, AND IT REDS ON A DELIBERATE EDIT. A later change that widens an arm adds its paths
 to ``_ADMITTED_SINCE_THE_PIN`` and says why in the commit; ``_INLINE_AT_60EB058`` and
@@ -167,6 +168,9 @@ _NEAR_MISSES = (
     "packaging",
     "packaging/x/pyproject.toml",
     "packaging/x/y/pyproject.toml",
+    "uv.toml",
+    "packaging/x/uv.toml",
+    "packaging/x/y/uv.toml",
     "messagefoundry/store",
     "messagefoundry/storex.py",
     "messagefoundry/api/app.pyc",
@@ -330,8 +334,8 @@ def test_each_list_admits_exactly_what_its_inline_regex_admitted(
         f"{_SOURCE_SHA[:11]} admitted: {sorted(old - new)[:20]}"
     )
     assert _added_as_expected(arm, new - old), (
-        f"the {arm} list admits {sorted(new - old)[:20]} beyond the inline arm; the move added only "
-        f"{_ADMITTED_SINCE_THE_PIN[arm]}"
+        f"the {arm} list admits {sorted(new - old)[:20]} beyond the inline arm; the move and the "
+        f"widenings since added only {_ADMITTED_SINCE_THE_PIN[arm]}"
     )
 
 
