@@ -129,13 +129,14 @@ def _renewable(ttl: int = 2, **extra: Any) -> dict[str, Any]:
 def test_a_renewable_ttl_token_is_renewed_before_it_lapses(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Red on origin/main: nothing ever calls renew-self, so a 2-second token lapses unrenewed."""
-    fake = _FakeToken(_renewable(ttl=2))
+    """Red on origin/main: nothing ever calls renew-self, so a 4-second token lapses unrenewed.
+    The first renewal is due at 2 seconds, which leaves 2 seconds of margin on a slow runner."""
+    fake = _FakeToken(_renewable(ttl=4))
     tokens = _use(monkeypatch, fake)
     started = time.monotonic()
     cipher = build_transit_cipher(StoreSettings())
-    assert fake.renewed.wait(5), "the token was never renewed"
-    assert time.monotonic() - started < 2, "the renewal came after the TTL had run out"
+    assert fake.renewed.wait(8), "the token was never renewed"
+    assert time.monotonic() - started < 4, "the renewal came after the TTL had run out"
     thread, token = fake.renewals[0]
     assert thread != threading.get_ident()  # its own thread, never the caller's
     # The one token the hop read at build, through the same builder; never re-read.
@@ -404,6 +405,18 @@ def test_a_lifetime_past_what_datetime_holds_does_not_refuse_the_build(
     huge = _FakeToken({"ttl": 10**12, "renewable": False})
     _use(monkeypatch, huge)
     build_transit_cipher(StoreSettings())  # read as unreported: a WARNING, never a refusal
+
+
+def test_an_unconvertible_expire_time_still_leaves_the_token_renewed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``astimezone`` overflows on an offset time at the end of datetime's range. The time only
+    feeds the WARNING, so it is read as absent and the renewal still starts."""
+    fake = _FakeToken(_renewable(ttl=600, expire_time="9999-12-31T23:00:00-06:00"))
+    _use(monkeypatch, fake)
+    cipher = build_transit_cipher(StoreSettings())
+    assert len(_renewal_threads()) == 1
+    cipher.close_connections()
 
 
 def test_two_ciphers_over_one_token_both_renew_it_harmlessly(

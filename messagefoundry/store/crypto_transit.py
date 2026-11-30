@@ -704,9 +704,9 @@ class _ThreadClient:
 # Every cipher built over the token renews it, so two in one process (the engine's store and a DR
 # backup pass, say) renew the same token twice. That is harmless: a renewal asks Vault to restart
 # the token's TTL, and a second one restarts it again. The KEK provider (key_provider = "vault")
-# renews nothing: it reads the token afresh each time it resolves the key, at least at every store
-# open and every DR backup pass, and holds no client between them. Under cipher_provider =
-# "vault_transit" it is not used at all.
+# renews nothing: it reads the token afresh each time it resolves the key, and holds no client
+# between reads. It resolves the key at least at every store open and every DR backup pass. Under
+# cipher_provider = "vault_transit" the store open does not resolve it, but DR backups still do.
 
 #: The shortest wait between two renewal tries, in seconds, so a lease Vault keeps answering
 #: shorter, as it does for a token nearing its ``explicit_max_ttl``, cannot spin the thread.
@@ -762,9 +762,10 @@ def _vault_time(value: object) -> datetime | None:
         return None
     try:
         when = datetime.fromisoformat(value)
-    except ValueError:
+        # astimezone raises OverflowError for an offset time at either end of datetime's range.
+        return when.astimezone(UTC) if when.tzinfo is not None else None
+    except (ValueError, OverflowError):
         return None
-    return when.astimezone(UTC) if when.tzinfo is not None else None
 
 
 def _token_lifetime(answer: object) -> _TokenLifetime:
@@ -792,11 +793,14 @@ def _read_token_lifetime(client: Any) -> _TokenLifetime | None:
     try:
         return _token_lifetime(client.auth.token.lookup_self())
     except Exception as exc:  # noqa: BLE001 -- see the docstring; logged by type, not raised
-        _warn_now(
+        name = type(exc).__name__
+        # Hourly per type, like the lapse WARNING: every DR backup pass builds a cipher.
+        _warn_hourly(
+            ("transit-token-lifetime-unread", name),
             "could not read the store Vault token's lifetime (%s), so the Transit cipher does not "
             "renew it; a token with a TTL fails every Transit call once it lapses. The token "
             "needs read on auth/token/lookup-self and update on auth/token/renew-self",
-            type(exc).__name__,
+            name,
         )
         return None
 
@@ -888,13 +892,13 @@ class _TokenRenewal:
             )
             try:
                 thread.start()
-            except Exception as exc:  # noqa: BLE001 -- the renewal never gates a call; logged
-                # At least RuntimeError, when the process can start no more threads. The next
-                # start, at a later client build, tries again.
-                _warn_now(
-                    "could not start the store Vault token's renewal thread (%s); the token is "
-                    "not renewed until it starts",
-                    type(exc).__name__,
+            except RuntimeError:
+                # The process can start no more threads. The renewal never gates a call, so this
+                # is logged, hourly since each client build tries again, and the call goes on.
+                _warn_hourly(
+                    "transit-token-renew-unstarted",
+                    "could not start the store Vault token's renewal thread (RuntimeError); the "
+                    "token is not renewed until it starts",
                 )
                 return
             self._thread = thread
@@ -1124,10 +1128,12 @@ class TransitCipher(_UnmarkedPolicy):
 
         It also stops the token's renewal thread (BACKLOG #5609), waiting up to
         :data:`_RENEW_JOIN_S` for it; the next client a thread builds starts it again."""
+        if self._client_factory is None:
+            # Nothing would start the renewal again here, since no client is ever rebuilt, so it
+            # is left running, as the shared client is left open.
+            return
         if self._renewal is not None:
             self._renewal.stop()
-        if self._client_factory is None:
-            return
         held: _ThreadClient | None = getattr(self._thread_clients, "held", None)
         with self._all_held_lock:
             self._generation += 1
