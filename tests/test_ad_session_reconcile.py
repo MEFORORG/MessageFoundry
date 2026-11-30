@@ -8087,8 +8087,9 @@ async def test_a_shape_error_from_the_reconciler_revoke_is_raised_after_one_rowl
     whose revoke raises a store-shape error every time. Like any error from the try with the row,
     it is applied again without the row; that retry goes through ``_revoke_after_commit``, which
     reads the same error as a defect and raises it at once, unretried, with no
-    ``auth.sessions_revoke_failed`` row. The action is noted and the error raised. The note never
-    pages: the raise ends the pass, which returns no plan. This pins the behaviour on ``main``."""
+    ``auth.sessions_revoke_failed`` row. The action is noted and the error raised. This test calls
+    ``_revoke_with_row`` directly. It does not test that the raise ends the pass, so that no plan
+    is returned and the note never pages."""
     store, _, service, _ = await _scoped_service(_GRP_A)
     try:
         user = await _signed_out(store, "jdoe")
