@@ -1455,14 +1455,19 @@ for clearing it under a still-live listener.)
 state no longer ends at a failed stop: the rest of the teardown runs, and `start()` builds the
 graph, rebuilding the drain side that teardown cleared. Each inbound whose stop failed stays in
 `_sources`, as `_forget_stopped_sources` already keeps one whose listener may still be live, so
-`_start_inbound_unsafe`'s early return on a registered name binds nothing over it. After the binds,
-`start()` records it failed and alerts (ADR 0031), so `/status` shows the failure beside a
-listener that reads as running; one no longer in the graph is alerted with no record. Every other
-path treats it as any registered listener: a later stop, restart, reload or SHUTDOWN stops it
-again, a SHUTDOWN stop that fails again raises as before, and a DEMOTE stops it as it stops any
-listener, logging a stop that fails and abandoning one that overruns its budget. A failed per-connection stop (`stop_inbound`, a reload's quiesce, a schedule
-park) still forgets its source, as it did, so a later bind can land over a listener that may still
-be live; that is left open. `stop()` settles a prior demotion's abandoned stops before it re-raises
+`_start_inbound_unsafe`'s early return on a registered name binds nothing over it. Once the start
+has succeeded, so an unwound start pages nothing, `start()` records it failed with the stop's own
+failure and alerts (ADR 0031), so `/status` shows the failure beside a listener that reads as
+running. One the start would not have bound, because the graph no longer holds it or the start
+skipped it, is alerted with no record. An operator start of it binds nothing and resolves no
+alert. Every other path treats it as any registered listener: a later stop, restart, reload or
+SHUTDOWN stops it again, a SHUTDOWN stop that fails again raises as before, and a DEMOTE stops it
+as it stops any listener, logging a stop that fails and abandoning one that overruns its budget.
+A failed per-connection stop still forgets its source, as it did, so a later bind of that name can
+land over a listener that may still be live, and that bind clears the failed record. That is left
+open. At least these stops forget it: `stop_inbound`, `restart_inbound`'s stop (an operator's, or
+an alert rule's, which the alert above can trigger), a reload's quiesce and its rollback, a
+schedule park, a DR release, and the #122 log-failure unbinds. `stop()` settles a prior demotion's abandoned stops before it re-raises
 a stop failure, and `start()` settles them, for at most `_PENDING_STOP_SETTLE_SECONDS`, before it
 binds. A stop failure in the failed-start unwind is logged with its traceback, and the start error
 is the one raised. `stop()`'s own failed-stop path, which keeps the drain side, is unchanged.

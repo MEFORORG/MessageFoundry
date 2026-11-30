@@ -6309,6 +6309,9 @@ class RegistryRunner:
                 # dropped here keeps draining, and can STOP, on the engine shard that owns it.
                 or not self._owns_destination(name)
                 or self.outbound_failed(name) is not None
+                # BACKLOG #4684 N1: a start that returned early on a registered listener still
+                # recorded failed, such as one whose stop failed, bound nothing and fixed nothing.
+                or self.inbound_failed(name) is not None
                 or self.outbound_stop_held(name)
                 or self.outbound_dr_failed(name)
                 or (
@@ -6634,6 +6637,35 @@ class RegistryRunner:
             reason,
             exc,
         )
+
+    def _signal_unstopped_inbounds(
+        self, unstopped: dict[str, BaseException], bindable: set[str]
+    ) -> None:
+        """BACKLOG #4684 N1: the ADR 0031 signal for each inbound whose stop failed in the start's
+        residual teardown and that is still registered, its listener possibly live, so the start
+        bound nothing over it. Called once the start has succeeded, so an unwound start alerts
+        nothing. One this start would have bound (``bindable``) is recorded failed, so ``/status``
+        shows the failure beside a listener that reads as running. Any other, one the graph no
+        longer holds or one the start skipped (not deployed, not auto-started, DR-parked), is logged
+        and alerted with no record, since no bind of the name would ever clear one."""
+        for name, failure in unstopped.items():
+            if name not in self._sources:  # a log-failure unbind already stopped or forgot it
+                continue
+            stuck = RuntimeError(
+                f"inbound {name!r}: its listener did not stop ({safe_exc(failure)}) and may still "
+                "be live, so nothing was bound in its place"
+            )
+            stuck.__cause__ = failure
+            if name in bindable:
+                self._record_failed(name, stuck, kind="inbound")
+            else:
+                self._log_and_alert_start_failure(
+                    f"inbound connection {name!r}",
+                    name,
+                    "stop or restart the engine",
+                    safe_exc(stuck),
+                    stuck,
+                )
 
     def _log_and_alert_start_failure(
         self, subject: str, alert_name: str, recovery: str, reason: str, exc: BaseException
@@ -7311,7 +7343,8 @@ class RegistryRunner:
         async with self._reload_lock:
             if self._running:
                 return
-            if self._sources or self._workers or self._destinations or self._dispatchers:
+            unstopped: dict[str, BaseException] = {}  # BACKLOG #4684 N1: empty unless a stop failed
+            if self.has_residual_state:
                 # ADR 0157 D7: a prior teardown raised or was cancelled from outside, so _running is
                 # False (the finally) but the built state survives. Building on top of it would leave
                 # orphaned listeners bound — and _start_inbound_unsafe's `if name in self._sources:
@@ -7322,9 +7355,11 @@ class RegistryRunner:
                 # BACKLOG #4684 N1: an inbound whose stop() fails again does not stop the graph from
                 # starting. The teardown finishes around it and leaves it in _sources, since its
                 # listener may still be live, and the same early return then binds nothing over it.
-                # It is recorded failed and alerted below, once the binds have run.
-                await self._teardown_unsafe(TeardownReason.SHUTDOWN, keep_unstopped_sources=True)
-            unstopped = list(self._sources)  # BACKLOG #4684 N1: empty unless a stop failed above
+                # It is recorded failed and alerted once the start has succeeded.
+                unstopped = await self._teardown_unsafe(
+                    TeardownReason.SHUTDOWN, keep_unstopped_sources=True
+                )
+            bindable: set[str] = set()  # BACKLOG #4684 N1: the stuck inbounds this start would bind
             # BACKLOG #4684 N2: join a prior demotion's abandoned stops before rebinding their ports.
             # Bounded (:meth:`_settle_pending_source_stops`).
             await self._settle_pending_source_stops()
@@ -7485,6 +7520,8 @@ class RegistryRunner:
                     self._filtered.pop(
                         ("inbound", ic.name), None
                     )  # at/above threshold this run — clear the marker
+                    if ic.name in unstopped:
+                        bindable.add(ic.name)
                     try:
                         await self._check_inbound_lane_anchor(ic.name)
                         await self._start_inbound_unsafe(ic.name)
@@ -7501,25 +7538,6 @@ class RegistryRunner:
                 # StageDispatchers replace them below.
                 for name in self.registry.inbound:
                     self._ensure_inbound_workers(name)
-                for name in unstopped:  # BACKLOG #4684 N1
-                    stuck = RuntimeError(
-                        f"inbound {name!r}: its listener did not stop and may still be live, so "
-                        "nothing was bound in its place"
-                    )
-                    if name in self.registry.inbound:
-                        # Read as running, so /status shows this record beside it. A restart
-                        # stops it again, and a bind once that succeeds clears the record.
-                        self._record_failed(name, stuck, kind="inbound")
-                    else:
-                        # No longer in the graph: alerted with no record, since no bind of the
-                        # name would ever clear one. The next stop() stops it again.
-                        self._log_and_alert_start_failure(
-                            f"inbound connection {name!r}",
-                            name,
-                            "stop or restart the engine",
-                            safe_exc(stuck),
-                            stuck,
-                        )
                 if self._dr_passive:
                     # Show a broken feed of the activation set now, not first at the disaster
                     # (vault BACKLOG #3263). It builds and binds nothing, and never raises.
@@ -7579,6 +7597,7 @@ class RegistryRunner:
                 self._record_fhir_lookup_failed(
                     lookup_name, failed_lookups[lookup_name], lookup_exc
                 )
+            self._signal_unstopped_inbounds(unstopped, bindable)  # BACKLOG #4684 N1, never raises
             # #147 (ADR 0095): spawn one active-window scheduler task per SCHEDULED connection. Each
             # AUTO-STARTs/STOPs its connection through the same start_inbound/stop_inbound (or
             # start_outbound/stop_outbound) path the API uses — a schedule-park is a clean stop, never a
@@ -8144,15 +8163,19 @@ class RegistryRunner:
         exit on it)."""
         failed: list[BaseException] = []
         for name, task in zip(names, tasks, strict=True):
-            failure: BaseException | None = (
-                RuntimeError(f"inbound {name!r}: stop() ended cancelled")
-                if task.cancelled()
-                else task.exception()
-            )
+            failure = RegistryRunner._stop_failure(name, task)
             if failure is not None:
                 log.warning("inbound %r: stop() failed: %s", name, safe_exc(failure))
                 failed.append(failure)
         return failed
+
+    @staticmethod
+    def _stop_failure(name: str, task: asyncio.Task[None]) -> BaseException | None:
+        """A joined stop task's failure, or ``None`` for a clean stop. One that ended cancelled is a
+        RuntimeError, for the reason :meth:`_log_failed_source_stops` gives."""
+        if task.cancelled():
+            return RuntimeError(f"inbound {name!r}: stop() ended cancelled")
+        return task.exception()
 
     def _forget_stopped_sources(self, names: list[str], tasks: list[asyncio.Task[None]]) -> None:
         """After a failed or cut source phase: drop each inbound whose stop() returned cleanly,
@@ -8168,7 +8191,7 @@ class RegistryRunner:
         *,
         budget_seconds: float | None = None,
         keep_unstopped_sources: bool = False,
-    ) -> None:
+    ) -> dict[str, BaseException]:
         """Tear down all sources/workers/destinations and mark stopped. Lock-free (callers hold
         _reload_lock) and idempotent — cleans up whatever is registered even if the runner never
         reached _running, so a half-started runner (review M-8) and a double stop() are both safe.
@@ -8195,8 +8218,9 @@ class RegistryRunner:
         ``keep_unstopped_sources`` is for ``start()``'s residual teardown only (BACKLOG #4684 N1): a
         SHUTDOWN source stop that fails does not end the teardown there. The rest of it runs, and
         each inbound whose stop failed stays in ``_sources``, since its listener may still be live,
-        as main's ``_forget_stopped_sources`` keeps one. ``start()`` then builds the graph, binding
-        nothing over it (:meth:`_start_inbound_unsafe` returns early on a registered name).
+        as :meth:`_forget_stopped_sources` keeps one on the raising path. ``start()`` then builds the
+        graph, binding nothing over it (:meth:`_start_inbound_unsafe` returns early on a registered
+        name). Returns each such inbound's stop failure by name; empty on every other path.
         """
         demote = reason is TeardownReason.DEMOTE
         budget = (
@@ -8208,16 +8232,17 @@ class RegistryRunner:
             else 0.0
         )
         try:
-            await self._teardown_body(demote, budget, keep_unstopped_sources)
+            return await self._teardown_body(demote, budget, keep_unstopped_sources)
         finally:
             self._running = False
 
     async def _teardown_body(
         self, demote: bool, budget: float, keep_unstopped_sources: bool = False
-    ) -> None:
+    ) -> dict[str, BaseException]:
         """The teardown sequence itself. Split out ONLY so the ``finally`` above contains no await —
         an external cancel therefore cannot interrupt the one statement that must always run."""
-        unstopped: dict[str, SourceConnector] = {}  # BACKLOG #4684 N1, keep_unstopped_sources only
+        # BACKLOG #4684 N1, keep_unstopped_sources only: name -> (source, its stop failure).
+        unstopped: dict[str, tuple[SourceConnector, BaseException]] = {}
         self._stop.set()
         self._started.clear()
         # #122 (ADR 0162): unsubscribe from the log guard FIRST, so a record emitted during teardown
@@ -8293,7 +8318,11 @@ class RegistryRunner:
                 self._forget_stopped_sources(names, tasks)
                 if not keep_unstopped_sources:
                     raise failed_stops[0]
-                unstopped = dict(self._sources)  # only the failed ones remain; kept at the end
+                unstopped = {  # kept past the clear at the end
+                    name: (self._sources[name], failure)
+                    for name, task in zip(names, tasks, strict=True)
+                    if (failure := self._stop_failure(name, task)) is not None
+                }
             # ADR 0066 D3 ordering: stop the pooled dispatchers AFTER the sources are stopped — so a
             # listener can no longer mark_ready an already-cleared dispatcher — NOT right after
             # _stop.set(). The shared _stop already broke their loops; d.stop() cancels each
@@ -8423,7 +8452,8 @@ class RegistryRunner:
         self._saturation_detectors.clear()
         self._next_saturation_alert.clear()
         self._sources.clear()
-        self._sources.update(unstopped)  # BACKLOG #4684 N1: a listener that may still be live
+        # BACKLOG #4684 N1: a listener that may still be live stays registered.
+        self._sources.update({name: source for name, (source, _) in unstopped.items()})
         # B12 (ADR 0061): drop the per-lane wake Events now that every worker is cancelled+gathered. Safe
         # here (post-teardown) — NEVER clear/delete lane Events mid-run (a removed-but-draining worker and
         # a re-added lane both reuse them by name via get-or-create). No-op when per_lane_wake is off.
@@ -8453,6 +8483,7 @@ class RegistryRunner:
         self._fusion_pool_open_failed = False
         # NOTE: `self._running = False` is NOT here — it moved into _teardown_unsafe's `finally`
         # (ADR 0157 D7) so a raised or cancelled teardown still leaves this node re-promotable.
+        return {name: failure for name, (_, failure) in unstopped.items()}
 
     # --- outbound worker management ------------------------------------------
 
