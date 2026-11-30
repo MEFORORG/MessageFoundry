@@ -14384,12 +14384,16 @@ class AuthService:
     ) -> _T:
         """Await ``read``, a step of the password change that reads ``user_id``'s record through
         :meth:`_load_user`, which does not answer Vault transit's two seal faults itself (BACKLOG
-        #8262). Unverifiable is refused and reported as :meth:`checked_user` refuses and reports
-        it, :class:`UserSealRefused`; an Outage is paged under ``refused`` and raised. The route
-        answers them 423 and 503."""
+        #8262). Unverifiable on the account's record, at a read or at a write the step makes, is
+        refused and reported as :meth:`checked_user` refuses and reports it,
+        :class:`UserSealRefused`; one on another kind of row, at least the session's, raises as it
+        is, unreported here. An Outage is paged under ``refused`` and raised. The route answers
+        them 423 and 503."""
         try:
             return await read
-        except TransitSealUnverifiableError as exc:
+        except (TransitSealUnverifiableError, RowSealUnverifiableError) as exc:
+            if exc.kind != USER_KIND:
+                raise
             await self._user_seal_unverifiable(user_id, exc)
             raise UserSealRefused(USER_SEAL_REFUSED) from exc
         except TransitSealUnavailableError:
@@ -16100,23 +16104,26 @@ class AuthService:
             return CurrentPasswordCheck.OK
         reason = _reproof_refusal_reason(proof)
         held: UserSealRefused | TransitSealUnavailableError | None = None
-        if reason == "bad_password" and proof.user is None:
-            # No checked record was read, so no password was checked (BACKLOG #8262 item 5). The
-            # checked read tells a record that fails its seal, which it has reported, from one
-            # that is gone; the first is the seal refusal, not a wrong password. Raised only after
-            # the attempt's row, which an Outage here leaves as before.
-            try:
-                await self.checked_user(user_id)
-            except UserSealRefused as exc:
-                reason, held = "record_refused", exc
-            except TransitSealUnavailableError as exc:
-                held = exc
-        await self._audit(
-            "auth.password_change_failed",
-            actor=identity.username,
-            detail=_json({"reason": reason}),
-            client=client,
-        )
+        try:
+            if reason == "bad_password" and proof.user is None:
+                # No checked record was read, so no password was checked (BACKLOG #8262 item 5).
+                # The checked read tells a record that fails its seal, which it has reported, from
+                # one that is gone; the first is the seal refusal, not a wrong password. Raised
+                # only after the attempt's row, which an Outage here leaves as before.
+                try:
+                    await self.checked_user(user_id)
+                except UserSealRefused as exc:
+                    reason, held = "record_refused", exc
+                except TransitSealUnavailableError as exc:
+                    held = exc
+        finally:
+            # Written whatever the probe raises: the attempt always leaves its row.
+            await self._audit(
+                "auth.password_change_failed",
+                actor=identity.username,
+                detail=_json({"reason": reason}),
+                client=client,
+            )
         await self._record_reproof_lockout(proof, client=client, audit_detail=None)
         if proof.session_revoked:
             await self._revoke_for_budget(hash_token(token))
@@ -17991,7 +17998,7 @@ class AuthService:
         the write's own transaction (BACKLOG #8262 item 18), so a store refusal of the row raises
         from the write with nothing set, and the change commits only with its row. A session
         revoke that fails past its retries still raises, as :meth:`_revoke_after_commit` says,
-        after the change and its row have committed; the notice is then not sent. The notice goes
+        after the change and its row have committed, and the notice is still sent. The notice goes
         to the address the checked read held.
         :class:`BreachCorpusUnavailable` propagates from the policy check unchanged: the password
         is refused, never accepted unscreened.
@@ -18070,14 +18077,18 @@ class AuthService:
             if covered:
                 await self._refuse_rotation_unless_gone(after, identity.user_id)
             raise PasswordChangeNotApplied()
-        await self._revoke_after_commit(
-            identity.user_id, change="password_changed", actor=identity.username, client=client
-        )
-        # The address the checked read above held: a re-read after the commit could only turn a
-        # committed change into a refusal (BACKLOG #5902).
-        await self._notify_security(
-            PASSWORD_CHANGED, username=identity.username, email=user.notify_email, client=client
-        )
+        try:
+            await self._revoke_after_commit(
+                identity.user_id, change="password_changed", actor=identity.username, client=client
+            )
+        finally:
+            # Sent even when the revoke fails past its retries: the change has committed, so its
+            # holder is told (BACKLOG #8262 item 6). The address the checked read above held: a
+            # re-read after the commit could only turn a committed change into a refusal (BACKLOG
+            # #5902). The notifier never raises.
+            await self._notify_security(
+                PASSWORD_CHANGED, username=identity.username, email=user.notify_email, client=client
+            )
         return []
 
     async def _refuse_rotation_unless_gone(self, user: VerifiedUser, user_id: str) -> None:
@@ -18275,7 +18286,7 @@ class AuthService:
             )
 
         return await self._password_change_read(
-            identity.user_id, judged(), refused="enrol-first check before a password change"
+            identity.user_id, judged(), refused="enrol-first check"
         )
 
     async def lockable_account_census(self) -> LockableAccountCensus:

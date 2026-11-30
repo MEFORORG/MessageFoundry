@@ -491,12 +491,12 @@ async def test_a_refused_password_changed_row_sets_nothing(
     assert (await service.login("bob", _PASSWORD)).ok
 
 
-async def test_a_failed_revoke_after_the_commit_keeps_the_row_and_skips_the_notice(
+async def test_a_failed_revoke_after_the_commit_keeps_the_row_and_the_notice(
     store: MessageStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """BACKLOG #8262 items 6 and 18: a session revoke that fails past its retries still fails the
-    request after the change has committed. The change's row committed with it; the notice is not
-    sent, as docs/SECURITY.md states."""
+    request after the change has committed. The change's row committed with it, and its holder
+    is still told."""
     service, identity = await _account(store)
     sent: list[str | None] = []
 
@@ -512,7 +512,7 @@ async def test_a_failed_revoke_after_the_commit_keeps_the_row_and_skips_the_noti
     with pytest.raises(sqlite3.OperationalError):
         await service.change_password(identity, _NEW_PASSWORD)
     monkeypatch.undo()
-    assert sent == []
+    assert sent == ["bob@example.org"]
     assert len(await _changed_rows(store)) == 1
     assert (await service.login("bob", _NEW_PASSWORD)).ok
 
@@ -660,7 +660,7 @@ async def test_an_outage_at_the_enrol_first_check_is_paged(
     monkeypatch.setattr(service, "_user_seal_outage", paged.append)
     with pytest.raises(TransitSealUnavailableError):
         await service.must_enrol_before_rotating(identity)
-    assert paged == ["enrol-first check before a password change"]
+    assert paged == ["enrol-first check"]
 
 
 async def test_an_outage_at_the_rotation_passkey_re_read_is_paged(
@@ -751,8 +751,71 @@ async def test_a_deleted_record_at_the_current_password_check_is_not_a_seal_refu
     service, identity, token = await _signed_in_service(store)
     await store.delete_user("u1")
     check = await service.verify_current_password(identity, _PASSWORD, token=token)
-    assert check.name in ("WRONG", "SESSION_ENDED")
-    assert '{"reason": "record_refused"}' not in await _password_change_failures(store)
+    assert check.name == "WRONG"
+    assert await _password_change_failures(store) == ['{"reason": "bad_password"}']
+
+
+async def test_a_session_kind_unverifiable_is_not_reported_as_the_record(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the account record's Unverifiable is the seal refusal; one on another row kind, here
+    the session's, raises as it is and is not reported against the account (round-one review)."""
+    service, identity, token = await _signed_in_service(store)
+    reported: list[str] = []
+
+    async def session_unverifiable(*_args: Any, **_kwargs: Any) -> Any:
+        raise TransitSealUnverifiableError("session", 1, 2)
+
+    async def report(user_id: str, _exc: Any) -> None:
+        reported.append(user_id)
+
+    monkeypatch.setattr(service, "_reproof", session_unverifiable)
+    monkeypatch.setattr(service, "_user_seal_unverifiable", report)
+    with pytest.raises(TransitSealUnverifiableError):
+        await service.verify_current_password(identity, _PASSWORD, token=token)
+    assert reported == []
+
+
+async def test_an_unverifiable_write_at_the_current_password_check_is_the_seal_refusal(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check's own write, the failure counter, may meet the write-side Unverifiable answer on
+    the account's record: refused and reported as the read's is (round-one review)."""
+    service, identity, token = await _signed_in_service(store)
+    reported: list[str] = []
+
+    async def unverifiable_write(*_args: Any, **_kwargs: Any) -> Any:
+        raise RowSealUnverifiableError(USER_KIND, "u1")
+
+    async def report(user_id: str, _exc: Any) -> None:
+        reported.append(user_id)
+
+    monkeypatch.setattr(store, "increment_login_failure", unverifiable_write)
+    monkeypatch.setattr(service, "_user_seal_unverifiable", report)
+    with pytest.raises(UserSealRefused):
+        await service.verify_current_password(identity, "not-the-password", token=token)
+    assert reported == ["u1"]
+
+
+async def test_a_failed_record_probe_still_writes_the_attempts_row(
+    store: MessageStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The record_refused probe runs before the attempt's row; a store error there still leaves
+    the row, as origin/main always wrote it (round-one review)."""
+    service, identity, token = await _signed_in_service(store)
+
+    async def no_record(_uid: str) -> Any:
+        return None
+
+    async def locked(_uid: str) -> Any:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(service, "_load_user", no_record)
+    monkeypatch.setattr(service, "checked_user", locked)
+    with pytest.raises(sqlite3.OperationalError):
+        await service.verify_current_password(identity, _PASSWORD, token=token)
+    monkeypatch.undo()
+    assert await _password_change_failures(store) == ['{"reason": "bad_password"}']
 
 
 @pytest.mark.parametrize("method", ["must_enrol_before_rotating", "verify_current_password"])
