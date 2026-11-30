@@ -4,9 +4,11 @@
 # Keep the engine image build context small and free of anything sensitive. docker/Dockerfile COPYs
 # only: pyproject.toml, README.md, LICENSE, NOTICE, messagefoundry/, docker/locks/, and
 # ci/locks/release-tools.lock (the hash-pinned build frontend for the builder stage). This file is a
-# DENYLIST: it keeps the sensitive and bulky paths below out of the context (PHI, secrets, dev
-# tooling, the GUI harness), but other top-level files still reach the daemon. A `COPY . .` would
-# bake them in, so COPY named paths only.
+# DENYLIST: only the patterns listed below are excluded (PHI, secrets, dev tooling, the GUI harness).
+# Any other file under a copied tree, such as messagefoundry/, still reaches the build context, and
+# other top-level files can reach the daemon, for example when a client sends the whole context. A
+# new secret or store file shape needs its own pattern here. A `COPY . .` would bake in every file
+# no pattern excludes, so COPY named paths only.
 
 # VCS / editor / caches
 **/.git
@@ -28,7 +30,7 @@
 # the root included, so they also cover what the older root-only lines do (BACKLOG #5996). Keep
 # each one to a named extension, suffix, prefix or directory: the image COPYs messagefoundry/ whole,
 # so a broad pattern would drop engine code. tests/test_ci_docker_gate.py checks both halves and
-# names what a broad pattern would drop. This is a denylist, so it covers at least the shapes below.
+# names what a broad pattern would drop. Only the shapes listed are excluded; see the header.
 *.db
 *.db-wal
 *.db-shm

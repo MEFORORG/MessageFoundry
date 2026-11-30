@@ -672,9 +672,9 @@ def test_the_dockerignore_reader_refuses_what_it_does_not_model(ignore: str) -> 
     ],
 )
 def test_dockerignore_keeps_secrets_and_stores_out_at_any_depth(path: str) -> None:
-    """A build from the repo root sends the whole context to the daemon, nested files included. A
-    root-only pattern such as ``*.db`` left a store, a key bundle or ``docker/secrets.env`` one
-    directory down in the context (BACKLOG #5996)."""
+    """With only root-only patterns such as ``*.db``, a build from the repo root by a client that
+    sends the whole context, nested files included, would send a store, a key bundle or
+    ``docker/secrets.env`` one directory down to the daemon (BACKLOG #5996)."""
     assert _excluded(path, _repo_rules()), f".dockerignore sends {path} into the build context"
 
 
