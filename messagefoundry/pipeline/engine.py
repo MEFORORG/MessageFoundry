@@ -248,8 +248,8 @@ class _StopSteps:
     """What :meth:`Engine.stop`'s steps raised, held so that the later steps still run (BACKLOG
     #8190 items 7, 32 and 68).
 
-    Each step runs inside :meth:`step`. A cancel is noted and raised at the end of the stop. Every
-    ordinary error is logged, with its step's name and traceback, when it is held, before the next
+    A held step runs inside :meth:`step`; the graph's own stop is not held. A cancel is noted and raised at the end of the stop. Every
+    ordinary error a held step raises is logged, with its step's name and traceback, when it is held, before the next
     step starts: a later step can run long, and a process killed during it would otherwise take a
     held error with it (BACKLOG #8190). The first error is also held and
     raised at the end of the stop, unless something else is raised in its place, and
@@ -4636,9 +4636,11 @@ class Engine:
         again, and the store's close runs; a SystemExit or KeyboardInterrupt there skips the steps
         still left, but not the close. Once the store has closed, a SystemExit or KeyboardInterrupt
         is raised first, then a cancel, then the first error. :class:`_StopSteps` says when an
-        error a held step raised is logged, one the stop raises at the end included. An error
-        the stop does not raise is logged too, at least the graph's own error when a held cancel
-        is raised in its place, and a SystemExit or KeyboardInterrupt the store's close replaces.
+        error a held step raised is logged, one the stop raises at the end included.
+        Of the errors the stop does not raise, it logs at least the graph's own error when a held
+        cancel is raised in its place, and a SystemExit or KeyboardInterrupt the store's close
+        replaces. It does not log every one: at least the supervisor and pool warm-up gathers can
+        drop an error, so a missing log line does not prove that nothing failed.
 
         Last, once the store's close has run or raised, this engine's lease on the Transit pools
         is released, once (BACKLOG #3929). A stop that ends before it reaches the close keeps the

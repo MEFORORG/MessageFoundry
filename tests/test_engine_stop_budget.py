@@ -386,8 +386,8 @@ async def test_a_cancel_during_the_crl_runner_first_wait_propagates_as_on_main(
 async def test_a_cancel_of_engine_stop_during_the_crl_first_wait_still_closes_the_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """BACKLOG #8190 items 32 and 68: every stop step is guarded now, so a cancel during the CRL
-    stop is held, the store still closes, and the cancel is raised after it. Before, the CRL stop
+    """BACKLOG #8190 items 32 and 68: the CRL stop is a held step now, so a cancel during it is
+    held, the store still closes, and the cancel is raised after it. Before, the CRL stop
     came ahead of the guarded teardown, and a cancel there left the store open."""
     eng = await _engine(tmp_path)
     runner = CrlReloadRunner(stop_timeout_seconds=30.0)
@@ -908,9 +908,9 @@ async def test_a_held_error_survives_the_stop_coroutine_being_closed(
 async def test_a_held_error_is_logged_redacted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """H1: the held error goes through the same handler filters as every engine log record, so
-    a patient name planted in it is redacted in the filtered log, while the graph's stop still
-    runs. The unfiltered control shows the name, so the check can see it."""
+    """H1: a patient name planted in a PID-shaped segment of the held error is redacted in the
+    filtered log, while the graph's stop still runs. The unfiltered control shows the name, so the
+    check can see it. This does not show that a name anywhere else is redacted."""
     from tests._phi_log_capture import filtered_sink
 
     planted = "ZZPLANTEDSURNAME"
