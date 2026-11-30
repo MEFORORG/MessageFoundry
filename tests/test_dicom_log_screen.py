@@ -1523,6 +1523,15 @@ def _associate_that_raises(monkeypatch: pytest.MonkeyPatch, exc: BaseException) 
     monkeypatch.setattr(AE, "associate", _raiser(exc))
 
 
+def test_the_engines_redaction_keeps_the_planted_uid() -> None:
+    # The CONTROL for the screen's tests below: unscreened, the planted value survives what the
+    # runner and Test Connection write, so an absent value there is the screen's doing.
+    from messagefoundry.redaction import safe_exc
+
+    assert _UID in safe_exc(RuntimeError(_REFUSAL))
+    assert _UID in "".join(traceback.format_exception(RuntimeError(_REFUSAL)))
+
+
 @pytest.mark.parametrize(
     "policy", ["CONTINUE", "STOP"], ids=["continue-dead-letters", "stop-holds-the-lane"]
 )
@@ -1624,6 +1633,18 @@ async def test_a_deploy_error_before_the_screen_keeps_its_text(
     with pytest.raises(RuntimeError) as raised:
         await _scu(1).send(_carry(make_sr_part10()))
     assert raised.value is refusal
+
+
+async def test_test_connection_does_not_need_the_deflate_guards_readers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A C-ECHO reads no object, so a pydicom without those readers still pings.
+    from tests.test_dicom_scu import _scu, _storage_scp
+
+    refusal = RuntimeError("the installed pydicom has no read_preamble")
+    monkeypatch.setattr(dicom_module, "load_header_readers", _raiser(refusal))
+    with _storage_scp() as port:
+        await _scu(port).test_connection()
 
 
 async def test_a_classified_delivery_error_is_not_rewrapped(

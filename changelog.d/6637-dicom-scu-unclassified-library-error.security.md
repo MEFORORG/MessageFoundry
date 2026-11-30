@@ -4,6 +4,7 @@
   only the screened text, which names the library class, and raised with no chain. It is still
   handled as an internal error, so the lane's internal-error policy decides as before, but the row's
   `last_error`, the delivery worker's fault log and Test Connection's result detail would no longer
-  carry the library's own text, which can hold a refused UID. The stated limit for a library
-  exception class with hostile code, in [DICOM.md](../docs/DICOM.md), still applies.
-  (`BACKLOG #6637`)
+  carry the library's own text, which can hold a refused UID. The worker's log line and alert now
+  name `DicomLibraryError` rather than the library class. The screen covers only the calling thread,
+  and the stated limit for a library exception class with hostile code still applies; both are in
+  [DICOM.md](../docs/DICOM.md). (`BACKLOG #6637`)

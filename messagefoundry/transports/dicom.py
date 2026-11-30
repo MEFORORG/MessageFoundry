@@ -883,17 +883,20 @@ class DicomLibraryTimeout(DicomLibraryError, TimeoutError):
     such as Test Connection's, still takes it."""
 
 
-def _call_screened[T](call: Callable[[], T]) -> T:
+def _call_screened[T](load: Callable[[], object], call: Callable[[], T]) -> T:
     """``call()``, the SCU's one boundary for a library failure. A :class:`DeliveryError` leaves with
     its chain replaced by :func:`_drop_library_text_from_chain`; any other ``Exception`` leaves as a
-    :class:`DicomLibraryError`. :func:`_load_scu_library` runs first, outside it, so a deploy error
-    keeps its own text; an engine fault inside the call is written as the library's are, with its
-    message withheld.
+    :class:`DicomLibraryError`. ``load`` imports what ``call`` needs and runs first, outside the
+    screen, so a deploy error such as a missing ``[dicom]`` extra keeps its own text; an engine fault
+    inside the call is written as the library's are, with its message withheld.
+
+    It screens only what ``call`` raises on this thread. An exception that kills one of pynetdicom's
+    own threads, such as its reactor, reaches the process's thread excepthook instead.
 
     The exception is screened and the stand-in raised only after the except arm has ended. An
     exception raised inside the arm, by the screen or by the raise, takes the library's exception as
     its ``__context__``, and a traceback prints that link's text whatever ``from None`` says."""
-    _load_scu_library()
+    load()
     try:
         return call()
     except DeliveryError as exc:
@@ -908,12 +911,17 @@ def _call_screened[T](call: Callable[[], T]) -> T:
     raise stand_in(text)
 
 
-def _load_scu_library() -> None:
-    """Import what the SCU calls, ahead of :func:`_call_screened`'s screen, so a missing ``[dicom]``
-    extra, or a pydicom without the readers the deflate guard replays, stays a deploy error with its
-    own text rather than one the screen withholds."""
+def _load_scu_send() -> None:
+    """What the SCU's send needs, for :func:`_call_screened`: a missing ``[dicom]`` extra, or a
+    pydicom without the readers the deflate guard replays, stays a deploy error with its own text."""
     load_dcmread()
     load_header_readers()
+    import pynetdicom  # noqa: F401
+
+
+def _load_scu_echo() -> None:
+    """What the SCU's C-ECHO needs, for :func:`_call_screened`. The deflate guard's readers are not
+    among them: Test Connection never reads an object."""
     import pynetdicom.sop_class  # noqa: F401
 
 
@@ -3145,7 +3153,7 @@ class DicomScuDestination(DestinationConnector):
         ``unanswered-over-ceiling`` refusal has already dropped its own. The send's library failures
         leave through :func:`_call_screened`."""
         try:
-            _call_screened(lambda: self._store_object(object_bytes))
+            _call_screened(_load_scu_send, lambda: self._store_object(object_bytes))
         except NegativeAckError as exc:
             if exc.permanent:
                 self._forget_object(object_bytes)
@@ -3154,7 +3162,9 @@ class DicomScuDestination(DestinationConnector):
     def _store_object(self, object_bytes: bytes) -> None:
         """Blocking: parse → associate → C-STORE → classify. Runs on a worker thread (``to_thread``),
         never the loop. ``load_dcmread`` is called first (outside the try) so a missing ``[dicom]`` extra
-        surfaces as a deploy ``RuntimeError`` (internal error), not a per-message data ``ERROR``.
+        surfaces as a deploy ``RuntimeError`` (internal error), not a per-message data ``ERROR``. On
+        a send, :func:`_load_scu_send` has already run these loads ahead of the screen, which is what
+        keeps such an error's own text.
 
         ASVS 5.2.3 (SCU side): a **deflated** Part-10 file-drop passes the File source's DICM-magic-only
         sniff and reaches this ``dcmread`` unparsed, where it would inflate UNBOUNDED — so bound the
@@ -3420,7 +3430,7 @@ class DicomScuDestination(DestinationConnector):
         # C-ECHO is DICOM's connectivity ping (the probe_tcp_reachable analog for DIMSE). Blocking — run
         # it off the loop so the API's "Test Connection" never stalls the event loop.
         # A library failure leaves through the screen, whose text is what the result detail carries.
-        await asyncio.to_thread(_call_screened, self._c_echo)
+        await asyncio.to_thread(_call_screened, _load_scu_echo, self._c_echo)
 
     def _c_echo(self) -> None:
         from pynetdicom.sop_class import (  # type: ignore[attr-defined]
