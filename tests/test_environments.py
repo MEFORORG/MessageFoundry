@@ -45,6 +45,8 @@ from messagefoundry.pipeline.wiring_runner import (
     build_check_registry,
 )
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
 
 def _write(directory: Path, body: str) -> Path:
     (directory / "cfg.py").write_text(textwrap.dedent(body), encoding="utf-8")
@@ -576,15 +578,13 @@ def test_committed_environment_files_define_the_same_keys() -> None:
     )
 
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
 def _build_outbound(
     outbound: OutboundConnection, environment: str, *, enforcement: SecurityEnforcement
 ) -> None:
     """Build ``outbound`` against the committed ``environments/<environment>.toml`` under the hop
-    posture ``enforcement`` derives, through the build check ``messagefoundry check`` runs. The
-    egress allowlist is opened so the hop posture is the only gate this build can meet."""
+    posture ``enforcement`` derives, through ``build_check_registry``, the build check ``messagefoundry
+    check`` calls. The egress allowlist is opened so the hop posture is the only gate this build can
+    meet; the command itself, on stock settings, stops at the allowlist first."""
     registry = Registry()
     registry.add_outbound(outbound)
     values = load_environment_values(
@@ -612,10 +612,13 @@ def test_prod_values_alone_do_not_promote_the_sample_graph_under_the_default_pos
     """BACKLOG #6837: prod.toml's header said swapping it in for dev.toml was the only change
     between environments. Under the default ``[security].enforcement`` the same OB_ACME_ADT that
     builds with dev.toml's loopback host is refused with prod.toml's off-loopback host, so the header
-    now names the hop posture. This pins the behaviour the header describes, and the header with it."""
+    now names the hop posture. This pins that refusal, and that the header no longer states the old
+    claim and names the setting."""
     default = SecuritySettings().enforcement
     assert default is SecurityEnforcement.ENFORCE  # the header names "enforce" as the default
     acme = load_config(_REPO_ROOT / "samples" / "config").outbound["OB_ACME_ADT"]
+    # The header calls this hop plain. With TLS on, a refusal here could be the revocation gate's.
+    assert acme.spec.settings["tls"] is False
 
     _build_outbound(acme, "dev", enforcement=default)  # loopback: builds
     with pytest.raises(WiringError, match=r"OB_ACME_ADT") as caught:
@@ -626,8 +629,10 @@ def test_prod_values_alone_do_not_promote_the_sample_graph_under_the_default_pos
 
     prod_toml = _REPO_ROOT / "environments" / "prod.toml"
     header = prod_toml.read_text(encoding="utf-8").split("\n\n", 1)[0]
-    assert "ONLY thing that changes" not in header
+    assert "only thing that changes" not in header.lower()
+    assert "is identical" not in header.lower()
     assert "[security].enforcement" in header
+    assert "OB_ACME_ADT" in header
 
 
 # --- BACKLOG #5322: the value file stays under its base directory ---------------------------------
