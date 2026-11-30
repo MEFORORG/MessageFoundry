@@ -266,14 +266,19 @@ class _StopsAtOnce:
 
 @pytest.mark.parametrize(
     ("refusal", "level"),
-    [(NotImplementedError(), logging.DEBUG), (ValueError("not the main thread"), logging.WARNING)],
-    ids=["no-handlers-on-this-loop", "refused"],
+    [
+        (NotImplementedError(), logging.DEBUG),
+        (RuntimeError("set_wakeup_fd only works in main thread"), logging.DEBUG),
+        (ValueError("invalid signal number"), logging.WARNING),
+    ],
+    ids=["no-handlers-on-this-loop", "off-the-main-thread", "refused"],
 )
 def test_a_signal_handler_the_loop_refuses_is_logged(
     caplog: pytest.LogCaptureFixture, refusal: Exception, level: int
 ) -> None:
-    """BACKLOG #8190 item 9: the refusal was passed over with nothing logged. A loop that takes
-    no handler at all, as on Windows, is DEBUG; any other refusal is a WARNING."""
+    """BACKLOG #8190 item 9: the refusal was passed over with nothing logged. The two refusals
+    the code expects, a loop that takes no handler (as on Windows) and a loop off the main thread,
+    are DEBUG; any other refusal is a WARNING."""
 
     async def main() -> None:
         loop = asyncio.get_running_loop()

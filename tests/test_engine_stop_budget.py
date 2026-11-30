@@ -26,6 +26,7 @@ from messagefoundry.pipeline import retention as retention_module
 from messagefoundry.pipeline.crl_reload import CrlReloadRunner
 from messagefoundry.pipeline.engine import Engine
 from messagefoundry.pipeline.retention import RetentionRunner
+from messagefoundry.store import row_seal
 
 
 class _DrainRecorder:
@@ -627,6 +628,7 @@ async def test_a_graph_stop_that_fails_ends_the_stop_with_the_store_open(
     """The graph's stop is the one step not held: a graph whose stop failed may still be
     serving, so nothing that needs it stopped runs, the store stays open and the Transit lease is
     kept. An earlier held error is logged, since this one is raised in its place."""
+    monkeypatch.setattr(row_seal, "_leases", 0)
     eng = await _engine(tmp_path)
     drain, _crl, _watch = _attach(eng)
     ran: list[str] = []
@@ -642,8 +644,34 @@ async def test_a_graph_stop_that_fails_ends_the_stop_with_the_store_open(
     assert ran == ["backup", "registry"]
     assert drain.timeouts == []
     assert not eng._store_close_reached
+    assert row_seal._leases == 1, "the lease was released under a graph that may be serving"
+    await eng.release_transit_pools(0.0)
     [record] = _engine_errors(caplog)
     assert f"'backup runner' failed, and {type(graph_stop).__name__}" in record.getMessage()
+
+
+async def test_a_held_cancel_outranks_a_graph_stop_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A cancel held from a step ahead of the graph is raised in place of the graph's error,
+    which is logged, rather than lost."""
+    monkeypatch.setattr(row_seal, "_leases", 0)
+    eng = await _engine(tmp_path)
+    ran: list[str] = []
+    eng._backup_runner = _Raises(asyncio.CancelledError(), ran, "backup")  # type: ignore[assignment]
+    eng._registry_runner = _Raises(RuntimeError("graph stop"), ran, "registry")  # type: ignore[assignment]
+    async with _recording_close(eng, monkeypatch, ran):
+        with (
+            caplog.at_level(logging.ERROR, logger=engine_module.__name__),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await eng.stop()
+    assert ran == ["backup", "registry"]
+    assert row_seal._leases == 1
+    await eng.release_transit_pools(0.0)
+    [record] = _engine_errors(caplog)
+    assert "the graph's stop failed, and a cancel is raised in its place" in record.getMessage()
+    assert record.exc_info is not None and isinstance(record.exc_info[1], RuntimeError)
 
 
 async def test_a_system_exit_ahead_of_the_graph_ends_the_stop_with_the_store_open(
@@ -651,6 +679,7 @@ async def test_a_system_exit_ahead_of_the_graph_ends_the_stop_with_the_store_ope
 ) -> None:
     """A SystemExit is not held as an error is. Ahead of the graph's stop it ends the stop there,
     so the store is not closed under a graph that was never stopped."""
+    monkeypatch.setattr(row_seal, "_leases", 0)
     eng = await _engine(tmp_path)
     ran: list[str] = []
     eng._cert_expiry_runner = _Raises(SystemExit(3), ran, "cert")  # type: ignore[assignment]
@@ -659,6 +688,8 @@ async def test_a_system_exit_ahead_of_the_graph_ends_the_stop_with_the_store_ope
         with pytest.raises(SystemExit):
             await eng.stop()
     assert ran == ["cert"]
+    assert row_seal._leases == 1
+    await eng.release_transit_pools(0.0)
 
 
 async def test_a_system_exit_after_the_graph_skips_the_rest_but_not_the_close(

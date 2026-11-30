@@ -1175,13 +1175,15 @@ async def _run_supervisor(
 
 
 def _log_no_signal_handler(sig: signal.Signals, exc: Exception, stops: str) -> None:
-    """Say why ``sig`` got no handler to stop ``stops`` (BACKLOG #8190 item 9). A loop that takes
-    none, as on Windows, is expected there, so DEBUG; any other refusal is a WARNING."""
-    if isinstance(exc, NotImplementedError):
+    """Say why ``sig`` got no handler to stop ``stops`` (BACKLOG #8190 item 9). The two cases the
+    callers expect, a loop that takes none (as on Windows) and a loop off the main thread (a
+    RuntimeError from asyncio), are DEBUG; any other refusal is a WARNING."""
+    if isinstance(exc, (NotImplementedError, RuntimeError)):
         logger.debug(
-            "supervise: this event loop takes no %s handler; a Ctrl-C still stops %s",
+            "supervise: no %s handler on this event loop to stop %s (%s)",
             sig.name,
             stops,
+            safe_exc(exc),
         )
         return
     logger.warning(

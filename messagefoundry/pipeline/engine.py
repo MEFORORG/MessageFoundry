@@ -4628,7 +4628,8 @@ class Engine:
         An error or cancel in a stop step ahead of the graph's stop skips none of the steps after
         it (BACKLOG #8190). The graph's stop is the one step that is not held: when it raises or is
         cancelled, the graph may still be serving, so the stop ends there with the store open, as
-        does a SystemExit or KeyboardInterrupt before it. Every step after the graph's stop is held
+        does a SystemExit or KeyboardInterrupt before it; a cancel held from an earlier step is
+        raised in place of the graph's error. Every step after the graph's stop is held
         again, and the store's close runs; a SystemExit or KeyboardInterrupt there skips the steps
         still left, but not the close. Once the store has closed, a SystemExit or KeyboardInterrupt
         is raised first, then a cancel, then the first error. Every error not raised is logged.
@@ -4685,10 +4686,11 @@ class Engine:
         watch_kept = alert_kept + _STOP_WAIT_SHARE_SECONDS + config_kept
         crl_kept = watch_kept + _STOP_WAIT_SHARE_SECONDS + STOP_FLOOR_SECONDS
         retention_kept = crl_kept + _STOP_WAIT_SHARE_SECONDS
-        # Every step but the graph's own stop runs inside steps.step(), so one that raises or is
-        # cancelled skips none of the later steps (BACKLOG #8190; _StopSteps says what is raised
-        # after). A count, not a flag, as in IntakeBoundMonitor.stop: a cancel a step absorbed on
-        # its own is still raised once the store has closed.
+        # Each awaited step but the graph's own stop runs inside steps.step(), so one that raises
+        # or is cancelled skips none of the later steps (BACKLOG #8190; _StopSteps says what is
+        # raised after). The graph-stopped callback keeps its own guard. As in
+        # IntakeBoundMonitor.stop, a count as well as the flag: a cancel a step absorbed on its own
+        # is still raised at the end.
         steps = _StopSteps()
         me = asyncio.current_task()
         baseline = me.cancelling() if me is not None else 0
@@ -4766,9 +4768,22 @@ class Engine:
             # step after this one needs it stopped, the store's close and the lease release too.
             if self._registry_runner is not None:
                 await self._registry_runner.stop()
+        except GeneratorExit:
+            raise  # the coroutine is being closed, which is no failure to log
+        except Exception as exc:
+            # The graph's stop failed: the stop ends here with the store open. A cancel already
+            # held still outranks the error, as it does at the end of the stop.
+            if steps.cancelled or (me is not None and me.cancelling() > baseline):
+                log.error(
+                    "the graph's stop failed, and a cancel is raised in its place", exc_info=exc
+                )
+                steps.replaced("a cancel")
+                raise asyncio.CancelledError from exc
+            steps.replaced(type(exc).__name__)
+            raise
         except BaseException as exc:
-            # The graph's stop failed, or a SystemExit or KeyboardInterrupt came ahead of it: the
-            # stop ends here with the store open, as it did before every step was held.
+            # The graph's stop was cancelled, or a SystemExit or KeyboardInterrupt came ahead of
+            # it: the stop ends here with the store open, as it did before every step was held.
             steps.replaced(type(exc).__name__)
             raise
         fatal: BaseException | None = None
@@ -4812,8 +4827,8 @@ class Engine:
             # start() raised (then there's just nothing to cancel). NullCoordinator is a no-op.
             # ADR 0157 Inc 5: drop the edge-trigger BEFORE stopping the coordinator, so a clean
             # step-down cannot fire a wake into a supervisor that is already gone.
-            if isinstance(self._coordinator, _SupportsDemoteHook):
-                with steps.step("coordinator demote hook"):
+            with steps.step("coordinator demote hook"):
+                if isinstance(self._coordinator, _SupportsDemoteHook):
                     self._coordinator.set_on_demote(None)
             with steps.step("coordinator"):
                 await self._coordinator.stop()
@@ -4838,9 +4853,9 @@ class Engine:
             # Clears raised on the way out are background writes: an unpinned cluster node's intake
             # alerts (BACKLOG #2272) and the coordinator's leadership release. Give them a bounded chance
             # to land before the store closes. Last, so it covers every stop step above.
-            drain = getattr(self._alert_sink, "drain_state", None)
-            if drain is not None:
-                with steps.step("alert-state drain"):
+            with steps.step("alert-state drain"):
+                drain = getattr(self._alert_sink, "drain_state", None)
+                if drain is not None:
                     await drain(budget.wait(_ALERT_STATE_DRAIN_SECONDS, kept=alert_kept))
         except GeneratorExit:
             raise  # the coroutine is being closed: it must not await the store's close
@@ -4850,6 +4865,8 @@ class Engine:
         try:
             with steps.step("store close"):
                 await self.store.close()
+        except GeneratorExit:
+            raise
         except BaseException as exc:
             steps.replaced(type(exc).__name__)
             if fatal is not None:
@@ -4857,6 +4874,7 @@ class Engine:
                     "a %s from the store close was raised in place of a %s from a stop step",
                     type(exc).__name__,
                     type(fatal).__name__,
+                    exc_info=fatal,
                 )
             raise
         if fatal is not None:
