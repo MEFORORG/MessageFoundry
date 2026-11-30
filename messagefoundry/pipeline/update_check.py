@@ -49,6 +49,14 @@ PACKAGE_NAME = "messagefoundry"
 #: How long :meth:`UpdateCheckRunner.stop` waits for a running metadata read to end. A read blocked on
 #: a stalled disk or share can outlast it; stop then logs that and returns.
 _STOP_WAIT_SECONDS = 1.0
+#: How long a metadata read may run before it is logged as possibly blocked, and again each time.
+_SLOW_PASS_SECONDS = 300.0
+
+
+def _log_abandoned_failure(work: asyncio.Future[str | None]) -> None:
+    """Log the error an abandoned read ended with, which nothing else reads."""
+    if not work.cancelled() and (exc := work.exception()) is not None:
+        log.warning("update check's abandoned metadata read failed (%s)", safe_exc(exc))
 
 
 @dataclass(frozen=True)
@@ -204,10 +212,14 @@ class UpdateCheckRunner:
         try:
             if task is not None:
                 task.cancel()
-                try:  # noqa: SIM105
+                try:
                     await task
                 except asyncio.CancelledError:
-                    pass
+                    # The loop's own cancel ends here; a cancel of this stop() is the caller's,
+                    # so it goes on to the caller rather than be absorbed.
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling():
+                        raise
             if work is not None and not work.done():
                 await asyncio.wait({work}, timeout=_STOP_WAIT_SECONDS)
                 if not work.done():
@@ -248,9 +260,10 @@ class UpdateCheckRunner:
         stored result and the alert on the loop. Pure of side effects beyond the (best-effort) alert +
         the stored result. Never raises on a sink error.
 
-        A read that fails with :class:`OSError` or :class:`ValueError` is logged and the previous
-        result is kept and returned, so a read that fails for a moment never clears a known update
-        (BACKLOG #6836); before any pass has succeeded that is ``None``."""
+        A read that fails with :class:`OSError` or :class:`ValueError`, or that finds no version after
+        an earlier pass found one, is logged and the previous result is kept and returned, so a read
+        that fails for a moment does not clear a known update (BACKLOG #6836); before any pass has
+        succeeded that is ``None``."""
         try:
             pinned = await self._read_pinned()
         except (OSError, ValueError) as exc:
@@ -258,6 +271,16 @@ class UpdateCheckRunner:
                 "update check could not read the installed version metadata (%s); keeping the "
                 "previous result until the next pass",
                 safe_exc(exc),
+            )
+            return self._latest
+        if pinned is None and self._latest is not None and self._latest.pinned_version is not None:
+            # The stdlib reader returns None, rather than raise, for a METADATA it cannot read
+            # (a PermissionError, as under a scanner's lock) or that is missing mid-upgrade. After a
+            # pin was seen, None is such a read, not a source checkout, so it keeps the known result.
+            log.warning(
+                "update check found no installed version metadata where it read %s before; "
+                "keeping the previous result until the next pass",
+                self._latest.pinned_version,
             )
             return self._latest
         update_available = pinned is not None and (
@@ -295,9 +318,23 @@ class UpdateCheckRunner:
             self._pool(), context.run, self._pinned_source
         )
         self._work = work
+        started = loop.time()
         try:
-            await asyncio.wait({work})
+            while not work.done():
+                await asyncio.wait({work}, timeout=_SLOW_PASS_SECONDS)
+                if not work.done():
+                    # A read blocked on a stalled disk or share would otherwise stop the check
+                    # without a word, and /status would keep serving the last result.
+                    log.error(
+                        "update check still reading the installed version metadata after %gs: the "
+                        "read may be blocked, and no later pass runs until it returns",
+                        loop.time() - started,
+                    )
             return work.result()
+        except asyncio.CancelledError:
+            # Nobody reads the abandoned read's outcome, so it is logged here if it raised.
+            work.add_done_callback(_log_abandoned_failure)
+            raise
         finally:
             if work.done() and self._work is work:
                 self._work = None

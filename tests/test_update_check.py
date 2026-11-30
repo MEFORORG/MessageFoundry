@@ -297,6 +297,117 @@ async def test_a_failed_read_keeps_the_known_update(caplog: pytest.LogCaptureFix
     assert sink.calls == [("messagefoundry", "0.2.9", "0.3.0")]  # no second alert
 
 
+async def test_a_read_that_finds_no_version_after_a_pin_keeps_the_known_update(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The stdlib reader returns None for a METADATA it cannot read, so after a pin was seen a None
+    is a failed read and keeps the known update."""
+    reads: list[str | None] = ["0.3.0", None]
+    runner = UpdateCheckRunner(
+        UpdateCheckSettings(), current_version="0.2.9", pinned_source=lambda: reads.pop(0)
+    )
+    first = await runner.run_once()
+    assert first is not None and first.update_available is True
+    with caplog.at_level(logging.WARNING, logger="messagefoundry.pipeline.update_check"):
+        second = await runner.run_once()
+    assert reads == []
+    assert second == first
+    assert "found no installed version metadata" in caplog.text
+
+
+class _HungRead:
+    """A pinned source that blocks until released, then returns or raises ``outcome``."""
+
+    def __init__(self, outcome: str | BaseException = "0.3.0") -> None:
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.outcome = outcome
+        self.thread_names: list[str] = []
+
+    def __call__(self) -> str | None:
+        self.thread_names.append(threading.current_thread().name)
+        self.entered.set()
+        self.release.wait(30)
+        if isinstance(self.outcome, BaseException):
+            raise self.outcome
+        return self.outcome
+
+    async def wait_entered(self) -> None:
+        await asyncio.wait_for(asyncio.to_thread(self.entered.wait, 5), timeout=10)
+        assert self.entered.is_set()
+
+
+async def test_a_slow_read_is_logged_while_it_runs(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from messagefoundry.pipeline import update_check
+
+    monkeypatch.setattr(update_check, "_SLOW_PASS_SECONDS", 0.05)
+    read = _HungRead()
+    runner = UpdateCheckRunner(UpdateCheckSettings(), current_version="0.2.9", pinned_source=read)
+    with caplog.at_level(logging.ERROR, logger="messagefoundry.pipeline.update_check"):
+        pass_ = asyncio.create_task(runner.run_once())
+        try:
+            await asyncio.wait_for(_until(lambda: "may be blocked" in caplog.text), timeout=5)
+        finally:
+            read.release.set()
+        result = await asyncio.wait_for(pass_, timeout=5)
+    assert result is not None and result.update_available is True
+    await runner.stop()
+
+
+async def test_an_abandoned_read_that_fails_is_logged_through_the_redactor(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A read that stop() gave up on and that later raises is logged by the runner, not left for
+    asyncio's 'exception was never retrieved' line with its traceback."""
+    from messagefoundry.pipeline import update_check
+
+    monkeypatch.setattr(update_check, "_STOP_WAIT_SECONDS", 0.05)
+    read = _HungRead(OSError(5, "I/O error"))
+    runner = UpdateCheckRunner(
+        UpdateCheckSettings(check_interval_seconds=3600.0),
+        current_version="0.2.9",
+        pinned_source=read,
+    )
+    with caplog.at_level(logging.WARNING):
+        runner.start()
+        await read.wait_entered()
+        await runner.stop()
+        read.release.set()
+        await asyncio.wait_for(
+            _until(lambda: "abandoned metadata read failed" in caplog.text), timeout=5
+        )
+    assert "never retrieved" not in caplog.text
+
+
+async def test_a_cancelled_stop_passes_the_cancel_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancel of stop() itself, while it awaits the loop's task, reaches its caller rather than
+    being absorbed with the loop's own cancel."""
+    from messagefoundry.pipeline import update_check
+
+    monkeypatch.setattr(update_check, "_STOP_WAIT_SECONDS", 2.0)
+    read = _HungRead()
+    runner = UpdateCheckRunner(
+        UpdateCheckSettings(check_interval_seconds=3600.0),
+        current_version="0.2.9",
+        pinned_source=read,
+    )
+    runner.start()
+    try:
+        await read.wait_entered()
+        stopping = asyncio.create_task(runner.stop())
+        await asyncio.sleep(0)  # stop() is now awaiting the loop's task
+        stopping.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(stopping, timeout=5)
+    finally:
+        read.release.set()
+        await runner.stop()
+
+
 async def test_stop_returns_while_a_read_is_hung(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:

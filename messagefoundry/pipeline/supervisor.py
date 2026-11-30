@@ -288,7 +288,7 @@ async def _end_preflight_child(process: asyncio.subprocess.Process) -> None:
     try:
         process.kill()
     except ProcessLookupError:
-        pass
+        logger.debug("pre-flight child %s had already exited when it was to be killed", process.pid)
     except OSError as exc:  # a refusal, or a handle already gone
         logger.warning("pre-flight child %s: could not kill it (%s)", process.pid, exc)
     try:
@@ -325,10 +325,10 @@ async def preflight_shard_config(config: str) -> str | None:
             f"config {config!r} did not finish loading under an engine shard's import path "
             f"within {PREFLIGHT_SECONDS:g}s; no engine shard was started"
         )
-    except BaseException:
-        # A cancellation (a shutdown signal during the pre-flight) or any other exit from the wait
+    except (asyncio.CancelledError, Exception):
+        # A cancellation (a shutdown signal during the pre-flight) or any other error from the wait
         # would otherwise leave the child loading the config with nobody to end or reap it
-        # (BACKLOG #6835).
+        # (BACKLOG #6835). Not BaseException: a coroutine being closed (GeneratorExit) cannot await.
         await _end_preflight_child(process)
         raise
     if process.returncode == 0:
