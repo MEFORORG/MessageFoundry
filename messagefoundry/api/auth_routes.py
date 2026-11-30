@@ -190,15 +190,14 @@ from messagefoundry.controlchars import scrub_log_argument
 from messagefoundry.credential import constant_time_equal
 from messagefoundry.spreadsheet import SPREADSHEET_FORMULA_TRIGGERS, spreadsheet_safe
 from messagefoundry.store.row_seal import (
-    SESSION_KIND,
     TRANSIT_OUTAGE_REFUSED_AUDIT_ACTION,
     UNVERIFIABLE_SUBJECT_PREFIX,
-    USER_KIND,
     RowSealError,
     RowSealUnverifiableError,
     SealFailureThrottle,
     TransitSealUnavailableError,
     TransitSealUnverifiableError,
+    revoke_seal_refusals,
     seal_row_digest,
     seal_row_ref,
 )
@@ -400,8 +399,10 @@ async def _check_custom_role_name(service: AuthService, role_id: str, display_na
 
 
 def _seal_outage_503() -> HTTPException:
-    """The 503 an admin user read answers when Vault transit could not check a record's seal (ADR
-    0217, the Outage row): nothing was read, so retry once Vault answers."""
+    """The 503 a route answers when Vault transit could not make or check a record's seal (ADR
+    0217, the Outage row): the type's own fixed text, which claims nothing about what ran, and
+    ``Retry-After``. An admin user read answers it having read nothing; the seal backstop answers
+    it for whatever route let the Outage escape."""
     return HTTPException(
         status.HTTP_503_SERVICE_UNAVAILABLE,
         str(TransitSealUnavailableError()),
@@ -410,14 +411,9 @@ def _seal_outage_503() -> HTTPException:
 
 
 #: The seal refusal types the API's backstop answers (ADR 0217 (c) item 3; vault BACKLOG #8202 item
-#: 161): Forged (``RowSealError``), both Unverifiable types and the Outage. Every distinct class is
-#: named, since the Unverifiable and Outage types are siblings of ``RowSealError``, never subclasses.
-_SEAL_BACKSTOP_TYPES: tuple[type[Exception], ...] = (
-    RowSealError,
-    RowSealUnverifiableError,
-    TransitSealUnverifiableError,
-    TransitSealUnavailableError,
-)
+#: 161): Forged (``RowSealError``), both Unverifiable types and the Outage, the store's own set, so
+#: a type added there is answered here too.
+_SEAL_BACKSTOP_TYPES: tuple[type[Exception], ...] = revoke_seal_refusals()
 
 
 @dataclass(frozen=True, slots=True)
@@ -434,16 +430,11 @@ class _SealBackstop:
 
 
 def _row_detail(kind: str, subject: str) -> dict[str, object]:
-    """How a backstop audit row names its row, in the keys ``AuthService``'s rows of the same
-    actions use: ``user_id`` for an account, ``session`` (its 12-character ref) for a session, else
-    ``ref``, the bounded :func:`seal_row_ref`. Empty where the raising site gave no subject."""
-    if not subject:
-        return {}
-    if kind == USER_KIND:
-        return {"user_id": subject}
-    if kind == SESSION_KIND:
-        return {"session": seal_row_ref(kind, subject)}
-    return {"ref": seal_row_ref(kind, subject)}
+    """How a backstop audit row names its row: ``subject``, the raising site's subject bounded with
+    :func:`seal_row_ref`. Not ``user_id`` or ``session``, as ``AuthService``'s rows of the same
+    actions name theirs, since a raising site may give a ref already shortened rather than the
+    stored id (``RowSealError``). Empty where the raising site gave no subject."""
+    return {"subject": seal_row_ref(kind, subject)} if subject else {}
 
 
 def _seal_backstop(exc: Exception, route: str) -> _SealBackstop:
@@ -464,13 +455,7 @@ def _seal_backstop(exc: Exception, route: str) -> _SealBackstop:
                 f"a row seal could not be made or checked through Vault transit while the API"
                 f" answered {route}"
             ),
-            # Not _seal_outage_503, whose admin-read premise ("nothing was read") need not hold
-            # here: the text is the type's own fixed text, which claims nothing about what ran.
-            answer=HTTPException(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                str(TransitSealUnavailableError()),
-                headers={"Retry-After": str(TEMPORARY_REFUSAL_RETRY_AFTER_SECONDS)},
-            ),
+            answer=_seal_outage_503(),
         )
     if isinstance(exc, RowSealUnverifiableError | TransitSealUnverifiableError):
         subject = exc.subject if isinstance(exc, RowSealUnverifiableError) else ""
@@ -495,8 +480,10 @@ def _seal_backstop(exc: Exception, route: str) -> _SealBackstop:
             ),
             answer=HTTPException(
                 status.HTTP_409_CONFLICT,
-                f"a stored {kind} record's integrity seal could not be verified by Vault transit,"
-                " so the request was refused. The seal may be planted: check that Vault is healthy"
+                # It never says the request was refused or that nothing was done: the backstop
+                # answers whatever route let the refusal escape, perhaps after a write.
+                f"a stored {kind} record's integrity seal could not be verified by Vault transit."
+                " The seal may be planted: check that Vault is healthy"
                 " and that every node holds the audit key's latest version, then retry; a record"
                 " that still does not verify is untrusted and is re-created from an authoritative"
                 " source, never from its stored values",
@@ -818,9 +805,9 @@ def add_auth_routes(app: FastAPI) -> AdminHandlers:
 
     app.add_exception_handler(RepeatedCredentialError, _repeated_credential)
 
-    # One per app: the backstop's page and audit row for one key go out at most once per
-    # SEAL_FAILURE_REPORT_INTERVAL_SECONDS (_seal_report_key says what a key is). Its log line is
-    # never throttled.
+    # One per app, so per process: the backstop's page and audit row for one key go out again
+    # only once SEAL_FAILURE_REPORT_INTERVAL_SECONDS has passed, while the throttle still holds
+    # the key (_seal_report_key says what a key is). Its log line is never throttled.
     seal_reports = SealFailureThrottle()
 
     async def _row_seal_refused(request: Request, exc: Exception) -> Response:
@@ -833,46 +820,65 @@ def add_auth_routes(app: FastAPI) -> AdminHandlers:
         #
         # Vault BACKLOG #8202 item 161, ADR 0217 (c) item 3: this is the API's backstop for every
         # seal refusal type no route answered, the Unverifiable and Outage types as well as Forged,
-        # and it reports before it answers. Every refusal is logged, a Forged one at WARNING as
-        # before, the others at ERROR, the level the generic handler gave them; the page and the
-        # soft audit row under the cause's own action are throttled per _seal_report_key. An
-        # Outage's row is TRANSIT_OUTAGE_REFUSED_AUDIT_ACTION, never a seal failure. The code that
-        # raised may have reported the same refusal already, so a refusal can be reported twice.
+        # and it reports before it answers. Every refusal is logged with the method, the route and
+        # the raising site, since no catch census names the code that let it escape yet: a Forged
+        # one at WARNING as before, the others at ERROR, the level the generic handler gave them.
+        # The page and the soft audit row under the cause's own action are throttled per
+        # _seal_report_key. An Outage's row is TRANSIT_OUTAGE_REFUSED_AUDIT_ACTION, never a seal
+        # failure. The code that raised may have reported the same refusal already, so a refusal
+        # can be reported twice.
         assert isinstance(exc, _SEAL_BACKSTOP_TYPES)
         route = str(getattr(request.scope.get("route"), "path", "") or "an API route")
-        client = client_ip(request)
         refusal = _seal_backstop(exc, route)
         _log.log(
             logging.WARNING if refusal.cause == "forged" else logging.ERROR,
-            "%s (BACKLOG #2592, #5505)",
+            "%s (%s %s, raised at %s; BACKLOG #2592, #5505)",
             refusal.reason,
+            scrub_log_argument(request.method),
+            route,
+            _raising_site(exc),
         )
-        if seal_reports.due(_seal_report_key(refusal, route, client)):
-            await _report_seal_refusal(request, refusal, client)
+        if seal_reports.due(_seal_report_key(refusal, route)):
+            await _report_seal_refusal(request, refusal)
         return await http_exception_handler(request, refusal.answer)
 
-    def _seal_report_key(refusal: _SealBackstop, route: str, client: str | None) -> object:
+    def _raising_site(exc: Exception) -> str:
+        """``module:function:line`` of the innermost frame ``exc`` passed through: code names only,
+        never a local or a row value."""
+        tb = exc.__traceback__
+        if tb is None:
+            return "an unknown site"
+        while tb.tb_next is not None:
+            tb = tb.tb_next
+        code = tb.tb_frame.f_code
+        module = str(tb.tb_frame.f_globals.get("__name__", "?"))
+        return f"{module}:{code.co_qualname}:{tb.tb_lineno}"
+
+    def _seal_report_key(refusal: _SealBackstop, route: str) -> object:
         """The throttle key of one backstop report. A refusal that names its row is keyed by cause
         and the SHA-256 of the kind and the whole subject (ADR 0217, *A ref is for reading*), so
         one cause never holds back the other's report. One that names no row, and every Outage,
-        is keyed by cause, kind, route and client address instead, so a subject-less refusal on one
-        route or from one address never holds back another's. Within one key, a repeat inside the
-        window is logged only."""
+        is keyed by cause, kind and route instead, so the keys stay bounded by the routes and a
+        refusal on one route never holds back another's. Within one key, a repeat inside the window
+        is logged only."""
         if refusal.subject:
             return (refusal.cause, seal_row_digest(refusal.kind, refusal.subject))
-        return (refusal.cause, refusal.kind, route, client)
+        return (refusal.cause, refusal.kind, route)
 
-    async def _report_seal_refusal(
-        request: Request, refusal: _SealBackstop, client: str | None
-    ) -> None:
-        """Page, then audit softly, one refusal the backstop answers. Never raises, so the
-        refusal's own answer always goes out; a failed audit write is logged at ERROR. With no auth
-        service attached there is no store to audit to or pager to page through, and the log line
-        is the only record."""
-        auth: AuthService | None = getattr(request.app.state, "auth", None)
-        if auth is None:
+    async def _report_seal_refusal(request: Request, refusal: _SealBackstop) -> None:
+        """Page, then audit softly, one refusal the backstop answers, on the auth service's store,
+        or the engine's where no auth service is attached. Never raises, so the refusal's own
+        answer always goes out; a failed audit write is logged at ERROR. With neither store there,
+        the log line is the only record."""
+        auth = get_auth(request)
+        store: Any = (
+            auth.store
+            if auth is not None
+            else getattr(getattr(request.app.state, "engine", None), "store", None)
+        )
+        if store is None:
             return
-        store = auth.store
+        client = client_ip(request)
         pager = getattr(store, "seal_pager", None)
         if callable(pager):
             # SealPager's page methods never raise.

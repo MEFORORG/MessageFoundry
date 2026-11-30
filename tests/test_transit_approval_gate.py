@@ -185,24 +185,29 @@ async def test_an_outage_refuses_the_route_with_a_503_audits_the_refusal_and_rec
     ]
 
 
-async def test_each_outage_refused_call_writes_its_own_audit_row(
+async def test_each_outage_refused_request_is_audited_once_per_window_and_paged_each_time(
     transit: tuple[MessageStore, FakeBackend, Path],
 ) -> None:
-    """Vault BACKLOG #8202 item 146: the refused request itself is audited, so a second refused
-    call writes a second row rather than riding on a throttle."""
+    """Vault BACKLOG #8202 item 146: each request an Outage refuses gets its own audit row, once
+    per report window, so a queue that reads on every page load does not wait on an audit append
+    each time; every refusal is still paged."""
     store, backend, path = transit
     await _executing(store, path, "a-1")
+    await _executing(store, path, "a-2")
     store._row_sealer = TransitRowSealer(backend)
+    pages = _arm(store)
     gate = _gate(store)
 
     backend.down = True
     try:
-        for _ in range(2):
+        for approval_id in ("a-1", "a-1", "a-2"):
             with pytest.raises(ApprovalError):
-                await gate.interrupt_stranded("a-1", actor="op", actor_user_id="op-id")
+                await gate.interrupt_stranded(approval_id, actor="op", actor_user_id="op-id")
     finally:
         backend.down = False
-    assert len(await _rows(store, TRANSIT_OUTAGE_REFUSED_AUDIT_ACTION, "a-1")) == 2
+    assert len(await _rows(store, TRANSIT_OUTAGE_REFUSED_AUDIT_ACTION, "a-1")) == 1
+    assert len(await _rows(store, TRANSIT_OUTAGE_REFUSED_AUDIT_ACTION, "a-2")) == 1
+    assert pages == [TRANSIT_OUTAGE_SUBJECT] * 3
 
 
 def test_the_outage_retry_after_has_one_source() -> None:

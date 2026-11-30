@@ -1130,11 +1130,13 @@ session, approval, on SQLite, PostgreSQL and SQL Server):
   pages `audit_write_failed`; no `integrity.authority_seal_unverifiable` row is written. (3) A
   request refused by an Outage at `ApprovalGate._verified`: `_approval_seal_outage` pages and
   writes no row. *(Note 2026-11-29, vault BACKLOG #8202 item 146: `_approval_seal_outage` now
-  also writes a soft `authority.seal_unavailable` row, not an `integrity.*` action, each time an
+  also writes a soft `authority.seal_unavailable` row, not an `integrity.*` action, when an
   Outage refuses a check at `ApprovalGate._verified`, the gate's own background reads included.
-  The row names the request, with `system` as its actor and no client address, so it does not
-  say who was refused. Its reason no longer says the request was refused or that nothing was
-  done (item 145).)* The owner ruled on 2026-11-11, in the Lander's session, that this ADR names them
+  It writes at most one per report interval per request in each process, and only where the
+  audit append still works, which on a `vault_transit` store may itself need Transit. The row
+  names the request, with `system` as its actor and no client address, so it does not say who
+  was refused. Its reason no longer says the request was refused or that nothing was done
+  (item 145).)* The owner ruled on 2026-11-11, in the Lander's session, that this ADR names them
   as open and the build merges with them filed: "do it"
   (https://github.com/MEFORORG/MessageFoundry/pull/2860#issuecomment-6785384065).
 - **Open audit gaps, extended 2026-11-11.** The three paths above are not the whole list. At least
@@ -1183,8 +1185,8 @@ session, approval, on SQLite, PostgreSQL and SQL Server):
   reaches the engine's generic handler as a 500. *(Note 2026-11-29, vault BACKLOG #8202 item 161:
   the API backstop in `api/auth_routes.py` is now registered for `RowSealError`,
   `RowSealUnverifiableError`, `TransitSealUnverifiableError` and `TransitSealUnavailableError`.
-  It logs each refusal it answers. It pages and soft-audits at most once per report interval per
-  row where the refusal names one, else per route and client address, so the Outage row's "the
+  It logs each refusal it answers, with the raising site. It pages and soft-audits throttled per
+  row where the refusal names one, else per route, within each process, so the Outage row's "the
   refused request itself is audited" does not hold for every request it answers. A refusal of
   those types that an HTTP route lets escape before its response starts no longer reaches the
   generic 500. At least a refusal another type carries, such as the `ApprovalError` of item 155,

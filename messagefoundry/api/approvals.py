@@ -706,6 +706,10 @@ class ApprovalGate:
         self._seal_failures_reported = SealFailureThrottle()
         # When each request whose seal Vault transit cannot verify is reported again (ADR 0217).
         self._seal_unverifiable_reported = SealFailureThrottle()
+        # When each request a Vault transit Outage refused is audited again (vault BACKLOG #8202
+        # item 146): the queue reads on every page load, and on a vault_transit store the audit
+        # append may itself wait on Transit, so an unthrottled row would stall every load.
+        self._seal_outage_reported = SealFailureThrottle()
         # When the queue warns again about a request whose params are unreadable (BACKLOG #3252).
         self._unreadable_params_reported = SealFailureThrottle()
         # When a failed store read of each kind is logged again (BACKLOG #3157): the queue page
@@ -3317,11 +3321,14 @@ class ApprovalGate:
         """Report a Vault transit Outage met checking request ``approval_id``'s seal (ADR 0217,
         *The four answers*): a page under the shared ``authority-seal-transit`` subject, then a
         soft :data:`~messagefoundry.store.row_seal.TRANSIT_OUTAGE_REFUSED_AUDIT_ACTION` row naming
-        the request (vault BACKLOG #8202 item 146), on every check this refuses, the gate's own
+        the request (vault BACKLOG #8202 item 146), from any check this refuses, the gate's own
         background reads included. Neither records a seal failure, so no ``integrity.*`` action is
-        written. The row's actor is ``system`` and it carries no client address, since this check
-        is not told who asked. The row is not throttled; the WARNING is, as :meth:`_read`
-        throttles a store fault's, since the queue reads on every page load.
+        written. The row is written where the audit append still works, at most once per
+        :data:`~messagefoundry.store.row_seal.SEAL_FAILURE_REPORT_INTERVAL_SECONDS` per request in
+        this process; its actor is ``system`` and it carries no client address, since this check is
+        not told who asked. A lost row pages ``audit_write_failed`` under a key of its own, so it
+        never folds into a lost row of the request's other actions. The WARNING is throttled, as
+        :meth:`_read` throttles a store fault's, since the queue reads on every page load.
 
         The reason says only that the seal could not be made or checked (ADR 0217 (c) step 4,
         item 145): this check also runs where an operation or a write may already have run, at
@@ -3337,6 +3344,8 @@ class ApprovalGate:
         pager = getattr(self._store, "seal_pager", None)
         if callable(pager):
             pager().outage(reason)
+        if not self._seal_outage_reported.due(approval_id):
+            return
         await self._record_audit_soft(
             ref,
             TRANSIT_OUTAGE_REFUSED_AUDIT_ACTION,
@@ -3346,6 +3355,7 @@ class ApprovalGate:
             ),
             client=None,
             context="a request's integrity seal could not be made or checked through Vault transit",
+            alert_key=f"approval:{ref}:seal_unavailable",
         )
 
     async def _approval_seal_failed(self, approval_id: str) -> None:

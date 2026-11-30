@@ -247,9 +247,9 @@ async def test_the_api_backstop_reports_and_answers_every_seal_refusal_type(
     """Vault BACKLOG #8202 item 161, ADR 0217 (c) item 3: a seal refusal no route answered reaches
     the API's backstop, which pages and audits it under its own cause before it answers: Forged 409
     with ``main``'s text, Unverifiable 409 with the recovery text, Outage 503 with ``Retry-After``,
-    never the generic 500. Every refusal is logged. The page and the row are throttled per row
-    where the refusal names one, else per route and client address, so a second address is
-    reported on its own; no Outage writes a seal failure."""
+    never the generic 500. Every refusal is logged with its raising site. The page and the row are
+    throttled per row where the refusal names one, else per route, so a second caller address
+    within the window is logged only; no Outage writes a seal failure."""
     from messagefoundry.auth.service import (
         AUTHORITY_SEAL_FAILED_ACTION,
         AUTHORITY_SEAL_UNVERIFIABLE_ACTION,
@@ -287,6 +287,8 @@ async def test_the_api_backstop_reports_and_answers_every_seal_refusal_type(
     ]
     assert len(logged) == 3  # every refusal is logged, throttled or not
     assert all((r.levelno == logging.WARNING) == (cause == "forged") for r in logged)
+    assert all("GET /me/sessions, raised at " in r.getMessage() for r in logged)
+    assert all(".refused:" in r.getMessage() for r in logged)  # the frame that raised
 
     actions = {
         "forged": AUTHORITY_SEAL_FAILED_ACTION,
@@ -309,23 +311,22 @@ async def test_the_api_backstop_reports_and_answers_every_seal_refusal_type(
         if cause == "forged":
             assert "integrity check" in detail
     assert "u-synthetic" not in json.dumps([r.json() for r in answers])
-    # A refusal that names its row is reported once for it; one that names none, once per address.
-    names_row = cause in ("forged", "unverifiable-write")
-    assert len(rows) == (1 if names_row else 2)
-    assert {r["client"] for r in rows} <= {"127.0.0.1", "127.0.0.2"}
+    # Reported once in the window: per row where the refusal names one, else per route.
+    assert len(rows) == 1
+    assert rows[0]["client"] == "127.0.0.1"
     detail = json.loads(str(rows[0]["detail"]))
     assert detail["during"] == "api" and detail["route"] == "/me/sessions"
     if cause == "outage":
-        assert pages == [TRANSIT_OUTAGE_SUBJECT] * 2
+        assert pages == [TRANSIT_OUTAGE_SUBJECT]
         for action in (AUTHORITY_SEAL_FAILED_ACTION, AUTHORITY_SEAL_UNVERIFIABLE_ACTION):
             assert await engine.store.list_audit(action=action, limit=50) == []
     else:
         assert detail["kind"] == "user"
         if cause == "unverifiable-read":
-            assert "user_id" not in detail
-            assert pages == [f"{UNVERIFIABLE_SUBJECT_PREFIX}:*"] * 2
+            assert "subject" not in detail
+            assert pages == [f"{UNVERIFIABLE_SUBJECT_PREFIX}:*"]
         else:
-            assert detail["user_id"] == "u-synthetic"
+            assert detail["subject"] == "u-synthetic"
         if cause == "unverifiable-write":
             assert len(pages) == 1 and pages[0].startswith(f"{UNVERIFIABLE_SUBJECT_PREFIX}:user:")
         if cause.startswith("unverifiable"):
