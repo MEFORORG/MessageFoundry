@@ -670,6 +670,34 @@ The first ruling was given in session on 2026-10-08, after adversarial review, a
 the rulings file there, `docs/security/ASVS-OWNER-RULINGS-2026-10-08-BATCH206.md`. As in §1.1a, this document records the rule and deliberately not a
 list of the cells it moves.
 
+### 3.2 What a partial re-read's layer says
+
+Owner approval, 2026-11-29 US Central (2026-11-30 UTC), in Manager session ba5b4c06's chat: the
+drafting seat wrote this section's text, and the owner approved it. A Builder edited it afterwards,
+and the owner has not reviewed those edits; the commit that added this section names them.
+
+A partial re-read's dated layer holds at least these parts, in this order:
+
+1. **Scope.** The one engine ref the pass read at, and what it read, named by path and symbol.
+2. **Not read.** The limbs and grounds the pass carried forward unread.
+3. **Verdict effect.** The verdict moved, was held, or no limb moves.
+4. **Stamps and reviewer.** Whether `reviewed_by` moved, and why, under section 3.1, and whether
+   a full read is now owed.
+5. **Grounds changed.** For each ground whose text the pass changes, one sentence of at most 40
+   words, beside a presence anchor. That sentence is what the cell now says about
+   the ground, in section 3.1's sense.
+6. **Anchors** repaired or added.
+
+**Nothing else in the layer restates what a control does.** A docstring or comment may be
+anchored as code evidence, but for a requirement that asks what the documentation defines, it
+counts as documentation only where section 1.1c counts it.
+
+**One engine ref per layer.** If the engine changes what the pass reads while the pass is open,
+the pass finishes at its own ref and files the change as a trigger for the next pass.
+
+**This binds new layers.** Existing layers are not rewritten for it. A full read (section 3.1)
+still states every ground the verdict rests on.
+
 ---
 
 ## 4. Reporting
