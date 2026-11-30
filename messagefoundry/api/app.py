@@ -6667,11 +6667,11 @@ def create_app(
             out_store_fault = False
             try:
                 if action == "start":
-                    await rr.start_outbound(name, hold_on_store_fault=True)
+                    await rr.start_outbound(name, raise_on_store_fault=True)
                 elif action == "stop":
                     await rr.stop_outbound(name)
                 else:
-                    await rr.restart_outbound(name, hold_on_store_fault=True)
+                    await rr.restart_outbound(name, raise_on_store_fault=True)
             except TrustAnchorError as exc:
                 # Vault BACKLOG #3746: the store stopped the lane's CA check, and the lane was not
                 # resumed. Answered below, outside this handler, as the inbound arm does.

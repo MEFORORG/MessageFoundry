@@ -4969,7 +4969,7 @@ class RegistryRunner:
                 name, owner=self._destination_owner(name), shard=self.registry.shard_id
             )
 
-    async def start_outbound(self, name: str, *, hold_on_store_fault: bool = False) -> None:
+    async def start_outbound(self, name: str, *, raise_on_store_fault: bool = False) -> None:
         """RESUME delivery on one outbound connection (a no-op if neither paused nor STOPPED,
         BACKLOG #5700). The OPPOSITE primitive to the inbound stop/start: it un-pauses DELIVERY, keeping the connector WARM. Takes the reload lock
         so it can't race a concurrent reload/stop (review M-10). Sharded: owner-only (ADR 0073).
@@ -4997,7 +4997,7 @@ class RegistryRunner:
         Raises :class:`DrParkedError` for a lane the DR run-profile parks, before that gate, so a
         refused start neither probes the log nor pages.
 
-        ``hold_on_store_fault`` is the operator control route's alone: see
+        ``raise_on_store_fault`` is the operator control route's alone: see
         :meth:`_start_outbound_unsafe`, which raises for it (vault BACKLOG #3746)."""
         async with self._reload_lock:
             self._require_owned_destination(name)
@@ -5005,7 +5005,7 @@ class RegistryRunner:
             self._refuse_dr_parked(name)
             if not self._outbound_start_permitted(name):
                 return
-            await self._start_outbound_unsafe(name, hold_on_store_fault=hold_on_store_fault)
+            await self._start_outbound_unsafe(name, raise_on_store_fault=raise_on_store_fault)
 
     async def stop_outbound(self, name: str) -> None:
         """PAUSE delivery on one outbound connection while RETAINING its queued rows PENDING (the
@@ -5024,7 +5024,7 @@ class RegistryRunner:
             self._refuse_dr_parked(name)
             self._stop_outbound_unsafe(name)
 
-    async def restart_outbound(self, name: str, *, hold_on_store_fault: bool = False) -> None:
+    async def restart_outbound(self, name: str, *, raise_on_store_fault: bool = False) -> None:
         """Stop + start delivery for one outbound in a single lock span (atomic w.r.t. a concurrent
         reload). The connector is kept WARM throughout (``_destinations[name]`` is never torn down) — a
         restart deliberately keeps MLLP sockets / DB pools / SMART tokens warm, exactly like a reload.
@@ -5049,7 +5049,7 @@ class RegistryRunner:
         Raises :class:`DrParkedError` for a lane the DR run-profile parks, before either half, so
         neither an operator nor an alert rule changes how that lane is held (vault BACKLOG #3067).
 
-        ``hold_on_store_fault`` is the operator control route's alone, as on :meth:`start_outbound`.
+        ``raise_on_store_fault`` is the operator control route's alone, as on :meth:`start_outbound`.
         The stop half has run by then, so a raise leaves the lane paused.
 
         The run-state door is the exception to stop-first: a graph that is not running, or a node
@@ -5064,7 +5064,9 @@ class RegistryRunner:
             try:
                 self._stop_outbound_unsafe(name)
                 if self._outbound_start_permitted(name):
-                    await self._start_outbound_unsafe(name, hold_on_store_fault=hold_on_store_fault)
+                    await self._start_outbound_unsafe(
+                        name, raise_on_store_fault=raise_on_store_fault
+                    )
             finally:
                 if engine_parked and name in self._outbound_paused:
                     self._gate_parked.add(name)
@@ -5249,8 +5251,42 @@ class RegistryRunner:
     def _store_held(self, name: str) -> bool:
         """Whether outbound ``name`` has no connector and its failed line records the store
         stopping its CA check (:meth:`failed_on_store_fault`). Nothing is known against its CA,
-        so a row it claims is not charged for it (BACKLOG #5147)."""
-        return name not in self._destinations and self.failed_on_store_fault("outbound", name)
+        so a row it claims is not charged for it (BACKLOG #5147). A reload-dropped lane is never
+        held: it has no spec to build from, and no door can resume it."""
+        return (
+            name in self.registry.outbound
+            and name not in self._destinations
+            and self.failed_on_store_fault("outbound", name)
+        )
+
+    def _hold_store_held_lane(self, name: str) -> None:
+        """Park :meth:`_store_held` outbound ``name`` as the engine's (BACKLOG #5147). A lane that
+        is not paused may have a row in flight, so it is paused the cooperative way and reads
+        quiesced only once that row resolves, as :meth:`_dr_park_outbound` parks a live lane. A
+        paused lane keeps its pause, and the park becomes the engine's, as a DR-failed lane's
+        does: it pages (:meth:`_holds_store_faulted_lane`), and a reload that builds it resumes
+        it. A calendar park passes to the engine, since a window open would only hold it again."""
+        if name not in self._outbound_paused:
+            self._stop_outbound_unsafe(name)
+        self._schedule_parked.discard(name)
+        self._gate_parked.add(name)
+
+    async def _hold_store_held_rows(
+        self, name: str, ids: list[str]
+    ) -> tuple[_ItemOutcome, float | None]:
+        """The missing-connector arm's answer on a :meth:`_store_held` lane, the claim half of the
+        hold (BACKLOG #5147): park the lane and hand the claimed rows back unsent through
+        :meth:`_refuse_claimed`, which spends no attempt. It holds a lane no start reached, at
+        least one that failed at boot on the store fault and one a reload unparked before its
+        rebuild, so the hold does not depend on which door armed the lane."""
+        self._hold_store_held_lane(name)
+        log.warning(
+            "delivery worker %r: the store stopped this lane's CA check and it has no connector; "
+            "parked it and handed back %d claimed row(s) un-charged",
+            name,
+            len(ids),
+        )
+        return await self._refuse_claimed(name, ids)
 
     def _holds_store_faulted_lane(self, name: str) -> bool:
         """Whether the engine holds outbound ``name`` parked because the store stopped its CA
@@ -5716,8 +5752,9 @@ class RegistryRunner:
         recorded failed + alerted, rather than 500ing the control route and leaving the operator with
         no status to read. What happens next is the caller's. An operator start resumes the lane, so
         rows are retried via the connector-None path and a later fix + reload/restart self-heals,
-        EXCEPT for a lane that has left the DR park unbuilt (vault BACKLOG #3263): that one stays
-        parked with its rows held (:meth:`_start_outbound_unsafe`). A reload that builds such a
+        EXCEPT for a lane that has left the DR park unbuilt (vault BACKLOG #3263), and one whose CA
+        check the store stopped (BACKLOG #5147): those stay parked with their rows held
+        (:meth:`_start_outbound_unsafe`). A reload that builds such a
         lane leaves it parked the same way (:meth:`_reconcile_outbounds`); it calls the two halves
         below itself, with no warning step, since its build check already warned (vault BACKLOG
         #2910, #5755).
@@ -5921,24 +5958,28 @@ class RegistryRunner:
         except Exception:
             log.exception("closing the rejected connector for outbound %r raised", name)
 
-    async def _start_outbound_unsafe(self, name: str, *, hold_on_store_fault: bool = False) -> None:
+    async def _start_outbound_unsafe(
+        self, name: str, *, raise_on_store_fault: bool = False
+    ) -> None:
         """start_outbound body without the reload lock. RESUMES delivery for a paused outbound, BUILDING
         its connector first if the lane has none (a start-disabled or failed lane is connector-less —
         see :meth:`_ensure_destination_built`). A connector that IS live is kept WARM (a pause never
         tore down ``_destinations``), so a plain resume/restart never rebuilds it. Idempotent for a
         name that isn't paused.
 
-        ``hold_on_store_fault`` is for the operator control route alone (vault BACKLOG #3746). When
-        the store stopped the lane's CA check it raises the lane's fixed line, for the route to
-        answer, and does not resume the lane: nothing is known against the CA, and a resumed lane
-        with no connector charges each row it claims an attempt, which under a finite
-        ``max_attempts`` would dead-letter it.
+        **A lane the store keeps connector-less is held, whichever door started it** (BACKLOG
+        #5147): when the lane still has no connector and its failed line records the store
+        stopping its CA check (:meth:`_store_held`), it is not resumed but parked as the engine's
+        (:meth:`_hold_store_held_lane`). Nothing is known against the CA, and a resumed lane with
+        no connector charges each row it claims an attempt, which under a finite ``max_attempts``
+        would dead-letter it. Each later start, by an operator, a schedule, a rule or a reload,
+        checks the CA again and resumes the lane once its build succeeds. The delivery path holds
+        such a lane too, at the claim, for a lane no start reached (:meth:`_hold_store_held_rows`).
 
-        **The hold ends at the lane's next start**, which at least an operator, a schedule or a
-        rule can make. With the default, every other caller resumes the lane as it always has. While a lane
-        is held it sits in ``_outbound_paused``, which suppresses its buildup and stall pages. The
-        raise pauses nothing: a lane that was not paused, such as one that failed at boot on the
-        same fault, keeps claiming with no connector, unless a restart's stop half paused it.
+        ``raise_on_store_fault`` only chooses whether that hold is RAISED as the lane's fixed line,
+        for the operator control route to answer **503** (vault BACKLOG #3746). It stays a flag
+        because no other door has a caller to answer: a schedule tick or an alert rule raising it
+        would log a traceback per retry and hold nothing more.
 
         REFUSES a DR-parked lane with :class:`DrParkedError`, which its public doors raise first;
         this one is the backstop for an internal caller that forgot to ask.
@@ -5968,11 +6009,15 @@ class RegistryRunner:
                 self._gate_parked.add(name)
             else:
                 self._park_outbound_lane(name)
-            if check_stopped and hold_on_store_fault:
+            if check_stopped and raise_on_store_fault:
                 raise check_stopped
             return
-        if check_stopped and hold_on_store_fault:
-            raise check_stopped
+        if self._store_held(name):
+            # BACKLOG #5147: held for every door, not only the operator's (see the docstring).
+            self._hold_store_held_lane(name)
+            if check_stopped and raise_on_store_fault:
+                raise check_stopped
+            return
         self._outbound_paused.discard(name)
         self._schedule_parked.discard(name)
         # The OPERATOR now owns this lane's UP state — the engine park (if any) is spent, and a reload
@@ -12175,6 +12220,8 @@ class RegistryRunner:
             await self._release_for_new_leader(name, [item.id])
             return _ItemOutcome.STOPPED, None
         connector = self._destinations.get(name)
+        if connector is None and self._store_held(name):
+            return await self._hold_store_held_rows(name, [item.id])  # BACKLOG #5147
         if connector is None:
             # No connector for a claimed row: either a brief mid-reconcile window, or this
             # outbound failed to build at start (ADR 0031) and its lane is degraded. Either
@@ -12682,6 +12729,8 @@ class RegistryRunner:
         retry_until: float | None = None
         retired = sending = False  # a reload retired `connector` (_connector_retired); the send ran
         connector = self._destinations.get(name)
+        if connector is None and self._store_held(name):
+            return await self._hold_store_held_rows(name, ids)  # BACKLOG #5147
         if connector is None:
             failure = self.outbound_failed(name)
             detail = f"outbound failed to start: {failure}" if failure else "outbound reloading"

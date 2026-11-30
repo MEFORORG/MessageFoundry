@@ -55,7 +55,7 @@ async def _held(
     await runner.start()
     await store.enqueue_message(channel_id="IB_X", raw=_ADT, deliveries=[("OUT", _ADT)])
     with pytest.raises(TrustAnchorError, match="could not be checked"):
-        await runner.start_outbound("OUT", hold_on_store_fault=True)
+        await runner.start_outbound("OUT", raise_on_store_fault=True)
     assert not runner.outbound_running("OUT")
     return runner
 
