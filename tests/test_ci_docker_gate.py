@@ -16,8 +16,9 @@ docker arm in ``ci.yml``'s ``changes`` job. This file pins that arm. The invaria
 5. **It still refuses unrelated paths**, including two shape probes that match only if the regex
    loses its ``\\.py$`` anchor.
 6. **The build context the images read is filtered as intended** (BACKLOG #5996): ``.dockerignore``
-   keeps secrets, stores and key bundles out at any depth, and drops no tracked file a Dockerfile
-   COPYs. That half is at the end of this file, with its own reader of the ``.dockerignore`` rule.
+   keeps at least the secret, store and key-bundle shapes listed below out at any depth, and drops
+   no tracked file a Dockerfile COPYs. That half is at the end of this file, with its own reader of
+   the ``.dockerignore`` rule.
 
 THE RUN RATE, measured 2026-11-05 over the 544 first-parent commits on engine ``main``
 (``4b006afc69``) since 2026-10-04, each read with ``git diff-tree --name-only -r``: the arms that
@@ -497,8 +498,9 @@ def test_a_parsed_workflow_is_a_fresh_copy_each_call() -> None:
 #     ``?`` matches one character other than ``/``; every other character is literal.
 #   - a path is excluded when the LAST rule that matches it, or any of its parent directories, is
 #     not a ``!`` rule, which is how an excluded directory takes its whole subtree with it.
-# Limits, at least: a ``[...]`` character class and a ``\`` escape are not implemented, so a file
-# that uses either fails the reader rather than being misread; Go's ``filepath.Clean`` and
+# Limits, at least: a ``[...]`` character class, a ``\`` escape and a ``**`` that is not a whole
+# path segment (``**.py``) are not implemented, so a file that uses one fails the reader rather
+# than being misread; Go's ``filepath.Clean`` and
 # ``normpath`` differ on a leading ``//``; and the builder's own walk, which may skip an excluded
 # directory without reading a ``!`` rule beneath it, is modelled only by its outcome per file.
 
@@ -515,6 +517,10 @@ def _glob_regex(pattern: str) -> str:
     regex, i = "", 0
     while i < len(pattern):
         if pattern.startswith("**", i):
+            # Only a `**` that is a whole segment is modelled; the builder treats a partial one,
+            # such as a leading `**.py`, as a bare suffix match this reader does not implement.
+            if (i > 0 and pattern[i - 1] != "/") or pattern[i + 2 : i + 3] not in ("", "/"):
+                pytest.fail(f"this reader models only a whole-segment `**`: {pattern!r}")
             i += 2
             if pattern.startswith("/", i):
                 i += 1
@@ -555,14 +561,17 @@ def _excluded(path: str, rules: tuple[_Rule, ...]) -> bool:
     candidates = ["/".join(parts[: n + 1]) for n in range(len(parts))]
     verdict = False
     for excludes, compiled in rules:
-        if any(compiled.match(candidate) for candidate in candidates):
+        # fullmatch, as Go's `$` matches only at the end of text, not before a final newline.
+        if any(compiled.fullmatch(candidate) for candidate in candidates):
             verdict = excludes
     return verdict
 
 
 @functools.cache
 def _repo_rules() -> tuple[_Rule, ...]:
-    rules = _dockerignore_rules(_DOCKERIGNORE.read_text(encoding="utf-8"))
+    # Bytes, decoded without newline translation, so a lone "\r" stays inside its line as it does
+    # for the builder, rather than splitting one rule into two that each look valid.
+    rules = _dockerignore_rules(_DOCKERIGNORE.read_bytes().decode("utf-8"))
     assert rules, ".dockerignore read as no rules; the reader has gone blind"
     return rules
 
@@ -597,6 +606,17 @@ def test_the_dockerignore_reader_on_planted_rules(ignore: str, path: str, expect
     assert _excluded(path, _dockerignore_rules(ignore)) is expected
 
 
+def test_the_dockerignore_reader_anchors_at_the_end_of_text() -> None:
+    """Go's ``$`` does not match before a final newline, so neither may the reader's."""
+    assert not _excluded("x.db" + chr(10), _dockerignore_rules("*.db"))
+
+
+@pytest.mark.parametrize("ignore", ["**.py", "a**/b", "a/**b", "!"])
+def test_the_dockerignore_reader_refuses_what_it_does_not_model(ignore: str) -> None:
+    with pytest.raises(pytest.fail.Exception):
+        _dockerignore_rules(ignore)
+
+
 @pytest.mark.parametrize(
     "path",
     [
@@ -626,16 +646,28 @@ def test_the_dockerignore_reader_on_planted_rules(ignore: str, path: str, expect
         "x/bootstrap-admin.txt",
         "docker/secrets.env.bak",
         "x/store.db-journal",
+        "docker/messagefoundry.db.bak",
+        "logs/engine.log.1",
+        "logs/engine.log.broken-20261130T000000Z-1",
         "logs/engine.log.gz",
         "logs/app.txt.gz",
         "backups/mefor-backup-dev-20261130T000000Z.mfbak",
         "backups/mefor-backup-dev-20261130T000000Z.mfbak.part",
         "backups/mefor-backup-dev-20261130T000000Z.mfbak.plain",
         "backups/mefor-backup-dev-20261130T000000Z.mfbak.plain.part",
+        "backups/mefor-backup-dev-20261130T000000Z.mfbak.failed",
+        "backups/mefor-backup-dev-20261130T000000Z.mfbak.plain.failed",
+        "data/mefor-backup-abc/archive.tar",
+        "data/mefor-verify-abc/archive.tar",
+        "data/mefor-restore-abc/archive.tar",
+        "backups/.mefor-staging/archive.tar",
         "docker/secrets/MEFOR_API_TLS_KEY_PASSWORD",
+        "config/secrets/MEFOR_API_TLS_KEY_PASSWORD",
         "docker/tls/api.crt",
         "docker/pg-tls/server.crt",
         "harness_io/received.hl7",
+        "docker/harness_io/in/a.hl7",
+        "docker/out/x.hl7",
         "_verify_feed/fixture.hl7",
     ],
 )
@@ -661,9 +693,9 @@ def _copied_tracked_files() -> tuple[str, ...]:
         pytest.skip(f"git is not on PATH, so the tracked files cannot be listed: {exc}")
     except subprocess.TimeoutExpired:
         pytest.fail("git ls-files ran past 120 s, so the tracked files were not listed")
-    if proc.returncode != 0:
-        stderr = proc.stderr.decode("utf-8", "backslashreplace").strip()
-        pytest.skip(f"git ls-files failed ({proc.returncode}), so no tracked list: {stderr}")
+    # Git present but failing fails, not skips, so a refused checkout cannot hide the guard.
+    stderr = proc.stderr.decode("utf-8", "backslashreplace").strip()
+    assert proc.returncode == 0, f"git ls-files failed ({proc.returncode}): {stderr}"
     # Split the bytes, not a str: tests/test_ci_path_lists.py greps every str literal in this
     # module, and a NUL among them makes grep read its corpus as a binary file.
     tracked = [p.decode("utf-8") for p in proc.stdout.split(b"\0") if p]

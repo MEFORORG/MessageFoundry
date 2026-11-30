@@ -22,11 +22,12 @@
 # Local stores / logs / secrets — never in an image
 #
 # Every pattern here is anchored at the build-context root: unlike .gitignore, a pattern with no
-# slash does NOT match at any depth, so `*.db` alone keeps out a store at the root only. The `**/`
-# forms below reach every directory, the root included, so they also cover what the older root-only
-# lines do; docker/secrets.env is one of them (BACKLOG #5996). Keep them EXACT names and
-# extensions: the image COPYs messagefoundry/ whole, so a broad pattern would drop engine code.
-# tests/test_ci_docker_gate.py checks both halves and names what a broad pattern would drop.
+# slash does NOT match at any depth, so `*.db` alone keeps out a store at the root only, and
+# docker/secrets.env was sent. The `**/` forms below reach every directory, the root included, so
+# they also cover what the older root-only lines do (BACKLOG #5996). Keep each one to a named
+# extension, suffix, prefix or directory: the image COPYs messagefoundry/ whole, so a broad pattern
+# would drop engine code. tests/test_ci_docker_gate.py checks both halves and names what a broad
+# pattern would drop. This is a denylist, so it covers at least the shapes below and no others.
 *.db
 *.db-wal
 *.db-shm
@@ -37,8 +38,10 @@
 **/*.db-wal
 **/*.db-shm
 **/*.db-journal
+**/*.db.*
 **/*.log
-**/*.log.gz
+# Rotated (engine.log.1), rolled-aside (.broken-<stamp>-<seq>) and compressed logs.
+**/*.log.*
 **/*.txt.gz
 **/*.env
 **/*.env.*
@@ -57,17 +60,25 @@
 **/*.p12
 **/bootstrap-admin.txt
 # DR backup archives (messagefoundry/pipeline/dr_backup.py) hold a whole store, and a .plain one in
-# clear, and their .part staging files.
+# clear; then their .part and .failed copies, and the staging directories a crash can leave.
 **/*.mfbak
 **/*.mfbak.part
+**/*.mfbak.failed
 **/*.mfbak.plain
 **/*.mfbak.plain.part
-# The compose deployment's secret and TLS directories (docker/compose.yaml).
-docker/secrets/
+**/*.mfbak.plain.failed
+**/mefor-backup-*
+**/mefor-verify-*
+**/mefor-restore-*
+**/.mefor-staging
+# A secrets directory (ADR 0214) holds one file per setting with no extension, wherever it sits.
+**/secrets/
+# The compose deployment's TLS directories (docker/compose.yaml).
 docker/tls/
 docker/pg-tls/
-# Root directories .gitignore marks as PHI or customer-derived data.
-harness_io/
+# Directories .gitignore marks as PHI or customer-derived data.
+**/harness_io/
+**/out/
 _verify_*/
 
 # Not needed in the engine image (the web console + PySide6 harness are host-side; tests/docs/samples are not shipped)
