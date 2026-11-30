@@ -13183,10 +13183,22 @@ class PostgresStore(ServerCipherWalk):
             # process restarts — and deleting the pointer outright is worse, because converge only ever
             # adds/updates names present in a fresh read and would never notice. Bumping routes the
             # deletion through the convergence path that already exists.
+            #
+            # The age check lives in the SET clause, not the WHERE (BACKLOG #5733). A sync that
+            # committed after the DELETE has a fresh synced_at, and marking it would hide its live rows
+            # from every follower. The WHERE is the pre-#5733 one, so the statement locks and waits on
+            # exactly the rows it always did. After waiting on a sync's pointer write, READ COMMITTED
+            # recomputes SET from the newest committed row, so the mark applies only if that row is
+            # still older than the cutoff. Moving the check into the WHERE would test the snapshot's
+            # row instead and skip that wait, leaving a pointer unmarked that this statement marks.
+            # The eviction below is unchanged, so this process still drops its copy as before.
             await self._pool.execute(
-                "UPDATE reference_version SET row_count = 0, version = 'purged:' || version"
+                "UPDATE reference_version SET"
+                " row_count = CASE WHEN synced_at < $2 THEN 0 ELSE row_count END,"
+                " version = CASE WHEN synced_at < $2 THEN 'purged:' || version ELSE version END"
                 " WHERE name = $1 AND version NOT LIKE 'purged:%'",
                 name,
+                older_than,
             )
             self._reference_cache.pop(name, None)
             self._reference_versions.pop(name, None)

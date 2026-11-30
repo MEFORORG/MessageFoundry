@@ -2323,6 +2323,130 @@ async def test_converge_reference_cache_follower_read_through(store) -> None:
         await follower.close()
 
 
+class _MarkHookPool:
+    """Delegates to the real pool, and runs ``hook`` once just before the reference purge's pointer
+    mark (BACKLOG #5733). asyncpg's ``Pool`` has ``__slots__``, so the test swaps this in for the
+    store's ``_pool`` rather than patching the pool itself."""
+
+    def __init__(self, real: Any, hook: Any) -> None:
+        self._real = real
+        self._hook = hook
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+    async def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+        if sql.startswith("UPDATE reference_version") and self._hook is not None:
+            hook, self._hook = self._hook, None
+            await hook()
+        return await self._real.execute(sql, *args, **kwargs)
+
+
+async def _old_orphan_set(store: Any) -> None:
+    await store.write_reference_snapshot(
+        name="orphan", version="v1", rows={"k1": {"n": "old"}, "k2": {"n": "old"}}
+    )
+    await store._pool.execute("UPDATE reference_version SET synced_at = 1 WHERE name = 'orphan'")
+
+
+async def _pointer(store: Any) -> tuple[str, int]:
+    row = await store._pool.fetchrow(
+        "SELECT version, row_count FROM reference_version WHERE name = 'orphan'"
+    )
+    return row["version"], row["row_count"]
+
+
+async def test_reference_purge_leaves_a_sync_committed_before_its_mark_unmarked(store) -> None:
+    """BACKLOG #5733: a real sync that commits between the purge's DELETE and its pointer mark keeps
+    its pointer and rows. Before the fix the mark set the pointer to ``purged:v2`` over the live rows."""
+    import time
+
+    await _old_orphan_set(store)
+
+    async def sync() -> None:
+        await store.write_reference_snapshot(name="orphan", version="v2", rows={"k1": {"n": "new"}})
+
+    real = store._pool
+    store._pool = _MarkHookPool(real, sync)
+    try:
+        removed = await asyncio.wait_for(
+            store.purge_reference_snapshots(older_than=time.time() - 3600, declared={"declared"}),
+            timeout=20,
+        )
+    finally:
+        store._pool = real
+    assert removed == 2
+    assert await _pointer(store) == ("v2", 1)
+    keys = await store._pool.fetch("SELECT version, key FROM reference WHERE name = 'orphan'")
+    assert [(r["version"], r["key"]) for r in keys] == [("v2", "k1")]
+
+
+@pytest.mark.parametrize(
+    ("synced_at", "expected"),
+    [("fresh", ("v2", 1)), ("slow", ("purged:v2", 0))],
+)
+async def test_reference_purge_mark_waits_for_a_sync_and_judges_its_commit(
+    store, synced_at: str, expected: tuple[str, int]
+) -> None:
+    """BACKLOG #5733: the mark waits for a sync holding the pointer, as the pre-#5733 statement did,
+    and judges the age of the row that sync commits. A fresh pointer stays unmarked; one whose clock
+    puts it before the cutoff is marked, as before. An age check in the WHERE would not wait, and
+    would leave the slow-clock pointer unmarked."""
+    import time
+
+    cutoff = time.time() - 3600
+    await _old_orphan_set(store)
+    real = store._pool
+    committed: dict[str, float] = {}
+    holder: list[asyncio.Task[None]] = []
+
+    async def hold_pointer() -> None:
+        # A first sync commits a fresh pointer after the DELETE, so the row in the mark's snapshot is
+        # fresh. A second one then holds the pointer. Only a mark that waits for it sees its commit.
+        await real.execute(
+            "UPDATE reference_version SET version = 'v1b', synced_at = $1 WHERE name = 'orphan'",
+            time.time(),
+        )
+        ready = asyncio.Event()
+
+        async def run() -> None:
+            async with real.acquire() as conn, conn.transaction():
+                await conn.execute(
+                    "INSERT INTO reference (name, version, key, value)"
+                    " VALUES ('orphan', 'v2', 'k1', '{}')"
+                )
+                await conn.execute(
+                    "UPDATE reference_version SET version = 'v2', row_count = 1, synced_at = $1"
+                    " WHERE name = 'orphan'",
+                    time.time() if synced_at == "fresh" else 2.0,
+                )
+                ready.set()
+                await asyncio.sleep(1.0)
+                committed["at"] = time.monotonic()
+
+        holder.append(asyncio.create_task(run()))
+        await asyncio.wait_for(ready.wait(), timeout=10)
+
+    store._pool = _MarkHookPool(real, hold_pointer)
+    try:
+        await asyncio.wait_for(
+            store.purge_reference_snapshots(older_than=cutoff, declared={"declared"}), timeout=20
+        )
+        done = time.monotonic()
+    finally:
+        store._pool = real
+        if holder:
+            await asyncio.wait_for(holder[0], timeout=20)
+    try:
+        # The purge returned only after the holder's transaction ended, so its mark waited for it.
+        assert done >= committed["at"]
+        assert await _pointer(store) == expected
+    finally:
+        # The raw row is not sealed, and the next test's store reads every reference row at open,
+        # before its fixture truncates. Take it out here.
+        await store._pool.execute("DELETE FROM reference WHERE name = 'orphan'")
+
+
 async def test_reference_rows_rotate_on_reencrypt_to_active(store) -> None:
     """Key rotation (reencrypt_to_active) must rotate reference.value too (BACKLOG #235) — without
     the reference pass, a later retired-key drop silently loses every synced snapshot. Self-contained:
