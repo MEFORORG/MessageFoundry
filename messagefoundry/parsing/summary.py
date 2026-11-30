@@ -15,6 +15,12 @@ __all__ = ["summarize"]
 
 _ORDER_TYPES = {"ORM", "ORU"}
 
+#: Every C0 control character and DEL, mapped to its HL7 hex escape (BACKLOG #2823). ``Peek.field``
+#: unescapes, so a sender's ``\X00\``, ``\X0B\`` or ``\X1C\`` would otherwise reach the stored
+#: summary as a raw NUL or MLLP frame byte, which PostgreSQL refuses in a text column. The escape
+#: is the form the sender wrote, so the summary still shows what arrived, on one line.
+_CONTROL_ESCAPES = {code: f"\\X{code:02X}\\" for code in (*range(0x20), 0x7F)}
+
 
 def _patient_name(peek: Peek) -> str | None:
     family = peek.field("PID-5.1")
@@ -25,7 +31,10 @@ def _patient_name(peek: Peek) -> str | None:
 
 
 def summarize(peek: Peek) -> str:
-    """e.g. ``MRN 100001 · DOE, JANE`` (+ ``· Order 12345 · Acc 67890`` for ORM/ORU)."""
+    """e.g. ``MRN 100001 · DOE, JANE`` (+ ``· Order 12345 · Acc 67890`` for ORM/ORU).
+
+    A control character in a field is written as its HL7 hex escape, so the summary holds none
+    (BACKLOG #2823)."""
     parts: list[str] = []
 
     mrn = peek.field("PID-3.1")
@@ -43,4 +52,4 @@ def summarize(peek: Peek) -> str:
         if accession:
             parts.append(f"Acc {accession}")
 
-    return " · ".join(parts)
+    return " · ".join(parts).translate(_CONTROL_ESCAPES)
