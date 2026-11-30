@@ -18569,8 +18569,8 @@ class AuthService:
         :meth:`finish_webauthn_registration` asks it. A pending session on an account that gained a
         passkey since the route's gate asked, for example one bound on another session during the
         lookup, raises :class:`MfaConfirmRefused` (audited ``auth.mfa_denied``) before the code is
-        checked, so no step is spent, no recovery codes are minted and MFA stays off. A TOTP enabled by
-        another confirm meanwhile is not refused here: the enable's compare-and-set ends this
+        checked, so no step is spent, no recovery codes are minted and MFA stays off. A TOTP enabled
+        by another confirm meanwhile is not refused here: the enable's compare-and-set ends this
         session, as above. A session revoked before that ask returns ``session_lost``, audited
         ``auth.mfa_failed`` with ``reason=session_lost`` and ``phase=enroll`` (BACKLOG #3807).
         Read-then-act: a passkey bound after the ask, while the recovery codes are hashed, is not
@@ -18697,19 +18697,12 @@ class AuthService:
         if elevation.token is None:  # not ``ok``, spelled so mypy narrows the token below
             return elevation
         # THE GUARD (BACKLOG #8156 item 17). From here the rotated token exists, and nobody holds it
-        # until this returns. A raise or a cancellation before then hands it back to no one, so the
-        # guard asks the store to end the rotated session, twice if the first ask does not land,
-        # before the exception propagates, for example ``enable_totp`` raising, or the
-        # ``auth.mfa_enrolled`` row raising after the enable committed. The first leaves MFA off
-        # unless the enable committed before it raised (item 16); the second leaves TOTP on with
-        # recovery codes nobody saw (#1902, item 14). The guard does not change either; it only ends
-        # the session and, except on a cancel, writes ``auth.session_rotation_failed`` with reason
-        # ``raised``. A cancel that lands during a refused first ask skips the second, as
-        # _revoke_rotated_shielded says. The refused confirm's own exit is not guarded: it ends the
-        # session itself, as THE RETRY says. Not BaseException, for the reason _stamp_to_rotation
-        # gives. A raise inside ``_elevated`` after its rotation, at least its
-        # ``auth.session_rotated`` row or a cancel in its cap run, is not covered here: the rotated
-        # token never reaches this method.
+        # until this returns, so a raise or a cancellation before then ends the rotated session
+        # before it propagates. What it does, and what it leaves, is stated once, in
+        # docs/SECURITY.md, in the ``auth.mfa_enroll_refused`` paragraph. The refused confirm's own
+        # exit is not guarded: it ends the session itself, as THE RETRY says. Not BaseException,
+        # for the reason _stamp_to_rotation gives. A raise inside ``_elevated`` after its rotation
+        # is not covered: the rotated token never reaches this method.
         rotated = hash_token(elevation.token)
         guarded = True
         try:
@@ -18846,22 +18839,36 @@ class AuthService:
             await self._mark_login_address_known(identity.user_id, client, enrolment=user)
         except (Exception, asyncio.CancelledError) as exc:
             if guarded:
+                # Named before any await, so a cancel that lands during the revoke, and replaces
+                # this exception, cannot lose the original class from the log.
+                _log.error(
+                    "a TOTP enrolment for %s raised %s after its rotation; ending the session",
+                    scrub_log_argument(identity.username),
+                    type(exc).__name__,
+                )
                 landed = await self._revoke_rotated_shielded(rotated, exc)
                 if not isinstance(exc, asyncio.CancelledError):
                     # Recorded softly, as verify_mfa records its own post-rotation revoke, so the
                     # log is not the only trace of a session nobody holds. Not on a cancel, which
-                    # this does not hold up any longer than the shielded revoke.
-                    await self._audit_rotation_failed(
-                        ceremony="mfa_enroll_confirm",
-                        actor=identity.username,
-                        client=client,
-                        failure={
-                            "reason": "raised",
-                            "error": type(exc).__name__,
-                            "revokes_landed": landed,
-                            "after_rotation": True,
-                        },
-                    )
+                    # this does not hold up any longer than the shielded revoke. A defect the
+                    # helper re-raises is logged here instead, so the original exception stands.
+                    try:
+                        await self._audit_rotation_failed(
+                            ceremony="mfa_enroll_confirm",
+                            actor=identity.username,
+                            client=client,
+                            failure={
+                                "reason": "raised",
+                                "error": type(exc).__name__,
+                                "revokes_landed": landed,
+                                "after_rotation": True,
+                            },
+                        )
+                    except Exception:  # noqa: BLE001 -- the original exception is the answer
+                        _log.exception(
+                            "a TOTP enrolment for %s could not record the session it ended",
+                            scrub_log_argument(identity.username),
+                        )
             raise
         return elevation
 
@@ -19480,8 +19487,9 @@ class AuthService:
         one :meth:`confirm_mfa_enrollment` rotated and then raised before it handed it back
         (BACKLOG #8156), through :meth:`_revoke_stamped_shielded`, once more if the first revoke
         did not land, as ``confirm_mfa_enrollment``'s refused enable retries its own (BACKLOG
-        #3025), unless a cancel lands during a refused first attempt. ``True`` when one landed. A cancel that lands during either attempt
-        is re-raised after that attempt, as :meth:`_revoke_stamped_shielded` re-raises one."""
+        #3025), unless a cancel lands during a refused first attempt. ``True`` when one landed. A
+        cancel that lands during either attempt is re-raised after that attempt, as
+        :meth:`_revoke_stamped_shielded` re-raises one."""
         why = cause if cause is not None else _AccountChangedAfterProof()
         if await self._revoke_stamped_shielded(rotated_hash, why):
             return True

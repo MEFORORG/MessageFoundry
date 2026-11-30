@@ -3016,6 +3016,35 @@ async def test_an_enrolled_row_that_raises_ends_the_rotated_session(
         await store.close()
 
 
+async def test_a_defect_writing_the_guards_row_does_not_replace_the_original_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RED when: a defect from the guard's ``auth.session_rotation_failed`` row propagates in
+    place of the exception the confirm raised (BACKLOG #8156 item 17, review round-c666e443)."""
+    store = await _store()
+    try:
+        service = AuthService(store, AuthSettings(mfa_verify_min_elapsed_seconds=0))
+        identity, token, _ = await login_admin(service)
+        enroll = await service.begin_mfa_enrollment(identity)
+        real_record = store.record_audit
+
+        async def broken_enable(*_args: object, **_kwargs: object) -> bool:
+            raise RuntimeError("the store refused the enable")
+
+        async def defective_row(action: str, **kwargs: Any) -> Any:
+            if action == "auth.session_rotation_failed":
+                raise NotImplementedError("a backend without the row")
+            return await real_record(action, **kwargs)
+
+        monkeypatch.setattr(store, "enable_totp", broken_enable)
+        monkeypatch.setattr(store, "record_audit", defective_row)
+        with pytest.raises(RuntimeError, match="the store refused the enable"):
+            await service.confirm_mfa_enrollment(identity, fresh_totp(enroll.secret), token=token)
+        assert await store.list_sessions(identity.user_id) == []
+    finally:
+        await store.close()
+
+
 async def test_the_guard_asks_again_when_its_first_revoke_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
