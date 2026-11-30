@@ -461,9 +461,12 @@ def test_an_incomplete_record_is_refused_before_anything_is_written(
     assert sb.spool() == [] and sb.calls == []
 
 
+C_DECISION = tuple("C" if a == "B" else a for a in B_DECISION)
+
+
 def test_tag_is_logged_split_at_newlines_and_deduplicated(sb: Sandbox) -> None:
     tags = "refusal-affected-work\nother-tag\nrefusal-affected-work"
-    proc = sb.run(DECISION, *B_DECISION, "-Tag", tags)
+    proc = sb.run(DECISION, *C_DECISION, "-Tag", tags)
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     (row,) = _list(sb)
     assert row["tags"] == ["refusal-affected-work", "other-tag"]
@@ -486,8 +489,8 @@ def test_a_malformed_tag_is_refused_before_anything_is_written(sb: Sandbox, bad:
             "a decision record only",
         ),
         (("-List", "-Tag", "refusal-affected-work"), "a decision record only"),
-        # A misspelt parameter would otherwise be dropped, leaving the record untagged.
-        ((*B_DECISION, "-Tags", "refusal-affected-work"), "unknown argument"),
+        # The owner's ruling puts this tag on Class C only (decision.ps1's header, TAGS).
+        ((*B_DECISION, "-Tag", "refusal-affected-work"), "a Class C decision only"),
     ],
 )
 def test_a_tag_that_would_be_dropped_is_refused(
@@ -497,6 +500,30 @@ def test_a_tag_that_would_be_dropped_is_refused(
     assert proc.returncode == 2, (proc.stdout, proc.stderr)
     assert says in proc.stderr
     assert sb.spool() == [] and sb.calls == []
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        # A misspelt parameter.
+        ("-Tags", "refusal-affected-work"),
+        # A second value after -Tag, which positional binding once gave to -UsageScript.
+        ("-BuildsOn", "d20261026T101500123-a1b2c3", "-Tag", "other-tag", "refusal-affected-work"),
+    ],
+)
+def test_the_binder_refuses_what_would_leave_a_record_untagged(
+    sb: Sandbox, extra: tuple[str, ...]
+) -> None:
+    proc = sb.run(DECISION, *C_DECISION, *extra)
+    assert proc.returncode == 1, (proc.stdout, proc.stderr)
+    assert "parameter" in proc.stderr
+    assert "LOGGED" not in proc.stdout and sb.spool() == [] and sb.calls == []
+
+
+def test_a_common_parameter_still_binds(sb: Sandbox) -> None:
+    proc = sb.run(DECISION, *C_DECISION, "-ErrorAction", "Stop", "-Tag", "refusal-affected-work")
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    assert _list(sb)[0]["tags"] == ["refusal-affected-work"]
 
 
 def test_an_outcome_record_refers_to_a_decision(sb: Sandbox) -> None:

@@ -9,7 +9,7 @@
     THE DIGEST is built from scripts/coord/decision.ps1's log alone, for one UTC day (-Day, default
     today), and holds at least: the kill switch's state; the day's decisions by class; the blind
     sample; reversals and tripwire hits; every record in the -Window tagged refusal-affected-work
-    (decision.ps1's header, TAGS, states the rule), with an explicit none line, whatever the kill
+    (decision.ps1's header, TAGS, cites the rule), with an explicit none line, whatever the kill
     switch reads; the open Class C questions, bundled; spend (not in the log,
     so it says so); collisions, meaning two sessions logging on one item; Class D commands; and the
     calibration table per seat and class.
@@ -247,12 +247,16 @@ $md.Add('')
 # REFUSAL-AFFECTED WORK: every record tagged refusal-affected-work, under the rule decision.ps1's
 # header (TAGS) states. Unconditional, so it shows with the kill switch on, and it reads the whole
 # window, so a record from an earlier day is not missed by a day with no digest. A record in, or
-# referring to, the blind sample keeps its outcome and undo hidden, as the sections above do.
+# referring to, an unrated Class B decision keeps its outcome and undo hidden whatever today's
+# sample holds, since any later digest run may still draw it blind. Every printed field goes
+# through Get-Short, so a newline in a hand-posted record cannot forge a line of this list.
 $md.Add('## Refusal-affected work')
 $md.Add('')
-$md.Add("Every record tagged ``$script:DecisionRefusalTag`` in the $Window days ending $Day (the rule is stated in ``scripts/coord/decision.ps1``, TAGS).")
+$md.Add("Every record tagged ``$script:DecisionRefusalTag``, in its tags or as a word in its note, in the $Window days ending $Day (the rule is cited in ``scripts/coord/decision.ps1``, TAGS).")
 $md.Add('')
 $refusal = @($all | Where-Object { Test-DecisionTagged $_ $script:DecisionRefusalTag })
+$unratedB = @($joined | Where-Object { $_.kind -eq 'decision' -and $_.class -eq 'B' -and -not $ratings.ContainsKey([string]$_.id) } |
+        ForEach-Object { [string]$_.id }) + $hiddenAnyDay
 if (-not $res.Complete) {
     $md.Add('The log was not fully read (INCOMPLETE above), so a tagged record may be missing from this list.')
 }
@@ -260,22 +264,24 @@ if (-not $refusal.Count) {
     $md.Add("None: no record read in the window carries the tag ``$script:DecisionRefusalTag``.")
 }
 foreach ($r in $refusal) {
-    $who = if ($r.seat) { "seat $($r.seat)" } else { 'unknown seat' }
+    $who = if ($r.seat) { "seat $(Get-Short ([string]$r.seat) 40)" } else { 'unknown seat' }
+    $item = if ($r.item) { Get-Short ([string]$r.item) 40 } else { '(none)' }
     $flag = if ($r.posted) { '' } else { ' (spooled, not yet posted)' }
-    $head = "- ``$($r.id)`` $($r.kind), $who, item $(if ($r.item) { $r.item } else { '(none)' })"
-    if ($hiddenAnyDay -contains [string]$r.id -or ($r.ref -and $hiddenAnyDay -contains [string]$r.ref)) {
-        $md.Add("${head}: in or about your blind sample, so what it shows waits until you rate it$flag")
+    $head = "- ``$(Get-Short ([string]$r.id) 40)`` $(Get-Short ([string]$r.kind) 20), $who, item $item"
+    if ($unratedB -contains [string]$r.id -or ($r.ref -and $unratedB -contains [string]$r.ref)) {
+        $md.Add("${head}: an unrated Class B decision, or about one, so its outcome and undo wait until you rate it$flag")
         continue
     }
     if ($r.kind -ne 'decision') {
-        # Only decision.ps1 -Log of a decision writes the tag, so this one was posted by hand.
-        $on = if ($r.ref) { ' on `' + [string]$r.ref + '`' } else { '' }
-        $said = if ($r.outcome) { [string]$r.outcome } else { 'none' }
+        # decision.ps1 -Tag writes the tag on a decision only, so this one was posted by hand or
+        # carries it in its note.
+        $on = if ($r.ref) { ' on `' + (Get-Short ([string]$r.ref) 40) + '`' } else { '' }
+        $said = if ($r.outcome) { Get-Short ([string]$r.outcome) 40 } else { 'none' }
         $md.Add("${head}: not a decision$on, outcome $said$flag")
         continue
     }
     $undo = if ([string]$r.undo) { Get-Short ([string]$r.undo) 160 } else { 'none named' }
-    $md.Add("${head}: outcome $(Get-Outcome $r); undo: $undo$flag")
+    $md.Add("${head}: outcome $(Get-Short (Get-Outcome $r) 40); undo: $undo$flag")
 }
 $md.Add('')
 

@@ -84,15 +84,18 @@
     in the record's `tags` field, an optional field of schema version 1: a record logged without
     one, or before the field existed, reads back with none. A tag is lower-case letters and digits,
     joined by single hyphens. Anything else, an empty value, -Tag on another kind, and -Tag outside
-    -Log are refused before anything is read or written. One tag is in use: `refusal-affected-work`.
-    THIS IS THE ONE STATEMENT OF ITS RULE here: the owner's rule of 2026-11-30, as the brief that
-    built this cited it (decision d20261130T212032740-ab4069, condition 5), has every decision on
-    refusal-affected work logged with it BEFORE the act, and the daily digest list every record
-    that carries it; digest.ps1's section "Refusal-affected work" does. The rule's other terms,
-    such as the class to log, are the rule's, not this script's.
+    -Log are refused before anything is read or written. At least one tag has a reader:
+    `refusal-affected-work`, which goes on a Class C decision only; another class is refused.
+    Its rule is the owner ruling of 2026-11-30, record d20261130T212032740-ab4069; condition 5 as
+    numbered in korus roles/LANDER.md, section "Work a refusal touched", which is on a pushed korus
+    branch and not yet on korus main as of 2026-11-30. digest.ps1's section "Refusal-affected work"
+    lists every record carrying the tag, in `tags` or as a whole word in `note`, where that text
+    told seats to put it until this field existed.
 
-    AN UNKNOWN PARAMETER IS REFUSED. This script binds no common parameters, so a misspelt name
-    such as -Tags would otherwise land in $args and be dropped, writing an untagged record.
+    AN UNKNOWN PARAMETER OR AN EXTRA VALUE IS REFUSED by PowerShell's binder: the script takes
+    named parameters only, so a misspelt -Tags, or a second value after -Tag, cannot bind to
+    another parameter and leave the record untagged. Under `pwsh -File` that refusal exits 1,
+    as a crash does, and writes nothing. Common parameters such as -ErrorAction bind as usual.
 
     The seat defaults to the one this session declared in the seat registry, found by its session
     id; the session id defaults to $env:CLAUDE_CODE_SESSION_ID. Only this worktree's two boxes and
@@ -114,6 +117,7 @@
 .EXAMPLE
     decision.ps1 -Gate -Item 3905 -BuildsOn d20261026T101500123-a1b2c3
 #>
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [switch]$Log,
     [switch]$List,
@@ -162,11 +166,6 @@ $ErrorActionPreference = 'Stop'
 if ($env:CLAUDE_CODE_REMOTE -eq 'true') {
     [Console]::Error.WriteLine('decision.ps1: refused in a Claude Code cloud session (CLAUDE_CODE_REMOTE=true). This VM''s .git/mefor-coord reaches no other session, so nothing was read or recorded.')
     exit 3
-}
-
-if ($args.Count) {
-    [Console]::Error.WriteLine("decision.ps1: unknown argument(s): $($args -join ' '). Nothing was read or written.")
-    exit 2
 }
 
 $modes = @($Log, $List, $Flush, $Gate | Where-Object { $_ })
@@ -467,6 +466,7 @@ if ($PSBoundParameters.ContainsKey('Tag')) {
     $Tag = @($Tag | ForEach-Object { $_ -split '\r?\n' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
     $tagError = if (-not $Log -or $Kind -ne 'decision') { '-Tag goes on a -Log of a decision record only' }
     elseif (-not $Tag.Count) { '-Tag was given no tag' }
+    elseif ($Tag -contains $script:DecisionRefusalTag -and $Class -ne 'C') { "-Tag $script:DecisionRefusalTag goes on a Class C decision only (header, TAGS)" }
     else { @($Tag | Where-Object { -not (Test-DecisionTag $_) } | ForEach-Object { "-Tag '$_' is not a tag: lower-case letters and digits, joined by single hyphens" }) | Select-Object -First 1 }
     if ($tagError) {
         [Console]::Error.WriteLine("decision.ps1: $tagError. Nothing was read or written.")

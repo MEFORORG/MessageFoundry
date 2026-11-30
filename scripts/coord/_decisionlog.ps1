@@ -165,7 +165,7 @@ $script:DecisionFields = [ordered]@{
     reviewedBy = ''; outcome = ''; ref = ''; rating = ''; note = ''; buildsOn = @(); gate = ''; tags = @()
 }
 
-# The tag of a decision on refusal-affected work. decision.ps1's header, TAGS, states its rule.
+# The tag of a decision on refusal-affected work. decision.ps1's header, TAGS, cites its rule.
 $script:DecisionRefusalTag = 'refusal-affected-work'
 
 function Test-DecisionTag([string]$Tag) {
@@ -177,7 +177,10 @@ function Test-DecisionTagged($Record, [string]$Tag) {
     # True when the record carries $Tag, ignoring case, so a hand-posted record in another case is
     # still listed rather than missed. Complete-DecisionRecord gives a record from before the field
     # an empty list; a hand-posted one may hold a bare string or null, which @() reads as well.
-    return @(@($Record.tags) | ForEach-Object { ([string]$_).Trim() }) -contains $Tag
+    # A record whose note carries the tag as a whole word counts too: decision.ps1's header (TAGS)
+    # names the text that told seats to put it there until the field existed.
+    if (@(@($Record.tags) | ForEach-Object { ([string]$_).Trim() }) -contains $Tag) { return $true }
+    return [string]$Record.note -match "(?<![A-Za-z0-9-])$([regex]::Escape($Tag))(?![A-Za-z0-9-])"
 }
 
 function Complete-DecisionRecord($Record) {
